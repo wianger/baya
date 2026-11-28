@@ -267,3 +267,67 @@ describe("Claude Code's own queue", () => {
     ).toEqual(["second"]);
   });
 });
+
+describe("what Claude Code's record says, as the phone shows it", () => {
+  it("shows the person's words, not the harness's", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { readRecord } = await import("../src/herdr/records.ts");
+    let parent: string | null = null;
+    let n = 0;
+    const line = (fields: Record<string, unknown>) => {
+      const uuid = `u${n++}`;
+      const out = { parentUuid: parent, uuid, isSidechain: false, ...fields };
+      parent = uuid;
+      return JSON.stringify(out);
+    };
+    const user = (content: unknown, extra: Record<string, unknown> = {}) =>
+      line({ type: "user", message: { role: "user", content }, ...extra });
+    const path = join(mkdtempSync(join(tmpdir(), "claude-")), "s.jsonl");
+    writeFileSync(
+      path,
+      [
+        user("This session is being continued from a previous conversation.", {
+          isCompactSummary: true,
+        }),
+        user("<command-name>/deep-research</command-name><command-args>EU AI Act</command-args>", {
+          rowSource: "local",
+        }),
+        user("Commands are in the form `/command [args]`", { rowSource: "local" }),
+        user("<bash-input>ls</bash-input>"),
+        user("<bash-stdout>a.txt</bash-stdout>"),
+        user('\n\n<pasted_content id="x">\nmy paste\n</pasted_content id="x">'),
+        user("<task-notification>done</task-notification>"),
+        line({
+          type: "assistant",
+          message: { id: "m1", role: "assistant", content: [{ type: "text", text: "ok" }] },
+        }),
+      ].join("\n"),
+    );
+    const updates = readRecord("claude", path).updates;
+    expect(updates[0]).toMatchObject({ sessionUpdate: "compaction_update", status: "completed" });
+    const said = updates
+      .filter((u) => u["sessionUpdate"] === "user_message_chunk")
+      .map((u) => (u["content"] as Record<string, unknown>)["text"]);
+    expect(said).toEqual(["/deep-research EU AI Act", "! ls", "my paste"]);
+  });
+
+  it("reads Codex's context from its token counts", async () => {
+    const { usageOf } = await import("../src/herdr/records.ts");
+    expect(
+      usageOf("codex", [
+        {
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 1000, output_tokens: 50 },
+              model_context_window: 400_000,
+            },
+          },
+        },
+      ]),
+    ).toEqual({ used: 1050, size: 400_000, model: null });
+  });
+});

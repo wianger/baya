@@ -319,17 +319,50 @@ export function readRecord(
 } {
   const lines = recordLines(path);
   const usage = usageOf(agent, lines);
+  const chat = chatOf(agent, lines);
+  return {
+    ...chat,
+    updates: unrepeated(chat.updates),
+    usage,
+    ...(chat.queue ? { queue: chat.queue } : {}),
+  };
+}
+
+/** The same prompt sent again and again (an agent's automatic retries) reads once. */
+function unrepeated(updates: Update[]): Update[] {
+  const said = (u: Update) =>
+    u["sessionUpdate"] === "user_message_chunk"
+      ? String((u["content"] as Json | undefined)?.["text"] ?? "")
+      : null;
+  return updates.filter((u, i) => {
+    const text = said(u);
+    if (text === null) return true;
+    for (let j = i - 1; j >= 0; j--) {
+      const before = said(updates[j]!);
+      if (before !== null) return before !== text;
+      const kind = updates[j]!["sessionUpdate"];
+      // Only what the agent said in between makes it a new prompt.
+      if (kind === "agent_message_chunk" || kind === "tool_call") return true;
+    }
+    return true;
+  });
+}
+
+function chatOf(
+  agent: string,
+  lines: Json[],
+): { updates: Update[]; title: string | null; queue?: string[] } {
   switch (agentFamily(agent)) {
     case "claude":
-      return { ...fromClaude(lines), usage, queue: claudeQueue(lines) };
+      return { ...fromClaude(lines), queue: claudeQueue(lines) };
     case "pi":
-      return { ...fromPi(lines), usage };
+      return fromPi(lines);
     case "codex":
-      return { ...fromCodex(lines), usage };
+      return fromCodex(lines);
     case "dsh":
-      return { ...fromDsh(lines), usage };
+      return fromDsh(lines);
     default:
-      return { updates: [], title: null, usage };
+      return { updates: [], title: null };
   }
 }
 
@@ -399,8 +432,25 @@ export function usageOf(agent: string, lines: Json[]): RecordUsage | null {
         const model = typeof message["model"] === "string" ? message["model"] : "";
         return { used, size: 0, model: provider && model ? `${provider}/${model}` : null };
       }
+      case "codex":
+        // Codex counts in `token_count` events, not on messages.
+        break;
       default:
         return null;
+    }
+  }
+  // Codex: the last turn's tokens against the model's window.
+  if (agentFamily(agent) === "codex") {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const payload = lines[i]!["payload"] as Json | undefined;
+      if (payload?.["type"] !== "token_count" || !isObject(payload["info"])) continue;
+      const info = payload["info"];
+      const last = isObject(info["last_token_usage"]) ? info["last_token_usage"] : {};
+      return {
+        used: num(last["input_tokens"]) + num(last["output_tokens"]),
+        size: num(info["model_context_window"]),
+        model: null,
+      };
     }
   }
   return null;
@@ -479,6 +529,26 @@ const plain = (content: unknown): string =>
     .join("\n");
 
 /** Text a person typed: not a command echo, a hook note or a reminder. */
+/**
+ * What the person typed, as they typed it: a slash command
+ * (`<command-name>/deep-research</command-name>…<command-args>x`) reads
+ * `/deep-research x`; the harness's own notes are null.
+ */
+function personText(value: string): string | null {
+  // `!cmd` run in the TUI: the command, as typed; its output isn't said.
+  const bash = /^\s*<bash-input>([\s\S]*?)<\/bash-input>/u.exec(value)?.[1]?.trim();
+  if (bash) return `! ${bash}`;
+  const name = /<command-name>([^<]*)<\/command-name>/u.exec(value)?.[1]?.trim();
+  if (name) {
+    const args = /<command-args>([\s\S]*?)<\/command-args>/u.exec(value)?.[1]?.trim() ?? "";
+    return args ? `${name} ${args}` : name;
+  }
+  // A paste, wrapped by Claude Code: the pasted words.
+  const unwrapped = value.replace(/<\/?pasted_content[^>]*>/gu, "").trim();
+  const pasted = /<pasted_content/u.test(value);
+  return isPersonText(unwrapped) && (pasted || !isSystemText(value)) ? unwrapped : null;
+}
+
 function isPersonText(value: string): boolean {
   const t = value.trim();
   return (
@@ -541,14 +611,24 @@ function fromClaude(lines: Json[]): { updates: Update[]; title: string | null } 
     const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
     if (line["type"] === "user") {
       if (line["isMeta"] === true) continue;
+      // What Claude Code answered itself (a command's output) is not said:
+      // only the command, which names itself.
+      const own =
+        typeof message["content"] === "string" ? message["content"] : plain(message["content"]);
+      if (line["rowSource"] === "local" && !own.includes("<command-name>")) continue;
+      // The summary a compaction left: a mark, not the person's words.
+      if (line["isCompactSummary"] === true) {
+        updates.push({ sessionUpdate: "compaction_update", compactionId: id, status: "completed" });
+        continue;
+      }
       for (const block of blocks(message["content"])) {
         if (block["type"] === "tool_result") {
           const out =
             typeof block["content"] === "string" ? block["content"] : plain(block["content"]);
           updates.push(toolResult(String(block["tool_use_id"]), out, block["is_error"] === true));
         } else if (block["type"] === "text" && typeof block["text"] === "string") {
-          if (isPersonText(block["text"]))
-            updates.push(text("user_message_chunk", block["text"], id));
+          const said = personText(block["text"]);
+          if (said) updates.push(text("user_message_chunk", said, id));
         }
       }
     } else {
@@ -645,11 +725,7 @@ function fromCodex(lines: Json[]): { updates: Update[]; title: string | null } {
         const value = blocks(item["content"])
           .map((b) => (typeof b["text"] === "string" ? b["text"] : ""))
           .join("\n");
-        if (
-          item["role"] === "user" &&
-          isPersonText(value) &&
-          !value.startsWith("<environment_context>")
-        ) {
+        if (item["role"] === "user" && isPersonText(value) && !isSystemText(value)) {
           updates.push(text("user_message_chunk", value, id));
         } else if (item["role"] === "assistant" && value.trim()) {
           updates.push(text("agent_message_chunk", value, id));

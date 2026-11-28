@@ -79,6 +79,28 @@ void main() {
     expect(row.image, image);
   });
 
+  test('a prompt is shown once, however its sending and echo interleave', () {
+    final t = Transcript()
+      ..addPending(
+        const UserMsg(id: 'p1', text: 'fix  it', status: UserMsgStatus.pending),
+      )
+      // Taken before its echo came: shown as sent…
+      ..confirmPending('p1')
+      // …and the record's echo (another id, other spacing) is the same one.
+      ..apply(u(chunk('user_message_chunk', 'fix it', 'record-uuid')));
+    final users = t.messages.whereType<UserMsg>().toList();
+    expect(users, hasLength(1));
+    expect(users.single.status, UserMsgStatus.confirmed);
+  });
+
+  test('the computer\'s queue shows what waits and lets go of what left', () {
+    final t = Transcript()
+      ..setQueue([(id: 'q1', text: 'typed at the computer')]);
+    expect((t.messages.single as UserMsg).status, UserMsgStatus.pending);
+    t.setQueue(const []);
+    expect((t.messages.single as UserMsg).status, UserMsgStatus.confirmed);
+  });
+
   test('tool calls are patched in place', () {
     final t = Transcript()
       ..apply(
