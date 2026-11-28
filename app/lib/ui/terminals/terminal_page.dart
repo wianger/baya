@@ -114,6 +114,8 @@ class _TerminalPageState extends State<TerminalPage>
     _ghostty.addListener(_scrolled);
     // Its status (waiting for an answer, working) as hc reports it.
     _changes = widget.repository.changes.listen((_) => _refresh());
+    // The terminals beside it, for the tabs.
+    unawaited(_refresh());
     // At its own size: no layout to wait for.
     if (widget.fixed) {
       _ghostty.resize(_size.$1, _size.$2, 8, 16);
@@ -141,16 +143,58 @@ class _TerminalPageState extends State<TerminalPage>
     super.dispose();
   }
 
+  /// The terminals beside this one: its herdr-app space's, else its
+  /// folder's (the agent's and the shells opened next to it).
+  List<HerdrTerminal> _siblings = const [];
+
+  bool _besides(HerdrTerminal other) {
+    if (!other.live) return false;
+    final space = _info.labels['herdr.space'];
+    if (space != null) return other.labels['herdr.space'] == space;
+    return other.folder == _info.folder;
+  }
+
   Future<void> _refresh() async {
     try {
       final list = await widget.repository.list();
+      if (!mounted) return;
       final now = list.terminals.where(
         (t) => t.address == widget.terminal.address,
       );
-      if (mounted && now.isNotEmpty) setState(() => _info = now.first);
+      setState(() {
+        if (now.isNotEmpty) _info = now.first;
+        _siblings = list.terminals.where(_besides).toList()
+          ..sort(
+            (a, b) =>
+                (a.created ?? DateTime(0)).compareTo(b.created ?? DateTime(0)),
+          );
+      });
     } catch (_) {
       // Offline: the status shows again once it is back.
     }
+  }
+
+  /// Another terminal of the same place, in this page's stead.
+  void _switchTo(HerdrTerminal terminal) {
+    if (terminal.address == widget.terminal.address) return;
+    unawaited(HapticFeedback.selectionClick());
+    unawaited(
+      Navigator.of(context).pushReplacement(
+        PageRouteBuilder<void>(
+          transitionDuration: BayaMotion.fast,
+          pageBuilder: (_, _, _) => TerminalPage(
+            repository: widget.repository,
+            terminal: terminal,
+            online: widget.online,
+            fontSize: _fontSize,
+            onFontSize: widget.onFontSize,
+            fixed: widget.fixed,
+          ),
+          transitionsBuilder: (_, animation, _, child) =>
+              FadeTransition(opacity: animation, child: child),
+        ),
+      ),
+    );
   }
 
   void _scrolled() {
@@ -415,18 +459,8 @@ class _TerminalPageState extends State<TerminalPage>
         space: info.labels['herdr.space'],
       );
       if (!mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => TerminalPage(
-            repository: widget.repository,
-            terminal: terminal,
-            online: widget.online,
-            fontSize: _fontSize,
-            onFontSize: widget.onFontSize,
-            fixed: true,
-          ),
-        ),
-      );
+      // Among the tabs, in this page's stead: back still leads to the chat.
+      _switchTo(terminal);
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     }
@@ -483,6 +517,12 @@ class _TerminalPageState extends State<TerminalPage>
         child: Column(
           children: [
             _Notice(online: widget.online, ended: _ended, error: _error),
+            if (_siblings.length > 1)
+              _Tabs(
+                terminals: _siblings,
+                current: widget.terminal.address,
+                onPick: _switchTo,
+              ),
             Expanded(
               child: Stack(
                 children: [
@@ -706,6 +746,62 @@ class _RawKeysState extends State<_RawKeys> {
       ),
     ),
   );
+}
+
+/// The terminals of one place (a space, a folder) as tabs: the agent's and
+/// the shells beside it; the one shown is marked.
+class _Tabs extends StatelessWidget {
+  const _Tabs({
+    required this.terminals,
+    required this.current,
+    required this.onPick,
+  });
+
+  final List<HerdrTerminal> terminals;
+  final String current;
+  final ValueChanged<HerdrTerminal> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return SizedBox(
+      height: 44,
+      child: ListView(
+        key: const Key('terminal-tabs'),
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        children: [
+          for (final terminal in terminals)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: ChoiceChip(
+                key: ValueKey('terminal-tab-${terminal.address}'),
+                selected: terminal.address == current,
+                showCheckmark: false,
+                avatar: Icon(
+                  // An agent says what it is doing; a shell doesn't.
+                  terminal.status?.app != null
+                      ? LucideIcons.bot
+                      : LucideIcons.squareTerminal,
+                  size: 14,
+                  color: colors.muted2,
+                ),
+                label: Text(
+                  terminal.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                labelStyle: context.typo.sansBody.copyWith(
+                  fontSize: BayaType.footnote,
+                ),
+                shape: const StadiumBorder(),
+                onSelected: (_) => onPick(terminal),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 /// When the program waits: what it asks, and answers as buttons.

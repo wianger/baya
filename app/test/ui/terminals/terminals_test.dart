@@ -388,6 +388,35 @@ void main() {
     expect(field.focusNode?.hasFocus, isTrue);
   });
 
+  testWidgets('the terminals beside one are tabs to switch between', (
+    tester,
+  ) async {
+    final link = _Link()
+      ..terminals = [
+        {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
+        {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
+        {..._t('t3'), 'cwd': '/elsewhere'},
+      ];
+    for (final t in link.terminals) {
+      (t['foreground'] as Map)['cwd'] = t['cwd'];
+    }
+    await tester.pumpWidget(
+      _app(
+        TerminalPage(
+          repository: TerminalsRepository(link),
+          terminal: HerdrTerminal.fromJson(link.terminals[0]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('terminal-tab-t1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
+    await tester.pumpAndSettle();
+    expect(link.attaches.last['terminal'], 't2');
+  });
+
   testWidgets('it opens to read; a line is composed, then sent', (
     tester,
   ) async {
