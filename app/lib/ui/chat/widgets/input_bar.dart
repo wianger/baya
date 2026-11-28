@@ -1194,14 +1194,22 @@ class _SlashPalette extends StatelessWidget {
               c.label.toLowerCase().contains(normalized)),
         )
         .toList();
-    final agentMatches = agentCommands
-        .where(
-          (command) =>
-              normalized.isEmpty ||
-              command.name.toLowerCase().startsWith(normalized) ||
-              command.description.toLowerCase().contains(normalized),
-        )
-        .toList();
+    // Best first: the name itself, then names that start with it, contain
+    // it, and only then descriptions that mention it.
+    int rank(AgentCommand command) {
+      final name = command.name.toLowerCase();
+      if (normalized.isEmpty) return 0;
+      if (name == normalized) return 0;
+      if (name.startsWith(normalized)) return 1;
+      if (name.contains(normalized)) return 2;
+      if (command.description.toLowerCase().contains(normalized)) return 3;
+      return -1;
+    }
+
+    final agentMatches = [
+      for (final (i, command) in agentCommands.indexed)
+        if (rank(command) >= 0) (rank(command), i, command),
+    ]..sort((a, b) => a.$1 != b.$1 ? a.$1 - b.$1 : a.$2 - b.$2);
     final colors = context.colors;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1246,7 +1254,7 @@ class _SlashPalette extends StatelessWidget {
                       ),
                     ),
                   ),
-                  for (final command in agentMatches)
+                  for (final (_, _, command) in agentMatches)
                     ListTile(
                       dense: true,
                       leading: Icon(

@@ -159,7 +159,9 @@ describe("an agent's own record, read as the chat", () => {
   it("names the agents and their folders", () => {
     expect(agentFamily("claude-code")).toBe("claude");
     expect(agentFamily("pi")).toBe("pi");
-    expect(agentFamily("dsh-tui")).toBeNull();
+    expect(agentFamily("dsh-tui")).toBe("dsh");
+    expect(agentFamily("deepseek")).toBe("dsh");
+    expect(agentFamily("gemini")).toBeNull();
     expect(claudeFolder("/home/me/my.app")).toBe("-home-me-my-app");
   });
 });
@@ -187,5 +189,59 @@ describe("reading a record as it grows", () => {
       (lines[2]!["message"] as Record<string, unknown>)["content"] as Record<string, unknown>[]
     )[0]!;
     expect(String(result["content"]).length).toBeLessThan(21_000);
+  });
+});
+
+describe("DeepSeek's record", () => {
+  it("reads zstd frames as they are appended, as the chat", async () => {
+    const { mkdtempSync, writeFileSync, appendFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { zstdCompressSync } = await import("node:zlib");
+    const { readRecord } = await import("../src/herdr/records.ts");
+    const path = join(mkdtempSync(join(tmpdir(), "dsh-")), "session.v4.jsonl.zstd");
+    const frame = (value: unknown) => zstdCompressSync(Buffer.from(`${JSON.stringify(value)}\n`));
+    writeFileSync(
+      path,
+      Buffer.concat([
+        frame({ type: "session/title", data: { title: "Fix the build" } }),
+        frame({
+          type: "user/message",
+          data: { id: "u1", content: [{ type: "text", text: "fix it" }] },
+        }),
+        frame({
+          type: "user/message",
+          data: {
+            id: "x",
+            content: [{ type: "text", text: "policy changed" }],
+            source: { kind: "user-approval" },
+          },
+        }),
+      ]),
+    );
+    const first = readRecord("dsh-tui", path);
+    expect(first.title).toBe("Fix the build");
+    expect(first.updates.map((u) => u["sessionUpdate"])).toEqual(["user_message_chunk"]);
+    appendFileSync(
+      path,
+      frame({
+        type: "assistant/message",
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            content: [
+              { type: "text", text: "Done." },
+              { type: "tool-call", id: "c1", name: "bash", arguments: '{"command":"make"}' },
+            ],
+          },
+        },
+      }),
+    );
+    expect(readRecord("dsh-tui", path).updates.map((u) => u["sessionUpdate"])).toEqual([
+      "user_message_chunk",
+      "agent_message_chunk",
+      "tool_call",
+    ]);
   });
 });

@@ -19,6 +19,8 @@ import { mirrorFor } from "./mirrors.ts";
 const AGENT = "baya.agent";
 const AGENT_SESSION = "baya.agent_session";
 const SPACE = "herdr.space";
+/** The phone workspace it was started in: its group, whatever the window calls it. */
+const WORKSPACE = "baya.space";
 
 /** Agents that take their conversation's id at start. */
 const PRESET_ID = new Set(["claude", "pi"]);
@@ -81,7 +83,8 @@ export class HerdrWindow implements PaneHost {
               : "unknown") as PaneAgent["status"],
           cwd,
           title: String(terminal["title"] ?? ""),
-          workspace: spaces.find((s) => s.id === space)?.name || folderName(cwd),
+          workspace:
+            labels[WORKSPACE] || spaces.find((s) => s.id === space)?.name || folderName(cwd),
           session: session ? { kind: "id", value: session } : null,
         },
       ];
@@ -135,6 +138,7 @@ export class HerdrWindow implements PaneHost {
     const spaceId = space ? await this.namedSpace(space) : await this.spaceFor(cwd);
     const labels: Record<string, string> = {
       [SPACE]: spaceId,
+      ...(space ? { [WORKSPACE]: space } : {}),
       [AGENT]: kind,
     };
     let argv = args;

@@ -342,6 +342,38 @@ void main() {
     expect(screen().text.split('\n')[0], contains('painted early'));
   });
 
+  testWidgets('tapping the line field brings the keyboard up', (tester) async {
+    final link = _Link();
+    await tester.pumpWidget(
+      _app(
+        TerminalPage(
+          repository: TerminalsRepository(link),
+          terminal: HerdrTerminal.fromJson({
+            ..._t('t1'),
+            'cols': 90,
+            'rows': 30,
+          }),
+          fixed: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('terminal-compose')));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('terminal-compose')))
+          .focusNode
+          ?.hasFocus,
+      isTrue,
+    );
+    // Painting goes on (as it does while typing) without taking it away.
+    link.paint('output\r\n');
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+  });
+
   testWidgets('it opens to read; a line is composed, then sent', (
     tester,
   ) async {

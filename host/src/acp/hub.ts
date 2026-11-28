@@ -510,6 +510,8 @@ const HERDR_KINDS: Record<string, string> = {
   codex: "codex",
   pi: "pi",
   agy: "agy",
+  // DeepSeek runs as its TUI, dsh-tui, in herdr like the others.
+  deepseek: "dsh-tui",
 };
 
 /** A conversation the phone can open: an agent in a herdr pane. */

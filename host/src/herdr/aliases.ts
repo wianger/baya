@@ -49,6 +49,8 @@ export function resumeArgs(
     case "pi":
       // Opens the folder's session with this id, or starts it.
       return ["--session-id", sessionId];
+    case "deepseek":
+      return conversationExists ? ["--resume", sessionId] : null;
     default:
       return null;
   }

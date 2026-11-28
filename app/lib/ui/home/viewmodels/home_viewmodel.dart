@@ -257,6 +257,22 @@ class HomeViewModel extends ViewModel<HomeState> {
     await host.call('session/delete', {'sessionId': item.sessionId});
   }
 
+  /// Every computer's sessions that want a look: waiting for an answer,
+  /// working, or finished and not yet seen (in that order).
+  List<HomeItem> activeItems(Preferences? prefs) {
+    int rank(HomeItem item) => item.session.waitingForAnswer
+        ? 0
+        : isRoomWorking(item.peer.remoteEpk, item.sessionId)
+        ? 1
+        : prefs?.isUnread(item.peer.remoteEpk, item.session) ?? false
+        ? 2
+        : 3;
+    return [
+      for (final item in allItems)
+        if (rank(item) < 3) item,
+    ]..sort((a, b) => rank(a).compareTo(rank(b)));
+  }
+
   /// The selected computer's workspaces with a session at work or waiting
   /// for an answer.
   Set<String> get workingWorkspaces => {
