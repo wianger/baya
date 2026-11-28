@@ -23,6 +23,7 @@ import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
+import 'package:app/ui/terminals/keyboard_follow.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -63,7 +64,8 @@ const _maxFont = 24.0;
 
 enum _Input { compose, keys }
 
-class _TerminalPageState extends State<TerminalPage> {
+class _TerminalPageState extends State<TerminalPage>
+    with WidgetsBindingObserver, KeyboardFollow {
   late final _ghostty = GhosttyController(
     onOutput: (data) => _stream?.input(data),
   );
@@ -108,6 +110,7 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
+    followKeyboard();
     _ghostty.addListener(_scrolled);
     // Its status (waiting for an answer, working) as hc reports it.
     _changes = widget.repository.changes.listen((_) => _refresh());
@@ -120,6 +123,7 @@ class _TerminalPageState extends State<TerminalPage> {
 
   @override
   void dispose() {
+    stopFollowingKeyboard();
     unawaited(_bytes?.cancel());
     unawaited(_resets?.cancel());
     unawaited(_sizes?.cancel());
@@ -271,10 +275,12 @@ class _TerminalPageState extends State<TerminalPage> {
   /// line composed or (keys mode) straight into the terminal.
   void _tapped() {
     if (_ended != null) return;
-    (_input == _Input.compose ? _lineFocus : _keysFocus).requestFocus();
-    if (_input == _Input.keys) {
+    final focus = _input == _Input.compose ? _lineFocus : _keysFocus;
+    // Already its field's (the keyboard put away by hand): show it again.
+    if (focus.hasFocus || _input == _Input.keys) {
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
     }
+    focus.requestFocus();
   }
 
   void _toggleInput() {
@@ -350,6 +356,7 @@ class _TerminalPageState extends State<TerminalPage> {
     if (_pointers.length != 1 || event.delta.dy.abs() < event.delta.dx.abs()) {
       return;
     }
+    dragDown(event.delta.dy);
     _wheel
       ..line = _fontSize * 1.25
       ..drag(event.delta.dy, event.timeStamp);

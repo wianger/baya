@@ -15,6 +15,7 @@ import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
+import 'package:app/ui/terminals/keyboard_follow.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -56,7 +57,8 @@ int _cells(String line) {
   return n;
 }
 
-class _PaneScreenPageState extends State<PaneScreenPage> {
+class _PaneScreenPageState extends State<PaneScreenPage>
+    with WidgetsBindingObserver, KeyboardFollow {
   late final _screen = GhosttyController(onOutput: (_) {});
   final _line = TextEditingController();
   final _lineFocus = FocusNode();
@@ -79,6 +81,7 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
   @override
   void initState() {
     super.initState();
+    followKeyboard();
     unawaited(_refresh());
     _poll = Timer.periodic(
       const Duration(milliseconds: 700),
@@ -88,6 +91,7 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
 
   @override
   void dispose() {
+    stopFollowingKeyboard();
     _poll?.cancel();
     _wheel.dispose();
     _screen.dispose();
@@ -174,6 +178,7 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
     if (_pointers.length != 1 || event.delta.dy.abs() < event.delta.dx.abs()) {
       return;
     }
+    dragDown(event.delta.dy);
     _wheel
       ..line = _font * 1.25
       ..drag(event.delta.dy, event.timeStamp);
@@ -200,6 +205,11 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
         _pointers.isEmpty &&
         (event.localPosition - touch.$1).distance < 12 &&
         event.timeStamp - touch.$2 < const Duration(milliseconds: 350)) {
+      if (_lineFocus.hasFocus) {
+        unawaited(
+          SystemChannels.textInput.invokeMethod<void>('TextInput.show'),
+        );
+      }
       _lineFocus.requestFocus();
     }
     if (_pointers.isEmpty) _wheel.release();
