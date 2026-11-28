@@ -90,6 +90,13 @@ void main() {
       expect(a, const SpeechReady('pt_br'));
     });
 
+    test('a recognizer that lists no languages hears the phone\'s', () async {
+      final plugin = _FakeSttPlugin()..localeList = [];
+      final service = SpeechToTextService(plugin);
+      final a = await service.init(preferredLocaleId: 'zh-CN');
+      expect(a, const SpeechReady('zh_CN'));
+    });
+
     test('no acceptable locale → unsupported (mic hidden)', () async {
       final plugin = _FakeSttPlugin()..localeList = ['fr_FR'];
       final service = SpeechToTextService(plugin);
