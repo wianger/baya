@@ -626,4 +626,3 @@ class Preferences extends ChangeNotifier {
     }
   }
 }
-

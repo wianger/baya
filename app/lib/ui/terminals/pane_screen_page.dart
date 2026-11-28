@@ -65,7 +65,10 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
   // One finger: a tap, or a drag that turns the wheel. Two: a pinch.
   final _pointers = <int, Offset>{};
   (Offset, Duration)? _touch;
-  late final _wheel = WheelDriver(onTurns: _turn, every: const Duration(milliseconds: 80));
+  late final _wheel = WheelDriver(
+    onTurns: _turn,
+    every: const Duration(milliseconds: 80),
+  );
   double? _pinchStart;
   double? _pinchFrom;
   Timer? _poll;
@@ -168,8 +171,7 @@ class _PaneScreenPageState extends State<PaneScreenPage> {
       return;
     }
     // Mostly sideways is seeing the rest of a wide screen.
-    if (_pointers.length != 1 ||
-        event.delta.dy.abs() < event.delta.dx.abs()) {
+    if (_pointers.length != 1 || event.delta.dy.abs() < event.delta.dx.abs()) {
       return;
     }
     _wheel
