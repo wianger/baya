@@ -256,5 +256,14 @@ describe("Claude Code's own queue", () => {
         { type: "queue-operation", operation: "remove", content: "a", reason: "absorbed_mid_turn" },
       ]),
     ).toEqual(["b"]);
+    // `dequeue` takes the oldest; the harness's own notes aren't the person's.
+    expect(
+      claudeQueue([
+        { type: "queue-operation", operation: "enqueue", content: "first" },
+        { type: "queue-operation", operation: "enqueue", content: "<task-notification>x" },
+        { type: "queue-operation", operation: "enqueue", content: "second" },
+        { type: "queue-operation", operation: "dequeue" },
+      ]),
+    ).toEqual(["second"]);
   });
 });

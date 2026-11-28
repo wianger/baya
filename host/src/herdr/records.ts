@@ -340,17 +340,25 @@ export function readRecord(
 export function claudeQueue(lines: Json[]): string[] {
   const queue: string[] = [];
   for (const line of lines) {
-    if (line["type"] !== "queue-operation" || typeof line["content"] !== "string") continue;
-    const content = line["content"];
+    if (line["type"] !== "queue-operation") continue;
+    const content = typeof line["content"] === "string" ? line["content"] : null;
     if (line["operation"] === "enqueue") {
-      queue.push(content);
+      if (content !== null) queue.push(content);
+    } else if (content === null) {
+      // `dequeue`: the oldest taken.
+      queue.shift();
     } else {
       const at = queue.indexOf(content);
       if (at >= 0) queue.splice(at, 1);
     }
   }
-  return queue;
+  // What Claude Code queues for itself (task notifications, subagents'
+  // reports) is not the person's.
+  return queue.filter((content) => !isSystemText(content));
 }
+
+/** Text the agent's harness wrote for itself: `<task-notification>…`. */
+const isSystemText = (text: string) => /^\s*<[a-z][\w-]*[\s>]/u.test(text);
 
 /** How full the context is: what its last reply was sent with. */
 export interface RecordUsage {
@@ -521,7 +529,8 @@ function fromClaude(lines: Json[]): { updates: Update[]; title: string | null } 
       line["type"] === "attachment" &&
       isObject(queued) &&
       queued["type"] === "queued_command" &&
-      typeof queued["prompt"] === "string"
+      typeof queued["prompt"] === "string" &&
+      !isSystemText(queued["prompt"])
     ) {
       const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
       updates.push(text("user_message_chunk", queued["prompt"], id));
