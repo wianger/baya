@@ -405,6 +405,33 @@ class _TerminalPageState extends State<TerminalPage>
     _stream?.input(one * turns.abs());
   }
 
+  /// A shell beside this terminal: its folder, its herdr-app space, at the
+  /// size the computer gives it.
+  Future<void> _newTerminal() async {
+    final info = _info;
+    try {
+      final terminal = await widget.repository.run(
+        cwd: info.programCwd ?? info.cwd,
+        space: info.labels['herdr.space'],
+      );
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => TerminalPage(
+            repository: widget.repository,
+            terminal: terminal,
+            online: widget.online,
+            fontSize: _fontSize,
+            onFontSize: widget.onFontSize,
+            fixed: true,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    }
+  }
+
   Future<void> _openHistory() => Navigator.of(context).push(
     MaterialPageRoute<void>(
       builder: (_) => TerminalHistoryPage(
@@ -442,6 +469,14 @@ class _TerminalPageState extends State<TerminalPage>
         title: info.label,
         subtitle: '${info.address} · ${info.folder}',
         monoSubtitle: true,
+        actions: [
+          HeaderAction(
+            key: const Key('terminal-new'),
+            icon: LucideIcons.squarePlus,
+            tooltip: l10n.newTerminalHere,
+            onPressed: _newTerminal,
+          ),
+        ],
       ),
       body: SafeArea(
         top: false,

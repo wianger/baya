@@ -429,11 +429,8 @@ class _InputBarState extends State<InputBar>
     final hasImage = attachState is AttachmentAttached;
     final hasContent = !_empty || hasImage;
     final attachEnabled =
-        widget.onOpenAttach != null &&
-        canInteract &&
-        !widget.streaming &&
-        !showStrip &&
-        !hasImage;
+        // Files and photos join a queued follow-up as well.
+        widget.onOpenAttach != null && canInteract && !showStrip && !hasImage;
 
     // Keep the model/thinking entry point reachable for the whole session.
     // A stale or slow working signal must not make the available catalogue
@@ -478,8 +475,8 @@ class _InputBarState extends State<InputBar>
     // [owner]: the copy that holds the voice tooltip's key; while the
     // composer opens or closes both rows show the buttons for a moment.
     List<Widget> trailingFor({required bool owner}) => <Widget>[
-      if (!widget.streaming &&
-          !voiceUnsupported &&
+      // Voice writes a queued follow-up too.
+      if (!voiceUnsupported &&
           (widget.voice != null || widget.onStartAudio != null)) ...[
         _ComposerActionButton(
           key: const ValueKey('voice-action'),

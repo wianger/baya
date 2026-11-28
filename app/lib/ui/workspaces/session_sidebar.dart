@@ -12,7 +12,9 @@ import 'package:app/ui/core/branding/app_brand.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_group.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
+import 'package:app/ui/core/widgets/baya_motion.dart';
 import 'package:app/ui/core/widgets/baya_notice.dart';
+import 'package:app/ui/core/widgets/baya_popover.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/home/states/home_state.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
@@ -74,6 +76,33 @@ class _SessionSidebarState extends State<SessionSidebar> {
       if (mounted) setState(() => _choosing = false);
     }
   }
+
+  /// Session lists folded away (Working, Idle).
+  final _folded = <Key>{};
+
+  /// The sessions that want a look, anywhere, in a small window.
+  Future<void> _openActive(HomeViewModel vm, List<HomeItem> active) =>
+      showBayaPopover<void>(
+        context,
+        popoverKey: const Key('active-sessions'),
+        title: context.l10n.activeSessions,
+        builder: (popover) => active.isEmpty
+            ? Text(
+                context.l10n.noActiveSessions,
+                style: popover.typo.sansBody.copyWith(
+                  color: popover.colors.muted,
+                ),
+              )
+            : _ActiveSessions(
+                vm: vm,
+                items: active,
+                onOpen: (item) async {
+                  Navigator.of(popover).pop();
+                  await vm.selectDevice(item.peer.remoteEpk);
+                  if (mounted) unawaited(_open(item));
+                },
+              ),
+      );
 
   Future<void> _open(HomeItem item) async {
     if (_opening) return;
@@ -238,6 +267,19 @@ class _SessionSidebarState extends State<SessionSidebar> {
                                     ),
                                   ),
                                 ),
+                                // Every computer's sessions that want a look,
+                                // in a card of their own.
+                                Badge(
+                                  isLabelVisible: active.isNotEmpty,
+                                  label: Text('${active.length}'),
+                                  child: BayaCircleButton(
+                                    key: const Key('sidebar-active'),
+                                    icon: LucideIcons.activity,
+                                    tooltip: context.l10n.activeSessions,
+                                    onPressed: () => _openActive(vm, active),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
                                 BayaCircleButton(
                                   key: const Key('sidebar-search'),
                                   icon: LucideIcons.search,
@@ -247,20 +289,6 @@ class _SessionSidebarState extends State<SessionSidebar> {
                               ],
                             ),
                           ),
-                          // Across every computer and workspace: what is at
-                          // work, asks, or finished unseen.
-                          if (active.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                              child: _ActiveSessions(
-                                vm: vm,
-                                items: active,
-                                onOpen: (item) async {
-                                  await vm.selectDevice(item.peer.remoteEpk);
-                                  if (mounted) unawaited(_open(item));
-                                },
-                              ),
-                            ),
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                             child: DeviceSwitcher(
@@ -389,23 +417,48 @@ class _SessionSidebarState extends State<SessionSidebar> {
                               ),
                             ])
                               if (section.isNotEmpty) ...[
-                                Padding(
+                                // A heading that folds its list away.
+                                InkWell(
                                   key: key,
-                                  padding: const EdgeInsets.fromLTRB(
-                                    28,
-                                    18,
-                                    24,
-                                    4,
+                                  onTap: () => setState(
+                                    () => _folded.contains(key)
+                                        ? _folded.remove(key)
+                                        : _folded.add(key),
                                   ),
-                                  child: Text(
-                                    title,
-                                    style: context.typo.sansBody.copyWith(
-                                      color: colors.muted,
-                                      fontSize: BayaType.body,
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      28,
+                                      14,
+                                      24,
+                                      6,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Text(
+                                          title,
+                                          style: context.typo.sansBody.copyWith(
+                                            color: colors.muted,
+                                            fontSize: BayaType.body,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        AnimatedRotation(
+                                          turns: _folded.contains(key)
+                                              ? -.25
+                                              : 0,
+                                          duration: BayaMotion.fast,
+                                          child: Icon(
+                                            LucideIcons.chevronDown,
+                                            size: 16,
+                                            color: colors.muted,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
-                                for (final item in section) row(item),
+                                if (!_folded.contains(key))
+                                  for (final item in section) row(item),
                               ],
                             if (idle.length > _recents)
                               Align(
@@ -509,7 +562,6 @@ class _ActiveSessions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final l10n = context.l10n;
     Widget mark(HomeItem item) {
       if (item.session.waitingForAnswer) {
         return Icon(
@@ -537,7 +589,7 @@ class _ActiveSessions extends StatelessWidget {
     return BayaGroup(
       key: const Key('sidebar-active'),
       children: [
-        for (final item in items.take(6))
+        for (final item in items)
           BayaRow(
             key: ValueKey('active-${item.peer.remoteEpk}-${item.sessionId}'),
             label: vm.displayNameOf(item),
@@ -550,11 +602,6 @@ class _ActiveSessions extends StatelessWidget {
               child: mark(item),
             ),
             onTap: () => onOpen(item),
-          ),
-        if (items.length > 6)
-          BayaRow(
-            label: l10n.moreActive(items.length - 6),
-            onTap: () => onOpen(items[6]),
           ),
       ],
     );

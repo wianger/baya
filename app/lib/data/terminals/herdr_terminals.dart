@@ -356,6 +356,7 @@ class TerminalsRepository {
     String? line,
     String? session,
     String? fromSession,
+    String? space,
     int? cols,
     int? rows,
   }) async {
@@ -364,6 +365,8 @@ class TerminalsRepository {
       'session': ?session,
       // Its folder and its herdr-app space.
       'sessionId': ?fromSession,
+      // Beside another terminal in the herdr-app window: its space.
+      'space': ?space,
       if (line != null && line.trim().isNotEmpty) 'line': line.trim(),
       'cols': ?cols,
       'rows': ?rows,
