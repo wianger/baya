@@ -10,6 +10,7 @@ import 'package:app/l10n/l10n.dart';
 import 'package:app/routing/adaptive.dart';
 import 'package:app/ui/core/branding/app_brand.dart';
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_group.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_notice.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -186,6 +187,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
         )
         .toList(growable: false);
     final items = vm.workspaceItems;
+    final active = vm.activeItems(context.watch<Preferences?>());
     final (working, idle) = splitByActivity(
       vm,
       items,
@@ -245,6 +247,20 @@ class _SessionSidebarState extends State<SessionSidebar> {
                               ],
                             ),
                           ),
+                          // Across every computer and workspace: what is at
+                          // work, asks, or finished unseen.
+                          if (active.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                              child: _ActiveSessions(
+                                vm: vm,
+                                items: active,
+                                onOpen: (item) async {
+                                  await vm.selectDevice(item.peer.remoteEpk);
+                                  if (mounted) unawaited(_open(item));
+                                },
+                              ),
+                            ),
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                             child: DeviceSwitcher(
@@ -284,6 +300,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
                               onRename: (key, currentName) =>
                                   _renameWorkspace(vm, key, currentName),
                               canDelete: vm.canDeleteWorkspace,
+                              working: vm.workingWorkspaces,
                               onDelete: (key) => _deleteWorkspace(vm, key),
                             ),
                           ),
@@ -472,6 +489,74 @@ class _SessionSidebarState extends State<SessionSidebar> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Sessions anywhere that want a look, in one card: the workspace and
+/// computer each is in, and what it is doing.
+class _ActiveSessions extends StatelessWidget {
+  const _ActiveSessions({
+    required this.vm,
+    required this.items,
+    required this.onOpen,
+  });
+
+  final HomeViewModel vm;
+  final List<HomeItem> items;
+  final ValueChanged<HomeItem> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    Widget mark(HomeItem item) {
+      if (item.session.waitingForAnswer) {
+        return Icon(
+          LucideIcons.messageCircleQuestionMark,
+          size: 16,
+          color: colors.warning,
+        );
+      }
+      if (vm.isRoomWorking(item.peer.remoteEpk, item.sessionId)) {
+        return SizedBox.square(
+          dimension: 12,
+          child: CircularProgressIndicator(
+            strokeWidth: 1.4,
+            color: colors.working,
+          ),
+        );
+      }
+      return Container(
+        width: 7,
+        height: 7,
+        decoration: BoxDecoration(color: colors.text, shape: BoxShape.circle),
+      );
+    }
+
+    return BayaGroup(
+      key: const Key('sidebar-active'),
+      children: [
+        for (final item in items.take(6))
+          BayaRow(
+            key: ValueKey('active-${item.peer.remoteEpk}-${item.sessionId}'),
+            label: vm.displayNameOf(item),
+            subtitle: [
+              vm.workspaceLabel(vm.workspaceKeyFor(item)) ?? '',
+              item.peer.label,
+            ].where((s) => s.isNotEmpty).join(' · '),
+            trailing: Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: mark(item),
+            ),
+            onTap: () => onOpen(item),
+          ),
+        if (items.length > 6)
+          BayaRow(
+            label: l10n.moreActive(items.length - 6),
+            onTap: () => onOpen(items[6]),
+          ),
+      ],
     );
   }
 }

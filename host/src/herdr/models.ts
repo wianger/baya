@@ -75,7 +75,8 @@ export function useModelFetcher(fetch: Fetch): void {
 }
 
 /** herdr calls Claude Code `claude-code`; Baya calls it `claude`. */
-const agentId = (agent: string) => (agent === "claude-code" ? "claude" : agent);
+const agentId = (agent: string) =>
+  agent === "claude-code" ? "claude" : agent.startsWith("dsh") ? "deepseek" : agent;
 
 /** The settings a pane's TUI changes with a command: its model, its thinking. */
 const TYPED = new Set(["model", "thought_level"]);

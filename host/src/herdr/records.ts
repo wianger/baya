@@ -9,6 +9,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
 
 export type Update = Json;
@@ -29,10 +30,17 @@ export function locateRecord(agent: string, sessionId: string, cwd: string): str
       return findFile(join(home, ".codex", "sessions"), (name) =>
         name.endsWith(`-${sessionId}.jsonl`),
       );
+    case "dsh": {
+      const file = join(home, ".dsh", "sessions", piFolder(cwd), sessionId, DSH_RECORD);
+      return existsSync(file) ? file : null;
+    }
     default:
       return null;
   }
 }
+
+/** DeepSeek's dsh keeps each conversation's record, zstd frames appended. */
+const DSH_RECORD = "session.v4.jsonl.zstd";
 
 /** The agent's conversations in [cwd], newest first: their ids and files. */
 export function recordsIn(agent: string, cwd: string): { id: string; path: string; at: number }[] {
@@ -57,6 +65,15 @@ export function recordsIn(agent: string, cwd: string): { id: string; path: strin
         : [];
       break;
     }
+    case "dsh": {
+      const dir = join(home, ".dsh", "sessions", piFolder(cwd));
+      files = existsSync(dir)
+        ? readdirSync(dir)
+            .map((n) => join(dir, n, DSH_RECORD))
+            .filter((f) => existsSync(f))
+        : [];
+      break;
+    }
     default:
       return [];
   }
@@ -66,12 +83,13 @@ export function recordsIn(agent: string, cwd: string): { id: string; path: strin
     .sort((a, b) => b.at - a.at);
 }
 
-/** claude, claude-code → claude; codex; pi. */
-export function agentFamily(agent: string): "claude" | "codex" | "pi" | null {
+/** claude, claude-code → claude; codex; pi; deepseek, dsh-tui → dsh. */
+export function agentFamily(agent: string): "claude" | "codex" | "pi" | "dsh" | null {
   const a = agent.toLowerCase();
   if (a.startsWith("claude")) return "claude";
   if (a.startsWith("codex")) return "codex";
   if (a === "pi" || a.startsWith("pi-")) return "pi";
+  if (a === "deepseek" || a.startsWith("dsh")) return "dsh";
   return null;
 }
 
@@ -87,6 +105,9 @@ function idOf(agent: string, path: string): string {
           .split("_")
           .pop() ?? ""
       );
+    case "dsh":
+      // …/sessions/<folder>/<id>/session.v4.jsonl.zstd
+      return path.split(/[\\/]/u).at(-2) ?? "";
     default:
       return "";
   }
@@ -120,6 +141,28 @@ interface Read {
   bytes: number;
   partial: string;
   lines: Json[];
+  /** A zstd record's last frame, still being written. */
+  frame?: Buffer;
+}
+
+/** A zstd frame begins with these bytes. */
+const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+
+/** [bytes] of whole zstd frames as text; an unfinished last one is kept back. */
+function unzstd(bytes: Buffer): { text: string; rest: Buffer } {
+  const starts: number[] = [];
+  for (let at = bytes.indexOf(ZSTD); at >= 0; at = bytes.indexOf(ZSTD, at + 4)) starts.push(at);
+  let text = "";
+  for (let i = 0; i < starts.length; i++) {
+    const frame = bytes.subarray(starts[i], starts[i + 1] ?? bytes.length);
+    try {
+      text += zstdDecompressSync(frame).toString("utf8");
+    } catch {
+      // The newest frame, half written: read again with what follows.
+      if (i === starts.length - 1) return { text, rest: Buffer.from(frame) };
+    }
+  }
+  return { text, rest: Buffer.alloc(0) };
 }
 
 const reads = new Map<string, Read>();
@@ -180,7 +223,15 @@ export function recordLines(path: string): Json[] {
       const buffer = Buffer.alloc(size - read.bytes);
       const got = readSync(fd, buffer, 0, buffer.length, read.bytes);
       read.bytes += got;
-      const text = read.partial + buffer.subarray(0, got).toString("utf8");
+      let added = buffer.subarray(0, got).toString("utf8");
+      if (path.endsWith(".zstd")) {
+        const { text, rest } = unzstd(
+          Buffer.concat([read.frame ?? Buffer.alloc(0), buffer.subarray(0, got)]),
+        );
+        read.frame = rest;
+        added = text;
+      }
+      const text = read.partial + added;
       const cut = text.lastIndexOf("\n");
       read.partial = cut < 0 ? text : text.slice(cut + 1);
       for (const line of cut < 0 ? [] : text.slice(0, cut).split("\n")) {
@@ -214,6 +265,8 @@ export function readRecord(
       return { ...fromPi(lines), usage };
     case "codex":
       return { ...fromCodex(lines), usage };
+    case "dsh":
+      return { ...fromDsh(lines), usage };
     default:
       return { updates: [], title: null, usage };
   }
@@ -533,4 +586,73 @@ function fromCodex(lines: Json[]): { updates: Update[]; title: string | null } {
     }
   }
   return { updates, title: null };
+}
+
+/**
+ * DeepSeek's dsh record: `user/message`, `assistant/message` (text,
+ * reasoning, tool calls), `tool/result`, `session/title`. Notes dsh writes
+ * for itself (approval changes, spliced context) are not the person's words.
+ */
+function fromDsh(lines: Json[]): { updates: Update[]; title: string | null } {
+  let title: string | null = null;
+  const updates: Update[] = [];
+  for (const line of lines) {
+    const data = isObject(line["data"]) ? line["data"] : {};
+    switch (line["type"]) {
+      case "session/title":
+        if (typeof data["title"] === "string") title = data["title"];
+        break;
+      case "user/message": {
+        const source = isObject(data["source"]) ? data["source"]["kind"] : undefined;
+        if (source !== undefined && source !== "user") break;
+        const id = typeof data["id"] === "string" ? data["id"] : String(line["seq"]);
+        for (const block of blocks(data["content"])) {
+          if (block["type"] === "text" && typeof block["text"] === "string") {
+            updates.push(text("user_message_chunk", block["text"], id));
+          }
+        }
+        break;
+      }
+      case "assistant/message": {
+        const message = isObject(data["message"]) ? data["message"] : {};
+        const id = `${String(data["turn"])}:${String(data["step"])}`;
+        for (const block of blocks(message["content"])) {
+          if (
+            block["type"] === "text" &&
+            typeof block["text"] === "string" &&
+            block["text"].trim()
+          ) {
+            updates.push(text("agent_message_chunk", block["text"], id));
+          } else if (
+            block["type"] === "reasoning" &&
+            typeof block["text"] === "string" &&
+            block["text"].trim()
+          ) {
+            updates.push(text("agent_thought_chunk", block["text"], `${id}:thought`));
+          } else if (block["type"] === "tool-call") {
+            let input: unknown = block["arguments"];
+            try {
+              input = typeof input === "string" ? JSON.parse(input) : input;
+            } catch {
+              // Arguments that aren't JSON are shown as they are.
+            }
+            updates.push(toolCall(String(block["id"]), String(block["name"] ?? "tool"), input));
+          }
+        }
+        break;
+      }
+      case "tool/result": {
+        const message = isObject(data["message"]) ? data["message"] : {};
+        updates.push(
+          toolResult(
+            String(message["toolCallId"]),
+            plain(message["content"]),
+            message["isError"] === true,
+          ),
+        );
+        break;
+      }
+    }
+  }
+  return { updates, title };
 }

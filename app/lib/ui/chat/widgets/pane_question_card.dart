@@ -4,11 +4,14 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
+import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -59,9 +62,17 @@ class PaneQuestionCard extends StatefulWidget {
   State<PaneQuestionCard> createState() => _PaneQuestionCardState();
 }
 
+/// Rows of the bottom of the screen the card draws: where a TUI asks.
+const _shownRows = 16;
+
 class _PaneQuestionCardState extends State<PaneQuestionCard> {
   List<String> _lines = const [];
+  String _screen = '';
   Timer? _poll;
+
+  /// The bottom of the pane's screen, drawn as the TUI draws it: colours,
+  /// frames and marks, whatever the question looks like.
+  final _view = GhosttyController(onOutput: (_) {});
 
   @override
   void initState() {
@@ -76,6 +87,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
   @override
   void dispose() {
     _poll?.cancel();
+    _view.dispose();
     super.dispose();
   }
 
@@ -85,10 +97,28 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
       final result = await widget.host.call('_baya/pane_screen', {
         'sessionId': widget.sessionId,
       });
-      final lines = questionLines(result['text'] as String? ?? '');
-      if (mounted && lines.join('\n') != _lines.join('\n')) {
-        setState(() => _lines = lines);
+      final text = result['text'] as String? ?? '';
+      if (!mounted || text == _screen) return;
+      _screen = text;
+      final rows = text.replaceAll('\r\n', '\n').split('\n');
+      while (rows.isNotEmpty &&
+          rows.last.replaceAll(_ansi, '').trim().isEmpty) {
+        rows.removeLast();
       }
+      final bottom = rows.skip(math.max(0, rows.length - _shownRows)).toList();
+      final cols = math.max(
+        20,
+        rows.map((r) => r.replaceAll(_ansi, '').runes.length).fold(0, math.max),
+      );
+      _view
+        ..reset()
+        ..resize(cols, math.max(1, bottom.length), 8, 16)
+        ..write(
+          Uint8List.fromList(
+            utf8.encode('\x1b[H\x1b[2J${bottom.join('\r\n')}'),
+          ),
+        );
+      setState(() => _lines = questionLines(text));
     } catch (_) {
       // Shown again on the next read.
     }
@@ -111,10 +141,6 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
     final colors = context.colors;
     final l10n = context.l10n;
     final choices = questionChoices(_lines);
-    final question = [
-      for (final line in _lines)
-        if (_choice.firstMatch(line.trim()) == null) line.trim(),
-    ].join('\n');
     Widget answer(String label, VoidCallback onTap, {Key? key}) => Padding(
       padding: const EdgeInsets.only(right: 6),
       child: OutlinedButton(
@@ -163,25 +189,27 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                 ),
               ],
             ),
-            if (question.isNotEmpty)
+            if (_screen.isNotEmpty)
               Container(
                 key: const Key('pane-question-text'),
                 margin: const EdgeInsets.only(top: 6, bottom: 10),
-                constraints: const BoxConstraints(maxHeight: 160),
-                padding: const EdgeInsets.all(10),
+                constraints: const BoxConstraints(maxHeight: 220),
+                padding: const EdgeInsets.all(8),
+                clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
-                  color: colors.codeBg,
+                  color: colors.bg,
+                  border: Border.all(color: colors.border),
                   borderRadius: BorderRadius.circular(14),
                 ),
-                // Wrapped to the card, the end (where it asks) in view.
-                child: SingleChildScrollView(
-                  reverse: true,
-                  child: Text(
-                    question,
-                    style: context.typo.sansBody.copyWith(
-                      fontSize: BayaType.footnote,
-                      height: 1.4,
-                    ),
+                // As the TUI draws it, its width fit to the card.
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.bottomLeft,
+                  child: GhosttyView(
+                    controller: _view,
+                    fontSize: 13,
+                    fixed: true,
+                    onResize: (_, _) {},
                   ),
                 ),
               ),

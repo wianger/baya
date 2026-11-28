@@ -22,6 +22,8 @@ Future<OpenedWorkspace?> openNewSession(
     extra: NewSessionLaunch(
       workspaces: home.workspaceGroups,
       selectedWorkspace: initialWorkspace,
+      // The computer and workspace in view: a session starts there.
+      device: home.selectedDevice,
     ),
   );
   if (!context.mounted) return null;

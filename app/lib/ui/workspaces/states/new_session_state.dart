@@ -5,10 +5,17 @@ import 'package:flutter/foundation.dart';
 /// pushed. The new-session route owns its selection so browsing another
 /// computer cannot change the visible workspace list underneath it.
 class NewSessionLaunch {
-  const NewSessionLaunch({this.workspaces = const [], this.selectedWorkspace});
+  const NewSessionLaunch({
+    this.workspaces = const [],
+    this.selectedWorkspace,
+    this.device,
+  });
 
   final List<WorkspaceGroup> workspaces;
   final String? selectedWorkspace;
+
+  /// The computer it starts on: the one the sidebar shows.
+  final String? device;
 }
 
 sealed class NewSessionState {

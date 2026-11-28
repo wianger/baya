@@ -17,6 +17,7 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
     this.browseTimeout = const Duration(seconds: 40),
   }) : super(const NewSessionLoading()) {
     _workspaces = launch.workspaces;
+    _device = launch.device;
     if (launch.selectedWorkspace case final selected?) {
       final workspace = _workspaces
           .where((entry) => entry.workspaceKey == selected)
@@ -30,6 +31,7 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
   final IWorkspaceRepository _repository;
   final Duration browseTimeout;
   late final List<WorkspaceGroup> _workspaces;
+  String? _device;
   final _rememberedWorkspaceByDevice = <String, String>{};
   bool _disposed = false;
   int _generation = 0;
@@ -45,7 +47,10 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
         return;
       }
       final available = hosts.where((host) => host.online).toList();
-      final host = available.isNotEmpty ? available.first : hosts.first;
+      // The computer in view, else the first one online.
+      final host =
+          hosts.where((h) => h.id == _device).firstOrNull ??
+          (available.isNotEmpty ? available.first : hosts.first);
       final workspace = _workspaceForHost(host.id);
       emit(
         NewSessionReady(

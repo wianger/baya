@@ -277,11 +277,9 @@ class _InputBarState extends State<InputBar>
     widget.onSend(text);
   }
 
-  /// Hardware-keyboard behaviour (iPad keyboard case, etc.): plain Enter
-  /// SENDS, Shift+Enter inserts a newline. On a touch soft-keyboard the
-  /// newline arrives via `performAction` (not a key event), so this never
-  /// fires there — the field keeps growing and the user sends with the
-  /// composer button, exactly as before.
+  /// Enter is a new line, from any keyboard (many phone keyboards send it
+  /// as a key press): only the send button sends, or Ctrl/⌘+Enter on a
+  /// hardware keyboard.
   KeyEventResult _onComposerKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final isEnter =
@@ -293,14 +291,12 @@ class _InputBarState extends State<InputBar>
     if (widget.disabled || !_controller.value.composing.isCollapsed) {
       return KeyEventResult.ignored;
     }
-    if (HardwareKeyboard.instance.isShiftPressed) {
-      // Shift+Enter → newline. Inserted explicitly (and consumed) so the
-      // behaviour is identical on every platform instead of depending on
-      // the framework's default multiline key handling.
-      _insertNewlineAtCursor();
+    final keys = HardwareKeyboard.instance;
+    if (keys.isControlPressed || keys.isMetaPressed) {
+      _submit();
       return KeyEventResult.handled;
     }
-    _submit();
+    _insertNewlineAtCursor();
     return KeyEventResult.handled;
   }
 
@@ -1198,14 +1194,22 @@ class _SlashPalette extends StatelessWidget {
               c.label.toLowerCase().contains(normalized)),
         )
         .toList();
-    final agentMatches = agentCommands
-        .where(
-          (command) =>
-              normalized.isEmpty ||
-              command.name.toLowerCase().startsWith(normalized) ||
-              command.description.toLowerCase().contains(normalized),
-        )
-        .toList();
+    // Best first: the name itself, then names that start with it, contain
+    // it, and only then descriptions that mention it.
+    int rank(AgentCommand command) {
+      final name = command.name.toLowerCase();
+      if (normalized.isEmpty) return 0;
+      if (name == normalized) return 0;
+      if (name.startsWith(normalized)) return 1;
+      if (name.contains(normalized)) return 2;
+      if (command.description.toLowerCase().contains(normalized)) return 3;
+      return -1;
+    }
+
+    final agentMatches = [
+      for (final (i, command) in agentCommands.indexed)
+        if (rank(command) >= 0) (rank(command), i, command),
+    ]..sort((a, b) => a.$1 != b.$1 ? a.$1 - b.$1 : a.$2 - b.$2);
     final colors = context.colors;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1250,7 +1254,7 @@ class _SlashPalette extends StatelessWidget {
                       ),
                     ),
                   ),
-                  for (final command in agentMatches)
+                  for (final (_, _, command) in agentMatches)
                     ListTile(
                       dense: true,
                       leading: Icon(
