@@ -11,15 +11,19 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:app/data/hosts/host_connection.dart';
+import 'package:app/data/preferences/preferences.dart';
+import 'package:app/data/terminals/herdr_terminals.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/keyboard_follow.dart';
+import 'package:app/ui/terminals/terminal_page.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:provider/provider.dart';
 
 class PaneScreenPage extends StatefulWidget {
   const PaneScreenPage({
@@ -215,6 +219,31 @@ class _PaneScreenPageState extends State<PaneScreenPage>
     if (_pointers.isEmpty) _wheel.release();
   }
 
+  /// A shell in the session's folder, beside its agent.
+  Future<void> _newTerminal() async {
+    final repository = TerminalsRepository(HostTerminalLink(widget.host));
+    try {
+      final terminal = await repository.run(fromSession: widget.sessionId);
+      if (!mounted) return;
+      final prefs = context.read<Preferences?>();
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => TerminalPage(
+            repository: repository,
+            terminal: terminal,
+            fontSize: prefs?.terminalFontSize ?? 13,
+            onFontSize: prefs == null
+                ? null
+                : (size) => unawaited(prefs.setTerminalFontSize(size)),
+            fixed: true,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    }
+  }
+
   void _submit() {
     final text = _line.text;
     _line.clear();
@@ -238,7 +267,18 @@ class _PaneScreenPageState extends State<PaneScreenPage>
     );
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: BayaHeader(title: widget.title, subtitle: l10n.paneScreenHint),
+      appBar: BayaHeader(
+        title: widget.title,
+        subtitle: l10n.paneScreenHint,
+        actions: [
+          HeaderAction(
+            key: const Key('pane-new-terminal'),
+            icon: LucideIcons.squarePlus,
+            tooltip: l10n.newTerminalHere,
+            onPressed: _newTerminal,
+          ),
+        ],
+      ),
       body: SafeArea(
         top: false,
         child: Column(

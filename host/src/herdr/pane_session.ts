@@ -4,7 +4,10 @@
  * record, read as it grows; what the phone sends is typed into the pane.
  * So the chat and the terminal are two views of one conversation.
  */
-import { unwatchFile, watchFile } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
@@ -47,6 +50,19 @@ function agentLabel(agent: string): string {
   }
 }
 
+/**
+ * A photo from the phone, as a file the agent can open: a TUI takes text,
+ * so the image goes in as its path.
+ */
+function imageFile(base64: string, mime: string): string {
+  const dir = join(tmpdir(), "baya-images");
+  mkdirSync(dir, { recursive: true });
+  const ext = mime.split("/")[1]?.replace("jpeg", "jpg") ?? "png";
+  const file = join(dir, `${randomUUID()}.${ext}`);
+  writeFileSync(file, Buffer.from(base64, "base64"));
+  return file;
+}
+
 /** The same words, whatever the spacing and line breaks. */
 const words = (text: string) => text.replace(/\s+/gu, " ").trim();
 
@@ -68,6 +84,8 @@ export class PaneSession {
    * can be their echo.
    */
   private queued: { id: string; text: string; after: number }[] = [];
+  /** Every update phones were sent, by content. */
+  private readonly shown = new Set<string>();
   /** The agent's own queue as its record says (Claude Code keeps one). */
   private agentQueue: string[] = [];
   /** The queue as phones were last told it. */
@@ -213,6 +231,7 @@ export class PaneSession {
       const { updates } = this.load();
       for (const update of updates.slice(-REPLAY)) this.send(phone, update);
       this.sent = updates.length;
+      for (const update of updates) this.shown.add(JSON.stringify(update));
     }
     if (!replay) this.load();
     if (this.usage) this.send(phone, this.usage);
@@ -254,7 +273,8 @@ export class PaneSession {
             status: this.pane.status,
             workspace: this.pane.workspace,
           },
-          promptCapabilities: {},
+          // Photos go in as files the agent opens.
+          promptCapabilities: { image: true },
           canFork: false,
         },
       },
@@ -279,7 +299,9 @@ export class PaneSession {
           ? block["text"]
           : block["type"] === "resource_link" && typeof block["uri"] === "string"
             ? `@${String(block["uri"]).replace(/^file:\/\//u, "")}`
-            : "",
+            : block["type"] === "image" && typeof block["data"] === "string"
+              ? imageFile(block["data"], String(block["mimeType"] ?? "image/png"))
+              : "",
       )
       .filter(Boolean)
       .join("\n");
@@ -432,6 +454,7 @@ export class PaneSession {
       if (this.recordPath) unwatchFile(this.recordPath);
       this.recordPath = path;
       this.sent = 0;
+      this.shown.clear();
     }
   }
 
@@ -502,9 +525,17 @@ export class PaneSession {
       for (const phone of this.attached) this.send(phone, this.usage);
     }
     this.tellQueue();
-    if (updates.length <= this.sent) return;
-    const fresh = updates.slice(this.sent);
+    // What phones haven't been sent, by its content: a conversation that
+    // branched (a retry, a rewind) reorders the record's chat, and a count
+    // would send some of it again.
+    const fresh = updates.filter((update) => {
+      const key = JSON.stringify(update);
+      if (this.shown.has(key)) return false;
+      this.shown.add(key);
+      return true;
+    });
     this.sent = updates.length;
+    if (fresh.length === 0) return;
     this.updatedAt = Date.now();
     for (const phone of this.attached) {
       for (const update of fresh) this.send(phone, update);

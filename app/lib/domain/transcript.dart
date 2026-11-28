@@ -36,6 +36,10 @@ class Transcript {
     _pendingSince[message.id] = DateTime.now();
   }
 
+  /// Prompts shown as sent before the computer echoed them: their echo,
+  /// when it comes, is not shown a second time.
+  final _confirmedHere = <String>{};
+
   /// When each pending prompt was added here, so a queue list sent before
   /// the computer heard of it doesn't count it as taken.
   final _pendingSince = <String, DateTime>{};
@@ -80,7 +84,10 @@ class Transcript {
         .take(40)
         .whereType<UserMsg>()
         .any((m) => _same(m.text, sent.text));
-    if (!echoed) _rows.add(sent.copyWith(status: UserMsgStatus.confirmed));
+    if (!echoed) {
+      _rows.add(sent.copyWith(status: UserMsgStatus.confirmed));
+      _confirmedHere.add(sent.id);
+    }
   }
 
   /// The same words, whatever the spacing and line breaks.
@@ -238,6 +245,17 @@ class Transcript {
     final byText = _pending.any((m) => m.id == messageId)
         ? null
         : _pending.where((m) => _same(m.text, text)).firstOrNull;
+    if (byText == null) {
+      final early = _rows.reversed
+          .take(40)
+          .whereType<UserMsg>()
+          .where((m) => _confirmedHere.contains(m.id) && _same(m.text, text))
+          .firstOrNull;
+      if (early != null) {
+        _confirmedHere.remove(early.id);
+        return;
+      }
+    }
     final id = byText?.id ?? messageId ?? _nextId('user');
     final sent = _pending.where((m) => m.id == id).firstOrNull;
     _pending.removeWhere((m) => m.id == id);

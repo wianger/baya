@@ -778,6 +778,14 @@ class _Tabs extends StatelessWidget {
                 key: ValueKey('terminal-tab-${terminal.address}'),
                 selected: terminal.address == current,
                 showCheckmark: false,
+                // The one shown: a tint and a ring, its words still read.
+                selectedColor: colors.accent.withValues(alpha: .14),
+                backgroundColor: colors.inputFill,
+                side: BorderSide(
+                  color: terminal.address == current
+                      ? colors.accent.withValues(alpha: .6)
+                      : colors.border,
+                ),
                 avatar: Icon(
                   // An agent says what it is doing; a shell doesn't.
                   terminal.status?.app != null
@@ -793,6 +801,7 @@ class _Tabs extends StatelessWidget {
                 ),
                 labelStyle: context.typo.sansBody.copyWith(
                   fontSize: BayaType.footnote,
+                  color: colors.text,
                 ),
                 shape: const StadiumBorder(),
                 onSelected: (_) => onPick(terminal),
