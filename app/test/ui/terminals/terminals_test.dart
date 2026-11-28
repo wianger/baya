@@ -372,6 +372,20 @@ void main() {
     link.paint('output\r\n');
     await tester.pumpAndSettle();
     expect(tester.testTextInput.isVisible, isTrue);
+    // The keyboard put away by hand: the field lets go, and the next tap
+    // brings it back.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = FakeViewPadding.zero;
+    await tester.pumpAndSettle();
+    addTearDown(tester.view.resetViewInsets);
+    final field = tester.widget<TextField>(
+      find.byKey(const Key('terminal-compose')),
+    );
+    expect(field.focusNode?.hasFocus, isFalse);
+    await tester.tap(find.byKey(const Key('terminal-compose')));
+    await tester.pumpAndSettle();
+    expect(field.focusNode?.hasFocus, isTrue);
   });
 
   testWidgets('it opens to read; a line is composed, then sent', (
