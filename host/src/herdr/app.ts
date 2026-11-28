@@ -190,7 +190,8 @@ export class HerdrApp implements PaneHost {
           workspaceId: String(pane["workspace_id"]),
           agent,
           status: (pane["agent_status"] as PaneAgent["status"]) ?? "unknown",
-          cwd: String(pane["foreground_cwd"] ?? pane["cwd"] ?? ""),
+          // A folder deleted under a running program reads `… (deleted)`.
+          cwd: String(pane["foreground_cwd"] ?? pane["cwd"] ?? "").replace(/ \(deleted\)$/u, ""),
           title: String(pane["terminal_title_stripped"] ?? ""),
           workspace: label.get(String(pane["workspace_id"])) ?? "",
           session:
@@ -204,8 +205,17 @@ export class HerdrApp implements PaneHost {
   }
 
   /** Types [text] into the agent in [paneId] and presses Enter. */
-  prompt(paneId: string, text: string): Promise<Json> {
-    return this.call("agent.prompt", { target: paneId, text });
+  /**
+   * herdr's own way to prompt its agents; a pane someone started by hand
+   * isn't a named agent there, so its text is typed and Enter pressed.
+   */
+  async prompt(paneId: string, text: string): Promise<Json> {
+    try {
+      return await this.call("agent.prompt", { target: paneId, text });
+    } catch {
+      await this.sendText(paneId, text);
+      return this.sendKeys(paneId, ["enter"]);
+    }
   }
 
   sendKeys(paneId: string, keys: string[]): Promise<Json> {
