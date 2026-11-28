@@ -65,6 +65,32 @@ export function recordsIn(agent: string, cwd: string): { id: string; path: strin
         : [];
       break;
     }
+    case "codex": {
+      // By day: ~/.codex/sessions/YYYY/MM/DD/rollout-…-<id>.jsonl, the
+      // folder in its first line. The last week is enough for a pane.
+      const root = join(home, ".codex", "sessions");
+      const days: string[] = [];
+      for (let back = 0; back < 7; back++) {
+        const day = new Date(Date.now() - back * 86_400_000);
+        days.push(
+          join(
+            root,
+            String(day.getFullYear()),
+            String(day.getMonth() + 1).padStart(2, "0"),
+            String(day.getDate()).padStart(2, "0"),
+          ),
+        );
+      }
+      files = days
+        .filter((dir) => existsSync(dir))
+        .flatMap((dir) =>
+          readdirSync(dir)
+            .filter((n) => n.endsWith(".jsonl"))
+            .map((n) => join(dir, n)),
+        )
+        .filter((file) => codexFolder(file) === cwd.replace(/[\\/]+$/u, ""));
+      break;
+    }
     case "dsh": {
       const dir = join(home, ".dsh", "sessions", piFolder(cwd));
       files = existsSync(dir)
@@ -105,11 +131,40 @@ function idOf(agent: string, path: string): string {
           .split("_")
           .pop() ?? ""
       );
+    case "codex":
+      // rollout-<time>-<uuid>.jsonl
+      return name.replace(/\.jsonl$/u, "").slice(-36);
     case "dsh":
       // …/sessions/<folder>/<id>/session.v4.jsonl.zstd
       return path.split(/[\\/]/u).at(-2) ?? "";
     default:
       return "";
+  }
+}
+
+/** The folder a Codex record began in: its first line, `session_meta`. */
+function codexFolder(file: string): string | null {
+  try {
+    const fd = openSync(file, "r");
+    try {
+      // Its first line carries the instructions too: read up to its end.
+      let first = "";
+      const buffer = Buffer.alloc(65_536);
+      for (let at = 0; at < 4_000_000; at += buffer.length) {
+        const got = readSync(fd, buffer, 0, buffer.length, at);
+        const chunk = buffer.subarray(0, got).toString("utf8");
+        const end = chunk.indexOf("\n");
+        first += end < 0 ? chunk : chunk.slice(0, end);
+        if (end >= 0 || got < buffer.length) break;
+      }
+      const meta = JSON.parse(first) as Json;
+      const cwd = (meta["payload"] as Json | undefined)?.["cwd"];
+      return typeof cwd === "string" ? cwd.replace(/[\\/]+$/u, "") : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
   }
 }
 
@@ -255,12 +310,18 @@ export function recordLines(path: string): Json[] {
 export function readRecord(
   agent: string,
   path: string,
-): { updates: Update[]; title: string | null; usage?: RecordUsage | null } {
+): {
+  updates: Update[];
+  title: string | null;
+  usage?: RecordUsage | null;
+  /** The agent's own queue, where its record keeps one (Claude Code). */
+  queue?: string[];
+} {
   const lines = recordLines(path);
   const usage = usageOf(agent, lines);
   switch (agentFamily(agent)) {
     case "claude":
-      return { ...fromClaude(lines), usage };
+      return { ...fromClaude(lines), usage, queue: claudeQueue(lines) };
     case "pi":
       return { ...fromPi(lines), usage };
     case "codex":
@@ -270,6 +331,25 @@ export function readRecord(
     default:
       return { updates: [], title: null, usage };
   }
+}
+
+/**
+ * What waits in Claude Code's own queue now: messages sent while it worked
+ * (from its TUI or the phone), in order, until it takes them.
+ */
+export function claudeQueue(lines: Json[]): string[] {
+  const queue: string[] = [];
+  for (const line of lines) {
+    if (line["type"] !== "queue-operation" || typeof line["content"] !== "string") continue;
+    const content = line["content"];
+    if (line["operation"] === "enqueue") {
+      queue.push(content);
+    } else {
+      const at = queue.indexOf(content);
+      if (at >= 0) queue.splice(at, 1);
+    }
+  }
+  return queue;
 }
 
 /** How full the context is: what its last reply was sent with. */
@@ -435,6 +515,18 @@ function fromClaude(lines: Json[]): { updates: Update[]; title: string | null } 
   chain.reverse();
   const updates: Update[] = [];
   for (const line of chain) {
+    // A message sent while the agent worked, taken in mid-turn.
+    const queued = line["attachment"];
+    if (
+      line["type"] === "attachment" &&
+      isObject(queued) &&
+      queued["type"] === "queued_command" &&
+      typeof queued["prompt"] === "string"
+    ) {
+      const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
+      updates.push(text("user_message_chunk", queued["prompt"], id));
+      continue;
+    }
     if (line["type"] !== "user" && line["type"] !== "assistant") continue;
     const message = isObject(line["message"]) ? line["message"] : {};
     const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);

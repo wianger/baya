@@ -966,13 +966,6 @@
   "@newTerminalHere": {
     "description": "Session menu: open a shell in the session's folder beside its agent"
   },
-  "moreActive": "{count} more",
-  "@moreActive": {
-    "description": "Sidebar activity card: how many more sessions want a look",
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  }
+  "activeSessions": "Active sessions",
+  "noActiveSessions": "Nothing is working or waiting to be seen."
 }

@@ -329,18 +329,6 @@ class SessionController extends ChangeNotifier {
         _epoch = null;
       }
       _setup = SessionSetup.fromJson(result);
-      // Sent to an agent in herdr that hasn't taken them yet: still queued.
-      for (final item in (meta['queued'] as List? ?? const [])) {
-        if (item is Map && item['id'] is String && item['text'] is String) {
-          _transcript.addPending(
-            UserMsg(
-              id: item['id'] as String,
-              text: item['text'] as String,
-              status: UserMsgStatus.pending,
-            ),
-          );
-        }
-      }
       _config = _setup.configOptions;
       _modes = _setup.modes;
       _loaded = true;
@@ -394,6 +382,8 @@ class SessionController extends ChangeNotifier {
         _commands = commands;
       case UsageUpdate(:final usage):
         _usage = usage;
+      case QueueUpdate(:final queued):
+        _transcript.setQueue(queued);
       default:
         _transcript.apply(update);
     }

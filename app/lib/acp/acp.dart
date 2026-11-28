@@ -474,6 +474,12 @@ sealed class SessionUpdate {
         return ModeUpdate(_string(json['currentModeId']) ?? '');
       case 'config_option_update':
         return ConfigUpdate(ConfigOption.listFrom(json['configOptions']));
+      case 'queue_update':
+        return QueueUpdate([
+          for (final item in _maps(json['queued']))
+            if (_string(item['id']) case final id?)
+              (id: id, text: _string(item['text']) ?? ''),
+        ]);
       case 'session_info_update':
         return SessionInfoChanged(_string(json['title']));
       case 'usage_update':
@@ -556,6 +562,13 @@ class ConfigUpdate extends SessionUpdate {
 class SessionInfoChanged extends SessionUpdate {
   final String? title;
   const SessionInfoChanged(this.title);
+}
+
+/// What waits to be taken by the agent, as the computer knows it: prompts
+/// sent from phones and the agent's own queue.
+class QueueUpdate extends SessionUpdate {
+  final List<({String id, String text})> queued;
+  const QueueUpdate(this.queued);
 }
 
 class UsageUpdate extends SessionUpdate {

@@ -135,6 +135,9 @@ class SpeechToTextService implements SpeechService {
 
     final supported = await _plugin.locales();
     final preferred = _normalize(preferredLocaleId ?? _platformLocaleId());
+    // Many phones' own recognizers (not Google's) recognize fine but list
+    // no languages: then the phone's own language is asked for.
+    if (supported.isEmpty) return SpeechReady(preferred);
     final resolved = _resolveLocale(preferred, supported);
     return resolved == null ? const SpeechUnsupported() : SpeechReady(resolved);
   }

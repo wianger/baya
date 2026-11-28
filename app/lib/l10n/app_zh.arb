@@ -483,5 +483,6 @@
   "remoteControlInstalling": "正在电脑上安装 Sunshine。如果电脑上弹出 Windows 的授权提示，请点允许。",
   "sendNow": "立即发送",
   "newTerminalHere": "新终端",
-  "moreActive": "还有 {count} 个"
+  "activeSessions": "进行中的会话",
+  "noActiveSessions": "没有正在运行或待查看的会话。"
 }

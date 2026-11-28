@@ -231,13 +231,6 @@ class ChatPage extends StatelessWidget {
               title: displayName,
             )
           : null,
-      onNewTerminal: session.host.isOnline
-          ? () => openNewTerminal(
-              context,
-              host: session.host,
-              sessionId: session.sessionId,
-            )
-          : null,
       onFiles: () => context.push('/session-files'),
       onChanges: () => openChanges(context, session),
       onRename: () async {

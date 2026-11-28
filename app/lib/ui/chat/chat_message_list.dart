@@ -82,14 +82,34 @@ Set<AssistantMsg> assistantCopyOwnersForTurns(
     lastAssistant = null;
   }
 
-  for (final message in messages) {
+  // While the agent works, its turn began at the last prompt it answered
+  // (one sent mid-turn or still queued doesn't end it): nothing from there
+  // on is a finished answer yet.
+  var turnStart = messages.length;
+  if (working) {
+    var answered = false;
+    for (var i = messages.length - 1; i >= 0; i--) {
+      final message = messages[i];
+      if (message is AssistantMsg) answered = true;
+      if (message is UserMsg &&
+          message.status == UserMsgStatus.confirmed &&
+          answered) {
+        turnStart = i;
+        break;
+      }
+    }
+  }
+  for (final (i, message) in messages.indexed) {
+    if (i >= turnStart) break;
     if (message is AssistantMsg) {
       lastAssistant = message;
       continue;
     }
-    if (message is UserMsg) finishTurn();
+    if (message is UserMsg && message.status == UserMsgStatus.confirmed) {
+      finishTurn();
+    }
   }
-  if (!working) finishTurn();
+  finishTurn();
   return owners;
 }
 

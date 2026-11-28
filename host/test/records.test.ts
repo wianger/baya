@@ -245,3 +245,16 @@ describe("DeepSeek's record", () => {
     ]);
   });
 });
+
+describe("Claude Code's own queue", () => {
+  it("holds what was sent while it worked until it takes it in", async () => {
+    const { claudeQueue } = await import("../src/herdr/records.ts");
+    expect(
+      claudeQueue([
+        { type: "queue-operation", operation: "enqueue", content: "a" },
+        { type: "queue-operation", operation: "enqueue", content: "b" },
+        { type: "queue-operation", operation: "remove", content: "a", reason: "absorbed_mid_turn" },
+      ]),
+    ).toEqual(["b"]);
+  });
+});

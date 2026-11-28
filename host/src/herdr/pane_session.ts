@@ -62,8 +62,16 @@ export class PaneSession {
   private sent = 0;
   private recordTitle: string | null = null;
   private updatedAt = Date.now();
-  /** Prompts typed in that its record doesn't show yet: queued in its TUI. */
-  private queued: { id: string; text: string }[] = [];
+  /**
+   * Prompts typed in that its record doesn't show yet (queued in its TUI),
+   * with how many updates the record held then: only what comes after
+   * can be their echo.
+   */
+  private queued: { id: string; text: string; after: number }[] = [];
+  /** The agent's own queue as its record says (Claude Code keeps one). */
+  private agentQueue: string[] = [];
+  /** The queue as phones were last told it. */
+  private toldQueue = "";
   /** Settings picked from a phone (model, thinking), by option id. */
   private chosen: Record<string, string> = {};
   /** How full its context is, as its record last said. */
@@ -208,6 +216,7 @@ export class PaneSession {
     }
     if (!replay) this.load();
     if (this.usage) this.send(phone, this.usage);
+    this.send(phone, this.queueUpdate());
     this.watch();
     // The agent's own slash commands, for the phone's `/` list.
     const commands = paneCommands(this.pane.agent);
@@ -246,7 +255,6 @@ export class PaneSession {
             workspace: this.pane.workspace,
           },
           promptCapabilities: {},
-          ...(this.queued.length ? { queued: this.queued } : {}),
           canFork: false,
         },
       },
@@ -284,7 +292,10 @@ export class PaneSession {
     }
     const meta = (params["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
     const messageId = typeof meta?.["messageId"] === "string" ? meta["messageId"] : null;
-    if (messageId) this.queued.push({ id: messageId, text });
+    if (messageId) {
+      this.queued.push({ id: messageId, text, after: this.sent });
+      this.tellQueue();
+    }
     await this.app.prompt(this.pane.paneId, text);
     this.watch();
     this.startTurn();
@@ -429,18 +440,17 @@ export class PaneSession {
     const result = readRecord(this.pane.agent, this.recordPath);
     if (result.title) this.recordTitle = result.title;
     this.usage = this.usageUpdate(result.usage ?? null) ?? this.usage;
-    if (this.queued.length) {
-      const said = new Set(
-        result.updates.flatMap((u) => {
-          const content = u["content"] as Json | undefined;
-          return u["sessionUpdate"] === "user_message_chunk" &&
-            typeof content?.["text"] === "string"
-            ? [words(content["text"])]
-            : [];
-        }),
-      );
-      this.queued = this.queued.filter((q) => !said.has(words(q.text)));
-    }
+    if (result.queue) this.agentQueue = result.queue;
+    // Taken by the agent: its words in the record after it was typed.
+    const said = (u: Update) => {
+      const content = u["content"] as Json | undefined;
+      return u["sessionUpdate"] === "user_message_chunk" && typeof content?.["text"] === "string"
+        ? words(content["text"])
+        : null;
+    };
+    this.queued = this.queued.filter(
+      (q) => !result.updates.slice(q.after).some((u) => said(u) === words(q.text)),
+    );
     if (result.usage?.model) this.recordModel = result.usage.model;
     return result;
   }
@@ -451,6 +461,30 @@ export class PaneSession {
     const size = usage.size || piContext(usage.model);
     if (!size) return null;
     return { sessionUpdate: "usage_update", used: usage.used, size } as Update;
+  }
+
+  /**
+   * What waits to be taken, as phones show it: the phone's prompts not yet
+   * in the record, and the agent's own queue (typed at the computer too).
+   */
+  private queueUpdate(): Update {
+    const mine = new Set(this.queued.map((q) => words(q.text)));
+    const queued = [
+      ...this.queued.map(({ id, text }) => ({ id, text })),
+      ...this.agentQueue
+        .filter((text) => !mine.has(words(text)))
+        .map((text) => ({ id: `queue:${words(text)}`, text })),
+    ];
+    return { sessionUpdate: "queue_update", queued } as Update;
+  }
+
+  /** Phones are told the queue when it changed. */
+  private tellQueue(): void {
+    const update = this.queueUpdate();
+    const told = JSON.stringify(update);
+    if (told === this.toldQueue) return;
+    this.toldQueue = told;
+    for (const phone of this.attached) this.send(phone, update);
   }
 
   private watch(): void {
@@ -467,21 +501,9 @@ export class PaneSession {
     if (this.usage && JSON.stringify(this.usage) !== before) {
       for (const phone of this.attached) this.send(phone, this.usage);
     }
+    this.tellQueue();
     if (updates.length <= this.sent) return;
     const fresh = updates.slice(this.sent);
-    // Taken by the agent: in its record now, no longer queued.
-    for (const update of fresh) {
-      const content = update["content"] as Json | undefined;
-      if (
-        update["sessionUpdate"] !== "user_message_chunk" ||
-        typeof content?.["text"] !== "string"
-      ) {
-        continue;
-      }
-      const said = words(content["text"]);
-      const at = this.queued.findIndex((q) => words(q.text) === said);
-      if (at >= 0) this.queued.splice(at, 1);
-    }
     this.sent = updates.length;
     this.updatedAt = Date.now();
     for (const phone of this.attached) {

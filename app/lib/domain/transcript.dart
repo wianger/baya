@@ -33,6 +33,35 @@ class Transcript {
   void addPending(UserMsg message) {
     _messages = null;
     _pending.add(message);
+    _pendingSince[message.id] = DateTime.now();
+  }
+
+  /// When each pending prompt was added here, so a queue list sent before
+  /// the computer heard of it doesn't count it as taken.
+  final _pendingSince = <String, DateTime>{};
+
+  /// The computer's queue: what waits to be taken, from this phone or typed
+  /// at the computer. A prompt that left it was taken: shown as sent.
+  void setQueue(List<({String id, String text})> queued) {
+    _messages = null;
+    final now = DateTime.now();
+    for (final sent in _pending.toList()) {
+      final waiting = queued.any(
+        (q) => q.id == sent.id || _same(q.text, sent.text),
+      );
+      final since = _pendingSince[sent.id];
+      final fresh =
+          since != null && now.difference(since) < const Duration(seconds: 3);
+      if (!waiting && !fresh) confirmPending(sent.id);
+    }
+    for (final q in queued) {
+      final shown = _pending.any((p) => p.id == q.id || _same(p.text, q.text));
+      if (!shown) {
+        _pending.add(
+          UserMsg(id: q.id, text: q.text, status: UserMsgStatus.pending),
+        );
+      }
+    }
   }
 
   void dropPending(String id) {
@@ -185,6 +214,7 @@ class Transcript {
           ConfigUpdate() ||
           SessionInfoChanged() ||
           UsageUpdate() ||
+          QueueUpdate() ||
           UnknownUpdate():
         break;
     }

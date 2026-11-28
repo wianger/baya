@@ -162,10 +162,23 @@ export function withCurrent(options: Json[], chosen: Record<string, string>): Js
 /** What the agent's TUI is typed to change [option] to [value]. */
 export function optionCommand(agent: string, option: Json, value: string): string | null {
   const category = String(option["category"] ?? option["id"]);
-  if (category === "model") return `/model ${value}`;
+  const dsh = agent === "deepseek" || agent.startsWith("dsh");
+  if (category === "model") {
+    // DeepSeek names a model with its route: `["deepseek-account","x"]` is
+    // `/model deepseek-account/x`.
+    if (dsh) {
+      try {
+        const route: unknown = JSON.parse(value);
+        if (Array.isArray(route) && route.length === 2) return `/model ${route[0]}/${route[1]}`;
+      } catch {
+        // A plain id: as it is.
+      }
+    }
+    return `/model ${value}`;
+  }
   if (category === "thought_level") {
     if (agent === "pi") return `/thinking ${value}`;
-    if (agent === "claude" || agent === "claude-code") return `/effort ${value}`;
+    if (agent === "claude" || agent === "claude-code" || dsh) return `/effort ${value}`;
   }
   return null;
 }
