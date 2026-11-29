@@ -22,6 +22,7 @@ import {
   paneOptions,
   paneOptionsLater,
   piContext,
+  tokens,
   withCurrent,
 } from "./models.ts";
 import {
@@ -54,33 +55,34 @@ function agentLabel(agent: string): string {
  * A photo from the phone, as a file the agent can open: a TUI takes text,
  * so the image goes in as its path.
  */
-function imageFile(base64: string, mime: string): string {
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/heic": "heic",
+};
+
+export function imageFile(base64: string, mime: string): string {
   const dir = join(tmpdir(), "baya-images");
   mkdirSync(dir, { recursive: true });
-  const ext = mime.split("/")[1]?.replace("jpeg", "jpg") ?? "png";
+  // The type is the phone's word: only a known one names the file.
+  const ext = IMAGE_EXTENSIONS[mime] ?? "png";
   const file = join(dir, `${randomUUID()}.${ext}`);
-  writeFileSync(file, Buffer.from(base64, "base64"));
+  writeFileSync(file, Buffer.from(base64, "base64"), { mode: 0o600 });
   return file;
 }
 
 /** Colour and cursor codes, as a screen read with them carries. */
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "gu");
 
-/** `349k`, `1.0m`, `512`: tokens. */
-const tokenCount = (text: string): number => {
-  const m = /^([\d.]+)([km]?)$/iu.exec(text);
-  if (!m) return 0;
-  const scale = m[2]?.toLowerCase() === "m" ? 1_000_000 : m[2] ? 1_000 : 1;
-  return Math.round(Number(m[1]) * scale);
-};
-
 /** A TUI status line's `ctx 33% (349k/1.0m)`: what the context holds. */
 export function screenUsage(text: string): { used: number; size: number } | null {
   const plain = text.replace(ANSI, "");
   const m = /ctx\s+\d+%\s*\(([\d.]+[km]?)\s*\/\s*([\d.]+[km]?)\)/iu.exec(plain);
   if (!m) return null;
-  const used = tokenCount(m[1]!);
-  const size = tokenCount(m[2]!);
+  const used = tokens(m[1]) ?? 0;
+  const size = tokens(m[2]) ?? 0;
   return used > 0 && size > 0 ? { used, size } : null;
 }
 

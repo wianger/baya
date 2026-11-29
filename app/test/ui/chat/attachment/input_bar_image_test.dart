@@ -2,6 +2,7 @@
 // remove, send-with-image. Drives a real AttachmentViewModel + fakes.
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/domain/session_state.dart';
@@ -12,7 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 
 // 1×1 transparent PNG so Image.memory decodes cleanly in the test env.
-final _pngBytes = base64Decode(
+final Uint8List _pngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
 );
 

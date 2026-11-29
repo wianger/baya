@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
@@ -36,7 +38,7 @@ class _PairStepState extends State<PairStep> {
 
   @override
   void dispose() {
-    _scanner.dispose();
+    unawaited(_scanner.dispose());
     super.dispose();
   }
 
@@ -56,9 +58,8 @@ class _PairStepState extends State<PairStep> {
   void _submitRaw(String raw, PairingViewModel vm) {
     if (!_scannerActive) return;
     _scannerActive = false;
-    // ignore: unawaited_futures
-    _scanner.stop();
-    vm.onQrScanned(raw);
+    unawaited(_scanner.stop());
+    unawaited(vm.onQrScanned(raw));
   }
 
   Future<void> _openPasteSheet(PairingViewModel vm) async {
@@ -242,7 +243,7 @@ class _PairStepState extends State<PairStep> {
         onAction: state.canRetry
             ? () {
                 _scannerActive = true;
-                _scanner.start();
+                unawaited(_scanner.start());
                 vm.retry();
               }
             : null,

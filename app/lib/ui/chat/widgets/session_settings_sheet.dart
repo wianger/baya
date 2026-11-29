@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/l10n/l10n.dart';
@@ -52,7 +54,7 @@ class _ContextSheet extends StatelessWidget {
                 ? null
                 : () {
                     Navigator.of(context).pop();
-                    session.prompt('/compact');
+                    unawaited(session.prompt('/compact'));
                   },
             icon: const Icon(LucideIcons.foldVertical, size: 16),
             label: Text(context.l10n.compactContext),

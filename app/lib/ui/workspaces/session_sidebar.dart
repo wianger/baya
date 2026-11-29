@@ -230,7 +230,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
         item: item,
         highlighted: selection.matches(item.peer.remoteEpk, item.sessionId),
         onOpen: () {
-          if (!_opening) _open(item);
+          if (!_opening) unawaited(_open(item));
         },
         onMore: () => showSessionActions(context, item),
       ),
@@ -304,7 +304,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
                                   _choose(() => vm.selectDevice(value)),
                               onAdd: () {
                                 widget.close?.call();
-                                context.push('/pair');
+                                unawaited(context.push('/pair'));
                               },
                               onRename: (epk) => _renameDevice(vm, epk),
                               onDelete: (epk) => _deleteDevice(vm, epk),
@@ -510,7 +510,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
                       icon: LucideIcons.settings2,
                       onPressed: () {
                         widget.close?.call();
-                        context.push('/settings');
+                        unawaited(context.push('/settings'));
                       },
                     ),
                     const SizedBox(width: 12),

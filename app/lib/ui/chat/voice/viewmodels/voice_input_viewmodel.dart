@@ -128,7 +128,7 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
   void _stopTimers() {
     _ticker?.cancel();
     _ticker = null;
-    _levelSub?.cancel();
+    unawaited(_levelSub?.cancel());
     _levelSub = null;
   }
 
@@ -141,7 +141,7 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
       // ignore: discarded_futures
       _service.cancel();
     }
-    _transcripts.close();
+    unawaited(_transcripts.close());
     super.dispose();
   }
 }

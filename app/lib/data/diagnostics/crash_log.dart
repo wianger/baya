@@ -56,7 +56,7 @@ class CrashLog extends ChangeNotifier {
     try {
       final dir = await getApplicationSupportDirectory();
       _file = File('${dir.path}/crash_log.json');
-      if (await _file!.exists()) {
+      if (_file!.existsSync()) {
         final list = jsonDecode(await _file!.readAsString()) as List;
         _reports = [
           for (final item in list)

@@ -17,11 +17,11 @@ import 'package:provider/provider.dart';
 class AboutPage extends StatelessWidget {
   const AboutPage({super.key});
 
-  static final _project = Uri.parse('https://github.com/wianger/baya');
-  static final _releases = Uri.parse(
+  static final Uri _project = Uri.parse('https://github.com/wianger/baya');
+  static final Uri _releases = Uri.parse(
     'https://github.com/wianger/baya/releases',
   );
-  static final _homepage = Uri.parse('https://github.com/wianger');
+  static final Uri _homepage = Uri.parse('https://github.com/wianger');
 
   Future<void> _open(BuildContext context, Uri uri) async {
     final opened = await context.read<UpdateBannerViewModel>().openUrl(

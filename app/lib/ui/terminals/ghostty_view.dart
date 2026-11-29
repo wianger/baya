@@ -208,7 +208,7 @@ class _GhosttyViewState extends State<GhosttyView> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final metrics = _CellMetrics.of(context, widget.fontSize);
+    final metrics = _CellMetrics.of(widget.fontSize);
     if (widget.fixed) {
       final c = widget.controller;
       return RepaintBoundary(
@@ -270,7 +270,7 @@ class _GhosttyViewState extends State<GhosttyView> {
 class _CellMetrics {
   const _CellMetrics(this.width, this.height, this.style);
 
-  factory _CellMetrics.of(BuildContext context, double fontSize) {
+  factory _CellMetrics.of(double fontSize) {
     final style = TextStyle(
       fontFamily: kMonoFamily,
       // Icons from Nerd Fonts, CJK, emoji, then the symbol blocks TUIs

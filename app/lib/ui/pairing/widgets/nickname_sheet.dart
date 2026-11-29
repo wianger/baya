@@ -40,7 +40,7 @@ class _NicknameSheet extends StatefulWidget {
 
 class _NicknameSheetState extends State<_NicknameSheet> {
   late final TextEditingController _controller;
-  static final _fallback = appL10n.computer;
+  static final String _fallback = appL10n.computer;
 
   String get _placeholder {
     final d = widget.defaultName?.trim();

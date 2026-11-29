@@ -103,7 +103,7 @@ class OwnerIdentityBridge extends ChangeNotifier {
   /// bridge correct even when the order is reversed (e.g. router
   /// boot is fire-and-forget).
   void startWatching({required Future<void> Function() onReset}) {
-    _watchSub?.cancel();
+    unawaited(_watchSub?.cancel());
     _watchSub = _store.watch().listen((incoming) async {
       final current = _current;
       if (current == null) {
@@ -123,7 +123,7 @@ class OwnerIdentityBridge extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _watchSub?.cancel();
+    unawaited(_watchSub?.cancel());
     _watchSub = null;
     super.dispose();
   }

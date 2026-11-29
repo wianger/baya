@@ -90,7 +90,7 @@ class AttachmentViewModel extends ViewModel<AttachmentState> {
 
   @override
   void dispose() {
-    _hints.close();
+    unawaited(_hints.close());
     super.dispose();
   }
 }

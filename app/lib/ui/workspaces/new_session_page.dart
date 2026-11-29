@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/acp/acp.dart';
 import 'package:app/domain/workspaces/workspace_repository.dart';
 import 'package:app/l10n/l10n.dart';
@@ -74,7 +76,7 @@ class _NewSessionPageState extends State<NewSessionPage> {
     return PopScope(
       canPop: _leaving,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && ready?.opening != true) _cancel();
+        if (!didPop && ready?.opening != true) unawaited(_cancel());
       },
       child: Scaffold(
         backgroundColor: colors.bg,

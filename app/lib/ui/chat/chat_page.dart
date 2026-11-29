@@ -329,22 +329,26 @@ class ChatPage extends StatelessWidget {
       onSlashCommand: (id, raw) {
         switch (id) {
           case 'new':
-            openNewSession(
-              context,
-              workspaceKey: context.read<HomeViewModel>().selectedWorkspace,
+            unawaited(
+              openNewSession(
+                context,
+                workspaceKey: context.read<HomeViewModel>().selectedWorkspace,
+              ),
             );
           case 'attach':
-            _openAttach(context, context.read<AttachmentViewModel>());
+            unawaited(
+              _openAttach(context, context.read<AttachmentViewModel>()),
+            );
           case 'settings':
-            context.push('/settings');
+            unawaited(context.push('/settings'));
           case 'pair':
-            context.push('/pair');
+            unawaited(context.push('/pair'));
           case 'about':
-            context.push('/about');
+            unawaited(context.push('/about'));
           case 'agent':
-            session.prompt(raw);
+            unawaited(session.prompt(raw));
           case 'workspace':
-            showCreateWorkspace(context);
+            unawaited(showCreateWorkspace(context));
         }
       },
       agentCommands: [
@@ -371,7 +375,7 @@ class ChatPage extends StatelessWidget {
           : null,
       onSend: (text) {
         final image = context.read<AttachmentViewModel>().takeImageForSend();
-        session.prompt(text, image: image);
+        unawaited(session.prompt(text, image: image));
         // A command (`/usage`, `/status`) answers in the agent's TUI, not
         // its record: the terminal opens to show it.
         if (text.trimLeft().startsWith('/') &&
@@ -461,12 +465,14 @@ class ChatPage extends StatelessWidget {
   static void _handleVoiceHint(BuildContext context, VoiceHint hint) {
     switch (hint) {
       case VoiceHint.permissionDenied:
-        showBayaNotice(
-          context,
-          title: context.l10n.microphoneAccessOff,
-          message: context.l10n.enableMicrophoneInSettings,
-          confirmLabel: context.l10n.openSettings,
-          onConfirm: AppSettings.openAppSettings,
+        unawaited(
+          showBayaNotice(
+            context,
+            title: context.l10n.microphoneAccessOff,
+            message: context.l10n.enableMicrophoneInSettings,
+            confirmLabel: context.l10n.openSettings,
+            onConfirm: AppSettings.openAppSettings,
+          ),
         );
     }
   }

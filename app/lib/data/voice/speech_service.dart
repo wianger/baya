@@ -178,7 +178,7 @@ class SpeechToTextService implements SpeechService {
 
   @override
   void dispose() {
-    if (!_levelController.isClosed) _levelController.close();
+    if (!_levelController.isClosed) unawaited(_levelController.close());
   }
 
   // -------------------------------------------------------------------------

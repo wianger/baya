@@ -169,7 +169,10 @@ export class TailnetPairingServer {
     const server = createServer(handler);
     server.on("upgrade", (request, socket, head) => {
       const url = request.url ?? "";
-      if (url.split("?")[0] !== `${base}/direct`) return socket.destroy();
+      if (url.split("?")[0] !== `${base}/direct`) {
+        socket.destroy();
+        return;
+      }
       this.direct.handleUpgrade(request, socket, head);
     });
     await new Promise<void>((resolve, reject) => {

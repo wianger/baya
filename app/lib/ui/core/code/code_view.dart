@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/code/highlighter.dart';
 import 'package:app/ui/core/code/line_diff.dart';
@@ -363,9 +365,11 @@ class _HighlightedCodeState extends State<HighlightedCode> {
     _tokens = CodeHighlighter.cachedTokens(widget.code, language);
     if (_tokens != null || language == null) return;
     final code = widget.code;
-    CodeHighlighter.tokensLater(code, language).then((tokens) {
-      if (mounted && widget.code == code) setState(() => _tokens = tokens);
-    });
+    unawaited(
+      CodeHighlighter.tokensLater(code, language).then((tokens) {
+        if (mounted && widget.code == code) setState(() => _tokens = tokens);
+      }),
+    );
   }
 
   @override

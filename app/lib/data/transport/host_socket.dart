@@ -25,7 +25,7 @@ abstract final class HostClose {
 }
 
 /// The prologue both sides bind into the handshake.
-final noisePrologue = ascii.encode('baya/1');
+final Uint8List noisePrologue = ascii.encode('baya/1');
 
 class SocketClosed {
   final int? code;

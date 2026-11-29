@@ -38,7 +38,6 @@ class _Link implements TerminalLink {
   bool available = true;
   final calls = <(String, Json)>[];
   final notes = <(String, Json)>[];
-  // ignore: close_sinks
   final frames = StreamController<DataFrame>.broadcast();
   // ignore: close_sinks
   final events = StreamController<({String method, Json params})>.broadcast();

@@ -51,7 +51,7 @@ class _PairingPageState extends State<PairingPage> {
 
   @override
   void dispose() {
-    _scanner.dispose();
+    unawaited(_scanner.dispose());
     super.dispose();
   }
 
@@ -68,8 +68,8 @@ class _PairingPageState extends State<PairingPage> {
   void _submitRaw(String raw) {
     if (!_scannerActive) return;
     setState(() => _scannerActive = false);
-    _scanner.stop();
-    context.read<PairingViewModel>().onQrScanned(raw);
+    unawaited(_scanner.stop());
+    unawaited(context.read<PairingViewModel>().onQrScanned(raw));
   }
 
   Future<void> _openPasteSheet() async {
@@ -134,7 +134,7 @@ class _PairingPageState extends State<PairingPage> {
           onRetry: () {
             vm.retry();
             setState(() => _scannerActive = true);
-            _scanner.start();
+            unawaited(_scanner.start());
           },
         ),
       ),
