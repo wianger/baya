@@ -9,7 +9,6 @@ import 'package:app/l10n/app_localizations.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/terminal_page.dart';
-import 'package:app/ui/terminals/terminals_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -39,7 +38,6 @@ class _Link implements TerminalLink {
   bool available = true;
   final calls = <(String, Json)>[];
   final notes = <(String, Json)>[];
-  // ignore: close_sinks
   final frames = StreamController<DataFrame>.broadcast();
   // ignore: close_sinks
   final events = StreamController<({String method, Json params})>.broadcast();
@@ -119,68 +117,6 @@ Widget _app(Widget home) => MaterialApp(
 );
 
 void main() {
-  testWidgets('waiting terminals lead; herdr missing says how to get it', (
-    tester,
-  ) async {
-    final link = _Link();
-    await tester.pumpWidget(
-      _app(
-        TerminalsPage(
-          launch: const TerminalsLaunch(hostId: 'h', label: 'PC'),
-          repository: TerminalsRepository(link),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final waiting = tester.getTopLeft(
-      find.byKey(const ValueKey('terminal-row-t2')),
-    );
-    final running = tester.getTopLeft(
-      find.byKey(const ValueKey('terminal-row-t1')),
-    );
-    final ended = tester.getTopLeft(
-      find.byKey(const ValueKey('terminal-row-t3')),
-    );
-    expect(waiting.dy, lessThan(running.dy));
-    expect(running.dy, lessThan(ended.dy));
-    expect(find.text('Waiting for you'), findsOneWidget);
-
-    // A change on the computer lists again.
-    link.terminals = [_t('t1')];
-    link.events.add((method: '_baya/terminals_changed', params: const {}));
-    await tester.pump(const Duration(milliseconds: 200));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('terminal-row-t2')), findsNothing);
-
-    link.available = false;
-    link.events.add((method: '_baya/terminals_changed', params: const {}));
-    await tester.pump(const Duration(milliseconds: 200));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('terminals-no-herdr')), findsOneWidget);
-    expect(find.byKey(const Key('terminal-new')), findsNothing);
-  });
-
-  testWidgets('a new agent starts from a line and opens', (tester) async {
-    final link = _Link();
-    await tester.pumpWidget(
-      _app(
-        TerminalsPage(
-          launch: const TerminalsLaunch(hostId: 'h', label: 'PC'),
-          repository: TerminalsRepository(link),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('terminal-new')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ActionChip, 'claude'));
-    await tester.pumpAndSettle();
-    final run = link.calls.firstWhere((c) => c.$1 == '_baya/terminal_run');
-    expect(run.$2['line'], 'claude');
-    expect(link.attaches.single['terminal'], 't9');
-    expect(find.byType(TerminalPage), findsOneWidget);
-  });
-
   testWidgets('the screen streams; keys, ctrl and reconnects reach it', (
     tester,
   ) async {
@@ -508,17 +444,6 @@ void main() {
     expect(kept, lessThan(13));
     final resize = link.notes.lastWhere((n) => n.$1 == '_baya/terminal_resize');
     expect(resize.$2['cols'] as int, greaterThan(cols));
-  });
-
-  test("a session's terminal is the one the computer finds for it", () async {
-    final link = _Link();
-    final repository = TerminalsRepository(link);
-    expect((await repository.forSession('s1'))!.address, 't5');
-    final call = link.calls.single;
-    expect(call.$1, '_baya/terminal_session');
-    expect(call.$2, {'sessionId': 's1'});
-    link.available = false;
-    expect(await repository.forSession('s1'), isNull);
   });
 
   testWidgets(

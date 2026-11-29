@@ -156,7 +156,7 @@ class ChatFrame extends StatefulWidget {
 
 class _ChatFrameState extends State<ChatFrame> {
   final _composerHeight = ValueNotifier<double>(0);
-  final _composerKey = GlobalKey();
+  final GlobalKey<State<StatefulWidget>> _composerKey = GlobalKey();
 
   @override
   void dispose() {

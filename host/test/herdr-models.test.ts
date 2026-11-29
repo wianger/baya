@@ -77,3 +77,29 @@ describe("settings typed into a pane's TUI", () => {
     expect(offers(effort, "max")).toBe(false);
   });
 });
+
+describe("DeepSeek's context, from its status line", () => {
+  it("reads ctx N% (used/size)", async () => {
+    const { screenUsage } = await import("../src/herdr/pane_session.ts");
+    expect(screenUsage("  deepseek-flash · max · carve      ctx 33% (349k/1.0m)\n")).toEqual({
+      used: 349_000,
+      size: 1_000_000,
+    });
+    expect(screenUsage("no status here")).toBeNull();
+  });
+});
+
+describe("a photo for a pane agent", () => {
+  it("is written where it belongs, whatever type the phone names", async () => {
+    const { imageFile } = await import("../src/herdr/pane_session.ts");
+    const { tmpdir } = await import("node:os");
+    const { dirname, join } = await import("node:path");
+    const { readFileSync, statSync } = await import("node:fs");
+    const file = imageFile(Buffer.from("png!").toString("base64"), "image/../../escape");
+    expect(dirname(file)).toBe(join(tmpdir(), "baya-images"));
+    expect(file.endsWith(".png")).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("png!");
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(imageFile("", "image/jpeg").endsWith(".jpg")).toBe(true);
+  });
+});

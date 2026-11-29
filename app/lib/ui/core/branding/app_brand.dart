@@ -61,11 +61,13 @@ class AppMarkPainter extends CustomPainter {
   /// The white of the drawing: breast, feather lines, eye.
   final Color paper;
 
-  static final _body = _parse(kMarkBody);
-  static final _breast = _parse(kMarkBreast);
-  static final _crown = _parse(kMarkCrown);
-  static final _wing = _parse(kMarkWing);
-  static final _lines = [for (final line in kMarkLines) _parse(line)];
+  static final Path _body = _parse(kMarkBody);
+  static final Path _breast = _parse(kMarkBreast);
+  static final Path _crown = _parse(kMarkCrown);
+  static final Path _wing = _parse(kMarkWing);
+  static final List<Path> _lines = [
+    for (final line in kMarkLines) _parse(line),
+  ];
 
   @override
   void paint(Canvas canvas, Size size) {

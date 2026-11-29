@@ -409,14 +409,14 @@ String separateTables(String markdown) {
   return out.join('\n');
 }
 
-final _cjkThenLatin = RegExp(r'([㐀-䶿一-鿿豈-﫿])([A-Za-z0-9])');
-final _latinThenCjk = RegExp(r'([A-Za-z0-9%])([㐀-䶿一-鿿豈-﫿])');
+final _cjkThenLatin = RegExp('([㐀-䶿一-鿿豈-﫿])([A-Za-z0-9])');
+final _latinThenCjk = RegExp('([A-Za-z0-9%])([㐀-䶿一-鿿豈-﫿])');
 
 /// A quarter-em space (U+2005) between Chinese and Latin letters or
 /// digits, as Chinese typesetting asks (W3C clreq) and CSS `text-autospace`
 /// does on the web. Never inside code, nor where a space already is.
 String spaceCjk(String markdown) {
-  if (!RegExp(r'[㐀-鿿]').hasMatch(markdown)) return markdown;
+  if (!RegExp('[㐀-鿿]').hasMatch(markdown)) return markdown;
   final out = StringBuffer();
   var inFence = false;
   final lines = markdown.split('\n');

@@ -115,10 +115,10 @@ class FileTransfer {
   /// No progress this long counts as cut off.
   final Duration stall;
 
-  static const maxBytes = 100 * 1024 * 1024;
+  static const int maxBytes = 100 * 1024 * 1024;
 
   /// Bytes sent ahead of what the computer has written.
-  static const window = 4 * 1024 * 1024;
+  static const int window = 4 * 1024 * 1024;
 
   /// The session's other requests (archives, conversions).
   SessionCall get call => link.call;

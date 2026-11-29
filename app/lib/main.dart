@@ -21,10 +21,11 @@ import 'package:app/ui/update/update_prompt.dart';
 import 'package:app/ui/update/viewmodels/update_banner_viewmodel.dart';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
 /// `flutter test` runs without the opening animation.
-final _underTest = Platform.environment.containsKey('FLUTTER_TEST');
+final bool _underTest = Platform.environment.containsKey('FLUTTER_TEST');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,7 +44,7 @@ class BayaApp extends StatefulWidget {
 }
 
 class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
-  late final _router = buildRouter(
+  late final GoRouter _router = buildRouter(
     services.storage,
     services.hosts,
     services.prefs,
@@ -53,7 +54,8 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
   StreamSubscription<Uri>? _links;
 
   /// Newer releases, told about once the app is past boot and onboarding.
-  late final _updates = services.viewModel<UpdateBannerViewModel>();
+  late final UpdateBannerViewModel _updates = services
+      .viewModel<UpdateBannerViewModel>();
   bool _prompting = false;
 
   @override
@@ -199,9 +201,9 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _links?.cancel();
-    _opened?.cancel();
-    _shared?.cancel();
+    unawaited(_links?.cancel());
+    unawaited(_opened?.cancel());
+    unawaited(_shared?.cancel());
     _updates.removeListener(_onUpdate);
     _router.routerDelegate.removeListener(_checkWhenSettled);
     _updates.dispose();

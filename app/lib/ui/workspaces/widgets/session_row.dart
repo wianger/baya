@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
@@ -95,8 +97,8 @@ class SessionRow extends StatelessWidget {
       ),
       onTap: onOpen ?? () => openSession(context, item),
       onLongPress: () {
-        HapticFeedback.mediumImpact();
-        showSessionActions(context, item);
+        unawaited(HapticFeedback.mediumImpact());
+        unawaited(showSessionActions(context, item));
       },
     );
   }

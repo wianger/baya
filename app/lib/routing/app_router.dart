@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/config/dependencies.dart';
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/hosts/session_controller.dart';
@@ -129,12 +131,14 @@ GoRouter buildRouter(
     );
   }
 
-  boot.load(
-    storage,
-    hosts,
-    prefs,
-    ownerBridge,
-    installWatcherAfterBoot: installWatcher,
+  unawaited(
+    boot.load(
+      storage,
+      hosts,
+      prefs,
+      ownerBridge,
+      installWatcherAfterBoot: installWatcher,
+    ),
   );
 
   return GoRouter(

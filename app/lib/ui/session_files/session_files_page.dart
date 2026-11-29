@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/transfer/file_transfer.dart';
 import 'package:app/domain/session_files/session_files_repository.dart';
@@ -32,7 +34,7 @@ class _SessionFilesPageState extends State<SessionFilesPage> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<SessionFilesViewModel>().load();
+      if (mounted) unawaited(context.read<SessionFilesViewModel>().load());
     });
   }
 
@@ -741,9 +743,11 @@ class _CodeLinesState extends State<_CodeLines> {
       _lines = tokenLines(cached);
       return;
     }
-    CodeHighlighter.tokensLater(widget.code, language).then((tokens) {
-      if (mounted) setState(() => _lines = tokenLines(tokens));
-    });
+    unawaited(
+      CodeHighlighter.tokensLater(widget.code, language).then((tokens) {
+        if (mounted) setState(() => _lines = tokenLines(tokens));
+      }),
+    );
   }
 
   @override

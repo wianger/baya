@@ -345,7 +345,7 @@ abstract final class CodeHighlighter {
 
   // Black and white like the rest: code reads by weight and shade, keywords
   // strongest, comments faintest.
-  static final _dark = _theme(
+  static final Map<String, TextStyle> _dark = _theme(
     keyword: const Color(0xFFFFFFFF),
     string: const Color(0xFFB4B4B4),
     number: const Color(0xFFD6D6D6),
@@ -356,7 +356,7 @@ abstract final class CodeHighlighter {
     meta: const Color(0xFF9A9A9A),
   );
 
-  static final _light = _theme(
+  static final Map<String, TextStyle> _light = _theme(
     keyword: const Color(0xFF000000),
     string: const Color(0xFF4F4F4F),
     number: const Color(0xFF2B2B2B),

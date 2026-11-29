@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/data/launcher/launcher.dart';
@@ -75,7 +77,7 @@ void main() {
       final hosts = testHosts(MemoryStorage([testPeer(name: 'studio')]), host);
       final launcher = _Launcher();
       final shortcuts = SessionShortcuts(hosts, launcher)..start();
-      hosts.start();
+      unawaited(hosts.start());
       async.elapse(const Duration(seconds: 3));
       expect(
         [for (final s in launcher.sets.last) s.title],

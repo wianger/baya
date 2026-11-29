@@ -26,7 +26,7 @@ abstract class MoonlightBridge {
 class ChannelMoonlight implements MoonlightBridge {
   static const _methods = MethodChannel('dev.wianger.baya/moonlight');
   static const _events = EventChannel('dev.wianger.baya/moonlight/events');
-  static final _stream = _events
+  static final Stream<Map<Object?, Object?>> _stream = _events
       .receiveBroadcastStream()
       .cast<Map<Object?, Object?>>();
 

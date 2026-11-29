@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/acp/acp.dart';
 import 'package:app/domain/runs/parallel_run.dart';
 import 'package:app/domain/workspaces/workspace_repository.dart';
@@ -26,7 +28,7 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
         _rememberedWorkspaceByDevice[workspace.deviceId] = selected;
       }
     }
-    load();
+    unawaited(load());
   }
   final IWorkspaceRepository _repository;
   final Duration browseTimeout;

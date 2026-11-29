@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/domain/entities/update_info.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
@@ -55,7 +57,7 @@ Future<void> showUpdatePrompt(
             key: const Key('update-later'),
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              updates.dismiss();
+              unawaited(updates.dismiss());
             },
             child: Text(dialogContext.l10n.later),
           ),

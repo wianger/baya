@@ -26,7 +26,10 @@ class QrPairPayload {
       final uri = Uri.parse(raw.trim());
       if (uri.scheme != 'baya' || uri.host != 'pair') return null;
       final q = uri.queryParameters;
-      final t = q['t'], epk = q['epk'], n = q['n'], e = q['e'];
+      final t = q['t'];
+      final epk = q['epk'];
+      final n = q['n'];
+      final e = q['e'];
       if (t == null || epk == null || n == null) return null;
       if (e == null || e.isEmpty) return null;
       final tokenBytes = base64Url.decode(_pad(t)).length;

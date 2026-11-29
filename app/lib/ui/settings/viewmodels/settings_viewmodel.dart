@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/pairing/storage.dart';
@@ -14,7 +16,7 @@ class SettingsViewModel extends ViewModel<SettingsState> {
 
   SettingsViewModel(this._storage, this._prefs, this._hosts)
     : super(const SettingsLoading()) {
-    _load();
+    unawaited(_load());
   }
 
   /// Whether the computer at [epk] is connected right now.

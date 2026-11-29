@@ -20,7 +20,7 @@ import 'package:video_player/video_player.dart';
 /// What the phone can show of a file itself, beyond text.
 enum PreviewKind { image, svg, pdf, video, audio, notebook, archive, office }
 
-final _kinds = {
+final Map<String, PreviewKind> _kinds = {
   for (final ext in [
     'png',
     'jpg',

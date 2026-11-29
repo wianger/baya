@@ -6,7 +6,7 @@ library;
 
 List<int> _parse(String v) {
   // Drop pre-release / build metadata.
-  final core = v.trim().split(RegExp(r'[-+]')).first;
+  final core = v.trim().split(RegExp('[-+]')).first;
   final parts = core.split('.');
   return List<int>.generate(3, (i) {
     if (i >= parts.length) return 0;

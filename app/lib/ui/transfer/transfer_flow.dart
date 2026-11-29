@@ -181,7 +181,7 @@ Future<void> saveToPhone(
 
 Future<void> _remove(Directory folder) async {
   try {
-    if (await folder.exists()) await folder.delete(recursive: true);
+    if (folder.existsSync()) await folder.delete(recursive: true);
   } catch (_) {}
 }
 
@@ -265,7 +265,7 @@ class _TransferDialogState extends State<_TransferDialog> {
   @override
   void initState() {
     super.initState();
-    widget.settled.whenComplete(_close);
+    unawaited(widget.settled.whenComplete(_close));
   }
 
   void _close() {

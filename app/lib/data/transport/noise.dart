@@ -24,9 +24,9 @@ const _tagLen = 16;
 const maxNoiseMessage = 65535;
 
 /// The largest piece of a message per frame (flag byte and tag excluded).
-const maxPiece = maxNoiseMessage - _tagLen - 1;
+const int maxPiece = maxNoiseMessage - _tagLen - 1;
 
-final _p = (BigInt.one << 255) - BigInt.from(19);
+final BigInt _p = (BigInt.one << 255) - BigInt.from(19);
 final _x25519 = X25519();
 final _aead = Chacha20.poly1305Aead();
 final _sha256 = Sha256();
@@ -95,12 +95,12 @@ class CipherState {
     return key == null ? null : (await key.extractBytes(), _nonce);
   }
 
+  CipherState();
+
   /// Takes up a direction [export]ed elsewhere.
   CipherState.resume(List<int> key, int nonce)
     : _key = SecretKey(key),
       _nonce = nonce;
-
-  CipherState();
 
   List<int> _iv() {
     final iv = Uint8List(12);

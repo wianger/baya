@@ -116,10 +116,7 @@ class ToolContent {
 
   static String _label(String key) {
     final words = key
-        .replaceAllMapped(
-          RegExp(r'([a-z0-9])([A-Z])'),
-          (m) => '${m[1]} ${m[2]}',
-        )
+        .replaceAllMapped(RegExp('([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
         .replaceAll(RegExp(r'[_\-]+'), ' ')
         .trim()
         .toLowerCase();

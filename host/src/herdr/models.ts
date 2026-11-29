@@ -14,7 +14,7 @@ export interface ModelChoice {
 }
 
 /** `1.0M`, `258.6K`, `128000`: tokens. */
-const tokens = (text: string | undefined): number | undefined => {
+export const tokens = (text: string | undefined): number | undefined => {
   const m = /^([\d.]+)([KM]?)$/iu.exec(text ?? "");
   if (!m) return undefined;
   const scale = m[2]?.toUpperCase() === "M" ? 1_000_000 : m[2] ? 1_000 : 1;

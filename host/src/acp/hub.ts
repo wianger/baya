@@ -342,32 +342,6 @@ export class SessionHub {
     );
   }
 
-  /** How the agent signs in, and whether it can sign out. */
-  agentAuth(id: unknown): Promise<Json> {
-    return this.withAgent(id, undefined, async (_, info) => ({
-      authMethods: info.authMethods ?? [],
-      logout: Boolean(
-        (info.agentCapabilities as Json | undefined)?.["auth"] &&
-          ((info.agentCapabilities as Json)["auth"] as Json)["logout"],
-      ),
-    }));
-  }
-
-  authenticate(id: unknown, methodId: unknown): Promise<Json> {
-    if (typeof methodId !== "string") throw RpcError.invalidParams("methodId is required.");
-    return this.withAgent(id, undefined, async (agent) => {
-      await agent.request("authenticate", { methodId });
-      return {};
-    });
-  }
-
-  logout(id: unknown): Promise<Json> {
-    return this.withAgent(id, undefined, async (agent) => {
-      await agent.request("logout", {});
-      return {};
-    });
-  }
-
   /** The agent's own conversations in [cwd] not open in a pane already. */
   agentSessions(id: unknown, cwd: string): Promise<Json> {
     return this.withAgent(id, cwd, async (agent, info) => {

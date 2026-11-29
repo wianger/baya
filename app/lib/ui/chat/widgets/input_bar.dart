@@ -129,7 +129,7 @@ class _InputBarState extends State<InputBar>
 
   /// Keeps the text field (and the keyboard) as the composer opens from
   /// its one-line pill into the card.
-  final _fieldKey = GlobalKey();
+  final GlobalKey<State<StatefulWidget>> _fieldKey = GlobalKey();
   String? _slashQuery;
   bool _cancelArmed = false;
   // True while the hold-to-talk gesture is active. Lets `_beginVoice` tell
@@ -181,11 +181,11 @@ class _InputBarState extends State<InputBar>
   void didUpdateWidget(InputBar old) {
     super.didUpdateWidget(old);
     if (!identical(old.voice, widget.voice)) {
-      _transcriptSub?.cancel();
+      unawaited(_transcriptSub?.cancel());
       _subscribeTranscripts();
     }
     if (!identical(old.drafts, widget.drafts)) {
-      _draftSub?.cancel();
+      unawaited(_draftSub?.cancel());
       _draftSub = widget.drafts?.listen(_onDraft);
     }
   }
@@ -256,8 +256,8 @@ class _InputBarState extends State<InputBar>
   void dispose() {
     _openness.dispose();
     WidgetsBinding.instance.removeObserver(this);
-    _transcriptSub?.cancel();
-    _draftSub?.cancel();
+    unawaited(_transcriptSub?.cancel());
+    unawaited(_draftSub?.cancel());
     _voiceTooltipTimer?.cancel();
     _controller.removeListener(_onTextChange);
     _focusNode.removeListener(_onFocusChange);
@@ -1186,9 +1186,9 @@ class _SlashPalette extends StatelessWidget {
     final matches = _commands
         .where(
           (c) =>
-              (normalized.isEmpty ||
+              normalized.isEmpty ||
               c.id.startsWith(normalized) ||
-              c.label.toLowerCase().contains(normalized)),
+              c.label.toLowerCase().contains(normalized),
         )
         .toList();
     // Best first: the name itself, then names that start with it, contain

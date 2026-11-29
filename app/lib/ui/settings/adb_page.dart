@@ -282,7 +282,7 @@ class _AdbPageState extends State<AdbPage> {
           : const TextInputType.numberWithOptions(decimal: true),
       inputFormatters: number
           ? [FilteringTextInputFormatter.digitsOnly]
-          : [FilteringTextInputFormatter.allow(RegExp(r'[0-9a-fA-F.:]'))],
+          : [FilteringTextInputFormatter.allow(RegExp('[0-9a-fA-F.:]'))],
       decoration: InputDecoration(labelText: label, isDense: true),
       onChanged: (_) => setState(() {}),
     ),

@@ -97,7 +97,7 @@ class JsonRpcPeer {
         _onNotification(method, params);
         return;
       }
-      _answer(id as Object, method, params);
+      unawaited(_answer(id as Object, method, params));
       return;
     }
     final completer = _pending.remove(id);
