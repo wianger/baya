@@ -5,12 +5,17 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { RpcError } from "../acp/jsonrpc.ts";
+
+function worktreesBase(): string {
+  const bayaHome = process.env["BAYA_HOME"]?.trim() || join(homedir(), ".baya");
+  return join(bayaHome, "worktrees");
+}
 
 const run = promisify(execFile);
 const MAX_BUFFER = 32 * 1024 * 1024;
@@ -52,7 +57,7 @@ async function root(cwd: string): Promise<string> {
 /** [path] relative to the repository, refusing anything outside it. */
 function inside(repo: string, path: string): string {
   const rel = relative(repo, isAbsolute(path) ? path : resolve(repo, path));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw RpcError.invalidParams("That file is not in this repository.");
   }
   return rel.split("\\").join("/");
@@ -249,7 +254,7 @@ function worktreeSlug(name: string): string {
 export async function createWorktree(cwd: string, name: string): Promise<Json> {
   const repo = await root(cwd);
   const id = createHash("sha256").update(repo).digest("hex").slice(0, 8);
-  const parent = join(homedir(), ".baya", "worktrees", `${worktreeSlug(basename(repo))}-${id}`);
+  const parent = join(worktreesBase(), `${worktreeSlug(basename(repo))}-${id}`);
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/gu, "");
   let slug = `${worktreeSlug(name)}-${stamp}`;
   for (let n = 2; existsSync(join(parent, slug)); n++) slug = `${worktreeSlug(name)}-${stamp}-${n}`;
@@ -261,9 +266,11 @@ export async function createWorktree(cwd: string, name: string): Promise<Json> {
 
 /** Removes a worktree [createWorktree] made, and its branch. */
 export async function removeWorktree(path: string): Promise<Json> {
-  const worktree = await root(path);
-  const rel = relative(join(homedir(), ".baya", "worktrees"), worktree);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+  const worktree = realpathSync(await root(path));
+  const baseRaw = worktreesBase();
+  const base = existsSync(baseRaw) ? realpathSync(baseRaw) : baseRaw;
+  const rel = relative(base, worktree);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw RpcError.invalidParams("Baya removes only the worktrees it made.");
   }
   const branch = (await git(worktree, ["branch", "--show-current"])).trim();

@@ -254,12 +254,18 @@ export class PhoneConnection implements HubPhone {
       case "_baya/read_file":
         return readSessionFile(this.session(params).record.cwd, stringParam(params, "path"));
       case "_baya/upload_begin": {
+        const stream = numberParam(params, "stream");
         const begun = await uploads.begin(this.key, this.session(params).record.cwd, {
           name: stringParam(params, "name"),
           size: numberParam(params, "size"),
           dir: optionalString(params, "dir"),
         });
-        await uploads.attach(this.key, begun.uploadId, this.id, numberParam(params, "stream"));
+        try {
+          await uploads.attach(this.key, begun.uploadId, this.id, stream);
+        } catch (error) {
+          await uploads.cancel(this.key, begun.uploadId).catch(() => {});
+          throw error;
+        }
         return begun;
       }
       case "_baya/upload_resume":
@@ -276,6 +282,9 @@ export class PhoneConnection implements HubPhone {
         return {};
       case "_baya/download_open": {
         const stream = numberParam(params, "stream");
+        if (this.downloads.has(stream)) {
+          throw RpcError.invalidParams("That download stream id is already in use.");
+        }
         const download = await openDownload(
           this.session(params).record.cwd,
           stringParam(params, "path"),
@@ -438,7 +447,7 @@ export class PhoneConnection implements HubPhone {
         loadSession: true,
         // Each session answers for its own agent in `_meta.baya.promptCapabilities`.
         promptCapabilities: { image: true, audio: false, embeddedContext: false },
-        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
+        sessionCapabilities: { list: {}, close: {}, delete: {} },
       },
       authMethods: [],
       _meta: {

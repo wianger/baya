@@ -9,9 +9,10 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:https";
 import { join } from "node:path";
+import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 
 const API = { host: "127.0.0.1", port: 47990 };
@@ -117,7 +118,7 @@ export async function sunshineState(): Promise<SunshineState> {
     });
     if (set.status === 200 && set.json?.["status"] === true) {
       ensureBayaHome();
-      writeFileSync(accountPath(), `${JSON.stringify(created, null, 2)}\n`, { mode: 0o600 });
+      writeFileAtomicSync(accountPath(), `${JSON.stringify(created, null, 2)}\n`, 0o600);
       account = created;
       return (await api("GET", "/api/pin", { account })).status === 200
         ? { ready: true }
@@ -133,7 +134,7 @@ export async function sunshineLogin(username: string, password: string): Promise
   const account = { username, password };
   if ((await api("GET", "/api/pin", { account })).status !== 200) return false;
   ensureBayaHome();
-  writeFileSync(accountPath(), `${JSON.stringify(account, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomicSync(accountPath(), `${JSON.stringify(account, null, 2)}\n`, 0o600);
   return true;
 }
 

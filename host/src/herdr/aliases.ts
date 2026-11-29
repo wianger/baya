@@ -3,8 +3,9 @@
  * before they moved into herdr: the phone keeps knowing them by the id it
  * always had. Kept in `~/.baya/pane-aliases.json` across restarts.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME } from "../config.ts";
 
 const path = () => join(BAYA_HOME, "pane-aliases.json");
@@ -30,8 +31,7 @@ export function setSessionForPane(paneId: string, sessionId: string | null): voi
   aliases ??= load();
   if (sessionId) aliases[paneId] = sessionId;
   else delete aliases[paneId];
-  mkdirSync(dirname(path()), { recursive: true, mode: 0o700 });
-  writeFileSync(path(), JSON.stringify(aliases), { mode: 0o600 });
+  writeFileAtomicSync(path(), JSON.stringify(aliases), 0o600);
 }
 
 /** What reopens [agent]'s conversation [sessionId] in its TUI, as arguments. */

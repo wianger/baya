@@ -91,12 +91,12 @@ describe("DeepSeek's context, from its status line", () => {
 
 describe("a photo for a pane agent", () => {
   it("is written where it belongs, whatever type the phone names", async () => {
+    const { BAYA_HOME } = await import("../src/config.ts");
     const { imageFile } = await import("../src/herdr/pane_session.ts");
-    const { tmpdir } = await import("node:os");
     const { dirname, join } = await import("node:path");
     const { readFileSync, statSync } = await import("node:fs");
     const file = imageFile(Buffer.from("png!").toString("base64"), "image/../../escape");
-    expect(dirname(file)).toBe(join(tmpdir(), "baya-images"));
+    expect(dirname(file)).toBe(join(BAYA_HOME, "tmp", "images"));
     expect(file.endsWith(".png")).toBe(true);
     expect(readFileSync(file, "utf8")).toBe("png!");
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);

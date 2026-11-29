@@ -42,6 +42,7 @@ import {
 import { controlCall, readControlInfo } from "./control/client.ts";
 import type { HostStatus, SessionStatus } from "./control/protocol.ts";
 import { ControlServer } from "./control/server.ts";
+import { herdr } from "./herdr/core.ts";
 import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/claude_hooks.ts";
 import { buildQRUri, displayQR } from "./pairing/qr.ts";
 import { getOrCreateEd25519Keypair, listPeers, removePeers } from "./pairing/storage.ts";
@@ -327,12 +328,15 @@ async function runForeground(): Promise<void> {
     // Its settings unwritable: its TUI asks, as before.
   }
   let control: ControlServer | null = null;
+  let stopTailnet: (() => void) | null = null;
   let stopping = false;
   const shutdown = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
+    stopTailnet?.();
     await control?.close();
     hub.stop();
+    herdr.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
@@ -341,7 +345,7 @@ async function runForeground(): Promise<void> {
   await hub.start();
   control = new ControlServer(hub, () => void shutdown());
   // Before the control socket answers, so status knows where phones connect.
-  await startTailnet(hub, control);
+  stopTailnet = await startTailnet(hub, control);
   const info = await control.start();
   out(`[baya] Host ${info.pid} online; state ${BAYA_HOME}`);
   if (control.direct && process.stdout.isTTY && (await listPeers()).length === 0) {
@@ -354,11 +358,11 @@ async function runForeground(): Promise<void> {
  * Opens this host to phones on the owner's Tailscale account: they connect
  * through `tailscale serve`, and pair by typing this computer's name.
  */
-async function startTailnet(hub: SessionHub, control: ControlServer): Promise<void> {
+async function startTailnet(hub: SessionHub, control: ControlServer): Promise<() => void> {
   const self = await tailnetSelf();
   if (!self) {
     out("[baya] Tailscale is not running; phones cannot reach this host. See: baya doctor");
-    return;
+    return () => {};
   }
   const label = hostLabel();
   const identity = await getOrCreateEd25519Keypair();
@@ -375,7 +379,7 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<vo
     await server.start(self);
   } catch (error) {
     out(`[baya] Tailscale endpoint unavailable: ${error instanceof Error ? error.message : error}`);
-    return;
+    return () => {};
   }
   control.tailnetName = self.name;
   control.direct = await directEndpoint(self, label);
@@ -385,9 +389,14 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<vo
       : `[baya] Phones need one route to reach this host: ${serveCommand(label)}`,
   );
   // Picks up a serve route added while running.
-  setInterval(async () => {
+  const routeCheck = setInterval(async () => {
     control.direct = await directEndpoint(self, label);
-  }, 30_000).unref();
+  }, 30_000);
+  routeCheck.unref();
+  return () => {
+    clearInterval(routeCheck);
+    server.close();
+  };
 }
 
 // ── sessions ────────────────────────────────────────────────────────────────
@@ -779,7 +788,7 @@ async function update(args: ParsedArgs): Promise<void> {
   out(ok(`Updated to ${release.version}`));
   if (await hostStatus()) {
     await stopHost();
-    printStatus(await startBackground());
+    await printStatus(await startBackground());
   }
 }
 

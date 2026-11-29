@@ -128,6 +128,7 @@ class CipherState {
   decrypt(ad: Uint8Array, ciphertext: Uint8Array): Buffer {
     if (!this.key) return Buffer.from(ciphertext);
     if (ciphertext.length < TAG_LEN) throw new NoiseError("Message too short.");
+    if (ciphertext.length > MAX_MESSAGE) throw new NoiseError("Message too large.");
     const body = ciphertext.subarray(0, ciphertext.length - TAG_LEN);
     const decipher = createDecipheriv("chacha20-poly1305", this.key, this.iv(), {
       authTagLength: TAG_LEN,
@@ -320,6 +321,9 @@ export interface DataFrame {
   bytes: Buffer;
 }
 
+/** Largest payload inside one Noise data frame: 65 535 - 16 tag - 13 header. */
+export const MAX_DATA_BYTES = MAX_MESSAGE - TAG_LEN - 13;
+
 /** Flag 2: a data frame, `[2][stream u32][offset u64][bytes]`, one Noise message. */
 export function sealData(
   cipher: CipherState,
@@ -327,6 +331,9 @@ export function sealData(
   offset: number,
   bytes: Uint8Array,
 ): Buffer {
+  if (bytes.length > MAX_DATA_BYTES) {
+    throw new NoiseError("Data frame exceeds Noise message limit.");
+  }
   const header = Buffer.alloc(13);
   header[0] = 2;
   header.writeUInt32BE(stream, 1);

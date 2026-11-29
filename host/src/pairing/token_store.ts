@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 
 export interface PendingPairToken {
@@ -21,8 +22,7 @@ export function issuePendingPairToken(ttlMs = 600_000): PendingPairToken {
     consumed_at: null,
   };
   ensureBayaHome();
-  mkdirSync(dirname(pendingPairPath()), { recursive: true, mode: 0o700 });
-  writeFileSync(pendingPairPath(), `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomicSync(pendingPairPath(), `${JSON.stringify(value, null, 2)}\n`, 0o600);
   return value;
 }
 
@@ -49,7 +49,7 @@ export function consumePendingPairToken(token: string): "ok" | "expired" | "cons
   if (pending.consumed_at !== null) return "consumed";
   if (Date.now() > pending.expires_at) return "expired";
   pending.consumed_at = Date.now();
-  writeFileSync(pendingPairPath(), `${JSON.stringify(pending, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomicSync(pendingPairPath(), `${JSON.stringify(pending, null, 2)}\n`, 0o600);
   return "ok";
 }
 

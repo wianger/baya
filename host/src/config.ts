@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { writeFileAtomicSync } from "./atomic_file.ts";
 
 export const BAYA_HOME = process.env["BAYA_HOME"]?.trim() || join(homedir(), ".baya");
 
@@ -99,7 +100,7 @@ export function loadConfig(): BayaConfig {
 
 export function saveConfig(config: BayaConfig): void {
   ensureBayaHome();
-  writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomicSync(configPath(), `${JSON.stringify(config, null, 2)}\n`, 0o600);
 }
 
 export function defaultAgentId(config: BayaConfig = loadConfig()): string | undefined {

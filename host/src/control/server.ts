@@ -1,8 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { Conversation, SessionHub } from "../acp/hub.ts";
+import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME } from "../config.ts";
 import { isPairedKey, listPeers, removePeers } from "../pairing/storage.ts";
 import { issuePendingPairToken } from "../pairing/token_store.ts";
@@ -70,16 +71,7 @@ export class ControlServer {
       pid: process.pid,
       started_at: Date.now(),
     };
-    const infoPath = controlInfoPath();
-    mkdirSync(dirname(infoPath), { recursive: true, mode: 0o700 });
-    const tmpPath = `${infoPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // Windows ignores POSIX chmod.
-    }
-    renameSync(tmpPath, infoPath);
+    writeFileAtomicSync(controlInfoPath(), `${JSON.stringify(info, null, 2)}\n`, 0o600);
     return info;
   }
 

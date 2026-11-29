@@ -246,6 +246,11 @@ function unzstd(bytes: Buffer): { text: string; rest: Buffer } {
 
 const reads = new Map<string, Read>();
 
+/** Releases the cached lines for [path] when its session is destroyed. */
+export function forgetRecord(path: string): void {
+  reads.delete(path);
+}
+
 /** Past this, a tool's output keeps its start and end only. */
 const KEEP = 20_000;
 

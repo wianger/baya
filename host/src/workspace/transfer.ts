@@ -135,6 +135,9 @@ async function freeName(dir: string, name: string): Promise<string> {
 const RESUME_WINDOW_MS = 30 * 60 * 1000;
 /** Progress (and room to send more) is reported every this many bytes. */
 const PROGRESS_EVERY = 512 * 1024;
+/** Cap concurrent open upload handles and queued in-memory write backlog. */
+const MAX_OPEN_UPLOADS = 16;
+const MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024;
 
 /**
  * Files sent from the phone as binary data frames, written to a hidden
@@ -155,6 +158,9 @@ export class Uploads {
       throw new TransferError("A file size is required.");
     if (size > MAX_TRANSFER_BYTES) {
       throw new TransferError(`Files over ${MAX_TRANSFER_BYTES / 1024 / 1024} MB can't be sent.`);
+    }
+    if (this.open.size >= MAX_OPEN_UPLOADS) {
+      throw new TransferError("Too many uploads in progress.");
     }
     const root = await realpath(cwd);
     let dir: string;
@@ -227,6 +233,11 @@ export class Uploads {
     if (upload.failed || offset !== upload.next) return;
     if (upload.next + bytes.length > upload.size) {
       upload.failed = "The file is larger than announced.";
+      progress(uploadId, upload.received, upload.failed);
+      return;
+    }
+    if (upload.next - upload.received + bytes.length > MAX_PENDING_WRITE_BYTES) {
+      upload.failed = "Upload arrived faster than the disk could write it.";
       progress(uploadId, upload.received, upload.failed);
       return;
     }

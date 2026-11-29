@@ -115,11 +115,22 @@ export function spawnPlan(
   };
 }
 
-export function terminateChild(child: ChildProcess | null): void {
-  if (!child || child.killed) return;
+export function terminateChild(child: ChildProcess | null, forceAfterMs = 3_000): void {
+  if (!child || child.killed || child.exitCode !== null) return;
   try {
     child.kill("SIGTERM");
   } catch {
-    // The process may already have exited.
+    return;
   }
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }, forceAfterMs);
+  timer.unref?.();
+  child.once("exit", () => clearTimeout(timer));
 }

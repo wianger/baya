@@ -9,6 +9,7 @@ import { getOrCreateEd25519Keypair } from "../pairing/storage.ts";
 import {
   type KeyPair,
   keyPairFromPrivate,
+  MAX_DATA_BYTES,
   MessageReader,
   NoiseError,
   Responder,
@@ -145,12 +146,18 @@ export class DirectServer {
       },
       close: (code, reason) => socket.close(code, reason),
       sendData: async (stream, offset, bytes, buffer = SEND_BUFFER) => {
-        // Let the socket drain rather than buffer a whole file.
-        while (socket.readyState === socket.OPEN && socket.bufferedAmount > buffer) {
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-        if (socket.readyState !== socket.OPEN) throw new Error("The phone disconnected.");
-        socket.send(sealData(session.send, stream, offset, bytes));
+        // Slice payloads larger than one Noise transport frame (e.g. a large
+        // herdr-core terminal burst) while honouring socket backpressure.
+        let sent = 0;
+        do {
+          while (socket.readyState === socket.OPEN && socket.bufferedAmount > buffer) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          if (socket.readyState !== socket.OPEN) throw new Error("The phone disconnected.");
+          const chunk = bytes.subarray(sent, sent + MAX_DATA_BYTES);
+          socket.send(sealData(session.send, stream, offset + sent, chunk));
+          sent += chunk.length;
+        } while (sent < bytes.length);
       },
     });
     // A phone that drops off the network without closing (sleep, lost

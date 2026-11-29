@@ -5,12 +5,21 @@
  * So the chat and the terminal are two views of one conversation.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  unwatchFile,
+  watchFile,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
+import { BAYA_HOME } from "../config.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
 import type { PaneAgent, PaneHost } from "./app.ts";
@@ -27,6 +36,7 @@ import {
 } from "./models.ts";
 import {
   agentFamily,
+  forgetRecord,
   idOf,
   lastSaid,
   locateRecord,
@@ -69,9 +79,30 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
   "image/heic": "heic",
 };
 
+const IMAGE_TTL_MS = 24 * 60 * 60 * 1000;
+
 export function imageFile(base64: string, mime: string): string {
-  const dir = join(tmpdir(), "baya-images");
-  mkdirSync(dir, { recursive: true });
+  const dir = join(BAYA_HOME, "tmp", "images");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Windows ignores POSIX modes.
+  }
+  // Prune stale temp images so disk usage stays bounded.
+  const cutoff = Date.now() - IMAGE_TTL_MS;
+  try {
+    for (const entry of readdirSync(dir)) {
+      const candidate = join(dir, entry);
+      try {
+        if (statSync(candidate).mtimeMs < cutoff) rmSync(candidate, { force: true });
+      } catch {
+        // Already removed.
+      }
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
   // The type is the phone's word: only a known one names the file.
   const ext = IMAGE_EXTENSIONS[mime] ?? "png";
   const file = join(dir, `${randomUUID()}.${ext}`);
@@ -320,8 +351,12 @@ export class PaneSession {
   // ── phone-facing ACP ────────────────────────────────────────────────────
 
   async attach(phone: PhoneLink, replay: boolean, _resume?: unknown): Promise<Json> {
-    this.attached.add(phone);
     this.locate();
+    // Flush any unread updates to already-attached phones before adding this
+    // phone so populating `this.shown` for a replay never hides new messages
+    // from existing watchers.
+    if (this.attached.size > 0) this.read();
+    this.attached.add(phone);
     if (replay) {
       const { updates } = this.load();
       for (const update of updates.slice(-REPLAY)) this.send(phone, update);
@@ -562,6 +597,8 @@ export class PaneSession {
 
   destroy(): void {
     this.stop();
+    if (this.recordPath) forgetRecord(this.recordPath);
+    this.shown.clear();
   }
 
   // ── the record ──────────────────────────────────────────────────────────
