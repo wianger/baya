@@ -361,20 +361,17 @@ export class PaneSession {
     }
     await this.app.prompt(this.pane.paneId, typedPrompt(text));
     // A photo or file named in it is read in by the TUI (a path becomes
-    // `[Image #3]`), and an Enter that comes meanwhile is lost: Enter again
-    // once it has. On an empty prompt, as when the first one went, it does
-    // nothing.
+    // `[Image #3]`), and an Enter that comes meanwhile is lost. Until its
+    // turn starts, Enter again a few times: reading a photo takes a while,
+    // and on an empty prompt (the first one went) Enter does nothing.
     if (blocks.some((b) => b["type"] === "image" || b["type"] === "resource_link")) {
       const paneId = this.pane.paneId;
-      setTimeout(() => void this.app.sendKeys(paneId, ["enter"]).catch(() => {}), 1200).unref();
-    }
-    // A photo or file named in it is read in by the TUI (a path becomes
-    // `[Image #3]`), and an Enter that comes meanwhile is lost: Enter again
-    // once it has. On an empty prompt, as when the first one went, it does
-    // nothing.
-    if (blocks.some((b) => b["type"] === "image" || b["type"] === "resource_link")) {
-      const paneId = this.pane.paneId;
-      setTimeout(() => void this.app.sendKeys(paneId, ["enter"]).catch(() => {}), 1200).unref();
+      for (const after of [1200, 2500, 4000]) {
+        setTimeout(() => {
+          if (this.working || this.blocked || this.pane.paneId !== paneId) return;
+          void this.app.sendKeys(paneId, ["enter"]).catch(() => {});
+        }, after).unref();
+      }
     }
     this.watch();
     this.startTurn();
