@@ -197,6 +197,37 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
+  /// Ends [terminal]; closing the one in view shows a neighbour, or leaves.
+  Future<void> _close(HerdrTerminal terminal) async {
+    unawaited(HapticFeedback.lightImpact());
+    final index = _siblings.indexWhere((t) => t.address == terminal.address);
+    try {
+      await widget.repository.end(terminal.address);
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+      return;
+    }
+    if (!mounted) return;
+    if (terminal.address != widget.terminal.address) {
+      setState(() {
+        _siblings = [
+          for (final t in _siblings)
+            if (t.address != terminal.address) t,
+        ];
+      });
+      return;
+    }
+    final rest = [
+      for (final t in _siblings)
+        if (t.address != terminal.address) t,
+    ];
+    if (rest.isEmpty) {
+      Navigator.of(context).pop();
+    } else {
+      _switchTo(rest[index.clamp(0, rest.length - 1)]);
+    }
+  }
+
   void _scrolled() {
     final back = _ghostty.scrolledBack > 0;
     if (back != _scrolledBack && mounted) setState(() => _scrolledBack = back);
@@ -517,11 +548,12 @@ class _TerminalPageState extends State<TerminalPage>
         child: Column(
           children: [
             _Notice(online: widget.online, ended: _ended, error: _error),
-            if (_siblings.length > 1)
+            if (_siblings.isNotEmpty)
               _Tabs(
                 terminals: _siblings,
                 current: widget.terminal.address,
                 onPick: _switchTo,
+                onClose: _close,
               ),
             Expanded(
               child: Stack(
@@ -755,15 +787,16 @@ class _Tabs extends StatelessWidget {
     required this.terminals,
     required this.current,
     required this.onPick,
+    required this.onClose,
   });
 
   final List<HerdrTerminal> terminals;
   final String current;
   final ValueChanged<HerdrTerminal> onPick;
+  final ValueChanged<HerdrTerminal> onClose;
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
     return SizedBox(
       height: 44,
       child: ListView(
@@ -774,40 +807,91 @@ class _Tabs extends StatelessWidget {
           for (final terminal in terminals)
             Padding(
               padding: const EdgeInsets.only(right: 6),
-              child: ChoiceChip(
-                key: ValueKey('terminal-tab-${terminal.address}'),
+              child: _Tab(
+                terminal: terminal,
                 selected: terminal.address == current,
-                showCheckmark: false,
-                // The one shown: a tint and a ring, its words still read.
-                selectedColor: colors.accent.withValues(alpha: .14),
-                backgroundColor: colors.inputFill,
-                side: BorderSide(
-                  color: terminal.address == current
-                      ? colors.accent.withValues(alpha: .6)
-                      : colors.border,
-                ),
-                avatar: Icon(
-                  // An agent says what it is doing; a shell doesn't.
-                  terminal.status?.app != null
-                      ? LucideIcons.bot
-                      : LucideIcons.squareTerminal,
-                  size: 14,
-                  color: colors.muted2,
-                ),
-                label: Text(
-                  terminal.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                labelStyle: context.typo.sansBody.copyWith(
-                  fontSize: BayaType.footnote,
-                  color: colors.text,
-                ),
-                shape: const StadiumBorder(),
-                onSelected: (_) => onPick(terminal),
+                onPick: () => onPick(terminal),
+                onClose: () => onClose(terminal),
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// One terminal: what it is, its name, and a way to close it, centred.
+class _Tab extends StatelessWidget {
+  const _Tab({
+    required this.terminal,
+    required this.selected,
+    required this.onPick,
+    required this.onClose,
+  });
+
+  final HerdrTerminal terminal;
+  final bool selected;
+  final VoidCallback onPick;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Material(
+      key: ValueKey('terminal-tab-${terminal.address}'),
+      // The one shown: a tint and a ring, its words still read.
+      color: selected ? colors.accent.withValues(alpha: .14) : colors.inputFill,
+      shape: StadiumBorder(
+        side: BorderSide(
+          color: selected ? colors.accent.withValues(alpha: .6) : colors.border,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onPick,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                // An agent says what it is doing; a shell doesn't.
+                terminal.status?.app != null
+                    ? LucideIcons.bot
+                    : LucideIcons.squareTerminal,
+                size: 14,
+                color: colors.muted2,
+              ),
+              const SizedBox(width: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 160),
+                child: Text(
+                  terminal.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.footnote,
+                    color: colors.text,
+                    height: 1,
+                  ),
+                ),
+              ),
+              InkResponse(
+                key: ValueKey('terminal-tab-close-${terminal.address}'),
+                onTap: onClose,
+                radius: 14,
+                child: Semantics(
+                  button: true,
+                  label: context.l10n.closeTerminal(terminal.label),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 6, 8, 6),
+                    child: Icon(LucideIcons.x, size: 13, color: colors.muted2),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

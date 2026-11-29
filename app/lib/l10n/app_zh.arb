@@ -484,5 +484,6 @@
   "sendNow": "立即发送",
   "newTerminalHere": "新终端",
   "activeSessions": "进行中的会话",
-  "noActiveSessions": "没有正在运行或待查看的会话。"
+  "noActiveSessions": "没有正在运行或待查看的会话。",
+  "closeTerminal": "关闭终端 {name}"
 }

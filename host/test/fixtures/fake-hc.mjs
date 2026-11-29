@@ -19,8 +19,14 @@ const t1 = {
   status: { state: "blocked", app: "claude" },
 };
 const sent = [];
+const methods = [];
 function call({ id, method, params }) {
+  methods.push(method);
   switch (method) {
+    case "calls":
+      return reply(id, { methods });
+    case "terminal.rm":
+      return reply(id, {});
     case "terminal.list":
       return reply(id, { terminals: [t1] });
     case "terminal.get":

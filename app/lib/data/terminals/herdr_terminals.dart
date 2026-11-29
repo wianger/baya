@@ -404,6 +404,10 @@ class TerminalsRepository {
     });
     return result['text'] as String? ?? '';
   }
+
+  /// Ends [address]'s program and removes the terminal.
+  Future<void> end(String address) =>
+      _link.call('_baya/terminal_close', {'terminal': address});
 }
 
 String? _text(Object? value) =>
