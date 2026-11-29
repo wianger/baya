@@ -456,7 +456,7 @@ class _AssistantBubbleState extends State<AssistantBubble> {
     // While streaming, skip SelectionArea so rapid chunks don't rebuild the
     // selection tree every frame; once settled, holding selects with a toolbar
     // to ask about, copy or read aloud.
-    final content = AgentMarkdown(message.text);
+    final content = AgentMarkdown(message.text, streaming: widget.streaming);
     return BayaReveal(
       offset: 9,
       child: SizedBox(

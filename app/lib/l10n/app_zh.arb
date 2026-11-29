@@ -506,5 +506,7 @@
   "pauseVideo": "暂停",
   "poorConnection": "网络连接较弱",
   "hideToolbar": "收起工具栏",
-  "showToolbar": "展开工具栏"
+  "showToolbar": "展开工具栏",
+  "wrapLines": "自动换行",
+  "unwrapLines": "横向滚动"
 }

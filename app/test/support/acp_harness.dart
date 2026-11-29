@@ -175,7 +175,21 @@ class FakeHost {
         }
         return {
           'protocolVersion': 1,
-          'agentInfo': {'name': 'baya', 'version': '3.0.0'},
+          'agentInfo': {'name': 'baya', 'title': 'Baya', 'version': '4.56.2'},
+          'agentCapabilities': {
+            'loadSession': true,
+            'promptCapabilities': {
+              'image': true,
+              'audio': false,
+              'embeddedContext': false,
+            },
+            'sessionCapabilities': {
+              'list': const <String, Object>{},
+              'close': const <String, Object>{},
+              'delete': const <String, Object>{},
+            },
+          },
+          'authMethods': const <Object>[],
           '_meta': {
             'baya': {
               'hostname': hostname,

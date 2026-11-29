@@ -96,4 +96,27 @@ void main() {
     );
     expect(find.text('3'), findsOneWidget);
   });
+
+  testWidgets('CodeBlock toggles between horizontal scroll and wrapped lines', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildDarkTheme(),
+        home: const Scaffold(
+          body: CodeBlock(
+            code: 'final veryLongIdentifier = 1234567890;',
+            language: 'dart',
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(SingleChildScrollView), findsOneWidget);
+    await tester.tap(find.byKey(const Key('code-wrap-toggle')));
+    await tester.pump();
+    expect(find.byType(SingleChildScrollView), findsNothing);
+    await tester.tap(find.byKey(const Key('code-wrap-toggle')));
+    await tester.pump();
+    expect(find.byType(SingleChildScrollView), findsOneWidget);
+  });
 }

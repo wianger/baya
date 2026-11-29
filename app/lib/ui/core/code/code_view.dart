@@ -46,6 +46,7 @@ class CodeBlock extends StatefulWidget {
 
 class _CodeBlockState extends State<CodeBlock> {
   bool _unfolded = false;
+  bool _wrap = false;
 
   @override
   Widget build(BuildContext context) {
@@ -61,6 +62,12 @@ class _CodeBlockState extends State<CodeBlock> {
     final label =
         widget.title ??
         (widget.language?.isNotEmpty == true ? widget.language! : null);
+    final bodyPadding = EdgeInsets.fromLTRB(
+      widget.lineNumbers && !_wrap ? 8 : 12,
+      widget.header ? 2 : 10,
+      14,
+      folded ? 4 : 12,
+    );
     return Container(
       width: double.infinity,
       decoration: widget.bare
@@ -91,6 +98,17 @@ class _CodeBlockState extends State<CodeBlock> {
                       ),
                     ),
                   ),
+                  IconButton(
+                    key: const Key('code-wrap-toggle'),
+                    tooltip: _wrap
+                        ? context.l10n.unwrapLines
+                        : context.l10n.wrapLines,
+                    onPressed: () => setState(() => _wrap = !_wrap),
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 16,
+                    color: _wrap ? colors.accent : colors.muted,
+                    icon: const Icon(LucideIcons.wrapText),
+                  ),
                   BayaCopyButton(
                     key: const Key('code-copy'),
                     text: widget.code,
@@ -98,43 +116,48 @@ class _CodeBlockState extends State<CodeBlock> {
                 ],
               ),
             ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: EdgeInsets.fromLTRB(
-              widget.lineNumbers ? 8 : 12,
-              widget.header ? 2 : 10,
-              14,
-              folded ? 4 : 12,
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (widget.lineNumbers)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 12),
-                    child: Text(
-                      [
-                        for (
-                          var i = 0;
-                          i < '\n'.allMatches(shown).length + 1;
-                          i++
-                        )
-                          '${widget.firstLine + i}',
-                      ].join('\n'),
-                      textAlign: TextAlign.right,
-                      style: style.copyWith(
-                        color: colors.muted.withValues(alpha: .7),
+          if (_wrap)
+            Padding(
+              padding: bodyPadding,
+              child: HighlightedCode(
+                code: shown,
+                language: widget.language,
+                style: style,
+              ),
+            )
+          else
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: bodyPadding,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (widget.lineNumbers)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: Text(
+                        [
+                          for (
+                            var i = 0;
+                            i < '\n'.allMatches(shown).length + 1;
+                            i++
+                          )
+                            '${widget.firstLine + i}',
+                        ].join('\n'),
+                        textAlign: TextAlign.right,
+                        style: style.copyWith(
+                          color: colors.muted.withValues(alpha: .7),
+                        ),
                       ),
                     ),
+                  HighlightedCode(
+                    code: shown,
+                    language: widget.language,
+                    style: style,
                   ),
-                HighlightedCode(
-                  code: shown,
-                  language: widget.language,
-                  style: style,
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
           if (folded)
             InkWell(
               onTap: () => setState(() => _unfolded = true),

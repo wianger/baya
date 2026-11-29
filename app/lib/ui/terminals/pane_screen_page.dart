@@ -81,6 +81,9 @@ class _PaneScreenPageState extends State<PaneScreenPage>
   double? _pinchFrom;
   Timer? _poll;
   String _last = '';
+  List<String> _lastLines = const [];
+  int _lastCols = 0;
+  int _idlePolls = 0;
   String? _error;
   bool _busy = false;
 
@@ -89,10 +92,19 @@ class _PaneScreenPageState extends State<PaneScreenPage>
     super.initState();
     followKeyboard();
     unawaited(_refresh());
-    _poll = Timer.periodic(
-      const Duration(milliseconds: 700),
-      (_) => unawaited(_refresh()),
-    );
+  }
+
+  void _schedulePoll([Duration? override]) {
+    _poll?.cancel();
+    if (!mounted) return;
+    final delay =
+        override ??
+        switch (_idlePolls) {
+          <= 1 => const Duration(milliseconds: 400),
+          <= 4 => const Duration(milliseconds: 700),
+          _ => const Duration(milliseconds: 1200),
+        };
+    _poll = Timer(delay, () => unawaited(_refresh()));
   }
 
   @override
@@ -123,21 +135,47 @@ class _PaneScreenPageState extends State<PaneScreenPage>
         'sessionId': widget.sessionId,
       });
       final text = result['text'] as String? ?? '';
-      if (!mounted || text == _last) return;
+      if (!mounted) return;
+      if (text == _last) {
+        _idlePolls++;
+        return;
+      }
+      _idlePolls = 0;
       _last = text;
       final lines = text.replaceAll('\r\n', '\n').split('\n');
       final cols = math.max(20, lines.map(_cells).fold(0, math.max));
-      _screen
-        ..reset()
-        ..resize(cols, math.max(1, lines.length), 8, 16)
-        ..write(
-          Uint8List.fromList(utf8.encode('\x1b[H\x1b[2J${lines.join('\r\n')}')),
-        );
+      if (_lastLines.isNotEmpty &&
+          cols == _lastCols &&
+          lines.length == _lastLines.length) {
+        // Incremental row update: only rewrite lines that actually changed so
+        // Ghostty keeps its dirty-row Picture cache hot for unchanged rows.
+        final patch = StringBuffer();
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i] != _lastLines[i]) {
+            patch.write('\x1b[${i + 1};1H\x1b[2K\x1b[0m${lines[i]}');
+          }
+        }
+        if (patch.isNotEmpty) {
+          _screen.write(Uint8List.fromList(utf8.encode(patch.toString())));
+        }
+      } else {
+        _screen
+          ..reset()
+          ..resize(cols, math.max(1, lines.length), 8, 16)
+          ..write(
+            Uint8List.fromList(
+              utf8.encode('\x1b[H\x1b[2J${lines.join('\r\n')}'),
+            ),
+          );
+      }
+      _lastLines = lines;
+      _lastCols = cols;
       setState(() => _error = null);
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {
       _busy = false;
+      _schedulePoll();
     }
   }
 
@@ -156,9 +194,8 @@ class _PaneScreenPageState extends State<PaneScreenPage>
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     }
-    unawaited(
-      Future<void>.delayed(const Duration(milliseconds: 150), _refresh),
-    );
+    _idlePolls = 0;
+    _schedulePoll(const Duration(milliseconds: 150));
   }
 
   double get _spread {

@@ -8,6 +8,7 @@
 /// so Nerd Font icons and wide characters line up as on the computer.
 library;
 
+import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -70,16 +71,37 @@ class GhosttyController extends ChangeNotifier {
   final vt.Terminal terminal = vt.Terminal(cols: 80, rows: 24);
   final stats = TerminalStats();
   bool _scheduled = false;
+  Timer? _syncWatchdog;
 
   int get cols => _cols;
   int get rows => _rows;
   int _cols = 80;
   int _rows = 24;
 
+  /// Native terminal modes read directly from libghostty-vt's C state.
+  bool get altScreen => terminal.activeScreen == vt.TerminalScreen.alternate;
+  bool get bracketedPaste =>
+      terminal.modeGet(const vt.TerminalMode.bracketedPaste());
+  bool get cursorKeys => terminal.modeGet(const vt.TerminalMode.cursorKeys());
+  bool get mouseTracking => terminal.isMouseTracking;
+  bool get sgrMouse => terminal.modeGet(const vt.TerminalMode.sgrMouse());
+  bool get syncOutput => terminal.modeGet(const vt.TerminalMode.syncOutput());
+
   void write(Uint8List bytes) {
     final watch = Stopwatch()..start();
     terminal.write(bytes);
     stats.wrote(bytes.length, watch.elapsed);
+    // Honor DEC 2026 synchronized output: defer painting until the program
+    // finishes its atomic frame (with a 120 ms safety cap).
+    if (syncOutput) {
+      _syncWatchdog ??= Timer(const Duration(milliseconds: 120), () {
+        _syncWatchdog = null;
+        _repaint();
+      });
+      return;
+    }
+    _syncWatchdog?.cancel();
+    _syncWatchdog = null;
     _repaint();
   }
 
@@ -116,6 +138,8 @@ class GhosttyController extends ChangeNotifier {
 
   /// A fresh screen: the computer paints it again after a reconnect.
   void reset() {
+    _syncWatchdog?.cancel();
+    _syncWatchdog = null;
     terminal.reset();
     _back = 0;
     _repaint();
@@ -183,6 +207,8 @@ class GhosttyController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _syncWatchdog?.cancel();
+    _syncWatchdog = null;
     _clearRowPictures();
     terminal.dispose();
     stats.dispose();

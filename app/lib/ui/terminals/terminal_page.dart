@@ -106,10 +106,6 @@ class _TerminalPageState extends State<TerminalPage>
   bool _ctrl = false;
   bool _alt = false;
 
-  /// What the program asked of the screen, read from its bytes: what a
-  /// drag means, how keys and pastes are sent.
-  final _modes = ScreenModes();
-
   @override
   void initState() {
     super.initState();
@@ -276,14 +272,8 @@ class _TerminalPageState extends State<TerminalPage>
         return;
       }
       _stream = stream;
-      _bytes = stream.bytes.listen((bytes) {
-        _modes.feed(bytes);
-        _ghostty.write(bytes);
-      });
-      _resets = stream.resets.listen((_) {
-        _modes.reset();
-        _ghostty.reset();
-      });
+      _bytes = stream.bytes.listen(_ghostty.write);
+      _resets = stream.resets.listen((_) => _ghostty.reset());
       _sizes = stream.sizes.listen(_sized);
       unawaited(
         stream.ended.then((reason) {
@@ -332,7 +322,7 @@ class _TerminalPageState extends State<TerminalPage>
     unawaited(HapticFeedback.selectionClick());
     final alt = _alt;
     if (_ctrl || _alt) setState(() => _ctrl = _alt = false);
-    _stream?.input(key.sequence(alt: alt, application: _modes.cursorKeys));
+    _stream?.input(key.sequence(alt: alt, application: _ghostty.cursorKeys));
     _toBottom();
   }
 
@@ -347,7 +337,13 @@ class _TerminalPageState extends State<TerminalPage>
     final text = _line.text;
     unawaited(HapticFeedback.lightImpact());
     if (text.isNotEmpty) {
-      _stream?.input(_modes.bracketedPaste ? '\x1b[200~$text\x1b[201~' : text);
+      if (_ghostty.bracketedPaste) {
+        // Strip bracketed-paste end markers so pasted text cannot inject keys.
+        final safe = text.replaceAll('\x1b[201~', '');
+        _stream?.input('\x1b[200~$safe\x1b[201~');
+      } else {
+        _stream?.input(text);
+      }
     }
     _stream?.input('\r');
     _line.clear();
@@ -471,7 +467,7 @@ class _TerminalPageState extends State<TerminalPage>
   /// [turns] of the wheel, up when positive: to a full-screen program, or
   /// this view's scrollback on the main screen.
   void _turn(int turns) {
-    if (!_modes.alt) {
+    if (!_ghostty.altScreen) {
       _ghostty.scroll(-turns);
       return;
     }
@@ -480,9 +476,9 @@ class _TerminalPageState extends State<TerminalPage>
     final x = _ghostty.cols ~/ 2 + 1;
     final y = _ghostty.rows ~/ 2 + 1;
     final button = up ? 64 : 65;
-    final one = !_modes.mouse
+    final one = !_ghostty.mouseTracking
         ? (up ? '\x1b[A' : '\x1b[B')
-        : _modes.sgr
+        : _ghostty.sgrMouse
         ? '\x1b[<$button;$x;${y}M'
         : '\x1b[M${String.fromCharCodes([32 + button, 32 + x, 32 + y])}';
     _stream?.input(one * turns.abs());

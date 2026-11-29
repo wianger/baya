@@ -135,10 +135,37 @@ void main() {
     expect(separateTables(code), code);
   });
 
-  test('Chinese and Latin get a quarter-em apart, code is left alone', () {
-    expect(spaceCjk('用Flutter写3个页面'), '用 Flutter 写 3 个页面');
-    expect(spaceCjk('运行 `npm test`和`a中b`'), '运行 `npm test`和`a中b`');
-    expect(spaceCjk('```\n中a\n```'), '```\n中a\n```');
-    expect(spaceCjk('only latin'), 'only latin');
+  test(
+    'Chinese and Latin get a quarter-em apart, code and URLs stay intact',
+    () {
+      expect(spaceCjk('用Flutter写3个页面'), '用 Flutter 写 3 个页面');
+      expect(spaceCjk('运行 `npm test`和`a中b`'), '运行 `npm test`和`a中b`');
+      expect(spaceCjk('```\n中a\n```'), '```\n中a\n```');
+      expect(
+        spaceCjk('查看 [文档](https://example.com/中文a1) 详情'),
+        '查看 [文档](https://example.com/中文a1) 详情',
+      );
+      expect(spaceCjk('only latin'), 'only latin');
+    },
+  );
+
+  test('remendStreamingMarkdown closes trailing unclosed tokens cleanly', () {
+    expect(remendStreamingMarkdown('Hello **world'), 'Hello **world**');
+    expect(remendStreamingMarkdown('Run `git status'), 'Run `git status`');
+    expect(remendStreamingMarkdown('Old ~~text'), 'Old ~~text~~');
+    expect(
+      remendStreamingMarkdown('See [docs](https://ex.io/a'),
+      'See [docs](https://ex.io/a)',
+    );
+    expect(
+      remendStreamingMarkdown('```dart\nfinal x = 1;'),
+      '```dart\nfinal x = 1;\n```',
+    );
+    // Bullet lists and already-balanced text are left untouched.
+    expect(
+      remendStreamingMarkdown('* item one\n* item two'),
+      '* item one\n* item two',
+    );
+    expect(remendStreamingMarkdown('**done** and `ok`'), '**done** and `ok`');
   });
 }

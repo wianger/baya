@@ -19,6 +19,7 @@ class AgentMarkdown extends StatelessWidget {
     this.data, {
     super.key,
     this.selectable = false,
+    this.streaming = false,
     this.fontSize = 16,
     this.color,
   });
@@ -32,6 +33,10 @@ class AgentMarkdown extends StatelessWidget {
   /// Wrap in a [SelectionArea] so prose/code can be selected + copied. Off for
   /// the streaming bubble (content changes every frame).
   final bool selectable;
+
+  /// True while tokens are still arriving: closes unclosed trailing inline and
+  /// fenced markers so partial syntax never flashes raw punctuation.
+  final bool streaming;
 
   @override
   Widget build(BuildContext context) {
@@ -92,8 +97,9 @@ class AgentMarkdown extends StatelessWidget {
         color: colors.muted2,
       ),
     );
+    final prepared = streaming ? remendStreamingMarkdown(data) : data;
     final markdown = GptMarkdown(
-      spaceCjk(separateTables(linkLocalhost(data))),
+      spaceCjk(separateTables(linkLocalhost(prepared))),
       style: base,
       onLinkTap: (url, _) => _openLink(context, url),
       // A chip that takes its own room in the line, so the words around
@@ -473,6 +479,95 @@ String spaceCjk(String markdown) {
     if (i < lines.length - 1) out.write('\n');
   }
   return out.toString();
+}
+
+final _fenceOpen = RegExp(r'^\s*(`{3,}|~{3,})');
+
+/// Closes unclosed trailing Markdown delimiters during live streaming so
+/// partial bold, italic, strikethrough, inline code, links, or fenced blocks
+/// render cleanly instead of flashing raw markers.
+String remendStreamingMarkdown(String markdown) {
+  if (markdown.isEmpty) return markdown;
+  final lines = markdown.split('\n');
+  String? openFence;
+  var lastBlockBreak = 0;
+  var offset = 0;
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    final m = _fenceOpen.firstMatch(line);
+    if (m != null) {
+      final token = m.group(1)!;
+      if (openFence == null) {
+        openFence = token;
+      } else if (token[0] == openFence[0] &&
+          token.length >= openFence.length &&
+          line.trim().length == token.length) {
+        openFence = null;
+        lastBlockBreak = offset + line.length + 1;
+      }
+    } else if (openFence == null && line.trim().isEmpty) {
+      lastBlockBreak = offset + line.length + 1;
+    }
+    offset += line.length + 1;
+  }
+
+  if (openFence != null) {
+    final suffix = markdown.endsWith('\n') ? openFence : '\n$openFence';
+    return '$markdown$suffix';
+  }
+
+  final tailStart = lastBlockBreak.clamp(0, markdown.length);
+  final tail = markdown.substring(tailStart);
+  if (tail.isEmpty) return markdown;
+
+  // Scan the trailing paragraph for unclosed inline tokens.
+  var inCode = false;
+  var bold = false;
+  var strike = false;
+  var italic = false;
+  for (var i = 0; i < tail.length; i++) {
+    final ch = tail[i];
+    if (ch == r'\' && i + 1 < tail.length) {
+      i++;
+      continue;
+    }
+    if (ch == '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    if (ch == '*' && i + 1 < tail.length && tail[i + 1] == '*') {
+      bold = !bold;
+      i++;
+      continue;
+    }
+    if (ch == '~' && i + 1 < tail.length && tail[i + 1] == '~') {
+      strike = !strike;
+      i++;
+      continue;
+    }
+    if (ch == '*') {
+      // Ignore unordered list markers (`* item`) at line start.
+      final atLineStart = i == 0 || tail[i - 1] == '\n';
+      final followedBySpace = i + 1 < tail.length && tail[i + 1] == ' ';
+      if (atLineStart && followedBySpace) continue;
+      italic = !italic;
+    }
+  }
+
+  final buf = StringBuffer(markdown);
+  if (inCode) {
+    buf.write('`');
+  } else {
+    // Incomplete trailing markdown link: `[label](https://...`
+    if (RegExp(r'\[[^\]\n]+\]\([^\s)\n]*$').hasMatch(tail)) {
+      buf.write(')');
+    }
+    if (italic) buf.write('*');
+    if (strike) buf.write('~~');
+    if (bold) buf.write('**');
+  }
+  return buf.toString();
 }
 
 /// A table wider than the screen scrolls sideways; its edge fades while

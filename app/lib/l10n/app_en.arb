@@ -1009,5 +1009,7 @@
   "pauseVideo": "Pause",
   "poorConnection": "Poor connection",
   "hideToolbar": "Hide toolbar",
-  "showToolbar": "Show toolbar"
+  "showToolbar": "Show toolbar",
+  "wrapLines": "Wrap lines",
+  "unwrapLines": "Scroll sideways"
 }
