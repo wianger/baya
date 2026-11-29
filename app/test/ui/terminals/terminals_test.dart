@@ -353,6 +353,42 @@ void main() {
     expect(link.attaches.last['terminal'], 't2');
   });
 
+  testWidgets("a phone's shell takes the phone's size, a window's its own", (
+    tester,
+  ) async {
+    final link = _Link()
+      ..terminals = [
+        {..._t('t1'), 'cwd': '/w'},
+        {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
+      ];
+    for (final t in link.terminals) {
+      (t['foreground'] as Map)['cwd'] = t['cwd'];
+    }
+    await tester.pumpWidget(
+      _app(
+        TerminalPage(
+          repository: TerminalsRepository(link),
+          terminal: HerdrTerminal.fromJson(link.terminals[0]),
+          fixed: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
+    await tester.pumpAndSettle();
+    // No herdr-app window shows t2: not watched at 200×120, sized here.
+    expect(link.attaches.last['terminal'], 't2');
+    expect(link.attaches.last['observe'], isNot(true));
+    expect(link.attaches.last['cols'], isA<int>());
+    expect(
+      HerdrTerminal.fromJson({
+        ..._t('t3'),
+        'labels': {'herdr.space': 's1'},
+      }).shownOnComputer,
+      isTrue,
+    );
+  });
+
   testWidgets(
     'a tab closes its terminal; closing the one shown shows the next',
     (tester) async {

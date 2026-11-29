@@ -235,7 +235,9 @@ class _PaneScreenPageState extends State<PaneScreenPage>
             onFontSize: prefs == null
                 ? null
                 : (size) => unawaited(prefs.setTerminalFontSize(size)),
-            fixed: true,
+            // No window shows it there: it takes the phone's size, not
+            // 200×120 drawn too small to read.
+            fixed: terminal.shownOnComputer,
           ),
         ),
       );
