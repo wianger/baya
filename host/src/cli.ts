@@ -251,14 +251,36 @@ async function startBackground(): Promise<HostStatus> {
   throw new Error("Baya did not start. See the log: baya logs");
 }
 
+/**
+ * Stops the running host and waits for its process to be gone, not just its
+ * control socket: until then it still holds the phones' port, and a host
+ * started meanwhile finds it taken (phones then can't reach it). A busy
+ * host that answers status slowly is still stopped.
+ */
 async function stopHost(): Promise<boolean> {
-  if (!(await hostStatus())) return false;
-  await controlCall("stop");
-  for (let attempt = 0; attempt < 50; attempt++) {
+  const info = readControlInfo();
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!info || !alive(info.pid)) return false;
+  // Asked to stop: the process behind that pid is Baya's (a stale file's
+  // pid may be another program's now, left alone).
+  const asked = await controlCall("stop", undefined, 5_000).then(
+    () => true,
+    () => false,
+  );
+  if (!asked) return false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (!alive(info.pid)) return true;
     await new Promise((done) => setTimeout(done, 100));
-    if (!(await hostStatus(500))) return true;
   }
-  throw new Error("Baya did not stop in time.");
+  process.kill(info.pid, "SIGKILL");
+  return true;
 }
 
 /** `baya`: the one command a new user needs. */
