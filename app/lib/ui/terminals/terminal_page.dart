@@ -876,16 +876,19 @@ class _Tab extends StatelessWidget {
                   ),
                 ),
               ),
+              const SizedBox(width: 6),
+              // Its close: plain to see, set apart from the name.
+              Container(width: 1, height: 16, color: colors.border),
               InkResponse(
                 key: ValueKey('terminal-tab-close-${terminal.address}'),
                 onTap: onClose,
-                radius: 14,
+                radius: 18,
                 child: Semantics(
                   button: true,
                   label: context.l10n.closeTerminal(terminal.label),
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 6, 8, 6),
-                    child: Icon(LucideIcons.x, size: 13, color: colors.muted2),
+                    padding: const EdgeInsets.fromLTRB(6, 4, 10, 4),
+                    child: Icon(LucideIcons.x, size: 16, color: colors.text),
                   ),
                 ),
               ),
