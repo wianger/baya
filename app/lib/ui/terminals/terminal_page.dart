@@ -188,7 +188,9 @@ class _TerminalPageState extends State<TerminalPage>
             online: widget.online,
             fontSize: _fontSize,
             onFontSize: widget.onFontSize,
-            fixed: widget.fixed,
+            // A window's terminal keeps the window's size; a phone's shell
+            // takes the phone's.
+            fixed: widget.fixed && terminal.shownOnComputer,
           ),
           transitionsBuilder: (_, animation, _, child) =>
               FadeTransition(opacity: animation, child: child),

@@ -151,6 +151,10 @@ class HerdrTerminal {
   /// hc's labels; Baya marks a session's own terminal `baya.session`.
   final Map<String, String> labels;
 
+  /// Shown in a herdr-app window on the computer, which sets its size; a
+  /// shell the phone opened elsewhere is the phone's, at the phone's size.
+  bool get shownOnComputer => labels['herdr.space'] != null;
+
   /// Its program asks for the user: a permission, a question, a sign-in.
   bool get needsYou => live && (status?.blocked ?? false);
 
