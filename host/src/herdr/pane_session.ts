@@ -5,7 +5,7 @@
  * So the chat and the terminal are two views of one conversation.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
@@ -100,7 +100,12 @@ export class PaneSession {
   private recordPath: string | null = null;
   private sent = 0;
   private recordTitle: string | null = null;
-  private updatedAt = Date.now();
+  /**
+   * When the agent last did something: its record's last write, or a turn
+   * seen to start or end here. Not when Baya started: a restarted host
+   * would make every conversation look new (unread) on phones.
+   */
+  private updatedAt = 0;
   /**
    * Prompts typed in that its record doesn't show yet (queued in its TUI),
    * with how many updates the record held then: only what comes after
@@ -179,8 +184,8 @@ export class PaneSession {
       title: this.title,
       titleSource: "agent",
       agentSessionId: this.agentSessionId,
-      createdAt: this.updatedAt,
-      updatedAt: this.updatedAt,
+      createdAt: this.updatedAt || this.since,
+      updatedAt: this.updatedAt || this.since,
     };
   }
 
@@ -201,7 +206,8 @@ export class PaneSession {
       sessionId: this.id,
       cwd: this.pane.cwd,
       title: this.title,
-      updatedAt: new Date(this.updatedAt).toISOString(),
+      // Nothing known yet (no record, no turn seen): not "just now".
+      updatedAt: this.updatedAt ? new Date(this.updatedAt).toISOString() : null,
       _meta: {
         [BAYA_META]: {
           agent: this.pane.agent,
@@ -227,10 +233,12 @@ export class PaneSession {
       this.pane.workspace,
     ]);
     const wasWorking = this.working || this.pane.status === "blocked";
+    const statusChanged = pane.status !== this.pane.status;
     this.pane = pane;
     if (this.turn && (this.working || this.blocked)) this.turn.sawWorking = true;
     if (JSON.stringify([pane.status, pane.title, pane.session, pane.workspace]) === before) return;
-    this.updatedAt = Date.now();
+    // A turn started or ended: something happened. A new title alone isn't.
+    if (statusChanged) this.updatedAt = Date.now();
     if (!this.recordPath || pane.session) {
       const before = this.recordPath;
       this.locate();
@@ -480,6 +488,17 @@ export class PaneSession {
       this.sent = 0;
       this.shown.clear();
     }
+    this.recordWritten();
+  }
+
+  /** The record's last write is the agent's last doing. */
+  private recordWritten(): void {
+    if (!this.recordPath) return;
+    try {
+      this.updatedAt = Math.max(this.updatedAt, statSync(this.recordPath).mtimeMs);
+    } catch {
+      // Gone between finding and reading it: nothing new to tell.
+    }
   }
 
   private load(): { updates: Update[]; title: string | null } {
@@ -580,7 +599,7 @@ export class PaneSession {
     });
     this.sent = updates.length;
     if (fresh.length === 0) return;
-    this.updatedAt = Date.now();
+    this.recordWritten();
     for (const phone of this.attached) {
       for (const update of fresh) this.send(phone, update);
     }
