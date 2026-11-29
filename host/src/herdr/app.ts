@@ -30,6 +30,8 @@ export interface PaneAgent {
   workspace: string;
   /** The agent's own session, when its integration reported it. */
   session: { kind: "id" | "path"; value: string } | null;
+  /** Started by Baya (or moved here by it): it has a tab in herdr's TUI. */
+  ours?: boolean;
 }
 
 /**
@@ -264,7 +266,13 @@ class HerdrApp implements PaneHost {
    */
   async openMirror(cwd: string, terminal: string, label: string, space?: string): Promise<string> {
     const pane = await this.tabFor(cwd, label, space);
-    await this.call("pane.send_text", { pane_id: pane, text: `hc attach ${terminal}` });
+    // Attached again whenever herdr-core comes back (it restarts, and a
+    // plain attach then stops at "lost the core"); the tab closes with it.
+    const attach =
+      process.platform === "win32"
+        ? `hc attach ${terminal}`
+        : `sh -c 'while :; do hc attach ${terminal}; sleep 1; done'`;
+    await this.call("pane.send_text", { pane_id: pane, text: attach });
     await this.call("pane.send_keys", { pane_id: pane, keys: ["enter"] });
     return pane;
   }

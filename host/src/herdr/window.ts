@@ -88,6 +88,7 @@ export class HerdrWindow implements PaneHost {
           workspace:
             labels[WORKSPACE] || spaces.find((s) => s.id === space)?.name || folderName(cwd),
           session: session ? { kind: "id", value: session } : null,
+          ours: labels[AGENT] !== undefined,
         },
       ];
     });
