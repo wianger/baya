@@ -331,3 +331,58 @@ describe("what Claude Code's record says, as the phone shows it", () => {
     ).toEqual({ used: 1050, size: 400_000, model: null });
   });
 });
+
+describe("a long prompt Claude Code took as a paste", () => {
+  it("is the person's words in its queue and when taken mid-turn", async () => {
+    const { claudeQueue } = await import("../src/herdr/records.ts");
+    const pasted = '<pasted_content id="df01">\nline one\nline two\n</pasted_content id="df01">';
+    expect(
+      claudeQueue([
+        { type: "queue-operation", operation: "enqueue", content: pasted },
+        {
+          type: "queue-operation",
+          operation: "enqueue",
+          content: "<task-notification>x</task-notification>",
+        },
+      ]),
+    ).toEqual(["line one\nline two"]);
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { readRecord } = await import("../src/herdr/records.ts");
+    const path = join(mkdtempSync(join(tmpdir(), "claude-")), "s.jsonl");
+    writeFileSync(
+      path,
+      `${[
+        JSON.stringify({
+          type: "attachment",
+          uuid: "a1",
+          parentUuid: null,
+          attachment: { type: "queued_command", prompt: pasted },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a2",
+          parentUuid: "a1",
+          message: { id: "m1", role: "assistant", content: [{ type: "text", text: "ok" }] },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "a3",
+          parentUuid: "a2",
+          message: {
+            role: "user",
+            content: [
+              { type: "text", text: "[Image #24]look at this" },
+              { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "AAAA" } },
+            ],
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const said = readRecord("claude", path)
+      .updates.filter((u) => u["sessionUpdate"] === "user_message_chunk")
+      .map((u) => (u["content"] as Record<string, unknown>)["text"]);
+    expect(said).toEqual(["line one\nline two", "look at this"]);
+  });
+});
