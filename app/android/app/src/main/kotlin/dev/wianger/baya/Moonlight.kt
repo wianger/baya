@@ -49,10 +49,14 @@ object Moonlight {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    private lateinit var activity: Activity
-    private lateinit var textures: TextureRegistry
+    private var activity: Activity? = null
+    private var textures: TextureRegistry? = null
+    private var methodChannel: MethodChannel? = null
+    private var eventChannel: EventChannel? = null
     private var events: EventChannel.EventSink? = null
 
+    @Volatile
+    private var sessionToken: Long = 0L
     private var connection: NvConnection? = null
     private var producer: TextureRegistry.SurfaceProducer? = null
     private var decoder: MediaCodecDecoderRenderer? = null
@@ -61,18 +65,34 @@ object Moonlight {
         this.activity = activity
         textures = engine.renderer
         val messenger = engine.dartExecutor.binaryMessenger
-        MethodChannel(messenger, "dev.wianger.baya/moonlight").setMethodCallHandler(::handle)
-        EventChannel(messenger, "dev.wianger.baya/moonlight/events").setStreamHandler(
-            object : EventChannel.StreamHandler {
-                override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
-                    events = sink
-                }
+        methodChannel = MethodChannel(messenger, "dev.wianger.baya/moonlight").also {
+            it.setMethodCallHandler(::handle)
+        }
+        eventChannel = EventChannel(messenger, "dev.wianger.baya/moonlight/events").also {
+            it.setStreamHandler(
+                object : EventChannel.StreamHandler {
+                    override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
+                        events = sink
+                    }
 
-                override fun onCancel(arguments: Any?) {
-                    events = null
-                }
-            },
-        )
+                    override fun onCancel(arguments: Any?) {
+                        events = null
+                    }
+                },
+            )
+        }
+    }
+
+    fun detach(leaving: Activity) {
+        if (activity !== leaving) return
+        stop()
+        methodChannel?.setMethodCallHandler(null)
+        methodChannel = null
+        eventChannel?.setStreamHandler(null)
+        eventChannel = null
+        events = null
+        textures = null
+        activity = null
     }
 
     private fun emit(event: Map<String, Any?>) {
@@ -89,19 +109,22 @@ object Moonlight {
         return id
     }
 
-    private fun crypto() = AndroidCryptoProvider(activity.applicationContext)
+    private fun requireActivity(): Activity =
+        activity ?: throw IllegalStateException("Moonlight is not attached to an Activity.")
+
+    private fun crypto(context: Context) = AndroidCryptoProvider(context.applicationContext)
 
     private fun certificate(base64: String?): X509Certificate? = base64?.let {
         CertificateFactory.getInstance("X.509")
             .generateCertificate(ByteArrayInputStream(Base64.decode(it, Base64.NO_WRAP))) as X509Certificate
     }
 
-    private fun http(address: String, cert: X509Certificate?) = NvHTTP(
+    private fun http(context: Context, address: String, cert: X509Certificate?) = NvHTTP(
         ComputerDetails.AddressTuple(address, HTTP_PORT),
         0,
-        uniqueId(activity),
+        uniqueId(context),
         cert,
-        crypto(),
+        crypto(context),
     )
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
@@ -117,9 +140,10 @@ object Moonlight {
         when (call.method) {
             // Pairs with [pin], which the computer's Baya hands to Sunshine.
             "pair" -> background {
+                val context = requireActivity().applicationContext
                 val address = call.argument<String>("address")!!
                 val pin = call.argument<String>("pin")!!
-                val http = http(address, null)
+                val http = http(context, address, null)
                 val pairing = http.pairingManager
                 val state = pairing.pair(http.getServerInfo(true), pin)
                 mapOf(
@@ -128,7 +152,8 @@ object Moonlight {
                 )
             }
             "paired" -> background {
-                val http = http(call.argument<String>("address")!!, certificate(call.argument("cert")))
+                val context = requireActivity().applicationContext
+                val http = http(context, call.argument<String>("address")!!, certificate(call.argument("cert")))
                 http.getPairState() == PairingManager.PairState.PAIRED
             }
             "start" -> start(call, result)
@@ -189,6 +214,14 @@ object Moonlight {
 
     private fun start(call: MethodCall, result: MethodChannel.Result) {
         stop()
+        val hostActivity = activity
+        val textureRegistry = textures
+        if (hostActivity == null || textureRegistry == null) {
+            result.error("moonlight", "Activity is not attached.", null)
+            return
+        }
+        val token = ++sessionToken
+        val appContext = hostActivity.applicationContext
         val address = call.argument<String>("address")!!
         val cert = certificate(call.argument("cert"))
         val prefs = PreferenceConfiguration().apply {
@@ -204,17 +237,17 @@ object Moonlight {
             }
         }
         // Moonlight picks decoder workarounds by GPU (Adreno, PowerVR...).
-        MediaCodecHelper.initialize(activity.applicationContext, glRenderer())
-        val texture = textures.createSurfaceProducer()
+        MediaCodecHelper.initialize(appContext, glRenderer())
+        val texture = textureRegistry.createSurfaceProducer()
         texture.setSize(prefs.width, prefs.height)
         producer = texture
         val listener = Listener()
         val decoder = MediaCodecDecoderRenderer(
-            activity,
+            hostActivity,
             prefs,
             CrashListener { emit(mapOf("event" to "decoderCrashed", "message" to it.message)) },
             0,
-            (activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered,
+            (hostActivity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered,
             false,
             "",
             PerfOverlayListener { text -> emit(mapOf("event" to "stats", "text" to text)) },
@@ -223,7 +256,11 @@ object Moonlight {
         this.decoder = decoder
         worker.execute {
             try {
-                val http = http(address, cert)
+                if (token != sessionToken) {
+                    main.post { result.error("cancelled", "Stream stopped before starting.", null) }
+                    return@execute
+                }
+                val http = http(appContext, address, cert)
                 val details = http.getComputerDetails(true)
                 // Sunshine's own desktop, else whatever it lists first.
                 val apps = http.appList
@@ -250,22 +287,27 @@ object Moonlight {
                     .setColorRange(decoder.preferredColorRange)
                     .build()
                 val conn = NvConnection(
-                    activity.applicationContext,
+                    appContext,
                     ComputerDetails.AddressTuple(address, HTTP_PORT),
                     details.httpsPort,
-                    uniqueId(activity),
+                    uniqueId(appContext),
                     config,
-                    crypto(),
+                    crypto(appContext),
                     cert,
                 )
-                connection = conn
                 main.post {
+                    val activeActivity = activity
+                    if (token != sessionToken || activeActivity == null || producer !== texture) {
+                        result.error("cancelled", "Stream stopped before starting.", null)
+                        return@post
+                    }
+                    connection = conn
                     result.success(mapOf("texture" to texture.id()))
-                    conn.start(AndroidAudioRenderer(activity, false), decoder, listener)
+                    conn.start(AndroidAudioRenderer(activeActivity, false), decoder, listener)
                 }
             } catch (error: Exception) {
                 main.post {
-                    stop()
+                    if (token == sessionToken) stop()
                     result.error("moonlight", error.message ?: error.toString(), null)
                 }
             }
@@ -273,6 +315,7 @@ object Moonlight {
     }
 
     fun stop() {
+        sessionToken++
         decoder?.prepareForStop()
         connection?.stop()
         connection = null

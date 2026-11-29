@@ -314,10 +314,12 @@ class FileTransfer {
           }
         }
         final end = await ended.future;
+        // Surface explicit server errors immediately instead of retrying a
+        // short transfer six times until timeout.
+        if (end['error'] case final String error) throw Exception(error);
         // Frames come before the end on the one ordered connection, so a
         // short count means the computer stopped early: carry on from there.
         if (written < size) throw const _Interrupted();
-        if (end['error'] case final String error) throw Exception(error);
       } finally {
         await frames.cancel();
         await events.cancel();

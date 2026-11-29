@@ -148,6 +148,26 @@ class GhosttyController extends ChangeNotifier {
   }
 
   bool _disposed = false;
+  (double, int, int)? _rowCacheKey;
+  final List<ui.Picture?> _rowPictures = [];
+
+  /// Prepares the per-row Picture cache for the given cell width and theme
+  /// colors, disposing stale GPU pictures whenever metrics or theme change.
+  bool _prepareRowCache(double width, int fg, int bg) {
+    final key = (width, fg, bg);
+    if (_rowCacheKey == key) return false;
+    _clearRowPictures();
+    _rowCacheKey = key;
+    return true;
+  }
+
+  void _clearRowPictures() {
+    for (final picture in _rowPictures) {
+      picture?.dispose();
+    }
+    _rowPictures.clear();
+    _rowCacheKey = null;
+  }
 
   /// At most one paint per frame, however many writes came in.
   void _repaint() {
@@ -163,6 +183,7 @@ class GhosttyController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _clearRowPictures();
     terminal.dispose();
     stats.dispose();
     super.dispose();
@@ -270,7 +291,11 @@ class _GhosttyViewState extends State<GhosttyView> {
 class _CellMetrics {
   const _CellMetrics(this.width, this.height, this.style);
 
+  static final _cache = <double, _CellMetrics>{};
+
   factory _CellMetrics.of(double fontSize) {
+    final cached = _cache[fontSize];
+    if (cached != null) return cached;
     final style = TextStyle(
       fontFamily: kMonoFamily,
       // Icons from Nerd Fonts, CJK, emoji, then the symbol blocks TUIs
@@ -291,7 +316,8 @@ class _CellMetrics {
     )..layout();
     final metrics = _CellMetrics(probe.width, probe.height, style);
     probe.dispose();
-    return metrics;
+    if (_cache.length >= 16) _cache.remove(_cache.keys.first);
+    return _cache[fontSize] = metrics;
   }
 
   final double width;
@@ -320,10 +346,6 @@ class _GhosttyPainter extends CustomPainter {
   final Color background;
   final Color cursor;
 
-  /// Recorded rows by their place on screen, kept until the engine says
-  /// that row changed.
-  static final _rowPictures = Expando<(double, List<ui.Picture?>)>();
-
   /// Laid-out glyphs by text and style.
   static final _glyphs = <(String, int, bool, bool, double), ui.Paragraph>{};
 
@@ -331,16 +353,13 @@ class _GhosttyPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final watch = Stopwatch()..start();
     final dirty = state.update(controller.terminal);
-    // A new text size draws every row again.
-    final kept = _rowPictures[controller];
-    final stale = kept == null || kept.$1 != metrics.width;
-    if (stale) {
-      for (final picture in kept?.$2 ?? const <ui.Picture?>[]) {
-        picture?.dispose();
-      }
-      _rowPictures[controller] = (metrics.width, <ui.Picture?>[]);
-    }
-    final pictures = _rowPictures[controller]!.$2;
+    // A new text size or theme color draws every row again.
+    final stale = controller._prepareRowCache(
+      metrics.width,
+      foreground.toARGB32(),
+      background.toARGB32(),
+    );
+    final pictures = controller._rowPictures;
     final full = stale || dirty == vt.DirtyState.full;
     rows.reset(state);
     var y = 0;

@@ -47,16 +47,16 @@ class MainActivity : FlutterActivity() {
                     override fun onStart(utteranceId: String?) = Unit
 
                     override fun onDone(utteranceId: String?) {
-                        channel?.invokeMethod("completed", null)
+                        main.post { channel?.invokeMethod("completed", null) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        channel?.invokeMethod("completed", null)
+                        main.post { channel?.invokeMethod("completed", null) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        channel?.invokeMethod("completed", null)
+                        main.post { channel?.invokeMethod("completed", null) }
                     }
                 }
             )
@@ -89,9 +89,17 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "open" -> reply {
                     val path = call.argument<String>("path")!!
-                    val renderer = PdfRenderer(
-                        ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
-                    )
+                    val fd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = try {
+                        PdfRenderer(fd)
+                    } catch (error: Exception) {
+                        try {
+                            fd.close()
+                        } catch (_: Exception) {
+                            // Best-effort close on failed open.
+                        }
+                        throw error
+                    }
                     val id = nextPdf++
                     pdfs[id] = renderer
                     val sizes = (0 until renderer.pageCount).map { index ->
@@ -168,6 +176,7 @@ class MainActivity : FlutterActivity() {
         // notifications current, or act on their buttons.
         if (isFinishing) Agents.detach(this)
         Launcher.detach()
+        Moonlight.detach(this)
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null

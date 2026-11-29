@@ -71,31 +71,37 @@ Future<List<TailnetHost>> discoverTailnetHosts(
       ),
   ];
   final http_ = client ?? http.Client();
+  final ownsClient = client == null;
   var refused = false;
-  final results = await Future.wait(
-    probes.map((probe) async {
-      try {
-        final response = await http_.get(probe.info).timeout(_timeout);
-        if (response.statusCode == 403) refused = true;
-        if (response.statusCode != 200) return null;
-        final body = jsonDecode(response.body);
-        if (body is! Map ||
-            body['label'] is! String ||
-            body['name'] is! String ||
-            body['key'] is! String) {
+  final List<TailnetHost?> results;
+  try {
+    results = await Future.wait(
+      probes.map((probe) async {
+        try {
+          final response = await http_.get(probe.info).timeout(_timeout);
+          if (response.statusCode == 403) refused = true;
+          if (response.statusCode != 200) return null;
+          final body = jsonDecode(response.body);
+          if (body is! Map ||
+              body['label'] is! String ||
+              body['name'] is! String ||
+              body['key'] is! String) {
+            return null;
+          }
+          return TailnetHost(
+            label: body['label'] as String,
+            name: body['name'] as String,
+            key: body['key'] as String,
+            pairUri: probe.pair,
+          );
+        } catch (_) {
           return null;
         }
-        return TailnetHost(
-          label: body['label'] as String,
-          name: body['name'] as String,
-          key: body['key'] as String,
-          pairUri: probe.pair,
-        );
-      } catch (_) {
-        return null;
-      }
-    }),
-  );
+      }),
+    );
+  } finally {
+    if (ownsClient) http_.close();
+  }
   // One entry per host.
   final byKey = <String, TailnetHost>{};
   for (final found in results.whereType<TailnetHost>()) {
@@ -117,13 +123,15 @@ Future<String> fetchTailnetPairingCode(
   TailnetHost host, {
   http.Client? client,
 }) async {
-  final http.Response response;
+  final http_ = client ?? http.Client();
+  final ownsClient = client == null;
+  http.Response response;
   try {
-    response = await (client ?? http.Client())
-        .get(host.pairUri)
-        .timeout(_timeout);
+    response = await http_.post(host.pairUri).timeout(_timeout);
   } catch (_) {
     throw const TailnetPairingException(TailnetPairingFailure.unreachable);
+  } finally {
+    if (ownsClient) http_.close();
   }
   switch (response.statusCode) {
     case 200:

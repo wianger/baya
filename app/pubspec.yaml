@@ -76,6 +76,8 @@ flutter:
   generate: true
 
   assets:
+    - LICENSE
+    - NOTICE
     - assets/fonts/Inter/OFL.txt
     - assets/fonts/JetBrainsMono/OFL.txt
     - assets/fonts/PinyonScript/OFL.txt

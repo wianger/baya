@@ -159,8 +159,10 @@ class RemoteScreenSession extends ChangeNotifier {
           const {},
           const Duration(minutes: 10),
         );
+        if (_disposed) return;
         info = await _host.call('_baya/screen_info');
       }
+      if (_disposed) return;
       final address = info['address'] as String?;
       if (info['ready'] != true || address == null) {
         throw StateError(
@@ -168,11 +170,14 @@ class RemoteScreenSession extends ChangeNotifier {
         );
       }
       var cert = await _storage.read(key: _certKey);
+      if (_disposed) return;
       final paired =
           cert != null &&
           await _bridge.invoke('paired', {'address': address, 'cert': cert}) ==
               true;
+      if (_disposed) return;
       if (!paired) cert = await _pair(address);
+      if (_disposed) return;
       final stream = streamFor(quality, refresh);
       _set(stage: 'stream');
       final started = await _bridge.invoke('start', {
@@ -183,6 +188,10 @@ class RemoteScreenSession extends ChangeNotifier {
         'fps': stream.fps,
         'bitrate': stream.bitrate,
       });
+      if (_disposed) {
+        unawaited(_bridge.invoke('stop').then((_) {}, onError: (_) {}));
+        return;
+      }
       texture = (started! as Map)['texture'] as int;
       screenSize = Size(stream.width.toDouble(), stream.height.toDouble());
       _notify();
@@ -228,6 +237,8 @@ class RemoteScreenSession extends ChangeNotifier {
         );
       case 'ended':
         _end(event['code'] == 0 ? 'ended' : 'error ${event['code']}');
+      case 'decoderCrashed':
+        _end(event['message'] as String? ?? 'Video decoder crashed.');
       case 'status':
         poor = event['poor'] == true;
         _notify();

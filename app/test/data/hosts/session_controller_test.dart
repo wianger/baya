@@ -346,4 +346,22 @@ void main() {
     session.dispose();
     conn.dispose();
   });
+
+  test(
+    'overlapping controllers defer session/close until the last disposes',
+    () async {
+    final (host, conn) = await online(FakeHost(sessions: [testSession()]));
+    final first = SessionController(conn, 's1');
+    await settle();
+    final second = SessionController(conn, 's1');
+    await settle();
+    // Exiting route disposes while the new route still views the same session.
+    first.dispose();
+    await settle();
+    expect(host.calls.where((c) => c.method == 'session/close'), isEmpty);
+    second.dispose();
+    await settle();
+    expect(host.calls.where((c) => c.method == 'session/close'), hasLength(1));
+    conn.dispose();
+  });
 }

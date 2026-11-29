@@ -299,5 +299,35 @@ void main() {
         expect(resets, 0);
       },
     );
+
+    test(
+      'key rotation persists the synced key locally before onReset re-boots',
+      () async {
+        final first = await _freshIdentity();
+        final second = await _freshIdentity();
+        final backup = InMemoryOwnerIdentityStore(initial: first);
+        final local = _FakeSecureStorage();
+        final store = BackedUpOwnerIdentityStore(backup, local);
+        final storage = PairingStorage(_FakeSecureStorage());
+        final bridge = OwnerIdentityBridge(store, storage);
+
+        await bridge.boot();
+        expect(bridge.currentIdentity?.ownerPk, first.ownerPk);
+
+        final resetDone = Completer<void>();
+        bridge.startWatching(
+          onReset: () async {
+            await bridge.boot();
+            if (!resetDone.isCompleted) resetDone.complete();
+          },
+        );
+
+        await backup.save(second);
+        await resetDone.future.timeout(const Duration(seconds: 1));
+        expect(bridge.currentIdentity?.ownerPk, second.ownerPk);
+        expect((await store.load())?.ownerPk, second.ownerPk);
+        bridge.dispose();
+      },
+    );
   });
 }

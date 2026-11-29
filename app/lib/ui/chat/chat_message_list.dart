@@ -448,170 +448,166 @@ class _ChatMessageListState extends State<ChatMessageList> {
         anchor: _anchor,
         child: Stack(
           children: [
-            Align(
-              alignment: Alignment.topCenter,
-              child: ListView.separated(
-                key: const ValueKey('chat-message-scroll'),
-                controller: _controller,
-                physics: AnchoredScrollPhysics(_anchor),
-                // A row off screen is dropped, never kept alive. An ink
-                // splash asks to keep its row, and one frozen mid-tap by the
-                // screen going off left an offstage row whose rebuild on
-                // waking crashed (a defunct MediaQuery ancestor), leaving
-                // the list unable to scroll until the page was reopened.
-                addAutomaticKeepAlives: false,
-                shrinkWrap: true,
-                reverse: true,
-                padding: EdgeInsets.fromLTRB(16, 94, 16, bottomPad),
-                itemCount: itemCount,
-                findItemIndexCallback: (key) {
-                  if (key is! ValueKey<Object>) return null;
-                  final value = key.value;
-                  if (value is! (String, Object)) return null;
-                  final id = value.$2;
-                  if (id == _workingRow) return showWorkingIndicator ? 0 : null;
-                  final at = _rowIndex[id];
-                  return at == null
-                      ? null
-                      : items.length - 1 - at + leadingRows;
-                },
-                separatorBuilder: (context, idx) {
-                  // Tight gap when adjacent to a tool-run card; normal gap
-                  // otherwise. Display index 0 is the leading streaming or
-                  // working row, followed by messages newest to oldest.
-                  bool isTool(int displayIndex) {
-                    if (displayIndex < leadingRows) return false;
-                    final itemIndex =
-                        items.length - 1 - (displayIndex - leadingRows);
-                    if (itemIndex < 0 || itemIndex >= items.length) {
-                      return false;
-                    }
-                    final item = items[itemIndex];
-                    return item is ToolRunItem ||
-                        item is StartupNote ||
-                        item is ToolEvent ||
-                        item is ThinkingMsg;
+            ListView.separated(
+              key: const ValueKey('chat-message-scroll'),
+              controller: _controller,
+              physics: AnchoredScrollPhysics(_anchor),
+              // A row off screen is dropped, never kept alive. An ink
+              // splash asks to keep its row, and one frozen mid-tap by the
+              // screen going off left an offstage row whose rebuild on
+              // waking crashed (a defunct MediaQuery ancestor), leaving
+              // the list unable to scroll until the page was reopened.
+              addAutomaticKeepAlives: false,
+              reverse: true,
+              padding: EdgeInsets.fromLTRB(16, 94, 16, bottomPad),
+              itemCount: itemCount,
+              findItemIndexCallback: (key) {
+                if (key is! ValueKey<Object>) return null;
+                final value = key.value;
+                if (value is! (String, Object)) return null;
+                final id = value.$2;
+                if (id == _workingRow) return showWorkingIndicator ? 0 : null;
+                final at = _rowIndex[id];
+                return at == null
+                    ? null
+                    : items.length - 1 - at + leadingRows;
+              },
+              separatorBuilder: (context, idx) {
+                // Tight gap when adjacent to a tool-run card; normal gap
+                // otherwise. Display index 0 is the leading streaming or
+                // working row, followed by messages newest to oldest.
+                bool isTool(int displayIndex) {
+                  if (displayIndex < leadingRows) return false;
+                  final itemIndex =
+                      items.length - 1 - (displayIndex - leadingRows);
+                  if (itemIndex < 0 || itemIndex >= items.length) {
+                    return false;
                   }
+                  final item = items[itemIndex];
+                  return item is ToolRunItem ||
+                      item is StartupNote ||
+                      item is ToolEvent ||
+                      item is ThinkingMsg;
+                }
 
-                  final tight = isTool(idx) || isTool(idx + 1);
-                  return SizedBox(height: tight ? 7 : 20);
-                },
-                itemBuilder: (_, i) {
-                  // `reverse: true` makes index 0 the newest row. Stable keys
-                  // keep streaming insertion from rematching unrelated rows.
-                  var fresh = false;
-                  Object rowId = _workingRow;
-                  if (i >= leadingRows) {
-                    final row = items[items.length - 1 - (i - leadingRows)];
-                    rowId = _rowKey(row);
-                    fresh = widget.live && _shown.add(rowId);
-                  }
-                  // The row's own key, on its outermost widget: a row arriving
-                  // above shifts every index, and an index match would hand an
-                  // opened thinking block or tool card to another row.
-                  Widget constrain(Widget child) => KeyedSubtree(
-                    key: ValueKey<Object>(('row', rowId)),
-                    child: HoldInPlace(
-                      child: RevealGate(
-                        animate: fresh,
-                        child: Align(
-                          alignment: Alignment.topCenter,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 760),
-                            child: child,
-                          ),
+                final tight = isTool(idx) || isTool(idx + 1);
+                return SizedBox(height: tight ? 7 : 20);
+              },
+              itemBuilder: (_, i) {
+                // `reverse: true` makes index 0 the newest row. Stable keys
+                // keep streaming insertion from rematching unrelated rows.
+                var fresh = false;
+                Object rowId = _workingRow;
+                if (i >= leadingRows) {
+                  final row = items[items.length - 1 - (i - leadingRows)];
+                  rowId = _rowKey(row);
+                  fresh = widget.live && _shown.add(rowId);
+                }
+                // The row's own key, on its outermost widget: a row arriving
+                // above shifts every index, and an index match would hand an
+                // opened thinking block or tool card to another row.
+                Widget constrain(Widget child) => KeyedSubtree(
+                  key: ValueKey<Object>(('row', rowId)),
+                  child: HoldInPlace(
+                    child: RevealGate(
+                      animate: fresh,
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 760),
+                          child: child,
                         ),
                       ),
                     ),
+                  ),
+                );
+                if (showWorkingIndicator && i == 0) {
+                  return constrain(
+                    const KeyedSubtree(
+                      key: ValueKey('agent-working'),
+                      child: AgentWorkingIndicator(),
+                    ),
                   );
-                  if (showWorkingIndicator && i == 0) {
-                    return constrain(
-                      const KeyedSubtree(
-                        key: ValueKey('agent-working'),
-                        child: AgentWorkingIndicator(),
-                      ),
-                    );
-                  }
-                  final itemIdx = items.length - 1 - (i - leadingRows);
-                  final item = items[itemIdx];
-                  if (item is ToolRunItem) {
-                    return constrain(
-                      BayaReveal(
-                        offset: 5,
-                        child: KeyedSubtree(
-                          key: ValueKey(
-                            'tool-run-${item.tools.first.toolCallId}',
-                          ),
-                          child: ToolRunGroup(tools: item.tools),
+                }
+                final itemIdx = items.length - 1 - (i - leadingRows);
+                final item = items[itemIdx];
+                if (item is ToolRunItem) {
+                  return constrain(
+                    BayaReveal(
+                      offset: 5,
+                      child: KeyedSubtree(
+                        key: ValueKey(
+                          'tool-run-${item.tools.first.toolCallId}',
                         ),
+                        child: ToolRunGroup(tools: item.tools),
                       ),
-                    );
-                  }
-                  if (item is StartupNote) {
-                    return constrain(
-                      KeyedSubtree(
-                        key: ValueKey('startup-${item.message.id}'),
-                        child: StartupNoteRow(text: item.message.text),
-                      ),
-                    );
-                  }
-                  if (item is ToolEvent) {
-                    return constrain(
-                      BayaReveal(
-                        offset: 5,
-                        child: KeyedSubtree(
-                          key: ValueKey('tool-run-${item.toolCallId}'),
-                          child: ToolRunGroup(tools: [item]),
-                        ),
-                      ),
-                    );
-                  }
-                  final msg = item as ChatMessage;
+                    ),
+                  );
+                }
+                if (item is StartupNote) {
                   return constrain(
                     KeyedSubtree(
-                      key: ValueKey(msg.id),
-                      child: switch (msg) {
-                        UserMsg() => _once(
-                          msg,
-                          widget.onEdit != null,
-                          () => UserBubble(
-                            msg,
-                            onEdit: widget.onEdit == null
-                                ? null
-                                : () => widget.onEdit?.call(msg),
-                            onSendNow: widget.working ? widget.onSendNow : null,
-                          ),
-                        ),
-                        AssistantMsg() => _once(
-                          msg,
-                          copyOwners.contains(msg),
-                          () => AssistantBubble(
-                            msg,
-                            showCopy: copyOwners.contains(msg),
-                            onAsk: widget.onAsk,
-                          ),
-                        ),
-                        ThinkingMsg() => ThinkingBlock(
-                          id: msg.id,
-                          text: msg.text,
-                          complete: msg.complete,
-                        ),
-                        ToolEvent() => ToolRow(tool: msg),
-                        CompactionMsg() => CompactionBubble(msg),
-                        NoticeMsg() => NoticeBubble(msg),
-                        PlanMsg() => PlanCard(msg),
-                        AgentImageMsg() => Align(
-                          alignment: Alignment.centerLeft,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 320),
-                            child: ImageBubble(image: msg.image),
-                          ),
-                        ),
-                      },
+                      key: ValueKey('startup-${item.message.id}'),
+                      child: StartupNoteRow(text: item.message.text),
                     ),
                   );
-                },
-              ),
+                }
+                if (item is ToolEvent) {
+                  return constrain(
+                    BayaReveal(
+                      offset: 5,
+                      child: KeyedSubtree(
+                        key: ValueKey('tool-run-${item.toolCallId}'),
+                        child: ToolRunGroup(tools: [item]),
+                      ),
+                    ),
+                  );
+                }
+                final msg = item as ChatMessage;
+                return constrain(
+                  KeyedSubtree(
+                    key: ValueKey(msg.id),
+                    child: switch (msg) {
+                      UserMsg() => _once(
+                        msg,
+                        widget.onEdit != null,
+                        () => UserBubble(
+                          msg,
+                          onEdit: widget.onEdit == null
+                              ? null
+                              : () => widget.onEdit?.call(msg),
+                          onSendNow: widget.working ? widget.onSendNow : null,
+                        ),
+                      ),
+                      AssistantMsg() => _once(
+                        msg,
+                        copyOwners.contains(msg),
+                        () => AssistantBubble(
+                          msg,
+                          showCopy: copyOwners.contains(msg),
+                          onAsk: widget.onAsk,
+                        ),
+                      ),
+                      ThinkingMsg() => ThinkingBlock(
+                        id: msg.id,
+                        text: msg.text,
+                        complete: msg.complete,
+                      ),
+                      ToolEvent() => ToolRow(tool: msg),
+                      CompactionMsg() => CompactionBubble(msg),
+                      NoticeMsg() => NoticeBubble(msg),
+                      PlanMsg() => PlanCard(msg),
+                      AgentImageMsg() => Align(
+                        alignment: Alignment.centerLeft,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          child: ImageBubble(image: msg.image),
+                        ),
+                      ),
+                    },
+                  ),
+                );
+              },
             ),
             Positioned(
               left: 0,

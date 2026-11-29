@@ -545,30 +545,31 @@ class _RevokedBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final onError = Theme.of(context).colorScheme.onError;
     return Container(
       width: double.infinity,
       color: context.colors.error,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Row(
         children: [
-          const Icon(LucideIcons.unlink, color: Colors.white, size: 16),
+          Icon(LucideIcons.unlink, color: onError, size: 16),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               context.l10n.pairingRevoked,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: BayaType.caption,
-                color: Colors.white,
+                color: onError,
                 fontWeight: FontWeight.w500,
               ),
             ),
           ),
           GestureDetector(
             onTap: onRePair,
-            child: const Text(
+            child: Text(
               'Re-pair',
               style: TextStyle(
-                color: Colors.white,
+                color: onError,
                 fontSize: BayaType.caption,
                 fontWeight: FontWeight.w600,
                 decoration: TextDecoration.underline,

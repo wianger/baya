@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:app/pairing/backed_up_identity_store.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:baya_identity/baya_identity.dart';
 import 'package:cryptography/cryptography.dart';
@@ -114,6 +115,9 @@ class OwnerIdentityBridge extends ChangeNotifier {
         return;
       }
       _current = incoming;
+      if (_store case final BackedUpOwnerIdentityStore backedUp) {
+        await backedUp.adoptFromBackup(incoming);
+      }
       await _pairing.wipeAll();
       await onReset();
     }, onError: (Object e) {});

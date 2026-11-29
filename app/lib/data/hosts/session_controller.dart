@@ -18,6 +18,7 @@ class SessionController extends ChangeNotifier {
   /// `shared` is text shared from another app, for the composer of the
   /// first session opened after it.
   SessionController(this.host, this.sessionId, {this._shared}) {
+    host.retainSession(sessionId);
     _updates = host.updates.listen(_onUpdate);
     _terminals = host.terminals.listen((event) {
       if (event.sessionId != sessionId) return;
@@ -440,14 +441,9 @@ class SessionController extends ChangeNotifier {
     unawaited(_terminals.cancel());
     unawaited(_online.cancel());
     host.removeListener(_onHostChanged);
-    // Stop receiving this session's updates; harmless if offline.
-    if (host.isOnline) {
-      unawaited(
-        host
-            .call('session/close', {'sessionId': sessionId})
-            .then((_) {}, onError: (_) {}),
-      );
-    }
+    // Stop receiving this session's updates only once no other controller
+    // (e.g. a newly pushed route during an exit transition) still holds it.
+    host.releaseSession(sessionId);
     super.dispose();
   }
 }

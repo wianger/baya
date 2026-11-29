@@ -50,6 +50,8 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
     services.prefs,
     services.ownerBridge,
   );
+  late final ThemeData _lightTheme = buildLightTheme();
+  late final ThemeData _darkTheme = buildDarkTheme();
 
   StreamSubscription<Uri>? _links;
 
@@ -207,6 +209,7 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
     _updates.removeListener(_onUpdate);
     _router.routerDelegate.removeListener(_checkWhenSettled);
     _updates.dispose();
+    _router.dispose();
     disposeDependencies();
     super.dispose();
   }
@@ -226,39 +229,55 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
         Provider<AgentNotifier>.value(value: services.agentNotifier),
         ChangeNotifierProvider<SharedDraft>.value(value: services.sharedDraft),
       ],
-      // Theme is reactive: toggling the mode in Settings notifies
-      // [Preferences] → this Consumer rebuilds → MaterialApp swaps theme.
-      child: Consumer<Preferences>(
-        builder: (context, prefs, _) => MaterialApp.router(
-          title: kAppName,
-          locale: appLocale = prefs.language == null
-              ? null
-              : Locale(prefs.language!),
-          theme: buildLightTheme(),
-          darkTheme: buildDarkTheme(),
-          themeMode: prefs.themeMode,
-          routerConfig: _router,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          debugShowCheckedModeBanner: false,
-          // User-chosen text size. Applied here rather than by
-          // scaling `AppTypography`'s base sizes so the many per-widget
-          // `copyWith(fontSize: …)` overrides scale too. `TextScaler.linear`
-          // REPLACES the platform scaler, which is deliberate: Flutter can't
-          // read a per-app text size anyway (it only reads the global
-          // accessibility setting), so honoring both would compound them.
-          builder: (context, child) => MediaQuery.withClampedTextScaling(
-            minScaleFactor: prefs.fontScale.factor,
-            maxScaleFactor: prefs.fontScale.factor,
-            child: BayaTapOrigin.track(
-              BayaIntro(
-                enabled: !_underTest,
-                child: child ?? const SizedBox.shrink(),
-              ),
+      // Only rebuild MaterialApp when locale, theme mode or font scale
+      // actually change — unrelated preference writes (e.g. markSeen) must
+      // not rebuild the whole app tree.
+      child:
+          Selector<
+            Preferences,
+            ({String? language, ThemeMode themeMode, AppFontScale fontScale})
+          >(
+            selector: (_, prefs) => (
+              language: prefs.language,
+              themeMode: prefs.themeMode,
+              fontScale: prefs.fontScale,
+            ),
+            builder: (context, pref, _) => MaterialApp.router(
+              title: kAppName,
+              locale: appLocale = pref.language == null
+                  ? null
+                  : Locale(pref.language!),
+              theme: _lightTheme,
+              darkTheme: _darkTheme,
+              themeMode: pref.themeMode,
+              routerConfig: _router,
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              debugShowCheckedModeBanner: false,
+              // Combine the platform accessibility text scaler with the
+              // in-app text size choice so system large-text settings stay
+              // respected without unbounded layout overflow.
+              builder: (context, child) {
+                final media = MediaQuery.of(context);
+                final systemFactor = media.textScaler.scale(16) / 16;
+                final combined = (systemFactor * pref.fontScale.factor).clamp(
+                  0.85,
+                  2.2,
+                );
+                return MediaQuery(
+                  data: media.copyWith(
+                    textScaler: TextScaler.linear(combined),
+                  ),
+                  child: BayaTapOrigin.track(
+                    BayaIntro(
+                      enabled: !_underTest,
+                      child: child ?? const SizedBox.shrink(),
+                    ),
+                  ),
+                );
+              },
             ),
           ),
-        ),
-      ),
     );
   }
 }
