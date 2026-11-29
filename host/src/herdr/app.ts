@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "../acp/jsonrpc.ts";
 
-export class HerdrAppError extends Error {
+class HerdrAppError extends Error {
   readonly code: string | undefined;
   constructor(message: string, code?: string) {
     super(message);
@@ -59,7 +59,7 @@ export interface PaneHost {
 }
 
 /** Where herdr's server listens on this computer. */
-export function herdrSocketPath(): string {
+function herdrSocketPath(): string {
   const override = process.env["HERDR_SOCKET_PATH"];
   if (override) return override;
   if (process.platform === "win32") {
@@ -77,7 +77,7 @@ export function herdrSocketPath(): string {
 
 let next = 0;
 
-export class HerdrApp implements PaneHost {
+class HerdrApp implements PaneHost {
   private readonly path: () => string;
 
   constructor(path: () => string = herdrSocketPath) {

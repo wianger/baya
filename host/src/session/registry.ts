@@ -1,5 +1,5 @@
 /** A conversation as the rest of the host reads it: an agent in a herdr pane. */
-export type TitleSource = "prompt" | "generated" | "agent" | "user";
+type TitleSource = "prompt" | "generated" | "agent" | "user";
 
 export interface SessionRecord {
   /** Baya's id; the ACP `sessionId` phones see. */

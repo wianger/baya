@@ -102,20 +102,6 @@ function fromAgent(agent: string): Promise<Json[]> {
   return pending;
 }
 
-/** The model choices in ACP config options (grouped or not). */
-export function choicesFrom(options: Json[]): ModelChoice[] {
-  const model = options.find((o) => o["category"] === "model" || o["id"] === "model");
-  const flat = (items: unknown): ModelChoice[] =>
-    (Array.isArray(items) ? (items as Json[]) : []).flatMap((item) =>
-      Array.isArray(item["options"])
-        ? flat(item["options"])
-        : typeof item["value"] === "string"
-          ? [{ value: item["value"], name: String(item["name"] ?? item["value"]) }]
-          : [],
-    );
-  return model ? flat(model["options"]) : [];
-}
-
 /** Without the agent's own word: Claude Code's aliases, Pi's catalog. */
 async function fallback(agent: string): Promise<Json[]> {
   const models =
