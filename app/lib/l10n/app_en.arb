@@ -967,5 +967,10 @@
     "description": "Session menu: open a shell in the session's folder beside its agent"
   },
   "activeSessions": "Active sessions",
-  "noActiveSessions": "Nothing is working or waiting to be seen."
+  "noActiveSessions": "Nothing is working or waiting to be seen.",
+  "closeTerminal": "Close terminal {name}",
+  "@closeTerminal": {
+    "description": "Terminal tab: end its program and remove the tab",
+    "placeholders": {"name": {"type": "String"}}
+  }
 }

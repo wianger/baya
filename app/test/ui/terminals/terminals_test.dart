@@ -353,6 +353,68 @@ void main() {
     expect(link.attaches.last['terminal'], 't2');
   });
 
+  testWidgets(
+    'a tab closes its terminal; closing the one shown shows the next',
+    (tester) async {
+      final link = _Link()
+        ..terminals = [
+          {..._t('t1'), 'cwd': '/w'},
+          {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
+          {..._t('t3'), 'cwd': '/w', 'created_ms': 3000},
+        ];
+      for (final t in link.terminals) {
+        (t['foreground'] as Map)['cwd'] = t['cwd'];
+      }
+      await tester.pumpWidget(
+        _app(
+          TerminalPage(
+            repository: TerminalsRepository(link),
+            terminal: HerdrTerminal.fromJson(link.terminals[0]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // Another one: it goes, this one stays in view.
+      await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t3')));
+      await tester.pumpAndSettle();
+      expect(link.calls.last.$1, '_baya/terminal_close');
+      expect(link.calls.last.$2, {'terminal': 't3'});
+      expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
+      // The one in view: its neighbour takes its place.
+      await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t1')));
+      await tester.pumpAndSettle();
+      expect(link.calls.where((c) => c.$1 == '_baya/terminal_close').last.$2, {
+        'terminal': 't1',
+      });
+      expect(link.attaches.last['terminal'], 't2');
+    },
+  );
+
+  testWidgets('a tab\'s name sits in its middle', (tester) async {
+    final link = _Link()
+      ..terminals = [
+        {..._t('t1'), 'cwd': '/w'},
+      ];
+    (link.terminals[0]['foreground'] as Map)['cwd'] = '/w';
+    await tester.pumpWidget(
+      _app(
+        TerminalPage(
+          repository: TerminalsRepository(link),
+          terminal: HerdrTerminal.fromJson(link.terminals[0]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final tab = tester.getRect(find.byKey(const ValueKey('terminal-tab-t1')));
+    final name = tester.getRect(
+      find.descendant(
+        of: find.byKey(const ValueKey('terminal-tab-t1')),
+        matching: find.byType(Text),
+      ),
+    );
+    expect((name.center.dy - tab.center.dy).abs(), lessThan(1));
+  });
+
   testWidgets('it opens to read; a line is composed, then sent', (
     tester,
   ) async {

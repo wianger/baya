@@ -336,6 +336,14 @@ export class PhoneTerminals {
     });
   }
 
+  /** Ends the program and lets go of the terminal: its tab is gone. */
+  async end(terminal: unknown): Promise<Json> {
+    const address = String(terminal);
+    // Already ended programs leave a terminal to remove all the same.
+    await this.core.call("terminal.kill", { terminal: address }).catch(() => null);
+    return this.core.call("terminal.rm", { terminal: address });
+  }
+
   /** The phone went away: its streams end, its terminals keep running. */
   close(): void {
     for (const stream of [...this.streams.keys()]) this.detach(stream);

@@ -365,6 +365,8 @@ export class PhoneConnection implements HubPhone {
         return {};
       case "_baya/terminal_read":
         return this.terminals.read(stringParam(params, "terminal"), params["lines"]);
+      case "_baya/terminal_close":
+        return this.terminals.end(stringParam(params, "terminal"));
       case "_baya/screen_info": {
         // Where the phone's Moonlight core reaches Sunshine: this computer's
         // tailnet name, and whether Sunshine is ready to stream.

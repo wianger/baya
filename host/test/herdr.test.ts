@@ -75,6 +75,16 @@ describe("herdr-core", () => {
     terminals.close();
   });
 
+  it("closing a terminal ends its program and removes it", async () => {
+    core = new HerdrCore(async () => [process.execPath, fake]);
+    const hc = core;
+    const terminals = new PhoneTerminals(new Phone(), hc);
+    await terminals.end("t1");
+    const calls = await hc.call("calls", {});
+    expect(calls["methods"]).toEqual(expect.arrayContaining(["terminal.kill", "terminal.rm"]));
+    terminals.close();
+  });
+
   it("errors carry hc's hint, and a lost core comes back on the next call", async () => {
     core = new HerdrCore(async () => [process.execPath, fake]);
     const hc = core;
