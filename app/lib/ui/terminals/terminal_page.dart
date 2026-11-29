@@ -277,7 +277,10 @@ class _TerminalPageState extends State<TerminalPage>
         _modes.feed(bytes);
         _ghostty.write(bytes);
       });
-      _resets = stream.resets.listen((_) => _ghostty.reset());
+      _resets = stream.resets.listen((_) {
+        _modes.reset();
+        _ghostty.reset();
+      });
       _sizes = stream.sizes.listen(_sized);
       unawaited(
         stream.ended.then((reason) {
@@ -1420,6 +1423,15 @@ class ScreenModes {
 
   static final _set = RegExp(r'\x1b\[\?([\d;]+)([hl])');
   String _tail = '';
+
+  void reset() {
+    alt = false;
+    mouse = false;
+    sgr = false;
+    cursorKeys = false;
+    bracketedPaste = false;
+    _tail = '';
+  }
 
   void feed(List<int> bytes) {
     // Latin-1 keeps every byte one character: the escapes are ASCII.

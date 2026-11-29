@@ -115,6 +115,7 @@ final class AppServices {
       const UrlLauncherOpener(),
       currentVersion: _packageInfo.version,
       currentBuildNumber: int.tryParse(_packageInfo.buildNumber) ?? 0,
+      arch: 'arm64',
       enabled: Platform.isAndroid,
     ),
   };
@@ -125,6 +126,12 @@ final class AppServices {
     agentWatch.dispose();
     shortcuts.dispose();
     hosts.dispose();
+    ownerBridge.dispose();
+    identityStore.dispose();
+    storage.dispose();
+    prefs.dispose();
+    selection.dispose();
+    sharedDraft.dispose();
     speech.dispose();
   }
 }

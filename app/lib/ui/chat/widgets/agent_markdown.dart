@@ -99,29 +99,7 @@ class AgentMarkdown extends StatelessWidget {
       // A chip that takes its own room in the line, so the words around
       // it keep their spaces.
       inlineCodeBuilder: (context, code, style, codeStyle) =>
-          baselineWidgetSpan(
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: colors.selection,
-                borderRadius: BorderRadius.circular(5),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 5,
-                  vertical: 1.5,
-                ),
-                child: Text(
-                  code,
-                  style: typo.mono.copyWith(
-                    fontSize: BayaType.caption,
-                    height: 1.35,
-                    color: colors.accent,
-                    letterSpacing: -0.1,
-                  ),
-                ),
-              ),
-            ),
-          ),
+          baselineWidgetSpan(_inlineCodeChip(context, code)),
       blockQuoteBuilder: (context, content, style) =>
           _QuoteCard(edge: colors.accent, child: content),
       // GitHub's `> [!WARNING]`: the same card, titled, its edge in the
@@ -290,6 +268,29 @@ class _QuoteCard extends StatelessWidget {
   );
 }
 
+Widget _inlineCodeChip(BuildContext context, String code) {
+  final colors = context.colors;
+  final typo = context.typo;
+  return DecoratedBox(
+    decoration: BoxDecoration(
+      color: colors.selection,
+      borderRadius: BorderRadius.circular(5),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      child: Text(
+        code,
+        style: typo.mono.copyWith(
+          fontSize: BayaType.caption,
+          height: 1.35,
+          color: colors.accent,
+          letterSpacing: -0.1,
+        ),
+      ),
+    ),
+  );
+}
+
 class _MarkdownTable extends StatelessWidget {
   const _MarkdownTable({required this.rows, required this.style});
 
@@ -348,6 +349,13 @@ class _MarkdownTable extends StatelessWidget {
                               child: GptMarkdown(
                                 field.data.trim(),
                                 textAlign: field.alignment,
+                                onLinkTap: (url, _) =>
+                                    AgentMarkdown._openLink(context, url),
+                                inlineCodeBuilder:
+                                    (context, code, style, codeStyle) =>
+                                        baselineWidgetSpan(
+                                          _inlineCodeChip(context, code),
+                                        ),
                                 style: style.copyWith(
                                   fontSize: BayaType.footnote,
                                   height: 1.4,
@@ -411,10 +419,39 @@ String separateTables(String markdown) {
 
 final _cjkThenLatin = RegExp('([㐀-䶿一-鿿豈-﫿])([A-Za-z0-9])');
 final _latinThenCjk = RegExp('([A-Za-z0-9%])([㐀-䶿一-鿿豈-﫿])');
+final _protectedUrl = RegExp(
+  r'\]\([^)\s]+\)|<https?://[^>]+>|https?://[^\s)\]>]+',
+);
+
+String _spaceProse(String segment) {
+  final out = StringBuffer();
+  var cursor = 0;
+  for (final match in _protectedUrl.allMatches(segment)) {
+    if (match.start > cursor) {
+      out.write(
+        segment
+            .substring(cursor, match.start)
+            .replaceAllMapped(_cjkThenLatin, (m) => '${m[1]} ${m[2]}')
+            .replaceAllMapped(_latinThenCjk, (m) => '${m[1]} ${m[2]}'),
+      );
+    }
+    out.write(match.group(0));
+    cursor = match.end;
+  }
+  if (cursor < segment.length) {
+    out.write(
+      segment
+          .substring(cursor)
+          .replaceAllMapped(_cjkThenLatin, (m) => '${m[1]} ${m[2]}')
+          .replaceAllMapped(_latinThenCjk, (m) => '${m[1]} ${m[2]}'),
+    );
+  }
+  return out.toString();
+}
 
 /// A quarter-em space (U+2005) between Chinese and Latin letters or
 /// digits, as Chinese typesetting asks (W3C clreq) and CSS `text-autospace`
-/// does on the web. Never inside code, nor where a space already is.
+/// does on the web. Never inside code, URLs, nor where a space already is.
 String spaceCjk(String markdown) {
   if (!RegExp('[㐀-鿿]').hasMatch(markdown)) return markdown;
   final out = StringBuffer();
@@ -430,13 +467,7 @@ String spaceCjk(String markdown) {
       final pieces = line.split('`');
       for (var j = 0; j < pieces.length; j++) {
         if (j > 0) out.write('`');
-        out.write(
-          j.isOdd
-              ? pieces[j]
-              : pieces[j]
-                    .replaceAllMapped(_cjkThenLatin, (m) => '${m[1]} ${m[2]}')
-                    .replaceAllMapped(_latinThenCjk, (m) => '${m[1]} ${m[2]}'),
-        );
+        out.write(j.isOdd ? pieces[j] : _spaceProse(pieces[j]));
       }
     }
     if (i < lines.length - 1) out.write('\n');

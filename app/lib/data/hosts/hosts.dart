@@ -83,8 +83,19 @@ class Hosts extends ChangeNotifier {
     }
   }
 
-  Future<void> _sync() async {
+  Future<void> _syncQueue = Future<void>.value();
+  bool _disposed = false;
+
+  Future<void> _sync() {
+    final next = _syncQueue.then((_) => _runSync());
+    _syncQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _runSync() async {
+    if (_disposed) return;
     final peers = await _storage.listPeers();
+    if (_disposed) return;
     final wanted = {for (final p in peers) toStandardB64(p.remoteEpk): p};
     var changed = !_loaded;
     for (final key in _connections.keys.toList()) {
@@ -111,11 +122,12 @@ class Hosts extends ChangeNotifier {
       changed = true;
     }
     _loaded = true;
-    if (changed) notifyListeners();
+    if (changed && !_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _storage.removeListener(_sync);
     for (final host in _connections.values) {
       host.removeListener(notifyListeners);

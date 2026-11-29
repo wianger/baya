@@ -76,10 +76,17 @@ class UpdateBannerViewModel extends ViewModel<UpdateBannerState> {
 
     final dismissed = await _dismissed.dismissedVersion();
     if (_disposed) return;
-    if (dismissed == latest.version) return;
+    if (dismissed == _dismissKey(latest) ||
+        (latest.buildNumber == 0 && dismissed == latest.version)) {
+      return;
+    }
 
     emit(UpdateBannerVisible(latest));
   }
+
+  static String _dismissKey(UpdateInfo info) => info.buildNumber > 0
+      ? '${info.version}+${info.buildNumber}'
+      : info.version;
 
   bool _isNewer(UpdateInfo info) {
     if (info.buildNumber > 0 && currentBuildNumber > 0) {
@@ -112,9 +119,9 @@ class UpdateBannerViewModel extends ViewModel<UpdateBannerState> {
   Future<void> dismiss() async {
     final current = state;
     if (current is! UpdateBannerVisible) return;
-    final version = current.info.version;
+    final key = _dismissKey(current.info);
     emit(const UpdateBannerHidden());
-    await _dismissed.dismiss(version);
+    await _dismissed.dismiss(key);
   }
 
   /// Opens the APK download, or the releases page without a matching artifact.

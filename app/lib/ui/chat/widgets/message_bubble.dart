@@ -462,8 +462,8 @@ class _AssistantBubbleState extends State<AssistantBubble> {
           children: [
             SelectionArea(
               key: const Key('assistant-select'),
-              onSelectionChanged: (content) =>
-                  _selected = content?.plainText ?? '',
+              onSelectionChanged: (content) => _selected =
+                  (content?.plainText ?? '').replaceAll('\u2005', ''),
               contextMenuBuilder: (context, state) {
                 void done() => state.hideToolbar();
                 return AdaptiveTextSelectionToolbar.buttonItems(

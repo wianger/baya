@@ -42,6 +42,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     toScreen: _toScreen,
     pictureSize: () => _picture.size,
     onZoom: _zoom,
+    isZoomed: () => _scale > 1.01,
   );
   final _typing = TextEditingController(text: _blank);
   final _typingFocus = FocusNode();

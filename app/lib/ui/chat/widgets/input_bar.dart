@@ -1186,34 +1186,37 @@ class _SlashPalette extends StatelessWidget {
   final String? error;
   final void Function(String id, String raw) onSelected;
 
-  static final _commands = [
-    _SlashCommand('new', appL10n.newSession, '/new', LucideIcons.squarePen),
-    _SlashCommand(
-      'workspace',
-      appL10n.newWorkspace,
-      '/workspace',
-      LucideIcons.folderPlus,
-    ),
-    _SlashCommand(
-      'attach',
-      appL10n.attachImage,
-      '/attach',
-      LucideIcons.paperclip,
-    ),
-    _SlashCommand(
-      'settings',
-      appL10n.settings,
-      '/settings',
-      LucideIcons.settings2,
-    ),
-    _SlashCommand('pair', appL10n.pairComputer, '/pair', LucideIcons.scanLine),
-    _SlashCommand('about', appL10n.about, '/about', LucideIcons.info),
-  ];
+  List<_SlashCommand> _commands(BuildContext context) {
+    final l10n = context.l10n;
+    return [
+      _SlashCommand('new', l10n.newSession, '/new', LucideIcons.squarePen),
+      _SlashCommand(
+        'workspace',
+        l10n.newWorkspace,
+        '/workspace',
+        LucideIcons.folderPlus,
+      ),
+      _SlashCommand(
+        'attach',
+        l10n.attachImage,
+        '/attach',
+        LucideIcons.paperclip,
+      ),
+      _SlashCommand(
+        'settings',
+        l10n.settings,
+        '/settings',
+        LucideIcons.settings2,
+      ),
+      _SlashCommand('pair', l10n.pairComputer, '/pair', LucideIcons.scanLine),
+      _SlashCommand('about', l10n.about, '/about', LucideIcons.info),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
     final normalized = query.trim().toLowerCase();
-    final matches = _commands
+    final matches = _commands(context)
         .where(
           (c) =>
               normalized.isEmpty ||

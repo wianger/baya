@@ -75,6 +75,11 @@ android {
     buildTypes {
         release {
             if (hasReleaseKeystore) signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
             // Keeps what BouncyCastle and Moonlight's native core look up by name.
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

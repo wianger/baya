@@ -85,6 +85,7 @@ class WsHostSocket implements HostSocket {
     // reported as unhandled (it surfaced as a crash).
     reply.future.ignore();
     WsHostSocket? socket;
+    SocketClosed? closedEarly;
     final pending = <List<int>>[];
     ws.stream.listen(
       (raw) {
@@ -106,7 +107,12 @@ class WsHostSocket implements HostSocket {
             const RpcClosed('The computer closed the connection.'),
           );
         }
-        socket?._finish(SocketClosed(ws.closeCode, ws.closeReason));
+        final closed = SocketClosed(ws.closeCode, ws.closeReason);
+        if (socket != null) {
+          socket._finish(closed);
+        } else {
+          closedEarly = closed;
+        }
       },
     );
 
@@ -132,6 +138,7 @@ class WsHostSocket implements HostSocket {
       for (final frame in pending) {
         ready._receive(frame);
       }
+      if (closedEarly != null) ready._finish(closedEarly!);
       return ready;
     } catch (_) {
       await ws.sink.close();
@@ -155,7 +162,10 @@ class WsHostSocket implements HostSocket {
             _ws.sink.add(frame);
           }
         })
-        .catchError((Object error) => debugPrint('[host] send failed: $error'));
+        .catchError((Object error) {
+          debugPrint('[host] send failed: $error');
+          unawaited(close());
+        });
   }
 
   @override

@@ -77,7 +77,9 @@ object Launcher {
                 .setAction(Intent.ACTION_VIEW)
                 .putExtra(Agents.EXTRA_HOST, host)
                 .putExtra(Agents.EXTRA_SESSION, id)
-            ShortcutInfo.Builder(activity, "session:$host:$id".take(64))
+            // Keep the full session id (UUIDv7) ahead of a short host prefix so
+            // simultaneous sessions on the same host never collide after 64 chars.
+            ShortcutInfo.Builder(activity, "session:$id:${host.take(16)}".take(64))
                 .setShortLabel(title.take(24))
                 .setLongLabel((session["subtitle"] as? String)?.let { "$title · $it" }?.take(48) ?: title.take(48))
                 .setIcon(icon)

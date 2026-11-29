@@ -24,6 +24,7 @@ class ScreenGestures {
     required this.toScreen,
     required this.pictureSize,
     required this.onZoom,
+    this.isZoomed,
     this.mode = PointerMode.touchpad,
     this.speed = 1.6,
   });
@@ -41,6 +42,9 @@ class ScreenGestures {
 
   /// The picture zooms by `scale` about `focal` and pans by `pan`.
   final void Function(double scale, Offset focal, Offset pan) onZoom;
+
+  /// Whether the picture is zoomed in; when true, two-finger drag pans it.
+  final bool Function()? isZoomed;
 
   PointerMode mode;
   double speed;
@@ -163,7 +167,7 @@ class ScreenGestures {
       if ((ratio - 1).abs() > .12) {
         _twoFinger = 'zoom';
       } else if ((center - _centerLast).distance > _slop) {
-        _twoFinger = 'scroll';
+        _twoFinger = (isZoomed?.call() ?? false) ? 'zoom' : 'scroll';
       } else {
         return;
       }
