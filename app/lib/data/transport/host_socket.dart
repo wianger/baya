@@ -154,10 +154,10 @@ class WsHostSocket implements HostSocket {
 
   @override
   void send(Json message) {
-    final plaintext = utf8.encode(jsonEncode(message));
     _outbound = _outbound
         .then((_) async {
-          for (final frame in await sealMessage(_session.send, plaintext)) {
+          final frames = await _inbound.sealJson(message);
+          for (final frame in frames) {
             if (_closed.isCompleted) return;
             _ws.sink.add(frame);
           }
@@ -174,7 +174,7 @@ class WsHostSocket implements HostSocket {
   @override
   Future<void> sendData(int stream, int offset, List<int> bytes) {
     final sent = _outbound.then((_) async {
-      final frame = await sealData(_session.send, stream, offset, bytes);
+      final frame = await _inbound.sealFileData(stream, offset, bytes);
       if (_closed.isCompleted) throw StateError('The socket closed.');
       _ws.sink.add(frame);
     });
@@ -186,6 +186,7 @@ class WsHostSocket implements HostSocket {
   Future<void> _startInbound() async {
     _inbound = await InboundWorker.start(
       _session.receive,
+      sendCipher: _session.send,
       onMessage: (message) {
         if (!_messages.isClosed) _messages.add(message);
       },

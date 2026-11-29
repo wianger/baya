@@ -8,6 +8,7 @@ import 'package:app/data/images/image_picker_service.dart';
 import 'package:app/data/launcher/launcher.dart';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/session_files/session_files_repository.dart';
+import 'package:app/data/storage/local_store.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/update/secure_dismissed_update_store.dart';
 import 'package:app/data/update/update_checker_impl.dart';
@@ -42,7 +43,9 @@ import 'package:provider/provider.dart';
 late final AppServices services;
 
 Future<void> setupDependencies() async {
-  final prefs = Preferences();
+  final prefs = Preferences.withStore(
+    JsonFileKeyValueStore('baya_preferences.json'),
+  );
   await prefs.load();
   final packageInfo = await PackageInfo.fromPlatform();
   await CrashLog.instance.start(
@@ -58,7 +61,10 @@ final class AppServices {
   final PackageInfo _packageInfo;
 
   // ── Infrastructure ────────────────────────────────────────────────────
-  late final storage = PairingStorage();
+  late final storage = PairingStorage(
+    null,
+    JsonFileKeyValueStore('baya_sessions.json'),
+  );
 
   /// The owner key: kept on this phone, backed up to Block Store when
   /// Google Backup allows it.

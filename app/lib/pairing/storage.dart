@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:app/acp/acp.dart';
-
+import 'package:app/data/storage/local_store.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -95,9 +95,13 @@ class PeerRecord {
 /// follows without manual plumbing between screens.
 class PairingStorage extends ChangeNotifier {
   final FlutterSecureStorage _store;
+  final KeyValueStore _sessionsStore;
 
-  PairingStorage([FlutterSecureStorage? store])
-    : _store = store ?? const FlutterSecureStorage();
+  PairingStorage([FlutterSecureStorage? store, KeyValueStore? sessionCache])
+    : _store = store ?? const FlutterSecureStorage(),
+      _sessionsStore =
+          sessionCache ??
+          SecureKeyValueStore(store ?? const FlutterSecureStorage());
 
   // ---- Peer records --------------------------------------------------------
 
@@ -157,6 +161,7 @@ class PairingStorage extends ChangeNotifier {
         await _store.delete(key: key);
       }
     }
+    await _sessionsStore.deleteByPrefix('$_kSessionsService:');
     notifyListeners();
   }
 
@@ -171,15 +176,15 @@ class PairingStorage extends ChangeNotifier {
     String remoteEpk,
     List<SessionSummary> sessions,
   ) async {
-    await _store.write(
-      key: _sessionsKey(remoteEpk),
-      value: jsonEncode([for (final s in sessions) s.toJson()]),
+    await _sessionsStore.write(
+      _sessionsKey(remoteEpk),
+      jsonEncode([for (final s in sessions) s.toJson()]),
     );
   }
 
   Future<List<SessionSummary>> loadSessions(String remoteEpk) async {
     try {
-      final raw = await _store.read(key: _sessionsKey(remoteEpk));
+      final raw = await _sessionsStore.read(_sessionsKey(remoteEpk));
       if (raw == null) return const [];
       return [
         for (final item in jsonDecode(raw) as List<dynamic>)
@@ -191,5 +196,5 @@ class PairingStorage extends ChangeNotifier {
   }
 
   Future<void> deleteSessions(String remoteEpk) =>
-      _store.delete(key: _sessionsKey(remoteEpk));
+      _sessionsStore.delete(_sessionsKey(remoteEpk));
 }
