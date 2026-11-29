@@ -103,3 +103,36 @@ describe("a photo for a pane agent", () => {
     expect(imageFile("", "image/jpeg").endsWith(".jpg")).toBe(true);
   });
 });
+
+describe("when a pane's conversation last changed", () => {
+  it("is its record's last write, not when the host started", async () => {
+    const { PaneSession } = await import("../src/herdr/pane_session.ts");
+    const { mkdtempSync, utimesSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const record = join(mkdtempSync(join(tmpdir(), "rec-")), "s.jsonl");
+    writeFileSync(record, "");
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    utimesSync(record, hourAgo, hourAgo);
+    const pane = {
+      paneId: "w1:p1",
+      tabId: "w1:t1",
+      workspaceId: "w1",
+      agent: "claude",
+      status: "idle" as const,
+      cwd: "/w",
+      title: "",
+      workspace: "w",
+      session: { kind: "path" as const, value: record },
+    };
+    const session = new PaneSession(pane, {} as never, () => {});
+    expect(Date.parse(String(session.info()["updatedAt"]))).toBe(hourAgo.getTime());
+    // Without a record, nothing is known: not "just now".
+    const bare = new PaneSession(
+      { ...pane, agent: "unknown", session: null },
+      {} as never,
+      () => {},
+    );
+    expect(bare.info()["updatedAt"]).toBeNull();
+  });
+});
