@@ -996,5 +996,18 @@
   "questionOwnAnswer": "Or write your own answer",
   "@questionOwnAnswer": {"description": "Question card: free-text answer field"},
   "submitAnswers": "Submit answers",
-  "@submitAnswers": {"description": "Question card: send the picked answers"}
+  "@submitAnswers": {"description": "Question card: send the picked answers"},
+  "attachImageFailed": "Couldn't attach that image",
+  "rePair": "Re-pair",
+  "transcribing": "Transcribing…",
+  "pairingInProgress": "Pairing…",
+  "pairedExclamation": "Paired!",
+  "fontExtraLarge": "XL",
+  "removeAttachment": "Remove attachment",
+  "stopResponse": "Stop response",
+  "playVideo": "Play",
+  "pauseVideo": "Pause",
+  "poorConnection": "Poor connection",
+  "hideToolbar": "Hide toolbar",
+  "showToolbar": "Show toolbar"
 }

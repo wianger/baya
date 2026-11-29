@@ -737,6 +737,9 @@ class _PlayerState extends State<_Player> {
                   children: [
                     IconButton(
                       key: const ValueKey('player-toggle'),
+                      tooltip: value.isPlaying
+                          ? context.l10n.pauseVideo
+                          : context.l10n.playVideo,
                       onPressed: () => value.isPlaying
                           ? _controller.pause()
                           : _controller.play(),

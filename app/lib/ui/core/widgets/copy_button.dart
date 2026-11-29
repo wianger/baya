@@ -15,12 +15,12 @@ class BayaCopyButton extends StatefulWidget {
     super.key,
     required this.text,
     this.color,
-    this.tooltip = 'Copy',
+    this.tooltip,
   });
 
   final String text;
   final Color? color;
-  final String tooltip;
+  final String? tooltip;
 
   @override
   State<BayaCopyButton> createState() => _BayaCopyButtonState();
@@ -53,7 +53,9 @@ class _BayaCopyButtonState extends State<BayaCopyButton> {
     // An icon alone, as Claude's code blocks have it; a tick once copied.
     return IconButton(
       onPressed: _copy,
-      tooltip: _copied ? context.l10n.copied : widget.tooltip,
+      tooltip: _copied
+          ? context.l10n.copied
+          : (widget.tooltip ?? context.l10n.copy),
       visualDensity: VisualDensity.compact,
       iconSize: 16,
       color: tint,

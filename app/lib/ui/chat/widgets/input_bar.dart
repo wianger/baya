@@ -548,7 +548,11 @@ class _InputBarState extends State<InputBar>
     // One motion for the whole change, on one curve: the buttons beside
     // the field fold away as it widens, and the row under it grows in;
     // back the same way when it closes.
-    if (open) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (reduceMotion) {
+      final target = open ? 1.0 : 0.0;
+      if (_openness.value != target) _openness.value = target;
+    } else if (open) {
       if (_openness.status != AnimationStatus.completed &&
           _openness.status != AnimationStatus.forward) {
         _openness.forward();
@@ -698,18 +702,19 @@ class _InlineStopButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return GestureDetector(
+    return IconButton(
       key: const Key('input-bar-inline-stop'),
-      onTap: onTap,
-      child: Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: colors.text,
-          borderRadius: BorderRadius.circular(19),
-        ),
-        child: Icon(LucideIcons.square, color: colors.bg, size: 14),
+      tooltip: context.l10n.stopResponse,
+      onPressed: onTap,
+      style: IconButton.styleFrom(
+        backgroundColor: colors.text,
+        foregroundColor: colors.bg,
+        fixedSize: const Size(38, 38),
+        minimumSize: const Size(48, 48),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.padded,
       ),
+      icon: const Icon(LucideIcons.square, size: 14),
     );
   }
 }
@@ -810,19 +815,34 @@ class _AttachmentPreview extends StatelessWidget {
             ),
           ),
           Positioned(
-            top: -4,
-            right: 8,
-            child: GestureDetector(
-              key: Key('attach-remove-$index'),
-              onTap: onRemove,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.75),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: context.colors.border),
+            top: -12,
+            right: 0,
+            child: Semantics(
+              button: true,
+              label: context.l10n.removeAttachment,
+              child: Tooltip(
+                message: context.l10n.removeAttachment,
+                child: GestureDetector(
+                  key: Key('attach-remove-$index'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onRemove,
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.75),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: context.colors.border),
+                      ),
+                      padding: const EdgeInsets.all(3),
+                      child: const Icon(
+                        LucideIcons.x,
+                        size: 14,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
                 ),
-                padding: const EdgeInsets.all(3),
-                child: const Icon(LucideIcons.x, size: 14, color: Colors.white),
               ),
             ),
           ),
@@ -852,7 +872,7 @@ class _TranscribingStrip extends StatelessWidget {
         ),
         const SizedBox(width: 10),
         Text(
-          'transcribing…',
+          context.l10n.transcribing,
           style: TextStyle(
             fontFamily: kMonoFamily,
             fontSize: BayaType.caption,

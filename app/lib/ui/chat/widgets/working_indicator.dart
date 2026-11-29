@@ -23,7 +23,17 @@ class _AgentWorkingIndicatorState extends State<AgentWorkingIndicator>
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1100),
-    )..repeat();
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (_pulse.isAnimating) _pulse.stop();
+    } else {
+      if (!_pulse.isAnimating) _pulse.repeat();
+    }
   }
 
   @override
@@ -35,6 +45,7 @@ class _AgentWorkingIndicatorState extends State<AgentWorkingIndicator>
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     return Semantics(
       label: context.l10n.agentIsWorking,
       container: true,
@@ -54,8 +65,15 @@ class _AgentWorkingIndicatorState extends State<AgentWorkingIndicator>
                 builder: (context, _) => Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: List.generate(3, (index) {
-                    final phase = (_pulse.value + index * .18) % 1;
-                    final lift = (math.sin(phase * math.pi * 2) + 1) / 2;
+                    final lift = reduceMotion
+                        ? 0.0
+                        : (math.sin(
+                                    ((_pulse.value + index * .18) % 1) *
+                                        math.pi *
+                                        2,
+                                  ) +
+                                  1) /
+                              2;
                     return Transform.translate(
                       key: ValueKey('agent-working-dot-$index'),
                       offset: Offset(0, -2.4 * lift),
@@ -63,7 +81,7 @@ class _AgentWorkingIndicatorState extends State<AgentWorkingIndicator>
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           color: colors.working.withValues(
-                            alpha: .42 + .58 * lift,
+                            alpha: reduceMotion ? .7 : .42 + .58 * lift,
                           ),
                           shape: BoxShape.circle,
                         ),

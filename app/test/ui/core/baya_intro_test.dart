@@ -38,4 +38,22 @@ void main() {
     expect(find.byKey(const Key('baya-intro')), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
   });
+
+  testWidgets('skips the opening when Reduce Motion is enabled', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: MaterialApp(
+          theme: buildLightTheme(),
+          builder: (context, child) => BayaIntro(child: child!),
+          home: const Scaffold(body: Center(child: Text('home'))),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.byKey(const Key('baya-intro')), findsNothing);
+    expect(find.text('home'), findsOneWidget);
+  });
 }

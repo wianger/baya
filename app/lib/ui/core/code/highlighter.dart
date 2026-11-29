@@ -51,53 +51,78 @@ import 'package:re_highlight/re_highlight.dart';
 /// Syntax highlighting for code in the chat, tool calls and files: the
 /// languages agents work in most, coloured to match the app's palette.
 abstract final class CodeHighlighter {
-  static final Highlight _engine = Highlight()
-    ..registerLanguages({
-      'bash': langBash,
-      'c': langC,
-      'cmake': langCmake,
-      'cpp': langCpp,
-      'csharp': langCsharp,
-      'css': langCss,
-      'dart': langDart,
-      'diff': langDiff,
-      'dockerfile': langDockerfile,
-      'dos': langDos,
-      'elixir': langElixir,
-      'go': langGo,
-      'gradle': langGradle,
-      'graphql': langGraphql,
-      'groovy': langGroovy,
-      'haskell': langHaskell,
-      'ini': langIni,
-      'java': langJava,
-      'javascript': langJavascript,
-      'json': langJson,
-      'kotlin': langKotlin,
-      'latex': langLatex,
-      'lua': langLua,
-      'makefile': langMakefile,
-      'markdown': langMarkdown,
-      'nginx': langNginx,
-      'objectivec': langObjectivec,
-      'perl': langPerl,
-      'php': langPhp,
-      'powershell': langPowershell,
-      'protobuf': langProtobuf,
-      'python': langPython,
-      'r': langR,
-      'ruby': langRuby,
-      'rust': langRust,
-      'scala': langScala,
-      'scss': langScss,
-      'shell': langShell,
-      'sql': langSql,
-      'swift': langSwift,
-      'typescript': langTypescript,
-      'vue': langVue,
-      'xml': langXml,
-      'yaml': langYaml,
-    });
+  static final Map<String, Mode> _languages = {
+    'bash': langBash,
+    'c': langC,
+    'cmake': langCmake,
+    'cpp': langCpp,
+    'csharp': langCsharp,
+    'css': langCss,
+    'dart': langDart,
+    'diff': langDiff,
+    'dockerfile': langDockerfile,
+    'dos': langDos,
+    'elixir': langElixir,
+    'go': langGo,
+    'gradle': langGradle,
+    'graphql': langGraphql,
+    'groovy': langGroovy,
+    'haskell': langHaskell,
+    'ini': langIni,
+    'java': langJava,
+    'javascript': langJavascript,
+    'json': langJson,
+    'kotlin': langKotlin,
+    'latex': langLatex,
+    'lua': langLua,
+    'makefile': langMakefile,
+    'markdown': langMarkdown,
+    'nginx': langNginx,
+    'objectivec': langObjectivec,
+    'perl': langPerl,
+    'php': langPhp,
+    'powershell': langPowershell,
+    'protobuf': langProtobuf,
+    'python': langPython,
+    'r': langR,
+    'ruby': langRuby,
+    'rust': langRust,
+    'scala': langScala,
+    'scss': langScss,
+    'shell': langShell,
+    'sql': langSql,
+    'swift': langSwift,
+    'typescript': langTypescript,
+    'vue': langVue,
+    'xml': langXml,
+    'yaml': langYaml,
+  };
+
+  static final Highlight _engine = Highlight()..registerLanguages(_languages);
+
+  static const _embeddedLanguages = {
+    'xml': ['css', 'javascript'],
+    'vue': ['xml', 'css', 'scss', 'javascript', 'typescript'],
+    'markdown': ['xml'],
+    'php': ['xml', 'css', 'javascript'],
+  };
+
+  static List<Token> _tokensIsolated(String code, String resolved) {
+    final mode = _languages[resolved];
+    if (mode == null || code.length > maxLength) return [(code, null)];
+    try {
+      final engine = Highlight()..registerLanguage(resolved, mode);
+      for (final dep in _embeddedLanguages[resolved] ?? const <String>[]) {
+        final depMode = _languages[dep];
+        if (depMode != null) engine.registerLanguage(dep, depMode);
+      }
+      final renderer = _TokenRenderer();
+      engine.highlight(code: code, language: resolved).render(renderer);
+      return renderer.tokens;
+    } catch (_) {
+      return [(code, null)];
+    }
+  }
 
   /// Code larger than this is shown plain: highlighting it would stall a
   /// frame on a phone.
@@ -217,7 +242,8 @@ abstract final class CodeHighlighter {
   /// background isolate so a frame never waits on it.
   static const inlineLength = 4000;
 
-  static final _cache = <(String, int, int), List<Token>>{};
+  static final _cache = <(String, String), List<Token>>{};
+  static final _inFlight = <(String, String), Future<List<Token>>>{};
 
   /// [code] split into runs of text with the scope that colours each.
   /// Pure Dart, so it runs on any isolate.
@@ -235,9 +261,10 @@ abstract final class CodeHighlighter {
 
   /// Tokens from the cache, or null when they still have to be worked out.
   static List<Token>? cachedTokens(String code, String? language) {
-    if (language == null) return [(code, null)];
-    if (code.length <= inlineLength) return tokens(code, language);
-    final key = (language, code.length, code.hashCode);
+    final resolved = resolve(language);
+    if (resolved == null) return [(code, null)];
+    if (code.length <= inlineLength) return tokens(code, resolved);
+    final key = (resolved, code);
     final hit = _cache.remove(key);
     if (hit != null) _cache[key] = hit;
     return hit;
@@ -245,13 +272,39 @@ abstract final class CodeHighlighter {
 
   /// Tokens for long code, worked out on a background isolate and cached.
   static Future<List<Token>> tokensLater(String code, String language) async {
-    final key = (language, code.length, code.hashCode);
-    final result = await Isolate.run(() => tokens(code, language));
-    _cache[key] = result;
-    while (_cache.length > 48) {
-      _cache.remove(_cache.keys.first);
+    final resolved = resolve(language);
+    if (resolved == null || code.length > maxLength) {
+      return [(code, null)];
     }
-    return result;
+    final key = (resolved, code);
+    final hit = _cache.remove(key);
+    if (hit != null) {
+      _cache[key] = hit;
+      return hit;
+    }
+    final pending = _inFlight[key];
+    if (pending != null) return await pending;
+    final future = _computeAndCache(key, code, resolved);
+    _inFlight[key] = future;
+    return await future;
+  }
+
+  static Future<List<Token>> _computeAndCache(
+    (String, String) key,
+    String code,
+    String resolved,
+  ) async {
+    try {
+      final result = await Isolate.run(() => _tokensIsolated(code, resolved));
+      _cache.remove(key);
+      _cache[key] = result;
+      while (_cache.length > 48) {
+        _cache.remove(_cache.keys.first);
+      }
+      return result;
+    } finally {
+      _inFlight.removeWhere((k, _) => k == key);
+    }
   }
 
   /// [tokens] as one span in the theme for [brightness].
@@ -344,12 +397,12 @@ abstract final class CodeHighlighter {
   }
 
   // Black and white like the rest: code reads by weight and shade, keywords
-  // strongest, comments faintest.
+  // strongest, comments muted while staying ≥ 4.5:1 against surface fills.
   static final Map<String, TextStyle> _dark = _theme(
     keyword: const Color(0xFFFFFFFF),
     string: const Color(0xFFB4B4B4),
     number: const Color(0xFFD6D6D6),
-    comment: const Color(0xFF6E6E6E),
+    comment: const Color(0xFF828282),
     title: const Color(0xFFF0F0F0),
     type: const Color(0xFFDCDCDC),
     attr: const Color(0xFFC4C4C4),
@@ -360,7 +413,7 @@ abstract final class CodeHighlighter {
     keyword: const Color(0xFF000000),
     string: const Color(0xFF4F4F4F),
     number: const Color(0xFF2B2B2B),
-    comment: const Color(0xFF8A8A8A),
+    comment: const Color(0xFF666666),
     title: const Color(0xFF111111),
     type: const Color(0xFF262626),
     attr: const Color(0xFF3D3D3D),

@@ -653,8 +653,32 @@ class _TerminalPageState extends State<TerminalPage>
               _KeyBar(
                 ctrl: _ctrl,
                 alt: _alt,
-                onCtrl: () => setState(() => _ctrl = !_ctrl),
-                onAlt: () => setState(() => _alt = !_alt),
+                onCtrl: () {
+                  final next = !_ctrl;
+                  final switched = next && _input == _Input.compose;
+                  setState(() {
+                    _ctrl = next;
+                    if (switched) _input = _Input.keys;
+                  });
+                  if (switched) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _keysFocus.requestFocus();
+                    });
+                  }
+                },
+                onAlt: () {
+                  final next = !_alt;
+                  final switched = next && _input == _Input.compose;
+                  setState(() {
+                    _alt = next;
+                    if (switched) _input = _Input.keys;
+                  });
+                  if (switched) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _keysFocus.requestFocus();
+                    });
+                  }
+                },
                 onKey: _key,
                 onText: _send,
               ),
@@ -1203,35 +1227,50 @@ class _KeyBar extends StatelessWidget {
       required VoidCallback onTap,
       bool on = false,
       IconData? icon,
+      String? semanticsLabel,
       Key? id,
-    }) => Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2.5),
-      child: Material(
-        color: on ? colors.text : colors.inputFill,
-        shape: const StadiumBorder(),
-        child: InkWell(
-          key: id,
-          customBorder: const StadiumBorder(),
-          onTap: onTap,
-          child: Container(
-            constraints: const BoxConstraints(minWidth: 44),
-            height: 36,
-            alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: icon != null
-                ? Icon(icon, size: 18, color: on ? colors.bg : colors.text)
-                : Text(
-                    label,
-                    style: context.typo.monoSmall.copyWith(
-                      fontSize: BayaType.footnote,
-                      fontWeight: FontWeight.w600,
-                      color: on ? colors.bg : colors.text,
-                    ),
-                  ),
+    }) {
+      final child = Container(
+        constraints: const BoxConstraints(minWidth: 44),
+        height: 36,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: icon != null
+            ? Icon(icon, size: 18, color: on ? colors.bg : colors.text)
+            : Text(
+                label,
+                style: context.typo.monoSmall.copyWith(
+                  fontSize: BayaType.footnote,
+                  fontWeight: FontWeight.w600,
+                  color: on ? colors.bg : colors.text,
+                ),
+              ),
+      );
+      final spoken = semanticsLabel ?? label;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2.5),
+        child: Semantics(
+          button: true,
+          toggled: on ? true : null,
+          label: spoken,
+          excludeSemantics: true,
+          child: Tooltip(
+            message: spoken,
+            child: Material(
+              color: on ? colors.text : colors.inputFill,
+              shape: const StadiumBorder(),
+              child: InkWell(
+                key: id,
+                customBorder: const StadiumBorder(),
+                onTap: onTap,
+                child: child,
+              ),
+            ),
           ),
         ),
-      ),
-    );
+      );
+    }
+
     return DecoratedBox(
       decoration: BoxDecoration(
         color: colors.bg,
@@ -1256,22 +1295,31 @@ class _KeyBar extends StatelessWidget {
             key(
               '^C',
               id: const Key('terminal-key-interrupt'),
+              semanticsLabel: 'Ctrl+C',
               onTap: () => onText('\x03'),
             ),
             key(
               '←',
               icon: LucideIcons.arrowLeft,
+              semanticsLabel: 'Left arrow',
               onTap: () => onKey(_Key.left),
             ),
-            key('↑', icon: LucideIcons.arrowUp, onTap: () => onKey(_Key.up)),
+            key(
+              '↑',
+              icon: LucideIcons.arrowUp,
+              semanticsLabel: 'Up arrow',
+              onTap: () => onKey(_Key.up),
+            ),
             key(
               '↓',
               icon: LucideIcons.arrowDown,
+              semanticsLabel: 'Down arrow',
               onTap: () => onKey(_Key.down),
             ),
             key(
               '→',
               icon: LucideIcons.arrowRight,
+              semanticsLabel: 'Right arrow',
               onTap: () => onKey(_Key.right),
             ),
             for (final symbol in const ['/', '-', '|', '~', '*', r'$'])
@@ -1347,19 +1395,16 @@ class _TerminalHistoryPageState extends State<TerminalHistoryPage> {
             );
           }
           // Newest at the bottom, where it opens; only the lines on screen
-          // are built, however long the history.
+          // are built, however long the history, and long lines wrap so wide
+          // output is never clipped off-screen.
           return SelectionArea(
             child: ListView.builder(
               key: const Key('terminal-history'),
               reverse: true,
               padding: const EdgeInsets.fromLTRB(10, 8, 10, 24),
               itemCount: lines.length,
-              itemBuilder: (_, i) => Text(
-                lines[lines.length - 1 - i],
-                style: style,
-                softWrap: false,
-                overflow: TextOverflow.clip,
-              ),
+              itemBuilder: (_, i) =>
+                  Text(lines[lines.length - 1 - i], style: style),
             ),
           );
         },

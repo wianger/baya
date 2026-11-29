@@ -57,8 +57,19 @@ class _RecordingStripState extends State<RecordingStrip>
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
-    )..repeat(reverse: true);
+    );
     _pushSample(widget.level);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (_pulse.isAnimating) _pulse.stop();
+      _pulse.value = 0.5;
+    } else {
+      if (!_pulse.isAnimating) _pulse.repeat(reverse: true);
+    }
   }
 
   @override

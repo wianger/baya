@@ -418,42 +418,53 @@ class _SessionSidebarState extends State<SessionSidebar> {
                             ])
                               if (section.isNotEmpty) ...[
                                 // A heading that folds its list away.
-                                InkWell(
-                                  key: key,
-                                  onTap: () => setState(
-                                    () => _folded.contains(key)
-                                        ? _folded.remove(key)
-                                        : _folded.add(key),
-                                  ),
-                                  child: Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      28,
-                                      14,
-                                      24,
-                                      6,
+                                Semantics(
+                                  button: true,
+                                  expanded: !_folded.contains(key),
+                                  label: title,
+                                  child: InkWell(
+                                    key: key,
+                                    onTap: () => setState(
+                                      () => _folded.contains(key)
+                                          ? _folded.remove(key)
+                                          : _folded.add(key),
                                     ),
-                                    child: Row(
-                                      children: [
-                                        Text(
-                                          title,
-                                          style: context.typo.sansBody.copyWith(
-                                            color: colors.muted,
-                                            fontSize: BayaType.body,
+                                    child: Padding(
+                                      padding: const EdgeInsets.fromLTRB(
+                                        28,
+                                        14,
+                                        24,
+                                        6,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Text(
+                                            title,
+                                            style: context.typo.sansBody
+                                                .copyWith(
+                                                  color: colors.muted,
+                                                  fontSize: BayaType.body,
+                                                ),
                                           ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        AnimatedRotation(
-                                          turns: _folded.contains(key)
-                                              ? -.25
-                                              : 0,
-                                          duration: BayaMotion.fast,
-                                          child: Icon(
-                                            LucideIcons.chevronDown,
-                                            size: 16,
-                                            color: colors.muted,
+                                          const SizedBox(width: 4),
+                                          AnimatedRotation(
+                                            turns: _folded.contains(key)
+                                                ? -.25
+                                                : 0,
+                                            duration:
+                                                MediaQuery.disableAnimationsOf(
+                                                  context,
+                                                )
+                                                ? Duration.zero
+                                                : BayaMotion.fast,
+                                            child: Icon(
+                                              LucideIcons.chevronDown,
+                                              size: 16,
+                                              color: colors.muted,
+                                            ),
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),

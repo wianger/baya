@@ -462,7 +462,7 @@ class ChatPage extends StatelessWidget {
       case AttachHint.pickFailed:
         await showBayaNotice(
           context,
-          title: "Couldn't attach that image",
+          title: context.l10n.attachImageFailed,
           message: context.l10n.tryPickingAgain,
         );
     }
@@ -564,15 +564,31 @@ class _RevokedBanner extends StatelessWidget {
               ),
             ),
           ),
-          GestureDetector(
-            onTap: onRePair,
-            child: Text(
-              'Re-pair',
-              style: TextStyle(
-                color: onError,
-                fontSize: BayaType.caption,
-                fontWeight: FontWeight.w600,
-                decoration: TextDecoration.underline,
+          Semantics(
+            button: true,
+            label: context.l10n.rePair,
+            child: InkWell(
+              onTap: onRePair,
+              borderRadius: BorderRadius.circular(8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44, minWidth: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  child: Center(
+                    child: Text(
+                      context.l10n.rePair,
+                      style: TextStyle(
+                        color: onError,
+                        fontSize: BayaType.caption,
+                        fontWeight: FontWeight.w600,
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ),

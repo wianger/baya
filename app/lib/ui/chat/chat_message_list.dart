@@ -352,7 +352,7 @@ class _ChatMessageListState extends State<ChatMessageList> {
   bool _seenWorking = false;
   List<Object> _items = const [];
   Set<AssistantMsg> _copyOwners = const {};
-  final _built = Map<ChatMessage, (bool, Widget)>.identity();
+  final _built = Map<ChatMessage, (int, Widget)>.identity();
 
   void _refresh() {
     final messages = widget.messages;
@@ -406,11 +406,11 @@ class _ChatMessageListState extends State<ChatMessageList> {
     }
   }
 
-  Widget _once(ChatMessage message, bool flag, Widget Function() build) {
+  Widget _once(ChatMessage message, int flags, Widget Function() build) {
     final hit = _built[message];
-    if (hit != null && hit.$1 == flag) return hit.$2;
+    if (hit != null && hit.$1 == flags) return hit.$2;
     final widget = build();
-    _built[message] = (flag, widget);
+    _built[message] = (flags, widget);
     return widget;
   }
 
@@ -568,7 +568,8 @@ class _ChatMessageListState extends State<ChatMessageList> {
                     child: switch (msg) {
                       UserMsg() => _once(
                         msg,
-                        widget.onEdit != null,
+                        (widget.onEdit != null ? 1 : 0) |
+                            (widget.working ? 2 : 0),
                         () => UserBubble(
                           msg,
                           onEdit: widget.onEdit == null
@@ -579,10 +580,15 @@ class _ChatMessageListState extends State<ChatMessageList> {
                       ),
                       AssistantMsg() => _once(
                         msg,
-                        copyOwners.contains(msg),
+                        (copyOwners.contains(msg) ? 1 : 0) |
+                            (widget.working && itemIdx == items.length - 1
+                                ? 2
+                                : 0),
                         () => AssistantBubble(
                           msg,
                           showCopy: copyOwners.contains(msg),
+                          streaming:
+                              widget.working && itemIdx == items.length - 1,
                           onAsk: widget.onAsk,
                         ),
                       ),

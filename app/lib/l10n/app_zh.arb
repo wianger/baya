@@ -493,5 +493,18 @@
   "submitAnswers": "提交回答",
   "activeSessions": "进行中的会话",
   "noActiveSessions": "没有正在运行或待查看的会话。",
-  "closeTerminal": "关闭终端 {name}"
+  "closeTerminal": "关闭终端 {name}",
+  "attachImageFailed": "无法附加该图片",
+  "rePair": "重新配对",
+  "transcribing": "正在转写…",
+  "pairingInProgress": "正在配对…",
+  "pairedExclamation": "已配对！",
+  "fontExtraLarge": "超大",
+  "removeAttachment": "移除附件",
+  "stopResponse": "停止回复",
+  "playVideo": "播放",
+  "pauseVideo": "暂停",
+  "poorConnection": "网络连接较弱",
+  "hideToolbar": "收起工具栏",
+  "showToolbar": "展开工具栏"
 }

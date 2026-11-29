@@ -102,7 +102,14 @@ class CipherState {
     : _key = SecretKey(key),
       _nonce = nonce;
 
+  // Noise §5.1 forbids reusing or wrapping the 64-bit nonce; on the 64-bit
+  // signed Dart VM int, refuse once reaching INT64_MAX so ++ can never wrap.
+  static const int _maxNonce = 0x7FFFFFFFFFFFFFFF;
+
   List<int> _iv() {
+    if (_nonce < 0 || _nonce == _maxNonce) {
+      throw const NoiseException('Cipher nonce exhausted.');
+    }
     final iv = Uint8List(12);
     ByteData.sublistView(iv).setUint64(4, _nonce, Endian.little);
     return iv;

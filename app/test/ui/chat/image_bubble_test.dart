@@ -53,4 +53,21 @@ void main() {
     expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
     expect(find.byType(Image), findsNothing);
   });
+
+  testWidgets('tapping a valid image opens a zoomable fullscreen preview', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      const MessageImage(data: _png, mime: 'image/png'),
+      'screenshot',
+    );
+    await tester.pump();
+    await tester.tap(find.byType(Image));
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsNothing);
+  });
 }
