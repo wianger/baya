@@ -23,10 +23,19 @@ class _FakePicker implements IImagePickerService {
     return next;
   }
 
+  /// How many photos the gallery gives at a time.
+  int many = 1;
+  int? limit;
+
   @override
-  Future<PickedImage?> pickFromGallery() async {
+  Future<List<PickedImage>> pickFromGallery({required int limit}) async {
     if (fail) throw Exception('boom');
-    return next;
+    this.limit = limit;
+    final one = next;
+    return [
+      if (one != null)
+        for (var i = 0; i < many; i++) one,
+    ];
   }
 }
 
@@ -37,13 +46,13 @@ void main() {
     expect(vm.state, isA<AttachmentAttached>());
     expect(vm.hasImage, isTrue);
 
-    vm.removeImage();
+    vm.removeImage(0);
     expect(vm.state, isA<AttachmentEmpty>());
     expect(vm.hasImage, isFalse);
     vm.dispose();
   });
 
-  test('takeImageForSend returns base64 MessageImage and resets', () async {
+  test('takeImagesForSend returns base64 MessageImage and resets', () async {
     final picker = _FakePicker()
       ..next = PickedImage(
         bytes: Uint8List.fromList([10, 20, 30]),
@@ -52,12 +61,29 @@ void main() {
     final vm = AttachmentViewModel(picker);
     await vm.pickFromGallery();
 
-    final msg = vm.takeImageForSend();
-    expect(msg, isNotNull);
-    expect(msg!.mime, 'image/jpeg');
+    final msg = vm.takeImagesForSend().single;
+    expect(msg.mime, 'image/jpeg');
     expect(base64Decode(msg.data), [10, 20, 30]);
     expect(vm.state, isA<AttachmentEmpty>());
-    expect(vm.takeImageForSend(), isNull); // nothing left
+    expect(vm.takeImagesForSend(), isEmpty); // nothing left
+    vm.dispose();
+  });
+
+  test('photos add up, to nine; one comes off by its X', () async {
+    final picker = _FakePicker()..many = 4;
+    final vm = AttachmentViewModel(picker);
+    await vm.pickFromGallery();
+    await vm.pickFromCamera();
+    expect((vm.state as AttachmentAttached).images, hasLength(5));
+    // The gallery is asked only for what still fits.
+    await vm.pickFromGallery();
+    expect(picker.limit, 4);
+    expect((vm.state as AttachmentAttached).images, hasLength(9));
+    expect(vm.canAddImage, isFalse);
+    vm.removeImage(2);
+    expect((vm.state as AttachmentAttached).images, hasLength(8));
+    expect(vm.canAddImage, isTrue);
+    expect(vm.takeImagesForSend(), hasLength(8));
     vm.dispose();
   });
 

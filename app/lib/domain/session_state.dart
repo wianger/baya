@@ -31,27 +31,37 @@ class MessageImage {
 /// put in place of what is there.
 const askDraftId = 'ask';
 
+bool _sameImages(List<MessageImage> a, List<MessageImage> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 class UserMsg extends ChatMessage {
   final String text;
   final UserMsgStatus status;
-  final MessageImage? image;
+
+  /// The photos sent with it, in order.
+  final List<MessageImage> images;
 
   const UserMsg({
     required super.id,
     required this.text,
     this.status = UserMsgStatus.confirmed,
-    this.image,
+    this.images = const [],
   });
 
   UserMsg copyWith({
     String? text,
     UserMsgStatus? status,
-    MessageImage? image,
+    List<MessageImage>? images,
   }) => UserMsg(
     id: id,
     text: text ?? this.text,
     status: status ?? this.status,
-    image: image ?? this.image,
+    images: images ?? this.images,
   );
 
   @override
@@ -60,10 +70,10 @@ class UserMsg extends ChatMessage {
       other.id == id &&
       other.text == text &&
       other.status == status &&
-      other.image == image;
+      _sameImages(other.images, images);
 
   @override
-  int get hashCode => Object.hash(id, text, status, image);
+  int get hashCode => Object.hash(id, text, status, Object.hashAll(images));
 }
 
 class AssistantMsg extends ChatMessage {

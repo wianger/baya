@@ -57,7 +57,7 @@ void main() {
           id: 'm1',
           text: 'Look',
           status: UserMsgStatus.pending,
-          image: image,
+          images: [image],
         ),
       );
     expect((t.messages.single as UserMsg).status, UserMsgStatus.pending);
@@ -76,7 +76,7 @@ void main() {
       );
     final row = t.messages.single as UserMsg;
     expect(row.status, UserMsgStatus.confirmed);
-    expect(row.image, image);
+    expect(row.images, [image]);
   });
 
   test('a prompt is shown once, however its sending and echo interleave', () {
@@ -99,6 +99,25 @@ void main() {
     expect((t.messages.single as UserMsg).status, UserMsgStatus.pending);
     t.setQueue(const []);
     expect((t.messages.single as UserMsg).status, UserMsgStatus.confirmed);
+  });
+
+  test("photos stay with their prompt when the echo names their files", () {
+    const a = MessageImage(data: 'AAAA', mime: 'image/jpeg');
+    const b = MessageImage(data: 'BBBB', mime: 'image/jpeg');
+    final t = Transcript()
+      ..addPending(
+        const UserMsg(
+          id: 'm1',
+          text: 'Compare',
+          status: UserMsgStatus.pending,
+          images: [a, b],
+        ),
+      )
+      // A pane agent's record: the words, then the files it was given.
+      ..apply(u(chunk('user_message_chunk', 'Compare', 'm1')));
+    final row = t.messages.single as UserMsg;
+    expect(row.status, UserMsgStatus.confirmed);
+    expect(row.images, [a, b]);
   });
 
   test('tool calls are patched in place', () {

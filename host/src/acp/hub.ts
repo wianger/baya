@@ -52,6 +52,12 @@ export class SessionHub {
   /** Agents running in herdr panes, each a conversation of its own. */
   private readonly panes = new Map<string, PaneSession>();
   private paneTimer: NodeJS.Timeout | undefined;
+  /**
+   * Conversations closed here, until their pane is gone (or 30 s): its
+   * agent exited and its shell titled it by its folder, and it must not
+   * come back as a new conversation while it closes.
+   */
+  private readonly closing = new Map<string, number>();
   private readonly phones = new Set<HubPhone>();
   private peers: PeerRecord[] = [];
 
@@ -109,6 +115,7 @@ export class SessionHub {
         const alias = sessionForPane(pane.paneId);
         const id = alias ?? paneSessionId(pane.paneId);
         live.add(id);
+        if ((this.closing.get(id) ?? 0) > Date.now()) continue;
         const known = this.panes.get(id);
         if (known) {
           known.update(pane);
@@ -124,6 +131,7 @@ export class SessionHub {
           this.paneChanged(session);
         }
       }
+      for (const id of this.closing.keys()) if (!live.has(id)) this.closing.delete(id);
       for (const [id, session] of this.panes) {
         if (live.has(id)) continue;
         this.panes.delete(id);
@@ -265,6 +273,7 @@ export class SessionHub {
   async close(id: string): Promise<boolean> {
     const pane = this.panes.get(id);
     if (!pane) return false;
+    this.closing.set(id, Date.now() + 30_000);
     await pane.close();
     this.panes.delete(id);
     this.push("_baya/session_removed", { sessionId: id });

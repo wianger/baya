@@ -136,3 +136,13 @@ describe("when a pane's conversation last changed", () => {
     expect(bare.info()["updatedAt"]).toBeNull();
   });
 });
+
+describe("a prompt typed into a pane", () => {
+  it("closes an @file picker before its Enter", async () => {
+    const { typedPrompt } = await import("../src/herdr/pane_session.ts");
+    expect(typedPrompt("look at this\n@/w/a.txt")).toBe("look at this\n@/w/a.txt ");
+    expect(typedPrompt("@a.txt")).toBe("@a.txt ");
+    expect(typedPrompt("@a.txt what is it")).toBe("@a.txt what is it");
+    expect(typedPrompt("mail me@example.com")).toBe("mail me@example.com");
+  });
+});

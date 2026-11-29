@@ -22,7 +22,10 @@ class _FakePicker implements IImagePickerService {
   @override
   Future<PickedImage?> pickFromCamera() async => next;
   @override
-  Future<PickedImage?> pickFromGallery() async => next;
+  Future<List<PickedImage>> pickFromGallery({required int limit}) async => [
+    next,
+    next,
+  ];
 }
 
 void main() {
@@ -99,15 +102,19 @@ void main() {
       find.byIcon(LucideIcons300.arrowUp),
       findsOneWidget,
     ); // send-mode (#6)
-    // Attach button greys out while an image is attached (one max, #4).
+    // More can join until there are nine.
     expect(
       tester
           .widget<IconButton>(find.byKey(const Key('input-bar-attach')))
           .onPressed,
-      isNull,
+      isNotNull,
     );
+    expect(find.byKey(const Key('attach-remove-1')), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('attach-remove')));
+    await tester.tap(find.byKey(const Key('attach-remove-1')));
+    await tester.pump();
+    expect(find.byKey(const Key('attach-remove-1')), findsNothing);
+    await tester.tap(find.byKey(const Key('attach-remove-0')));
     await tester.pump();
     expect(find.byKey(const Key('attach-preview')), findsNothing);
   });
@@ -115,7 +122,7 @@ void main() {
   testWidgets(
     'send with an attached image + empty caption dispatches the image',
     (tester) async {
-      MessageImage? sent;
+      List<MessageImage>? sent;
       String? sentText;
       await tester.pumpWidget(
         MaterialApp(
@@ -127,7 +134,7 @@ void main() {
                 onOpenAttach: () {},
                 onSend: (text) {
                   sentText = text;
-                  sent = vm.takeImageForSend(); // mirrors chat_page wiring
+                  sent = vm.takeImagesForSend(); // mirrors chat_page wiring
                 },
               ),
             ),
@@ -143,8 +150,8 @@ void main() {
       await tester.pump();
 
       expect(sentText, '');
-      expect(sent, isNotNull);
-      expect(sent!.mime, 'image/jpeg');
+      expect(sent, hasLength(2));
+      expect(sent!.first.mime, 'image/jpeg');
     },
   );
 }

@@ -73,6 +73,15 @@ export function imageFile(base64: string, mime: string): string {
   return file;
 }
 
+/**
+ * What to type for [text]: ending on an `@file` mention, a TUI's file
+ * picker is open and would take the Enter that sends it, so a space closes
+ * it first.
+ */
+export function typedPrompt(text: string): string {
+  return /(?:^|\s)@\S*$/u.test(text) ? `${text} ` : text;
+}
+
 /** Colour and cursor codes, as a screen read with them carries. */
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "gu");
 
@@ -350,7 +359,7 @@ export class PaneSession {
       this.queued.push({ id: messageId, text, after: this.sent });
       this.tellQueue();
     }
-    await this.app.prompt(this.pane.paneId, text);
+    await this.app.prompt(this.pane.paneId, typedPrompt(text));
     this.watch();
     this.startTurn();
     return new Promise((resolve) => this.waiting.push(resolve));

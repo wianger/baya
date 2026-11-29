@@ -34,7 +34,7 @@ class UserBubble extends StatelessWidget {
     final isPending = message.status == UserMsgStatus.pending;
     // When an image is attached the bubble becomes an ImageBubble
     // (thumbnail + caption); otherwise the existing text card.
-    final image = message.image;
+    final images = message.images;
     final colors = context.colors;
     final typo = context.typo;
     return BayaReveal(
@@ -53,8 +53,23 @@ class UserBubble extends StatelessWidget {
                 opacity: isPending ? 0.64 : 1,
                 duration: BayaMotion.fast,
                 curve: BayaMotion.enter,
-                child: image != null
-                    ? ImageBubble(image: image, caption: message.text)
+                child: images.isNotEmpty
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          for (final (i, image) in images.indexed)
+                            Padding(
+                              padding: EdgeInsets.only(top: i == 0 ? 0 : 6),
+                              // The words go under the last photo.
+                              child: ImageBubble(
+                                image: image,
+                                caption: i == images.length - 1
+                                    ? message.text
+                                    : '',
+                              ),
+                            ),
+                        ],
+                      )
                     : BayaSurface(
                         role: BayaSurfaceRole.user,
                         // DeepSeek's bubble: round, its last corner tucked.
