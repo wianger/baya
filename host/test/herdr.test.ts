@@ -89,6 +89,23 @@ describe("herdr-core", () => {
     terminals.close();
   });
 
+  it("a shell the phone made is watched at the size it was made at", async () => {
+    core = new HerdrCore(async () => [process.execPath, fake]);
+    const phone = new Phone();
+    const terminals = new PhoneTerminals(phone, core);
+    await terminals.attach({ terminal: "t9", stream: 4, observe: true });
+    await until(() => phone.bytes.length === 1);
+    // Viewed (so hc keeps its size), not watched only, and the phone told
+    // that size before the first paint.
+    expect(phone.bytes[0]).toMatchObject({ stream: 4, text: "paint 100x30 history=300" });
+    expect(phone.notes.find((n) => n.method === "_baya/terminal_size")?.params).toEqual({
+      stream: 4,
+      cols: 100,
+      rows: 30,
+    });
+    terminals.close();
+  });
+
   it("closing a terminal ends its program and removes it", async () => {
     core = new HerdrCore(async () => [process.execPath, fake]);
     const hc = core;

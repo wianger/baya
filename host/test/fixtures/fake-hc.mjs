@@ -35,7 +35,10 @@ function call({ id, method, params }) {
         ],
       });
     case "terminal.get":
-      return reply(id, { credit });
+      return reply(id, {
+        credit,
+        ...(params.terminal === "t9" ? { labels: { "baya.size": "100x30" } } : {}),
+      });
     case "events.subscribe":
       reply(id, { channel: 1, seq: 1, terminals: [t1] });
       return setTimeout(
@@ -54,7 +57,9 @@ function call({ id, method, params }) {
       return out(
         2,
         0,
-        Buffer.from(`paint ${params.cols}x${params.rows} history=${params.history}`),
+        Buffer.from(
+          `paint ${params.cols}x${params.rows} history=${params.history}${params.observe ? " observe" : ""}`,
+        ),
       );
     case "terminal.kill":
       out(2, 2, Buffer.from(JSON.stringify({ reason: "killed", exit_code: 0 })));

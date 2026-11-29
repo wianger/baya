@@ -25,6 +25,14 @@ const MAX_READ = 10_000;
 /** Events that land within this long reach phones as one change. */
 const SETTLE_MS = 150;
 
+/** A label: the size a phone's shell was made at, `120x40`. */
+const OWN_SIZE = "baya.size";
+
+function ownSize(value: unknown): { cols: number; rows: number } | null {
+  const m = typeof value === "string" ? /^(\d+)x(\d+)$/u.exec(value) : null;
+  return m ? { cols: Number(m[1]), rows: Number(m[2]) } : null;
+}
+
 const size = (value: unknown, max: number): number | null =>
   typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max ? value : null;
 
@@ -179,6 +187,9 @@ export class PhoneTerminals {
       no_parent: true,
       labels: {
         "baya.from": "phone",
+        // The computer's size it was made at: a phone watching it keeps it
+        // there (see attach).
+        ...(cols && rows ? { [OWN_SIZE]: `${cols}x${rows}` } : {}),
         // A session's own terminal, found again by its label.
         ...(typeof params["session"] === "string" && params["session"]
           ? { "baya.session": params["session"] }
@@ -200,7 +211,21 @@ export class PhoneTerminals {
     this.detach(stream);
     // Watching it as it is (a pane shown on the computer too): its size
     // stays the computer's, and the phone is told each new size.
-    const observe = params["observe"] === true;
+    let observe = params["observe"] === true;
+    let cols = size(params["cols"], 1000) ?? 80;
+    let rows = size(params["rows"], 1000) ?? 24;
+    // A shell the phone made has no window sizing it: watched only, hc
+    // puts it back to its headless 200x120. It is viewed at the size it was
+    // made at instead, and the phone told that size.
+    let made: { cols: number; rows: number } | null = null;
+    if (observe) {
+      const info = await this.core.call("terminal.get", { terminal }).catch(() => null);
+      made = ownSize((info?.["labels"] as Json | undefined)?.[OWN_SIZE]);
+      if (made) {
+        observe = false;
+        ({ cols, rows } = made);
+      }
+    }
     const entry: Stream = { terminal, channel: -1, offset: 0, observe, sent: Promise.resolve() };
     this.streams.set(stream, entry);
     // Bytes and sizes reach the phone in the order hc sent them.
@@ -208,14 +233,16 @@ export class PhoneTerminals {
       entry.sent = entry.sent.then(send).catch(() => {});
       return entry.sent;
     };
+    // Its size before its first paint, so the phone draws that at it.
+    if (made) void inOrder(() => this.phone.notify("_baya/terminal_size", { stream, ...made }));
     let result: Json;
     try {
       result = await this.core.open(
         "terminal.attach",
         {
           terminal,
-          cols: size(params["cols"], 1000) ?? 80,
-          rows: size(params["rows"], 1000) ?? 24,
+          cols,
+          rows,
           history: HISTORY,
           resumed: params["resumed"] === true,
           ...(observe ? { observe: true, resize_notifications: true } : {}),
@@ -249,9 +276,10 @@ export class PhoneTerminals {
     }
     entry.channel = result["channel"] as number;
     const facts = result["terminal"] as Json | undefined;
-    const cols = size(facts?.["cols"], 65535);
-    const rows = size(facts?.["rows"], 65535);
-    if (!entry.size && cols && rows) entry.size = { cols, rows };
+    const factCols = size(facts?.["cols"], 65535);
+    const factRows = size(facts?.["rows"], 65535);
+    if (!entry.size && factCols && factRows) entry.size = { cols: factCols, rows: factRows };
+    if (made) entry.size = made;
     // Detached while the reply was on its way.
     if (this.streams.get(stream) !== entry) this.core.closeChannel(entry.channel);
     // Ready to type (and turn the wheel) before the first key: opening it
