@@ -386,8 +386,8 @@ export function claudeQueue(lines: Json[]): string[] {
     }
   }
   // What Claude Code queues for itself (task notifications, subagents'
-  // reports) is not the person's.
-  return queue.filter((content) => !isSystemText(content));
+  // reports) is not the person's; a paste is its words, unwrapped.
+  return queue.flatMap((content) => personText(content) ?? []);
 }
 
 /** Text the agent's harness wrote for itself: `<task-notification>…`. */
@@ -543,8 +543,12 @@ function personText(value: string): string | null {
     const args = /<command-args>([\s\S]*?)<\/command-args>/u.exec(value)?.[1]?.trim() ?? "";
     return args ? `${name} ${args}` : name;
   }
-  // A paste, wrapped by Claude Code: the pasted words.
-  const unwrapped = value.replace(/<\/?pasted_content[^>]*>/gu, "").trim();
+  // A paste, wrapped by Claude Code: the pasted words; a photo it took in
+  // leaves `[Image #3]` where its path was (the phone shows the photo).
+  const unwrapped = value
+    .replace(/<\/?pasted_content[^>]*>/gu, "")
+    .replace(/\[Image #\d+\]/gu, "")
+    .trim();
   const pasted = /<pasted_content/u.test(value);
   return isPersonText(unwrapped) && (pasted || !isSystemText(value)) ? unwrapped : null;
 }
@@ -599,11 +603,11 @@ function fromClaude(lines: Json[]): { updates: Update[]; title: string | null } 
       line["type"] === "attachment" &&
       isObject(queued) &&
       queued["type"] === "queued_command" &&
-      typeof queued["prompt"] === "string" &&
-      !isSystemText(queued["prompt"])
+      typeof queued["prompt"] === "string"
     ) {
+      const said = personText(queued["prompt"]);
       const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
-      updates.push(text("user_message_chunk", queued["prompt"], id));
+      if (said) updates.push(text("user_message_chunk", said, id));
       continue;
     }
     if (line["type"] !== "user" && line["type"] !== "assistant") continue;
