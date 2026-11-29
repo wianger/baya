@@ -26,6 +26,8 @@ class Transcript {
     _messages = null;
     _rows.clear();
     _terminals.clear();
+    _confirmedHere.clear();
+    _pendingSince.clear();
     _sequence = 0;
   }
 
@@ -71,6 +73,7 @@ class Transcript {
   void dropPending(String id) {
     _messages = null;
     _pending.removeWhere((m) => m.id == id);
+    _pendingSince.remove(id);
   }
 
   /// The computer took prompt [id]: no longer queued. Its echo may already
@@ -80,6 +83,7 @@ class Transcript {
     if (sent == null) return;
     _messages = null;
     _pending.remove(sent);
+    _pendingSince.remove(id);
     final echoed = _rows.reversed
         .take(40)
         .whereType<UserMsg>()
@@ -90,10 +94,13 @@ class Transcript {
     }
   }
 
-  /// The same words, whatever the spacing and line breaks.
-  static bool _same(String a, String b) =>
-      a.replaceAll(RegExp(r'\s+'), ' ').trim() ==
-      b.replaceAll(RegExp(r'\s+'), ' ').trim();
+  /// The same non-empty words, whatever the spacing and line breaks.
+  /// Empty strings (e.g. image-only prompts) never match each other by text.
+  static bool _same(String a, String b) {
+    final left = a.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final right = b.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return left.isNotEmpty && left == right;
+  }
 
   /// Ends a turn: nothing is still being written.
   void settle() {

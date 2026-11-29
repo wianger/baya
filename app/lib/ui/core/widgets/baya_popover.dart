@@ -31,81 +31,87 @@ Future<T?> showBayaPopover<T>(
       final media = MediaQuery.of(dialogContext);
       final size = media.size;
       final w = math.min(width, size.width - 24);
-      // Under the finger, kept on screen; it grows from that corner.
+      // Under the finger when room allows; flip above when tapped near the
+      // bottom so the popover is never clipped to a tiny strip.
       final tap = origin ?? Offset(size.width - 24, media.padding.top + 48);
       final left = (tap.dx - w + 28).clamp(12.0, size.width - w - 12);
-      final top = math.max(media.padding.top + 8, tap.dy + 22);
-      final maxHeight = math.max(
-        160.0,
-        size.height - top - media.padding.bottom - 16,
-      );
+      final topBelow = math.max(media.padding.top + 8, tap.dy + 22);
+      final roomBelow = size.height - topBelow - media.padding.bottom - 16;
+      final roomAbove = tap.dy - 14 - media.padding.top - 8;
+      final openAbove = roomBelow < 220 && roomAbove > roomBelow;
+      final maxHeight = math.max(160.0, openAbove ? roomAbove : roomBelow);
+      final reduceMotion = MediaQuery.disableAnimationsOf(dialogContext);
       final curved = CurvedAnimation(
         parent: animation,
         curve: BayaMotion.enter,
         reverseCurve: BayaMotion.exit,
       );
       final colors = dialogContext.colors;
+      final card = ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Material(
+          type: MaterialType.transparency,
+          child: BayaSurface(
+            key: popoverKey,
+            role: BayaSurfaceRole.floating,
+            radius: 24,
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (title != null) ...[
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: dialogContext.typo.sansBody.copyWith(
+                      fontSize: BayaType.callout,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (subtitle != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: dialogContext.typo.sansBody.copyWith(
+                        fontSize: BayaType.footnote,
+                        color: colors.muted,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                ],
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Builder(builder: builder),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
       return Stack(
         children: [
           Positioned(
             left: left,
-            top: top,
+            top: openAbove ? null : topBelow,
+            bottom: openAbove ? size.height - (tap.dy - 14) : null,
             width: w,
-            child: FadeTransition(
-              opacity: curved,
-              child: ScaleTransition(
-                scale: Tween(begin: .92, end: 1.0).animate(curved),
-                alignment: Alignment(
-                  ((tap.dx - left) / w * 2 - 1).clamp(-1.0, 1.0),
-                  -1,
-                ),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: maxHeight),
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: BayaSurface(
-                      key: popoverKey,
-                      role: BayaSurfaceRole.floating,
-                      radius: 24,
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (title != null) ...[
-                            Text(
-                              title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: dialogContext.typo.sansBody.copyWith(
-                                fontSize: BayaType.callout,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            if (subtitle != null) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                subtitle,
-                                style: dialogContext.typo.sansBody.copyWith(
-                                  fontSize: BayaType.footnote,
-                                  color: colors.muted,
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 10),
-                          ],
-                          Flexible(
-                            child: SingleChildScrollView(
-                              child: Builder(builder: builder),
-                            ),
-                          ),
-                        ],
+            child: reduceMotion
+                ? card
+                : FadeTransition(
+                    opacity: curved,
+                    child: ScaleTransition(
+                      scale: Tween(begin: .92, end: 1.0).animate(curved),
+                      alignment: Alignment(
+                        ((tap.dx - left) / w * 2 - 1).clamp(-1.0, 1.0),
+                        openAbove ? 1 : -1,
                       ),
+                      child: card,
                     ),
                   ),
-                ),
-              ),
-            ),
           ),
         ],
       );

@@ -134,6 +134,15 @@ class SessionController extends ChangeNotifier {
   static final _kept = <String, _Kept>{};
   static const _keep = 6;
 
+  /// Clears cached transcripts for [hostKey] (e.g. when the computer is unpaired).
+  static void clearCacheForHost(String hostKey) {
+    final prefix = '$hostKey/';
+    _kept.removeWhere((key, _) => key.startsWith(prefix));
+  }
+
+  /// Clears every cached transcript (e.g. after owner identity rotation).
+  static void clearAllCache() => _kept.clear();
+
   void _restore() {
     final kept = _kept.remove('${host.key}/$sessionId');
     if (kept == null) {

@@ -468,9 +468,7 @@ class _ChatMessageListState extends State<ChatMessageList> {
                 final id = value.$2;
                 if (id == _workingRow) return showWorkingIndicator ? 0 : null;
                 final at = _rowIndex[id];
-                return at == null
-                    ? null
-                    : items.length - 1 - at + leadingRows;
+                return at == null ? null : items.length - 1 - at + leadingRows;
               },
               separatorBuilder: (context, idx) {
                 // Tight gap when adjacent to a tool-run card; normal gap

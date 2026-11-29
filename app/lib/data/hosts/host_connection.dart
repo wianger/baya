@@ -166,10 +166,9 @@ class HostConnection extends ChangeNotifier {
     _sessionRefs.remove(sessionId);
     if (isOnline) {
       unawaited(
-        call(
-          'session/close',
-          {'sessionId': sessionId},
-        ).then((_) {}, onError: (_) {}),
+        call('session/close', {
+          'sessionId': sessionId,
+        }).then((_) {}, onError: (_) {}),
       );
     }
   }
@@ -212,10 +211,11 @@ class HostConnection extends ChangeNotifier {
     if (peer == null || _status != HostStatus.online) {
       return Future.error(RpcClosed(_offlineMessage));
     }
-    final call = peer.call(method, params);
-    return timeout == Duration.zero
-        ? call
-        : call.timeout(timeout ?? _callTimeout);
+    return peer.call(
+      method,
+      params,
+      timeout == Duration.zero ? null : (timeout ?? _callTimeout),
+    );
   }
 
   void notify(String method, [Json params = const {}]) =>

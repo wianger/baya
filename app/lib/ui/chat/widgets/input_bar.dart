@@ -822,11 +822,7 @@ class _AttachmentPreview extends StatelessWidget {
                   border: Border.all(color: context.colors.border),
                 ),
                 padding: const EdgeInsets.all(3),
-                child: const Icon(
-                  LucideIcons.x,
-                  size: 14,
-                  color: Colors.white,
-                ),
+                child: const Icon(LucideIcons.x, size: 14, color: Colors.white),
               ),
             ),
           ),

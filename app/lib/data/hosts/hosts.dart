@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/host_connection.dart';
+import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/pairing/storage.dart';
@@ -101,6 +102,7 @@ class Hosts extends ChangeNotifier {
     for (final key in _connections.keys.toList()) {
       if (wanted.containsKey(key)) continue;
       final gone = _connections.remove(key)!;
+      SessionController.clearCacheForHost(gone.key);
       gone.removeListener(notifyListeners);
       gone.dispose();
       changed = true;

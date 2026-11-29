@@ -52,6 +52,7 @@ class BayaIdentityPlugin :
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink = null
+        executor.shutdownNow()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -91,7 +92,7 @@ class BayaIdentityPlugin :
 
             "delete" -> runOnExecutor(result) {
                 store.delete()
-                lastEmittedBlob = null
+                mainHandler.post { lastEmittedBlob = null }
                 null
             }
 

@@ -265,9 +265,7 @@ class _BayaAppState extends State<BayaApp> with WidgetsBindingObserver {
                   2.2,
                 );
                 return MediaQuery(
-                  data: media.copyWith(
-                    textScaler: TextScaler.linear(combined),
-                  ),
+                  data: media.copyWith(textScaler: TextScaler.linear(combined)),
                   child: BayaTapOrigin.track(
                     BayaIntro(
                       enabled: !_underTest,

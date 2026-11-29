@@ -347,9 +347,7 @@ void main() {
     conn.dispose();
   });
 
-  test(
-    'overlapping controllers defer session/close until the last disposes',
-    () async {
+  test('overlapping controllers defer session/close until the last disposes', () async {
     final (host, conn) = await online(FakeHost(sessions: [testSession()]));
     final first = SessionController(conn, 's1');
     await settle();
