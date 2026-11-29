@@ -1,3 +1,11 @@
+This repository contains components under different licenses:
+
+- `host/` and top-level tooling/documentation: MIT License (below; see `host/LICENSE`).
+- `app/`: GNU General Public License v3.0 (see `app/LICENSE` and `app/NOTICE`),
+  because it incorporates Moonlight components licensed under GPL-3.0.
+
+---
+
 MIT License
 
 Copyright (c) 2026 Jacob Moura
