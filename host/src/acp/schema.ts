@@ -6,12 +6,6 @@
 
 export const PROTOCOL_VERSION = 1;
 
-/** `text`, `image`, `audio`, `resource_link` or `resource`. */
-export type ContentBlock = { type: string; [key: string]: unknown };
-
-/** One `session/update` payload; `sessionUpdate` is the discriminator. */
-export type SessionUpdate = { sessionUpdate: string; [key: string]: unknown };
-
 interface PromptCapabilities {
   image?: boolean;
   audio?: boolean;
@@ -34,15 +28,6 @@ export interface InitializeResponse {
   agentCapabilities?: AgentCapabilities;
   agentInfo?: { name: string; title?: string | null; version: string } | null;
   authMethods?: Array<{ id: string; name: string; description?: string | null }>;
-}
-
-export interface SessionSetup {
-  configOptions?: unknown[] | null;
-  modes?: { currentModeId: string; availableModes: unknown[] } | null;
-}
-
-export interface NewSessionResponse extends SessionSetup {
-  sessionId: string;
 }
 
 type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
