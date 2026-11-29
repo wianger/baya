@@ -40,6 +40,16 @@ export function resumeArgs(
   sessionId: string,
   conversationExists: boolean,
 ): string[] | null {
+  if (
+    !sessionId ||
+    sessionId.length > 128 ||
+    !/^[A-Za-z0-9._-]+$/u.test(sessionId) ||
+    sessionId === "." ||
+    sessionId === ".." ||
+    sessionId.includes("..")
+  ) {
+    return null;
+  }
   switch (agent) {
     case "claude":
       // Nothing said yet: no file to resume, so it starts under that id.

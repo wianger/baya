@@ -13,12 +13,29 @@ interface SpawnPlan extends SpawnTarget {
 }
 
 const WINDOWS_EXECUTABLE_EXTENSIONS = [".exe", ".cmd", ".bat", ".com"];
+const CMD_UNSAFE = /[\0\r\n]/u;
+const CMD_META = /[\s"&|<>^%!()]/u;
+
+/**
+ * Escapes one argument for `cmd.exe /d /s /c` so batch metacharacters
+ * (`& | < > ^ % ! ( ) "`) cannot inject extra commands or expand env vars.
+ */
+function escapeCmdArg(arg: string): string {
+  if (CMD_UNSAFE.test(arg)) {
+    throw new Error("Command arguments cannot contain NUL or newline characters.");
+  }
+  if (arg === "") return '""';
+  if (!CMD_META.test(arg)) return arg;
+  // Caret-escaping outside quotes disables every cmd.exe operator and prevents
+  // %VAR% / !VAR! expansion (which still occurs inside double quotes).
+  return arg.replace(/([&|<>^%!()"\s])/gu, "^$1");
+}
 
 function quotedWindowsCommand(command: string, args: string[]): string {
-  return [
-    `"${command.replace(/"/g, '""')}"`,
-    ...args.map((arg) => (/[\s"]/u.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg)),
-  ].join(" ");
+  if (CMD_UNSAFE.test(command) || /["&|<>^%!]/u.test(command)) {
+    throw new Error("Command path contains unsupported batch characters.");
+  }
+  return [`"${command}"`, ...args.map(escapeCmdArg)].join(" ");
 }
 
 function resolveExecutable(

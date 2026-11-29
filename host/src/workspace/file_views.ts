@@ -9,12 +9,14 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { promisify } from "node:util";
-import { gunzipSync, inflateRawSync } from "node:zlib";
+import { gunzip, inflateRaw } from "node:zlib";
 import { RpcError } from "../acp/jsonrpc.ts";
 import { findExecutable } from "./directories.ts";
 import { bayaFolder, inside, safeFileName } from "./transfer.ts";
 
 const run = promisify(execFile);
+const gunzipAsync = promisify(gunzip);
+const inflateRawAsync = promisify(inflateRaw);
 const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 100 * 1024 * 1024;
 const MAX_ENTRIES = 5000;
@@ -26,7 +28,7 @@ interface ArchiveEntry {
 }
 
 interface Located extends ArchiveEntry {
-  read: () => Buffer;
+  read: () => Promise<Buffer>;
 }
 
 function kindOf(path: string): "zip" | "tar" | "tgz" | null {
@@ -53,7 +55,9 @@ function zipEntries(data: Buffer): Located[] {
   if (at === 0xffffffff) throw new Error("Zip64 archives can't be opened yet.");
   const entries: Located[] = [];
   for (let n = 0; n < count && n < MAX_ENTRIES; n++) {
-    if (data.readUInt32LE(at) !== 0x02014b50) throw new Error("The zip archive is damaged.");
+    if (at + 46 > data.length || data.readUInt32LE(at) !== 0x02014b50) {
+      throw new Error("The zip archive is damaged.");
+    }
     const flags = data.readUInt16LE(at + 8);
     const method = data.readUInt16LE(at + 10);
     const packed = data.readUInt32LE(at + 20);
@@ -62,22 +66,30 @@ function zipEntries(data: Buffer): Located[] {
     const extraLength = data.readUInt16LE(at + 30);
     const commentLength = data.readUInt16LE(at + 32);
     const local = data.readUInt32LE(at + 42);
+    const nextAt = at + 46 + nameLength + extraLength + commentLength;
+    if (nextAt > data.length) throw new Error("The zip archive is damaged.");
     const raw = data.subarray(at + 46, at + 46 + nameLength);
     const name = raw.toString(flags & 0x800 ? "utf8" : "latin1");
     entries.push({
       name,
       size,
       directory: name.endsWith("/"),
-      read: () => {
+      read: async () => {
         if (flags & 0x1) throw new Error("This entry is encrypted.");
+        if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50) {
+          throw new Error("The zip archive is damaged.");
+        }
         const start = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
+        if (start > data.length || packed > data.length - start) {
+          throw new Error("The zip archive is damaged.");
+        }
         const body = data.subarray(start, start + packed);
         if (method === 0) return Buffer.from(body);
-        if (method === 8) return inflateRawSync(body, { maxOutputLength: MAX_ENTRY_BYTES });
+        if (method === 8) return await inflateRawAsync(body, { maxOutputLength: MAX_ENTRY_BYTES });
         throw new Error("This entry is compressed in a way Baya can't read.");
       },
     });
-    at += 46 + nameLength + extraLength + commentLength;
+    at = nextAt;
   }
   return entries;
 }
@@ -94,11 +106,20 @@ function tarEntries(data: Buffer): Located[] {
         .subarray(start, start + length)
         .toString("utf8")
         .replace(/\0.*$/su, "");
-    const size = Number.parseInt(field(124, 12).trim() || "0", 8);
+    const rawSize = field(124, 12).trim();
+    if (rawSize && !/^[0-7]+$/u.test(rawSize)) {
+      throw new Error("The tar archive is damaged.");
+    }
+    const size = rawSize ? Number.parseInt(rawSize, 8) : 0;
+    const body = at + 512;
+    if (!Number.isSafeInteger(size) || size < 0 || size > data.length - body) {
+      throw new Error("The tar archive is damaged.");
+    }
     const type = field(156, 1);
     const prefix = field(345, 155);
-    const body = at + 512;
-    at = body + Math.ceil(size / 512) * 512;
+    const nextAt = body + Math.ceil(size / 512) * 512;
+    if (nextAt <= at) throw new Error("The tar archive is damaged.");
+    at = nextAt;
     if (type === "L") {
       longName = data
         .subarray(body, body + size)
@@ -114,7 +135,7 @@ function tarEntries(data: Buffer): Located[] {
       name: directory && !name.endsWith("/") ? `${name}/` : name,
       size,
       directory,
-      read: () => Buffer.from(data.subarray(body, body + size)),
+      read: async () => Buffer.from(data.subarray(body, body + size)),
     });
   }
   return entries;
@@ -127,7 +148,7 @@ async function entriesOf(path: string): Promise<Located[]> {
   const data = await readFile(path);
   if (kind === "zip") return zipEntries(data);
   return tarEntries(
-    kind === "tgz" ? gunzipSync(data, { maxOutputLength: MAX_ARCHIVE_BYTES }) : data,
+    kind === "tgz" ? await gunzipAsync(data, { maxOutputLength: MAX_ARCHIVE_BYTES }) : data,
   );
 }
 
@@ -136,7 +157,8 @@ export async function listArchive(
   cwd: string,
   input: string,
 ): Promise<{ entries: ArchiveEntry[]; truncated: boolean }> {
-  const path = await inside(cwd, input);
+  const root = await inside(cwd, undefined);
+  const path = await inside(root, input);
   const entries = await entriesOf(path);
   return {
     entries: entries.map(({ name, size, directory }) => ({ name, size, directory })),
@@ -171,9 +193,9 @@ export async function extractEntry(
     ...parts.map((part) => safeFileName(part)),
   );
   await mkdir(dirname(target), { recursive: true });
-  const bytes = entry.read();
+  const bytes = await entry.read();
   await writeFile(target, bytes);
-  return { path: target, name: basename(target), size: bytes.length };
+  return { path: await inside(root, target), name: basename(target), size: bytes.length };
 }
 
 const OFFICE = /\.(docx?|xlsx?|pptx?|odt|ods|odp|rtf)$/iu;

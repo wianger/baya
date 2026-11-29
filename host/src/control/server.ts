@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Conversation, SessionHub } from "../acp/hub.ts";
@@ -70,8 +70,16 @@ export class ControlServer {
       pid: process.pid,
       started_at: Date.now(),
     };
-    mkdirSync(dirname(controlInfoPath()), { recursive: true, mode: 0o700 });
-    writeFileSync(controlInfoPath(), `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+    const infoPath = controlInfoPath();
+    mkdirSync(dirname(infoPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${infoPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    writeFileSync(tmpPath, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Windows ignores POSIX chmod.
+    }
+    renameSync(tmpPath, infoPath);
     return info;
   }
 
@@ -92,8 +100,14 @@ export class ControlServer {
 
   private accept(socket: Socket): void {
     socket.setEncoding("utf8");
+    socket.on("error", () => {
+      // Client disconnected or reset the local control socket.
+    });
+    socket.setTimeout(30_000, () => socket.destroy());
     let buffer = "";
+    let handled = false;
     socket.on("data", (chunk: string) => {
+      if (handled) return;
       buffer += chunk;
       if (buffer.length > 1024 * 1024) {
         socket.destroy();
@@ -101,6 +115,8 @@ export class ControlServer {
       }
       const newline = buffer.indexOf("\n");
       if (newline < 0) return;
+      handled = true;
+      socket.setTimeout(0);
       const line = buffer.slice(0, newline);
       buffer = "";
       void this.handleLine(socket, line);
@@ -115,7 +131,7 @@ export class ControlServer {
       socket.end(`${JSON.stringify({ id: "", ok: false, error: "Invalid JSON." })}\n`);
       return;
     }
-    if (request.token !== this.token) {
+    if (typeof request.token !== "string" || !sameToken(request.token, this.token)) {
       socket.end(`${JSON.stringify({ id: request.id, ok: false, error: "Unauthorized." })}\n`);
       return;
     }
@@ -192,4 +208,10 @@ export class ControlServer {
         return { stopping: true };
     }
   }
+}
+
+function sameToken(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
 }

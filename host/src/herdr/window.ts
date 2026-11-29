@@ -30,9 +30,20 @@ const sameFolder = (a: string, b: string) => {
   return norm(a) === norm(b);
 };
 
-/** One word for a shell line, quoted where it needs to be. */
-const quote = (word: string) =>
-  /^[\w./:=@-]+$/u.test(word) ? word : `"${word.replace(/"/gu, '\\"')}"`;
+/** One word for a shell line, safely quoted against shell metacharacters. */
+const quote = (word: string) => {
+  if (/[\0\r\n]/u.test(word)) {
+    throw new Error("Terminal command argument contains control characters.");
+  }
+  if (/^[\w./:=@-]+$/u.test(word)) return word;
+  if (process.platform === "win32") {
+    if (/[&|<>^%!"]/u.test(word)) {
+      return word.replace(/([&|<>^%!()"\s])/gu, "^$1");
+    }
+    return `"${word}"`;
+  }
+  return `'${word.replace(/'/gu, "'\\''")}'`;
+};
 
 interface SpaceInfo {
   id: string;

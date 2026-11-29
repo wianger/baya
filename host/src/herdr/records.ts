@@ -16,8 +16,21 @@ import { agyRecord, agyRecordsIn, agySteps, lastWrite } from "./agy.ts";
 
 export type Update = Json;
 
+/** Validates an external agent session id so it cannot traverse paths or inject shell args. */
+export function isSafeSessionId(sessionId: string): boolean {
+  return (
+    sessionId.length > 0 &&
+    sessionId.length <= 128 &&
+    /^[A-Za-z0-9._-]+$/u.test(sessionId) &&
+    sessionId !== "." &&
+    sessionId !== ".." &&
+    !sessionId.includes("..")
+  );
+}
+
 /** Where [agent] keeps the conversation [sessionId] begun in [cwd]. */
 export function locateRecord(agent: string, sessionId: string, cwd: string): string | null {
+  if (!isSafeSessionId(sessionId)) return null;
   const home = homedir();
   switch (agentFamily(agent)) {
     case "claude": {

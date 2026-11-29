@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   type FileHandle,
+  lstat,
   mkdir,
   open,
   realpath,
@@ -55,12 +56,46 @@ export async function inside(root: string, input: string | undefined): Promise<s
 /**
  * `<root>/.baya/<parts>`, created, for what Baya keeps in a session's folder
  * (uploads, extracted and converted files); `.baya` stays out of git.
+ * Refuses symlinks anywhere along the `.baya` chain so a crafted repository
+ * cannot redirect writes outside the session folder.
  */
 export async function bayaFolder(root: string, ...parts: string[]): Promise<string> {
-  const dir = join(root, ".baya", ...parts);
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(root, ".baya", ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
-  return dir;
+  const realRoot = await realpath(root);
+  const segments = [".baya", ...parts.flatMap((part) => part.split(/[\\/]+/u)).filter(Boolean)];
+  let current = realRoot;
+  for (const segment of segments) {
+    if (segment === "." || segment === ".." || segment.includes("\0")) {
+      throw new TransferError("That path is outside this session directory.");
+    }
+    current = join(current, segment);
+    try {
+      const existing = await lstat(current);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new TransferError("Refusing to follow a symbolic link inside .baya.");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await mkdir(current);
+    }
+  }
+  const realDir = await realpath(current);
+  if (!isInside(realRoot, realDir)) {
+    throw new TransferError("That path is outside this session directory.");
+  }
+  const gitignore = join(realRoot, ".baya", ".gitignore");
+  try {
+    const info = await lstat(gitignore);
+    if (info.isSymbolicLink()) {
+      throw new TransferError("Refusing to follow a symbolic link inside .baya.");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      await writeFile(gitignore, "*\n", { flag: "wx" }).catch(() => {});
+    } else {
+      throw error;
+    }
+  }
+  return realDir;
 }
 
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;

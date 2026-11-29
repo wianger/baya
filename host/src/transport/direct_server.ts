@@ -36,6 +36,7 @@ const SEND_BUFFER = 4 * 1024 * 1024;
 export const PROLOGUE = Buffer.from("baya/1", "ascii");
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PING_MS = 25_000;
+const MAX_CONNECTIONS = 64;
 /** Closed: the handshake or the transport failed. */
 const CLOSE_NOISE = 4002;
 
@@ -50,45 +51,82 @@ export class DirectServer {
 
   /** Accepts a WebSocket upgrade from one of the pairing listeners. */
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.wss.clients.size >= MAX_CONNECTIONS) {
+      socket.destroy();
+      return;
+    }
     this.wss.handleUpgrade(request, socket, head, (ws) => this.accept(ws));
   }
 
   private keys(): Promise<{ ed25519: Ed25519Keypair; noise: KeyPair }> {
-    this.identity ??= getOrCreateEd25519Keypair().then((ed25519) => ({
-      ed25519,
-      noise: keyPairFromPrivate(x25519FromEd25519Seed(ed25519.secretKey)),
-    }));
+    this.identity ??= getOrCreateEd25519Keypair()
+      .then((ed25519) => ({
+        ed25519,
+        noise: keyPairFromPrivate(x25519FromEd25519Seed(ed25519.secretKey)),
+      }))
+      .catch((error: unknown) => {
+        // Allow a subsequent connection to retry if the keyring was temporarily locked.
+        this.identity = null;
+        throw error;
+      });
     return this.identity;
   }
 
   private accept(socket: WebSocket): void {
-    const timer = setTimeout(() => socket.terminate(), HANDSHAKE_TIMEOUT_MS);
-    // The phone waits for the reply before sending anything else, so one
-    // listener is enough until the handshake is done.
-    socket.once("message", (raw, isBinary) => {
-      void this.keys().then(({ noise }) => {
-        clearTimeout(timer);
-        try {
-          if (!isBinary) throw new NoiseError("Expected a handshake.");
-          this.handshake(socket, noise, toBuffer(raw));
-        } catch {
-          // Most often a phone that paired with an earlier key of this
-          // computer: say so, or the phone just never gets in.
-          logOnce(
-            "handshake",
-            "A phone reached this host but the encrypted handshake failed; if it keeps happening, the phone holds an old key of this computer: pair it again.",
-          );
-          socket.close(CLOSE_NOISE, "handshake");
-        }
-      });
+    socket.on("error", () => {
+      // Closed or reset sockets are handled by the close listener.
     });
+    const timer = setTimeout(() => socket.terminate(), HANDSHAKE_TIMEOUT_MS);
+    socket.once("close", () => clearTimeout(timer));
+    let hello: { raw: RawData; isBinary: boolean } | null = null;
+    const queued: { raw: RawData; isBinary: boolean }[] = [];
+    const onEarlyMessage = (raw: RawData, isBinary: boolean) => {
+      if (!hello) {
+        hello = { raw, isBinary };
+        void this.keys().then(
+          ({ noise }) => {
+            clearTimeout(timer);
+            socket.off("message", onEarlyMessage);
+            if (socket.readyState !== socket.OPEN) return;
+            try {
+              if (!hello!.isBinary) throw new NoiseError("Expected a handshake.");
+              this.handshake(socket, noise, toBuffer(hello!.raw), queued);
+            } catch {
+              // Most often a phone that paired with an earlier key of this
+              // computer: say so, or the phone just never gets in.
+              logOnce(
+                "handshake",
+                "A phone reached this host but the encrypted handshake failed; if it keeps happening, the phone holds an old key of this computer: pair it again.",
+              );
+              socket.close(CLOSE_NOISE, "handshake");
+            }
+          },
+          () => {
+            clearTimeout(timer);
+            socket.off("message", onEarlyMessage);
+            if (socket.readyState === socket.OPEN) socket.close(1011, "identity unavailable");
+          },
+        );
+      } else if (queued.length < 32) {
+        queued.push({ raw, isBinary });
+      }
+    };
+    socket.on("message", onEarlyMessage);
   }
 
-  private handshake(socket: WebSocket, noise: KeyPair, hello: Buffer): void {
+  private handshake(
+    socket: WebSocket,
+    noise: KeyPair,
+    hello: Buffer,
+    queued: { raw: RawData; isBinary: boolean }[] = [],
+  ): void {
     const responder = new Responder({ prologue: PROLOGUE, staticKey: noise });
     const { payload, remoteStatic } = responder.readMessage(hello);
     const claim = JSON.parse(payload.toString("utf8")) as { ed25519?: unknown };
-    const phoneKey = Buffer.from(String(claim.ed25519), "base64");
+    if (typeof claim.ed25519 !== "string") {
+      throw new NoiseError("The phone's identity is missing.");
+    }
+    const phoneKey = Buffer.from(claim.ed25519, "base64");
     if (phoneKey.length !== 32 || !x25519PublicFromEd25519(phoneKey).equals(remoteStatic)) {
       throw new NoiseError("The phone's identity does not match its key.");
     }
@@ -126,7 +164,7 @@ export class DirectServer {
       answered = false;
       socket.ping();
     }, PING_MS);
-    socket.on("message", (raw, isBinary) => {
+    const onMessage = (raw: RawData, isBinary: boolean) => {
       try {
         if (!isBinary) throw new NoiseError("Expected a binary frame.");
         const message = reader.read(session.receive, toBuffer(raw));
@@ -138,11 +176,16 @@ export class DirectServer {
         // A failed frame leaves the counters out of step: the stream is over.
         socket.close(CLOSE_NOISE, "transport");
       }
-    });
+    };
+    socket.on("message", onMessage);
     socket.on("close", () => {
       clearInterval(ping);
       phone.closed();
     });
+    for (const item of queued) {
+      if (socket.readyState !== socket.OPEN) break;
+      onMessage(item.raw, item.isBinary);
+    }
   }
 }
 

@@ -265,6 +265,9 @@ class HerdrApp implements PaneHost {
    * typed into here too. Its pane.
    */
   async openMirror(cwd: string, terminal: string, label: string, space?: string): Promise<string> {
+    if (!/^[A-Za-z0-9._:@/-]+$/u.test(terminal)) {
+      throw new Error("Invalid terminal address.");
+    }
     const pane = await this.tabFor(cwd, label, space);
     // Attached again whenever herdr-core comes back (it restarts, and a
     // plain attach then stops at "lost the core"); the tab closes with it.

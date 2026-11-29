@@ -195,6 +195,17 @@ export class PhoneConnection implements HubPhone {
         // One of the agent's own conversations, reopened in its TUI.
         const adopted =
           typeof meta["agentSessionId"] === "string" ? meta["agentSessionId"] : undefined;
+        if (
+          adopted !== undefined &&
+          (!adopted ||
+            adopted.length > 128 ||
+            !/^[A-Za-z0-9._-]+$/u.test(adopted) ||
+            adopted === "." ||
+            adopted === ".." ||
+            adopted.includes(".."))
+        ) {
+          throw RpcError.invalidParams("Invalid agentSessionId.");
+        }
         // Every conversation runs in herdr: the agent's own TUI, visible on
         // the computer, the chat read from its record. The phone's
         // workspace: its sessions share one space on the computer.
