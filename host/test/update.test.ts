@@ -1,5 +1,21 @@
-import { describe, expect, test } from "vitest";
-import { assetName, compareVersions, expectedDigest, newestRelease } from "../src/update.ts";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  assetName,
+  compareVersions,
+  expectedDigest,
+  installRelease,
+  newestRelease,
+} from "../src/update.ts";
+
+const dirs: string[] = [];
+afterEach(() => {
+  vi.unstubAllGlobals();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("self update", () => {
   test("names the executable for each platform", () => {
@@ -27,5 +43,74 @@ describe("self update", () => {
     const sums = `${"b".repeat(64)}  baya-darwin-arm64\n${digest}  baya-linux-x64\n`;
     expect(expectedDigest(sums, "baya-linux-x64")).toBe(digest);
     expect(expectedDigest(sums, "baya-win32-x64.exe")).toBeNull();
+  });
+
+  test("installRelease refuses untrusted URLs and mismatched checksums", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "baya-upd-"));
+    dirs.push(dir);
+    const exe = join(dir, "baya");
+    writeFileSync(exe, "old-binary");
+    const name = assetName();
+
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `https://evil.example.com/${name}`],
+            [
+              "SHA256SUMS",
+              "https://github.com/wianger/baya/releases/download/host-v9.9.9/SHA256SUMS",
+            ],
+          ]),
+        },
+        exe,
+      ),
+    ).rejects.toThrow(/unexpected release URL/);
+
+    const payload = Buffer.from("new-binary");
+    const goodDigest = createHash("sha256").update(payload).digest("hex");
+    const base = "https://github.com/wianger/baya/releases/download/host-v9.9.9";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("SHA256SUMS")
+          ? new Response(`${"0".repeat(64)}  ${name}\n`, { status: 200 })
+          : new Response(payload, { status: 200 }),
+      ),
+    );
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `${base}/${name}`],
+            ["SHA256SUMS", `${base}/SHA256SUMS`],
+          ]),
+        },
+        exe,
+      ),
+    ).rejects.toThrow(/checksum/);
+    expect(readFileSync(exe, "utf8")).toBe("old-binary");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("SHA256SUMS")
+          ? new Response(`${goodDigest}  ${name}\n`, { status: 200 })
+          : new Response(payload, { status: 200 }),
+      ),
+    );
+    await installRelease(
+      {
+        version: "9.9.9",
+        assets: new Map([
+          [name, `${base}/${name}`],
+          ["SHA256SUMS", `${base}/SHA256SUMS`],
+        ]),
+      },
+      exe,
+    );
+    expect(readFileSync(exe, "utf8")).toBe("new-binary");
   });
 });

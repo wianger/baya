@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import {
+  closeSync,
   createReadStream,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
+  renameSync,
   statSync,
   watch,
   writeSync,
@@ -279,10 +282,26 @@ async function up(args: ParsedArgs): Promise<void> {
   }
 }
 
-/** Sends the host's output to [path], for a host with no terminal. */
+const MAX_LOG_BYTES = 10 * 1024 * 1024;
+
+/** Sends the host's output to [path], rotating once it exceeds 10 MiB. */
 function logTo(path: string): void {
-  const fd = openSync(path, "a", 0o600);
+  let fd = openSync(path, "a", 0o600);
+  let writes = 0;
+  const maybeRotate = () => {
+    if (++writes < 256) return;
+    writes = 0;
+    try {
+      if (fstatSync(fd).size < MAX_LOG_BYTES) return;
+      closeSync(fd);
+      renameSync(path, `${path}.1`);
+      fd = openSync(path, "a", 0o600);
+    } catch {
+      // Keep writing to the open handle if rotation fails.
+    }
+  };
   const write = (chunk: string | Uint8Array): boolean => {
+    maybeRotate();
     if (typeof chunk === "string") writeSync(fd, chunk);
     else writeSync(fd, chunk);
     return true;
@@ -527,12 +546,17 @@ async function logs(args: ParsedArgs): Promise<void> {
   if (!follow) return;
   let position = size;
   watch(LOG_FILE, () => {
-    const next = statSync(LOG_FILE).size;
+    let next: number;
+    try {
+      next = statSync(LOG_FILE).size;
+    } catch {
+      return;
+    }
     if (next < position) position = 0;
     if (next === position) return;
-    createReadStream(LOG_FILE, { start: position, end: next - 1 }).pipe(process.stdout, {
-      end: false,
-    });
+    createReadStream(LOG_FILE, { start: position, end: next - 1 })
+      .on("error", () => {})
+      .pipe(process.stdout, { end: false });
     position = next;
   });
   await new Promise(() => {});
@@ -803,6 +827,14 @@ async function main(): Promise<void> {
     case "up":
       return up(args);
     case "serve": {
+      const cwd = stringFlag(args, "cwd");
+      if (cwd) {
+        try {
+          process.chdir(cwd);
+        } catch {
+          // Keep current working directory if unavailable.
+        }
+      }
       const log = stringFlag(args, "log");
       if (log) logTo(log);
       return runForeground();

@@ -620,6 +620,7 @@ export class PaneSession {
     if (path && path !== this.recordPath) {
       this.unwatch();
       this.recordPath = path;
+      this.lastRecordStamp = null;
       this.sent = 0;
       this.shown.clear();
     }
@@ -725,9 +726,32 @@ export class PaneSession {
     }
   }
 
+  private lastRecordStamp: string | null = null;
+
+  private recordStamp(path: string): string {
+    const part = (file: string) => {
+      try {
+        const info = statSync(file);
+        return `${info.size}:${info.mtimeMs}`;
+      } catch {
+        return "-";
+      }
+    };
+    return `${part(path)}|${part(`${path}-wal`)}`;
+  }
+
   /** What the agent wrote since: sent to every phone watching. */
   private read(): void {
     void this.readScreenUsage();
+    const path = this.recordPath;
+    if (path) {
+      const stamp = this.recordStamp(path);
+      if (stamp === this.lastRecordStamp) {
+        this.tellQueue();
+        return;
+      }
+      this.lastRecordStamp = stamp;
+    }
     const before = JSON.stringify(this.usage);
     const { updates } = this.load();
     if (this.usage && JSON.stringify(this.usage) !== before) {
