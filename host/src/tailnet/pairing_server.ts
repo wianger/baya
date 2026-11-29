@@ -55,7 +55,13 @@ export interface HostInfo {
 
 /** Runs `tailscale <args>` (`tailscale.exe` from WSL) and parses its JSON. */
 async function tailscaleJson(...args: string[]): Promise<unknown> {
-  for (const binary of ["tailscale", "tailscale.exe"]) {
+  // From WSL, Windows' own, even where Windows isn't on PATH (a host
+  // started from a shell without it went unreachable).
+  for (const binary of [
+    "tailscale",
+    "tailscale.exe",
+    "/mnt/c/Program Files/Tailscale/tailscale.exe",
+  ]) {
     try {
       const { stdout } = await run(binary, args, { timeout: 8_000 });
       return JSON.parse(stdout) as unknown;
