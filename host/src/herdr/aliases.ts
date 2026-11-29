@@ -9,11 +9,12 @@ import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME } from "../config.ts";
 
 const path = () => join(BAYA_HOME, "pane-aliases.json");
+const titlesPath = () => join(BAYA_HOME, "session-titles.json");
 
-function load(): Record<string, string> {
+function loadMap(file: string): Record<string, string> {
   try {
-    if (!existsSync(path())) return {};
-    const value: unknown = JSON.parse(readFileSync(path(), "utf8"));
+    if (!existsSync(file)) return {};
+    const value: unknown = JSON.parse(readFileSync(file, "utf8"));
     return value && typeof value === "object" ? (value as Record<string, string>) : {};
   } catch {
     return {};
@@ -21,17 +22,48 @@ function load(): Record<string, string> {
 }
 
 let aliases: Record<string, string> | null = null;
+let aliasesFile: string | null = null;
+let titles: Record<string, string> | null = null;
+let titlesFile: string | null = null;
+
+function aliasMap(): Record<string, string> {
+  const file = path();
+  if (aliases === null || aliasesFile !== file) {
+    aliases = loadMap(file);
+    aliasesFile = file;
+  }
+  return aliases;
+}
+
+function titleMap(): Record<string, string> {
+  const file = titlesPath();
+  if (titles === null || titlesFile !== file) {
+    titles = loadMap(file);
+    titlesFile = file;
+  }
+  return titles;
+}
 
 export function sessionForPane(paneId: string): string | undefined {
-  aliases ??= load();
-  return aliases[paneId];
+  return aliasMap()[paneId];
 }
 
 export function setSessionForPane(paneId: string, sessionId: string | null): void {
-  aliases ??= load();
-  if (sessionId) aliases[paneId] = sessionId;
-  else delete aliases[paneId];
-  writeFileAtomicSync(path(), JSON.stringify(aliases), 0o600);
+  const map = aliasMap();
+  if (sessionId) map[paneId] = sessionId;
+  else delete map[paneId];
+  writeFileAtomicSync(path(), JSON.stringify(map), 0o600);
+}
+
+export function titleForSession(sessionId: string): string | undefined {
+  return titleMap()[sessionId];
+}
+
+export function setTitleForSession(sessionId: string, title: string | null): void {
+  const map = titleMap();
+  if (title) map[sessionId] = title;
+  else delete map[sessionId];
+  writeFileAtomicSync(titlesPath(), JSON.stringify(map), 0o600);
 }
 
 /** What reopens [agent]'s conversation [sessionId] in its TUI, as arguments. */
