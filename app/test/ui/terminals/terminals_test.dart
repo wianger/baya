@@ -353,7 +353,7 @@ void main() {
     expect(link.attaches.last['terminal'], 't2');
   });
 
-  testWidgets("a phone's shell takes the phone's size, a window's its own", (
+  testWidgets('every terminal keeps the computer\'s size, however reached', (
     tester,
   ) async {
     final link = _Link()
@@ -376,25 +376,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
     await tester.pumpAndSettle();
-    // No herdr-app window shows t2: not watched at 200×120, sized here.
+    // Watched at the computer's size, as the one it was reached from.
     expect(link.attaches.last['terminal'], 't2');
-    expect(link.attaches.last['observe'], isNot(true));
-    expect(link.attaches.last['cols'], isA<int>());
-    expect(
-      HerdrTerminal.fromJson({
-        ..._t('t3'),
-        'labels': {'herdr.space': 's1'},
-      }).shownOnComputer,
-      isTrue,
-    );
-    // The phone's own shell in a window's space is still the phone's.
-    expect(
-      HerdrTerminal.fromJson({
-        ..._t('t4'),
-        'labels': {'herdr.space': 's1', 'baya.from': 'phone'},
-      }).shownOnComputer,
-      isFalse,
-    );
+    expect(link.attaches.last['observe'], isTrue);
   });
 
   testWidgets(

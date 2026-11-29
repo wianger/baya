@@ -41,6 +41,8 @@ interface SpaceInfo {
 }
 
 export class HerdrWindow implements PaneHost {
+  readonly inWindow = true;
+
   private readonly core: HerdrCore;
   private spaces: { at: number; list: SpaceInfo[] } = { at: 0, list: [] };
 
@@ -95,6 +97,13 @@ export class HerdrWindow implements PaneHost {
     return this.core.call("terminal.send", { terminal: paneId, text });
   }
 
+  async size(paneId: string): Promise<{ cols: number; rows: number } | null> {
+    const terminal = await this.terminal(paneId).catch(() => null);
+    const cols = Number(terminal?.["cols"]);
+    const rows = Number(terminal?.["rows"]);
+    return cols > 0 && rows > 0 ? { cols, rows } : null;
+  }
+
   sendKeys(paneId: string, keys: string[]): Promise<Json> {
     return this.core.call("terminal.keys", { terminal: paneId, keys });
   }
@@ -134,7 +143,13 @@ export class HerdrWindow implements PaneHost {
    * phone's workspace, so a workspace's sessions share one space), else
    * its folder's.
    */
-  async start(kind: string, cwd: string, args: string[] = [], space?: string): Promise<string> {
+  async start(
+    kind: string,
+    cwd: string,
+    args: string[] = [],
+    space?: string,
+    size?: { cols: number; rows: number } | null,
+  ): Promise<string> {
     const spaceId = space ? await this.namedSpace(space) : await this.spaceFor(cwd);
     const labels: Record<string, string> = {
       [SPACE]: spaceId,
@@ -157,6 +172,8 @@ export class HerdrWindow implements PaneHost {
       line: [kind, ...argv].map(quote).join(" "),
       cwd,
       labels,
+      // The size it had elsewhere (a pane moved from the TUI), not 200x120.
+      ...(size ? { size } : {}),
       keep: true,
       no_parent: true,
       outlive_parent: true,

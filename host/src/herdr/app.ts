@@ -37,7 +37,11 @@ export interface PaneAgent {
  * the herdr-app window over herdr-core. One conversation per pane.
  */
 export interface PaneHost {
+  /** herdr-core's terminals (shown in the herdr-app window), not the TUI's panes. */
+  readonly inWindow?: boolean;
   available(): Promise<boolean>;
+  /** [paneId]'s size on the computer, in cells; null when unknown. */
+  size(paneId: string): Promise<{ cols: number; rows: number } | null>;
   agents(): Promise<PaneAgent[]>;
   /** Types [text] into the agent in [paneId] and presses Enter. */
   prompt(paneId: string, text: string): Promise<unknown>;
@@ -222,6 +226,16 @@ class HerdrApp implements PaneHost {
     return this.call("pane.send_keys", { pane_id: paneId, keys });
   }
 
+  async size(paneId: string): Promise<{ cols: number; rows: number } | null> {
+    const reply = await this.call("pane.layout", { pane_id: paneId }).catch(() => null);
+    const layout = (reply?.["layout"] ?? null) as Json | null;
+    const panes = (layout?.["panes"] as Json[] | undefined) ?? [];
+    const rect = panes.find((p) => p["pane_id"] === paneId)?.["rect"] as Json | undefined;
+    const cols = Number(rect?.["width"]);
+    const rows = Number(rect?.["height"]);
+    return cols > 0 && rows > 0 ? { cols, rows } : null;
+  }
+
   sendText(paneId: string, text: string): Promise<Json> {
     return this.call("pane.send_text", { pane_id: paneId, text });
   }
@@ -325,16 +339,24 @@ class HerdrApp implements PaneHost {
    */
   async start(kind: string, cwd: string, args: string[] = [], label?: string): Promise<string> {
     const pane = await this.tabFor(cwd, label);
-    await this.call(
-      "agent.start",
-      { name: `baya-${pane.replace(/[^a-z0-9]/giu, "").toLowerCase()}`, kind, pane_id: pane, args },
-      60_000,
-    ).catch((error: unknown) => {
-      // Ready or not (a trust prompt, a login), the agent is in the pane.
-      if (error instanceof HerdrAppError && error.code === "agent_not_ready") return {};
-      throw error;
-    });
-    return pane;
+    const name = `baya-${pane.replace(/[^a-z0-9]/giu, "").toLowerCase()}`;
+    // A new tab's shell takes a moment to be ready for its agent.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.call("agent.start", { name, kind, pane_id: pane, args }, 60_000);
+        return pane;
+      } catch (error) {
+        // Ready or not (a trust prompt, a login), the agent is in the pane.
+        if (error instanceof HerdrAppError && error.code === "agent_not_ready") return pane;
+        if (error instanceof HerdrAppError && error.code === "agent_pane_busy" && attempt < 6) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
+        // No empty tab left behind.
+        await this.closePane(pane).catch(() => {});
+        throw error;
+      }
+    }
   }
 }
 
@@ -410,6 +432,8 @@ function cliArgs(method: string, params: Json): string[] {
       return ["pane", "close", str("pane_id")];
     case "pane.read":
       return ["pane", "read", str("pane_id"), "--source", "visible", "--ansi"];
+    case "pane.layout":
+      return ["pane", "layout", "--pane", str("pane_id")];
     default:
       throw new HerdrAppError(`herdr's CLI has no ${method}.`, "unsupported");
   }

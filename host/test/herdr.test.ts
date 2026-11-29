@@ -75,6 +75,20 @@ describe("herdr-core", () => {
     terminals.close();
   });
 
+  it("a shell opened in a space takes its agent's size there", async () => {
+    core = new HerdrCore(async () => [process.execPath, fake]);
+    const hc = core;
+    const terminals = new PhoneTerminals(new Phone(), hc);
+    const run = (await terminals.run({ space: "s1" })) as { params: Record<string, unknown> };
+    expect(run.params["size"]).toEqual({ cols: 120, rows: 40 });
+    // Sized by the phone when it says so.
+    const own = (await terminals.run({ space: "s1", cols: 50, rows: 20 })) as {
+      params: Record<string, unknown>;
+    };
+    expect(own.params["size"]).toEqual({ cols: 50, rows: 20 });
+    terminals.close();
+  });
+
   it("closing a terminal ends its program and removes it", async () => {
     core = new HerdrCore(async () => [process.execPath, fake]);
     const hc = core;
@@ -91,7 +105,9 @@ describe("herdr-core", () => {
     await expect(hc.call("terminal.nope", {})).rejects.toThrow("no terminal.nope — try t1");
     hc.dispose();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(await hc.call("terminal.list", {})).toMatchObject({ terminals: [{ address: "t1" }] });
+    expect(await hc.call("terminal.list", {})).toMatchObject({
+      terminals: [{ address: "t1" }, { address: "t8" }],
+    });
   });
 
   it("reads a terminal's history as text, at most ten thousand lines", async () => {

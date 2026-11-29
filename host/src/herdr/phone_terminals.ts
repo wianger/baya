@@ -145,8 +145,24 @@ export class PhoneTerminals {
     const argv = Array.isArray(params["argv"])
       ? params["argv"].filter((part): part is string => typeof part === "string" && part !== "")
       : [];
-    const cols = size(params["cols"], 1000);
-    const rows = size(params["rows"], 1000);
+    let cols = size(params["cols"], 1000);
+    let rows = size(params["rows"], 1000);
+    // Beside others in a herdr-app space: their size, not hc's 200x120.
+    const space = typeof params["space"] === "string" ? params["space"] : "";
+    if (!(cols && rows) && space) {
+      const listed = await this.core.call("terminal.list", {}).catch(() => ({}) as Json);
+      const mate = ((listed["terminals"] as Json[] | undefined) ?? []).find(
+        (t) =>
+          t["state"] === "live" &&
+          (t["labels"] as Json | undefined)?.["herdr.space"] === space &&
+          Number(t["cols"]) > 0 &&
+          Number(t["rows"]) > 0,
+      );
+      if (mate) {
+        cols = Number(mate["cols"]);
+        rows = Number(mate["rows"]);
+      }
+    }
     // Home, not wherever hc's core happened to start.
     const cwd = typeof params["cwd"] === "string" && params["cwd"] ? params["cwd"] : homedir();
     // A line as typed (`claude --continue`), run by the computer's shell.

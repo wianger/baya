@@ -972,5 +972,9 @@
   "@closeTerminal": {
     "description": "Terminal tab: end its program and remove the tab",
     "placeholders": {"name": {"type": "String"}}
+  },
+  "moveToHerdrApp": "Move to herdr app",
+  "@moveToHerdrApp": {
+    "description": "Pane screen: end the agent in herdr's TUI and resume its conversation in herdr-core, streamed live like every other terminal"
   }
 }

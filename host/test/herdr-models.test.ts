@@ -149,3 +149,18 @@ describe("a prompt typed into a pane", () => {
     expect(typedPrompt("mail me@example.com")).toBe("mail me@example.com");
   });
 });
+
+describe("a panel Claude Code shows", () => {
+  it("is known by its command, and read off the screen uncoloured", async () => {
+    const { isPanelCommand, panelText } = await import("../src/herdr/pane_session.ts");
+    expect(isPanelCommand("claude", "/usage")).toBe(true);
+    expect(isPanelCommand("claude", " /status ")).toBe(true);
+    expect(isPanelCommand("claude", "/compact")).toBe(false);
+    expect(isPanelCommand("codex", "/usage")).toBe(false);
+    const esc = String.fromCharCode(27);
+    expect(panelText(`\n\n${esc}[1mUsage${esc}[0m   \n  5h: 34%\n\n`)).toBe("Usage\n  5h: 34%");
+    expect(panelText(" ▝▝ ~/baya\n\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Usage\n  28% used\n")).toBe(
+      "  Usage\n  28% used",
+    );
+  });
+});
