@@ -2,7 +2,7 @@
 
 Baya has two parts:
 
-- `host/`: the `baya` command and resident host (TypeScript, Node.js 24);
+- `host/`: the `baya` command and resident host (TypeScript, Node.js 24+, Node.js 26+ for `build:binary`, pnpm 11);
 - `app/`: the Android app (Flutter).
 
 `PROTOCOL.md` describes how they talk.

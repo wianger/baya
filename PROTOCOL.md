@@ -16,7 +16,14 @@ folders, files, live session list) are `_baya/*` extension methods and
 
 ## Agents
 
-An agent is any command that speaks ACP over stdio, set up per computer:
+Conversations run in [herdr](https://github.com/herdrdev/herdr-core) panes on
+the computer: each agent runs in its own TUI (`claude`, `codex`, `pi`, `dsh`,
+`agy`), while Baya watches the agent's on-disk conversation record and mirrors
+it to phones as ACP `session/update` notifications. What the phone sends is
+typed into the pane so the phone chat and desktop terminal stay two views of
+the same conversation.
+
+Agents are configured per computer (`config.json`):
 
 ```sh
 baya agents add claude --name "Claude Code" -- CLAUDE_CODE_EXECUTABLE=/path/to/claude claude-agent-acp
@@ -24,28 +31,10 @@ baya agents add codex --name Codex -- CODEX_PATH=/path/to/codex codex-acp
 baya agents add deepseek --name DeepSeek -- dsh --profile acp
 ```
 
-Leading `NAME=value` words are stored as the agent's environment; an
-agent's `mcpServers` in `config.json` go with every session it starts.
-
-The host is the agents' ACP client and implements the whole client side:
-
-- `fs/read_text_file` (with `line` and `limit`) and `fs/write_text_file`;
-- `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
-  `terminal/kill` and `terminal/release`, running commands on the computer
-  and keeping the last 256 KiB of output (or the agent's `outputByteLimit`);
-- `session/request_permission` and `elicitation/create` (form and URL
-  modes), answered by a phone;
-- `session/update` of every kind, including notices, compaction and
-  boolean config options.
-
-A session's agent process starts on first use and stops after twenty idle
-minutes; when it starts again the host reopens the agent's session with
-`session/load` (swallowing the replay) or `session/resume`, and otherwise
-starts a new one and adds a notice that the agent lost its context.
-
-When an agent answers a prompt with `-32000` (authentication required), the
-host passes the error on with `data: {"reason":"auth_required","agent":"<id>"}`
-and the phone offers the agent's sign-in methods.
+Leading `NAME=value` words are stored as the agent's environment. Short-lived
+ACP agent processes are also spawned on demand for agent-level queries
+(`_baya/computer_sessions`, `_baya/agent_sessions`, and model/command
+discovery).
 
 ## Reaching the host
 
@@ -54,9 +43,9 @@ The host listens on loopback; `tailscale serve` publishes it at
 `windows`, `wsl`, `linux` or `macos`, so two hosts can share one computer.
 Under that path:
 
-- `GET …/info` → `{"label","name","key"}` and `GET …/pair` → a pairing code,
+- `GET …/info` → `{"label","name","key"}` and `POST …/pair` → a pairing code,
   only for callers whose `Tailscale-User-Login` is the computer's own account
-  (403 otherwise);
+  (403 otherwise; responses carry `Cache-Control: no-store`);
 - `…/direct` is the phone's WebSocket.
 
 ## Security
@@ -135,11 +124,11 @@ describes the computer and its agents:
   "agentInfo": {"name": "baya", "title": "Baya", "version": "4.0.0"},
   "agentCapabilities": {
     "loadSession": true,
-    "promptCapabilities": {"image": true},
-    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}}
+    "promptCapabilities": {"image": true, "audio": false, "embeddedContext": false},
+    "sessionCapabilities": {"list": {}, "close": {}, "delete": {}}
   },
   "authMethods": [],
-  "_meta": {"baya": {"hostname": "studio", "agents": [{"id": "claude", "name": "Claude Code", "available": true}]}}
+  "_meta": {"baya": {"hostname": "studio", "screen": true, "agents": [{"id": "claude", "name": "Claude Code", "available": true}]}}
 }
 ```
 
@@ -147,15 +136,14 @@ Standard ACP methods, with Baya's meaning:
 
 | Method | |
 |---|---|
-| `session/list` | Every session on the computer, newest first by `updatedAt`: when a turn last started or ended. `SessionInfo._meta.baya` carries `agent`, `agentName`, `working`, `running` and, when the agent could not start, `error`. |
-| `session/new` | `{cwd, mcpServers, _meta.baya.agent}`; the configured default agent when omitted. With `_meta.baya.agentSessionId` it adopts one of the agent's own conversations (see `_baya/agent_sessions`) and loads its history. |
-| `session/load` | Replays the transcript as `session/update` notifications, then answers with `configOptions`, `modes` and `_meta.baya` (`agentName`, `title`, `working`, `promptCapabilities`, `canFork`, `cursor`, `resumed`). With `_meta.baya.resume` (a `cursor` from before) the host sends only the live notifications after it, when it still has them, and answers `resumed: true`. The phone is attached until `session/close`. |
-| `session/resume` | Attaches without the replay. |
-| `session/prompt` | Queued behind a running turn. `_meta.baya.messageId` names the echoed `user_message_chunk`s. |
-| `session/cancel` | Ends the turn and drops queued prompts. |
-| `session/set_config_option`, `session/set_mode` | Passed to the agent; other attached phones get the matching update. |
-| `session/close` | Detaches this phone. |
-| `session/delete` | Stops the agent and deletes the session and its history. |
+| `session/list` | Every active pane session on the computer, newest first by `updatedAt`. `SessionInfo._meta.baya` carries `agent`, `agentName`, `working`, `running`, `workspace`, `inWindow`, `question`, and `terminal`. |
+| `session/new` | `{cwd, _meta.baya.agent, _meta.baya.space?, _meta.baya.agentSessionId?}`; starts an agent in a herdr pane (or adopts an existing conversation by validated `agentSessionId`) and attaches this phone. |
+| `session/load` | Replays up to the last 800 transcript updates as `session/update` notifications, sends current `usage_update`, `queue_update`, `available_commands_update`, and answers with `configOptions`, `modes` and `_meta.baya`. |
+| `session/prompt` | Sends text, image file paths (stored under `$BAYA_HOME/tmp/images`), or `resource_link` paths into the pane. |
+| `session/cancel` | Sends Escape / interrupt to the pane and cancels the active turn. |
+| `session/set_config_option`, `session/set_mode` | Sends the corresponding slash command to the agent's pane and broadcasts updated config options. |
+| `session/close` | Detaches this phone from the session's live updates. |
+| `session/delete` | Closes the agent's pane and removes the session. |
 
 Baya methods:
 
@@ -164,9 +152,7 @@ Baya methods:
 | `_baya/browse` | `{path?, showHidden?}` | `{path, parent, home, roots, directories:[{name,path}], truncated}` |
 | `_baya/files` | `{sessionId, path?, showHidden?}` | `{root, path, parent, entries:[{name,path,type,size,modifiedAt}], truncated}` |
 | `_baya/read_file` | `{sessionId, path}` | `{name, path, size, modifiedAt, content, binary, truncated}` (256 KiB at most) |
-| `_baya/rename` | `{sessionId, title}` | `{session}`: a person's name for the session, shown on every device; neither the agent's titles nor generated ones replace it |
-| `_baya/fork` | `{sessionId, messageId?, messageFingerprint?, messageOccurrence?}` | `{session}`: a new session (same folder, agent and title) holding the conversation up to the agent message `messageId`, or none of it without one. The fingerprint (`sha256:<hex>` of the message text) and its 1-based occurrence find the message when the agent lost its id. Only when `canFork`: the agent declares `sessionCapabilities.fork` and reads the JetBrains AIR fork point in `session/fork` `_meta` (Claude Code, Codex). The fork runs in a short-lived agent process, so the new session's own process can open it |
-| `_baya/upload_begin` | `{sessionId, name, size, dir?, stream}` | `{uploadId, dir}`: starts sending a phone file (100 MB at most) into `dir`, a folder inside the session, or `.baya/uploads` there (kept out of git). The phone then sends its bytes as data frames of `stream`, in order |
+| `_baya/upload_begin` | `{sessionId, name, size, dir?, stream}` | `{uploadId, dir}`: starts sending a phone file (100 MB at most) into `dir`, a folder inside the session, or `.baya/uploads` there (kept out of git, symlinks refused). The phone then sends its bytes as data frames of `stream`, in order |
 | `_baya/upload_resume` | `{uploadId, stream}` | `{received}`: after a dropped connection, the phone's data frames continue on `stream` from `received`. An upload waits 30 minutes for its phone to come back |
 | `_baya/upload_finish` | `{uploadId}` | `{name, path, size}` once every byte arrived; the name is made safe and `name (2).ext`… if taken |
 | `_baya/upload_cancel` | `{uploadId}` | `{}`; drops the partial file |
@@ -177,19 +163,32 @@ Baya methods:
 | `_baya/convert_pdf` | `{sessionId, path}` | `{path, name}`: an office document (doc/x, xls/x, ppt/x, odt/ods/odp, rtf) as PDF in `.baya/converted`, through LibreOffice. Error reason `no_office` when the computer has none |
 | `_baya/adb_status` | `{}` | `{adb, devices:[{serial,state}], tools}`: the computer's `adb` (null without one), `adb devices`, and whether the phone tools are installed |
 | `_baya/adb_pair` | `{address, code}` | `{output}`: `adb pair` with the phone's Wireless debugging pairing address and six-digit code |
-| `_baya/adb_connect` | `{address}` | `{serial, output}`: `adb connect`; fails unless the phone then shows as `device`. From then on every agent session the host starts gets an MCP server `phone` (mobile-mcp, pinned, installed under `~/.baya/tools`, telemetry off) besides plain `adb -s <serial>` |
+| `_baya/adb_connect` | `{address}` | `{serial, output}`: `adb connect`; fails unless the phone then shows as `device` |
 | `_baya/adb_disconnect` | `{address}` | `{output}` |
-| `_baya/agent_auth` | `{agent}` | `{authMethods, logout}`: the agent's ACP auth methods; `logout` when it supports signing out |
-| `_baya/authenticate` | `{agent, methodId}` | `{}`; the agent restarts signed in |
-| `_baya/logout` | `{agent}` | `{}` |
 | `_baya/agent_sessions` | `{agent, cwd}` | `{sessions}`: the agent's `session/list` in that folder, without those Baya already has |
+| `_baya/computer_sessions` | `{}` | `{sessions, failed}`: recent conversations across all available ACP agents on the computer |
+| `_baya/session_to_window` | `{sessionId}` | `{session}`: moves a herdr TUI session into the herdr-app window (herdr-core) |
+| `_baya/pane_screen` | `{sessionId}` | `{text, rows}`: visible screen snapshot of the session's pane |
+| `_baya/pane_input` | `{sessionId, keys?, text?}` | `{}`: sends keys or text straight to the session's pane |
+| `_baya/question_answer` | `{id, answer}` | `{}`: answers a queued Claude Code hook question (permission / AskUserQuestion) |
+| `_baya/terminal_list` | `{}` | `{available, terminals}`: live herdr-core terminals on the computer |
+| `_baya/terminal_run` | `{cwd?, command?, args?, cols?, rows?, agent?}` | `{address}`: starts a new herdr-core terminal |
+| `_baya/terminal_session` | `{sessionId}` | `{address}`: returns the herdr-core terminal address backing a session |
+| `_baya/terminal_attach` | `{terminal, stream, cols?, rows?}` | `{cols, rows}`: attaches live binary output of `terminal` onto data frame `stream` |
+| `_baya/terminal_detach` | `{stream}` | `{}`: stops streaming terminal output |
+| `_baya/terminal_read` | `{terminal, lines?}` | `{text}`: reads scrollback history from `terminal` |
+| `_baya/terminal_close` | `{terminal}` | `{}`: kills and removes a herdr-core terminal |
+| `_baya/terminal_input` / `_baya/terminal_resize` | `{stream, data}` / `{stream, cols, rows}` | Notification (no reply): writes stdin bytes or resizes an attached terminal |
+| `_baya/screen_info` | `{}` | `{ready, address?, reason?}`: Sunshine remote-control readiness on Windows |
+| `_baya/screen_install` | `{}` | `{}`: installs Sunshine on Windows |
+| `_baya/screen_pair` | `{pin, name}` | `{}`: completes Moonlight PIN pairing against local Sunshine |
 | `_baya/git_status` | `{sessionId}` | `{root, branch, upstream, ahead, behind, files:[{path,status,added,removed}]}` for the session's repository |
 | `_baya/git_diff` | `{sessionId, path}` | `{path, untracked, hunks:[{header,oldStart,newStart,lines:[{kind,text}]}]}`, against `HEAD` |
 | `_baya/git_revert` | `{sessionId, path, hunk?}` | Undoes one hunk in the working tree, or the whole file (a new file is deleted) |
 | `_baya/git_commit` | `{sessionId, message}` | `{commit}`: commits every change |
 | `_baya/git_push` | `{sessionId}` | `{}`; sets the upstream on the first push |
 | `_baya/pr_create` | `{sessionId, title, body?}` | `{url}`, through the GitHub CLI on the computer |
-| `_baya/worktree_create` | `{cwd, name}` | `{root, path, branch}`: a worktree of `cwd`'s repository on a new branch `baya/<name>-<time>` from `HEAD`, under `~/.baya/worktrees`; `path` is `cwd`'s folder inside it. Error reason `not_git` outside a repository |
+| `_baya/worktree_create` | `{cwd, name}` | `{root, path, branch}`: a worktree of `cwd`'s repository on a new branch `baya/<name>-<time>` from `HEAD`, under `$BAYA_HOME/worktrees`; `path` is `cwd`'s folder inside it. Error reason `not_git` outside a repository |
 | `_baya/worktree_remove` | `{path}` | `{}`; removes a worktree Baya made, and its branch |
 
 Files the phone attaches to a prompt go as ACP `resource_link` blocks with
@@ -276,10 +275,15 @@ The host keeps `$BAYA_HOME` (default `~/.baya`):
 
 ```text
 config.json        agents and the default agent
+identity.json      computer identity (headless fallback when OS keyring is unavailable)
 peers.json         paired phone keys
-sessions.json      sessions: id, cwd, agent, title, the agent's session id
-sessions/<id>.json each session's transcript and terminals
+pane-aliases.json  stable Baya session ids for moved herdr panes
+pane-mirrors.json  herdr-core terminal ↔ herdr TUI mirror tabs
+sunshine.json      local Sunshine web account (Windows remote control)
 phone.json         the phone adb is connected to, when it is
+cache/             verified native addon copy for single-executable builds (0700)
+tmp/images/        phone photos forwarded to pane agents (pruned after 24 h)
+worktrees/         parallel-run git worktrees
 tools/             mobile-mcp for the phone tools
 runtime/           control socket info, pending pairing token
 logs/host.log
