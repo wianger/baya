@@ -11,6 +11,7 @@ import 'package:app/ui/chat/attachment/states/attachment_state.dart';
 import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
 import 'package:app/ui/chat/chat_message_list.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
+import 'package:app/ui/chat/widgets/agent_question_card.dart';
 import 'package:app/ui/chat/widgets/attach_sheet.dart';
 import 'package:app/ui/chat/widgets/context_usage_button.dart';
 import 'package:app/ui/chat/widgets/file_picker_sheet.dart';
@@ -84,8 +85,16 @@ class ChatPage extends StatelessWidget {
               composer: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  // Its agent asks through its hook: answered as it asks.
+                  if (session.summary?.question case final question?)
+                    AgentQuestionCard(
+                      key: ValueKey('agent-question-${question.id}'),
+                      host: session.host,
+                      question: question,
+                      agentName: session.summary?.agentName ?? '',
+                    )
                   // Its agent waits in its herdr pane for an answer.
-                  if (session.summary?.waitingForAnswer == true)
+                  else if (session.summary?.waitingForAnswer == true)
                     PaneQuestionCard(
                       key: ValueKey('pane-question-${session.sessionId}'),
                       host: session.host,

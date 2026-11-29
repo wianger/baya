@@ -121,8 +121,11 @@ export class ControlServer {
     }
 
     let response: ControlResponse;
+    // A question's asker (an agent's hook) gone: its question is withdrawn.
+    const gone = new AbortController();
+    socket.once("close", () => gone.abort());
     try {
-      response = { id: request.id, ok: true, data: await this.dispatch(request) };
+      response = { id: request.id, ok: true, data: await this.dispatch(request, gone.signal) };
     } catch (error) {
       response = {
         id: request.id,
@@ -136,9 +139,12 @@ export class ControlServer {
     }
   }
 
-  private async dispatch(request: ControlRequest): Promise<unknown> {
+  private async dispatch(request: ControlRequest, gone: AbortSignal): Promise<unknown> {
     const params = request.params ?? {};
     switch (request.command) {
+      case "ask":
+        // An agent's hook: its question to a phone, answered or not (null).
+        return { answer: await this.hub.ask(params, gone) };
       case "status":
         return {
           pid: process.pid,

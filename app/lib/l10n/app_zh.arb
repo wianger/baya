@@ -484,6 +484,13 @@
   "sendNow": "立即发送",
   "newTerminalHere": "新终端",
   "moveToHerdrApp": "移到 herdr 桌面版",
+  "agentAsksPermission": "{agent} 请求使用 {tool}",
+  "agentAsksQuestion": "{agent} 在问你",
+  "allowOnce": "允许这一次",
+  "allowAlways": "允许，不再询问",
+  "decline": "拒绝",
+  "questionOwnAnswer": "或者自己写答案",
+  "submitAnswers": "提交回答",
   "activeSessions": "进行中的会话",
   "noActiveSessions": "没有正在运行或待查看的会话。",
   "closeTerminal": "关闭终端 {name}"

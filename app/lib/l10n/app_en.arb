@@ -976,5 +976,25 @@
   "moveToHerdrApp": "Move to herdr app",
   "@moveToHerdrApp": {
     "description": "Pane screen: end the agent in herdr's TUI and resume its conversation in herdr-core, streamed live like every other terminal"
-  }
+  },
+  "agentAsksPermission": "{agent} asks to use {tool}",
+  "@agentAsksPermission": {
+    "description": "Question card: an agent's hook asks leave for a tool",
+    "placeholders": {"agent": {"type": "String"}, "tool": {"type": "String"}}
+  },
+  "agentAsksQuestion": "{agent} asks you",
+  "@agentAsksQuestion": {
+    "description": "Question card: an agent's AskUserQuestion",
+    "placeholders": {"agent": {"type": "String"}}
+  },
+  "allowOnce": "Allow once",
+  "@allowOnce": {"description": "Question card: allow this tool call only"},
+  "allowAlways": "Allow, don't ask again",
+  "@allowAlways": {"description": "Question card: allow and add the agent's suggested rule"},
+  "decline": "Decline",
+  "@decline": {"description": "Question card: refuse the tool call"},
+  "questionOwnAnswer": "Or write your own answer",
+  "@questionOwnAnswer": {"description": "Question card: free-text answer field"},
+  "submitAnswers": "Submit answers",
+  "@submitAnswers": {"description": "Question card: send the picked answers"}
 }

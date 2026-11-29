@@ -1,4 +1,12 @@
-export type ControlCommand = "status" | "open" | "remove" | "pair" | "unpair" | "devices" | "stop";
+export type ControlCommand =
+  | "status"
+  | "open"
+  | "remove"
+  | "pair"
+  | "unpair"
+  | "devices"
+  | "stop"
+  | "ask";
 
 export interface ControlRequest {
   token: string;
