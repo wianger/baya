@@ -77,3 +77,14 @@ describe("settings typed into a pane's TUI", () => {
     expect(offers(effort, "max")).toBe(false);
   });
 });
+
+describe("DeepSeek's context, from its status line", () => {
+  it("reads ctx N% (used/size)", async () => {
+    const { screenUsage } = await import("../src/herdr/pane_session.ts");
+    expect(screenUsage("  deepseek-flash · max · carve      ctx 33% (349k/1.0m)\n")).toEqual({
+      used: 349_000,
+      size: 1_000_000,
+    });
+    expect(screenUsage("no status here")).toBeNull();
+  });
+});

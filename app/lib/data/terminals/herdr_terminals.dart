@@ -374,19 +374,6 @@ class TerminalsRepository {
     return HerdrTerminal.fromJson(result.cast<String, dynamic>());
   }
 
-  /// [sessionId]'s terminal in herdr, as the computer finds it: the one
-  /// kept for it, one where its agent already runs in its folder, its
-  /// agent's own TUI resumed on the conversation, or else a shell there.
-  /// Null when herdr-core is not on the computer.
-  Future<HerdrTerminal?> forSession(String sessionId) async {
-    final result = await _link.call('_baya/terminal_session', {
-      'sessionId': sessionId,
-    });
-    final terminal = result['terminal'];
-    if (result['available'] == false || terminal is! Map) return null;
-    return HerdrTerminal.fromJson(terminal.cast<String, dynamic>());
-  }
-
   /// Starts watching [address] at [cols]×[rows]; [observe] watches it at
   /// its own size instead, which the computer keeps.
   Future<(TerminalStream, HerdrTerminal)> attach(
@@ -417,12 +404,6 @@ class TerminalsRepository {
     });
     return result['text'] as String? ?? '';
   }
-
-  Future<void> kill(String address) =>
-      _link.call('_baya/terminal_kill', {'terminal': address});
-
-  Future<void> remove(String address) =>
-      _link.call('_baya/terminal_remove', {'terminal': address});
 }
 
 String? _text(Object? value) =>

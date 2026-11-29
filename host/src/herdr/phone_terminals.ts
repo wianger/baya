@@ -336,14 +336,6 @@ export class PhoneTerminals {
     });
   }
 
-  kill(terminal: unknown): Promise<Json> {
-    return this.core.call("terminal.kill", { terminal: String(terminal) });
-  }
-
-  remove(terminal: unknown): Promise<Json> {
-    return this.core.call("terminal.rm", { terminal: String(terminal) });
-  }
-
   /** The phone went away: its streams end, its terminals keep running. */
   close(): void {
     for (const stream of [...this.streams.keys()]) this.detach(stream);

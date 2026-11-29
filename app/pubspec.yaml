@@ -80,6 +80,7 @@ flutter:
     - assets/fonts/JetBrainsMono/OFL.txt
     - assets/fonts/PinyonScript/OFL.txt
     - assets/fonts/SymbolsNerdFont/LICENSE
+    - assets/fonts/NotoSansSymbols2/OFL.txt
 
   # Unmodified upstream static fonts; sources and checksums in assets/fonts.
   fonts:
@@ -99,6 +100,10 @@ flutter:
     - family: Symbols Nerd Font Mono
       fonts:
         - asset: assets/fonts/SymbolsNerdFont/SymbolsNerdFontMono-Regular.ttf
+    # The symbols TUIs draw that the others lack (Claude Code's ⏵⏵).
+    - family: Noto Sans Symbols 2
+      fonts:
+        - asset: assets/fonts/NotoSansSymbols2/NotoSansSymbols2-Terminal.ttf
     - family: JetBrains Mono
       fonts:
         - asset: assets/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf

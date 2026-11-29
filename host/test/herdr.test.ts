@@ -64,7 +64,8 @@ describe("herdr-core", () => {
     const { credit } = await hc.call("terminal.get", { terminal: "t1" });
     expect(credit).toBe(41);
 
-    await terminals.kill("t1");
+    // Its program ends on the computer: the phone hears why.
+    await hc.call("terminal.kill", { terminal: "t1" });
     await until(() => phone.notes.some((n) => n.method === "_baya/terminal_closed"));
     expect(phone.notes.find((n) => n.method === "_baya/terminal_closed")!.params).toEqual({
       stream: 9,

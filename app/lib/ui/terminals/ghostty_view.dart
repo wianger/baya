@@ -277,11 +277,10 @@ class _CellMetrics {
       // draw with (Claude Code's ⏵⏵ mode marks, arrows, boxes).
       fontFamilyFallback: const [
         'Symbols Nerd Font Mono',
+        // Bundled: Claude Code's ⏵⏵, ❯, ● and the like.
+        'Noto Sans Symbols 2',
         'Noto Sans Mono CJK SC',
         'Noto Color Emoji',
-        'Noto Sans Symbols',
-        'Noto Sans Symbols 2',
-        'Noto Sans Math',
       ],
       fontSize: fontSize,
       height: 1.2,

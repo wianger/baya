@@ -63,6 +63,27 @@ function imageFile(base64: string, mime: string): string {
   return file;
 }
 
+/** Colour and cursor codes, as a screen read with them carries. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "gu");
+
+/** `349k`, `1.0m`, `512`: tokens. */
+const tokenCount = (text: string): number => {
+  const m = /^([\d.]+)([km]?)$/iu.exec(text);
+  if (!m) return 0;
+  const scale = m[2]?.toLowerCase() === "m" ? 1_000_000 : m[2] ? 1_000 : 1;
+  return Math.round(Number(m[1]) * scale);
+};
+
+/** A TUI status line's `ctx 33% (349k/1.0m)`: what the context holds. */
+export function screenUsage(text: string): { used: number; size: number } | null {
+  const plain = text.replace(ANSI, "");
+  const m = /ctx\s+\d+%\s*\(([\d.]+[km]?)\s*\/\s*([\d.]+[km]?)\)/iu.exec(plain);
+  if (!m) return null;
+  const used = tokenCount(m[1]!);
+  const size = tokenCount(m[2]!);
+  return used > 0 && size > 0 ? { used, size } : null;
+}
+
 /** The same words, whatever the spacing and line breaks. */
 const words = (text: string) => text.replace(/\s+/gu, " ").trim();
 
@@ -235,6 +256,7 @@ export class PaneSession {
     }
     if (!replay) this.load();
     if (this.usage) this.send(phone, this.usage);
+    void this.readScreenUsage();
     this.send(phone, this.queueUpdate());
     this.watch();
     // The agent's own slash commands, for the phone's `/` list.
@@ -479,6 +501,25 @@ export class PaneSession {
   }
 
   /** The phone's context ring: `usage_update` from the record's last reply. */
+  private screenUsageAt = 0;
+
+  /**
+   * DeepSeek's record keeps no token counts; its TUI's status line does:
+   * `ctx 33% (349k/1.0m)`. Read at most every 5 s.
+   */
+  private async readScreenUsage(): Promise<void> {
+    if (agentFamily(this.pane.agent) !== "dsh") return;
+    if (Date.now() - this.screenUsageAt < 5000) return;
+    this.screenUsageAt = Date.now();
+    const screen = await this.app.screen(this.pane.paneId).catch(() => null);
+    const found = screen ? screenUsage(screen.text) : null;
+    if (!found) return;
+    const update = { sessionUpdate: "usage_update", ...found } as Update;
+    if (JSON.stringify(update) === JSON.stringify(this.usage)) return;
+    this.usage = update;
+    for (const phone of this.attached) this.send(phone, update);
+  }
+
   private usageUpdate(usage: RecordUsage | null): Update | null {
     if (!usage || usage.used <= 0) return null;
     const size = usage.size || piContext(usage.model);
@@ -519,6 +560,7 @@ export class PaneSession {
 
   /** What the agent wrote since: sent to every phone watching. */
   private read(): void {
+    void this.readScreenUsage();
     const before = JSON.stringify(this.usage);
     const { updates } = this.load();
     if (this.usage && JSON.stringify(this.usage) !== before) {

@@ -210,8 +210,6 @@ export class PhoneConnection implements HubPhone {
       }
       case "session/load":
         return this.session(params).attach(this, true);
-      case "session/resume":
-        return this.session(params).attach(this, false);
       case "session/prompt":
         return this.session(params).prompt(this, params);
       case "session/set_config_option":
@@ -235,12 +233,6 @@ export class PhoneConnection implements HubPhone {
           optionalString(params, "path"),
           params["showHidden"] === true,
         );
-      case "_baya/agent_auth":
-        return this.hub.agentAuth(params["agent"]);
-      case "_baya/authenticate":
-        return this.hub.authenticate(params["agent"], params["methodId"]);
-      case "_baya/logout":
-        return this.hub.logout(params["agent"]);
       case "_baya/agent_sessions":
         return this.hub.agentSessions(
           params["agent"],
@@ -373,10 +365,6 @@ export class PhoneConnection implements HubPhone {
         return {};
       case "_baya/terminal_read":
         return this.terminals.read(stringParam(params, "terminal"), params["lines"]);
-      case "_baya/terminal_kill":
-        return this.terminals.kill(stringParam(params, "terminal"));
-      case "_baya/terminal_remove":
-        return this.terminals.remove(stringParam(params, "terminal"));
       case "_baya/screen_info": {
         // Where the phone's Moonlight core reaches Sunshine: this computer's
         // tailnet name, and whether Sunshine is ready to stream.
