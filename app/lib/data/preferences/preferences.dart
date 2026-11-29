@@ -2,10 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:app/acp/acp.dart' show SessionSummary, folderName;
+import 'package:app/data/storage/local_store.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/domain/runs/parallel_run.dart';
+import 'package:app/domain/value_objects/font_scale.dart';
 import 'package:app/domain/value_objects/workspace.dart';
-import 'package:app/ui/core/themes/app_font_scale.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -13,11 +14,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 /// App-wide UI preferences (persisted across launches).
 ///
 /// Extends [ChangeNotifier] so widgets can `context.watch<Preferences>()`
-/// and rebuild on toggle. Backed by [FlutterSecureStorage] (same store
-/// already used by pairing). Call [load] once during bootstrap before
-/// the first frame to hydrate the in-memory cache.
+/// and rebuild on toggle. In production, backed by a plain atomic JSON file
+/// ([JsonFileKeyValueStore]) rather than Android Keystore. Call [load] once
+/// during bootstrap before the first frame to hydrate the in-memory cache.
 class Preferences extends ChangeNotifier {
-  final FlutterSecureStorage _store;
+  final KeyValueStore _store;
   bool _hideToolCalls = false;
   bool _notifyAgents = true;
 
@@ -41,7 +42,9 @@ class Preferences extends ChangeNotifier {
   AppFontScale _fontScale = AppFontScale.standard;
 
   Preferences([FlutterSecureStorage? store])
-    : _store = store ?? const FlutterSecureStorage();
+    : _store = SecureKeyValueStore(store ?? const FlutterSecureStorage());
+
+  Preferences.withStore(this._store);
 
   static const _kSessionWorkspacesKey = 'prefs.session_workspaces';
   static const _kWorkspaceNamesKey = 'prefs.workspace_names';
@@ -96,7 +99,7 @@ class Preferences extends ChangeNotifier {
   Future<void> load() async {
     var changed = false;
 
-    final raw = await _store.read(key: _kHideToolCallsKey);
+    final raw = await _store.read(_kHideToolCallsKey);
     final next = raw == 'true';
     if (next != _hideToolCalls) {
       _hideToolCalls = next;
@@ -104,7 +107,7 @@ class Preferences extends ChangeNotifier {
     }
 
     try {
-      final seen = jsonDecode(await _store.read(key: _kSeenKey) ?? 'null');
+      final seen = jsonDecode(await _store.read(_kSeenKey) ?? 'null');
       if (seen case {
         'since': final int since,
         'seen': final Map<String, dynamic> map,
@@ -124,46 +127,46 @@ class Preferences extends ChangeNotifier {
       _saveSeen();
     }
 
-    final notify = await _store.read(key: _kNotifyAgentsKey) != 'false';
+    final notify = await _store.read(_kNotifyAgentsKey) != 'false';
     if (notify != _notifyAgents) {
       _notifyAgents = notify;
       changed = true;
     }
 
-    final tailnet = await _store.read(key: _kTailnetDomainKey);
+    final tailnet = await _store.read(_kTailnetDomainKey);
     if (tailnet != _tailnetDomain) {
       _tailnetDomain = tailnet;
       changed = true;
     }
 
-    final onboarded = await _store.read(key: _kOnboardingCompletedKey);
+    final onboarded = await _store.read(_kOnboardingCompletedKey);
     final onboardedBool = onboarded == 'true';
     if (onboardedBool != _onboardingCompleted) {
       _onboardingCompleted = onboardedBool;
       changed = true;
     }
 
-    final theme = await _store.read(key: _kThemeModeKey);
+    final theme = await _store.read(_kThemeModeKey);
     final themeMode = _themeModeFromString(theme);
     if (themeMode != _themeMode) {
       _themeMode = themeMode;
       changed = true;
     }
 
-    final language = await _store.read(key: _kLanguageKey);
+    final language = await _store.read(_kLanguageKey);
     if (language != _language) {
       _language = language;
       changed = true;
     }
 
     final terminalFont = double.tryParse(
-      await _store.read(key: _kTerminalFontKey) ?? '',
+      await _store.read(_kTerminalFontKey) ?? '',
     );
     if (terminalFont != null && terminalFont >= 6 && terminalFont <= 28) {
       _terminalFontSize = terminalFont;
     }
 
-    final scale = AppFontScale.fromName(await _store.read(key: _kFontScaleKey));
+    final scale = AppFontScale.fromName(await _store.read(_kFontScaleKey));
     if (scale != _fontScale) {
       _fontScale = scale;
       changed = true;
@@ -171,7 +174,7 @@ class Preferences extends ChangeNotifier {
 
     String? device;
     final remembered = <String, String>{};
-    final navigationRaw = await _store.read(key: _kNavigationKey);
+    final navigationRaw = await _store.read(_kNavigationKey);
     try {
       final navigation = navigationRaw == null
           ? null
@@ -201,7 +204,7 @@ class Preferences extends ChangeNotifier {
       changed = true;
     }
     _selectedWorkspace = remembered[device];
-    final sessionWorkspacesRaw = await _store.read(key: _kSessionWorkspacesKey);
+    final sessionWorkspacesRaw = await _store.read(_kSessionWorkspacesKey);
     final Map<String, String> sessionWorkspaces = {};
     try {
       final decoded = sessionWorkspacesRaw == null
@@ -229,7 +232,7 @@ class Preferences extends ChangeNotifier {
       _sessionWorkspaces = sessionWorkspaces;
       changed = true;
     }
-    final workspaceNamesRaw = await _store.read(key: _kWorkspaceNamesKey);
+    final workspaceNamesRaw = await _store.read(_kWorkspaceNamesKey);
     final Map<String, String> workspaceNames = {};
     try {
       final decoded = workspaceNamesRaw == null
@@ -253,7 +256,7 @@ class Preferences extends ChangeNotifier {
       _workspaceNames = workspaceNames;
       changed = true;
     }
-    final runsRaw = await _store.read(key: _kRunsKey);
+    final runsRaw = await _store.read(_kRunsKey);
     try {
       final decoded = runsRaw == null ? null : jsonDecode(runsRaw);
       if (decoded is List) {
@@ -285,8 +288,8 @@ class Preferences extends ChangeNotifier {
   Future<void> _writeRuns(List<ParallelRun> runs) async {
     final kept = runs.take(_runsKept).toList(growable: false);
     await _store.write(
-      key: _kRunsKey,
-      value: jsonEncode([for (final run in kept) run.toJson()]),
+      _kRunsKey,
+      jsonEncode([for (final run in kept) run.toJson()]),
     );
     _runs = kept;
     notifyListeners();
@@ -371,8 +374,8 @@ class Preferences extends ChangeNotifier {
     }
     try {
       await _store.write(
-        key: _kSessionWorkspacesKey,
-        value: jsonEncode(_sessionWorkspaces),
+        _kSessionWorkspacesKey,
+        jsonEncode(_sessionWorkspaces),
       );
     } catch (_) {
       if (before == null) {
@@ -395,10 +398,7 @@ class Preferences extends ChangeNotifier {
     if (before == trimmed) return;
     _workspaceNames[key] = trimmed;
     try {
-      await _store.write(
-        key: _kWorkspaceNamesKey,
-        value: jsonEncode(_workspaceNames),
-      );
+      await _store.write(_kWorkspaceNamesKey, jsonEncode(_workspaceNames));
     } catch (_) {
       if (before == null) {
         _workspaceNames.remove(key);
@@ -442,22 +442,16 @@ class Preferences extends ChangeNotifier {
     }
 
     try {
+      await _store.write(_kWorkspaceNamesKey, jsonEncode(_workspaceNames));
       await _store.write(
-        key: _kWorkspaceNamesKey,
-        value: jsonEncode(_workspaceNames),
-      );
-      await _store.write(
-        key: _kSessionWorkspacesKey,
-        value: jsonEncode(_sessionWorkspaces),
+        _kSessionWorkspacesKey,
+        jsonEncode(_sessionWorkspaces),
       );
       if (remembered.length != beforeByDevice.length ||
           !mapEquals(remembered, beforeByDevice)) {
         await _store.write(
-          key: _kNavigationKey,
-          value: jsonEncode({
-            'device': _selectedDeviceEpk,
-            'workspaces': remembered,
-          }),
+          _kNavigationKey,
+          jsonEncode({'device': _selectedDeviceEpk, 'workspaces': remembered}),
         );
       }
     } catch (_) {
@@ -505,8 +499,8 @@ class Preferences extends ChangeNotifier {
       // One write commits device and per-device workspaces together. Publish
       // only after persistence succeeds, and serialize rapid selector changes.
       await _store.write(
-        key: _kNavigationKey,
-        value: jsonEncode({'device': epk, 'workspaces': remembered}),
+        _kNavigationKey,
+        jsonEncode({'device': epk, 'workspaces': remembered}),
       );
       _selectedDeviceEpk = epk;
       _workspacesByDevice = remembered;
@@ -520,7 +514,7 @@ class Preferences extends ChangeNotifier {
   Future<void> setHideToolCalls(bool value) async {
     if (_hideToolCalls == value) return;
     _hideToolCalls = value;
-    await _store.write(key: _kHideToolCallsKey, value: value.toString());
+    await _store.write(_kHideToolCallsKey, value.toString());
     notifyListeners();
   }
 
@@ -551,31 +545,28 @@ class Preferences extends ChangeNotifier {
 
   void _saveSeen() => unawaited(
     _store
-        .write(
-          key: _kSeenKey,
-          value: jsonEncode({'since': _seenSince, 'seen': _seen}),
-        )
+        .write(_kSeenKey, jsonEncode({'since': _seenSince, 'seen': _seen}))
         .catchError((Object _) {}),
   );
 
   Future<void> setNotifyAgents(bool value) async {
     if (_notifyAgents == value) return;
     _notifyAgents = value;
-    await _store.write(key: _kNotifyAgentsKey, value: value.toString());
+    await _store.write(_kNotifyAgentsKey, value.toString());
     notifyListeners();
   }
 
   Future<void> setTailnetDomain(String value) async {
     if (value == _tailnetDomain) return;
     _tailnetDomain = value;
-    await _store.write(key: _kTailnetDomainKey, value: value);
+    await _store.write(_kTailnetDomainKey, value);
     notifyListeners();
   }
 
   Future<void> setOnboardingCompleted(bool value) async {
     if (_onboardingCompleted == value) return;
     _onboardingCompleted = value;
-    await _store.write(key: _kOnboardingCompletedKey, value: value.toString());
+    await _store.write(_kOnboardingCompletedKey, value.toString());
     notifyListeners();
   }
 
@@ -584,7 +575,7 @@ class Preferences extends ChangeNotifier {
   Future<void> setThemeMode(ThemeMode value) async {
     if (_themeMode == value) return;
     _themeMode = value;
-    await _store.write(key: _kThemeModeKey, value: value.name);
+    await _store.write(_kThemeModeKey, value.name);
     notifyListeners();
   }
 
@@ -593,9 +584,9 @@ class Preferences extends ChangeNotifier {
     if (_language == value) return;
     _language = value;
     if (value == null) {
-      await _store.delete(key: _kLanguageKey);
+      await _store.delete(_kLanguageKey);
     } else {
-      await _store.write(key: _kLanguageKey, value: value);
+      await _store.write(_kLanguageKey, value);
     }
     notifyListeners();
   }
@@ -605,14 +596,14 @@ class Preferences extends ChangeNotifier {
   Future<void> setFontScale(AppFontScale value) async {
     if (_fontScale == value) return;
     _fontScale = value;
-    await _store.write(key: _kFontScaleKey, value: value.name);
+    await _store.write(_kFontScaleKey, value.name);
     notifyListeners();
   }
 
   Future<void> setTerminalFontSize(double value) async {
     if (value == _terminalFontSize) return;
     _terminalFontSize = value;
-    await _store.write(key: _kTerminalFontKey, value: value.toStringAsFixed(1));
+    await _store.write(_kTerminalFontKey, value.toStringAsFixed(1));
   }
 
   static ThemeMode _themeModeFromString(String? raw) {

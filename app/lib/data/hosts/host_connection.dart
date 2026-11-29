@@ -72,6 +72,9 @@ class HostConnection extends ChangeNotifier {
   Timer? _retry;
   int _attempt = 0;
   bool _stopped = false;
+  bool _opening = false;
+  bool _disposed = false;
+  final Map<String, int> _sessionRefs = {};
 
   HostStatus _status = HostStatus.connecting;
   String? _error;
@@ -142,18 +145,44 @@ class HostConnection extends ChangeNotifier {
   /// The peer record changed (renamed); the connection is unaffected.
   void updateHost(PeerRecord host) {
     _host = host;
-    notifyListeners();
+    _notify();
+  }
+
+  /// Tracks an active controller viewing [sessionId] so an exiting route's
+  /// `dispose()` (e.g. after a transition animation) does not send
+  /// `session/close` while another controller is already subscribed.
+  void retainSession(String sessionId) {
+    _sessionRefs[sessionId] = (_sessionRefs[sessionId] ?? 0) + 1;
+  }
+
+  /// Releases one controller reference for [sessionId], sending
+  /// `session/close` only once no controller remains attached.
+  void releaseSession(String sessionId) {
+    final next = (_sessionRefs[sessionId] ?? 0) - 1;
+    if (next > 0) {
+      _sessionRefs[sessionId] = next;
+      return;
+    }
+    _sessionRefs.remove(sessionId);
+    if (isOnline) {
+      unawaited(
+        call('session/close', {
+          'sessionId': sessionId,
+        }).then((_) {}, onError: (_) {}),
+      );
+    }
   }
 
   Future<void> start() async {
     _stopped = false;
     final cached = await _cache?.loadSessions(key) ?? const [];
+    if (_stopped || _disposed) return;
     if (_sessions.isEmpty && cached.isNotEmpty) {
       // Nothing is live until the computer says so.
       _sessions = [
         for (final s in cached) s.copyWith(working: false, running: false),
       ];
-      notifyListeners();
+      _notify();
     }
     unawaited(_open());
   }
@@ -182,10 +211,11 @@ class HostConnection extends ChangeNotifier {
     if (peer == null || _status != HostStatus.online) {
       return Future.error(RpcClosed(_offlineMessage));
     }
-    final call = peer.call(method, params);
-    return timeout == Duration.zero
-        ? call
-        : call.timeout(timeout ?? _callTimeout);
+    return peer.call(
+      method,
+      params,
+      timeout == Duration.zero ? null : (timeout ?? _callTimeout),
+    );
   }
 
   void notify(String method, [Json params = const {}]) =>
@@ -207,7 +237,8 @@ class HostConnection extends ChangeNotifier {
       : appL10n.hostOffline(_host.label);
 
   Future<void> _open() async {
-    if (_stopped || _socket != null) return;
+    if (_stopped || _disposed || _socket != null || _opening) return;
+    _opening = true;
     _setStatus(HostStatus.connecting);
     HostSocket socket;
     try {
@@ -217,11 +248,14 @@ class HostConnection extends ChangeNotifier {
         identity: await _identity(),
       ).timeout(const Duration(seconds: 12));
     } catch (error) {
+      _opening = false;
+      if (_stopped || _disposed) return;
       _error = appL10n.hostUnreachable(_host.label);
       _scheduleRetry();
       return;
     }
-    if (_stopped) {
+    _opening = false;
+    if (_stopped || _disposed) {
       await socket.close();
       return;
     }
@@ -259,13 +293,18 @@ class HostConnection extends ChangeNotifier {
               },
           })
           .timeout(_callTimeout);
+      if (_stopped || _disposed || _socket != socket) {
+        await socket.close();
+        return;
+      }
       _intro = HostIntro.fromJson(intro);
       _attempt = 0;
       _error = null;
       _setStatus(HostStatus.online);
       await refreshSessions();
+      if (_stopped || _disposed || _socket != socket) return;
       _sessionsLive = true;
-      notifyListeners();
+      _notify();
       if (!_online.isClosed) _online.add(null);
     } on RpcError catch (error) {
       if (error.code == RpcError.notPaired) {
@@ -310,10 +349,14 @@ class HostConnection extends ChangeNotifier {
     _retry = Timer(Duration(seconds: seconds), () => unawaited(_open()));
   }
 
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
   void _setStatus(HostStatus status) {
     if (_status == status) return;
     _status = status;
-    notifyListeners();
+    _notify();
   }
 
   void _setSessions(List<SessionSummary> sessions, {bool save = true}) {
@@ -323,7 +366,7 @@ class HostConnection extends ChangeNotifier {
     );
     if (listEquals(sessions, _sessions)) return;
     _sessions = List.unmodifiable(sessions);
-    notifyListeners();
+    _notify();
     if (save) unawaited(_cache?.saveSessions(key, _sessions));
   }
 
@@ -407,6 +450,8 @@ class HostConnection extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _sessionRefs.clear();
     unawaited(stop());
     unawaited(_updates.close());
     unawaited(_terminals.close());

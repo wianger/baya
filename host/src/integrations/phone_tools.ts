@@ -10,10 +10,11 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, symlink, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 import { spawnPlan } from "../process/spawn.ts";
 import { findExecutable } from "../workspace/directories.ts";
-import { findAdb } from "./adb.ts";
+import { findAdb } from "./adb_path.ts";
 
 const run = promisify(execFile);
 const PACKAGE = "@mobilenext/mobile-mcp";
@@ -40,7 +41,7 @@ export function rememberPhone(serial: string | null): void {
     return;
   }
   ensureBayaHome();
-  writeFileSync(phoneFile(), `${JSON.stringify({ serial })}\n`);
+  writeFileAtomicSync(phoneFile(), `${JSON.stringify({ serial })}\n`, 0o600);
 }
 
 /** Whether the phone tools are installed. */
@@ -48,8 +49,17 @@ export function phoneToolsReady(): boolean {
   return existsSync(entry());
 }
 
+let installing: Promise<boolean> | null = null;
+
 /** Installs the pinned mobile-mcp once; false when npm can't. */
-export async function installPhoneTools(): Promise<boolean> {
+export function installPhoneTools(): Promise<boolean> {
+  installing ??= runInstallPhoneTools().finally(() => {
+    installing = null;
+  });
+  return installing;
+}
+
+async function runInstallPhoneTools(): Promise<boolean> {
   const marker = join(toolsDir(), ".version");
   if (existsSync(entry()) && existsSync(marker) && readFileSync(marker, "utf8") === VERSION) {
     return true;

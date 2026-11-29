@@ -206,15 +206,19 @@ class _SessionSheetState extends State<_SessionSheet> {
                               key: const Key('session-delete-confirm-button'),
                               style: FilledButton.styleFrom(
                                 backgroundColor: colors.error,
-                                foregroundColor: Colors.white,
+                                foregroundColor: Theme.of(context)
+                                    .colorScheme
+                                    .onError,
                               ),
                               onPressed: _deleting ? null : _delete,
                               child: _deleting
-                                  ? const SizedBox.square(
+                                  ? SizedBox.square(
                                       dimension: 16,
                                       child: CircularProgressIndicator(
                                         strokeWidth: 1.8,
-                                        color: Colors.white,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onError,
                                       ),
                                     )
                                   : Text(l10n.closeSessionConfirm),

@@ -6,10 +6,9 @@ import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:flutter/material.dart';
 
-/// Static image thumbnail + optional caption inside the user
-/// bubble (decision #7: no full-screen, no tap/zoom). Renders straight from
-/// the inline base64 ([MessageImage.data]); the bytes are decoded once so
-/// list scrolling doesn't re-decode every frame.
+/// Image thumbnail + optional caption inside a chat bubble. Tapping a valid
+/// image opens a fullscreen zoomable preview ([InteractiveViewer]); bytes are
+/// decoded once so list scrolling doesn't re-decode every frame.
 class ImageBubble extends StatefulWidget {
   const ImageBubble({super.key, required this.image, this.caption = ''});
 
@@ -48,6 +47,85 @@ class _ImageBubbleState extends State<ImageBubble> {
     }
   }
 
+  void _openPreview(BuildContext context, String caption) {
+    if (_bytes.isEmpty) return;
+    final bytes = _bytes;
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      barrierColor: Colors.black.withValues(alpha: 0.92),
+      transitionDuration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      pageBuilder: (dialogContext, _, _) => Scaffold(
+        backgroundColor: Colors.transparent,
+        body: SafeArea(
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: InteractiveViewer(
+                  minScale: 1,
+                  maxScale: 5,
+                  child: Center(
+                    child: Image.memory(
+                      bytes,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton(
+                  tooltip: MaterialLocalizations.of(dialogContext)
+                      .closeButtonTooltip,
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                ),
+              ),
+              if (caption.isNotEmpty)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 16,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Text(
+                          caption,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final caption = widget.caption.trim();
@@ -60,13 +138,23 @@ class _ImageBubbleState extends State<ImageBubble> {
         mainAxisSize: MainAxisSize.min,
         children: [
           ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: ImageBubble.maxHeight),
+            constraints: const BoxConstraints(
+              minHeight: 48,
+              maxHeight: ImageBubble.maxHeight,
+            ),
             child: _bytes.isEmpty
                 ? _broken(context)
-                : Image.memory(
-                    _bytes,
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
+                : Semantics(
+                    button: true,
+                    image: true,
+                    child: InkWell(
+                      onTap: () => _openPreview(context, caption),
+                      child: Image.memory(
+                        _bytes,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                      ),
+                    ),
                   ),
           ),
           if (caption.isNotEmpty)

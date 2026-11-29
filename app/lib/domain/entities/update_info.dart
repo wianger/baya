@@ -7,8 +7,8 @@
 ///   "date": "2026-06-12",
 ///   "notes": "…",
 ///   "artifacts": [
-///     { "platform": "android", "arch": "universal", "format": "apk",
-///       "url": "…/RemotePi.apk", "sha256": "…", "size": 0 }
+///     { "platform": "android", "arch": "arm64", "format": "apk",
+///       "url": "…/baya.apk", "sha256": "…", "size": 0 }
 ///   ]
 /// }
 /// ```

@@ -63,18 +63,33 @@ class JsonRpcPeer {
 
   bool get isClosed => _closed != null;
 
-  Future<Object?> request(String method, [Json params = const {}]) {
+  Future<Object?> request(
+    String method, [
+    Json params = const {},
+    Duration? timeout,
+  ]) {
     if (_closed != null) return Future.error(_closed!);
     final id = ++_sequence;
     final completer = Completer<Object?>();
     _pending[id] = completer;
     _write({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params});
-    return completer.future;
+    if (timeout == null || timeout == Duration.zero) return completer.future;
+    return completer.future.timeout(
+      timeout,
+      onTimeout: () {
+        _pending.remove(id);
+        throw TimeoutException('RPC request "$method" timed out.', timeout);
+      },
+    );
   }
 
   /// [request] for a JSON object result.
-  Future<Json> call(String method, [Json params = const {}]) async {
-    final result = await request(method, params);
+  Future<Json> call(
+    String method, [
+    Json params = const {},
+    Duration? timeout,
+  ]) async {
+    final result = await request(method, params, timeout);
     return result is Map ? result.cast<String, dynamic>() : const {};
   }
 

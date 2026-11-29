@@ -426,6 +426,7 @@ class PlanCard extends StatelessWidget {
 class AssistantBubble extends StatefulWidget {
   final AssistantMsg message;
   final bool showCopy;
+  final bool streaming;
 
   /// Selected words to ask about in the composer.
   final ValueChanged<String>? onAsk;
@@ -434,6 +435,7 @@ class AssistantBubble extends StatefulWidget {
     this.message, {
     super.key,
     this.showCopy = true,
+    this.streaming = false,
     this.onAsk,
   });
 
@@ -451,8 +453,10 @@ class _AssistantBubbleState extends State<AssistantBubble> {
     final l10n = context.l10n;
     // Agent output is rendered as Markdown (GFM + code blocks), spanning the
     // FULL content width (the message list already pads 16px on each side).
-    // Holding it selects at once, with handles to drag the range; its
-    // toolbar asks about, copies or reads aloud what is selected.
+    // While streaming, skip SelectionArea so rapid chunks don't rebuild the
+    // selection tree every frame; once settled, holding selects with a toolbar
+    // to ask about, copy or read aloud.
+    final content = AgentMarkdown(message.text);
     return BayaReveal(
       offset: 9,
       child: SizedBox(
@@ -460,55 +464,58 @@ class _AssistantBubbleState extends State<AssistantBubble> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SelectionArea(
-              key: const Key('assistant-select'),
-              onSelectionChanged: (content) =>
-                  _selected = content?.plainText ?? '',
-              contextMenuBuilder: (context, state) {
-                void done() => state.hideToolbar();
-                return AdaptiveTextSelectionToolbar.buttonItems(
-                  anchors: state.contextMenuAnchors,
-                  buttonItems: [
-                    if (widget.onAsk != null)
+            if (widget.streaming)
+              content
+            else
+              SelectionArea(
+                key: const Key('assistant-select'),
+                onSelectionChanged: (content) => _selected =
+                    (content?.plainText ?? '').replaceAll('\u2005', ''),
+                contextMenuBuilder: (context, state) {
+                  void done() => state.hideToolbar();
+                  return AdaptiveTextSelectionToolbar.buttonItems(
+                    anchors: state.contextMenuAnchors,
+                    buttonItems: [
+                      if (widget.onAsk != null)
+                        ContextMenuButtonItem(
+                          label: l10n.askAboutSelection,
+                          onPressed: () {
+                            final words = _selected;
+                            done();
+                            state.clearSelection();
+                            widget.onAsk!(words);
+                          },
+                        ),
                       ContextMenuButtonItem(
-                        label: l10n.askAboutSelection,
+                        label: l10n.copy,
                         onPressed: () {
-                          final words = _selected;
+                          unawaited(
+                            Clipboard.setData(ClipboardData(text: _selected)),
+                          );
                           done();
                           state.clearSelection();
-                          widget.onAsk!(words);
                         },
                       ),
-                    ContextMenuButtonItem(
-                      label: l10n.copy,
-                      onPressed: () {
-                        unawaited(
-                          Clipboard.setData(ClipboardData(text: _selected)),
-                        );
-                        done();
-                        state.clearSelection();
-                      },
-                    ),
-                    ContextMenuButtonItem(
-                      label: l10n.readAloud,
-                      onPressed: () {
-                        final text = speechText(_selected);
-                        done();
-                        if (text.isEmpty) return;
-                        unawaited(
-                          ReadAloudController.instance.toggle(
-                            owner: message,
-                            text: text,
-                            language: speechLanguage(text),
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                );
-              },
-              child: AgentMarkdown(message.text),
-            ),
+                      ContextMenuButtonItem(
+                        label: l10n.readAloud,
+                        onPressed: () {
+                          final text = speechText(_selected);
+                          done();
+                          if (text.isEmpty) return;
+                          unawaited(
+                            ReadAloudController.instance.toggle(
+                              owner: message,
+                              text: text,
+                              language: speechLanguage(text),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  );
+                },
+                child: content,
+              ),
             if (widget.showCopy) ...[
               const SizedBox(height: 8),
               _CopyRow(text: message.text),

@@ -16,12 +16,16 @@ import 'dart:convert';
 /// silently drop a bad-looking peer id.
 String toStandardB64(String b64) {
   if (b64.isEmpty) return b64;
+  final pad = (4 - b64.length % 4) % 4;
+  final padded = b64 + '=' * pad;
   try {
-    final pad = (4 - b64.length % 4) % 4;
-    final bytes = base64Url.decode(b64 + '=' * pad);
-    return base64.encode(bytes);
-  } catch (_) {
-    return b64;
+    return base64.encode(base64Url.decode(padded));
+  } on FormatException {
+    try {
+      return base64.encode(base64.decode(padded));
+    } catch (_) {
+      return b64;
+    }
   }
 }
 

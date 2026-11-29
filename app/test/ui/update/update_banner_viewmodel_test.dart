@@ -137,7 +137,7 @@ void main() {
       await tester.tap(find.byKey(const Key('update-later')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('update-prompt')), findsNothing);
-      expect(store.dismissedCalls, ['2.15.0']);
+      expect(store.dismissedCalls, ['2.15.0+113']);
 
       // Download opens the release when asked.
       final again = _vm(

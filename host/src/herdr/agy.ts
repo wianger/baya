@@ -167,6 +167,7 @@ const conversations = () => join(homedir(), ".gemini", "antigravity-cli", "conve
 
 /** Its conversation [id]'s database, if there. */
 export function agyRecord(id: string): string | null {
+  if (!id || id.length > 128 || !/^[A-Za-z0-9._-]+$/u.test(id) || id.includes("..")) return null;
   const file = join(conversations(), `${id}.db`);
   return existsSync(file) ? file : null;
 }

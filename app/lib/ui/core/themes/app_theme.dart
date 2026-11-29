@@ -156,7 +156,9 @@ ThemeData _buildTheme(AppColors colors, Brightness brightness) {
       trackColor: WidgetStateProperty.resolveWith(
         (states) => states.contains(WidgetState.selected)
             ? colors.accent
-            : colors.text.withValues(alpha: .14),
+            : colors.text.withValues(
+                alpha: brightness == Brightness.light ? .32 : .20,
+              ),
       ),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(color: colors.accent),

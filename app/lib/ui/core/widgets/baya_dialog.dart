@@ -47,7 +47,12 @@ class BayaDialog extends StatelessWidget {
                   child: title,
                 ),
                 const SizedBox(height: 12),
-                SingleChildScrollView(padding: EdgeInsets.zero, child: content),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.zero,
+                    child: content,
+                  ),
+                ),
                 if (actions.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Wrap(

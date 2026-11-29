@@ -31,6 +31,9 @@ app/packages/**/.dart_tool/
 # Tooling and operating-system files
 .idea/
 .vscode/
+.tmp/
+reports/
+research_notes/
 *.log
 *.tmp
 Thumbs.db

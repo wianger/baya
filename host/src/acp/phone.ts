@@ -2,30 +2,23 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { PaneSession } from "../herdr/pane_session.ts";
 import { PhoneTerminals } from "../herdr/phone_terminals.ts";
-import { adbConnect, adbDisconnect, adbPair, adbStatus } from "../integrations/adb.ts";
 import { logOnce } from "../log_once.ts";
 import { pairPhone } from "../pairing/service.ts";
 import { packageVersion } from "../runtime/version.ts";
-import { installSunshine, sunshinePin, sunshineState } from "../screen/sunshine.ts";
-import { tailnetSelf } from "../tailnet/pairing_server.ts";
+import { sunshineState } from "../screen/sunshine.ts";
 import type { DataFrame } from "../transport/noise.ts";
-import { browseDirectory, resolveDirectory } from "../workspace/directories.ts";
-import { convertToPdf, extractEntry, listArchive } from "../workspace/file_views.ts";
-import {
-  createWorktree,
-  gitCommit,
-  gitDiff,
-  gitPush,
-  gitRevertFile,
-  gitRevertHunk,
-  gitStatus,
-  openPullRequest,
-  removeWorktree,
-} from "../workspace/git.ts";
-import { browseSessionFiles, readSessionFile } from "../workspace/session_files.ts";
+import { resolveDirectory } from "../workspace/directories.ts";
 import { openDownload, uploads } from "../workspace/transfer.ts";
 import type { Conversation, HubPhone, SessionHub } from "./hub.ts";
 import { isObject, type Json, JsonRpcPeer, RpcError, type RpcId } from "./jsonrpc.ts";
+import {
+  handleWorkspaceMethod,
+  numberParam,
+  optionalNumber,
+  optionalString,
+  stringParam,
+  UNHANDLED,
+} from "./phone_workspace.ts";
 import { BAYA_META, PROTOCOL_VERSION } from "./schema.ts";
 
 const NOT_PAIRED = -32000;
@@ -195,6 +188,17 @@ export class PhoneConnection implements HubPhone {
         // One of the agent's own conversations, reopened in its TUI.
         const adopted =
           typeof meta["agentSessionId"] === "string" ? meta["agentSessionId"] : undefined;
+        if (
+          adopted !== undefined &&
+          (!adopted ||
+            adopted.length > 128 ||
+            !/^[A-Za-z0-9._-]+$/u.test(adopted) ||
+            adopted === "." ||
+            adopted === ".." ||
+            adopted.includes(".."))
+        ) {
+          throw RpcError.invalidParams("Invalid agentSessionId.");
+        }
         // Every conversation runs in herdr: the agent's own TUI, visible on
         // the computer, the chat read from its record. The phone's
         // workspace: its sessions share one space on the computer.
@@ -225,14 +229,6 @@ export class PhoneConnection implements HubPhone {
       case "session/delete":
         await this.hub.close(this.session(params).id);
         return {};
-      case "_baya/browse":
-        return browseDirectory(optionalString(params, "path"), params["showHidden"] === true);
-      case "_baya/files":
-        return browseSessionFiles(
-          this.session(params).record.cwd,
-          optionalString(params, "path"),
-          params["showHidden"] === true,
-        );
       case "_baya/agent_sessions":
         return this.hub.agentSessions(
           params["agent"],
@@ -240,15 +236,19 @@ export class PhoneConnection implements HubPhone {
         );
       case "_baya/computer_sessions":
         return this.hub.computerSessions();
-      case "_baya/read_file":
-        return readSessionFile(this.session(params).record.cwd, stringParam(params, "path"));
       case "_baya/upload_begin": {
+        const stream = numberParam(params, "stream");
         const begun = await uploads.begin(this.key, this.session(params).record.cwd, {
           name: stringParam(params, "name"),
           size: numberParam(params, "size"),
           dir: optionalString(params, "dir"),
         });
-        await uploads.attach(this.key, begun.uploadId, this.id, numberParam(params, "stream"));
+        try {
+          await uploads.attach(this.key, begun.uploadId, this.id, stream);
+        } catch (error) {
+          await uploads.cancel(this.key, begun.uploadId).catch(() => {});
+          throw error;
+        }
         return begun;
       }
       case "_baya/upload_resume":
@@ -265,6 +265,9 @@ export class PhoneConnection implements HubPhone {
         return {};
       case "_baya/download_open": {
         const stream = numberParam(params, "stream");
+        if (this.downloads.has(stream)) {
+          throw RpcError.invalidParams("That download stream id is already in use.");
+        }
         const download = await openDownload(
           this.session(params).record.cwd,
           stringParam(params, "path"),
@@ -277,49 +280,6 @@ export class PhoneConnection implements HubPhone {
       case "_baya/stream_close":
         this.downloads.delete(numberParam(params, "stream"));
         return {};
-      case "_baya/archive_list":
-        return listArchive(this.session(params).record.cwd, stringParam(params, "path"));
-      case "_baya/archive_extract":
-        return extractEntry(
-          this.session(params).record.cwd,
-          stringParam(params, "path"),
-          stringParam(params, "entry"),
-        );
-      case "_baya/convert_pdf":
-        return convertToPdf(this.session(params).record.cwd, stringParam(params, "path"));
-      case "_baya/adb_status":
-        return adbStatus();
-      case "_baya/adb_pair":
-        return adbPair(params["address"], params["code"]);
-      case "_baya/adb_connect":
-        return adbConnect(params["address"]);
-      case "_baya/adb_disconnect":
-        return adbDisconnect(params["address"]);
-      case "_baya/git_status":
-        return gitStatus(this.session(params).record.cwd);
-      case "_baya/git_diff":
-        return gitDiff(this.session(params).record.cwd, stringParam(params, "path"));
-      case "_baya/git_revert": {
-        const cwd = this.session(params).record.cwd;
-        const path = stringParam(params, "path");
-        const hunk = params["hunk"];
-        return typeof hunk === "number" ? gitRevertHunk(cwd, path, hunk) : gitRevertFile(cwd, path);
-      }
-      case "_baya/git_commit":
-        return gitCommit(this.session(params).record.cwd, stringParam(params, "message"));
-      case "_baya/git_push":
-        return gitPush(this.session(params).record.cwd);
-      case "_baya/pr_create":
-        return openPullRequest(
-          this.session(params).record.cwd,
-          stringParam(params, "title"),
-          optionalString(params, "body") ?? "",
-        );
-      case "_baya/worktree_create":
-        return createWorktree(
-          await resolveDirectory(stringParam(params, "cwd")),
-          stringParam(params, "name"),
-        );
       case "_baya/terminal_list":
         return this.terminals.list();
       case "_baya/terminal_run": {
@@ -383,22 +343,15 @@ export class PhoneConnection implements HubPhone {
         return this.terminals.read(stringParam(params, "terminal"), params["lines"]);
       case "_baya/terminal_close":
         return this.terminals.end(stringParam(params, "terminal"));
-      case "_baya/screen_info": {
-        // Where the phone's Moonlight core reaches Sunshine: this computer's
-        // tailnet name, and whether Sunshine is ready to stream.
-        const [state, self] = await Promise.all([sunshineState(), tailnetSelf()]);
-        return { ...state, address: self?.dnsName ?? null };
-      }
-      case "_baya/screen_install":
-        // Remote control asked for and Sunshine not here yet: put it in.
-        return installSunshine();
-      case "_baya/screen_pair":
-        await sunshinePin(stringParam(params, "pin"), optionalString(params, "name") ?? "Baya");
-        return {};
-      case "_baya/worktree_remove":
-        return removeWorktree(stringParam(params, "path"));
-      default:
+      default: {
+        const delegated = await handleWorkspaceMethod(
+          method,
+          params,
+          () => this.session(params).record.cwd,
+        );
+        if (delegated !== UNHANDLED) return delegated;
         throw RpcError.methodNotFound(method);
+      }
     }
   }
 
@@ -427,7 +380,7 @@ export class PhoneConnection implements HubPhone {
         loadSession: true,
         // Each session answers for its own agent in `_meta.baya.promptCapabilities`.
         promptCapabilities: { image: true, audio: false, embeddedContext: false },
-        sessionCapabilities: { list: {}, resume: {}, close: {}, delete: {} },
+        sessionCapabilities: { list: {}, close: {}, delete: {} },
       },
       authMethods: [],
       _meta: {
@@ -459,28 +412,6 @@ export class PhoneConnection implements HubPhone {
     if (!session) throw RpcError.notFound("This session no longer exists on the computer.");
     return session;
   }
-}
-
-function stringParam(params: Json, name: string): string {
-  const value = params[name];
-  if (typeof value !== "string" || !value) throw RpcError.invalidParams(`${name} is required.`);
-  return value;
-}
-
-function numberParam(params: Json, name: string): number {
-  const value = params[name];
-  if (typeof value !== "number") throw RpcError.invalidParams(`${name} is required.`);
-  return value;
-}
-
-function optionalNumber(params: Json, name: string): number | undefined {
-  const value = params[name];
-  return typeof value === "number" ? value : undefined;
-}
-
-function optionalString(params: Json, name: string): string | undefined {
-  const value = params[name];
-  return typeof value === "string" && value ? value : undefined;
 }
 
 function bayaMeta(params: Json): Json {

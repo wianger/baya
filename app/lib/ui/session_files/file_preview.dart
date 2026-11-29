@@ -412,8 +412,10 @@ List<List<String>> parseDelimited(String text, String delimiter) {
 }
 
 /// A CSV or TSV as a table: the first row as its header, scrolling
-/// sideways when it is wider than the screen.
-class DelimitedTable extends StatelessWidget {
+/// sideways when it is wider than the screen. Parsed once and laid out with
+/// sampled fixed column widths in progressive batches so large tables never
+/// freeze the UI thread.
+class DelimitedTable extends StatefulWidget {
   const DelimitedTable({
     super.key,
     required this.text,
@@ -424,29 +426,76 @@ class DelimitedTable extends StatelessWidget {
   final String delimiter;
 
   static const _maxRows = 2000;
+  static const _pageSize = 200;
+
+  @override
+  State<DelimitedTable> createState() => _DelimitedTableState();
+}
+
+class _DelimitedTableState extends State<DelimitedTable> {
+  late List<List<String>> _all;
+  late int _columns;
+  late Map<int, TableColumnWidth> _colWidths;
+  int _shown = DelimitedTable._pageSize;
+
+  @override
+  void initState() {
+    super.initState();
+    _parse();
+  }
+
+  @override
+  void didUpdateWidget(DelimitedTable old) {
+    super.didUpdateWidget(old);
+    if (old.text != widget.text || old.delimiter != widget.delimiter) {
+      _shown = DelimitedTable._pageSize;
+      _parse();
+    }
+  }
+
+  void _parse() {
+    _all = parseDelimited(widget.text, widget.delimiter);
+    final limit = _all.length < DelimitedTable._maxRows
+        ? _all.length
+        : DelimitedTable._maxRows;
+    var cols = 0;
+    for (var i = 0; i < limit; i++) {
+      if (_all[i].length > cols) cols = _all[i].length;
+    }
+    _columns = cols;
+    // Estimate each column width from the first 100 rows to avoid an O(N*C)
+    // IntrinsicColumnWidth layout pass across thousands of rows.
+    final sample = limit < 100 ? limit : 100;
+    final widths = <int, TableColumnWidth>{};
+    for (var c = 0; c < cols; c++) {
+      var maxChars = 4;
+      for (var r = 0; r < sample; r++) {
+        if (c < _all[r].length && _all[r][c].length > maxChars) {
+          maxChars = _all[r][c].length;
+        }
+      }
+      widths[c] = FixedColumnWidth((maxChars * 8.2 + 24).clamp(64.0, 260.0));
+    }
+    _colWidths = widths;
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final all = parseDelimited(text, delimiter);
-    final rows = all.take(_maxRows).toList();
-    if (rows.isEmpty) return const SizedBox.shrink();
-    final columns = rows.fold<int>(
-      0,
-      (n, row) => row.length > n ? row.length : n,
-    );
+    if (_all.isEmpty || _columns == 0) return const SizedBox.shrink();
+    final cap = _all.length < DelimitedTable._maxRows
+        ? _all.length
+        : DelimitedTable._maxRows;
+    final visibleCount = _shown < cap ? _shown : cap;
     Widget cell(String value, {bool head = false}) => Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 260),
-        child: Text(
-          value,
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-          style: context.typo.sansBody.copyWith(
-            fontSize: BayaType.footnote,
-            fontWeight: head ? FontWeight.w600 : FontWeight.w400,
-          ),
+      child: Text(
+        value,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: context.typo.sansBody.copyWith(
+          fontSize: BayaType.footnote,
+          fontWeight: head ? FontWeight.w600 : FontWeight.w400,
         ),
       ),
     );
@@ -456,27 +505,36 @@ class DelimitedTable extends StatelessWidget {
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Table(
-            defaultColumnWidth: const IntrinsicColumnWidth(),
+            columnWidths: _colWidths,
             border: TableBorder.all(color: colors.border, width: .7),
             children: [
-              for (var r = 0; r < rows.length; r++)
+              for (var r = 0; r < visibleCount; r++)
                 TableRow(
                   decoration: r == 0
                       ? BoxDecoration(color: colors.selection)
                       : null,
                   children: [
-                    for (var c = 0; c < columns; c++)
-                      cell(c < rows[r].length ? rows[r][c] : '', head: r == 0),
+                    for (var c = 0; c < _columns; c++)
+                      cell(c < _all[r].length ? _all[r][c] : '', head: r == 0),
                   ],
                 ),
             ],
           ),
         ),
-        if (all.length > _maxRows)
+        if (visibleCount < cap)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: TextButton(
+              onPressed: () =>
+                  setState(() => _shown += DelimitedTable._pageSize),
+              child: Text('+${cap - visibleCount}'),
+            ),
+          ),
+        if (_all.length > DelimitedTable._maxRows)
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Text(
-              context.l10n.firstRows(_maxRows),
+              context.l10n.firstRows(DelimitedTable._maxRows),
               style: context.typo.sansBody.copyWith(
                 color: colors.muted,
                 fontSize: BayaType.caption,
@@ -679,6 +737,9 @@ class _PlayerState extends State<_Player> {
                   children: [
                     IconButton(
                       key: const ValueKey('player-toggle'),
+                      tooltip: value.isPlaying
+                          ? context.l10n.pauseVideo
+                          : context.l10n.playVideo,
                       onPressed: () => value.isPlaying
                           ? _controller.pause()
                           : _controller.play(),
@@ -727,12 +788,15 @@ class _Notebook extends StatefulWidget {
   State<_Notebook> createState() => _NotebookState();
 }
 
+List<Map<String, dynamic>> _decodeNotebookCells(String raw) {
+  final json = jsonDecode(raw) as Map;
+  return (json['cells'] as List).cast<Map<String, dynamic>>();
+}
+
 class _NotebookState extends State<_Notebook> {
-  // Notebooks are small; reading it at once keeps the view simple.
-  late final Future<List<Map<String, dynamic>>> _cells = Future.sync(() {
-    final json = jsonDecode(widget.file.readAsStringSync()) as Map;
-    return (json['cells'] as List).cast<Map<String, dynamic>>();
-  });
+  late final Future<List<Map<String, dynamic>>> _cells = widget.file
+      .readAsString()
+      .then((raw) => compute(_decodeNotebookCells, raw));
 
   static String _text(Object? source) => switch (source) {
     final List<Object?> lines => lines.join(),

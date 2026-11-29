@@ -100,7 +100,11 @@ export class JsonRpcPeer {
     if (typeof method === "string") {
       const params = isObject(message["params"]) ? message["params"] : {};
       if (id === undefined || id === null) {
-        this.onNotification(method, params);
+        try {
+          this.onNotification(method, params);
+        } catch {
+          // A failing notification handler must never crash the transport loop.
+        }
         return;
       }
       if (typeof id !== "string" && typeof id !== "number") return;

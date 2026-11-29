@@ -18,10 +18,12 @@ class SessionController extends ChangeNotifier {
   /// `shared` is text shared from another app, for the composer of the
   /// first session opened after it.
   SessionController(this.host, this.sessionId, {this._shared}) {
+    host.retainSession(sessionId);
     _updates = host.updates.listen(_onUpdate);
     _terminals = host.terminals.listen((event) {
       if (event.sessionId != sessionId) return;
       if (_held case final held?) return held.add(event);
+      if (_duplicate(event.seq)) return;
       _seen(event.seq);
       _transcript.terminal(event.snapshot);
       if (!_loading) _changed();
@@ -53,7 +55,8 @@ class SessionController extends ChangeNotifier {
   int _seq = 0;
   bool _disposed = false;
   String? _error;
-  bool _localWorking = false;
+  int _inFlightPrompts = 0;
+  bool get _localWorking => _inFlightPrompts > 0;
   SessionSetup _setup = const SessionSetup();
   List<ConfigOption> _config = const [];
   SessionModes? _modes;
@@ -131,6 +134,15 @@ class SessionController extends ChangeNotifier {
   static final _kept = <String, _Kept>{};
   static const _keep = 6;
 
+  /// Clears cached transcripts for [hostKey] (e.g. when the computer is unpaired).
+  static void clearCacheForHost(String hostKey) {
+    final prefix = '$hostKey/';
+    _kept.removeWhere((key, _) => key.startsWith(prefix));
+  }
+
+  /// Clears every cached transcript (e.g. after owner identity rotation).
+  static void clearAllCache() => _kept.clear();
+
   void _restore() {
     final kept = _kept.remove('${host.key}/$sessionId');
     if (kept == null) {
@@ -201,7 +213,7 @@ class SessionController extends ChangeNotifier {
         images: images,
       ),
     );
-    _localWorking = true;
+    _inFlightPrompts++;
     _changed();
     try {
       final result = await host.call('session/prompt', {
@@ -228,8 +240,8 @@ class SessionController extends ChangeNotifier {
           error is RpcError && error.code != RpcError.invalidParams;
       if (!reported) _transcript.apply(NoticeUpdate('error', _describe(error)));
     } finally {
-      _localWorking = false;
-      _transcript.settle();
+      _inFlightPrompts = (_inFlightPrompts - 1).clamp(0, 1 << 20);
+      if (!_localWorking) _transcript.settle();
       _changed();
     }
   }
@@ -314,6 +326,7 @@ class SessionController extends ChangeNotifier {
       _transcript.clear();
     }
     var replaced = false;
+    int? cursorSeq;
     try {
       final result = await host.call('session/load', {
         'sessionId': sessionId,
@@ -329,7 +342,7 @@ class SessionController extends ChangeNotifier {
       final cursor = meta['cursor'];
       if (cursor is Map && cursor['epoch'] is String && cursor['seq'] is int) {
         _epoch = cursor['epoch'] as String;
-        _seq = cursor['seq'] as int;
+        cursorSeq = cursor['seq'] as int;
       } else {
         _epoch = null;
       }
@@ -347,21 +360,29 @@ class SessionController extends ChangeNotifier {
       held.clear();
     } finally {
       _held = null;
-      if (replaced) _transcript.clear();
+      if (replaced) {
+        _transcript.clear();
+        _seq = 0;
+      }
       for (final event in held) {
         switch (event) {
           case SessionEvent():
-            _apply(event);
+            if (!_duplicate(event.seq)) _apply(event);
           case TerminalEvent(:final snapshot, :final seq):
-            _seen(seq);
-            _transcript.terminal(snapshot);
+            if (!_duplicate(seq)) {
+              _seen(seq);
+              _transcript.terminal(snapshot);
+            }
         }
       }
+      _seen(cursorSeq);
       _loading = false;
-      if (summary?.working != true) _transcript.settle();
+      if (summary?.working != true && !_localWorking) _transcript.settle();
       _changed();
     }
   }
+
+  bool _duplicate(int? seq) => seq != null && seq <= _seq;
 
   void _seen(int? seq) {
     if (seq != null && seq > _seq) _seq = seq;
@@ -370,6 +391,7 @@ class SessionController extends ChangeNotifier {
   void _onUpdate(SessionEvent event) {
     if (event.sessionId != sessionId) return;
     if (_held case final held?) return held.add(event);
+    if (_duplicate(event.seq)) return;
     _apply(event);
     // A replay is drawn once, when it is done.
     if (!_loading) _changed();
@@ -440,14 +462,9 @@ class SessionController extends ChangeNotifier {
     unawaited(_terminals.cancel());
     unawaited(_online.cancel());
     host.removeListener(_onHostChanged);
-    // Stop receiving this session's updates; harmless if offline.
-    if (host.isOnline) {
-      unawaited(
-        host
-            .call('session/close', {'sessionId': sessionId})
-            .then((_) {}, onError: (_) {}),
-      );
-    }
+    // Stop receiving this session's updates only once no other controller
+    // (e.g. a newly pushed route during an exit transition) still holds it.
+    host.releaseSession(sessionId);
     super.dispose();
   }
 }

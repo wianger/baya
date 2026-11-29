@@ -91,12 +91,12 @@ describe("DeepSeek's context, from its status line", () => {
 
 describe("a photo for a pane agent", () => {
   it("is written where it belongs, whatever type the phone names", async () => {
+    const { BAYA_HOME } = await import("../src/config.ts");
     const { imageFile } = await import("../src/herdr/pane_session.ts");
-    const { tmpdir } = await import("node:os");
     const { dirname, join } = await import("node:path");
     const { readFileSync, statSync } = await import("node:fs");
     const file = imageFile(Buffer.from("png!").toString("base64"), "image/../../escape");
-    expect(dirname(file)).toBe(join(tmpdir(), "baya-images"));
+    expect(dirname(file)).toBe(join(BAYA_HOME, "tmp", "images"));
     expect(file.endsWith(".png")).toBe(true);
     expect(readFileSync(file, "utf8")).toBe("png!");
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -162,5 +162,69 @@ describe("a panel Claude Code shows", () => {
     expect(panelText(" ▝▝ ~/baya\n\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Usage\n  28% used\n")).toBe(
       "  Usage\n  28% used",
     );
+  });
+});
+
+describe("PaneSession.rename", () => {
+  it("persists a custom title and notifies attached phones", async () => {
+    const { PaneSession } = await import("../src/herdr/pane_session.ts");
+    const { setTitleForSession } = await import("../src/herdr/aliases.ts");
+    const sent: unknown[] = [];
+    const changes: string[] = [];
+    const fakeApp = {
+      available: async () => true,
+      agents: async () => [],
+      prompt: async () => {},
+      sendText: async () => {},
+      sendKeys: async () => {},
+      screen: async () => "",
+      size: async () => null,
+      terminal: async () => null,
+      start: async () => null,
+      close: async () => {},
+    } as unknown as import("../src/herdr/app.ts").PaneHost;
+    const pane = {
+      paneId: "rename-test:1",
+      tabId: "t1",
+      workspaceId: "w1",
+      agent: "claude",
+      cwd: "/tmp/proj",
+      title: "Original",
+      status: "idle" as const,
+      workspace: "main",
+      session: null,
+    };
+    const session = new PaneSession(pane, fakeApp, (s) => changes.push(s.title));
+    const fakePhone: import("../src/acp/phone_link.ts").PhoneLink = {
+      key: "phone-1",
+      notify: (_method: string, params: unknown) => {
+        sent.push(params);
+      },
+      ask: () => ({ id: 1, result: Promise.resolve({}) }),
+    };
+    try {
+      await session.attach(fakePhone, false);
+      session.rename("My Custom Title");
+      expect(session.title).toBe("My Custom Title");
+      expect(session.record.titleSource).toBe("user");
+      expect(changes.at(-1)).toBe("My Custom Title");
+      expect(
+        sent.some(
+          (p) =>
+            typeof p === "object" &&
+            p !== null &&
+            (p as { update?: { sessionUpdate?: string; title?: string } }).update?.sessionUpdate ===
+              "session_info_update" &&
+            (p as { update?: { title?: string } }).update?.title === "My Custom Title",
+        ),
+      ).toBe(true);
+      // A fresh PaneSession for the same id reloads the persisted title.
+      const reloaded = new PaneSession(pane, fakeApp, () => {});
+      expect(reloaded.title).toBe("My Custom Title");
+      reloaded.destroy();
+    } finally {
+      session.destroy();
+      setTitleForSession(session.id, null);
+    }
   });
 });

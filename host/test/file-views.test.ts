@@ -1,4 +1,11 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync, gzipSync } from "node:zlib";
@@ -114,4 +121,23 @@ test("archives outside the session and other files are refused", async () => {
   await expect(listArchive(root, elsewhere)).rejects.toThrow(/outside/);
   writeFileSync(join(root, "notes.txt"), "hi");
   await expect(listArchive(root, join(root, "notes.txt"))).rejects.toThrow(/not an archive/);
+});
+
+test("negative tar sizes and symlinked .baya folders are rejected", async () => {
+  const root = folder();
+  // A malicious tar with octal size -1000 (-512) and type 'x' previously looped forever.
+  const evilTar = Buffer.alloc(1024);
+  evilTar.write("pax", 0);
+  evilTar.write("-1000\0", 124);
+  evilTar.write("x", 156);
+  const tarPath = join(root, "evil.tar");
+  writeFileSync(tarPath, evilTar);
+  await expect(listArchive(root, tarPath)).rejects.toThrow(/damaged/);
+
+  // A symlinked .baya folder must never allow writing extracted entries outside root.
+  const outside = folder();
+  symlinkSync(outside, join(root, ".baya"));
+  const archive = join(root, "bundle.zip");
+  writeFileSync(archive, zip([{ name: "pwn.txt", data: "nope", deflate: false }]));
+  await expect(extractEntry(root, archive, "pwn.txt")).rejects.toThrow(/symbolic link/);
 });

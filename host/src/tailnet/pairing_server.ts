@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { promisify } from "node:util";
@@ -143,27 +144,33 @@ export class TailnetPairingServer {
     const base = servePath(this.info.label);
     const handler = async (request: IncomingMessage, response: ServerResponse) => {
       const reply = (status: number, body: object) => {
-        response.writeHead(status, { "content-type": "application/json" });
+        response.writeHead(status, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        });
         response.end(JSON.stringify(body));
       };
+      const remote = request.socket.remoteAddress ?? "";
+      if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+        log(`refused non-loopback caller ${remote || "unknown"}`);
+        return reply(403, { error: "Loopback only." });
+      }
       const url = request.url ?? "";
       const path = url.split("?")[0];
       const action =
-        request.method !== "GET"
-          ? null
-          : path === `${base}/info`
-            ? "info"
-            : path === `${base}/pair`
-              ? "pair"
-              : null;
+        request.method === "GET" && path === `${base}/info`
+          ? "info"
+          : request.method === "POST" && path === `${base}/pair`
+            ? "pair"
+            : null;
       if (!action) return reply(404, {});
       const login = request.headers["tailscale-user-login"];
-      if (login !== self.login) {
+      if (typeof login !== "string" || !sameSecret(login, self.login)) {
         log(`refused ${String(login ?? "an unknown caller")}`);
         return reply(403, { error: "This device is not signed in to your Tailscale account." });
       }
       if (action === "info") return reply(200, this.info);
-      if (Date.now() - this.lastIssued < 1_000) return reply(429, { error: "Try again." });
+      if (Date.now() - this.lastIssued < 2_000) return reply(429, { error: "Try again." });
       this.lastIssued = Date.now();
       try {
         log(`issued a pairing code to ${login}`);
@@ -192,6 +199,12 @@ export class TailnetPairingServer {
     this.server?.close();
     this.server = null;
   }
+}
+
+function sameSecret(a: string, b: string): boolean {
+  const left = Buffer.from(a, "utf8");
+  const right = Buffer.from(b, "utf8");
+  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 function log(message: string): void {

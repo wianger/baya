@@ -76,4 +76,43 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 100));
     expect(got, isEmpty);
   });
+
+  test(
+    'outbound JSON and file data seal off the UI isolate in nonce order',
+    () async {
+      final sendKey = List<int>.generate(32, (i) => i + 32);
+      final phoneSend = CipherState()..initialize(sendKey);
+      final hostRecv = CipherState()..initialize(sendKey);
+      final phoneRecv = CipherState()..initialize(key);
+
+      final worker = await InboundWorker.start(
+        phoneRecv,
+        sendCipher: phoneSend,
+        onMessage: (_) {},
+        onData: (_) {},
+        onError: (_) {},
+      );
+      addTearDown(worker.close);
+
+      final f1 = worker.sealJson({'id': 1, 'hello': 'world'});
+      final f2 = worker.sealFileData(9, 1024, [10, 20, 30, 40]);
+      final jsonFrames = await f1;
+      final dataFrame = await f2;
+
+      final reader = MessageReader();
+      Object? decodedJson;
+      for (final frame in jsonFrames) {
+        decodedJson = await reader.read(hostRecv, frame);
+      }
+      expect(jsonDecode(utf8.decode(decodedJson! as List<int>)), {
+        'id': 1,
+        'hello': 'world',
+      });
+
+      final decodedData = await reader.read(hostRecv, dataFrame) as DataFrame;
+      expect(decodedData.stream, 9);
+      expect(decodedData.offset, 1024);
+      expect(decodedData.bytes, [10, 20, 30, 40]);
+    },
+  );
 }

@@ -68,6 +68,7 @@ class _PaneScreenPageState extends State<PaneScreenPage>
   final _line = TextEditingController();
   final _lineFocus = FocusNode();
   double _font = 13;
+  bool _fontLoaded = false;
 
   // One finger: a tap, or a drag that turns the wheel. Two: a pinch.
   final _pointers = <int, Offset>{};
@@ -92,6 +93,15 @@ class _PaneScreenPageState extends State<PaneScreenPage>
       const Duration(milliseconds: 700),
       (_) => unawaited(_refresh()),
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_fontLoaded) return;
+    _fontLoaded = true;
+    final saved = context.read<Preferences?>()?.terminalFontSize;
+    if (saved != null) _font = saved;
   }
 
   @override
@@ -200,6 +210,10 @@ class _PaneScreenPageState extends State<PaneScreenPage>
   void _up(PointerEvent event) {
     _pointers.remove(event.pointer);
     if (_pointers.length < 2) {
+      if (_pinchStart != null) {
+        final prefs = context.read<Preferences?>();
+        if (prefs != null) unawaited(prefs.setTerminalFontSize(_font));
+      }
       _pinchStart = null;
       _pinchFrom = null;
     }
@@ -282,17 +296,23 @@ class _PaneScreenPageState extends State<PaneScreenPage>
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    Widget key(String label, VoidCallback onTap) => Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      child: ActionChip(
-        label: Text(label),
-        onPressed: onTap,
-        shape: const StadiumBorder(),
-        labelStyle: context.typo.monoSmall.copyWith(
-          fontSize: BayaType.footnote,
-        ),
-      ),
-    );
+    Widget key(String label, VoidCallback onTap, {String? semanticsLabel}) =>
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3),
+          child: Semantics(
+            button: true,
+            label: semanticsLabel ?? label,
+            excludeSemantics: semanticsLabel != null,
+            child: ActionChip(
+              label: Text(label),
+              onPressed: onTap,
+              shape: const StadiumBorder(),
+              labelStyle: context.typo.monoSmall.copyWith(
+                fontSize: BayaType.footnote,
+              ),
+            ),
+          ),
+        );
     return Scaffold(
       backgroundColor: colors.bg,
       appBar: BayaHeader(
@@ -360,16 +380,40 @@ class _PaneScreenPageState extends State<PaneScreenPage>
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 children: [
                   key('esc', () => _input(keys: ['esc'])),
-                  key('⏎', () => _input(keys: ['enter'])),
-                  key('↑', () => _input(keys: ['up'])),
-                  key('↓', () => _input(keys: ['down'])),
-                  key('←', () => _input(keys: ['left'])),
-                  key('→', () => _input(keys: ['right'])),
+                  key(
+                    '⏎',
+                    () => _input(keys: ['enter']),
+                    semanticsLabel: 'Enter',
+                  ),
+                  key(
+                    '↑',
+                    () => _input(keys: ['up']),
+                    semanticsLabel: 'Up arrow',
+                  ),
+                  key(
+                    '↓',
+                    () => _input(keys: ['down']),
+                    semanticsLabel: 'Down arrow',
+                  ),
+                  key(
+                    '←',
+                    () => _input(keys: ['left']),
+                    semanticsLabel: 'Left arrow',
+                  ),
+                  key(
+                    '→',
+                    () => _input(keys: ['right']),
+                    semanticsLabel: 'Right arrow',
+                  ),
                   key('tab', () => _input(keys: ['tab'])),
                   key('1', () => _input(text: '1')),
                   key('2', () => _input(text: '2')),
                   key('3', () => _input(text: '3')),
-                  key('^C', () => _input(keys: ['ctrl+c'])),
+                  key(
+                    '^C',
+                    () => _input(keys: ['ctrl+c']),
+                    semanticsLabel: 'Ctrl+C',
+                  ),
                 ],
               ),
             ),

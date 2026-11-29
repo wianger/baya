@@ -42,11 +42,13 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     toScreen: _toScreen,
     pictureSize: () => _picture.size,
     onZoom: _zoom,
+    isZoomed: () => _scale > 1.01,
   );
   final _typing = TextEditingController(text: _blank);
   final _typingFocus = FocusNode();
   ScreenQuality _quality = ScreenQuality.best;
   bool _keyboard = false;
+  bool _toolbarCollapsed = false;
   bool _ctrl = false;
   bool _alt = false;
   bool _shift = false;
@@ -302,29 +304,55 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
               alignment: Alignment.topCenter,
               child: Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: _Toolbar(
-                  label: widget.label,
-                  session: session,
-                  mode: _gestures.mode,
-                  keyboard: _keyboard,
-                  quality: _quality,
-                  zoomed: _scale > 1,
-                  onMode: () {
-                    unawaited(HapticFeedback.selectionClick());
-                    setState(() {
-                      _gestures.mode = _gestures.mode == PointerMode.touchpad
-                          ? PointerMode.direct
-                          : PointerMode.touchpad;
-                    });
-                  },
-                  onKeyboard: _toggleKeyboard,
-                  onQuality: _requality,
-                  onFit: () => setState(() {
-                    _scale = 1;
-                    _pan = Offset.zero;
-                  }),
-                  onClose: () => Navigator.of(context).maybePop(),
-                ),
+                child: _toolbarCollapsed
+                    ? DecoratedBox(
+                        decoration: ShapeDecoration(
+                          color: Colors.black.withValues(alpha: .62),
+                          shape: StadiumBorder(
+                            side: BorderSide(
+                              color: Colors.white.withValues(alpha: .14),
+                            ),
+                          ),
+                        ),
+                        child: IconButton(
+                          key: const Key('remote-screen-expand-toolbar'),
+                          tooltip: context.l10n.showToolbar,
+                          onPressed: () =>
+                              setState(() => _toolbarCollapsed = false),
+                          style: IconButton.styleFrom(
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size(44, 32),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                          ),
+                          icon: const Icon(LucideIcons.chevronDown, size: 18),
+                        ),
+                      )
+                    : _Toolbar(
+                        label: widget.label,
+                        session: session,
+                        mode: _gestures.mode,
+                        keyboard: _keyboard,
+                        quality: _quality,
+                        zoomed: _scale > 1,
+                        onMode: () {
+                          unawaited(HapticFeedback.selectionClick());
+                          setState(() {
+                            _gestures.mode =
+                                _gestures.mode == PointerMode.touchpad
+                                ? PointerMode.direct
+                                : PointerMode.touchpad;
+                          });
+                        },
+                        onKeyboard: _toggleKeyboard,
+                        onQuality: _requality,
+                        onFit: () => setState(() {
+                          _scale = 1;
+                          _pan = Offset.zero;
+                        }),
+                        onCollapse: () =>
+                            setState(() => _toolbarCollapsed = true),
+                        onClose: () => Navigator.of(context).maybePop(),
+                      ),
               ),
             ),
           ),
@@ -473,6 +501,7 @@ class _Toolbar extends StatelessWidget {
     required this.onKeyboard,
     required this.onQuality,
     required this.onFit,
+    required this.onCollapse,
     required this.onClose,
   });
 
@@ -486,6 +515,7 @@ class _Toolbar extends StatelessWidget {
   final VoidCallback onKeyboard;
   final ValueChanged<ScreenQuality> onQuality;
   final VoidCallback onFit;
+  final VoidCallback onCollapse;
   final VoidCallback onClose;
 
   @override
@@ -527,13 +557,19 @@ class _Toolbar extends StatelessWidget {
               key: const Key('remote-screen-close'),
             ),
             if (session.poor)
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 6),
-                child: Icon(
-                  LucideIcons.wifiLow,
-                  key: Key('remote-screen-poor'),
-                  size: 18,
-                  color: Colors.white70,
+              Tooltip(
+                message: l10n.poorConnection,
+                child: Semantics(
+                  label: l10n.poorConnection,
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 6),
+                    child: Icon(
+                      LucideIcons.wifiLow,
+                      key: Key('remote-screen-poor'),
+                      size: 18,
+                      color: Colors.white70,
+                    ),
+                  ),
                 ),
               ),
             button(
@@ -583,6 +619,12 @@ class _Toolbar extends StatelessWidget {
                 ),
               ],
             ),
+            button(
+              LucideIcons.chevronUp,
+              l10n.hideToolbar,
+              onCollapse,
+              key: const Key('remote-screen-collapse-toolbar'),
+            ),
           ],
         ),
       ),
@@ -612,33 +654,51 @@ class _Keys extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget key(String label, VoidCallback onTap, {bool on = false, Key? id}) =>
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2.5),
-          child: Material(
-            color: on ? Colors.white : Colors.white.withValues(alpha: .12),
-            shape: const StadiumBorder(),
-            child: InkWell(
-              key: id,
-              customBorder: const StadiumBorder(),
-              onTap: onTap,
-              child: Container(
-                constraints: const BoxConstraints(minWidth: 44),
-                height: 36,
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Text(
-                  label,
-                  style: context.typo.monoSmall.copyWith(
-                    fontSize: BayaType.footnote,
-                    fontWeight: FontWeight.w600,
-                    color: on ? Colors.black : Colors.white,
+    Widget key(
+      String label,
+      VoidCallback onTap, {
+      bool on = false,
+      String? semanticsLabel,
+      Key? id,
+    }) {
+      final spoken = semanticsLabel ?? label;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2.5),
+        child: Semantics(
+          button: true,
+          toggled: on ? true : null,
+          label: spoken,
+          excludeSemantics: true,
+          child: Tooltip(
+            message: spoken,
+            child: Material(
+              color: on ? Colors.white : Colors.white.withValues(alpha: .12),
+              shape: const StadiumBorder(),
+              child: InkWell(
+                key: id,
+                customBorder: const StadiumBorder(),
+                onTap: onTap,
+                child: Container(
+                  constraints: const BoxConstraints(minWidth: 44),
+                  height: 36,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    label,
+                    style: context.typo.monoSmall.copyWith(
+                      fontSize: BayaType.footnote,
+                      fontWeight: FontWeight.w600,
+                      color: on ? Colors.black : Colors.white,
+                    ),
                   ),
                 ),
               ),
             ),
           ),
-        );
+        ),
+      );
+    }
+
     return ColoredBox(
       color: Colors.black.withValues(alpha: .82),
       child: SizedBox(
@@ -655,18 +715,31 @@ class _Keys extends StatelessWidget {
             key('tab', () => onKey('tab')),
             key('win', () => onKey('win')),
             key('del', () => onKey('delete')),
-            key('←', () => onKey('left')),
-            key('↑', () => onKey('up')),
-            key('↓', () => onKey('down')),
-            key('→', () => onKey('right')),
+            key('←', () => onKey('left'), semanticsLabel: 'Left arrow'),
+            key('↑', () => onKey('up'), semanticsLabel: 'Up arrow'),
+            key('↓', () => onKey('down'), semanticsLabel: 'Down arrow'),
+            key('→', () => onKey('right'), semanticsLabel: 'Right arrow'),
             key(
               '⌃C',
               () => onKey('c', mods: const ['ctrl']),
+              semanticsLabel: 'Ctrl+C',
               id: const Key('remote-key-copy'),
             ),
-            key('⌃V', () => onKey('v', mods: const ['ctrl'])),
-            key('⌃Z', () => onKey('z', mods: const ['ctrl'])),
-            key('alt⇥', () => onKey('tab', mods: const ['alt'])),
+            key(
+              '⌃V',
+              () => onKey('v', mods: const ['ctrl']),
+              semanticsLabel: 'Ctrl+V',
+            ),
+            key(
+              '⌃Z',
+              () => onKey('z', mods: const ['ctrl']),
+              semanticsLabel: 'Ctrl+Z',
+            ),
+            key(
+              'alt⇥',
+              () => onKey('tab', mods: const ['alt']),
+              semanticsLabel: 'Alt+Tab',
+            ),
             key('home', () => onKey('home')),
             key('end', () => onKey('end')),
             for (var i = 1; i <= 12; i++) key('F$i', () => onKey('f$i')),

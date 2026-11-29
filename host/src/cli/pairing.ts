@@ -1,0 +1,111 @@
+import { hostname } from "node:os";
+import { controlCall } from "../control/client.ts";
+import type { HostStatus } from "../control/protocol.ts";
+import { buildQRUri, displayQR } from "../pairing/qr.ts";
+import { getOrCreateEd25519Keypair, listPeers, removePeers } from "../pairing/storage.ts";
+import type { PendingPairToken } from "../pairing/token_store.ts";
+import { directEndpoint, hostLabel, tailnetSelf } from "../tailnet/pairing_server.ts";
+import { booleanFlag, type ParsedArgs, stringFlag } from "./args.ts";
+import { bold, dim, duration, green, hint, ok, out, table, warn } from "./ui.ts";
+
+export const LABEL_NAMES = {
+  windows: "Windows",
+  wsl: "WSL",
+  linux: "Linux",
+  macos: "macOS",
+} as const;
+
+export type PairInvite = PendingPairToken;
+
+type Device = Awaited<ReturnType<typeof listPeers>>[number] & { connected?: boolean };
+
+function json(args: ParsedArgs): boolean {
+  return booleanFlag(args, "json");
+}
+
+function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** A pairing code naming where the phone reaches this host. */
+export async function pairingUri(invite: PairInvite): Promise<string> {
+  const identity = await getOrCreateEd25519Keypair();
+  const self = await tailnetSelf();
+  const endpoint = self ? await directEndpoint(self) : null;
+  if (!endpoint) throw new Error("Phones can't reach this host yet. Run `baya doctor`.");
+  const name = `${hostname()} (${LABEL_NAMES[hostLabel()]})`;
+  return buildQRUri({ token: invite.token, publicKey: identity.publicKey, name, endpoint });
+}
+
+export async function printPairingCode(invite: PairInvite): Promise<void> {
+  const uri = await pairingUri(invite);
+  displayQR(uri);
+  const minutes = Math.max(1, Math.round((invite.expires_at - Date.now()) / 60_000));
+  out(dim(`Valid for ${minutes} min, once. Can't scan? Paste this in the app:`), dim(uri));
+}
+
+export async function pairCommand(
+  args: ParsedArgs,
+  startBackground: () => Promise<HostStatus>,
+): Promise<void> {
+  await startBackground();
+  const ttlValue = stringFlag(args, "ttl");
+  const ttlSeconds = ttlValue === undefined ? undefined : Number(ttlValue);
+  if (
+    ttlSeconds !== undefined &&
+    (!Number.isFinite(ttlSeconds) || ttlSeconds < 10 || ttlSeconds > 600)
+  ) {
+    throw new Error("--ttl must be between 10 and 600 seconds.");
+  }
+  const invite = await controlCall<PairInvite>(
+    "pair",
+    ttlSeconds === undefined ? {} : { ttl_ms: Math.floor(ttlSeconds * 1000) },
+  );
+  if (json(args)) return printJson({ ...invite, uri: await pairingUri(invite) });
+  out("Open the Baya app and scan this code:");
+  await printPairingCode(invite);
+}
+
+export async function devicesCommand(
+  args: ParsedArgs,
+  hostStatus: () => Promise<HostStatus | null>,
+): Promise<void> {
+  const peers: Device[] = (await hostStatus())
+    ? (await controlCall<{ devices: Device[] }>("devices", {})).devices
+    : await listPeers();
+  if (json(args)) return printJson({ devices: peers });
+  if (peers.length === 0) return out(warn("No phone paired"), hint("baya pair"));
+  out(
+    ...table(
+      peers.map((peer) => [
+        bold(peer.name),
+        dim(peer.remote_epk.slice(0, 10)),
+        peer.connected
+          ? green("connected")
+          : peer.last_seen
+            ? dim(`seen ${duration(Date.now() - Date.parse(peer.last_seen))} ago`)
+            : dim("last seen unknown"),
+        dim(`paired ${new Date(peer.paired_at).toLocaleDateString()}`),
+      ]),
+    ),
+  );
+  if (peers.length > 1)
+    out(hint("baya unpair <name or key prefix>  removes one you no longer use"));
+}
+
+export async function unpairCommand(
+  args: ParsedArgs,
+  hostStatus: () => Promise<HostStatus | null>,
+): Promise<void> {
+  const query = args.positionals[0];
+  if (!query) throw new Error("Which phone? Pass its name or key prefix (see `baya devices`).");
+  const removed = (await hostStatus())
+    ? (await controlCall<{ removed: Awaited<ReturnType<typeof removePeers>> }>("unpair", { query }))
+        .removed
+    : await removePeers(query);
+  if (removed.length === 0) throw new Error(`No paired phone matches "${query}".`);
+  if (json(args)) return printJson({ removed });
+  for (const peer of removed) {
+    out(ok(`Unpaired ${bold(peer.name)}; it can no longer reach this computer.`));
+  }
+}

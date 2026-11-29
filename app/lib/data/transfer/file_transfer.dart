@@ -68,11 +68,16 @@ class UploadedFile {
   final int size;
 }
 
-/// Lets the person stop a transfer between two pieces.
+/// Lets the person stop a transfer immediately, even while waiting on the link.
 class TransferControl {
+  final _cancelSignal = Completer<void>();
   bool _cancelled = false;
   bool get cancelled => _cancelled;
-  void cancel() => _cancelled = true;
+  Future<void> get onCancel => _cancelSignal.future;
+  void cancel() {
+    _cancelled = true;
+    if (!_cancelSignal.isCompleted) _cancelSignal.complete();
+  }
 }
 
 class TransferCancelled implements Exception {
@@ -143,7 +148,10 @@ class FileTransfer {
             error is TimeoutException;
         if (!cutOff || i >= retryDelays.length) rethrow;
       }
-      await Future<void>.delayed(retryDelays[i]);
+      await Future.any([
+        Future<void>.delayed(retryDelays[i]),
+        if (control != null) control.onCancel,
+      ]);
     }
   }
 
@@ -197,7 +205,10 @@ class FileTransfer {
                 throw const TransferCancelled();
               }
               try {
-                await acks.stream.first.timeout(stall);
+                await Future.any([
+                  acks.stream.first,
+                  if (control != null) control.onCancel,
+                ]).timeout(stall);
               } on TimeoutException {
                 throw const _Interrupted();
               }
@@ -308,16 +319,22 @@ class FileTransfer {
             throw const TransferCancelled();
           }
           try {
-            await Future.any([moved.stream.first, ended.future]).timeout(stall);
+            await Future.any([
+              moved.stream.first,
+              ended.future,
+              if (control != null) control.onCancel,
+            ]).timeout(stall);
           } on TimeoutException {
             throw const _Interrupted();
           }
         }
         final end = await ended.future;
+        // Surface explicit server errors immediately instead of retrying a
+        // short transfer six times until timeout.
+        if (end['error'] case final String error) throw Exception(error);
         // Frames come before the end on the one ordered connection, so a
         // short count means the computer stopped early: carry on from there.
         if (written < size) throw const _Interrupted();
-        if (end['error'] case final String error) throw Exception(error);
       } finally {
         await frames.cancel();
         await events.cancel();

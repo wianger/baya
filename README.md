@@ -119,7 +119,7 @@ keeps it current later.
 baya doctor
 ```
 
-To build it yourself instead (Node.js 24 and pnpm 10 or newer):
+To build the single-file binary yourself instead (Node.js 26 and pnpm 11 or newer; Node.js 24+ to run from source):
 
 ```powershell
 cd host

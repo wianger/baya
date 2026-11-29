@@ -6,7 +6,10 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
-const RELEASES = "https://api.github.com/repos/wianger/baya/releases?per_page=50";
+const RELEASES_BASE = "https://api.github.com/repos/wianger/baya/releases?per_page=100";
+const OWNED_DOWNLOAD_PREFIX = "https://github.com/wianger/baya/releases/download/";
+const FETCH_TIMEOUT_MS = 30_000;
+const MAX_RELEASE_PAGES = 5;
 
 interface HostRelease {
   version: string;
@@ -59,18 +62,48 @@ export function expectedDigest(sums: string, name: string): string | null {
   return null;
 }
 
+function isOwnedDownloadUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "github.com" &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.href.startsWith(OWNED_DOWNLOAD_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function download(url: string): Promise<Buffer> {
-  const response = await fetch(url, { headers: { "User-Agent": "baya-update" } });
+  if (!isOwnedDownloadUrl(url)) {
+    throw new Error(`Refusing download from unexpected release URL: ${url}`);
+  }
+  const response = await fetch(url, {
+    headers: { "User-Agent": "baya-update" },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
 export async function latestHostRelease(): Promise<HostRelease | null> {
-  const response = await fetch(RELEASES, {
-    headers: { Accept: "application/vnd.github+json", "User-Agent": "baya-update" },
-  });
-  if (!response.ok) throw new Error(`GitHub releases: HTTP ${response.status}`);
-  return newestRelease(await response.json());
+  // App and host releases share one GitHub listing, so walk pages until a
+  // host-v* tag is found (or the page budget ends).
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const response = await fetch(`${RELEASES_BASE}&page=${page}`, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "baya-update" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`GitHub releases: HTTP ${response.status}`);
+    const listing: unknown = await response.json();
+    const found = newestRelease(listing);
+    if (found) return found;
+    if (!Array.isArray(listing) || listing.length < 100) break;
+  }
+  return null;
 }
 
 /** Downloads [release]'s executable for this computer, checks and installs it. */
@@ -90,7 +123,17 @@ export async function installRelease(release: HostRelease, executable: string): 
     const old = `${executable}.old`;
     rmSync(old, { force: true });
     renameSync(executable, old);
-    writeFileSync(executable, binary);
+    try {
+      writeFileSync(executable, binary);
+    } catch (error) {
+      // Restore the original executable if writing the new binary fails.
+      try {
+        renameSync(old, executable);
+      } catch {
+        // Nothing else to recover.
+      }
+      throw error;
+    }
   } else {
     const next = `${executable}.new`;
     writeFileSync(next, binary);

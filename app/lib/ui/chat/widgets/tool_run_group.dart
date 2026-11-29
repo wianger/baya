@@ -27,18 +27,20 @@ class _ToolRunGroupState extends State<ToolRunGroup> {
 
   List<ToolEvent> get tools => widget.tools;
 
-  String get _summary {
+  String _summary(BuildContext context) {
+    final l10n = context.l10n;
     final commands = tools.where((t) => ToolContent(t).isCommand).length;
     final others = tools.length - commands;
-    if (commands > 0 && others > 0) return appL10n.ranAndUsed(commands, others);
-    if (commands > 0) return appL10n.ranCommands(commands);
-    return appL10n.usedTools(others);
+    if (commands > 0 && others > 0) return l10n.ranAndUsed(commands, others);
+    if (commands > 0) return l10n.ranCommands(commands);
+    return l10n.usedTools(others);
   }
 
   @override
   Widget build(BuildContext context) {
     if (tools.length == 1) return ToolRow(tool: tools.single);
     final colors = context.colors;
+    final summary = _summary(context);
     final failed = tools.any((t) => t.status == ToolEventStatus.failed);
     final running = tools.any(
       (t) =>
@@ -53,39 +55,46 @@ class _ToolRunGroupState extends State<ToolRunGroup> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        InkWell(
-          key: const Key('tool-run-group'),
-          borderRadius: BorderRadius.circular(10),
-          onTap: () {
-            HoldInPlace.hold(context);
-            setState(() => _open = !_open);
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
-            child: Row(
-              children: [
-                Icon(
-                  failed ? LucideIcons.circleAlert : LucideIcons.layers,
-                  size: 16,
-                  color: failed ? colors.error : colors.muted,
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: running
-                      ? ShimmerText(_summary, style: style)
-                      : Text(_summary, style: style),
-                ),
-                const SizedBox(width: 4),
-                AnimatedRotation(
-                  turns: _open ? .25 : 0,
-                  duration: BayaMotion.fast,
-                  child: Icon(
-                    LucideIcons.chevronRight,
+        Semantics(
+          button: true,
+          expanded: _open,
+          label: summary,
+          child: InkWell(
+            key: const Key('tool-run-group'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: () {
+              HoldInPlace.hold(context);
+              setState(() => _open = !_open);
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 2),
+              child: Row(
+                children: [
+                  Icon(
+                    failed ? LucideIcons.circleAlert : LucideIcons.layers,
                     size: 16,
-                    color: colors.muted,
+                    color: failed ? colors.error : colors.muted,
                   ),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: running
+                        ? ShimmerText(summary, style: style)
+                        : Text(summary, style: style),
+                  ),
+                  const SizedBox(width: 4),
+                  AnimatedRotation(
+                    turns: _open ? .25 : 0,
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : BayaMotion.fast,
+                    child: Icon(
+                      LucideIcons.chevronRight,
+                      size: 16,
+                      color: colors.muted,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),

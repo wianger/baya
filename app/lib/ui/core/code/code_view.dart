@@ -257,7 +257,11 @@ class HunkLines extends StatelessWidget {
         if (n > widest) widest = n;
       }
     }
-    final width = '$widest'.length * 7.6 + 4;
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final width = ('$widest'.length * 7.6 + 4) * scale;
+    final signWidth = 18.0 * scale;
+    final brightness = Theme.of(context).brightness;
+    final resolvedLang = CodeHighlighter.resolve(language);
     final rows = <Widget>[];
     for (var h = 0; h < hunks.length; h++) {
       if (h > 0) {
@@ -268,12 +272,26 @@ class HunkLines extends StatelessWidget {
           ),
         );
       }
-      for (final line in hunks[h]) {
+      final hunk = hunks[h];
+      // Highlight the whole hunk together so multi-line comments and strings
+      // stay accurate, then split the tokens back into per-line runs.
+      List<List<Token>>? hunkTokens;
+      if (resolvedLang != null) {
+        final joined = hunk.map((l) => l.text).join('\n');
+        if (joined.length <= CodeHighlighter.maxLength) {
+          hunkTokens = tokenLines(CodeHighlighter.tokens(joined, resolvedLang));
+        }
+      }
+      for (var i = 0; i < hunk.length; i++) {
+        final line = hunk[i];
         final (tint, sign) = switch (line.kind) {
           DiffKind.added => (colors.success.withValues(alpha: .13), '+'),
           DiffKind.removed => (colors.error.withValues(alpha: .13), '−'),
           DiffKind.context => (Colors.transparent, ' '),
         };
+        final span = hunkTokens != null && i < hunkTokens.length
+            ? CodeHighlighter.spans(hunkTokens[i], style, brightness)
+            : TextSpan(text: line.text, style: style);
         rows.add(
           ColoredBox(
             color: tint,
@@ -289,7 +307,7 @@ class HunkLines extends StatelessWidget {
                   ),
                 ),
                 SizedBox(
-                  width: 18,
+                  width: signWidth,
                   child: Text(
                     sign,
                     textAlign: TextAlign.center,
@@ -302,7 +320,7 @@ class HunkLines extends StatelessWidget {
                     ),
                   ),
                 ),
-                Text.rich(context.highlightCode(line.text, language, style)),
+                Text.rich(span),
                 const SizedBox(width: 14),
               ],
             ),

@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import {
+  closeSync,
   createReadStream,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
+  renameSync,
   statSync,
   watch,
   writeSync,
@@ -13,12 +16,21 @@ import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { SessionHub } from "./acp/hub.ts";
 import { booleanFlag, type ParsedArgs, parseArgs, stringFlag } from "./cli/args.ts";
+import { agentsCommand, doctorCommand, remoteCommand } from "./cli/diagnostics.ts";
+import {
+  devicesCommand,
+  LABEL_NAMES,
+  type PairInvite,
+  pairCommand,
+  pairingUri,
+  printPairingCode,
+  unpairCommand,
+} from "./cli/pairing.ts";
 import {
   bold,
   cyan,
   dim,
   duration,
-  fail,
   green,
   hint,
   ok,
@@ -27,28 +39,17 @@ import {
   suggest,
   table,
   warn,
-  yellow,
 } from "./cli/ui.ts";
-import {
-  AGENT_ID,
-  type AgentDefinition,
-  BAYA_HOME,
-  defaultAgentId,
-  ensureBayaHome,
-  loadConfig,
-  saveConfig,
-  splitEnv,
-} from "./config.ts";
+import { BAYA_HOME, defaultAgentId, ensureBayaHome, loadConfig } from "./config.ts";
 import { controlCall, readControlInfo } from "./control/client.ts";
 import type { HostStatus, SessionStatus } from "./control/protocol.ts";
 import { ControlServer } from "./control/server.ts";
+import { herdr } from "./herdr/core.ts";
 import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/claude_hooks.ts";
-import { buildQRUri, displayQR } from "./pairing/qr.ts";
-import { getOrCreateEd25519Keypair, listPeers, removePeers } from "./pairing/storage.ts";
-import { issuePendingPairToken, type PendingPairToken } from "./pairing/token_store.ts";
+import { getOrCreateEd25519Keypair, listPeers } from "./pairing/storage.ts";
+import { issuePendingPairToken } from "./pairing/token_store.ts";
 import { packaged, selfCommand } from "./runtime/self.ts";
 import { packageVersion } from "./runtime/version.ts";
-import { installSunshine, sunshineLogin, sunshineState } from "./screen/sunshine.ts";
 import { installStartup, uninstallStartup } from "./service.ts";
 import { folderName } from "./session/registry.ts";
 import {
@@ -65,11 +66,7 @@ import {
   installRelease,
   latestHostRelease,
 } from "./update.ts";
-import { findExecutable, resolveDirectory } from "./workspace/directories.ts";
-
-const LABEL_NAMES = { windows: "Windows", wsl: "WSL", linux: "Linux", macos: "macOS" } as const;
-
-type PairInvite = PendingPairToken;
+import { resolveDirectory } from "./workspace/directories.ts";
 
 const LOG_FILE = join(BAYA_HOME, "logs", "host.log");
 
@@ -300,10 +297,26 @@ async function up(args: ParsedArgs): Promise<void> {
   }
 }
 
-/** Sends the host's output to [path], for a host with no terminal. */
+const MAX_LOG_BYTES = 10 * 1024 * 1024;
+
+/** Sends the host's output to [path], rotating once it exceeds 10 MiB. */
 function logTo(path: string): void {
-  const fd = openSync(path, "a", 0o600);
+  let fd = openSync(path, "a", 0o600);
+  let writes = 0;
+  const maybeRotate = () => {
+    if (++writes < 256) return;
+    writes = 0;
+    try {
+      if (fstatSync(fd).size < MAX_LOG_BYTES) return;
+      closeSync(fd);
+      renameSync(path, `${path}.1`);
+      fd = openSync(path, "a", 0o600);
+    } catch {
+      // Keep writing to the open handle if rotation fails.
+    }
+  };
   const write = (chunk: string | Uint8Array): boolean => {
+    maybeRotate();
     if (typeof chunk === "string") writeSync(fd, chunk);
     else writeSync(fd, chunk);
     return true;
@@ -349,12 +362,15 @@ async function runForeground(): Promise<void> {
     // Its settings unwritable: its TUI asks, as before.
   }
   let control: ControlServer | null = null;
+  let stopTailnet: (() => void) | null = null;
   let stopping = false;
   const shutdown = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
+    stopTailnet?.();
     await control?.close();
     hub.stop();
+    herdr.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
@@ -363,7 +379,7 @@ async function runForeground(): Promise<void> {
   await hub.start();
   control = new ControlServer(hub, () => void shutdown());
   // Before the control socket answers, so status knows where phones connect.
-  await startTailnet(hub, control);
+  stopTailnet = await startTailnet(hub, control);
   const info = await control.start();
   out(`[baya] Host ${info.pid} online; state ${BAYA_HOME}`);
   if (control.direct && process.stdout.isTTY && (await listPeers()).length === 0) {
@@ -376,11 +392,11 @@ async function runForeground(): Promise<void> {
  * Opens this host to phones on the owner's Tailscale account: they connect
  * through `tailscale serve`, and pair by typing this computer's name.
  */
-async function startTailnet(hub: SessionHub, control: ControlServer): Promise<void> {
+async function startTailnet(hub: SessionHub, control: ControlServer): Promise<() => void> {
   const self = await tailnetSelf();
   if (!self) {
     out("[baya] Tailscale is not running; phones cannot reach this host. See: baya doctor");
-    return;
+    return () => {};
   }
   const label = hostLabel();
   const identity = await getOrCreateEd25519Keypair();
@@ -397,7 +413,7 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<vo
     await server.start(self);
   } catch (error) {
     out(`[baya] Tailscale endpoint unavailable: ${error instanceof Error ? error.message : error}`);
-    return;
+    return () => {};
   }
   control.tailnetName = self.name;
   control.direct = await directEndpoint(self, label);
@@ -407,9 +423,14 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<vo
       : `[baya] Phones need one route to reach this host: ${serveCommand(label)}`,
   );
   // Picks up a serve route added while running.
-  setInterval(async () => {
+  const routeCheck = setInterval(async () => {
     control.direct = await directEndpoint(self, label);
-  }, 30_000).unref();
+  }, 30_000);
+  routeCheck.unref();
+  return () => {
+    clearInterval(routeCheck);
+    server.close();
+  };
 }
 
 // ── sessions ────────────────────────────────────────────────────────────────
@@ -448,84 +469,6 @@ async function close(args: ParsedArgs): Promise<void> {
   out(ok(`Closed ${bold(session.title || folderName(session.cwd))}`));
 }
 
-// ── phones ──────────────────────────────────────────────────────────────────
-
-async function pair(args: ParsedArgs): Promise<void> {
-  await startBackground();
-  const ttlValue = stringFlag(args, "ttl");
-  const ttlSeconds = ttlValue === undefined ? undefined : Number(ttlValue);
-  if (
-    ttlSeconds !== undefined &&
-    (!Number.isFinite(ttlSeconds) || ttlSeconds < 10 || ttlSeconds > 600)
-  ) {
-    throw new Error("--ttl must be between 10 and 600 seconds.");
-  }
-  const invite = await controlCall<PairInvite>(
-    "pair",
-    ttlSeconds === undefined ? {} : { ttl_ms: Math.floor(ttlSeconds * 1000) },
-  );
-  if (json(args)) return printJson({ ...invite, uri: await pairingUri(invite) });
-  out("Open the Baya app and scan this code:");
-  await printPairingCode(invite);
-}
-
-/** A pairing code naming where the phone reaches this host. */
-async function pairingUri(invite: PairInvite): Promise<string> {
-  const identity = await getOrCreateEd25519Keypair();
-  const self = await tailnetSelf();
-  const endpoint = self ? await directEndpoint(self) : null;
-  if (!endpoint) throw new Error("Phones can't reach this host yet. Run `baya doctor`.");
-  const name = `${hostname()} (${LABEL_NAMES[hostLabel()]})`;
-  return buildQRUri({ token: invite.token, publicKey: identity.publicKey, name, endpoint });
-}
-
-async function printPairingCode(invite: PairInvite): Promise<void> {
-  const uri = await pairingUri(invite);
-  displayQR(uri);
-  const minutes = Math.max(1, Math.round((invite.expires_at - Date.now()) / 60_000));
-  out(dim(`Valid for ${minutes} min, once. Can't scan? Paste this in the app:`), dim(uri));
-}
-
-type Device = Awaited<ReturnType<typeof listPeers>>[number] & { connected?: boolean };
-
-async function devices(args: ParsedArgs): Promise<void> {
-  const peers: Device[] = (await hostStatus())
-    ? (await controlCall<{ devices: Device[] }>("devices", {})).devices
-    : await listPeers();
-  if (json(args)) return printJson({ devices: peers });
-  if (peers.length === 0) return out(warn("No phone paired"), hint("baya pair"));
-  out(
-    ...table(
-      peers.map((peer) => [
-        bold(peer.name),
-        dim(peer.remote_epk.slice(0, 10)),
-        peer.connected
-          ? green("connected")
-          : peer.last_seen
-            ? dim(`seen ${duration(Date.now() - Date.parse(peer.last_seen))} ago`)
-            : dim("last seen unknown"),
-        dim(`paired ${new Date(peer.paired_at).toLocaleDateString()}`),
-      ]),
-    ),
-  );
-  if (peers.length > 1)
-    out(hint("baya unpair <name or key prefix>  removes one you no longer use"));
-}
-
-async function unpair(args: ParsedArgs): Promise<void> {
-  const query = args.positionals[0];
-  if (!query) throw new Error("Which phone? Pass its name or key prefix (see `baya devices`).");
-  const removed = (await hostStatus())
-    ? (await controlCall<{ removed: Awaited<ReturnType<typeof removePeers>> }>("unpair", { query }))
-        .removed
-    : await removePeers(query);
-  if (removed.length === 0) throw new Error(`No paired phone matches "${query}".`);
-  if (json(args)) return printJson({ removed });
-  for (const peer of removed) {
-    out(ok(`Unpaired ${bold(peer.name)}; it can no longer reach this computer.`));
-  }
-}
-
 // ── host tools ──────────────────────────────────────────────────────────────
 
 async function logs(args: ParsedArgs): Promise<void> {
@@ -540,224 +483,20 @@ async function logs(args: ParsedArgs): Promise<void> {
   if (!follow) return;
   let position = size;
   watch(LOG_FILE, () => {
-    const next = statSync(LOG_FILE).size;
+    let next: number;
+    try {
+      next = statSync(LOG_FILE).size;
+    } catch {
+      return;
+    }
     if (next < position) position = 0;
     if (next === position) return;
-    createReadStream(LOG_FILE, { start: position, end: next - 1 }).pipe(process.stdout, {
-      end: false,
-    });
+    createReadStream(LOG_FILE, { start: position, end: next - 1 })
+      .on("error", () => {})
+      .pipe(process.stdout, { end: false });
     position = next;
   });
   await new Promise(() => {});
-}
-
-async function doctor(args: ParsedArgs): Promise<void> {
-  const [agentList, peers, host, self, identityError, hc, sunshine] = await Promise.all([
-    agentStatuses(),
-    listPeers(),
-    hostStatus(),
-    tailnetSelf(),
-    getOrCreateEd25519Keypair().then(
-      () => null,
-      (error: unknown) => (error instanceof Error ? error.message : String(error)),
-    ),
-    findExecutable("hc"),
-    sunshineState(),
-  ]);
-  const direct = self ? await directEndpoint(self) : null;
-  if (json(args)) {
-    return printJson({
-      version: packageVersion(),
-      hostname: hostname(),
-      node: process.version,
-      state_directory: BAYA_HOME,
-      tailscale: self ? { name: self.name, direct } : null,
-      identity: identityError ? { ok: false, error: identityError } : { ok: true },
-      host: host ? { online: true, pid: host.pid } : { online: false },
-      paired_devices: peers.length,
-      herdr: hc,
-      remote_control: sunshine,
-      agents: agentList,
-    });
-  }
-  const lines = [
-    dim(`Baya ${packageVersion()} · Node ${process.version} · ${hostname()} · ${BAYA_HOME}`),
-    "",
-    identityError ? fail(`Identity unreadable: ${identityError}`) : ok("Identity ready"),
-  ];
-  lines.push(host ? ok(`Host running ${dim(`pid ${host.pid}`)}`) : warn("Host not running"));
-  if (!host) lines.push(hint("baya"));
-  if (direct) {
-    lines.push(ok(`Phones reach it at ${dim(direct)}`));
-  } else if (self) {
-    const where = hostLabel() === "wsl" ? "on Windows" : "on this computer";
-    lines.push(
-      fail("Tailscale is on, but does not route to this host"),
-      hint(`${where}, once: ${serveCommand()}`),
-    );
-  } else {
-    lines.push(
-      fail("Tailscale is not running"),
-      hint("phones reach Baya over Tailscale: https://tailscale.com/download"),
-    );
-  }
-  lines.push(peers.length ? ok(`${peers.length} phone(s) paired`) : warn("No phone paired"));
-  if (!peers.length) lines.push(hint("baya pair"));
-  if (hc) {
-    lines.push(ok(`Terminals on the phone through herdr-core ${dim(hc)}`));
-  } else {
-    lines.push(
-      warn("herdr-core is not installed: phones cannot open terminals here"),
-      hint(
-        process.platform === "win32"
-          ? 'powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"'
-          : "curl -fsSL https://releases.herdr.dev/core/install.sh | sh",
-      ),
-    );
-  }
-  if (sunshine.ready) {
-    lines.push(ok("Remote control through Sunshine"));
-  } else if (sunshine.reason !== "not_windows") {
-    lines.push(warn(`Remote control: ${SUNSHINE_HINT[sunshine.reason]}`));
-    if (sunshine.reason === "not_installed") lines.push(hint("baya remote install"));
-    if (sunshine.reason === "foreign_account")
-      lines.push(hint("baya remote login <user> <password>"));
-  }
-  for (const agent of agentList) {
-    lines.push(
-      agent.available
-        ? ok(`${agent.name} ${dim(agent.command.join(" "))}`)
-        : warn(`${agent.name}: ${bold(agent.command[0]!)} is not on PATH`),
-    );
-  }
-  if (agentList.length === 0) {
-    lines.push(fail("No agent set up"), hint("baya agents add <id> -- <command that speaks ACP>"));
-  }
-  out(...lines);
-}
-
-async function agentStatuses(): Promise<
-  Array<AgentDefinition & { available: boolean; default: boolean }>
-> {
-  const config = loadConfig();
-  const fallback = defaultAgentId(config);
-  return Promise.all(
-    config.agents.map(async (agent) => ({
-      ...agent,
-      available: (await findExecutable(agent.command[0]!)) !== null,
-      default: agent.id === fallback,
-    })),
-  );
-}
-
-const SUNSHINE_HINT: Record<string, string> = {
-  not_windows: "Remote control streams a Windows screen: run Baya on Windows",
-  not_installed: "Sunshine is not installed",
-  not_running: "Sunshine is installed but not running",
-  foreign_account: "Sunshine has an account Baya does not know",
-};
-
-async function remote(args: ParsedArgs): Promise<void> {
-  const [action, user, password] = args.positionals;
-  switch (action) {
-    case undefined: {
-      const state = await sunshineState();
-      if (json(args)) return printJson(state);
-      if (state.ready) return out(ok("The phone can control this screen through Sunshine"));
-      out(warn(SUNSHINE_HINT[state.reason] ?? state.reason));
-      if (state.reason === "not_installed") out(hint("baya remote install"));
-      if (state.reason === "foreign_account") out(hint("baya remote login <user> <password>"));
-      return;
-    }
-    case "install": {
-      if (process.platform !== "win32") throw new Error(SUNSHINE_HINT["not_windows"]);
-      await installSunshine();
-      const state = await sunshineState();
-      return out(
-        state.ready
-          ? ok("Sunshine is ready: the phone can control this screen")
-          : warn(SUNSHINE_HINT[state.reason] ?? state.reason),
-      );
-    }
-    case "login": {
-      if (!user || !password) throw new Error("Use: baya remote login <user> <password>");
-      if (!(await sunshineLogin(user, password)))
-        throw new Error("Sunshine did not accept that account.");
-      return out(ok("Baya uses this Sunshine account now"));
-    }
-    default:
-      throw new Error("Use `baya remote`, `baya remote install` or `baya remote login`.");
-  }
-}
-
-async function agents(args: ParsedArgs): Promise<void> {
-  const [action, id] = args.positionals;
-  const config = loadConfig();
-  switch (action) {
-    case undefined: {
-      const list = await agentStatuses();
-      if (json(args)) return printJson(list);
-      if (list.length === 0) {
-        return out(
-          warn("No agent set up"),
-          hint("baya agents add <id> [--name <name>] -- <command that speaks ACP>"),
-        );
-      }
-      return out(
-        ...table(
-          list.map((agent) => [
-            agent.available ? green("✓") : yellow("–"),
-            bold(agent.id),
-            agent.name,
-            dim(
-              [
-                ...Object.entries(agent.env ?? {}).map(([key, value]) => `${key}=${value}`),
-                ...agent.command,
-              ].join(" "),
-            ),
-            agent.default ? cyan("default") : "",
-          ]),
-        ),
-      );
-    }
-    case "add": {
-      if (!id || !AGENT_ID.test(id)) {
-        throw new Error("Give the agent a short id: lowercase letters, digits, - or _.");
-      }
-      const { env, command } = splitEnv(args.passthrough);
-      if (command.length === 0) {
-        throw new Error(`Put the command after --, e.g. baya agents add ${id} -- my-agent --acp`);
-      }
-      const name = stringFlag(args, "name") ?? id;
-      const entry = { id, name, command, ...(Object.keys(env).length > 0 ? { env } : {}) };
-      const others = config.agents.filter((agent) => agent.id !== id);
-      saveConfig({ ...config, agents: [...others, entry] });
-      out(ok(`${others.length < config.agents.length ? "Updated" : "Added"} ${bold(name)}`));
-      if (!(await findExecutable(command[0]!))) out(warn(`${command[0]} is not on PATH yet`));
-      return;
-    }
-    case "remove": {
-      if (!id || !config.agents.some((agent) => agent.id === id)) {
-        throw new Error(`No agent named "${id ?? ""}". See \`baya agents\`.`);
-      }
-      const { defaultAgent, ...rest } = config;
-      saveConfig({
-        ...rest,
-        agents: config.agents.filter((agent) => agent.id !== id),
-        ...(defaultAgent && defaultAgent !== id ? { defaultAgent } : {}),
-      });
-      return out(ok(`Removed ${bold(id)}; its sessions stay until you close them.`));
-    }
-    case "default": {
-      if (!id || !config.agents.some((agent) => agent.id === id)) {
-        throw new Error(`No agent named "${id ?? ""}". See \`baya agents\`.`);
-      }
-      saveConfig({ ...config, defaultAgent: id });
-      return out(ok(`New sessions use ${bold(id)} unless you pick another.`));
-    }
-    default:
-      throw new Error("Use `baya agents`, `baya agents add`, `remove` or `default`.");
-  }
 }
 
 function autostart(args: ParsedArgs): void {
@@ -801,7 +540,7 @@ async function update(args: ParsedArgs): Promise<void> {
   out(ok(`Updated to ${release.version}`));
   if (await hostStatus()) {
     await stopHost();
-    printStatus(await startBackground());
+    await printStatus(await startBackground());
   }
 }
 
@@ -816,6 +555,14 @@ async function main(): Promise<void> {
     case "up":
       return up(args);
     case "serve": {
+      const cwd = stringFlag(args, "cwd");
+      if (cwd) {
+        try {
+          process.chdir(cwd);
+        } catch {
+          // Keep current working directory if unavailable.
+        }
+      }
       const log = stringFlag(args, "log");
       if (log) logTo(log);
       return runForeground();
@@ -836,19 +583,19 @@ async function main(): Promise<void> {
     case "close":
       return close(args);
     case "pair":
-      return pair(args);
+      return pairCommand(args, startBackground);
     case "devices":
-      return devices(args);
+      return devicesCommand(args, hostStatus);
     case "unpair":
-      return unpair(args);
+      return unpairCommand(args, hostStatus);
     case "logs":
       return logs(args);
     case "doctor":
-      return doctor(args);
+      return doctorCommand(args, hostStatus);
     case "agents":
-      return agents(args);
+      return agentsCommand(args);
     case "remote":
-      return remote(args);
+      return remoteCommand(args);
     case "autostart":
       return autostart(args);
     case "update":

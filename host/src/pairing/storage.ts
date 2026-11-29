@@ -1,6 +1,7 @@
-import { existsSync, statSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { writeFileAtomic } from "../atomic_file.ts";
 import { BAYA_HOME } from "../config.ts";
 import {
   canonicalizeEd25519PublicKey,
@@ -123,9 +124,7 @@ async function readIdentityFile(path: string): Promise<Ed25519Keypair | null> {
 }
 
 async function writePrivate(path: string, contents: string): Promise<void> {
-  await mkdir(BAYA_HOME, { recursive: true, mode: 0o700 });
-  await writeFile(path, contents, { mode: 0o600 });
-  await chmod(path, 0o600).catch(() => {});
+  await writeFileAtomic(path, contents, 0o600);
 }
 
 function fileIdentity(): Promise<Ed25519Keypair | null> {
@@ -262,7 +261,12 @@ async function readPeersFile(path: string): Promise<PeerRecord[] | null> {
 let cache: { mtimeMs: number; peers: PeerRecord[] } | null = null;
 
 export async function listPeers(): Promise<PeerRecord[]> {
-  const mtimeMs = existsSync(PEERS_FILE) ? statSync(PEERS_FILE).mtimeMs : -1;
+  let mtimeMs = -1;
+  try {
+    mtimeMs = statSync(PEERS_FILE).mtimeMs;
+  } catch {
+    mtimeMs = -1;
+  }
   if (cache && cache.mtimeMs === mtimeMs) return cache.peers;
   if (mtimeMs < 0) {
     cache = { mtimeMs, peers: [] };
@@ -343,7 +347,7 @@ export function markSeen(key: string, name?: string): Promise<void> {
 export function removePeers(query: string): Promise<PeerRecord[]> {
   const needle = query.trim();
   return mutatePeers((peers) => {
-    if (!needle) return [peers, []];
+    if (!needle) return [null, []];
     const matches = (peer: PeerRecord) =>
       peer.name === needle ||
       peer.remote_epk.startsWith(needle) ||

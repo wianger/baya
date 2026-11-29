@@ -52,6 +52,13 @@ class BackedUpOwnerIdentityStore extends ChangeNotifier
     await _mirror(identity);
   }
 
+  /// Replaces the local secure-storage copy with an identity received from
+  /// Block Store sync without echoing a write back to the backup store.
+  Future<void> adoptFromBackup(OwnerIdentity identity) async {
+    await _writeLocal(identity);
+    _setBackedUp(true);
+  }
+
   @override
   Stream<OwnerIdentity> watch() => _backup.watch().handleError(
     (Object _) {},

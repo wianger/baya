@@ -10,6 +10,8 @@ import {
   Responder,
   sealData,
   sealMessage,
+  x25519FromEd25519Seed,
+  x25519PublicFromEd25519,
 } from "../src/transport/noise.ts";
 
 const vector = JSON.parse(
@@ -88,6 +90,85 @@ describe("Noise_IK_25519_ChaChaPoly_SHA256", () => {
     expect(() =>
       new Responder({ prologue: Buffer.from("b"), staticKey: host }).readMessage(hello),
     ).toThrow(NoiseError);
+  });
+
+  test("matches the cross-language Baya handshake and framing vector", () => {
+    const baya = JSON.parse(
+      readFileSync(
+        new URL("../../.orchestration/contracts/noise_baya_vector.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      prologue: string;
+      phone_ed25519_seed: string;
+      phone_ed25519_public: string;
+      host_ed25519_seed: string;
+      host_ed25519_public: string;
+      host_x25519_public: string;
+      phone_ephemeral: string;
+      host_ephemeral: string;
+      hello: string;
+      message1: string;
+      message2: string;
+      handshake_hash: string;
+      request: string;
+      request_frame: string;
+      response: string;
+      response_frame: string;
+      data_stream: number;
+      data_offset: number;
+      data_bytes: string;
+      data_frame: string;
+    };
+    const b64 = (v: string) => Buffer.from(v, "base64");
+    const phoneKey = keyPairFromPrivate(x25519FromEd25519Seed(b64(baya.phone_ed25519_seed)));
+    const hostKey = keyPairFromPrivate(x25519FromEd25519Seed(b64(baya.host_ed25519_seed)));
+    expect(x25519PublicFromEd25519(b64(baya.host_ed25519_public)).toString("base64")).toBe(
+      baya.host_x25519_public,
+    );
+
+    const initiator = new Initiator({
+      prologue: Buffer.from(baya.prologue, "ascii"),
+      staticKey: phoneKey,
+      remoteStatic: hostKey.publicKey,
+      ephemeral: keyPairFromPrivate(b64(baya.phone_ephemeral)),
+    });
+    const responder = new Responder({
+      prologue: Buffer.from(baya.prologue, "ascii"),
+      staticKey: hostKey,
+      ephemeral: keyPairFromPrivate(b64(baya.host_ephemeral)),
+    });
+
+    const m1 = initiator.writeMessage(Buffer.from(baya.hello, "utf8"));
+    expect(m1.toString("base64")).toBe(baya.message1);
+    const read1 = responder.readMessage(m1);
+    expect(read1.payload.toString("utf8")).toBe(baya.hello);
+    expect(read1.remoteStatic).toEqual(x25519PublicFromEd25519(b64(baya.phone_ed25519_public)));
+
+    const m2 = responder.writeMessage(Buffer.from("{}"));
+    expect(m2.message.toString("base64")).toBe(baya.message2);
+    const phone = initiator.readMessage(m2.message).session;
+    const host = m2.session;
+    expect(phone.handshakeHash.toString("base64")).toBe(baya.handshake_hash);
+    expect(host.handshakeHash.toString("base64")).toBe(baya.handshake_hash);
+
+    const reqFrame = sealMessage(phone.send, Buffer.from(baya.request, "utf8"))[0]!;
+    expect(reqFrame.toString("base64")).toBe(baya.request_frame);
+    const hostReader = new MessageReader();
+    expect(hostReader.read(host.receive, reqFrame)?.toString("utf8")).toBe(baya.request);
+
+    const resFrame = sealMessage(host.send, Buffer.from(baya.response, "utf8"))[0]!;
+    expect(resFrame.toString("base64")).toBe(baya.response_frame);
+    const phoneReader = new MessageReader();
+    expect(phoneReader.read(phone.receive, resFrame)?.toString("utf8")).toBe(baya.response);
+
+    const dataFrame = sealData(host.send, baya.data_stream, baya.data_offset, b64(baya.data_bytes));
+    expect(dataFrame.toString("base64")).toBe(baya.data_frame);
+    expect(phoneReader.read(phone.receive, dataFrame)).toEqual({
+      stream: baya.data_stream,
+      offset: baya.data_offset,
+      bytes: b64(baya.data_bytes),
+    });
   });
 });
 

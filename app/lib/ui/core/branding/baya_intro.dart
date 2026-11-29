@@ -55,11 +55,22 @@ class _BayaIntroState extends State<BayaIntro> with TickerProviderStateMixin {
     duration: const Duration(milliseconds: 320),
   );
   bool _done = false;
+  bool _started = false;
 
   @override
   void initState() {
     super.initState();
     if (!widget.enabled) {
+      _done = true;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_done || _started) return;
+    _started = true;
+    if (MediaQuery.disableAnimationsOf(context)) {
       _done = true;
       return;
     }

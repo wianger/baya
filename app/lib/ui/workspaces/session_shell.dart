@@ -25,12 +25,15 @@ class SessionShell extends StatefulWidget {
 
 class _SessionShellState extends State<SessionShell> {
   final _scaffold = GlobalKey<ScaffoldState>();
+  bool _sidebarOpen = true;
 
   @override
   Widget build(BuildContext context) {
     final wide = isWideLayout(context);
     return _SessionMenu(
-      open: wide ? null : () => _scaffold.currentState?.openDrawer(),
+      open: wide
+          ? () => setState(() => _sidebarOpen = !_sidebarOpen)
+          : () => _scaffold.currentState?.openDrawer(),
       child: Scaffold(
         key: _scaffold,
         backgroundColor: Colors.transparent,
@@ -51,7 +54,7 @@ class _SessionShellState extends State<SessionShell> {
         body: BayaBackdrop(
           child: Row(
             children: [
-              if (wide) ...[
+              if (wide && _sidebarOpen) ...[
                 const SizedBox(width: 304, child: SessionSidebar()),
                 VerticalDivider(width: 1, color: context.colors.border),
               ],

@@ -62,6 +62,14 @@ export class SessionHub {
   private readonly phones = new Set<HubPhone>();
   /** Questions agents' hooks wait on, by id: how each is settled. */
   private readonly asks = new Map<string, (answer: Json | null) => void>();
+  /** Per-session FIFO queue of active hook questions so concurrent hooks don't overwrite each other. */
+  private readonly questionQueues = new Map<
+    string,
+    Array<{
+      id: string;
+      question: Parameters<PaneSession["setQuestion"]>[0];
+    }>
+  >();
   private peers: PeerRecord[] = [];
 
   /** Follows herdr's panes (the host does; tests don't). */
@@ -181,6 +189,8 @@ export class SessionHub {
       since,
       resume ? { record: resume } : {},
     );
+    const existing = this.panes.get(session.id);
+    if (existing && existing !== session) existing.destroy();
     this.panes.set(session.id, session);
     this.paneChanged(session);
     return session;
@@ -371,6 +381,8 @@ export class SessionHub {
       0,
       { id, record: conversation },
     );
+    const existing = this.panes.get(id);
+    if (existing && existing !== moved) existing.destroy();
     this.panes.set(id, moved);
     this.paneChanged(moved);
     return moved;
@@ -392,10 +404,13 @@ export class SessionHub {
     cwd: string | undefined,
     work: (agent: AgentProcess, info: InitializeResponse) => Promise<T>,
     onNotification: (method: string, params: Json) => void = () => {},
+    signal?: AbortSignal,
   ): Promise<T> {
     const definition = typeof id === "string" ? this.definition(id) : null;
     if (!definition) throw RpcError.invalidParams(`No agent named "${String(id)}" is set up.`);
     const agent = new AgentProcess(definition);
+    const abort = () => agent.stop();
+    signal?.addEventListener("abort", abort, { once: true });
     try {
       const info = await agent.start(cwd ?? homedir(), {
         onRequest: (method) => Promise.reject(RpcError.methodNotFound(method)),
@@ -404,6 +419,7 @@ export class SessionHub {
       });
       return await work(agent, info);
     } finally {
+      signal?.removeEventListener("abort", abort);
       agent.stop();
     }
   }
@@ -478,43 +494,51 @@ export class SessionHub {
     const failed: Json[] = [];
     const lists = await Promise.all(
       agents.map(async (agent) => {
+        const controller = new AbortController();
         try {
           return await withTimeout(
-            this.withAgent(agent.id, undefined, async (process, info) => {
-              if (!info.agentCapabilities?.sessionCapabilities?.list) return [];
-              const sessions: Json[] = [];
-              let cursor: unknown;
-              // A few pages are plenty to find a recent conversation.
-              for (let page = 0; page < 5 && sessions.length < COMPUTER_SESSIONS; page++) {
-                const listed = await process.request<{ sessions?: Json[]; nextCursor?: unknown }>(
-                  "session/list",
-                  cursor === undefined ? {} : { cursor },
-                );
-                sessions.push(...(listed.sessions ?? []));
-                cursor = listed.nextCursor;
-                if (typeof cursor !== "string" || !cursor) break;
-              }
-              return sessions.flatMap((session) => {
-                const id = session["sessionId"];
-                const cwd = session["cwd"];
-                if (typeof id !== "string" || typeof cwd !== "string") return [];
-                if (adopted.has(`${agent.id}\n${id}`)) return [];
-                return [
-                  {
-                    sessionId: id,
-                    cwd,
-                    title: typeof session["title"] === "string" ? session["title"] : "",
-                    updatedAt:
-                      typeof session["updatedAt"] === "string" ? session["updatedAt"] : null,
-                    agent: agent.id,
-                    agentName: agent.name,
-                  },
-                ];
-              });
-            }),
+            this.withAgent(
+              agent.id,
+              undefined,
+              async (process, info) => {
+                if (!info.agentCapabilities?.sessionCapabilities?.list) return [];
+                const sessions: Json[] = [];
+                let cursor: unknown;
+                // A few pages are plenty to find a recent conversation.
+                for (let page = 0; page < 5 && sessions.length < COMPUTER_SESSIONS; page++) {
+                  const listed = await process.request<{ sessions?: Json[]; nextCursor?: unknown }>(
+                    "session/list",
+                    cursor === undefined ? {} : { cursor },
+                  );
+                  sessions.push(...(listed.sessions ?? []));
+                  cursor = listed.nextCursor;
+                  if (typeof cursor !== "string" || !cursor) break;
+                }
+                return sessions.flatMap((session) => {
+                  const id = session["sessionId"];
+                  const cwd = session["cwd"];
+                  if (typeof id !== "string" || typeof cwd !== "string") return [];
+                  if (adopted.has(`${agent.id}\n${id}`)) return [];
+                  return [
+                    {
+                      sessionId: id,
+                      cwd,
+                      title: typeof session["title"] === "string" ? session["title"] : "",
+                      updatedAt:
+                        typeof session["updatedAt"] === "string" ? session["updatedAt"] : null,
+                      agent: agent.id,
+                      agentName: agent.name,
+                    },
+                  ];
+                });
+              },
+              undefined,
+              controller.signal,
+            ),
             60_000,
           );
         } catch (error) {
+          controller.abort();
           failed.push({ agent: agent.id, agentName: agent.name, error: errorMessage(error) });
           return [];
         }
@@ -568,12 +592,37 @@ export class SessionHub {
     const session = [...this.panes.values()].find((s) => s.agentSessionId === conversation);
     if (!session || this.connectedPhones === 0) return Promise.resolve(null);
     const id = randomUUID();
+    const question: Parameters<PaneSession["setQuestion"]>[0] = {
+      id,
+      event: String(params["event"] ?? ""),
+      tool: String(params["tool_name"] ?? ""),
+      input: (params["tool_input"] ?? {}) as Json,
+      // It can be allowed for good, as its TUI offers.
+      always: Array.isArray(params["permission_suggestions"])
+        ? params["permission_suggestions"].length > 0
+        : false,
+    };
     return new Promise((resolve) => {
+      let settled = false;
       const settle = (answer: Json | null) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         gone?.removeEventListener("abort", withdraw);
         this.asks.delete(id);
-        session.setQuestion(null);
+        const queue = this.questionQueues.get(session.id);
+        if (queue) {
+          const idx = queue.findIndex((item) => item.id === id);
+          if (idx >= 0) queue.splice(idx, 1);
+          if (queue.length === 0) {
+            this.questionQueues.delete(session.id);
+            session.setQuestion(null);
+          } else if (idx === 0) {
+            session.setQuestion(queue[0]!.question);
+          }
+        } else {
+          session.setQuestion(null);
+        }
         resolve(answer);
       };
       const withdraw = () => settle(null);
@@ -581,16 +630,13 @@ export class SessionHub {
       timer.unref?.();
       gone?.addEventListener("abort", withdraw, { once: true });
       this.asks.set(id, settle);
-      session.setQuestion({
-        id,
-        event: String(params["event"] ?? ""),
-        tool: String(params["tool_name"] ?? ""),
-        input: (params["tool_input"] ?? {}) as Json,
-        // It can be allowed for good, as its TUI offers.
-        always: Array.isArray(params["permission_suggestions"])
-          ? params["permission_suggestions"].length > 0
-          : false,
-      });
+      let queue = this.questionQueues.get(session.id);
+      if (!queue) {
+        queue = [];
+        this.questionQueues.set(session.id, queue);
+      }
+      queue.push({ id, question });
+      if (queue.length === 1) session.setQuestion(question);
     });
   }
 

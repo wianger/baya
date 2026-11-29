@@ -5,7 +5,7 @@
 //
 //   pnpm build:binary        → build/bin/baya-<platform>-<arch>[.exe]
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,12 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "build", "sea");
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const target = `${process.platform}-${process.arch}`;
-const exe = join(root, "build", "bin", `baya-${target}${process.platform === "win32" ? ".exe" : ""}`);
+const exe = join(
+  root,
+  "build",
+  "bin",
+  `baya-${target}${process.platform === "win32" ? ".exe" : ""}`,
+);
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
@@ -29,7 +34,7 @@ await build({
   bundle: true,
   platform: "node",
   format: "cjs",
-  target: "node24",
+  target: "node26",
   define: { __BAYA_VERSION__: JSON.stringify(version) },
   external: ["bufferutil", "utf-8-validate"],
   logLevel: "warning",
@@ -55,11 +60,15 @@ const triple = {
 }[target];
 if (!triple) throw new Error(`No keyring build for ${target}.`);
 const addonDir = dirname(keyringRequire.resolve(`@napi-rs/keyring-${triple}/package.json`));
-const addon = join(addonDir, readdirSync(addonDir).find((name) => name.endsWith(".node")));
+const addon = join(
+  addonDir,
+  readdirSync(addonDir).find((name) => name.endsWith(".node")),
+);
 
 // 3. The executable: this Node, the bundle and the assets, in one step.
 const [major] = process.versions.node.split(".").map(Number);
-if (major < 26) throw new Error(`Building the binary needs Node 26 or newer (this is ${process.version}).`);
+if (major < 26)
+  throw new Error(`Building the binary needs Node 26 or newer (this is ${process.version}).`);
 const config = join(out, "sea-config.json");
 writeFileSync(
   config,

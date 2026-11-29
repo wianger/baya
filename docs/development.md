@@ -2,7 +2,7 @@
 
 Baya has two parts:
 
-- `host/`: the `baya` command and resident host (TypeScript, Node.js 24);
+- `host/`: the `baya` command and resident host (TypeScript, Node.js 24+, Node.js 26+ for `build:binary`, pnpm 11);
 - `app/`: the Android app (Flutter).
 
 `PROTOCOL.md` describes how they talk.
@@ -85,3 +85,16 @@ $tools = 'C:\Scoop\persist\android-clt\build-tools\36.0.0'
 ```
 
 Releasing is described in [releasing.md](releasing.md).
+
+### Rebuilding native Moonlight dependencies (GPL-3.0 Corresponding Source)
+
+The prebuilt `arm64-v8a` static libraries (`libcrypto.a` from OpenSSL 4.0.2 and
+`libopus.a` from Opus) under `app/android/app/src/main/jni/moonlight-core/` can
+be rebuilt from official upstream source tarballs using Android NDK r27+:
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk ./scripts/build-moonlight-deps.sh
+```
+
+Set `OPENSSL_SHA256` and `OPUS_SHA256` to enforce tarball digest verification
+before compilation.

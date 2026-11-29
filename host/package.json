@@ -43,7 +43,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=24.0.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.6",

@@ -16,7 +16,17 @@ class _ShimmerTextState extends State<ShimmerText>
   late final AnimationController _sweep = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 1600),
-  )..repeat();
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (_sweep.isAnimating) _sweep.stop();
+    } else {
+      if (!_sweep.isAnimating) _sweep.repeat();
+    }
+  }
 
   @override
   void dispose() {
@@ -39,7 +49,7 @@ class _ShimmerTextState extends State<ShimmerText>
       overflow: TextOverflow.ellipsis,
       style: widget.style,
     );
-    if (MediaQuery.of(context).disableAnimations) return text;
+    if (MediaQuery.disableAnimationsOf(context)) return text;
     return AnimatedBuilder(
       animation: _sweep,
       child: text,

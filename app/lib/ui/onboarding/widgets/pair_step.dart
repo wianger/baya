@@ -230,9 +230,9 @@ class _PairStepState extends State<PairStep> {
       );
     }
     if (state is PairingConnecting) {
-      return const _StatusOverlay(
+      return _StatusOverlay(
         icon: LucideIcons.refreshCw,
-        message: 'Pairing…',
+        message: context.l10n.pairingInProgress,
       );
     }
     if (state is PairingError) {
@@ -250,9 +250,9 @@ class _PairStepState extends State<PairStep> {
       );
     }
     if (state is PairingPaired) {
-      return const _StatusOverlay(
+      return _StatusOverlay(
         icon: LucideIcons.circleCheck,
-        message: 'Paired!',
+        message: context.l10n.pairedExclamation,
       );
     }
     return const SizedBox.shrink();

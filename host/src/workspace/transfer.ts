@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   type FileHandle,
+  lstat,
   mkdir,
   open,
   realpath,
@@ -55,12 +56,46 @@ export async function inside(root: string, input: string | undefined): Promise<s
 /**
  * `<root>/.baya/<parts>`, created, for what Baya keeps in a session's folder
  * (uploads, extracted and converted files); `.baya` stays out of git.
+ * Refuses symlinks anywhere along the `.baya` chain so a crafted repository
+ * cannot redirect writes outside the session folder.
  */
 export async function bayaFolder(root: string, ...parts: string[]): Promise<string> {
-  const dir = join(root, ".baya", ...parts);
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(root, ".baya", ".gitignore"), "*\n", { flag: "wx" }).catch(() => {});
-  return dir;
+  const realRoot = await realpath(root);
+  const segments = [".baya", ...parts.flatMap((part) => part.split(/[\\/]+/u)).filter(Boolean)];
+  let current = realRoot;
+  for (const segment of segments) {
+    if (segment === "." || segment === ".." || segment.includes("\0")) {
+      throw new TransferError("That path is outside this session directory.");
+    }
+    current = join(current, segment);
+    try {
+      const existing = await lstat(current);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new TransferError("Refusing to follow a symbolic link inside .baya.");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await mkdir(current);
+    }
+  }
+  const realDir = await realpath(current);
+  if (!isInside(realRoot, realDir)) {
+    throw new TransferError("That path is outside this session directory.");
+  }
+  const gitignore = join(realRoot, ".baya", ".gitignore");
+  try {
+    const info = await lstat(gitignore);
+    if (info.isSymbolicLink()) {
+      throw new TransferError("Refusing to follow a symbolic link inside .baya.");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      await writeFile(gitignore, "*\n", { flag: "wx" }).catch(() => {});
+    } else {
+      throw error;
+    }
+  }
+  return realDir;
 }
 
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
@@ -100,6 +135,9 @@ async function freeName(dir: string, name: string): Promise<string> {
 const RESUME_WINDOW_MS = 30 * 60 * 1000;
 /** Progress (and room to send more) is reported every this many bytes. */
 const PROGRESS_EVERY = 512 * 1024;
+/** Cap concurrent open upload handles and queued in-memory write backlog. */
+const MAX_OPEN_UPLOADS = 16;
+const MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024;
 
 /**
  * Files sent from the phone as binary data frames, written to a hidden
@@ -120,6 +158,9 @@ export class Uploads {
       throw new TransferError("A file size is required.");
     if (size > MAX_TRANSFER_BYTES) {
       throw new TransferError(`Files over ${MAX_TRANSFER_BYTES / 1024 / 1024} MB can't be sent.`);
+    }
+    if (this.open.size >= MAX_OPEN_UPLOADS) {
+      throw new TransferError("Too many uploads in progress.");
     }
     const root = await realpath(cwd);
     let dir: string;
@@ -192,6 +233,11 @@ export class Uploads {
     if (upload.failed || offset !== upload.next) return;
     if (upload.next + bytes.length > upload.size) {
       upload.failed = "The file is larger than announced.";
+      progress(uploadId, upload.received, upload.failed);
+      return;
+    }
+    if (upload.next - upload.received + bytes.length > MAX_PENDING_WRITE_BYTES) {
+      upload.failed = "Upload arrived faster than the disk could write it.";
       progress(uploadId, upload.received, upload.failed);
       return;
     }

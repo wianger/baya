@@ -20,9 +20,15 @@ describe("Tailscale endpoint", () => {
     try {
       const described = await fetch(`${url}/windows/info`, as("me@github"));
       expect(await described.json()).toEqual(info);
-      const paired = await fetch(`${url}/windows/pair`, as("me@github"));
+      expect((await fetch(`${url}/windows/pair`, as("me@github"))).status).toBe(404);
+      const paired = await fetch(`${url}/windows/pair`, {
+        method: "POST",
+        ...as("me@github"),
+      });
       expect(await paired.json()).toEqual({ uri: "baya://pair?n=1", ...info });
-      expect((await fetch(`${url}/windows/pair`, as("someone@github"))).status).toBe(403);
+      expect(
+        (await fetch(`${url}/windows/pair`, { method: "POST", ...as("someone@github") })).status,
+      ).toBe(403);
       expect((await fetch(`${url}/windows/info`)).status).toBe(403);
       expect((await fetch(`${url}/wsl/info`, as("me@github"))).status).toBe(404);
       expect((await fetch(`${url}/info`, as("me@github"))).status).toBe(404);

@@ -4,7 +4,13 @@ version 3 (see LICENSE), because it includes code from Moonlight
 
 - android/app/src/main/java/com/limelight: from moonlight-android
 - android/app/src/main/jni/moonlight-core: from moonlight-android, with
-  moonlight-common-c, and prebuilt OpenSSL and Opus libraries
+  moonlight-common-c, and prebuilt OpenSSL (Apache-2.0,
+  https://github.com/openssl/openssl) and Opus (BSD-3-Clause,
+  https://opus-codec.org) static libraries for arm64-v8a.
+
+Corresponding Source build instructions for rebuilding libcrypto.a and
+libopus.a from upstream source tarballs with the Android NDK are provided in
+../scripts/build-moonlight-deps.sh and documented in ../docs/development.md.
 
 Baya's own code in this directory was first published under the MIT
 License, which still applies to it on its own:
