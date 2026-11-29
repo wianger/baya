@@ -1,0 +1,207 @@
+/**
+ * Antigravity's CLI (agy) keeps each conversation as a SQLite database,
+ * ~/.gemini/antigravity-cli/conversations/<id>.db, one row per step, the
+ * step itself protobuf. Its schema isn't published: the fields read here
+ * were found in its records (agy 1.5) and are the few the phone shows.
+ */
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+/** One protobuf field: its number and its value (bytes for length-delimited). */
+interface Field {
+  n: number;
+  bytes: Uint8Array | null;
+}
+
+function varint(b: Uint8Array, at: number): [number, number] {
+  let value = 0;
+  let shift = 0;
+  for (let i = at; i < b.length; i++) {
+    const byte = b[i]!;
+    value += (byte & 0x7f) * 2 ** shift;
+    shift += 7;
+    if (byte < 0x80) return [value, i + 1];
+  }
+  throw new Error("truncated varint");
+}
+
+/** A message's fields, or null where [b] isn't one. */
+export function fields(b: Uint8Array): Field[] | null {
+  const out: Field[] = [];
+  let i = 0;
+  try {
+    while (i < b.length) {
+      const [key, next] = varint(b, i);
+      i = next;
+      const n = Math.floor(key / 8);
+      const wire = key & 7;
+      if (n === 0) return null;
+      if (wire === 0) i = varint(b, i)[1];
+      else if (wire === 1) i += 8;
+      else if (wire === 5) i += 4;
+      else if (wire === 2) {
+        const [len, start] = varint(b, i);
+        if (start + len > b.length) return null;
+        out.push({ n, bytes: b.subarray(start, start + len) });
+        i = start + len;
+        continue;
+      } else return null;
+      out.push({ n, bytes: null });
+    }
+  } catch {
+    return null;
+  }
+  return i === b.length ? out : null;
+}
+
+/** The bytes at [path] (field numbers, first of each), or null. */
+export function at(b: Uint8Array | null, ...path: number[]): Uint8Array | null {
+  let here = b;
+  for (const n of path) {
+    if (!here) return null;
+    here = fields(here)?.find((f) => f.n === n)?.bytes ?? null;
+  }
+  return here;
+}
+
+/** Every value of field [n] in [b]. */
+function all(b: Uint8Array | null, n: number): Uint8Array[] {
+  return (b ? (fields(b) ?? []) : []).filter((f) => f.n === n && f.bytes).map((f) => f.bytes!);
+}
+
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function text(b: Uint8Array | null): string | null {
+  if (!b) return null;
+  try {
+    return decoder.decode(b);
+  } catch {
+    return null;
+  }
+}
+
+/** The longest text anywhere in [b], outside the fields in [skip]. */
+function longest(b: Uint8Array, skip: Set<number>, depth = 0): string {
+  let best = "";
+  for (const f of fields(b) ?? []) {
+    if (!f.bytes || (depth === 0 && skip.has(f.n))) continue;
+    const inner = depth < 10 ? fields(f.bytes) : null;
+    const candidate = inner?.length ? longest(f.bytes, skip, depth + 1) : (text(f.bytes) ?? "");
+    if (candidate.length > best.length) best = candidate;
+  }
+  return best;
+}
+
+/**
+ * What a tool gave back, as the model read it (field 140.2.1): its times
+ * dropped, a command's output alone, failed when it exited non-zero. Else
+ * the longest text outside the step's header (field 5, the call again).
+ */
+export function result(payload: Uint8Array): { output: string; failed: boolean } {
+  const told = text(at(payload, 140, 2, 1));
+  if (!told) return { output: longest(payload, new Set([5])), failed: false };
+  const body = told.replace(/\r\n/gu, "\n").replace(/^(?:Created At|Completed At): .*\n/gmu, "");
+  const exit = /^Command exited with code (-?\d+)\./mu.exec(body);
+  const output = /\nCommand output:\n([\s\S]*)$/u.exec(body)?.[1] ?? body;
+  return { output: output.trim(), failed: exit !== null && exit[1] !== "0" };
+}
+
+const USER = 14;
+const REPLY = 15;
+const TOOL = 132;
+
+/** One thing a conversation holds, in its order. */
+export type AgyStep =
+  | { kind: "user" | "thought" | "reply"; id: string; text: string }
+  | { kind: "call"; id: string; name: string; input: unknown }
+  | { kind: "result"; id: string; output: string; failed: boolean };
+
+/** The conversation in [path], step by step. */
+export function agySteps(path: string): AgyStep[] {
+  const db = new DatabaseSync(path, { readOnly: true });
+  const steps: AgyStep[] = [];
+  try {
+    const rows = db
+      .prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx")
+      .all() as { idx: number; step_type: number; step_payload: Uint8Array | null }[];
+    for (const row of rows) {
+      const payload = row.step_payload ? new Uint8Array(row.step_payload) : null;
+      if (!payload) continue;
+      const id = `agy-${row.idx}`;
+      if (row.step_type === USER) {
+        const said = text(at(payload, 19, 2))?.trim();
+        if (said) steps.push({ kind: "user", id, text: said });
+      } else if (row.step_type === REPLY) {
+        const reply = at(payload, 20);
+        const thought = text(at(reply, 3))?.trim();
+        if (thought) steps.push({ kind: "thought", id: `${id}:thought`, text: thought });
+        const said = text(at(reply, 1))?.trim();
+        if (said) steps.push({ kind: "reply", id, text: said });
+        for (const call of all(reply, 7)) {
+          const callId = text(at(call, 1));
+          if (!callId) continue;
+          const raw = text(at(call, 3)) ?? "";
+          let input: unknown = raw;
+          try {
+            input = JSON.parse(raw);
+          } catch {
+            // Not JSON: shown as it is.
+          }
+          steps.push({ kind: "call", id: callId, name: text(at(call, 2)) ?? "tool", input });
+        }
+      } else if (row.step_type === TOOL) {
+        const callId = text(at(payload, 5, 4, 1));
+        if (callId) steps.push({ kind: "result", id: callId, ...result(payload) });
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return steps;
+}
+
+const conversations = () => join(homedir(), ".gemini", "antigravity-cli", "conversations");
+
+/** Its conversation [id]'s database, if there. */
+export function agyRecord(id: string): string | null {
+  const file = join(conversations(), `${id}.db`);
+  return existsSync(file) ? file : null;
+}
+
+/** The folder a conversation ran in, from its metadata's workspace URL. */
+export function agyFolder(path: string): string | null {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT data FROM trajectory_metadata_blob LIMIT 1").get() as
+      | { data: Uint8Array | null }
+      | undefined;
+    const url = text(at(row?.data ? new Uint8Array(row.data) : null, 1, 1));
+    return url?.startsWith("file://") ? fileURLToPath(url) : null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/** The conversations in [cwd], newest first. */
+export function agyRecordsIn(cwd: string): { id: string; path: string; at: number }[] {
+  const dir = conversations();
+  if (!existsSync(dir)) return [];
+  const folder = cwd.replace(/[\\/]+$/u, "");
+  return readdirSync(dir)
+    .filter((n) => n.endsWith(".db"))
+    .map((n) => join(dir, n))
+    .filter((path) => agyFolder(path)?.replace(/[\\/]+$/u, "") === folder)
+    .map((path) => ({ path, id: path.split(/[\\/]/u).pop()!.slice(0, -3), at: lastWrite(path) }))
+    .sort((a, b) => b.at - a.at);
+}
+
+/** Its last write: the database or, in WAL mode, its log. */
+export function lastWrite(path: string): number {
+  const times = [path, `${path}-wal`].filter((p) => existsSync(p)).map((p) => statSync(p).mtimeMs);
+  return Math.max(0, ...times);
+}

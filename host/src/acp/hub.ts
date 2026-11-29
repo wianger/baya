@@ -2,10 +2,10 @@ import { homedir } from "node:os";
 import { type AgentDefinition, defaultAgentId, loadConfig } from "../config.ts";
 import { resumeArgs, sessionForPane, setSessionForPane } from "../herdr/aliases.ts";
 import { herdrApp, type PaneAgent, type PaneHost } from "../herdr/app.ts";
-import { isMirror, mirrorList, setMirror } from "../herdr/mirrors.ts";
+import { isMirror, mirrorFor, mirrorList, setMirror } from "../herdr/mirrors.ts";
 import { type AgentSettings, useModelFetcher } from "../herdr/models.ts";
 import { PaneSession, paneSessionId } from "../herdr/pane_session.ts";
-import { locateRecord } from "../herdr/records.ts";
+import { agentFamily, locateRecord } from "../herdr/records.ts";
 import { herdrWindow } from "../herdr/window.ts";
 import { isPairedKey, listPeers, markSeen, type PeerRecord } from "../pairing/storage.ts";
 import { findExecutable } from "../workspace/directories.ts";
@@ -53,7 +53,7 @@ export class SessionHub {
   private readonly panes = new Map<string, PaneSession>();
   private paneTimer: NodeJS.Timeout | undefined;
   /**
-   * Conversations closed here, until their pane is gone (or 30 s): its
+   * Panes whose conversation was closed here, until gone (or 30 s): its
    * agent exited and its shell titled it by its folder, and it must not
    * come back as a new conversation while it closes.
    */
@@ -115,7 +115,7 @@ export class SessionHub {
         const alias = sessionForPane(pane.paneId);
         const id = alias ?? paneSessionId(pane.paneId);
         live.add(id);
-        if ((this.closing.get(id) ?? 0) > Date.now()) continue;
+        if ((this.closing.get(pane.paneId) ?? 0) > Date.now()) continue;
         const known = this.panes.get(id);
         if (known) {
           known.update(pane);
@@ -131,7 +131,8 @@ export class SessionHub {
           this.paneChanged(session);
         }
       }
-      for (const id of this.closing.keys()) if (!live.has(id)) this.closing.delete(id);
+      const panes = new Set(agents.map(([pane]) => pane.paneId));
+      for (const paneId of this.closing.keys()) if (!panes.has(paneId)) this.closing.delete(paneId);
       for (const [id, session] of this.panes) {
         if (live.has(id)) continue;
         this.panes.delete(id);
@@ -192,9 +193,10 @@ export class SessionHub {
     args: string[] = [],
     alias?: string,
     space?: string,
+    size?: { cols: number; rows: number } | null,
   ): Promise<{ pane: PaneAgent; host: PaneHost } | null> {
     if (await herdrWindow.available()) {
-      const terminal = await herdrWindow.start(kind, cwd, args, space);
+      const terminal = await herdrWindow.start(kind, cwd, args, space, size);
       if (alias) setSessionForPane(terminal, alias);
       if (await herdrApp.available()) {
         const mirror = await herdrApp.openMirror(cwd, terminal, kind, space).catch(() => null);
@@ -273,11 +275,68 @@ export class SessionHub {
   async close(id: string): Promise<boolean> {
     const pane = this.panes.get(id);
     if (!pane) return false;
-    this.closing.set(id, Date.now() + 30_000);
+    this.closing.set(pane.paneId, Date.now() + 30_000);
     await pane.close();
     this.panes.delete(id);
+    // Its tab in herdr's TUI goes with it.
+    const mirror = mirrorFor(pane.paneId);
+    if (mirror) {
+      await herdrApp.closePane(mirror).catch(() => {});
+      setMirror(pane.paneId, null);
+    }
     this.push("_baya/session_removed", { sessionId: id });
     return true;
+  }
+
+  /**
+   * Moves a conversation from a pane of herdr's TUI into herdr-core, where
+   * the phone streams it live at the computer's size, as everywhere else:
+   * its agent ends there and resumes the same conversation here, with a
+   * tab in the TUI showing it. Its id stays.
+   */
+  async moveToWindow(id: string): Promise<PaneSession> {
+    const session = this.panes.get(id);
+    if (!session) throw RpcError.invalidParams("No such session.");
+    if (session.inWindow) return session;
+    if (!(await herdrWindow.available())) {
+      throw new RpcError(-32000, "herdr-core isn't running on this computer.");
+    }
+    if (session.working || session.blocked) {
+      throw RpcError.invalidParams("Move it once its turn is over.");
+    }
+    const family = agentFamily(session.record.agent);
+    const agent = family === "dsh" ? "deepseek" : family;
+    const kind = agent ? HERDR_KINDS[agent] : undefined;
+    const conversation = session.agentSessionId;
+    const args = agent && conversation ? resumeArgs(agent, conversation, true) : null;
+    if (!kind || !args || !conversation) {
+      throw RpcError.invalidParams("This conversation can't be reopened elsewhere.");
+    }
+    // At the size it had there, as the TUI's tab shows it.
+    const size = await session.size();
+    // One writer at a time: the TUI's agent ends before the new one starts.
+    this.closing.set(session.paneId, Date.now() + 30_000);
+    await session.close();
+    this.panes.delete(id);
+    const started = await this.startAgent(
+      kind,
+      session.record.cwd,
+      args,
+      id,
+      session.workspace,
+      size,
+    );
+    if (!started) throw new RpcError(-32000, "Couldn't start it in herdr-core.");
+    const moved = new PaneSession(
+      started.pane,
+      started.host,
+      (changed) => this.paneChanged(changed),
+      0,
+      { id, record: conversation },
+    );
+    this.panes.set(id, moved);
+    this.paneChanged(moved);
+    return moved;
   }
 
   stop(): void {

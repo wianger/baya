@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:app/domain/contracts/contracts.dart';
@@ -20,9 +19,8 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 /// `speech_to_text` 7.x does **not** expose a per-locale on-device capability
 /// query: `locales()` returns a flat list of recognition locales with no
 /// "supportsOnDevice" tag, and `onDevice` is only honored at `listen()` time
-/// (`SpeechListenOptions.onDevice`). On iOS that maps to
-/// `SFSpeechRecognizer.requiresOnDeviceRecognition`; a locale with no local
-/// model fails the listen attempt at runtime (delivered via `onError`).
+/// (`SpeechListenOptions.onDevice`); a locale with no local model fails the
+/// listen attempt at runtime (delivered via `onError`).
 ///
 /// So detection is best-effort: [init] resolves the locale from `locales()`
 /// membership (preferred → same-language → `en_US` → any English, decision
@@ -106,7 +104,7 @@ final class SpeechUnsupported extends SpeechAvailability {
 class SpeechToTextService implements SpeechService {
   SpeechToTextService([SttPlugin? plugin, SoundLevelScale? levelScale])
     : _plugin = plugin ?? SttPluginImpl(),
-      _levelScale = levelScale ?? SoundLevelScale.forPlatform();
+      _levelScale = levelScale ?? SoundLevelScale.android;
 
   final SttPlugin _plugin;
   final SoundLevelScale _levelScale;
@@ -223,17 +221,8 @@ class SpeechToTextService implements SpeechService {
 }
 
 /// Maps the plugin's raw `onSoundLevelChange` value to the `0..1` envelope the
-/// waveform renders. The raw scale is **platform-specific** because each native
-/// side computes it differently (Risk 4 — heuristic, tune on a device):
-///
-/// - **Android** (`SpeechRecognizer.onRmsChanged`) reports an `rmsdB` envelope
-///   roughly in `[-2, 10]`.
-/// - **iOS / macOS** compute `20 * log10(rms)` over the PCM buffer — a *negative*
-///   dBFS value, roughly `[-50, -10]` for typical speech.
-///
-/// A single fixed range cannot serve both: the Android range clamps every iOS
-/// sample (all `< -2`) to `0`, flat-lining the waveform even though capture and
-/// transcription work fine. So the range is chosen per platform.
+/// waveform renders. Android's `SpeechRecognizer.onRmsChanged` reports an
+/// `rmsdB` envelope roughly in `[-2, 10]` (a heuristic, tuned on a device).
 class SoundLevelScale {
   const SoundLevelScale({required this.min, required this.max});
 
@@ -245,13 +234,6 @@ class SoundLevelScale {
 
   /// Android `rmsdB` envelope.
   static const SoundLevelScale android = SoundLevelScale(min: -2, max: 10);
-
-  /// iOS / macOS dBFS envelope (`20 * log10(rms)`).
-  static const SoundLevelScale darwin = SoundLevelScale(min: -50, max: -10);
-
-  /// The scale matching the native plugin on the current platform.
-  factory SoundLevelScale.forPlatform() =>
-      (Platform.isIOS || Platform.isMacOS) ? darwin : android;
 
   /// Clamp [level] into `[min, max]` and scale to `0..1`. Tolerates `±∞`/`NaN`
   /// (a fully silent buffer yields `log10(0) = -∞`): both clamp to an endpoint.

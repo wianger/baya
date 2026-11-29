@@ -18,6 +18,7 @@ import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/keyboard_follow.dart';
+import 'package:app/ui/terminals/session_terminal.dart';
 import 'package:app/ui/terminals/terminal_page.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/material.dart';
@@ -219,6 +220,32 @@ class _PaneScreenPageState extends State<PaneScreenPage>
     if (_pointers.isEmpty) _wheel.release();
   }
 
+  /// Its agent moves into herdr-core (the herdr-app window's terminals),
+  /// resuming the same conversation: streamed live at the computer's size,
+  /// with the shells beside it, as on every computer.
+  Future<void> _moveToWindow() async {
+    final navigator = Navigator.of(context);
+    setState(() => _error = null);
+    try {
+      await widget.host.call('_baya/session_to_window', {
+        'sessionId': widget.sessionId,
+      }, const Duration(seconds: 60));
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+      return;
+    }
+    if (!mounted) return;
+    navigator.pop();
+    unawaited(
+      openSessionTerminal(
+        navigator.context,
+        host: widget.host,
+        sessionId: widget.sessionId,
+        title: widget.title,
+      ),
+    );
+  }
+
   /// A shell in the session's folder, beside its agent.
   Future<void> _newTerminal() async {
     final repository = TerminalsRepository(HostTerminalLink(widget.host));
@@ -235,9 +262,8 @@ class _PaneScreenPageState extends State<PaneScreenPage>
             onFontSize: prefs == null
                 ? null
                 : (size) => unawaited(prefs.setTerminalFontSize(size)),
-            // No window shows it there: it takes the phone's size, not
-            // 200×120 drawn too small to read.
-            fixed: terminal.shownOnComputer,
+            // At the computer's size, as the agent beside it.
+            fixed: true,
           ),
         ),
       );
@@ -273,6 +299,12 @@ class _PaneScreenPageState extends State<PaneScreenPage>
         title: widget.title,
         subtitle: l10n.paneScreenHint,
         actions: [
+          HeaderAction(
+            key: const Key('pane-to-window'),
+            icon: LucideIcons.appWindow,
+            tooltip: l10n.moveToHerdrApp,
+            onPressed: _moveToWindow,
+          ),
           HeaderAction(
             key: const Key('pane-new-terminal'),
             icon: LucideIcons.squarePlus,

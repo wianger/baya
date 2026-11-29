@@ -5,7 +5,7 @@
 // (prompt message ids). Per-device counters collide
 // across devices owned by the same human — see
 // the symptom where Android's `cli_4` would prematurely confirm the
-// iPhone's `cli_4` pending bubble via the computer's echo.
+// other phone's `cli_4` pending bubble via the computer's echo.
 
 import 'dart:math';
 import 'dart:typed_data';

@@ -332,11 +332,19 @@ export class PhoneConnection implements HubPhone {
             ]
           : undefined;
         const cwd = optionalString(params, "cwd") ?? session?.record.cwd;
+        // At the computer's size, as the agent beside it: shown there at
+        // that size, and on the phone the same.
+        const size = params["cols"] && params["rows"] ? null : ((await session?.size()) ?? null);
         return this.terminals.run({
           ...params,
           ...(cwd ? { cwd: await resolveDirectory(cwd) } : {}),
           ...(typeof space === "string" ? { space } : {}),
+          ...(size ?? {}),
         });
+      }
+      case "_baya/session_to_window": {
+        const moved = await this.hub.moveToWindow(stringParam(params, "sessionId"));
+        return { sessionId: moved.id };
       }
       case "_baya/pane_screen":
         return this.pane(params).screen();

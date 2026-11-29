@@ -28,7 +28,12 @@ function call({ id, method, params }) {
     case "terminal.rm":
       return reply(id, {});
     case "terminal.list":
-      return reply(id, { terminals: [t1] });
+      return reply(id, {
+        terminals: [
+          t1,
+          { address: "t8", state: "live", cols: 120, rows: 40, labels: { "herdr.space": "s1" } },
+        ],
+      });
     case "terminal.get":
       return reply(id, { credit });
     case "events.subscribe":

@@ -6,11 +6,13 @@
  * results, in order. The agent in its herdr pane is the only one writing;
  * Baya only reads, so the chat and the terminal never disagree.
  */
+
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
+import { agyRecord, agyRecordsIn, agySteps, lastWrite } from "./agy.ts";
 
 export type Update = Json;
 
@@ -34,6 +36,8 @@ export function locateRecord(agent: string, sessionId: string, cwd: string): str
       const file = join(home, ".dsh", "sessions", piFolder(cwd), sessionId, DSH_RECORD);
       return existsSync(file) ? file : null;
     }
+    case "agy":
+      return agyRecord(sessionId);
     default:
       return null;
   }
@@ -100,6 +104,8 @@ export function recordsIn(agent: string, cwd: string): { id: string; path: strin
         : [];
       break;
     }
+    case "agy":
+      return agyRecordsIn(cwd);
     default:
       return [];
   }
@@ -110,8 +116,9 @@ export function recordsIn(agent: string, cwd: string): { id: string; path: strin
 }
 
 /** claude, claude-code → claude; codex; pi; deepseek, dsh-tui → dsh. */
-export function agentFamily(agent: string): "claude" | "codex" | "pi" | "dsh" | null {
+export function agentFamily(agent: string): "claude" | "codex" | "pi" | "dsh" | "agy" | null {
   const a = agent.toLowerCase();
+  if (a === "agy" || a.startsWith("antigravity")) return "agy";
   if (a.startsWith("claude")) return "claude";
   if (a.startsWith("codex")) return "codex";
   if (a === "pi" || a.startsWith("pi-")) return "pi";
@@ -306,6 +313,40 @@ export function recordLines(path: string): Json[] {
   return read.lines;
 }
 
+/**
+ * When the conversation in [path] last had something said in it: its last
+ * message's time, not the file's. Agents append bookkeeping to their
+ * records long after a turn (titles, modes, latches), which isn't news.
+ * Null when it has no message yet.
+ */
+export function lastSaid(agent: string, path: string): number | null {
+  // A database: its last write (its WAL log's) is its last step.
+  if (agentFamily(agent) === "agy") return lastWrite(path) || null;
+  const lines = recordLines(path);
+  const said = (line: Json): boolean => {
+    switch (agentFamily(agent)) {
+      case "claude":
+        return line["type"] === "user" || line["type"] === "assistant";
+      case "pi":
+        return line["type"] === "message";
+      case "codex":
+        return line["type"] === "response_item";
+      case "dsh":
+        return line["type"] === "user/message" || line["type"] === "assistant/message";
+      default:
+        return false;
+    }
+  };
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!said(line)) continue;
+    const at = line["timestamp"] ?? line["time"];
+    const ms = typeof at === "number" ? at : typeof at === "string" ? Date.parse(at) : Number.NaN;
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
 /** The record's conversation as chat updates, and the title it gives. */
 export function readRecord(
   agent: string,
@@ -317,6 +358,7 @@ export function readRecord(
   /** The agent's own queue, where its record keeps one (Claude Code). */
   queue?: string[];
 } {
+  if (agentFamily(agent) === "agy") return { ...fromAgy(path), usage: null };
   const lines = recordLines(path);
   const usage = usageOf(agent, lines);
   const chat = chatOf(agent, lines);
@@ -652,6 +694,50 @@ function fromClaude(lines: Json[]): { updates: Update[]; title: string | null } 
           );
         }
       }
+    }
+  }
+  return { updates, title };
+}
+
+// ── Antigravity (agy) ───────────────────────────────────────────────
+
+/** agy's argument names, as the phone's tool cards read them. */
+const AGY_ARGS: Record<string, string> = {
+  CommandLine: "command",
+  AbsolutePath: "path",
+  Path: "path",
+  TargetFile: "path",
+  Query: "query",
+  Pattern: "pattern",
+};
+
+function fromAgy(path: string): { updates: Update[]; title: string | null } {
+  const updates: Update[] = [];
+  let title: string | null = null;
+  for (const step of agySteps(path)) {
+    switch (step.kind) {
+      case "user":
+        title ??= step.text.split("\n")[0]!.slice(0, 80);
+        updates.push(text("user_message_chunk", step.text, step.id));
+        break;
+      case "thought":
+        updates.push(text("agent_thought_chunk", step.text, step.id));
+        break;
+      case "reply":
+        updates.push(text("agent_message_chunk", step.text, step.id));
+        break;
+      case "call": {
+        const input = isObject(step.input)
+          ? Object.fromEntries(
+              Object.entries(step.input).map(([key, value]) => [AGY_ARGS[key] ?? key, value]),
+            )
+          : step.input;
+        updates.push(toolCall(step.id, step.name, input));
+        break;
+      }
+      case "result":
+        updates.push(toolResult(step.id, step.output, step.failed));
+        break;
     }
   }
   return { updates, title };

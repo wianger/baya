@@ -51,6 +51,8 @@ export function resumeArgs(
       return ["--session-id", sessionId];
     case "deepseek":
       return conversationExists ? ["--resume", sessionId] : null;
+    case "agy":
+      return conversationExists ? ["--conversation", sessionId] : null;
     default:
       return null;
   }

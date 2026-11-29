@@ -105,15 +105,18 @@ describe("a photo for a pane agent", () => {
 });
 
 describe("when a pane's conversation last changed", () => {
-  it("is its record's last write, not when the host started", async () => {
+  it("is its record's last message, not its last write or the host's start", async () => {
     const { PaneSession } = await import("../src/herdr/pane_session.ts");
-    const { mkdtempSync, utimesSync, writeFileSync } = await import("node:fs");
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const record = join(mkdtempSync(join(tmpdir(), "rec-")), "s.jsonl");
-    writeFileSync(record, "");
     const hourAgo = new Date(Date.now() - 3_600_000);
-    utimesSync(record, hourAgo, hourAgo);
+    // Its last message an hour ago, then bookkeeping written just now.
+    writeFileSync(
+      record,
+      `${JSON.stringify({ type: "user", uuid: "u1", timestamp: hourAgo.toISOString(), message: { role: "user", content: "hi" } })}\n${JSON.stringify({ type: "atis-latch" })}\n`,
+    );
     const pane = {
       paneId: "w1:p1",
       tabId: "w1:t1",
@@ -144,5 +147,20 @@ describe("a prompt typed into a pane", () => {
     expect(typedPrompt("@a.txt")).toBe("@a.txt ");
     expect(typedPrompt("@a.txt what is it")).toBe("@a.txt what is it");
     expect(typedPrompt("mail me@example.com")).toBe("mail me@example.com");
+  });
+});
+
+describe("a panel Claude Code shows", () => {
+  it("is known by its command, and read off the screen uncoloured", async () => {
+    const { isPanelCommand, panelText } = await import("../src/herdr/pane_session.ts");
+    expect(isPanelCommand("claude", "/usage")).toBe(true);
+    expect(isPanelCommand("claude", " /status ")).toBe(true);
+    expect(isPanelCommand("claude", "/compact")).toBe(false);
+    expect(isPanelCommand("codex", "/usage")).toBe(false);
+    const esc = String.fromCharCode(27);
+    expect(panelText(`\n\n${esc}[1mUsage${esc}[0m   \n  5h: 34%\n\n`)).toBe("Usage\n  5h: 34%");
+    expect(panelText(" ▝▝ ~/baya\n\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Usage\n  28% used\n")).toBe(
+      "  Usage\n  28% used",
+    );
   });
 });

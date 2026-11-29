@@ -5,7 +5,7 @@
  * So the chat and the terminal are two views of one conversation.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { mkdirSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
@@ -27,6 +27,7 @@ import {
 } from "./models.ts";
 import {
   agentFamily,
+  lastSaid,
   locateRecord,
   type RecordUsage,
   readRecord,
@@ -46,6 +47,10 @@ function agentLabel(agent: string): string {
       return "Codex";
     case "pi":
       return "Pi";
+    case "dsh":
+      return "DeepSeek";
+    case "agy":
+      return "Antigravity";
     default:
       return agent;
   }
@@ -82,8 +87,34 @@ export function typedPrompt(text: string): string {
   return /(?:^|\s)@\S*$/u.test(text) ? `${text} ` : text;
 }
 
+/** Claude Code's commands that open a panel and write nothing to its record. */
+const PANELS = new Set(["/usage", "/status", "/stats", "/cost"]);
+
+export function isPanelCommand(agent: string, text: string): boolean {
+  return agentFamily(agent) === "claude" && PANELS.has(text.trim().split(/\s+/u)[0] ?? "");
+}
+
+/** A panel as the screen shows it: its lines, uncoloured, the blank ends cut. */
+export function panelText(screen: string): string {
+  const lines = screen
+    .replace(ANSI_ALL, "")
+    .split("\n")
+    .map((line) => line.trimEnd());
+  // What sits above the panel's top rule (the TUI's banner) isn't it.
+  const rule = lines.findIndex((line) => /^\s*[▔─━]{8,}\s*$/u.test(line));
+  if (rule >= 0 && rule < 10) lines.splice(0, rule + 1);
+  while (lines.length && !lines[0]!.trim()) lines.shift();
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  return lines.slice(-40).join("\n");
+}
+
 /** Colour and cursor codes, as a screen read with them carries. */
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, "gu");
+/** Colour codes and window titles. */
+const ANSI_ALL = new RegExp(
+  `${String.fromCharCode(27)}(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^${String.fromCharCode(7)}]*${String.fromCharCode(7)})`,
+  "gu",
+);
 
 /** A TUI status line's `ctx 33% (349k/1.0m)`: what the context holds. */
 export function screenUsage(text: string): { used: number; size: number } | null {
@@ -171,6 +202,21 @@ export class PaneSession {
     return this.pane.paneId;
   }
 
+  /** Its agent's size on the computer, for a shell opened beside it. */
+  size(): Promise<{ cols: number; rows: number } | null> {
+    return this.app.size(this.pane.paneId).catch(() => null);
+  }
+
+  /** In herdr-core (the herdr-app window's terminals), not herdr's TUI. */
+  get inWindow(): boolean {
+    return this.app.inWindow === true;
+  }
+
+  /** The herdr workspace it sits in, by name. */
+  get workspace(): string {
+    return this.pane.workspace;
+  }
+
   get working(): boolean {
     return this.pane.status === "working";
   }
@@ -246,8 +292,11 @@ export class PaneSession {
     this.pane = pane;
     if (this.turn && (this.working || this.blocked)) this.turn.sawWorking = true;
     if (JSON.stringify([pane.status, pane.title, pane.session, pane.workspace]) === before) return;
-    // A turn started or ended: something happened. A new title alone isn't.
-    if (statusChanged) this.updatedAt = Date.now();
+    // A turn started or ended: something happened. A new title isn't, nor
+    // herdr's done becoming idle as the pane is looked at on the computer.
+    if (statusChanged && wasWorking !== (this.working || this.blocked)) {
+      this.updatedAt = Date.now();
+    }
     if (!this.recordPath || pane.session) {
       const before = this.recordPath;
       this.locate();
@@ -324,7 +373,7 @@ export class PaneSession {
 
   detach(phone: PhoneLink): void {
     this.attached.delete(phone);
-    if (this.attached.size === 0 && this.recordPath) unwatchFile(this.recordPath);
+    if (this.attached.size === 0) this.unwatch();
   }
 
   isAttached(phone: PhoneLink): boolean {
@@ -353,6 +402,10 @@ export class PaneSession {
         "The agent is waiting for an answer in its terminal. Open the terminal to answer it.",
       );
     }
+    // A panel its TUI shows (Claude Code's /usage, /status): never in its
+    // record, so read off the screen, sent as its reply, then closed, or it
+    // would hold what is typed next.
+    if (isPanelCommand(this.pane.agent, text)) return this.panel(text);
     const meta = (params["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
     const messageId = typeof meta?.["messageId"] === "string" ? meta["messageId"] : null;
     if (messageId) {
@@ -376,6 +429,22 @@ export class PaneSession {
     this.watch();
     this.startTurn();
     return new Promise((resolve) => this.waiting.push(resolve));
+  }
+
+  private async panel(command: string): Promise<PromptResponse> {
+    const paneId = this.pane.paneId;
+    await this.app.prompt(paneId, command);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const screen = await this.app.screen(paneId).catch(() => null);
+    await this.app.sendKeys(paneId, ["esc"]).catch(() => {});
+    const shown = screen ? panelText(screen.text) : "";
+    const update = {
+      sessionUpdate: "agent_message_chunk",
+      messageId: `panel-${randomUUID()}`,
+      content: { type: "text", text: shown ? `\`\`\`\n${shown}\n\`\`\`` : command },
+    } as Update;
+    for (const phone of this.attached) this.send(phone, update);
+    return { stopReason: "end_turn" };
   }
 
   /**
@@ -481,7 +550,7 @@ export class PaneSession {
 
   stop(): void {
     if (this.turn) clearInterval(this.turn.timer);
-    if (this.recordPath) unwatchFile(this.recordPath);
+    this.unwatch();
   }
 
   destroy(): void {
@@ -505,7 +574,7 @@ export class PaneSession {
       path = newest && newest.at >= this.since ? newest.path : null;
     }
     if (path && path !== this.recordPath) {
-      if (this.recordPath) unwatchFile(this.recordPath);
+      this.unwatch();
       this.recordPath = path;
       this.sent = 0;
       this.shown.clear();
@@ -513,11 +582,12 @@ export class PaneSession {
     this.recordWritten();
   }
 
-  /** The record's last write is the agent's last doing. */
+  /** The record's last message is the agent's last doing. */
   private recordWritten(): void {
     if (!this.recordPath) return;
     try {
-      this.updatedAt = Math.max(this.updatedAt, statSync(this.recordPath).mtimeMs);
+      const at = lastSaid(this.pane.agent, this.recordPath);
+      if (at !== null) this.updatedAt = Math.max(this.updatedAt, at);
     } catch {
       // Gone between finding and reading it: nothing new to tell.
     }
@@ -594,11 +664,21 @@ export class PaneSession {
     for (const phone of this.attached) this.send(phone, update);
   }
 
+  private unwatch(): void {
+    const path = this.recordPath;
+    if (!path) return;
+    unwatchFile(path);
+    unwatchFile(`${path}-wal`);
+  }
+
   private watch(): void {
     const path = this.recordPath;
     if (!path || this.attached.size === 0) return;
-    unwatchFile(path);
-    watchFile(path, { interval: 500 }, () => this.read());
+    // A database in WAL mode (agy's) writes its log first.
+    for (const file of [path, `${path}-wal`]) {
+      unwatchFile(file);
+      watchFile(file, { interval: 500 }, () => this.read());
+    }
   }
 
   /** What the agent wrote since: sent to every phone watching. */

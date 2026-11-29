@@ -144,7 +144,7 @@ ThemeData _buildTheme(AppColors colors, Brightness brightness) {
       shape: const StadiumBorder(),
     ),
     switchTheme: SwitchThemeData(
-      // iOS's switch: a full white knob either way, on a grey or ink track.
+      // A full white knob either way, on a grey or ink track.
       trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
       thumbIcon: const WidgetStatePropertyAll(Icon(null)),
