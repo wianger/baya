@@ -306,6 +306,38 @@ export function recordLines(path: string): Json[] {
   return read.lines;
 }
 
+/**
+ * When the conversation in [path] last had something said in it: its last
+ * message's time, not the file's. Agents append bookkeeping to their
+ * records long after a turn (titles, modes, latches), which isn't news.
+ * Null when it has no message yet.
+ */
+export function lastSaid(agent: string, path: string): number | null {
+  const lines = recordLines(path);
+  const said = (line: Json): boolean => {
+    switch (agentFamily(agent)) {
+      case "claude":
+        return line["type"] === "user" || line["type"] === "assistant";
+      case "pi":
+        return line["type"] === "message";
+      case "codex":
+        return line["type"] === "response_item";
+      case "dsh":
+        return line["type"] === "user/message" || line["type"] === "assistant/message";
+      default:
+        return false;
+    }
+  };
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!said(line)) continue;
+    const at = line["timestamp"] ?? line["time"];
+    const ms = typeof at === "number" ? at : typeof at === "string" ? Date.parse(at) : Number.NaN;
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
 /** The record's conversation as chat updates, and the title it gives. */
 export function readRecord(
   agent: string,

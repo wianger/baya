@@ -105,15 +105,18 @@ describe("a photo for a pane agent", () => {
 });
 
 describe("when a pane's conversation last changed", () => {
-  it("is its record's last write, not when the host started", async () => {
+  it("is its record's last message, not its last write or the host's start", async () => {
     const { PaneSession } = await import("../src/herdr/pane_session.ts");
-    const { mkdtempSync, utimesSync, writeFileSync } = await import("node:fs");
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const record = join(mkdtempSync(join(tmpdir(), "rec-")), "s.jsonl");
-    writeFileSync(record, "");
     const hourAgo = new Date(Date.now() - 3_600_000);
-    utimesSync(record, hourAgo, hourAgo);
+    // Its last message an hour ago, then bookkeeping written just now.
+    writeFileSync(
+      record,
+      `${JSON.stringify({ type: "user", uuid: "u1", timestamp: hourAgo.toISOString(), message: { role: "user", content: "hi" } })}\n${JSON.stringify({ type: "atis-latch" })}\n`,
+    );
     const pane = {
       paneId: "w1:p1",
       tabId: "w1:t1",

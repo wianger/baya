@@ -38,16 +38,24 @@ class ToolActivityDetails extends StatelessWidget {
             newText: diff.newText,
             firstLine: diff.firstLine,
           )
-      else if (command != null)
+      else if (command != null) ...[
+        // The command, then what it printed: apart, as every tool's input
+        // and result are.
         _Terminal(
           key: const Key('tool-command'),
           command: command,
           workingDirectory: content.workingDirectory,
-          output: result,
           exitLabel: content.exitLabel,
           clean: content.exitedCleanly,
-        )
-      else ...[
+        ),
+        if (result != null)
+          CodeBlock(
+            key: const Key('tool-result'),
+            code: result,
+            header: false,
+            foldAfter: 16,
+          ),
+      ] else ...[
         if (fields.isNotEmpty)
           _InputFields(key: const Key('tool-input'), fields: fields),
         if (result != null)
@@ -140,14 +148,12 @@ class _Terminal extends StatelessWidget {
     super.key,
     required this.command,
     required this.workingDirectory,
-    required this.output,
     required this.exitLabel,
     required this.clean,
   });
 
   final String command;
   final String? workingDirectory;
-  final String? output;
   final String? exitLabel;
   final bool clean;
 
@@ -155,8 +161,8 @@ class _Terminal extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final style = codeTextStyle(context, size: 12).copyWith(color: colors.text);
-    // One card: the prompt line with its folder and how it ended, then the
-    // output in the same box.
+    // The prompt line with its folder and how it ended; its output is
+    // shown apart, below.
     return Container(
       decoration: BoxDecoration(
         color: colors.codeBg,
@@ -170,11 +176,15 @@ class _Terminal extends StatelessWidget {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 2, 2, 0),
+            // Its buttons stay by the first line, however long it runs.
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
+                    // Level with the copy button beside its first line.
+                    padding: const EdgeInsets.only(top: 12, bottom: 6),
                     child: SelectableText.rich(
                       TextSpan(
                         children: [
@@ -190,7 +200,7 @@ class _Terminal extends StatelessWidget {
                 ),
                 if (exitLabel case final label?)
                   Padding(
-                    padding: const EdgeInsets.only(left: 8),
+                    padding: const EdgeInsets.only(left: 8, top: 13),
                     child: Text(
                       label,
                       style: context.typo.monoSmall.copyWith(
@@ -216,11 +226,7 @@ class _Terminal extends StatelessWidget {
                 ),
               ),
             ),
-          if (output != null) ...[
-            Divider(height: 1, thickness: .5, color: colors.border),
-            CodeBlock(code: output!, header: false, foldAfter: 14, bare: true),
-          ] else
-            const SizedBox(height: 4),
+          const SizedBox(height: 4),
         ],
       ),
     );

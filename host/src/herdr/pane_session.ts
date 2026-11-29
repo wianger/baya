@@ -5,7 +5,7 @@
  * So the chat and the terminal are two views of one conversation.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, statSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
+import { mkdirSync, unwatchFile, watchFile, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
@@ -27,6 +27,7 @@ import {
 } from "./models.ts";
 import {
   agentFamily,
+  lastSaid,
   locateRecord,
   type RecordUsage,
   readRecord,
@@ -246,8 +247,11 @@ export class PaneSession {
     this.pane = pane;
     if (this.turn && (this.working || this.blocked)) this.turn.sawWorking = true;
     if (JSON.stringify([pane.status, pane.title, pane.session, pane.workspace]) === before) return;
-    // A turn started or ended: something happened. A new title alone isn't.
-    if (statusChanged) this.updatedAt = Date.now();
+    // A turn started or ended: something happened. A new title isn't, nor
+    // herdr's done becoming idle as the pane is looked at on the computer.
+    if (statusChanged && wasWorking !== (this.working || this.blocked)) {
+      this.updatedAt = Date.now();
+    }
     if (!this.recordPath || pane.session) {
       const before = this.recordPath;
       this.locate();
@@ -513,11 +517,12 @@ export class PaneSession {
     this.recordWritten();
   }
 
-  /** The record's last write is the agent's last doing. */
+  /** The record's last message is the agent's last doing. */
   private recordWritten(): void {
     if (!this.recordPath) return;
     try {
-      this.updatedAt = Math.max(this.updatedAt, statSync(this.recordPath).mtimeMs);
+      const at = lastSaid(this.pane.agent, this.recordPath);
+      if (at !== null) this.updatedAt = Math.max(this.updatedAt, at);
     } catch {
       // Gone between finding and reading it: nothing new to tell.
     }
