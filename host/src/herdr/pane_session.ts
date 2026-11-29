@@ -47,6 +47,10 @@ function agentLabel(agent: string): string {
       return "Codex";
     case "pi":
       return "Pi";
+    case "dsh":
+      return "DeepSeek";
+    case "agy":
+      return "Antigravity";
     default:
       return agent;
   }
@@ -369,7 +373,7 @@ export class PaneSession {
 
   detach(phone: PhoneLink): void {
     this.attached.delete(phone);
-    if (this.attached.size === 0 && this.recordPath) unwatchFile(this.recordPath);
+    if (this.attached.size === 0) this.unwatch();
   }
 
   isAttached(phone: PhoneLink): boolean {
@@ -546,7 +550,7 @@ export class PaneSession {
 
   stop(): void {
     if (this.turn) clearInterval(this.turn.timer);
-    if (this.recordPath) unwatchFile(this.recordPath);
+    this.unwatch();
   }
 
   destroy(): void {
@@ -570,7 +574,7 @@ export class PaneSession {
       path = newest && newest.at >= this.since ? newest.path : null;
     }
     if (path && path !== this.recordPath) {
-      if (this.recordPath) unwatchFile(this.recordPath);
+      this.unwatch();
       this.recordPath = path;
       this.sent = 0;
       this.shown.clear();
@@ -660,11 +664,21 @@ export class PaneSession {
     for (const phone of this.attached) this.send(phone, update);
   }
 
+  private unwatch(): void {
+    const path = this.recordPath;
+    if (!path) return;
+    unwatchFile(path);
+    unwatchFile(`${path}-wal`);
+  }
+
   private watch(): void {
     const path = this.recordPath;
     if (!path || this.attached.size === 0) return;
-    unwatchFile(path);
-    watchFile(path, { interval: 500 }, () => this.read());
+    // A database in WAL mode (agy's) writes its log first.
+    for (const file of [path, `${path}-wal`]) {
+      unwatchFile(file);
+      watchFile(file, { interval: 500 }, () => this.read());
+    }
   }
 
   /** What the agent wrote since: sent to every phone watching. */

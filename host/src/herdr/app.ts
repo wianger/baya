@@ -157,7 +157,7 @@ class HerdrApp implements PaneHost {
   async prepare(): Promise<void> {
     const list = await this.call("integration.list", {});
     const integrations = (list["integrations"] as Json[] | undefined) ?? [];
-    for (const target of ["claude", "codex", "pi"]) {
+    for (const target of ["claude", "codex", "pi", "antigravity-cli"]) {
       const entry = integrations.find((i) => i["target"] === target);
       // Not listed (the CLI on Windows lists none): install anyway, it is
       // idempotent; listed: only where the agent is there and it is missing.
