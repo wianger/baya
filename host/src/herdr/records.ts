@@ -126,7 +126,8 @@ export function agentFamily(agent: string): "claude" | "codex" | "pi" | "dsh" | 
   return null;
 }
 
-function idOf(agent: string, path: string): string {
+/** A conversation's id, from its record's path. */
+export function idOf(agent: string, path: string): string {
   const name = path.split(/[\\/]/u).pop() ?? "";
   switch (agentFamily(agent)) {
     case "claude":
@@ -144,6 +145,9 @@ function idOf(agent: string, path: string): string {
     case "dsh":
       // …/sessions/<folder>/<id>/session.v4.jsonl.zstd
       return path.split(/[\\/]/u).at(-2) ?? "";
+    case "agy":
+      // conversations/<id>.db
+      return name.replace(/\.db$/u, "");
     default:
       return "";
   }

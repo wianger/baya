@@ -27,6 +27,7 @@ import {
 } from "./models.ts";
 import {
   agentFamily,
+  idOf,
   lastSaid,
   locateRecord,
   type RecordUsage,
@@ -256,12 +257,8 @@ export class PaneSession {
     const session = this.pane.session;
     if (session?.kind === "id") return session.value;
     const path = this.recordPath ?? session?.value;
-    return path
-      ? (path.split(/[\\/]/u).pop() ?? "")
-          .replace(/\.jsonl$/u, "")
-          .split("_")
-          .pop() || null
-      : null;
+    // As each agent names its record: dsh's is a folder of its own.
+    return path ? idOf(this.pane.agent, path) || null : null;
   }
 
   info(): Json {

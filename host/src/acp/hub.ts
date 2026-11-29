@@ -105,6 +105,7 @@ export class SessionHub {
         herdrApp.list().catch(() => null),
       ]);
       if (!inWindow && !server) throw new Error("no herdr");
+      if (inWindow && server && first) await this.repairMirrors(inWindow, server.ids);
       if (inWindow && server) await this.syncMirrors(inWindow, server.ids);
       const agents: [PaneAgent, PaneHost][] = [
         ...(inWindow ?? []).map((pane): [PaneAgent, PaneHost] => [pane, herdrWindow]),
@@ -220,6 +221,28 @@ export class SessionHub {
    * its agent's status there; a tab whose agent ended closes; a tab closed
    * by hand is forgotten (the agent stays in the window).
    */
+  /**
+   * At start: each of Baya's window agents gets a TUI tab that attaches
+   * again whenever herdr-core comes back. Tabs from before (a plain attach,
+   * stopped at "lost the core" once the core restarted) are opened anew,
+   * and one missing (a move whose tab failed) is opened.
+   */
+  private async repairMirrors(inWindow: PaneAgent[], serverPanes: Set<string>): Promise<void> {
+    for (const pane of inWindow) {
+      if (!pane.ours) continue;
+      const mirror = mirrorFor(pane.paneId);
+      if (mirror && serverPanes.has(mirror)) {
+        await herdrApp.closePane(mirror).catch(() => {});
+      }
+      setMirror(pane.paneId, null);
+      this.mirrorStates.delete(mirror ?? "");
+      const reopened = await herdrApp
+        .openMirror(pane.cwd, pane.paneId, pane.agent, pane.workspace)
+        .catch(() => null);
+      if (reopened) setMirror(pane.paneId, reopened);
+    }
+  }
+
   private async syncMirrors(inWindow: PaneAgent[], serverPanes: Set<string>): Promise<void> {
     for (const [terminal, mirror] of mirrorList()) {
       const agent = inWindow.find((p) => p.paneId === terminal);
@@ -312,7 +335,13 @@ export class SessionHub {
     const kind = agent ? HERDR_KINDS[agent] : undefined;
     const conversation = session.agentSessionId;
     const args = agent && conversation ? resumeArgs(agent, conversation, true) : null;
-    if (!kind || !args || !conversation) {
+    // Its record there to resume from, before its agent is ended.
+    if (
+      !kind ||
+      !args ||
+      !conversation ||
+      !locateRecord(agent!, conversation, session.record.cwd)
+    ) {
       throw RpcError.invalidParams("This conversation can't be reopened elsewhere.");
     }
     // At the size it had there, as the TUI's tab shows it.
@@ -329,7 +358,12 @@ export class SessionHub {
       session.workspace,
       size,
     );
-    if (!started) throw new RpcError(-32000, "Couldn't start it in herdr-core.");
+    if (!started) {
+      // Not lost: back in the TUI, under the same id.
+      const back = await herdrApp.start(kind, session.record.cwd, args).catch(() => null);
+      if (back) setSessionForPane(back, id);
+      throw new RpcError(-32000, "Couldn't start it in herdr-core; it is back in herdr's TUI.");
+    }
     const moved = new PaneSession(
       started.pane,
       started.host,

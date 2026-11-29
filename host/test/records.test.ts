@@ -386,3 +386,14 @@ describe("a long prompt Claude Code took as a paste", () => {
     expect(said).toEqual(["line one\nline two", "look at this"]);
   });
 });
+
+describe("a conversation's id, from its record's path", () => {
+  it("is each agent's own naming", async () => {
+    const { idOf } = await import("../src/herdr/records.ts");
+    expect(idOf("dsh-tui", "/h/.dsh/sessions/--w--/759e3c3e-07e3/session.v4.jsonl.zstd")).toBe(
+      "759e3c3e-07e3",
+    );
+    expect(idOf("claude", "/h/.claude/projects/-w/768ce15e.jsonl")).toBe("768ce15e");
+    expect(idOf("agy", "/h/.gemini/antigravity-cli/conversations/4760e6ef.db")).toBe("4760e6ef");
+  });
+});
