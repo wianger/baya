@@ -185,7 +185,7 @@ class SessionController extends ChangeNotifier {
   /// are links to files on the computer the agent can open.
   Future<void> prompt(
     String text, {
-    MessageImage? image,
+    List<MessageImage> images = const [],
     List<ResourceLinkContent> files = const [],
   }) async {
     final id = uuid7();
@@ -194,7 +194,12 @@ class SessionController extends ChangeNotifier {
       _files = const [];
     }
     _transcript.addPending(
-      UserMsg(id: id, text: text, status: UserMsgStatus.pending, image: image),
+      UserMsg(
+        id: id,
+        text: text,
+        status: UserMsgStatus.pending,
+        images: images,
+      ),
     );
     _localWorking = true;
     _changed();
@@ -203,7 +208,7 @@ class SessionController extends ChangeNotifier {
         'sessionId': sessionId,
         'prompt': [
           if (text.isNotEmpty) TextContent(text).toJson(),
-          if (image != null)
+          for (final image in images)
             ImageContent(data: image.data, mimeType: image.mime).toJson(),
           for (final file in files) file.toJson(),
         ],

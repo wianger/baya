@@ -22,6 +22,17 @@ class _FakeBackend implements ImagePickerBackend {
     return path;
   }
 
+  /// Paths the gallery gives for a many-photo pick.
+  List<String> many = ['/tmp/a.jpg', '/tmp/b.jpg'];
+  int? limit;
+
+  @override
+  Future<List<String>> pickMany(int limit) async {
+    this.limit = limit;
+    pickedSource = ImageSourceKind.gallery;
+    return path == null ? const [] : many;
+  }
+
   @override
   Future<Uint8List> compress(
     String path, {
@@ -40,11 +51,12 @@ void main() {
     final backend = _FakeBackend()..sizes = [180 * 1024];
     final svc = ImagePickerService(backend);
 
-    final result = await svc.pickFromGallery();
-    expect(result, isNotNull);
-    expect(result!.mime, 'image/jpeg');
+    backend.many = ['/tmp/a.jpg'];
+    final result = (await svc.pickFromGallery(limit: 9)).single;
+    expect(result.mime, 'image/jpeg');
     expect(result.bytes.length, 180 * 1024);
     expect(backend.pickedSource, ImageSourceKind.gallery);
+    expect(backend.limit, 9);
     expect(backend.calls, hasLength(1));
     expect(backend.calls.first.side, 1568);
     expect(backend.calls.first.quality, 80);
@@ -68,9 +80,22 @@ void main() {
   test('cancelled pick returns null and never compresses', () async {
     final backend = _FakeBackend()..path = null;
     final svc = ImagePickerService(backend);
-    expect(await svc.pickFromGallery(), isNull);
+    expect(await svc.pickFromGallery(limit: 9), isEmpty);
+    expect(await svc.pickFromCamera(), isNull);
     expect(backend.calls, isEmpty);
   });
+
+  test(
+    'the gallery gives several photos, each compressed, within the limit',
+    () async {
+      final backend = _FakeBackend()
+        ..many = ['/tmp/a.jpg', '/tmp/b.jpg', '/tmp/c.jpg'];
+      final svc = ImagePickerService(backend);
+      final picked = await svc.pickFromGallery(limit: 2);
+      expect(picked, hasLength(2));
+      expect(backend.calls, hasLength(2));
+    },
+  );
 
   test('denied camera permission propagates as a typed exception', () async {
     final backend = _FakeBackend()..denied = true;

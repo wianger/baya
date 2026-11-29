@@ -163,8 +163,7 @@ class _InputBarState extends State<InputBar>
       return;
     }
     final text = message.text;
-    final image = message.image;
-    if (image != null) widget.attachment?.restore(image);
+    widget.attachment?.restore(message.images);
     _controller.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -430,7 +429,10 @@ class _InputBarState extends State<InputBar>
     final hasContent = !_empty || hasImage;
     final attachEnabled =
         // Files and photos join a queued follow-up as well.
-        widget.onOpenAttach != null && canInteract && !showStrip && !hasImage;
+        widget.onOpenAttach != null &&
+        canInteract &&
+        !showStrip &&
+        (widget.attachment?.canAddImage ?? true);
 
     // Keep the model/thinking entry point reachable for the whole session.
     // A stale or slow working signal must not make the available catalogue
@@ -647,8 +649,8 @@ class _InputBarState extends State<InputBar>
                       },
                     ),
                   if (hasImage)
-                    _AttachmentPreview(
-                      image: attachState.image,
+                    _AttachmentPreviews(
+                      images: attachState.images,
                       onRemove: widget.attachment!.removeImage,
                     ),
                   fieldRow,
@@ -749,58 +751,86 @@ class _AttachButton extends StatelessWidget {
   }
 }
 
-/// The composer image preview: a rounded thumbnail with an "X" to
-/// discard before sending (decision #4).
-class _AttachmentPreview extends StatelessWidget {
-  const _AttachmentPreview({required this.image, required this.onRemove});
+/// The composer's photos: a row of thumbnails, each with an "X" to drop
+/// it before sending.
+class _AttachmentPreviews extends StatelessWidget {
+  const _AttachmentPreviews({required this.images, required this.onRemove});
 
+  final List<PickedImage> images;
+  final ValueChanged<int> onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      key: const Key('attach-preview'),
+      height: 94,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.only(left: 4, top: 6, bottom: 10),
+        itemCount: images.length,
+        itemBuilder: (context, i) => _AttachmentPreview(
+          // By the bytes: removing one keeps the others' thumbnails.
+          key: ObjectKey(images[i]),
+          index: i,
+          image: images[i],
+          onRemove: () => onRemove(i),
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachmentPreview extends StatelessWidget {
+  const _AttachmentPreview({
+    super.key,
+    required this.index,
+    required this.image,
+    required this.onRemove,
+  });
+
+  final int index;
   final PickedImage image;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      key: const Key('attach-preview'),
-      padding: const EdgeInsets.only(left: 4, bottom: 10),
-      child: SizedBox(
-        width: 84,
-        height: 84,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: Image.memory(
-                image.bytes,
-                width: 72,
-                height: 72,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-              ),
+    return SizedBox(
+      width: 84,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: Image.memory(
+              image.bytes,
+              width: 72,
+              height: 72,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
             ),
-            Positioned(
-              top: -4,
-              right: 8,
-              child: GestureDetector(
-                key: const Key('attach-remove'),
-                onTap: onRemove,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.75),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: context.colors.border),
-                  ),
-                  padding: const EdgeInsets.all(3),
-                  child: Icon(
-                    LucideIcons.x,
-                    size: 14,
-                    color: context.colors.text,
-                  ),
+          ),
+          Positioned(
+            top: -4,
+            right: 8,
+            child: GestureDetector(
+              key: Key('attach-remove-$index'),
+              onTap: onRemove,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.75),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: context.colors.border),
+                ),
+                padding: const EdgeInsets.all(3),
+                child: Icon(
+                  LucideIcons.x,
+                  size: 14,
+                  color: context.colors.text,
                 ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

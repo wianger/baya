@@ -15,9 +15,9 @@ abstract class IImagePickerService {
   /// [ImagePermissionDeniedException] when camera permission is denied (#10).
   Future<PickedImage?> pickFromCamera();
 
-  /// Pick from the gallery (system PHPicker / Photo Picker — no permission).
-  /// Returns null if the user cancelled.
-  Future<PickedImage?> pickFromGallery();
+  /// Pick up to [limit] photos from the gallery (system PHPicker / Photo
+  /// Picker — no permission). Empty if the user cancelled.
+  Future<List<PickedImage>> pickFromGallery({required int limit});
 }
 
 /// A picked + compressed image ready for preview and sending. Bytes are raw
@@ -61,13 +61,18 @@ class ImagePickerService implements IImagePickerService {
       _pickAndCompress(ImageSourceKind.camera);
 
   @override
-  Future<PickedImage?> pickFromGallery() =>
-      _pickAndCompress(ImageSourceKind.gallery);
+  Future<List<PickedImage>> pickFromGallery({required int limit}) async {
+    final paths = await _backend.pickMany(limit);
+    return [for (final path in paths.take(limit)) await _compressed(path)];
+  }
 
   Future<PickedImage?> _pickAndCompress(ImageSourceKind source) async {
     final path = await _backend.pick(source);
     if (path == null) return null; // user cancelled
+    return _compressed(path);
+  }
 
+  Future<PickedImage> _compressed(String path) async {
     var side = _maxSide;
     var quality = _quality;
     var bytes = await _backend.compress(path, maxSide: side, quality: quality);
@@ -97,6 +102,10 @@ abstract class ImagePickerBackend {
   /// Pick a file; returns its path, or null if cancelled. Throws
   /// [ImagePermissionDeniedException] on a denied camera permission.
   Future<String?> pick(ImageSourceKind source);
+
+  /// Pick up to [limit] photos from the gallery; their paths, empty if
+  /// cancelled.
+  Future<List<String>> pickMany(int limit);
 
   /// Compress [path] to JPEG bounded by [maxSide]px at [quality].
   Future<Uint8List> compress(
@@ -129,6 +138,15 @@ class PlatformImagePickerBackend implements ImagePickerBackend {
       }
       rethrow;
     }
+  }
+
+  @override
+  Future<List<String>> pickMany(int limit) async {
+    // The system picker takes a limit only above one.
+    final files = limit > 1
+        ? await _picker.pickMultiImage(limit: limit)
+        : [?await _picker.pickImage(source: ImageSource.gallery)];
+    return [for (final file in files) file.path];
   }
 
   @override

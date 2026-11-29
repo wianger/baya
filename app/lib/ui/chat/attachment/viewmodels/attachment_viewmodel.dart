@@ -21,56 +21,93 @@ class AttachmentViewModel extends ViewModel<AttachmentState> {
 
   bool get hasImage => state is AttachmentAttached;
 
+  /// At most this many photos go with one message.
+  static const maxImages = 9;
+
+  List<PickedImage> get _attached => switch (state) {
+    AttachmentAttached(:final images) => images,
+    _ => const [],
+  };
+
+  /// Whether another photo can be added.
+  bool get canAddImage => _attached.length < maxImages;
+
   // ---------------------------------------------------------------------------
-  // Picking
+  // Picking: each pick adds to what is attached.
   // ---------------------------------------------------------------------------
 
-  Future<void> pickFromCamera() => _pick(_picker.pickFromCamera);
-  Future<void> pickFromGallery() => _pick(_picker.pickFromGallery);
+  Future<void> pickFromCamera() => _pick(() async {
+    final one = await _picker.pickFromCamera();
+    return [?one];
+  });
 
-  Future<void> _pick(Future<PickedImage?> Function() pick) async {
-    if (state is AttachmentPicking) return;
+  Future<void> pickFromGallery() {
+    // Room left now: once picking, nothing reads as attached.
+    final room = maxImages - _attached.length;
+    return _pick(() => _picker.pickFromGallery(limit: room));
+  }
+
+  Future<void> _pick(Future<List<PickedImage>> Function() pick) async {
+    if (state is AttachmentPicking || !canAddImage) return;
     final vision = state.visionSupported;
+    final before = _attached;
     emit(AttachmentPicking(visionSupported: vision));
+    void settle(List<PickedImage> images) => emit(
+      images.isEmpty
+          ? AttachmentEmpty(visionSupported: vision)
+          : AttachmentAttached(images: images, visionSupported: vision),
+    );
     try {
-      final img = await pick();
-      if (img == null) {
-        emit(AttachmentEmpty(visionSupported: vision)); // cancelled
-        return;
-      }
-      emit(AttachmentAttached(image: img, visionSupported: vision));
+      final picked = await pick();
+      settle([...before, ...picked].take(maxImages).toList());
     } on ImagePermissionDeniedException {
-      emit(AttachmentEmpty(visionSupported: vision));
+      settle(before);
       if (!_hints.isClosed) _hints.add(AttachHint.cameraPermissionDenied);
     } catch (_) {
-      emit(AttachmentEmpty(visionSupported: vision));
+      settle(before);
       if (!_hints.isClosed) _hints.add(AttachHint.pickFailed);
     }
   }
 
-  /// Attach an image sent before, to send it again.
-  void restore(MessageImage image) {
+  /// Attach photos sent before, to send them again.
+  void restore(List<MessageImage> images) {
+    if (images.isEmpty) return;
     emit(
       AttachmentAttached(
-        image: PickedImage(bytes: base64Decode(image.data), mime: image.mime),
+        images: [
+          for (final image in images)
+            PickedImage(bytes: base64Decode(image.data), mime: image.mime),
+        ],
         visionSupported: state.visionSupported,
       ),
     );
   }
 
-  /// Discard the attached image (the "X" on the preview, #4).
-  void removeImage() {
-    if (state is! AttachmentAttached) return;
-    emit(AttachmentEmpty(visionSupported: state.visionSupported));
+  /// Discard the photo at [index] (the "X" on its preview).
+  void removeImage(int index) {
+    final images = [..._attached];
+    if (index < 0 || index >= images.length) return;
+    images.removeAt(index);
+    emit(
+      images.isEmpty
+          ? AttachmentEmpty(visionSupported: state.visionSupported)
+          : AttachmentAttached(
+              images: images,
+              visionSupported: state.visionSupported,
+            ),
+    );
   }
 
-  /// Hand the attached image to the send path as a base64 [MessageImage] and
-  /// reset to empty. Returns null when nothing is attached.
-  MessageImage? takeImageForSend() {
-    final s = state;
-    if (s is! AttachmentAttached) return null;
-    emit(AttachmentEmpty(visionSupported: s.visionSupported));
-    return MessageImage(data: base64Encode(s.image.bytes), mime: s.image.mime);
+  /// Hand the attached photos to the send path as base64 [MessageImage]s
+  /// and reset to empty.
+  List<MessageImage> takeImagesForSend() {
+    final images = _attached;
+    if (images.isEmpty) return const [];
+    emit(AttachmentEmpty(visionSupported: state.visionSupported));
+    return [
+      for (final image in images)
+        MessageImage(data: base64Encode(image.bytes), mime: image.mime),
+    ];
   }
 
   /// Whether the agent accepts images; null while unknown (don't gate).
@@ -81,8 +118,8 @@ class AttachmentViewModel extends ViewModel<AttachmentState> {
     emit(switch (state) {
       AttachmentEmpty() => AttachmentEmpty(visionSupported: vision),
       AttachmentPicking() => AttachmentPicking(visionSupported: vision),
-      AttachmentAttached(:final image) => AttachmentAttached(
-        image: image,
+      AttachmentAttached(:final images) => AttachmentAttached(
+        images: images,
         visionSupported: vision,
       ),
     });

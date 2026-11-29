@@ -387,6 +387,14 @@ void main() {
       }).shownOnComputer,
       isTrue,
     );
+    // The phone's own shell in a window's space is still the phone's.
+    expect(
+      HerdrTerminal.fromJson({
+        ..._t('t4'),
+        'labels': {'herdr.space': 's1', 'baya.from': 'phone'},
+      }).shownOnComputer,
+      isFalse,
+    );
   });
 
   testWidgets(

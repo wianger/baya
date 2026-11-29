@@ -236,7 +236,9 @@ class Transcript {
     if (last is UserMsg && messageId != null && last.id == messageId) {
       _rows[_rows.length - 1] = last.copyWith(
         text: last.text + text,
-        image: image,
+        images: image == null || last.images.contains(image)
+            ? null
+            : [...last.images, image],
       );
       return;
     }
@@ -263,7 +265,9 @@ class Transcript {
       UserMsg(
         id: id,
         text: text,
-        image: image ?? (text.isEmpty ? sent?.image : null),
+        // Its photos as sent here, when the echo leaves them out (a pane
+        // agent's record names their files) or brings them after the words.
+        images: image != null ? [image] : (sent?.images ?? const []),
       ),
     );
   }

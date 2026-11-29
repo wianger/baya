@@ -325,7 +325,7 @@ class _GhosttyPainter extends CustomPainter {
   static final _rowPictures = Expando<(double, List<ui.Picture?>)>();
 
   /// Laid-out glyphs by text and style.
-  static final _glyphs = <(String, int, bool, bool), ui.Paragraph>{};
+  static final _glyphs = <(String, int, bool, bool, double), ui.Paragraph>{};
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -408,7 +408,9 @@ class _GhosttyPainter extends CustomPainter {
   }
 
   ui.Paragraph _glyph(String text, int color, bool bold, bool italic) {
-    final key = (text, color, bold, italic);
+    // Shared by every terminal: its size is part of what it is, or a glyph
+    // laid out at another page's (or a pinch's) size is drawn here.
+    final key = (text, color, bold, italic, metrics.style.fontSize ?? 0);
     final hit = _glyphs.remove(key);
     if (hit != null) return _glyphs[key] = hit;
     final s = metrics.style;

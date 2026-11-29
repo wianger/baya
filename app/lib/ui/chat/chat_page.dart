@@ -374,8 +374,8 @@ class ChatPage extends StatelessWidget {
             }
           : null,
       onSend: (text) {
-        final image = context.read<AttachmentViewModel>().takeImageForSend();
-        unawaited(session.prompt(text, image: image));
+        final images = context.read<AttachmentViewModel>().takeImagesForSend();
+        unawaited(session.prompt(text, images: images));
         // A command (`/usage`, `/status`) answers in the agent's TUI, not
         // its record: the terminal opens to show it.
         if (text.trimLeft().startsWith('/') &&
