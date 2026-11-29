@@ -9,13 +9,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  # Build provenance: `gh attestation verify <file> --repo wianger/baya`.
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: read
+      # Build provenance: `gh attestation verify <file> --repo wianger/baya`.
+      id-token: write
+      attestations: write
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -34,16 +37,26 @@ jobs:
       run:
         working-directory: host
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
         with:
           package_json_file: host/package.json
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 26
           cache: pnpm
           cache-dependency-path: host/pnpm-lock.yaml
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/host-v')
+        shell: bash
+        run: |
+          expected="${GITHUB_REF_NAME#host-v}"
+          actual="$(node -p 'require("./package.json").version')"
+          test "$expected" = "$actual" || { echo "Tag $expected, package.json $actual"; exit 1; }
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify host checks before shipping
+        if: matrix.os == 'ubuntu-latest'
+        run: pnpm lint && pnpm typecheck && pnpm test
       - run: pnpm build:binary
 
       # Signing runs once the certificates are repository secrets; without
@@ -57,9 +70,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          echo "$APPLE_CERTIFICATE" | base64 --decode > cert.p12
+          cert="$RUNNER_TEMP/cert.p12"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$cert"
           security create-keychain -p ci build.keychain
-          security import cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security import "$cert" -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
           security list-keychains -s build.keychain
           security unlock-keychain -p ci build.keychain
@@ -77,17 +91,23 @@ jobs:
         env:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $cert = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
-          & $signtool sign /f cert.pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 `
+          & $signtool sign /f $cert /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 `
             /tr http://timestamp.digicert.com /td sha256 (Get-ChildItem build\bin\baya-*).FullName
+      - name: Clean up signing certificates
+        if: always() && (runner.os == 'macOS' || runner.os == 'Windows')
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/cert.pfx"
 
       - run: ./build/bin/baya-* --version
         shell: bash
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d929409be # v2
         with:
           subject-path: host/build/bin/*
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: baya-${{ matrix.os }}
           path: host/build/bin/*
@@ -95,9 +115,12 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/host-v')
     needs: build
+    permissions:
+      contents: write
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: bin
           merge-multiple: true
@@ -108,5 +131,5 @@ jobs:
           cd bin
           sha256sum baya-* > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" baya-* SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --title "Baya host ${GITHUB_REF_NAME#host-v}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Baya host ${GITHUB_REF_NAME#host-v}" \
             --notes "Single-file Baya host. Download the one for your computer, make it executable, and run \`baya\`; \`baya update\` keeps it current. Check a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
