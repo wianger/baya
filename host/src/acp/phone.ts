@@ -342,6 +342,14 @@ export class PhoneConnection implements HubPhone {
           ...(size ?? {}),
         });
       }
+      case "_baya/question_answer": {
+        const answer = params["answer"];
+        this.hub.answer(
+          stringParam(params, "id"),
+          answer && typeof answer === "object" ? (answer as Json) : {},
+        );
+        return {};
+      }
       case "_baya/session_to_window": {
         const moved = await this.hub.moveToWindow(stringParam(params, "sessionId"));
         return { sessionId: moved.id };

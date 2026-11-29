@@ -202,6 +202,14 @@ export class PaneSession {
     return this.pane.paneId;
   }
 
+  /** What its agent asks through its hook, shown on phones; null when nothing. */
+  private question: Json | null = null;
+
+  setQuestion(question: Json | null): void {
+    this.question = question;
+    this.onChange(this);
+  }
+
   /** Its agent's size on the computer, for a shell opened beside it. */
   size(): Promise<{ cols: number; rows: number } | null> {
     return this.app.size(this.pane.paneId).catch(() => null);
@@ -274,6 +282,7 @@ export class PaneSession {
             status: this.pane.status,
             workspace: this.pane.workspace,
           },
+          ...(this.question ? { question: this.question } : {}),
         },
       },
     };
@@ -363,6 +372,7 @@ export class PaneSession {
             status: this.pane.status,
             workspace: this.pane.workspace,
           },
+          ...(this.question ? { question: this.question } : {}),
           // Photos go in as files the agent opens.
           promptCapabilities: { image: true },
           canFork: false,

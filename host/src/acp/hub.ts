@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { type AgentDefinition, defaultAgentId, loadConfig } from "../config.ts";
 import { resumeArgs, sessionForPane, setSessionForPane } from "../herdr/aliases.ts";
@@ -59,6 +60,8 @@ export class SessionHub {
    */
   private readonly closing = new Map<string, number>();
   private readonly phones = new Set<HubPhone>();
+  /** Questions agents' hooks wait on, by id: how each is settled. */
+  private readonly asks = new Map<string, (answer: Json | null) => void>();
   private peers: PeerRecord[] = [];
 
   /** Follows herdr's panes (the host does; tests don't). */
@@ -520,6 +523,50 @@ export class SessionHub {
     return keys;
   }
 
+  /**
+   * An agent's question (its hook's: a permission, AskUserQuestion), shown
+   * on phones in its session's chat. The answer, or null when no phone is
+   * here to ask, none answered in time (its TUI then asks), or the hook
+   * went away.
+   */
+  ask(params: Json, gone?: AbortSignal): Promise<Json | null> {
+    const conversation = typeof params["session_id"] === "string" ? params["session_id"] : "";
+    const session = [...this.panes.values()].find((s) => s.agentSessionId === conversation);
+    if (!session || this.connectedPhones === 0) return Promise.resolve(null);
+    const id = randomUUID();
+    return new Promise((resolve) => {
+      const settle = (answer: Json | null) => {
+        clearTimeout(timer);
+        gone?.removeEventListener("abort", withdraw);
+        this.asks.delete(id);
+        session.setQuestion(null);
+        resolve(answer);
+      };
+      const withdraw = () => settle(null);
+      const timer = setTimeout(withdraw, ASK_WAIT_MS);
+      timer.unref?.();
+      gone?.addEventListener("abort", withdraw, { once: true });
+      this.asks.set(id, settle);
+      session.setQuestion({
+        id,
+        event: String(params["event"] ?? ""),
+        tool: String(params["tool_name"] ?? ""),
+        input: (params["tool_input"] ?? {}) as Json,
+        // It can be allowed for good, as its TUI offers.
+        always: Array.isArray(params["permission_suggestions"])
+          ? params["permission_suggestions"].length > 0
+          : false,
+      });
+    });
+  }
+
+  /** A phone's answer to question [id]. */
+  answer(id: string, answer: Json): void {
+    const settle = this.asks.get(id);
+    if (!settle) throw RpcError.invalidParams("That question was already answered.");
+    settle(answer);
+  }
+
   get connectedPhones(): number {
     return this.connectedKeys().size;
   }
@@ -545,6 +592,9 @@ export class SessionHub {
     }
   }
 }
+
+/** How long a hook's question waits for a phone before its TUI asks. */
+const ASK_WAIT_MS = 120_000;
 
 /** Baya's agent ids → the kinds herdr starts and recognizes. */
 const HERDR_KINDS: Record<string, string> = {

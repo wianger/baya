@@ -652,6 +652,84 @@ class HostIntro {
   }
 }
 
+/// What a session's agent asks through its hook (Claude Code's), answered
+/// on the phone: leave for a tool, or its AskUserQuestion questions.
+class AgentQuestion {
+  const AgentQuestion({
+    required this.id,
+    required this.event,
+    required this.tool,
+    required this.input,
+    this.always = false,
+  });
+
+  final String id;
+
+  /// `PermissionRequest`, or `PreToolUse` for AskUserQuestion.
+  final String event;
+  final String tool;
+  final Json input;
+
+  /// It can be allowed for good, as its TUI offers.
+  final bool always;
+
+  bool get isPermission => event == 'PermissionRequest';
+
+  /// AskUserQuestion's questions: each its text, header, options and
+  /// whether several may be picked.
+  List<AskedQuestion> get questions => [
+    for (final q in _maps(input['questions']))
+      AskedQuestion(
+        question: _string(q['question']) ?? '',
+        header: _string(q['header']) ?? '',
+        multiSelect: q['multiSelect'] == true,
+        options: [
+          for (final o in _maps(q['options']))
+            (
+              label: _string(o['label']) ?? '',
+              description: _string(o['description']) ?? '',
+            ),
+        ],
+      ),
+  ];
+
+  static AgentQuestion? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final json = raw.cast<String, dynamic>();
+    final id = _string(json['id']);
+    if (id == null) return null;
+    return AgentQuestion(
+      id: id,
+      event: _string(json['event']) ?? '',
+      tool: _string(json['tool']) ?? '',
+      input: _map(json['input']),
+      always: json['always'] == true,
+    );
+  }
+
+  Json toJson() => {
+    'id': id,
+    'event': event,
+    'tool': tool,
+    'input': input,
+    'always': always,
+  };
+}
+
+class AskedQuestion {
+  const AskedQuestion({
+    required this.question,
+    required this.header,
+    required this.multiSelect,
+    required this.options,
+  });
+
+  final String question;
+  final String header;
+  final bool multiSelect;
+  final List<({String label, String description})> options;
+}
+
 /// One session on a computer (ACP `SessionInfo` with Baya's meta).
 class SessionSummary {
   final String sessionId;
@@ -680,8 +758,11 @@ class SessionSummary {
   /// The agent runs in a herdr pane: one process, its own TUI.
   bool get inPane => paneStatus != null;
 
-  /// The agent waits for an answer in its TUI (an approval, a question).
-  bool get waitingForAnswer => paneStatus == 'blocked';
+  /// What its agent asks the phone through its hook, while it waits.
+  final AgentQuestion? question;
+
+  /// The agent waits for an answer: in its TUI, or here through its hook.
+  bool get waitingForAnswer => paneStatus == 'blocked' || question != null;
 
   const SessionSummary({
     required this.sessionId,
@@ -695,6 +776,7 @@ class SessionSummary {
     this.error,
     this.paneStatus,
     this.paneWorkspace,
+    this.question,
   });
 
   factory SessionSummary.fromJson(Json json) {
@@ -720,6 +802,7 @@ class SessionSummary {
           workspace,
         _ => null,
       },
+      question: AgentQuestion.fromJson(baya['question']),
     );
   }
 
@@ -737,6 +820,7 @@ class SessionSummary {
         if (error != null) 'error': error,
         if (paneStatus != null)
           'herdr': {'status': paneStatus, 'workspace': ?paneWorkspace},
+        if (question != null) 'question': question!.toJson(),
       },
     },
   };
@@ -754,6 +838,7 @@ class SessionSummary {
         error: error,
         paneStatus: paneStatus,
         paneWorkspace: paneWorkspace,
+        question: question,
       );
 
   @override
@@ -767,6 +852,7 @@ class SessionSummary {
       other.agentName == agentName &&
       other.paneStatus == paneStatus &&
       other.paneWorkspace == paneWorkspace &&
+      other.question?.id == question?.id &&
       other.working == working &&
       other.running == running &&
       other.error == error;
@@ -781,6 +867,7 @@ class SessionSummary {
     agentName,
     paneStatus,
     paneWorkspace,
+    question?.id,
     working,
     running,
     error,

@@ -42,6 +42,7 @@ import {
 import { controlCall, readControlInfo } from "./control/client.ts";
 import type { HostStatus, SessionStatus } from "./control/protocol.ts";
 import { ControlServer } from "./control/server.ts";
+import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/claude_hooks.ts";
 import { buildQRUri, displayQR } from "./pairing/qr.ts";
 import { getOrCreateEd25519Keypair, listPeers, removePeers } from "./pairing/storage.ts";
 import { issuePendingPairToken, type PendingPairToken } from "./pairing/token_store.ts";
@@ -289,9 +290,42 @@ function logTo(path: string): void {
   process.stderr.write = write as typeof process.stderr.write;
 }
 
+/**
+ * `baya hook claude`: Claude Code's hook. Reads its event, asks this
+ * computer's Baya, and prints the phone's answer as Claude Code takes it;
+ * prints nothing (its TUI asks) on anything else, and always exits 0.
+ */
+async function hook(args: ParsedArgs): Promise<void> {
+  try {
+    if (args.positionals[0] !== "claude") return;
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    const input = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+    const question = hookQuestion(input);
+    if (!question) return;
+    const { answer } = await controlCall<{ answer: Record<string, unknown> | null }>(
+      "ask",
+      question,
+      145_000,
+    );
+    const output = hookOutput(input, answer);
+    if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch {
+    // Baya not running, or no answer: Claude Code asks in its TUI.
+  }
+}
+
 async function runForeground(): Promise<void> {
   if (await hostStatus()) throw new Error("Baya is already running. See `baya status`.");
   const hub = new SessionHub({ panes: true });
+  // Claude Code's questions reach the phone through its hooks.
+  try {
+    if (installClaudeHooks()) {
+      process.stdout.write("[baya] Claude Code hooks installed: its questions reach the phone.\n");
+    }
+  } catch {
+    // Its settings unwritable: its TUI asks, as before.
+  }
   let control: ControlServer | null = null;
   let stopping = false;
   const shutdown = async (): Promise<void> => {
@@ -755,6 +789,8 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (packaged) cleanUpAfterUpdate(process.execPath);
   switch (args.command) {
+    case "hook":
+      return hook(args);
     case "up":
       return up(args);
     case "serve": {
