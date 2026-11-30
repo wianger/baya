@@ -1103,6 +1103,23 @@
   "@hostOfflineNotice": {
     "placeholders": {"host": {"type": "String"}}
   },
+  "usageLimitsTitle": "Usage limits",
+  "quotaWindowHours": "{hours}-hour limit",
+  "@quotaWindowHours": {
+    "placeholders": {"hours": {"type": "int"}}
+  },
+  "quotaWindowDays": "{days}-day limit",
+  "@quotaWindowDays": {
+    "placeholders": {"days": {"type": "int"}}
+  },
+  "quotaLeft": "{pct}% left",
+  "@quotaLeft": {
+    "placeholders": {"pct": {"type": "int"}}
+  },
+  "quotaResets": "Resets {time}",
+  "@quotaResets": {
+    "placeholders": {"time": {"type": "String"}}
+  },
   "tokenAndCostTitle": "Tokens & estimated cost",
   "highContextSessions": "{count} ≥80% context",
   "@highContextSessions": {
