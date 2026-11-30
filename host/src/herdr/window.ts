@@ -82,6 +82,22 @@ function parseWhere(where: string | undefined): { workspace?: string; tab?: stri
 }
 
 /**
+ * Each space's id by its name: from Herdr App's own list where this
+ * computer can read it, else from terminals that carry both a space and a
+ * `where` naming it.
+ */
+export function namedSpaces(terminals: Json[], spaces: SpaceInfo[]): Map<string, string> {
+  const named = new Map<string, string>();
+  for (const terminal of terminals) {
+    const labels = (terminal["labels"] as Record<string, string> | undefined) ?? {};
+    const name = parseWhere(labels["where"]).workspace?.toLowerCase();
+    if (name && labels[SPACE] && !named.has(name)) named.set(name, labels[SPACE]);
+  }
+  for (const space of spaces) if (space.name) named.set(space.name.toLowerCase(), space.id);
+  return named;
+}
+
+/**
  * Infers a coding agent name from a live terminal's foreground process when
  * `status.app` has not been reported yet (e.g. an agent just launched inside
  * a plain shell tab in Herdr App).
@@ -129,6 +145,7 @@ export class HerdrWindow implements PaneHost {
     const listed = await this.core.call("terminal.list", {});
     const terminals = (listed["terminals"] as Json[] | undefined) ?? [];
     const spaces = await this.spaceList();
+    const spaceNamed = namedSpaces(terminals, spaces);
     return terminals.flatMap((terminal) => {
       const labels = (terminal["labels"] as Record<string, string> | undefined) ?? {};
       const foreground = terminal["foreground"] as Json | undefined;
@@ -143,11 +160,13 @@ export class HerdrWindow implements PaneHost {
       if (!resolvedAgent || terminal["state"] !== "live") return [];
       const cwd = String(foreground?.["cwd"] ?? terminal["cwd"] ?? "");
       const parsedWhere = parseWhere(labels["where"]);
+      // A newer Herdr App tab names only its space (`where`): the space of
+      // that name, so its terminals sit with the others there.
+      const named = parsedWhere.workspace?.toLowerCase();
       const space =
         labels[SPACE] ||
-        (parsedWhere.workspace
-          ? `where-${createHash("sha256").update(parsedWhere.workspace.toLowerCase()).digest("hex").slice(0, 12)}`
-          : "");
+        (named ? spaceNamed.get(named) : undefined) ||
+        (named ? `where-${createHash("sha256").update(named).digest("hex").slice(0, 12)}` : "");
       if (!space) return [];
       const state = String(status?.["state"] ?? "unknown");
       const session = labels[AGENT_SESSION];

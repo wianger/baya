@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { herdrApp } from "./app.ts";
 import { FRAME, type HerdrCore, HerdrError, herdr } from "./core.ts";
 import { mirrorFor } from "./mirrors.ts";
+import { namedSpaces } from "./window.ts";
 
 type Json = Record<string, unknown>;
 
@@ -133,6 +134,22 @@ function sizeFrame(cols: number, rows: number): Buffer {
   return payload;
 }
 
+/**
+ * Terminals with their Herdr App space: a newer Herdr App tab names its
+ * space only in `where`, so it gets the space of that name (see
+ * [namedSpaces]) and the phone lists it with the others there.
+ */
+export function withSpaces(terminals: Json[]): Json[] {
+  const named = namedSpaces(terminals, []);
+  return terminals.map((terminal) => {
+    const labels = (terminal["labels"] as Record<string, string> | undefined) ?? {};
+    if (labels["herdr.space"]) return terminal;
+    const where = labels["where"]?.split("/")[0]?.trim().toLowerCase();
+    const space = where ? named.get(where) : undefined;
+    return space ? { ...terminal, labels: { ...labels, "herdr.space": space } } : terminal;
+  });
+}
+
 export class PhoneTerminals {
   private readonly phone: TerminalPhone;
   private readonly core: HerdrCore;
@@ -148,7 +165,7 @@ export class PhoneTerminals {
     if (!(await this.core.available())) return { available: false, terminals: [] };
     watch.add(this.phone);
     const result = await this.core.call("terminal.list", {});
-    return { available: true, terminals: result["terminals"] ?? [] };
+    return { available: true, terminals: withSpaces((result["terminals"] as Json[]) ?? []) };
   }
 
   /** A new terminal: the computer's shell, or [argv] or a [line] (an agent, a server). */

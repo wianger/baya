@@ -159,38 +159,6 @@ class _AttachmentPreview extends StatelessWidget {
   }
 }
 
-class _TranscribingStrip extends StatelessWidget {
-  const _TranscribingStrip();
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    return Row(
-      key: const Key('transcribing-strip'),
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        SizedBox(
-          width: 13,
-          height: 13,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            color: colors.accent,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Text(
-          context.l10n.transcribing,
-          style: TextStyle(
-            fontFamily: kMonoFamily,
-            fontSize: BayaType.caption,
-            color: colors.muted2,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 class _QuickActionsButton extends StatefulWidget {
   const _QuickActionsButton({
     required this.show,
