@@ -104,7 +104,7 @@ jobs:
 
       - run: ./build/bin/baya-* --version
         shell: bash
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d929409be # v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: host/build/bin/*
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
