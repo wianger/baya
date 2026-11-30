@@ -85,6 +85,9 @@ export class SessionHub {
   private coreEventsChannel: number | null = null;
   private coreEventsRetry: NodeJS.Timeout | undefined;
   private stopped = false;
+  /** Single-flight lock preventing concurrent `watchPanes` re-entrancy. */
+  private watchingPanes = false;
+  private paneRefreshQueued = false;
 
   constructor(options: { panes?: boolean } = {}) {
     this.followPanes = options.panes ?? false;
@@ -149,6 +152,12 @@ export class SessionHub {
    * 10 s while it isn't running).
    */
   private async watchPanes(first = false): Promise<void> {
+    if (this.stopped) return;
+    if (this.watchingPanes) {
+      this.paneRefreshQueued = true;
+      return;
+    }
+    this.watchingPanes = true;
     let running = true;
     try {
       if (first) await herdrApp.prepare().catch(() => {});
@@ -204,15 +213,24 @@ export class SessionHub {
       }
     } catch {
       running = false;
+    } finally {
+      this.watchingPanes = false;
     }
+    if (this.stopped) return;
+    const delayMs = this.paneRefreshQueued ? 250 : running ? 2_000 : 10_000;
+    this.paneRefreshQueued = false;
     clearTimeout(this.paneTimer);
-    this.paneTimer = setTimeout(() => void this.watchPanes(), running ? 2_000 : 10_000);
+    this.paneTimer = setTimeout(() => void this.watchPanes(), delayMs);
     this.paneTimer.unref();
   }
 
   /** Expedites the next pane poll (e.g. right after answering a blocked TUI). */
   refreshPanesSoon(delayMs = 250): void {
-    if (!this.followPanes) return;
+    if (!this.followPanes || this.stopped) return;
+    if (this.watchingPanes) {
+      this.paneRefreshQueued = true;
+      return;
+    }
     clearTimeout(this.paneTimer);
     this.paneTimer = setTimeout(() => void this.watchPanes(), delayMs);
     this.paneTimer.unref();
