@@ -241,7 +241,7 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Loads the next older page of messages from the host and prepends them.
-  Future<void> loadOlderHistory({int limit = 400}) async {
+  Future<void> loadOlderHistory({int limit = 1200}) async {
     if (_disposed ||
         _loadingOlderHistory ||
         !_hasOlderHistory ||
@@ -258,13 +258,16 @@ class SessionController extends ChangeNotifier {
       });
       if (_disposed) return;
       final rawList = result['updates'];
-      final older = <SessionUpdate>[
+      final olderRaw = <Json>[
         if (rawList is List)
           for (final item in rawList)
-            if (item is Map)
-              SessionUpdate.fromJson(item.cast<String, dynamic>()),
+            if (item is Map) item.cast<String, dynamic>(),
       ];
+      final older = [for (final item in olderRaw) SessionUpdate.fromJson(item)];
       _transcript.prependUpdates(older);
+      if (olderRaw.isNotEmpty) {
+        _rawUpdates.insertAll(0, olderRaw);
+      }
       _earliestIndex = (result['earliestIndex'] as num?)?.toInt() ?? 0;
       _hasOlderHistory = result['hasMore'] == true && _earliestIndex > 0;
     } catch (_) {
@@ -284,6 +287,11 @@ class SessionController extends ChangeNotifier {
     _transcript = kept.transcript;
     _epoch = kept.epoch;
     _seq = kept.seq;
+    _earliestIndex = kept.earliestIndex;
+    _hasOlderHistory = kept.hasOlderHistory;
+    _rawUpdates
+      ..clear()
+      ..addAll(kept.rawUpdates);
     _setup = kept.setup;
     _config = kept.config;
     _modes = kept.modes;
@@ -301,6 +309,9 @@ class SessionController extends ChangeNotifier {
       transcript: _transcript,
       epoch: epoch,
       seq: _seq,
+      earliestIndex: _earliestIndex,
+      hasOlderHistory: _hasOlderHistory,
+      rawUpdates: List<Json>.of(_rawUpdates),
       setup: _setup,
       config: _config,
       modes: _modes,
@@ -750,6 +761,9 @@ class _Kept {
     required this.transcript,
     required this.epoch,
     required this.seq,
+    required this.earliestIndex,
+    required this.hasOlderHistory,
+    required this.rawUpdates,
     required this.setup,
     required this.config,
     required this.modes,
@@ -760,6 +774,9 @@ class _Kept {
   final Transcript transcript;
   final String epoch;
   final int seq;
+  final int earliestIndex;
+  final bool hasOlderHistory;
+  final List<Json> rawUpdates;
   final SessionSetup setup;
   final List<ConfigOption> config;
   final SessionModes? modes;

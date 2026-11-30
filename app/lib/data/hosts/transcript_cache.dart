@@ -85,13 +85,16 @@ class TranscriptCache {
     final dir = await _dir();
     if (dir == null) return;
     try {
-      final trimmed = snapshot.updates.length > _maxUpdates
-          ? snapshot.updates.sublist(snapshot.updates.length - _maxUpdates)
+      final dropped = snapshot.updates.length > _maxUpdates
+          ? snapshot.updates.length - _maxUpdates
+          : 0;
+      final trimmed = dropped > 0
+          ? snapshot.updates.sublist(dropped)
           : snapshot.updates;
       final payload = jsonEncode({
         'epoch': snapshot.epoch,
         'seq': snapshot.seq,
-        'earliestIndex': snapshot.earliestIndex,
+        'earliestIndex': snapshot.earliestIndex + dropped,
         'updates': trimmed,
       });
       final target = File('${dir.path}/${_fileName(hostKey, sessionId)}');

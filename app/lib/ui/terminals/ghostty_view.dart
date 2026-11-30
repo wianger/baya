@@ -173,11 +173,13 @@ final _plainUrlPattern = RegExp(r'https?://[^\s<>\[\]()"`\x27]+');
 class GhosttyController extends ChangeNotifier {
   GhosttyController({
     required this.onOutput,
-    int scrollback = 20000,
+    int? scrollback,
     this.onClipboardCopy,
   }) {
     installKittyPngDecoder();
+    // Retain full session history without byte/line pruning on long agent runs.
     terminal.scrollbackMaxLines = scrollback;
+    terminal.scrollbackMaxBytes = 64 * 1024 * 1024;
     terminal.kittyImageStorageLimit = 32 * 1024 * 1024;
     terminal.onWritePty = (data) =>
         onOutput(utf8.decode(data, allowMalformed: true));

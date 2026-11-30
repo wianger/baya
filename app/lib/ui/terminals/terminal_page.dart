@@ -431,6 +431,15 @@ class _TerminalPageState extends State<TerminalPage>
         await stream.close();
         return;
       }
+      final ic = info.cols;
+      final ir = info.rows;
+      final hasAuthoritativeSize = ic != null && ir != null && ic > 0 && ir > 0;
+      if (hasAuthoritativeSize && (_fixed || ic != cols || ir != rows)) {
+        // Resize Ghostty BEFORE draining buffered history bytes so scrollback
+        // parses directly at the authoritative PTY geometry without wrap loss.
+        final cell = terminalCellSize(_fontSize);
+        _ghostty.resize(ic, ir, cell.width, cell.height);
+      }
       _stream = stream;
       _bytes = stream.bytes.listen(_ghostty.write);
       _resets = stream.resets.listen((_) => _ghostty.reset());
@@ -440,9 +449,6 @@ class _TerminalPageState extends State<TerminalPage>
           if (mounted && _stream == stream) setState(() => _ended = reason);
         }),
       );
-      final ic = info.cols;
-      final ir = info.rows;
-      final hasAuthoritativeSize = ic != null && ir != null && ic > 0 && ir > 0;
       setState(() {
         _info = info;
         _error = null;
@@ -453,10 +459,6 @@ class _TerminalPageState extends State<TerminalPage>
           }
         }
       });
-      if (hasAuthoritativeSize && (_fixed || ic != cols || ir != rows)) {
-        final cell = terminalCellSize(_fontSize);
-        _ghostty.resize(ic, ir, cell.width, cell.height);
-      }
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {

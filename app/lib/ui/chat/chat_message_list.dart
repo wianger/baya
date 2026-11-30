@@ -340,12 +340,13 @@ class _ChatMessageListState extends State<ChatMessageList> {
     }
     if (notification is ScrollUpdateNotification ||
         notification is ScrollEndNotification ||
+        notification is OverscrollNotification ||
         notification is UserScrollNotification) {
       final next = _isAwayFromLatest(notification.metrics);
       if (next != _showLatest) setState(() => _showLatest = next);
       if (widget.hasOlder &&
           !widget.loadingOlder &&
-          notification.metrics.extentAfter < 240) {
+          notification.metrics.extentAfter < 400) {
         widget.onLoadOlder?.call();
       }
     }
