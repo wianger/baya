@@ -7,13 +7,18 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
+import { probedQuotas, refreshProbes } from "./usage_probes.ts";
 
 /** One limit window: how much is used and when it starts over. */
 export interface QuotaWindow {
+  /** What the agent calls it ("Current session", a model group), if it says. */
+  label?: string;
   usedPct: number;
   windowMinutes: number;
   /** Unix ms, or null when the agent didn't say. */
   resetsAt: number | null;
+  /** When it resets, as the agent words it, where it gives no time. */
+  resetsText?: string | null;
 }
 
 export interface AgentQuota {
@@ -116,7 +121,12 @@ export function codexQuota(home = codexHome(), now = Date.now()): AgentQuota | n
   return null;
 }
 
-/** Every agent's standing this computer can see. */
+/**
+ * Every agent's standing this computer can see: Codex's from its records,
+ * Claude Code's and Antigravity's as their `/usage` last showed (read
+ * again in the background when stale).
+ */
 export function agentQuotas(): AgentQuota[] {
-  return [codexQuota()].filter((q): q is AgentQuota => q !== null);
+  refreshProbes();
+  return [codexQuota(), ...probedQuotas()].filter((q): q is AgentQuota => q !== null);
 }

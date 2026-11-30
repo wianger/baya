@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { Conversation, SessionHub } from "../acp/hub.ts";
@@ -81,12 +81,13 @@ export class ControlServer {
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    if (existsSync(controlInfoPath())) {
-      try {
-        unlinkSync(controlInfoPath());
-      } catch {
-        // Another process may already have replaced/removed it.
-      }
+    // Only its own: a host started since (a restart) has written its own,
+    // and taking that away would leave the next restart blind to it.
+    try {
+      const info = JSON.parse(readFileSync(controlInfoPath(), "utf8")) as { pid?: unknown };
+      if (info.pid === process.pid) unlinkSync(controlInfoPath());
+    } catch {
+      // Gone already, or not ours to read.
     }
   }
 

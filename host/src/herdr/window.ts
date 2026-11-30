@@ -158,6 +158,8 @@ export class HerdrWindow implements PaneHost {
       // Any live herdr-core terminal running an agent (whether started by Baya,
       // Herdr App with `herdr.space`, or a fresh Herdr App tab with `where`).
       if (!resolvedAgent || terminal["state"] !== "live") return [];
+      // Baya's own short look at an agent's limits: not a session.
+      if (labels["baya.probe"]) return [];
       const cwd = String(foreground?.["cwd"] ?? terminal["cwd"] ?? "");
       const parsedWhere = parseWhere(labels["where"]);
       // A newer Herdr App tab names only its space (`where`): the space of

@@ -232,6 +232,44 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     at = typeof parent === "string" ? byId.get(parent) : undefined;
   }
   chain.reverse();
+  // A message sent as the agent was stopped ("Send now") is written beside
+  // the stopped tool's result, on a branch nothing follows: still said.
+  // Any other branch off the live path was taken back: not.
+  const parents = new Set<string>();
+  const stoppedAt = new Set<string>();
+  for (const line of chain) {
+    const parent = line["parentUuid"];
+    const content = isObject(line["message"]) ? line["message"]["content"] : null;
+    if (
+      line["type"] === "user" &&
+      typeof parent === "string" &&
+      blocks(content).some((b) => b["type"] === "tool_result")
+    ) {
+      stoppedAt.add(parent);
+    }
+  }
+  for (const line of byId.values()) {
+    const parent = line["parentUuid"];
+    if (typeof parent === "string") parents.add(parent);
+  }
+  const order = new Map(lines.map((line, i) => [line, i]));
+  for (const line of byId.values()) {
+    const parent = line["parentUuid"];
+    if (
+      line["type"] === "user" &&
+      line["isMeta"] !== true &&
+      typeof line["message"] === "object" &&
+      typeof (line["message"] as Json)["content"] === "string" &&
+      typeof parent === "string" &&
+      stoppedAt.has(parent) &&
+      !seen.has(line) &&
+      !parents.has(String(line["uuid"])) &&
+      seen.has(byId.get(parent) as Json)
+    ) {
+      chain.push(line);
+    }
+  }
+  chain.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
   const updates: Update[] = [];
   for (const line of chain) {
     // A message sent while the agent worked, taken in mid-turn: its words

@@ -42,6 +42,13 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
   Map<String, dynamic>? _snapshot;
   bool _loading = false;
   String? _error;
+  Timer? _again;
+
+  @override
+  void dispose() {
+    _again?.cancel();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -90,6 +97,14 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         _snapshot = data;
         _loading = false;
       });
+      // The computer is still reading agents' limits: look again shortly.
+      _again?.cancel();
+      if (data['quotasPending'] == true) {
+        _again = Timer(
+          const Duration(seconds: 15),
+          () => unawaited(_refresh()),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -207,38 +222,68 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     String window(int minutes) => minutes >= 1440 && minutes % 1440 == 0
         ? l10n.quotaWindowDays(minutes ~/ 1440)
         : l10n.quotaWindowHours((minutes / 60).round());
+    // What an agent calls a limit, when it names more than its length: a
+    // model group (Antigravity), not Claude's "Current session".
+    String? named(Object? label) => switch (label) {
+      final String l when l.isNotEmpty && !l.startsWith('Current ') => l,
+      _ => null,
+    };
+    String resets(Map<String, dynamic> w) => switch ((
+      _asIntOrNull(w['resetsAt']),
+      w['resetsText'],
+    )) {
+      (final int at, _) => l10n.quotaResets(
+        DateFormat.MMMd(locale)
+            .add_Hm()
+            .format(DateTime.fromMillisecondsSinceEpoch(at)),
+      ),
+      (null, final String text) when text.isNotEmpty => l10n.quotaResets(text),
+      _ => '',
+    };
+    String length(int minutes) => switch (minutes) {
+      300 => l10n.quotaFiveHour,
+      10080 => l10n.quotaWeek,
+      _ => window(minutes),
+    };
     return [
-      BayaSectionLabel(l10n.usageLimitsTitle),
-      BayaGroup(
-        children: [
-          for (final q in quotas)
-            for (final w in [
+      for (final q in quotas) ...[
+        BayaSectionLabel(
+          '${l10n.usageLimitsTitle} · ${_agentName(q['agent'] as String? ?? '')}',
+        ),
+        BayaGroup(
+          children: [
+            // One row per agent, or per model group: its 5-hour limit
+            // beside its weekly one.
+            for (final group in _byGroup([
               if (q['windows'] is List)
                 for (final w in q['windows'] as List)
                   if (w is Map) w.cast<String, dynamic>(),
-            ])
-              _GaugeBar(
-                icon: LucideIcons.gauge,
-                label: [
-                  _agentName(q['agent'] as String? ?? ''),
-                  if (q['plan'] case final String plan when plan.isNotEmpty)
-                    plan[0].toUpperCase() + plan.substring(1),
-                  window(_asInt(w['windowMinutes'])),
-                ].join(' · '),
-                subtitle: switch (_asIntOrNull(w['resetsAt'])) {
-                  final at? => l10n.quotaResets(
-                    DateFormat.MMMd(locale)
-                        .add_Hm()
-                        .format(DateTime.fromMillisecondsSinceEpoch(at)),
-                  ),
-                  null => null,
-                },
-                pct: _asInt(w['usedPct']),
-                value: l10n.quotaLeft(100 - _asInt(w['usedPct']).clamp(0, 100)),
+            ], named).entries)
+              _QuotaRow(
+                // The model group, else the plan, else the agent.
+                title:
+                    group.key ??
+                    switch (q['plan']) {
+                      final String plan when plan.isNotEmpty =>
+                        plan[0].toUpperCase() + plan.substring(1),
+                      _ => _agentName(q['agent'] as String? ?? ''),
+                    },
+                cells: [
+                  for (final w in group.value)
+                    (
+                      label: length(_asInt(w['windowMinutes'])),
+                      usedPct: _asInt(w['usedPct']),
+                      left: l10n.quotaLeft(
+                        100 - _asInt(w['usedPct']).clamp(0, 100),
+                      ),
+                      resets: resets(w),
+                    ),
+                ],
               ),
-        ],
-      ),
-      const SizedBox(height: 20),
+          ],
+        ),
+        const SizedBox(height: 20),
+      ],
     ];
   }
 
@@ -470,20 +515,10 @@ class _SessionContextRow extends StatelessWidget {
 /// A measure in a [BayaGroup]: a row's icon and label, its percentage, and
 /// a bar.
 class _GaugeBar extends StatelessWidget {
-  const _GaugeBar({
-    required this.icon,
-    required this.label,
-    required this.pct,
-    this.subtitle,
-    this.value,
-  });
+  const _GaugeBar({required this.icon, required this.label, required this.pct});
 
   final IconData icon;
   final String label;
-  final String? subtitle;
-
-  /// What the end shows: the percentage, unless said otherwise.
-  final String? value;
   final int pct;
 
   @override
@@ -514,7 +549,7 @@ class _GaugeBar extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      value ?? '$clamped%',
+                      '$clamped%',
                       style: context.typo.sansBody.copyWith(
                         fontSize: BayaType.subhead,
                         color: colors.muted,
@@ -522,17 +557,6 @@ class _GaugeBar extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (subtitle case final text?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      text,
-                      style: context.typo.sansBody.copyWith(
-                        fontSize: BayaType.caption,
-                        color: colors.muted,
-                      ),
-                    ),
-                  ),
                 const SizedBox(height: 8),
                 _Bar(pct: clamped, warnAt: 65),
               ],
@@ -568,6 +592,105 @@ class _Bar extends StatelessWidget {
         minHeight: 4,
         backgroundColor: colors.border,
         valueColor: AlwaysStoppedAnimation(color),
+      ),
+    );
+  }
+}
+
+/// An agent's limit windows by model group (null: the agent's only one),
+/// in their order, shortest window first within each.
+Map<String?, List<Map<String, dynamic>>> _byGroup(
+  List<Map<String, dynamic>> windows,
+  String? Function(Object?) named,
+) {
+  final groups = <String?, List<Map<String, dynamic>>>{};
+  for (final w in windows) {
+    groups.putIfAbsent(named(w['label']), () => []).add(w);
+  }
+  for (final list in groups.values) {
+    list.sort(
+      (a, b) =>
+          _asInt(a['windowMinutes']).compareTo(_asInt(b['windowMinutes'])),
+    );
+  }
+  return groups;
+}
+
+/// One agent's (or model group's) limits side by side: each window's share
+/// left, a bar of what's used, and when it resets.
+class _QuotaRow extends StatelessWidget {
+  const _QuotaRow({required this.title, required this.cells});
+
+  final String title;
+  final List<({String label, int usedPct, String left, String resets})> cells;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: context.typo.sansBody.copyWith(
+              fontSize: BayaType.callout,
+              color: colors.text,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final (i, cell) in cells.indexed) ...[
+                if (i > 0) const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              cell.label,
+                              style: context.typo.sansBody.copyWith(
+                                fontSize: BayaType.footnote,
+                                color: colors.muted,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            cell.left,
+                            style: context.typo.sansBody.copyWith(
+                              fontSize: BayaType.footnote,
+                              color: colors.text,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      _Bar(pct: cell.usedPct, warnAt: 65),
+                      if (cell.resets.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            cell.resets,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: context.typo.sansBody.copyWith(
+                              fontSize: BayaType.caption,
+                              color: colors.muted,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
       ),
     );
   }

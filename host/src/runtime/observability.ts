@@ -7,6 +7,7 @@ import type { SessionHub } from "../acp/hub.ts";
 import { PaneSession } from "../herdr/pane_session.ts";
 import { transportStats } from "../transport/direct_server.ts";
 import { type AgentQuota, agentQuotas } from "./quotas.ts";
+import { probing } from "./usage_probes.ts";
 import { packageVersion } from "./version.ts";
 
 export interface SessionTokenTelemetry {
@@ -63,6 +64,8 @@ export interface HostObservabilitySnapshot {
   };
   /** Each agent's plan limits, where the agent reports them. */
   quotas: AgentQuota[];
+  /** Limits are being read again: ask once more shortly. */
+  quotasPending: boolean;
 }
 
 /** Rough blended USD price per 1M tokens for mobile cost visibility. */
@@ -172,5 +175,6 @@ export function collectObservability(hub: SessionHub): HostObservabilitySnapshot
       sessions,
     },
     quotas: agentQuotas(),
+    quotasPending: probing(),
   };
 }
