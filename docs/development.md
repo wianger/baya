@@ -86,15 +86,36 @@ $tools = 'C:\Scoop\persist\android-clt\build-tools\36.0.0'
 
 Releasing is described in [releasing.md](releasing.md).
 
-### Rebuilding native Moonlight dependencies (GPL-3.0 Corresponding Source)
+### Syncing embedded Moonlight with upstream
 
-The prebuilt `arm64-v8a` static libraries (`libcrypto.a` from OpenSSL 4.0.2 and
-`libopus.a` from Opus) under `app/android/app/src/main/jni/moonlight-core/` can
-be rebuilt from official upstream source tarballs using Android NDK r27+:
+The embedded Moonlight streaming core (`app/android/app/src/main/java/com/limelight`
+and `app/android/app/src/main/jni/moonlight-core`) tracks upstream
+`moonlight-stream/moonlight-android` and `moonlight-stream/moonlight-common-c`
+with only a 1-line `R` import patch and two small Baya stubs. Sync to a newer
+upstream release or commit with:
+
+```sh
+./scripts/sync-moonlight.sh
+# Or override specific refs:
+MOONLIGHT_ANDROID_REF=<tag-or-sha> MOONLIGHT_COMMON_C_REF=<sha> ./scripts/sync-moonlight.sh
+```
+
+The pinned upstream commits are recorded in
+`app/android/app/src/main/jni/moonlight-core/UPSTREAM.json`.
+
+### Native Moonlight static libraries (GPL-3.0 Corresponding Source)
+
+The `arm64-v8a` static libraries (`libcrypto.a` from OpenSSL 4.0.2 and
+`libopus.a` from Opus 1.5.2) are kept out of git. During Android builds,
+Gradle's `ensureMoonlightDeps` task automatically downloads and SHA-256
+verifies them from the pinned GitHub Release built by
+`.github/workflows/moonlight-deps.yml`.
+
+To rebuild them locally from official upstream source tarballs (Android NDK r27+):
 
 ```sh
 ANDROID_NDK_HOME=/path/to/android-ndk ./scripts/build-moonlight-deps.sh
 ```
 
-Set `OPENSSL_SHA256` and `OPUS_SHA256` to enforce tarball digest verification
-before compilation.
+Then pass `BAYA_MOONLIGHT_LOCAL_DEPS=1` when building with Gradle to keep your
+locally compiled archives.
