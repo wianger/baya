@@ -1,5 +1,6 @@
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/l10n/l10n.dart';
+import 'package:app/routing/adaptive.dart';
 import 'package:app/ui/core/code/code_view.dart';
 import 'package:app/ui/core/code/highlighter.dart';
 import 'package:app/ui/core/code/line_diff.dart';
@@ -10,6 +11,7 @@ import 'package:app/ui/core/widgets/baya_sheet.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// What the agent changed in the session's repository: review each file,
@@ -100,10 +102,24 @@ class _ChangesPageState extends State<ChangesPage> {
   }
 
   Future<void> _openWorktrees() async {
-    await showBayaSheet<void>(
+    final launchedSessionId = await showBayaSheet<String>(
       context,
       title: context.l10n.worktrees,
       builder: (_) => _WorktreesSheet(session: widget.session),
+    );
+    if (!mounted) return;
+    if (launchedSessionId != null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    _reload();
+  }
+
+  Future<void> _openBranches() async {
+    await showBayaSheet<void>(
+      context,
+      title: context.l10n.gitBranchesTitle,
+      builder: (_) => _GitBranchesSheet(session: widget.session),
     );
     if (mounted) _reload();
   }
@@ -158,23 +174,43 @@ class _ChangesPageState extends State<ChangesPage> {
             key: const Key('changes-list'),
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
             children: [
-              Row(
-                children: [
-                  Icon(LucideIcons.gitBranch, size: 16, color: colors.muted2),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      [
-                        '${status['branch']}',
-                        ?upstream,
-                        if (ahead > 0) context.l10n.commitsAhead(ahead),
-                      ].join(' · '),
-                      style: context.typo.monoSmall.copyWith(
+              InkWell(
+                key: const Key('changes-branches'),
+                borderRadius: BorderRadius.circular(10),
+                onTap: _busy == null ? _openBranches : null,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 6,
+                    horizontal: 4,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        LucideIcons.gitBranch,
+                        size: 16,
                         color: colors.muted2,
                       ),
-                    ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          [
+                            '${status['branch']}',
+                            ?upstream,
+                            if (ahead > 0) context.l10n.commitsAhead(ahead),
+                          ].join(' · '),
+                          style: context.typo.monoSmall.copyWith(
+                            color: colors.muted2,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        LucideIcons.chevronRight,
+                        size: 15,
+                        color: colors.muted,
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
               BayaSectionLabel(
                 context.l10n.changedFiles(files.length),
@@ -666,6 +702,39 @@ class _WorktreesSheetState extends State<_WorktreesSheet> {
     }
   }
 
+  Future<void> _startSession(String path, String title) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final sessionId = await widget.session.startSessionInFolder(
+        path,
+        title: title,
+      );
+      if (!mounted) return;
+      if (sessionId != null) {
+        try {
+          context.read<SessionSelection>().select(
+            widget.session.host.key,
+            sessionId,
+            title,
+            widget.session.host.host.label,
+            widget.session.host.isOnline,
+          );
+        } catch (_) {
+          // Tests without SessionSelection provider still receive the result.
+        }
+        Navigator.of(context).pop(sessionId);
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -713,6 +782,8 @@ class _WorktreesSheetState extends State<_WorktreesSheet> {
                         index: i,
                         item: items[i],
                         busy: _busy,
+                        onStartSession: (title) =>
+                            _startSession('${items[i]['path']}', title),
                         onRemove: () => _remove('${items[i]['path']}'),
                       ),
                   ],
@@ -764,12 +835,14 @@ class _WorktreeRow extends StatelessWidget {
     required this.index,
     required this.item,
     required this.busy,
+    required this.onStartSession,
     required this.onRemove,
   });
 
   final int index;
   final Map<String, dynamic> item;
   final bool busy;
+  final ValueChanged<String> onStartSession;
   final VoidCallback onRemove;
 
   @override
@@ -799,6 +872,16 @@ class _WorktreeRow extends StatelessWidget {
             _WorktreeBadge(text: l10n.worktreeCurrent, color: colors.accent)
           else if (managed)
             _WorktreeBadge(text: l10n.worktreeManaged, color: colors.muted2),
+          IconButton(
+            key: ValueKey('worktree-new-session-$index'),
+            tooltip: l10n.worktreeStartAgent,
+            onPressed: busy ? null : () => onStartSession(title),
+            icon: Icon(
+              LucideIcons.messageSquarePlus,
+              size: 17,
+              color: colors.accent,
+            ),
+          ),
           if (managed && !current)
             IconButton(
               key: ValueKey('worktree-remove-$index'),
@@ -808,6 +891,280 @@ class _WorktreeRow extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Interactive sheet for switching/creating Git branches, saving/popping
+/// stashes, and browsing recent commits.
+class _GitBranchesSheet extends StatefulWidget {
+  const _GitBranchesSheet({required this.session});
+  final SessionController session;
+
+  @override
+  State<_GitBranchesSheet> createState() => _GitBranchesSheetState();
+}
+
+class _GitBranchesSheetState extends State<_GitBranchesSheet> {
+  int _tab = 0; // 0 = branches, 1 = stash, 2 = history
+  final _newBranch = TextEditingController();
+  late Future<
+    (Map<String, dynamic>, Map<String, dynamic>, Map<String, dynamic>)
+  >
+  _data = _load();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _newBranch.dispose();
+    super.dispose();
+  }
+
+  Future<(Map<String, dynamic>, Map<String, dynamic>, Map<String, dynamic>)>
+  _load() async {
+    final results = await Future.wait([
+      widget.session.gitBranches(),
+      widget.session.gitStash('list'),
+      widget.session.gitLog(),
+    ]);
+    return (results[0], results[1], results[2]);
+  }
+
+  void _reload() => setState(() {
+    _error = null;
+    _data = _load();
+  });
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await action();
+      if (mounted) _reload();
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SegmentedButton<int>(
+          key: const Key('git-tools-tabs'),
+          segments: [
+            ButtonSegment(value: 0, label: Text(l10n.gitTabBranches)),
+            ButtonSegment(value: 1, label: Text(l10n.gitTabStash)),
+            ButtonSegment(value: 2, label: Text(l10n.gitTabHistory)),
+          ],
+          selected: {_tab},
+          onSelectionChanged: (s) => setState(() => _tab = s.first),
+        ),
+        const SizedBox(height: 12),
+        FutureBuilder(
+          future: _data,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              );
+            }
+            if (snapshot.hasError) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Text(
+                  '${snapshot.error}',
+                  style: TextStyle(color: colors.error),
+                ),
+              );
+            }
+            final (branchData, stashData, logData) = snapshot.data!;
+            if (_tab == 0) {
+              final branches = (branchData['branches'] as List? ?? const [])
+                  .cast<Map<String, dynamic>>();
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: SingleChildScrollView(
+                      child: BayaGroup(
+                        children: [
+                          for (final b in branches)
+                            BayaRow(
+                              key: ValueKey('branch-${b['name']}'),
+                              icon: b['current'] == true
+                                  ? LucideIcons.check
+                                  : LucideIcons.gitBranch,
+                              label: '${b['name']}',
+                              subtitle: b['upstream'] as String?,
+                              monospaceSubtitle: true,
+                              onTap: _busy || b['current'] == true
+                                  ? null
+                                  : () => _run(
+                                      () => widget.session.gitCheckout(
+                                        '${b['name']}',
+                                      ),
+                                    ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          key: const Key('new-branch-name'),
+                          controller: _newBranch,
+                          enabled: !_busy,
+                          onChanged: (_) => setState(() {}),
+                          decoration: InputDecoration(
+                            hintText: l10n.newBranchHint,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        key: const Key('new-branch-create'),
+                        onPressed: !_busy && _newBranch.text.trim().isNotEmpty
+                            ? () => _run(() async {
+                                final name = _newBranch.text.trim();
+                                await widget.session.gitCheckout(
+                                  name,
+                                  create: true,
+                                );
+                                _newBranch.clear();
+                              })
+                            : null,
+                        child: Text(l10n.createWorktree),
+                      ),
+                    ],
+                  ),
+                ],
+              );
+            }
+            if (_tab == 1) {
+              final stashes = (stashData['stashes'] as List? ?? const [])
+                  .cast<Map<String, dynamic>>();
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          key: const Key('git-stash-push'),
+                          onPressed: _busy
+                              ? null
+                              : () =>
+                                    _run(() => widget.session.gitStash('push')),
+                          icon: const Icon(LucideIcons.archive, size: 16),
+                          label: Text(l10n.gitStashSave),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const Key('git-stash-pop'),
+                          onPressed: _busy || stashes.isEmpty
+                              ? null
+                              : () =>
+                                    _run(() => widget.session.gitStash('pop')),
+                          icon: const Icon(
+                            LucideIcons.archiveRestore,
+                            size: 16,
+                          ),
+                          label: Text(l10n.gitStashPop),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  if (stashes.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        l10n.gitNoStashes,
+                        style: TextStyle(color: colors.muted),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: SingleChildScrollView(
+                        child: BayaGroup(
+                          children: [
+                            for (final s in stashes)
+                              BayaRow(
+                                icon: LucideIcons.archive,
+                                label: '${s['message']}',
+                                subtitle: '${s['ref']}',
+                                monospaceSubtitle: true,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            }
+            final commits = (logData['commits'] as List? ?? const [])
+                .cast<Map<String, dynamic>>();
+            if (commits.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Text(
+                  l10n.noChanges,
+                  style: TextStyle(color: colors.muted),
+                ),
+              );
+            }
+            return ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                child: BayaGroup(
+                  children: [
+                    for (final c in commits)
+                      BayaRow(
+                        key: ValueKey('commit-${c['hash']}'),
+                        icon: LucideIcons.gitCommitHorizontal,
+                        label: '${c['subject']}',
+                        subtitle:
+                            '${c['hash']} · ${c['author']} · ${c['relative']}',
+                        monospaceSubtitle: true,
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            _error!,
+            style: context.typo.sansBody.copyWith(
+              fontSize: BayaType.caption,
+              color: colors.error,
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

@@ -9,30 +9,28 @@ Color _herdrBlue(BuildContext context) =>
 
 /// Terminal top bar matching `ChatPage`'s floating header style:
 /// floating `BayaCircleButton` on the left, left-aligned swipeable title +
-/// status dot + subtle subtitle in the middle, and a floating `BayaSurface`
-/// action pill on the right with `[◫ N]` and `…`.
+/// status dot + subtle subtitle in the middle, and ONLY a floating `+` circle
+/// button on the right to spawn a new terminal.
 class _HerdrTerminalHeader extends StatelessWidget {
   const _HerdrTerminalHeader({
     required this.title,
     required this.subtitle,
-    required this.paneCount,
     this.status,
     this.online = true,
     required this.onBack,
-    required this.onOpenSpaces,
     required this.onOpenMenu,
+    required this.onNewTerminal,
     required this.onSwipePrev,
     required this.onSwipeNext,
   });
 
   final String title;
   final String subtitle;
-  final int paneCount;
   final String? status;
   final bool online;
   final VoidCallback onBack;
-  final VoidCallback onOpenSpaces;
   final VoidCallback onOpenMenu;
+  final VoidCallback onNewTerminal;
   final VoidCallback onSwipePrev;
   final VoidCallback onSwipeNext;
 
@@ -73,8 +71,9 @@ class _HerdrTerminalHeader extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: GestureDetector(
+                  key: const Key('terminal-more'),
                   behavior: HitTestBehavior.opaque,
-                  onTap: onOpenSpaces,
+                  onTap: onOpenMenu,
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -126,62 +125,127 @@ class _HerdrTerminalHeader extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              BayaSurface(
-                role: BayaSurfaceRole.floating,
-                radius: 26,
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Tooltip(
-                      message: l10n.spacesOverview,
-                      child: Material(
-                        key: const Key('terminal-spaces-pill'),
-                        color: Colors.transparent,
-                        shape: const StadiumBorder(),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: onOpenSpaces,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  LucideIcons.layers,
-                                  size: 16,
-                                  color: colors.muted2,
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  '$paneCount',
-                                  style: context.typo.sansBody.copyWith(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: colors.text,
-                                    height: 1,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      key: const Key('terminal-more'),
-                      tooltip: l10n.textSize,
-                      onPressed: onOpenMenu,
-                      icon: Icon(
-                        LucideIcons.ellipsis,
-                        size: 20,
-                        color: colors.muted2,
-                      ),
-                    ),
-                  ],
+              BayaCircleButton(
+                key: const Key('terminal-new'),
+                tooltip: l10n.newTerminalHere,
+                onPressed: onNewTerminal,
+                icon: LucideIcons.plus,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The terminals of one place (a space, a folder) as horizontal pill tabs:
+/// switch with one tap, close with the inline `X` button.
+class _Tabs extends StatelessWidget {
+  const _Tabs({
+    required this.terminals,
+    required this.current,
+    required this.onPick,
+    required this.onClose,
+  });
+
+  final List<HerdrTerminal> terminals;
+  final String current;
+  final ValueChanged<HerdrTerminal> onPick;
+  final ValueChanged<HerdrTerminal> onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 44,
+      child: ListView(
+        key: const Key('terminal-tabs'),
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        children: [
+          for (final terminal in terminals)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: _Tab(
+                terminal: terminal,
+                selected: terminal.address == current,
+                onPick: () => onPick(terminal),
+                onClose: () => onClose(terminal),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One terminal pill tab: icon, name, divider, and inline close button.
+class _Tab extends StatelessWidget {
+  const _Tab({
+    required this.terminal,
+    required this.selected,
+    required this.onPick,
+    required this.onClose,
+  });
+
+  final HerdrTerminal terminal;
+  final bool selected;
+  final VoidCallback onPick;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Material(
+      key: ValueKey('terminal-tab-${terminal.address}'),
+      color: selected ? colors.accent.withValues(alpha: .14) : colors.inputFill,
+      shape: StadiumBorder(
+        side: BorderSide(
+          color: selected ? colors.accent.withValues(alpha: .6) : colors.border,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onPick,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                terminal.status?.app != null
+                    ? LucideIcons.bot
+                    : LucideIcons.squareTerminal,
+                size: 14,
+                color: colors.muted2,
+              ),
+              const SizedBox(width: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 160),
+                child: Text(
+                  terminal.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.footnote,
+                    color: colors.text,
+                    height: 1,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(width: 1, height: 16, color: colors.border),
+              InkResponse(
+                key: ValueKey('terminal-tab-close-${terminal.address}'),
+                onTap: onClose,
+                radius: 18,
+                child: Semantics(
+                  button: true,
+                  label: context.l10n.closeTerminal(terminal.label),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 4, 10, 4),
+                    child: Icon(LucideIcons.x, size: 16, color: colors.text),
+                  ),
                 ),
               ),
             ],
@@ -413,36 +477,9 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                         for (final id in widget.keyOrder.take(6))
                           _buildKeyById(context, id),
                       ]),
-                      // Page 2: Arrows + common Ctrl shortcuts + Home/End.
+                      // Page 2: exact match to Herdr mobile (`photo-193550`):
+                      // ^C  ^D  ^Z  ^L  |  ~
                       _pageRow([
-                        _keyButton(
-                          context,
-                          '←',
-                          icon: LucideIcons.arrowLeft,
-                          semanticsLabel: 'Left arrow',
-                          onTap: () => widget.onKey(_Key.left),
-                        ),
-                        _keyButton(
-                          context,
-                          '↑',
-                          icon: LucideIcons.arrowUp,
-                          semanticsLabel: 'Up arrow',
-                          onTap: () => widget.onKey(_Key.up),
-                        ),
-                        _keyButton(
-                          context,
-                          '↓',
-                          icon: LucideIcons.arrowDown,
-                          semanticsLabel: 'Down arrow',
-                          onTap: () => widget.onKey(_Key.down),
-                        ),
-                        _keyButton(
-                          context,
-                          '→',
-                          icon: LucideIcons.arrowRight,
-                          semanticsLabel: 'Right arrow',
-                          onTap: () => widget.onKey(_Key.right),
-                        ),
                         _keyButton(
                           context,
                           '^C',
@@ -453,32 +490,74 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                         _keyButton(
                           context,
                           '^D',
+                          id: const Key('terminal-key-eof'),
                           semanticsLabel: 'Ctrl+D',
                           onTap: () => widget.onText('\x04'),
                         ),
+                        _keyButton(
+                          context,
+                          '^Z',
+                          id: const Key('terminal-key-suspend'),
+                          semanticsLabel: 'Ctrl+Z',
+                          onTap: () => widget.onText('\x1a'),
+                        ),
+                        _keyButton(
+                          context,
+                          '^L',
+                          id: const Key('terminal-key-clear'),
+                          semanticsLabel: 'Ctrl+L',
+                          onTap: () => widget.onText('\x0c'),
+                        ),
+                        _keyButton(
+                          context,
+                          '|',
+                          onTap: () => widget.onText('|'),
+                        ),
+                        _keyButton(
+                          context,
+                          '~',
+                          onTap: () => widget.onText('~'),
+                        ),
                       ]),
-                      // Page 3: Manual font zoom (A− / A+) + shell symbols.
+                      // Page 3: exact match to Herdr mobile (`photo-193553`):
+                      // /  -  home  end  pgup  pgdn
                       _pageRow([
                         _keyButton(
                           context,
-                          'A−',
-                          id: const Key('terminal-dock-zoom-out'),
-                          semanticsLabel: 'Zoom out',
-                          onTap: widget.onZoomOut,
+                          '/',
+                          onTap: () => widget.onText('/'),
                         ),
                         _keyButton(
                           context,
-                          'A+',
-                          id: const Key('terminal-dock-zoom-in'),
-                          semanticsLabel: 'Zoom in',
-                          onTap: widget.onZoomIn,
+                          '-',
+                          onTap: () => widget.onText('-'),
                         ),
-                        for (final symbol in const ['/', '-', '|', '~', r'$'])
-                          _keyButton(
-                            context,
-                            symbol,
-                            onTap: () => widget.onText(symbol),
-                          ),
+                        _keyButton(
+                          context,
+                          'home',
+                          id: const Key('terminal-key-home'),
+                          onTap: () => widget.onKey(_Key.home),
+                        ),
+                        _keyButton(
+                          context,
+                          'end',
+                          id: const Key('terminal-key-end'),
+                          onTap: () => widget.onKey(_Key.end),
+                        ),
+                        _keyButton(
+                          context,
+                          'pgup',
+                          id: const Key('terminal-key-pgup'),
+                          semanticsLabel: 'Page Up',
+                          onTap: () => widget.onKey(_Key.pageUp),
+                        ),
+                        _keyButton(
+                          context,
+                          'pgdn',
+                          id: const Key('terminal-key-pgdn'),
+                          semanticsLabel: 'Page Down',
+                          onTap: () => widget.onKey(_Key.pageDown),
+                        ),
                       ]),
                     ],
                   ),
@@ -851,7 +930,6 @@ class _HerdrMenuSheet extends StatelessWidget {
     required this.onToggleFitWidth,
     required this.onFind,
     required this.onCustomizeKeyBar,
-    required this.onHistory,
     required this.onNewTerminal,
     required this.onCloseTerminal,
   });
@@ -868,7 +946,6 @@ class _HerdrMenuSheet extends StatelessWidget {
   final VoidCallback onToggleFitWidth;
   final VoidCallback onFind;
   final VoidCallback onCustomizeKeyBar;
-  final VoidCallback onHistory;
   final VoidCallback onNewTerminal;
   final VoidCallback onCloseTerminal;
 
@@ -1024,16 +1101,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               onTap: onCustomizeKeyBar,
             ),
             ListTile(
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-              leading: Icon(LucideIcons.history, size: 19, color: colors.text),
-              title: Text(l10n.earlierOutput),
-              onTap: onHistory,
-            ),
-            ListTile(
-              key: const Key('terminal-new'),
+              key: const Key('terminal-menu-new'),
               dense: true,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(12),
@@ -1858,13 +1926,11 @@ class _SelectionBar extends StatelessWidget {
   const _SelectionBar({
     required this.onCopy,
     required this.onSelectAll,
-    required this.onHistory,
     required this.onClear,
   });
 
   final VoidCallback onCopy;
   final VoidCallback onSelectAll;
-  final VoidCallback onHistory;
   final VoidCallback onClear;
 
   @override
@@ -1924,13 +1990,6 @@ class _SelectionBar extends StatelessWidget {
             icon: LucideIcons.textSelect,
             label: l10n.selectAll,
             onTap: onSelectAll,
-          ),
-          Container(width: 1, height: 18, color: colors.border),
-          action(
-            key: const Key('terminal-selection-history'),
-            icon: LucideIcons.history,
-            label: l10n.earlierOutput,
-            onTap: onHistory,
           ),
           Container(width: 1, height: 18, color: colors.border),
           InkWell(

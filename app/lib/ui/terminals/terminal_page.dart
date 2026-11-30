@@ -13,9 +13,7 @@
 library;
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/preferences/preferences.dart';
@@ -25,7 +23,7 @@ import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
-import 'package:app/ui/core/widgets/baya_surface.dart';
+import 'package:app/ui/preview/web_preview_sheet.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/keyboard_follow.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
@@ -39,8 +37,6 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 part 'terminal_controls.dart';
-part 'terminal_history_page.dart';
-part 'terminal_space_page.dart';
 
 class TerminalPage extends StatefulWidget {
   const TerminalPage({
@@ -166,7 +162,7 @@ class _TerminalPageState extends State<TerminalPage>
         const <String, Object?>{},
       );
       if (!mounted) return;
-      if (result['found'] == true && result['theme'] is Map) {
+      if (result['theme'] is Map) {
         final raw = Map<String, dynamic>.from(result['theme'] as Map);
         final override = TerminalThemeOverride.fromJson(raw);
         if (override != null) {
@@ -552,33 +548,8 @@ class _TerminalPageState extends State<TerminalPage>
     });
   }
 
-  /// Opens the Herdr-style Space / Panes Overview screen (`photo-173041.jpg`).
-  Future<void> _openSpaceOverview() async {
-    unawaited(HapticFeedback.selectionClick());
-    final terminals = _siblings.isNotEmpty ? _siblings : [_info];
-    final result = await Navigator.of(context).push<_SpaceAction>(
-      MaterialPageRoute<_SpaceAction>(
-        builder: (_) => TerminalSpacePage(
-          title: _spaceTitle,
-          repository: widget.repository,
-          terminals: terminals,
-          activeAddress: widget.terminal.address,
-          activeController: _ghostty,
-          onCloseTerminal: _close,
-        ),
-      ),
-    );
-    if (!mounted || result == null) return;
-    switch (result) {
-      case _SpaceSelect(:final terminal):
-        _switchTo(terminal);
-      case _SpaceCreate():
-        unawaited(_newTerminal());
-    }
-  }
-
   /// Opens the `…` overflow menu with Zoom (`A−`/`A+`/`Reset`), Phone-Fit vs
-  /// Computer-Size toggle, Find, History, New, and Close.
+  /// Computer-Size toggle, Find, Customize Key Bar, History, New, and Close.
   Future<void> _openMenu() async {
     unawaited(HapticFeedback.selectionClick());
     await showModalBottomSheet<void>(
@@ -619,10 +590,6 @@ class _TerminalPageState extends State<TerminalPage>
           onCustomizeKeyBar: () {
             Navigator.of(sheetContext).pop();
             unawaited(_openCustomizeKeyBar());
-          },
-          onHistory: () {
-            Navigator.of(sheetContext).pop();
-            unawaited(_openHistory());
           },
           onNewTerminal: () {
             Navigator.of(sheetContext).pop();
@@ -739,6 +706,25 @@ class _TerminalPageState extends State<TerminalPage>
     final uri = Uri.tryParse(raw);
     setState(() => _activeLink = null);
     if (uri == null) return;
+    final host = widget.host;
+    final localPort = localPreviewPort(raw);
+    if (host != null && localPort != null) {
+      try {
+        final proxied = await openWebPreview(
+          host,
+          localPort,
+          initialPath: uri.path.isNotEmpty
+              ? '${uri.path}${uri.hasQuery ? '?${uri.query}' : ''}'
+              : null,
+        );
+        if (proxied != null) {
+          await launchUrl(proxied, mode: LaunchMode.externalApplication);
+          return;
+        }
+      } catch (_) {
+        // Fall through to opening the raw link if proxy setup fails.
+      }
+    }
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
@@ -769,10 +755,9 @@ class _TerminalPageState extends State<TerminalPage>
         _touch = null;
         unawaited(HapticFeedback.mediumImpact());
         final cell = _cellAtGlobal(global);
-        if (cell != null && _ghostty.selectWordAt(cell.$1, cell.$2)) {
-          return;
+        if (cell != null) {
+          _ghostty.selectWordAt(cell.$1, cell.$2);
         }
-        unawaited(_openHistory());
       });
     }
     if (_pointers.length == 2) {
@@ -860,23 +845,6 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  Future<void> _openHistory() => Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => TerminalHistoryPage(
-        title: _info.label,
-        load: () => widget.repository.read(widget.terminal.address),
-        fontSize: _fontSize,
-      ),
-    ),
-  );
-
-  String get _spaceTitle {
-    final space = _info.labels['herdr.space'];
-    if (space != null && space.isNotEmpty) return space;
-    if (_info.folder.isNotEmpty) return _info.folder;
-    return _info.label;
-  }
-
   String get _headerSubtitle {
     final hostName = widget.host?.host.name ?? '';
     final parts = <String>[
@@ -913,7 +881,6 @@ class _TerminalPageState extends State<TerminalPage>
     final l10n = context.l10n;
     final info = _info;
     final live = _ended == null;
-    final paneCount = math.max(1, _siblings.length);
 
     return Scaffold(
       backgroundColor: colors.bg,
@@ -923,16 +890,22 @@ class _TerminalPageState extends State<TerminalPage>
             _HerdrTerminalHeader(
               title: info.label,
               subtitle: _headerSubtitle,
-              paneCount: paneCount,
               status: info.status?.state,
               online: widget.online?.value ?? true,
               onBack: () => Navigator.of(context).maybePop(),
-              onOpenSpaces: _openSpaceOverview,
               onOpenMenu: _openMenu,
+              onNewTerminal: () => unawaited(_newTerminal()),
               onSwipePrev: () => _cycleSibling(-1),
               onSwipeNext: () => _cycleSibling(1),
             ),
             _Notice(online: widget.online, ended: _ended, error: _error),
+            if (_siblings.isNotEmpty)
+              _Tabs(
+                terminals: _siblings,
+                current: widget.terminal.address,
+                onPick: _switchTo,
+                onClose: (terminal) => unawaited(_close(terminal)),
+              ),
             if (_finding)
               _FindBar(
                 controller: _findController,
@@ -965,7 +938,7 @@ class _TerminalPageState extends State<TerminalPage>
                   // Direct typing into the terminal whenever the terminal is live.
                   if (live)
                     _RawKeys(focus: _keysFocus, onText: _output, onKey: _key),
-                  // In-place selection actions: Copy, Select All, Full History.
+                  // In-place selection actions: Copy, Select All.
                   if (_hasSelection)
                     Positioned(
                       top: 10,
@@ -975,10 +948,6 @@ class _TerminalPageState extends State<TerminalPage>
                         child: _SelectionBar(
                           onCopy: _copySelection,
                           onSelectAll: _ghostty.selectAll,
-                          onHistory: () {
-                            _ghostty.clearSelection();
-                            unawaited(_openHistory());
-                          },
                           onClear: _ghostty.clearSelection,
                         ),
                       ),
@@ -1021,27 +990,6 @@ class _TerminalPageState extends State<TerminalPage>
                       ),
                     ),
                   ),
-                  // Back in scrollback: jump to full history or latest output.
-                  if (!_hasSelection)
-                    Positioned(
-                      top: 10,
-                      left: 0,
-                      right: 0,
-                      child: Center(
-                        child: AnimatedScale(
-                          scale: _scrolledBack ? 1 : 0,
-                          duration: BayaMotion.standard,
-                          curve: BayaMotion.spring,
-                          child: ActionChip(
-                            key: const Key('terminal-earlier'),
-                            avatar: const Icon(LucideIcons.history, size: 16),
-                            label: Text(l10n.earlierOutput),
-                            onPressed: _openHistory,
-                            shape: const StadiumBorder(),
-                          ),
-                        ),
-                      ),
-                    ),
                   Positioned(
                     right: 14,
                     bottom: _activeLink != null ? 64 : 12,

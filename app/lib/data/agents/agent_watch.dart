@@ -138,12 +138,14 @@ class AgentWatch {
         chip: waiting ? l10n.approveChip : null,
         since: starts.firstOrNull,
         busy: !waiting,
+        waiting: waiting,
         opens: waiting ? questions.first.opens : ref,
         actions: [
           if (!waiting) NotificationAction(l10n.notifyStop, _stop(ref)),
         ],
       );
     }
+    final total = working.length + questions.length;
     return LiveActivity(
       title: working.isEmpty
           ? l10n.waitingForYouCount(questions.length)
@@ -153,9 +155,14 @@ class AgentWatch {
           : waiting
           ? l10n.waitingForYouCount(questions.length)
           : [for (final (_, s) in working) _title(s)].join(' · '),
-      chip: waiting ? l10n.approveChip : null,
+      chip: waiting
+          ? l10n.approveChip
+          : (working.length > 1 ? '${working.length}×' : null),
       since: starts.firstOrNull,
       busy: !waiting,
+      waiting: waiting,
+      progress: total > 1 ? working.length : null,
+      maxProgress: total > 1 ? total : null,
       opens: waiting
           ? questions.first.opens
           : (host: working.first.$1.key, session: working.first.$2.sessionId),

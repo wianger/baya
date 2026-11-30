@@ -26,6 +26,7 @@ import 'package:app/ui/core/widgets/baya_motion.dart';
 import 'package:app/ui/core/widgets/baya_notice.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
+import 'package:app/ui/preview/web_preview_sheet.dart';
 import 'package:app/ui/terminals/session_terminal.dart';
 import 'package:app/ui/transfer/transfer_flow.dart';
 import 'package:app/ui/workspaces/session_dialogs.dart';
@@ -284,12 +285,19 @@ class ChatPage extends StatelessWidget {
     SessionController session,
     String displayName,
   ) {
+    final syncLabel = switch (session.summary?.syncLevel) {
+      'live' => context.l10n.syncLevelLive,
+      'mirror' => context.l10n.syncLevelMirror,
+      'terminal' => context.l10n.syncLevelTerminal,
+      _ => null,
+    };
+    final agentLabel = session.agentName.isEmpty
+        ? context.l10n.yourAgent
+        : session.agentName;
     return showSessionSheet(
       context,
       title: displayName,
-      agent: session.agentName.isEmpty
-          ? context.l10n.yourAgent
-          : session.agentName,
+      agent: syncLabel == null ? agentLabel : '$agentLabel ($syncLabel)',
       computer: session.host.host.label,
       folder: session.summary?.cwd,
       onTerminal: session.host.isOnline
@@ -302,6 +310,9 @@ class ChatPage extends StatelessWidget {
           : null,
       onFiles: () => context.push('/session-files'),
       onChanges: () => openChanges(context, session),
+      onWebPreview: session.host.isOnline
+          ? () => showWebPreviewSheet(context, session.host)
+          : null,
       onRename: () async {
         final name = await showSessionRenameDialog(
           context,

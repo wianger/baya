@@ -40,6 +40,8 @@ object Agents {
     const val REPLY = "dev.wianger.baya.reply"
     private const val ASKED = "asked_notifications"
     private const val ACCENT = 0xFFE0A93B.toInt()
+    private const val WORKING_COLOR = 0xFF3B6FE8.toInt()
+    private const val WAITING_COLOR = 0xFFF59E0B.toInt()
 
     private var channel: MethodChannel? = null
 
@@ -68,6 +70,13 @@ object Agents {
                     "ask" -> ask(activity, call.argument<Boolean>("settings") == true)
                     "allowed" -> return@setMethodCallHandler result.success(
                         manager(context).areNotificationsEnabled()
+                    )
+                    "canPostPromoted" -> return@setMethodCallHandler result.success(
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                            manager(context).canPostPromotedNotifications()
+                        } else {
+                            false
+                        }
                     )
                     "launch" -> {
                         val session = launch
@@ -196,18 +205,31 @@ object Agents {
             )
         if (since > 0) builder.setWhen(since).setShowWhen(true).setUsesChronometer(true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-            // A Live Update: a chip in the status bar, on the lock screen and
-            // at the top of the shade, counting up the turn or saying what
-            // the agent waits for.
-            // Notification.EXTRA_REQUEST_PROMOTED_ONGOING, as NotificationCompat
-            // sets it: the platform builder has no setter for it.
+            // Android 16 Live Update: promoted ongoing pill in the status bar,
+            // lock screen, and top of the notification shade using ProgressStyle
+            // for both active work and waiting-for-approval states.
             builder.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
             (content["chip"] as? String)?.let { builder.setShortCriticalText(it) }
-            if (content["busy"] == true) {
-                builder.setStyle(Notification.ProgressStyle().setProgressIndeterminate(true))
-            } else {
-                builder.setStyle(Notification.BigTextStyle().bigText(text))
+            val progress = (content["progress"] as? Number)?.toInt()
+            val maxProgress = (content["maxProgress"] as? Number)?.toInt()
+            val waiting = content["waiting"] == true
+            val style = Notification.ProgressStyle()
+            if (progress != null && maxProgress != null && maxProgress > 0) {
+                val clamped = progress.coerceIn(0, maxProgress)
+                val segColor = if (waiting) WAITING_COLOR else WORKING_COLOR
+                style
+                    .setStyledByProgress(true)
+                    .setProgressSegments(listOf(Notification.ProgressStyle.Segment(maxProgress).setColor(segColor)))
+                    .setProgress(clamped)
+            } else if (waiting) {
+                style
+                    .setStyledByProgress(true)
+                    .setProgressSegments(listOf(Notification.ProgressStyle.Segment(100).setColor(WAITING_COLOR)))
+                    .setProgress(50)
+            } else if (content["busy"] == true) {
+                style.setProgressIndeterminate(true)
             }
+            builder.setStyle(style)
         } else {
             builder.setStyle(Notification.BigTextStyle().bigText(text))
         }

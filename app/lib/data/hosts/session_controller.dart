@@ -316,6 +316,46 @@ class SessionController extends ChangeNotifier {
     const Duration(minutes: 1),
   );
 
+  Future<Map<String, dynamic>> gitBranches() =>
+      host.call('_baya/git_branches', {'sessionId': sessionId});
+
+  Future<Map<String, dynamic>> gitCheckout(
+    String branch, {
+    bool create = false,
+  }) => host.call('_baya/git_checkout', {
+    'sessionId': sessionId,
+    'branch': branch,
+    if (create) 'create': true,
+  });
+
+  Future<Map<String, dynamic>> gitStash(String action, {String? message}) =>
+      host.call('_baya/git_stash', {
+        'sessionId': sessionId,
+        'action': action,
+        if (message != null && message.isNotEmpty) 'message': message,
+      });
+
+  Future<Map<String, dynamic>> gitLog({int limit = 20}) =>
+      host.call('_baya/git_log', {'sessionId': sessionId, 'limit': limit});
+
+  /// Starts a new agent session rooted in [cwd] (for example a freshly created
+  /// git worktree) and returns the new `sessionId`.
+  Future<String?> startSessionInFolder(String cwd, {String? title}) async {
+    final agent = summary?.agent;
+    final res = await host.call('session/new', {
+      'cwd': cwd,
+      'mcpServers': const <Object>[],
+      '_meta': {
+        'baya': {
+          if (agent != null && agent.isNotEmpty) 'agent': agent,
+          if (title != null && title.isNotEmpty) 'title': title,
+        },
+      },
+    }, const Duration(minutes: 1));
+    final id = res['sessionId'];
+    return id is String && id.isNotEmpty ? id : null;
+  }
+
   /// Reload after an error.
   Future<void> retry() => _load();
 

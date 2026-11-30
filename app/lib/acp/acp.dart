@@ -785,6 +785,9 @@ class SessionSummary {
   /// What its agent asks the phone through its hook, while it waits.
   final AgentQuestion? question;
 
+  /// Sync fidelity tier reported by Host (`live`, `mirror`, or `terminal`).
+  final String? syncLevel;
+
   /// The agent waits for an answer: in its TUI, or here through its hook.
   bool get waitingForAnswer => paneStatus == 'blocked' || question != null;
 
@@ -803,6 +806,7 @@ class SessionSummary {
     this.blockedKind,
     this.blockedMessage,
     this.question,
+    this.syncLevel,
   });
 
   factory SessionSummary.fromJson(Json json) {
@@ -838,6 +842,7 @@ class SessionSummary {
         _ => null,
       },
       question: AgentQuestion.fromJson(baya['question']),
+      syncLevel: _string(baya['syncLevel']),
     );
   }
 
@@ -853,6 +858,7 @@ class SessionSummary {
         'working': working,
         'running': running,
         if (error != null) 'error': error,
+        if (syncLevel != null) 'syncLevel': syncLevel,
         if (paneStatus != null)
           'herdr': {
             'status': paneStatus,
@@ -885,6 +891,7 @@ class SessionSummary {
     blockedKind: clearBlocked ? null : blockedKind,
     blockedMessage: clearBlocked ? null : blockedMessage,
     question: clearQuestion ? null : question,
+    syncLevel: syncLevel,
   );
 
   @override
@@ -902,6 +909,7 @@ class SessionSummary {
       other.blockedMessage == blockedMessage &&
       other.question?.id == question?.id &&
       other.question?.pendingCount == question?.pendingCount &&
+      other.syncLevel == syncLevel &&
       other.working == working &&
       other.running == running &&
       other.error == error;

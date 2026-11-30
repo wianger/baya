@@ -8,6 +8,7 @@ import 'package:app/data/transport/noise.dart';
 import 'package:app/l10n/app_localizations.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
+import 'package:app/ui/terminals/kitty_png_decoder.dart';
 import 'package:app/ui/terminals/terminal_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -273,7 +274,7 @@ void main() {
   });
 
   testWidgets(
-    'Herdr Space Overview switches between sibling terminals and closes them',
+    'tabs switch between sibling terminals, close them, and header keeps only +',
     (tester) async {
       final link = _Link()
         ..terminals = [
@@ -294,39 +295,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Top-right blue pill shows sibling count (2) and opens Space Overview.
-      expect(find.byKey(const Key('terminal-spaces-pill')), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('terminal-spaces-pill')),
-          matching: find.text('2'),
-        ),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
-      await tester.pumpAndSettle();
+      // Top-right header keeps ONLY the + (add terminal) action.
+      expect(find.byKey(const Key('terminal-new')), findsOneWidget);
+      expect(find.byKey(const Key('terminal-spaces-pill')), findsNothing);
 
-      expect(find.byKey(const Key('terminal-space-page')), findsOneWidget);
+      // Horizontal tab strip shows sibling terminals with inline close buttons.
       expect(find.byKey(const ValueKey('terminal-tab-t1')), findsOneWidget);
       expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
       expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
-      expect(find.byKey(const Key('space-new-terminal')), findsOneWidget);
 
-      // Select tab 2 to preview, then tap card to open it.
+      // Tap tab 2 to switch directly.
       await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('terminal-card-open-t2')));
       await tester.pumpAndSettle();
       expect(link.attaches.last['terminal'], 't2');
       expect(link.attaches.last['observe'], isNot(true));
 
-      // Re-open Space Overview and close t1 from its card menu.
-      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('terminal-tab-t1')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('terminal-tab-menu-t1')));
-      await tester.pumpAndSettle();
+      // Tap inline X on tab 1 to close t1.
       await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t1')));
       await tester.pumpAndSettle();
       expect(link.calls.last.$1, '_baya/terminal_close');
@@ -414,7 +398,7 @@ void main() {
     await tester.pumpAndSettle();
     final initialCols = link.attaches.single['cols'] as int;
 
-    // Manual zoom-out via overflow menu increases terminal columns on phone.
+    // Manual zoom-out via menu (tap header title) increases terminal columns.
     await tester.tap(find.byKey(const Key('terminal-more')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('terminal-zoom-out')));
@@ -461,17 +445,20 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      Future<void> openDockMenu() async {
+        await tester.tap(find.byKey(const Key('terminal-more')));
+        await tester.pumpAndSettle();
+      }
+
       // Fit-to-width toggle from overflow menu when fixed.
       expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('terminal-more')));
-      await tester.pumpAndSettle();
+      await openDockMenu();
       await tester.tap(find.byKey(const Key('terminal-fit-width')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('terminal-fit-box')), findsOneWidget);
 
       // Switch live from fixed computer size to adapt-to-phone mode.
-      await tester.tap(find.byKey(const Key('terminal-more')));
-      await tester.pumpAndSettle();
+      await openDockMenu();
       await tester.tap(find.byKey(const Key('terminal-toggle-adapt')));
       await tester.pumpAndSettle();
       expect(link.attaches.last['observe'], isNot(true));
@@ -480,8 +467,7 @@ void main() {
       // In-terminal search counts visible matches.
       link.paint('alpha beta alpha\r\n');
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('terminal-more')));
-      await tester.pumpAndSettle();
+      await openDockMenu();
       await tester.tap(find.byKey(const Key('terminal-find-toggle')));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -505,27 +491,42 @@ void main() {
   );
 
   testWidgets(
-    'earlier output is read from the computer, newest first in view',
+    'bottom-left 3-page key pill matches Herdr pages 2 (^C ^D ^Z ^L | ~) and 3 (/ - home end pgup pgdn)',
     (tester) async {
       final link = _Link();
-      final repository = TerminalsRepository(link);
       await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          home: TerminalHistoryPage(
-            title: 'claude',
-            load: () => repository.read('t1'),
+        _app(
+          TerminalPage(
+            repository: TerminalsRepository(link),
+            terminal: HerdrTerminal.fromJson(_t('t1')),
           ),
         ),
       );
       await tester.pumpAndSettle();
-      final read = link.calls.single;
-      expect(read.$1, '_baya/terminal_read');
-      expect(read.$2, {'terminal': 't1', 'lines': 10000});
-      expect(find.text('line 3000'), findsOneWidget);
-      expect(find.text('line 1'), findsNothing);
+
+      // Page 2: ^C ^D ^Z ^L | ~
+      await tester.fling(
+        find.byKey(const Key('terminal-key-pager')),
+        const Offset(-500, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-key-suspend')));
+      await tester.tap(find.byKey(const Key('terminal-key-clear')));
+      await tester.pump();
+      expect(link.typed.sublist(link.typed.length - 2), ['\x1a', '\x0c']);
+
+      // Page 3: / - home end pgup pgdn
+      await tester.fling(
+        find.byKey(const Key('terminal-key-pager')),
+        const Offset(-500, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-key-home')));
+      await tester.tap(find.byKey(const Key('terminal-key-pgdn')));
+      await tester.pump();
+      expect(link.typed.last, '\x1b[6~');
     },
   );
 
@@ -584,50 +585,49 @@ void main() {
     expect(ctrl.themeOverride, parsedTheme);
   });
 
-  testWidgets(
-    'Space Overview filters terminals by search query and customizes key bar',
-    (tester) async {
-      final link = _Link()
-        ..terminals = [
-          {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
-          {..._t('t2', status: 'idle', program: 'nvim'), 'cwd': '/w'},
-        ];
-      for (final t in link.terminals) {
-        (t['foreground'] as Map)['cwd'] = t['cwd'];
-      }
-      await tester.pumpWidget(
-        _app(
-          TerminalPage(
-            repository: TerminalsRepository(link),
-            terminal: HerdrTerminal.fromJson(link.terminals[0]),
-          ),
-        ),
+  test(
+    'decodePngToRgba decodes valid PNG bytes and rejects invalid payloads',
+    () {
+      // 1x1 semi-transparent red RGBA PNG (valid zlib IDAT, Sub filter).
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
       );
-      await tester.pumpAndSettle();
-
-      // Open Space Overview and search for "nvim" -> only t2 stays visible.
-      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('space-search-toggle')));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byKey(const Key('space-search')), 'nvim');
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
-      expect(find.byKey(const ValueKey('terminal-tab-t1')), findsNothing);
-      await tester.tap(find.byKey(const Key('space-back')));
-      await tester.pumpAndSettle();
-
-      // Open Customize key bar sheet from overflow menu and save.
-      await tester.tap(find.byKey(const Key('terminal-more')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('terminal-customize-keys')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-keybar-sheet')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('terminal-keybar-save')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-keybar-sheet')), findsNothing);
+      final decoded = decodePngToRgba(Uint8List.fromList(png));
+      expect(decoded, isNotNull);
+      expect(decoded!.width, 1);
+      expect(decoded.height, 1);
+      expect(decoded.rgba, [255, 0, 0, 127]);
+      expect(decodePngToRgba(Uint8List.fromList([1, 2, 3, 4])), isNull);
     },
   );
+
+  testWidgets('dock menu opens customize key bar sheet and saves', (
+    tester,
+  ) async {
+    final link = _Link()
+      ..terminals = [
+        {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
+      ];
+    await tester.pumpWidget(
+      _app(
+        TerminalPage(
+          repository: TerminalsRepository(link),
+          terminal: HerdrTerminal.fromJson(link.terminals[0]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open Customize key bar sheet from header title menu.
+    await tester.tap(find.byKey(const Key('terminal-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('terminal-customize-keys')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('terminal-keybar-sheet')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('terminal-keybar-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('terminal-keybar-sheet')), findsNothing);
+  });
 }
 
 /// A computer whose first paint arrives before its answer to the attach.

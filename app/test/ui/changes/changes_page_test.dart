@@ -186,6 +186,96 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('baya/fix-1'), findsNothing);
 
+    // One-tap launch new agent session inside a worktree.
+    host.handlers['session/new'] = (params) => {
+      'sessionId': 'sess-wt-new',
+      'cwd': params['cwd'],
+    };
+    await tester.tap(find.byKey(const ValueKey('worktree-new-session-1')));
+    await tester.pumpAndSettle();
+    final created = host.calls.lastWhere((c) => c.method == 'session/new');
+    expect(created.params['cwd'], '/repo/.baya/worktrees/exp-2');
+
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    hosts.dispose();
+  });
+
+  testWidgets('switches git branches, stashes changes, and views commit log', (
+    tester,
+  ) async {
+    var currentBranch = 'main';
+    var stashes = <Map<String, dynamic>>[];
+    final host = FakeHost(sessions: [testSession()]);
+    host.handlers['_baya/git_status'] = (_) => {
+      'branch': currentBranch,
+      'upstream': 'origin/$currentBranch',
+      'ahead': 0,
+      'behind': 0,
+      'files': const <Map<String, dynamic>>[],
+    };
+    host.handlers['_baya/git_branches'] = (_) => {
+      'current': currentBranch,
+      'branches': [
+        {'name': 'main', 'current': currentBranch == 'main'},
+        {'name': 'dev', 'current': currentBranch == 'dev'},
+      ],
+    };
+    host.handlers['_baya/git_checkout'] = (params) {
+      currentBranch = params['branch'] as String;
+      return {'branch': currentBranch};
+    };
+    host.handlers['_baya/git_stash'] = (params) {
+      if (params['action'] == 'push') {
+        stashes = [
+          {'ref': 'stash@{0}', 'message': 'WIP on main'},
+        ];
+      } else if (params['action'] == 'pop') {
+        stashes = [];
+      }
+      return {'ok': true, 'stashes': stashes};
+    };
+    host.handlers['_baya/git_log'] = (_) => {
+      'commits': [
+        {
+          'hash': 'a1b2c3d',
+          'subject': 'Add web preview',
+          'author': 'Alice',
+          'relative': '2 minutes ago',
+        },
+      ],
+    };
+
+    final hosts = testHosts(MemoryStorage([testPeer()]), host);
+    await hosts.start();
+    await pumpOnline(tester, hosts);
+    final session = SessionController(hosts.all.single, 's1');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildDarkTheme(),
+        home: ChangesPage(session: session),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('changes-branches')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('branch-dev')));
+    await tester.pumpAndSettle();
+    expect(currentBranch, 'dev');
+
+    // Switch to Stash tab and push a stash.
+    await tester.tap(find.text('Stash'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('git-stash-push')));
+    await tester.pumpAndSettle();
+    expect(find.text('WIP on main'), findsOneWidget);
+
+    // Switch to Log tab and see recent commit.
+    await tester.tap(find.text('Log'));
+    await tester.pumpAndSettle();
+    expect(find.text('Add web preview'), findsOneWidget);
+
     await tester.pumpWidget(const SizedBox());
     session.dispose();
     hosts.dispose();

@@ -16,6 +16,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/terminals/kitty_png_decoder.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -164,9 +165,10 @@ final _plainUrlPattern = RegExp(r'https?://[^\s<>\[\]()"`\x27]+');
 class GhosttyController extends ChangeNotifier {
   GhosttyController({
     required this.onOutput,
-    int scrollback = 10000,
+    int scrollback = 20000,
     this.onClipboardCopy,
   }) {
+    installKittyPngDecoder();
     terminal.scrollbackMaxLines = scrollback;
     terminal.kittyImageStorageLimit = 32 * 1024 * 1024;
     terminal.onWritePty = (data) =>

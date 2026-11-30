@@ -17,6 +17,7 @@ Future<void> showSessionSheet(
   VoidCallback? onTerminal,
   VoidCallback? onFiles,
   VoidCallback? onChanges,
+  VoidCallback? onWebPreview,
   required VoidCallback onRename,
   required Future<void> Function() onDelete,
 }) {
@@ -33,6 +34,7 @@ Future<void> showSessionSheet(
       onTerminal: onTerminal,
       onFiles: onFiles,
       onChanges: onChanges,
+      onWebPreview: onWebPreview,
       onRename: onRename,
       onDelete: onDelete,
     ),
@@ -48,6 +50,7 @@ class _SessionSheet extends StatefulWidget {
     required this.onTerminal,
     required this.onFiles,
     required this.onChanges,
+    required this.onWebPreview,
     required this.onRename,
     required this.onDelete,
   });
@@ -60,6 +63,7 @@ class _SessionSheet extends StatefulWidget {
 
   final VoidCallback? onFiles;
   final VoidCallback? onChanges;
+  final VoidCallback? onWebPreview;
   final VoidCallback onRename;
   final Future<void> Function() onDelete;
 
@@ -140,6 +144,14 @@ class _SessionSheetState extends State<_SessionSheet> {
                 label: l10n.files,
                 chevron: true,
                 onTap: () => _then(files),
+              ),
+            if (widget.onWebPreview case final preview?)
+              BayaRow(
+                key: const ValueKey('session-action-preview'),
+                icon: LucideIcons.globe,
+                label: l10n.webPreview,
+                chevron: true,
+                onTap: () => _then(preview),
               ),
             BayaRow(
               key: const ValueKey('session-action-rename'),

@@ -30,6 +30,9 @@ class LiveActivity {
     this.chip,
     this.since,
     this.busy = true,
+    this.waiting = false,
+    this.progress,
+    this.maxProgress,
     this.opens,
     this.actions = const [],
   });
@@ -43,6 +46,13 @@ class LiveActivity {
 
   /// An agent is at work (an indeterminate bar), rather than waiting.
   final bool busy;
+
+  /// At least one agent is paused awaiting user approval or answer.
+  final bool waiting;
+
+  /// Optional determinate progress value for Android 16 `ProgressStyle`.
+  final int? progress;
+  final int? maxProgress;
   final SessionRef? opens;
   final List<NotificationAction> actions;
 
@@ -52,6 +62,9 @@ class LiveActivity {
     'chip': chip,
     'since': since?.millisecondsSinceEpoch,
     'busy': busy,
+    'waiting': waiting,
+    if (progress != null) 'progress': progress,
+    if (maxProgress != null) 'maxProgress': maxProgress,
     'host': opens?.host,
     'session': opens?.session,
     'actions': [for (final a in actions) a.toMap()],
