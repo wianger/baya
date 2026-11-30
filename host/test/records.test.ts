@@ -367,9 +367,21 @@ describe("a long prompt Claude Code took as a paste", () => {
           message: { id: "m1", role: "assistant", content: [{ type: "text", text: "ok" }] },
         }),
         JSON.stringify({
+          type: "attachment",
+          uuid: "a2b",
+          parentUuid: "a2",
+          attachment: {
+            type: "queued_command",
+            prompt: [
+              { type: "text", text: "[Image #26]buttons between messages" },
+              { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "AAAA" } },
+            ],
+          },
+        }),
+        JSON.stringify({
           type: "user",
           uuid: "a3",
-          parentUuid: "a2",
+          parentUuid: "a2b",
           message: {
             role: "user",
             content: [
@@ -383,7 +395,7 @@ describe("a long prompt Claude Code took as a paste", () => {
     const said = readRecord("claude", path)
       .updates.filter((u) => u["sessionUpdate"] === "user_message_chunk")
       .map((u) => (u["content"] as Record<string, unknown>)["text"]);
-    expect(said).toEqual(["line one\nline two", "look at this"]);
+    expect(said).toEqual(["line one\nline two", "buttons between messages", "look at this"]);
   });
 });
 

@@ -160,7 +160,6 @@ const plain = (content: unknown): string =>
     .map((b) => (typeof b["text"] === "string" ? b["text"] : ""))
     .join("\n");
 
-/** Text a person typed: not a command echo, a hook note or a reminder. */
 /**
  * What the person typed, as they typed it: a slash command
  * (`<command-name>/deep-research</command-name>…<command-args>x`) reads
@@ -235,15 +234,12 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
   chain.reverse();
   const updates: Update[] = [];
   for (const line of chain) {
-    // A message sent while the agent worked, taken in mid-turn.
+    // A message sent while the agent worked, taken in mid-turn: its words
+    // alone, or (with photos) its blocks' words.
     const queued = line["attachment"];
-    if (
-      line["type"] === "attachment" &&
-      isObject(queued) &&
-      queued["type"] === "queued_command" &&
-      typeof queued["prompt"] === "string"
-    ) {
-      const said = personText(queued["prompt"]);
+    if (line["type"] === "attachment" && isObject(queued) && queued["type"] === "queued_command") {
+      const prompt = queued["prompt"];
+      const said = personText(typeof prompt === "string" ? prompt : plain(prompt));
       const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
       if (said) updates.push(...userMessageUpdates(said, id));
       continue;
