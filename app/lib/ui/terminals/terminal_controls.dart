@@ -1,9 +1,998 @@
 part of 'terminal_page.dart';
 
-/// Keys mode: the phone's keyboard typing straight into the terminal. An
-/// invisible field holds a marker the keyboard edits: what is added goes in
-/// as typed, what is taken away as Backspace; hardware keys go as their
-/// sequences.
+/// Herdr mobile's signature blue accent (crisp royal blue in light mode,
+/// luminous sky blue in dark mode).
+Color _herdrBlue(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+    ? const Color(0xFF60A5FA)
+    : const Color(0xFF3B6FE8);
+
+/// Minimal centered Herdr terminal header (`photo-173045.jpg`):
+/// `[Inbox]    title / subtitle (swipeable)    [◫ N] [...]`.
+class _HerdrTerminalHeader extends StatelessWidget {
+  const _HerdrTerminalHeader({
+    required this.title,
+    required this.subtitle,
+    required this.paneCount,
+    required this.onBack,
+    required this.onOpenSpaces,
+    required this.onOpenMenu,
+    required this.onSwipePrev,
+    required this.onSwipeNext,
+  });
+
+  final String title;
+  final String subtitle;
+  final int paneCount;
+  final VoidCallback onBack;
+  final VoidCallback onOpenSpaces;
+  final VoidCallback onOpenMenu;
+  final VoidCallback onSwipePrev;
+  final VoidCallback onSwipeNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final blue = _herdrBlue(context);
+    final l10n = context.l10n;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragEnd: (details) {
+        final v = details.primaryVelocity ?? 0;
+        if (v < -220) {
+          onSwipeNext();
+        } else if (v > 220) {
+          onSwipePrev();
+        }
+      },
+      child: Container(
+        height: 54,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        color: colors.bg,
+        child: Row(
+          children: [
+            IconButton(
+              key: const Key('terminal-back'),
+              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+              onPressed: onBack,
+              icon: Icon(LucideIcons.inbox, size: 22, color: blue),
+            ),
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onOpenSpaces,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w600,
+                        color: colors.text,
+                        height: 1.15,
+                      ),
+                    ),
+                    if (subtitle.isNotEmpty)
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: context.typo.sansBody.copyWith(
+                          fontSize: 12,
+                          color: colors.muted,
+                          height: 1.2,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Tooltip(
+              message: l10n.spacesOverview,
+              child: Material(
+                key: const Key('terminal-spaces-pill'),
+                color: blue.withValues(alpha: 0.14),
+                shape: const StadiumBorder(),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: onOpenSpaces,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(LucideIcons.layers, size: 15, color: blue),
+                        const SizedBox(width: 5),
+                        Text(
+                          '$paneCount',
+                          style: context.typo.sansBody.copyWith(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: blue,
+                            height: 1,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              key: const Key('terminal-more'),
+              tooltip: l10n.textSize,
+              onPressed: onOpenMenu,
+              icon: Icon(LucideIcons.ellipsis, size: 22, color: blue),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Herdr mobile's signature twin floating glass pills at the bottom of the
+/// terminal (`photo-173045.jpg`):
+///
+/// - **Left pill**: 3-page swipeable key bar with `• · ·` page dots
+///   - Page 1: `esc` `ctrl` `alt` `tab` `⇧tab` `✥` (4-way arrow drag pad)
+///   - Page 2: `←` `↑` `↓` `→` `^C` `^D` `home` `end`
+///   - Page 3: `A−` `A+` `/` `-` `|` `~` `*` `$`
+/// - **Right pill**: `↵` (blue Enter) | `⌨` (raw keyboard) | `📝` (Compose sheet)
+class _HerdrFloatingDock extends StatefulWidget {
+  const _HerdrFloatingDock({
+    required this.ctrl,
+    required this.alt,
+    required this.keyboardActive,
+    required this.onCtrl,
+    required this.onAlt,
+    required this.onKey,
+    required this.onShiftTab,
+    required this.onText,
+    required this.onZoomOut,
+    required this.onZoomIn,
+    required this.onEnter,
+    required this.onToggleKeyboard,
+    required this.onOpenCompose,
+  });
+
+  final bool ctrl;
+  final bool alt;
+  final bool keyboardActive;
+  final VoidCallback onCtrl;
+  final VoidCallback onAlt;
+  final ValueChanged<_Key> onKey;
+  final VoidCallback onShiftTab;
+  final ValueChanged<String> onText;
+  final VoidCallback onZoomOut;
+  final VoidCallback onZoomIn;
+  final VoidCallback onEnter;
+  final VoidCallback onToggleKeyboard;
+  final VoidCallback onOpenCompose;
+
+  @override
+  State<_HerdrFloatingDock> createState() => _HerdrFloatingDockState();
+}
+
+class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
+  final _pages = PageController();
+  int _page = 0;
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  void _jumpToPage(int index) {
+    unawaited(HapticFeedback.selectionClick());
+    unawaited(
+      _pages.animateToPage(
+        index,
+        duration: BayaMotion.fast,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
+  BoxDecoration _pillDecoration(BuildContext context) {
+    final colors = context.colors;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return BoxDecoration(
+      color: dark
+          ? colors.surface.withValues(alpha: 0.96)
+          : Colors.white.withValues(alpha: 0.96),
+      borderRadius: BorderRadius.circular(25),
+      border: Border.all(
+        color: dark ? colors.border : Colors.black.withValues(alpha: 0.08),
+      ),
+      boxShadow: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: dark ? 0.35 : 0.08),
+          blurRadius: 14,
+          offset: const Offset(0, 4),
+        ),
+      ],
+    );
+  }
+
+  Widget _keyButton(
+    BuildContext context,
+    String label, {
+    required VoidCallback onTap,
+    bool active = false,
+    IconData? icon,
+    Key? id,
+    String? semanticsLabel,
+  }) {
+    final colors = context.colors;
+    final blue = _herdrBlue(context);
+    final fg = active ? Colors.white : colors.text;
+    return Semantics(
+      button: true,
+      toggled: active ? true : null,
+      label: semanticsLabel ?? label,
+      excludeSemantics: true,
+      child: Material(
+        color: active ? blue : Colors.transparent,
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: id,
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+            child: icon != null
+                ? Icon(icon, size: 17, color: fg)
+                : Text(
+                    label,
+                    style: context.typo.monoSmall.copyWith(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                      color: fg,
+                      height: 1,
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pageRow(List<Widget> children) => Padding(
+    padding: const EdgeInsets.fromLTRB(10, 0, 10, 5),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: children,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final blue = _herdrBlue(context);
+    final l10n = context.l10n;
+
+    return Padding(
+      key: const Key('terminal-keys'),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+      child: Row(
+        children: [
+          // Left Pill: 3-page swipeable key bar + 3-dot page indicator.
+          Expanded(
+            child: Container(
+              height: 50,
+              decoration: _pillDecoration(context),
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                children: [
+                  PageView(
+                    key: const Key('terminal-key-pager'),
+                    controller: _pages,
+                    onPageChanged: (index) => setState(() => _page = index),
+                    children: [
+                      // Page 1: exact match to Herdr mobile screenshot.
+                      _pageRow([
+                        _keyButton(
+                          context,
+                          'esc',
+                          onTap: () => widget.onKey(_Key.escape),
+                        ),
+                        _keyButton(
+                          context,
+                          'ctrl',
+                          id: const Key('terminal-key-ctrl'),
+                          active: widget.ctrl,
+                          onTap: widget.onCtrl,
+                        ),
+                        _keyButton(
+                          context,
+                          'alt',
+                          active: widget.alt,
+                          onTap: widget.onAlt,
+                        ),
+                        _keyButton(
+                          context,
+                          'tab',
+                          onTap: () => widget.onKey(_Key.tab),
+                        ),
+                        _keyButton(
+                          context,
+                          '⇧tab',
+                          id: const Key('terminal-key-shift-tab'),
+                          semanticsLabel: 'Shift+Tab',
+                          onTap: widget.onShiftTab,
+                        ),
+                        _ArrowDpad(
+                          onArrow: widget.onKey,
+                          onTap: () => _jumpToPage(1),
+                        ),
+                      ]),
+                      // Page 2: Arrows + common Ctrl shortcuts + Home/End.
+                      _pageRow([
+                        _keyButton(
+                          context,
+                          '←',
+                          icon: LucideIcons.arrowLeft,
+                          semanticsLabel: 'Left arrow',
+                          onTap: () => widget.onKey(_Key.left),
+                        ),
+                        _keyButton(
+                          context,
+                          '↑',
+                          icon: LucideIcons.arrowUp,
+                          semanticsLabel: 'Up arrow',
+                          onTap: () => widget.onKey(_Key.up),
+                        ),
+                        _keyButton(
+                          context,
+                          '↓',
+                          icon: LucideIcons.arrowDown,
+                          semanticsLabel: 'Down arrow',
+                          onTap: () => widget.onKey(_Key.down),
+                        ),
+                        _keyButton(
+                          context,
+                          '→',
+                          icon: LucideIcons.arrowRight,
+                          semanticsLabel: 'Right arrow',
+                          onTap: () => widget.onKey(_Key.right),
+                        ),
+                        _keyButton(
+                          context,
+                          '^C',
+                          id: const Key('terminal-key-interrupt'),
+                          semanticsLabel: 'Ctrl+C',
+                          onTap: () => widget.onText('\x03'),
+                        ),
+                        _keyButton(
+                          context,
+                          '^D',
+                          semanticsLabel: 'Ctrl+D',
+                          onTap: () => widget.onText('\x04'),
+                        ),
+                      ]),
+                      // Page 3: Manual font zoom (A− / A+) + shell symbols.
+                      _pageRow([
+                        _keyButton(
+                          context,
+                          'A−',
+                          id: const Key('terminal-dock-zoom-out'),
+                          semanticsLabel: 'Zoom out',
+                          onTap: widget.onZoomOut,
+                        ),
+                        _keyButton(
+                          context,
+                          'A+',
+                          id: const Key('terminal-dock-zoom-in'),
+                          semanticsLabel: 'Zoom in',
+                          onTap: widget.onZoomIn,
+                        ),
+                        for (final symbol in const ['/', '-', '|', '~', r'$'])
+                          _keyButton(
+                            context,
+                            symbol,
+                            onTap: () => widget.onText(symbol),
+                          ),
+                      ]),
+                    ],
+                  ),
+                  // 3-dot page indicator centered at the bottom of the left pill.
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 4,
+                    child: IgnorePointer(
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          for (var i = 0; i < 3; i++)
+                            Container(
+                              width: i == _page ? 4.5 : 3.5,
+                              height: i == _page ? 4.5 : 3.5,
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: 2.5,
+                              ),
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: i == _page
+                                    ? colors.text
+                                    : colors.muted.withValues(alpha: 0.45),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          // Right Pill: Enter (blue) | Raw Keyboard | Compose sheet.
+          Container(
+            height: 50,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            decoration: _pillDecoration(context),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  key: const Key('terminal-send-enter'),
+                  tooltip: l10n.enterKey,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onEnter,
+                  icon: Icon(LucideIcons.cornerDownLeft, size: 19, color: blue),
+                ),
+                Material(
+                  color: widget.keyboardActive
+                      ? blue.withValues(alpha: 0.14)
+                      : Colors.transparent,
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: IconButton(
+                    key: const Key('terminal-keyboard-toggle'),
+                    tooltip: l10n.typeIntoTerminal,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: widget.onToggleKeyboard,
+                    icon: Icon(
+                      LucideIcons.keyboard,
+                      size: 19,
+                      color: widget.keyboardActive ? blue : colors.text,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const Key('terminal-compose-open'),
+                  tooltip: l10n.composeReply,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onOpenCompose,
+                  icon: Icon(
+                    LucideIcons.squarePen,
+                    size: 18,
+                    color: colors.text,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Herdr's 4-way cross (`✥`) arrow trackpad button: dragging sends arrow keys
+/// smoothly; a quick tap jumps to Page 2 where individual arrows live.
+class _ArrowDpad extends StatefulWidget {
+  const _ArrowDpad({required this.onArrow, required this.onTap});
+
+  final ValueChanged<_Key> onArrow;
+  final VoidCallback onTap;
+
+  @override
+  State<_ArrowDpad> createState() => _ArrowDpadState();
+}
+
+class _ArrowDpadState extends State<_ArrowDpad> {
+  Offset _acc = Offset.zero;
+  bool _dragged = false;
+  static const _step = 18.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return GestureDetector(
+      key: const Key('terminal-dpad'),
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onTap,
+      onPanStart: (_) {
+        _acc = Offset.zero;
+        _dragged = false;
+      },
+      onPanUpdate: (details) {
+        _acc += details.delta;
+        if (_acc.dx.abs() >= _step && _acc.dx.abs() >= _acc.dy.abs()) {
+          _dragged = true;
+          widget.onArrow(_acc.dx > 0 ? _Key.right : _Key.left);
+          _acc = Offset.zero;
+        } else if (_acc.dy.abs() >= _step && _acc.dy.abs() > _acc.dx.abs()) {
+          _dragged = true;
+          widget.onArrow(_acc.dy > 0 ? _Key.down : _Key.up);
+          _acc = Offset.zero;
+        }
+      },
+      onPanEnd: (_) {
+        if (!_dragged) widget.onTap();
+        _acc = Offset.zero;
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Icon(LucideIcons.move, size: 17, color: colors.text),
+      ),
+    );
+  }
+}
+
+/// Overflow menu sheet (`…` in the top-right): manual font zoom (`A−`/`A+`/
+/// `Reset`), phone-fit vs computer-size toggle, search, history, new, close.
+class _HerdrMenuSheet extends StatelessWidget {
+  const _HerdrMenuSheet({
+    required this.fontSize,
+    required this.cols,
+    required this.rows,
+    required this.fixed,
+    required this.fitWidth,
+    required this.onZoomOut,
+    required this.onZoomIn,
+    required this.onZoomReset,
+    required this.onToggleFixed,
+    required this.onToggleFitWidth,
+    required this.onFind,
+    required this.onHistory,
+    required this.onNewTerminal,
+    required this.onCloseTerminal,
+  });
+
+  final double fontSize;
+  final int cols;
+  final int rows;
+  final bool fixed;
+  final bool fitWidth;
+  final VoidCallback onZoomOut;
+  final VoidCallback onZoomIn;
+  final VoidCallback onZoomReset;
+  final ValueChanged<bool> onToggleFixed;
+  final VoidCallback onToggleFitWidth;
+  final VoidCallback onFind;
+  final VoidCallback onHistory;
+  final VoidCallback onNewTerminal;
+  final VoidCallback onCloseTerminal;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final blue = _herdrBlue(context);
+
+    return Material(
+      color: colors.surface,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+      clipBehavior: Clip.antiAlias,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          16,
+          10,
+          16,
+          16 + MediaQuery.paddingOf(context).bottom,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 36,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 14),
+              decoration: BoxDecoration(
+                color: colors.border,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            // Manual text size / zoom row.
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: colors.inputFill,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        l10n.textSize,
+                        style: context.typo.sansBody.copyWith(
+                          fontSize: BayaType.footnote,
+                          fontWeight: FontWeight.w600,
+                          color: colors.text,
+                        ),
+                      ),
+                      Text(
+                        '${fontSize.toStringAsFixed(1)} pt · $cols × $rows',
+                        style: context.typo.monoSmall.copyWith(
+                          fontSize: 11.5,
+                          color: colors.muted2,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Spacer(),
+                  OutlinedButton(
+                    key: const Key('terminal-zoom-out'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(44, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: onZoomOut,
+                    child: const Text('A−'),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton(
+                    key: const Key('terminal-zoom-in'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(44, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    onPressed: onZoomIn,
+                    child: const Text('A+'),
+                  ),
+                  const SizedBox(width: 6),
+                  TextButton(
+                    key: const Key('terminal-zoom-reset'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: onZoomReset,
+                    child: Text(l10n.resetSize, style: TextStyle(color: blue)),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            // Adapt to phone size vs Keep computer size.
+            ListTile(
+              key: const Key('terminal-toggle-adapt'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(
+                fixed ? LucideIcons.smartphone : LucideIcons.monitor,
+                size: 19,
+                color: blue,
+              ),
+              title: Text(fixed ? l10n.adaptToPhone : l10n.computerSize),
+              subtitle: Text(
+                fixed
+                    ? '$cols × $rows (${l10n.computerSize})'
+                    : '$cols × $rows (${l10n.adaptToPhone})',
+                style: context.typo.monoSmall.copyWith(
+                  fontSize: 11.5,
+                  color: colors.muted,
+                ),
+              ),
+              onTap: () => onToggleFixed(!fixed),
+            ),
+            if (fixed)
+              ListTile(
+                key: const Key('terminal-fit-width'),
+                dense: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                leading: Icon(
+                  fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
+                  size: 19,
+                  color: colors.text,
+                ),
+                title: Text(fitWidth ? l10n.actualSize : l10n.fitToWidth),
+                onTap: onToggleFitWidth,
+              ),
+            ListTile(
+              key: const Key('terminal-find-toggle'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(LucideIcons.search, size: 19, color: colors.text),
+              title: Text(l10n.findInTerminal),
+              onTap: onFind,
+            ),
+            ListTile(
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(LucideIcons.history, size: 19, color: colors.text),
+              title: Text(l10n.earlierOutput),
+              onTap: onHistory,
+            ),
+            ListTile(
+              key: const Key('terminal-new'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(LucideIcons.squarePlus, size: 19, color: blue),
+              title: Text(l10n.newTerminalHere),
+              onTap: onNewTerminal,
+            ),
+            ListTile(
+              key: const Key('terminal-close-current'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(LucideIcons.trash2, size: 19, color: colors.error),
+              title: Text(l10n.delete, style: TextStyle(color: colors.error)),
+              onTap: onCloseTerminal,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Herdr-style Compose modal sheet: multiline editor with Paste, Voice
+/// Dictation (when SpeechService is available), and Photo upload (uploads to
+/// computer and inserts remote path into the input).
+class _HerdrComposeSheet extends StatefulWidget {
+  const _HerdrComposeSheet({this.speech, this.host, this.sessionId});
+
+  final SpeechService? speech;
+  final HostConnection? host;
+  final String? sessionId;
+
+  @override
+  State<_HerdrComposeSheet> createState() => _HerdrComposeSheetState();
+}
+
+class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
+  final _controller = TextEditingController();
+  final _focus = FocusNode();
+  bool _recording = false;
+  bool _uploading = false;
+  String? _status;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    if (_recording) unawaited(widget.speech?.cancel());
+    _controller.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty || !mounted) return;
+    final sel = _controller.selection;
+    final current = _controller.text;
+    final insertAt = sel.isValid ? sel.start : current.length;
+    final endAt = sel.isValid ? sel.end : current.length;
+    final next = current.replaceRange(insertAt, endAt, text);
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: insertAt + text.length),
+    );
+  }
+
+  Future<void> _toggleVoice() async {
+    final speech = widget.speech;
+    if (speech == null) return;
+    if (_recording) {
+      final heard = await speech.stop();
+      if (!mounted) return;
+      setState(() {
+        _recording = false;
+        _status = null;
+      });
+      if (heard.isNotEmpty) {
+        final sep =
+            _controller.text.isNotEmpty && !_controller.text.endsWith(' ')
+            ? ' '
+            : '';
+        _controller.text = '${_controller.text}$sep$heard';
+        _controller.selection = TextSelection.collapsed(
+          offset: _controller.text.length,
+        );
+      }
+      return;
+    }
+    final avail = await speech.init();
+    if (!mounted) return;
+    if (avail case SpeechReady(:final localeId)) {
+      setState(() {
+        _recording = true;
+        _status = context.l10n.transcribing;
+      });
+      await speech.start(
+        localeId: localeId,
+        maxDuration: const Duration(minutes: 2),
+      );
+    }
+  }
+
+  Future<void> _attachPhoto() async {
+    final host = widget.host;
+    final sessionId = widget.sessionId;
+    if (host == null || sessionId == null || _uploading) return;
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (picked == null || !mounted) return;
+    setState(() => _uploading = true);
+    try {
+      final file = File(picked.path);
+      final size = await file.length();
+      final transfer = FileTransfer(HostTransferLink(host, sessionId));
+      final uploaded = await transfer.upload(
+        PhoneFile(name: picked.name, size: size, read: file.openRead),
+      );
+      if (!mounted) return;
+      final sep = _controller.text.isNotEmpty && !_controller.text.endsWith(' ')
+          ? ' '
+          : '';
+      _controller.text = '${_controller.text}$sep${uploaded.path}';
+      _controller.selection = TextSelection.collapsed(
+        offset: _controller.text.length,
+      );
+    } catch (error) {
+      if (mounted) setState(() => _status = '$error');
+    } finally {
+      if (mounted) setState(() => _uploading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final blue = _herdrBlue(context);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+        ),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          10,
+          16,
+          14 + MediaQuery.paddingOf(context).bottom,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: colors.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            TextField(
+              key: const Key('terminal-compose'),
+              controller: _controller,
+              focusNode: _focus,
+              minLines: 2,
+              maxLines: 6,
+              keyboardType: TextInputType.multiline,
+              textInputAction: TextInputAction.newline,
+              style: context.typo.sansBody.copyWith(fontSize: BayaType.body),
+              decoration: InputDecoration(
+                hintText: l10n.terminalComposeHint,
+                filled: true,
+                fillColor: colors.inputFill,
+                contentPadding: const EdgeInsets.all(14),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            if (_status != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  _status!,
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.caption,
+                    color: _recording ? blue : colors.muted2,
+                  ),
+                ),
+              ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                TextButton.icon(
+                  onPressed: _paste,
+                  icon: const Icon(LucideIcons.clipboardPaste, size: 16),
+                  label: Text(l10n.paste),
+                ),
+                if (widget.speech != null)
+                  IconButton(
+                    tooltip: l10n.voiceInput,
+                    onPressed: _toggleVoice,
+                    icon: Icon(
+                      _recording ? LucideIcons.square : LucideIcons.mic,
+                      size: 19,
+                      color: _recording ? colors.error : colors.text,
+                    ),
+                  ),
+                if (widget.host != null && widget.sessionId != null)
+                  IconButton(
+                    tooltip: l10n.attachPhoto,
+                    onPressed: _uploading ? null : _attachPhoto,
+                    icon: _uploading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(LucideIcons.image, size: 19, color: colors.text),
+                  ),
+                const Spacer(),
+                FilledButton.icon(
+                  key: const Key('terminal-send'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: blue,
+                    foregroundColor: Colors.white,
+                    shape: const StadiumBorder(),
+                  ),
+                  onPressed: () => Navigator.of(context).pop(_controller.text),
+                  icon: const Icon(LucideIcons.cornerDownLeft, size: 16),
+                  label: Text(l10n.sendMessage),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Direct raw keyboard input into the terminal: an invisible field holds a
+/// marker the soft keyboard edits, forwarding typed characters and hardware
+/// keys straight into the PTY.
 class _RawKeys extends StatefulWidget {
   const _RawKeys({
     required this.focus,
@@ -20,7 +1009,6 @@ class _RawKeys extends StatefulWidget {
 }
 
 class _RawKeysState extends State<_RawKeys> {
-  /// What the field holds between keys: something to delete.
   static const _marker = '  ';
   final _field = TextEditingController(text: _marker);
 
@@ -69,7 +1057,6 @@ class _RawKeysState extends State<_RawKeys> {
       _ => null,
     };
     if (key == null) {
-      // Ctrl+letter from a hardware keyboard.
       final char = event.character;
       if (HardwareKeyboard.instance.isControlPressed &&
           char != null &&
@@ -112,126 +1099,6 @@ class _RawKeysState extends State<_RawKeys> {
   );
 }
 
-/// The terminals of one place (a space, a folder) as tabs: the agent's and
-/// the shells beside it; the one shown is marked.
-class _Tabs extends StatelessWidget {
-  const _Tabs({
-    required this.terminals,
-    required this.current,
-    required this.onPick,
-    required this.onClose,
-  });
-
-  final List<HerdrTerminal> terminals;
-  final String current;
-  final ValueChanged<HerdrTerminal> onPick;
-  final ValueChanged<HerdrTerminal> onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 44,
-      child: ListView(
-        key: const Key('terminal-tabs'),
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        children: [
-          for (final terminal in terminals)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: _Tab(
-                terminal: terminal,
-                selected: terminal.address == current,
-                onPick: () => onPick(terminal),
-                onClose: () => onClose(terminal),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-/// One terminal: what it is, its name, and a way to close it, centred.
-class _Tab extends StatelessWidget {
-  const _Tab({
-    required this.terminal,
-    required this.selected,
-    required this.onPick,
-    required this.onClose,
-  });
-
-  final HerdrTerminal terminal;
-  final bool selected;
-  final VoidCallback onPick;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    return Material(
-      key: ValueKey('terminal-tab-${terminal.address}'),
-      // The one shown: a tint and a ring, its words still read.
-      color: selected ? colors.accent.withValues(alpha: .14) : colors.inputFill,
-      shape: StadiumBorder(
-        side: BorderSide(
-          color: selected ? colors.accent.withValues(alpha: .6) : colors.border,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onPick,
-        child: Padding(
-          padding: const EdgeInsets.only(left: 10),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                // An agent says what it is doing; a shell doesn't.
-                terminal.status?.app != null
-                    ? LucideIcons.bot
-                    : LucideIcons.squareTerminal,
-                size: 14,
-                color: colors.muted2,
-              ),
-              const SizedBox(width: 6),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 160),
-                child: Text(
-                  terminal.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: context.typo.sansBody.copyWith(
-                    fontSize: BayaType.footnote,
-                    color: colors.text,
-                    height: 1,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              // Its close: plain to see, set apart from the name.
-              Container(width: 1, height: 16, color: colors.border),
-              InkResponse(
-                key: ValueKey('terminal-tab-close-${terminal.address}'),
-                onTap: onClose,
-                radius: 18,
-                child: Semantics(
-                  button: true,
-                  label: context.l10n.closeTerminal(terminal.label),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(6, 4, 10, 4),
-                    child: Icon(LucideIcons.x, size: 16, color: colors.text),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// When the program waits: what it asks, and answers as buttons.
 class _Answers extends StatelessWidget {
   const _Answers({required this.status, required this.onAnswer});
@@ -243,7 +1110,6 @@ class _Answers extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    // Agents' prompts pick by number or y/n, confirm with Enter.
     final answers = <(String, String, Key)>[
       ('1', '1', const Key('terminal-answer-1')),
       ('2', '2', const Key('terminal-answer-2')),
@@ -310,107 +1176,6 @@ class _Answers extends StatelessWidget {
               ],
             ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-/// The phone's way to type: a line written with the phone's keyboard, sent
-/// with Enter; or, toggled, keys straight into the terminal.
-class _Composer extends StatelessWidget {
-  const _Composer({
-    required this.mode,
-    required this.controller,
-    required this.focus,
-    required this.onSubmit,
-    required this.onToggle,
-  });
-
-  final _Input mode;
-  final TextEditingController controller;
-  final FocusNode focus;
-  final VoidCallback onSubmit;
-  final VoidCallback onToggle;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final l10n = context.l10n;
-    final composing = mode == _Input.compose;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
-      color: colors.bg,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          IconButton(
-            key: const Key('terminal-input-mode'),
-            tooltip: composing ? l10n.typeIntoTerminal : l10n.composeLine,
-            onPressed: onToggle,
-            icon: Icon(
-              composing ? LucideIcons.keyboard : LucideIcons.messageSquareText,
-              size: 20,
-            ),
-          ),
-          Expanded(
-            child: AnimatedSwitcher(
-              duration: BayaMotion.fast,
-              child: composing
-                  ? TextField(
-                      key: const Key('terminal-compose'),
-                      controller: controller,
-                      focusNode: focus,
-                      minLines: 1,
-                      maxLines: 4,
-                      // Enter is a new line; the send button sends.
-                      keyboardType: TextInputType.multiline,
-                      textInputAction: TextInputAction.newline,
-                      style: context.typo.sansBody.copyWith(
-                        fontSize: BayaType.body,
-                      ),
-                      decoration: InputDecoration(
-                        isDense: true,
-                        hintText: l10n.terminalComposeHint,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 11,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(22),
-                          borderSide: BorderSide.none,
-                        ),
-                        filled: true,
-                        fillColor: colors.inputFill,
-                      ),
-                    )
-                  : Padding(
-                      key: const Key('terminal-keys-mode'),
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        l10n.typingIntoTerminal,
-                        style: context.typo.sansBody.copyWith(
-                          fontSize: BayaType.footnote,
-                          color: colors.muted,
-                        ),
-                      ),
-                    ),
-            ),
-          ),
-          if (composing)
-            Padding(
-              padding: const EdgeInsets.only(left: 6),
-              child: IconButton.filled(
-                key: const Key('terminal-send'),
-                tooltip: l10n.sendMessage,
-                style: IconButton.styleFrom(
-                  backgroundColor: colors.text,
-                  foregroundColor: colors.bg,
-                ),
-                onPressed: onSubmit,
-                icon: const Icon(LucideIcons.cornerDownLeft, size: 18),
-              ),
-            ),
         ],
       ),
     );
@@ -503,149 +1268,6 @@ class _Always implements ValueListenable<bool> {
   void removeListener(VoidCallback listener) {}
 }
 
-/// The keys a phone keyboard lacks: Esc, Tab, Ctrl and Alt (for the next
-/// key), arrows, and the symbols shells want most.
-class _KeyBar extends StatelessWidget {
-  const _KeyBar({
-    required this.ctrl,
-    required this.alt,
-    required this.onCtrl,
-    required this.onAlt,
-    required this.onKey,
-    required this.onShiftTab,
-    required this.onText,
-  });
-
-  final bool ctrl;
-  final bool alt;
-  final VoidCallback onCtrl;
-  final VoidCallback onAlt;
-  final ValueChanged<_Key> onKey;
-  final VoidCallback onShiftTab;
-  final ValueChanged<String> onText;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    Widget key(
-      String label, {
-      required VoidCallback onTap,
-      bool on = false,
-      IconData? icon,
-      String? semanticsLabel,
-      Key? id,
-    }) {
-      final child = Container(
-        constraints: const BoxConstraints(minWidth: 44),
-        height: 36,
-        alignment: Alignment.center,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        child: icon != null
-            ? Icon(icon, size: 18, color: on ? colors.bg : colors.text)
-            : Text(
-                label,
-                style: context.typo.monoSmall.copyWith(
-                  fontSize: BayaType.footnote,
-                  fontWeight: FontWeight.w600,
-                  color: on ? colors.bg : colors.text,
-                ),
-              ),
-      );
-      final spoken = semanticsLabel ?? label;
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 2.5),
-        child: Semantics(
-          button: true,
-          toggled: on ? true : null,
-          label: spoken,
-          excludeSemantics: true,
-          child: Tooltip(
-            message: spoken,
-            child: Material(
-              color: on ? colors.text : colors.inputFill,
-              shape: const StadiumBorder(),
-              child: InkWell(
-                key: id,
-                customBorder: const StadiumBorder(),
-                onTap: onTap,
-                child: child,
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colors.bg,
-        border: Border(top: BorderSide(color: colors.border)),
-      ),
-      child: SizedBox(
-        height: 48,
-        child: ListView(
-          key: const Key('terminal-keys'),
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          children: [
-            key('esc', onTap: () => onKey(_Key.escape)),
-            key(
-              'ctrl',
-              id: const Key('terminal-key-ctrl'),
-              on: ctrl,
-              onTap: onCtrl,
-            ),
-            key('alt', on: alt, onTap: onAlt),
-            key('tab', onTap: () => onKey(_Key.tab)),
-            key(
-              '⇧tab',
-              id: const Key('terminal-key-shift-tab'),
-              semanticsLabel: 'Shift+Tab',
-              onTap: onShiftTab,
-            ),
-            key(
-              '^C',
-              id: const Key('terminal-key-interrupt'),
-              semanticsLabel: 'Ctrl+C',
-              onTap: () => onText('\x03'),
-            ),
-            key(
-              '←',
-              icon: LucideIcons.arrowLeft,
-              semanticsLabel: 'Left arrow',
-              onTap: () => onKey(_Key.left),
-            ),
-            key(
-              '↑',
-              icon: LucideIcons.arrowUp,
-              semanticsLabel: 'Up arrow',
-              onTap: () => onKey(_Key.up),
-            ),
-            key(
-              '↓',
-              icon: LucideIcons.arrowDown,
-              semanticsLabel: 'Down arrow',
-              onTap: () => onKey(_Key.down),
-            ),
-            key(
-              '→',
-              icon: LucideIcons.arrowRight,
-              semanticsLabel: 'Right arrow',
-              onTap: () => onKey(_Key.right),
-            ),
-            for (final symbol in const ['/', '-', '|', '~', '*', r'$'])
-              key(symbol, onTap: () => onText(symbol)),
-            key('home', onTap: () => onKey(_Key.home)),
-            key('end', onTap: () => onKey(_Key.end)),
-            key('pgup', onTap: () => onKey(_Key.pageUp)),
-            key('pgdn', onTap: () => onKey(_Key.pageDown)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 /// The keys a phone keyboard lacks, as the key bar and keys mode send them.
 enum _Key {
   escape,
@@ -678,8 +1300,6 @@ enum _Key {
     delete => vt.Key.delete,
   };
 
-  /// Its bytes; arrows in the program's cursor mode (`application`: SS3,
-  /// as vim and less ask for), [alt] as a leading Esc.
   String sequence({required bool alt, bool application = false}) {
     final arrow = application ? '\x1bO' : '\x1b[';
     final out = switch (this) {
@@ -763,7 +1383,7 @@ class _FindBar extends StatelessWidget {
                 key: const Key('terminal-find-count'),
                 style: context.typo.monoSmall.copyWith(
                   fontSize: BayaType.caption,
-                  color: matches > 0 ? colors.accent : colors.muted,
+                  color: matches > 0 ? _herdrBlue(context) : colors.muted,
                 ),
               ),
             ),
@@ -797,6 +1417,7 @@ class _SelectionBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
+    final blue = _herdrBlue(context);
     Widget action({
       required Key key,
       required IconData icon,
@@ -812,14 +1433,14 @@ class _SelectionBar extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 14, color: primary ? colors.accent : colors.text),
+            Icon(icon, size: 14, color: primary ? blue : colors.text),
             const SizedBox(width: 5),
             Text(
               label,
               style: context.typo.sansBody.copyWith(
                 fontSize: BayaType.caption,
                 fontWeight: primary ? FontWeight.w600 : FontWeight.w500,
-                color: primary ? colors.accent : colors.text,
+                color: primary ? blue : colors.text,
               ),
             ),
           ],
@@ -890,6 +1511,7 @@ class _LinkBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
+    final blue = _herdrBlue(context);
     return Material(
       key: const Key('terminal-link-pill'),
       color: colors.surface,
@@ -902,7 +1524,7 @@ class _LinkBar extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
         child: Row(
           children: [
-            Icon(LucideIcons.link, size: 14, color: colors.accent),
+            Icon(LucideIcons.link, size: 14, color: blue),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -923,7 +1545,7 @@ class _LinkBar extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
               ),
               onPressed: onOpen,
-              child: Text(l10n.openLink),
+              child: Text(l10n.openLink, style: TextStyle(color: blue)),
             ),
             IconButton(
               key: const Key('terminal-link-copy'),
@@ -972,7 +1594,6 @@ class ScreenModes {
   }
 
   void feed(List<int> bytes) {
-    // Latin-1 keeps every byte one character: the escapes are ASCII.
     final text = _tail + String.fromCharCodes(bytes);
     for (final m in _set.allMatches(text)) {
       final on = m.group(2) == 'h';
@@ -991,7 +1612,6 @@ class ScreenModes {
         }
       }
     }
-    // An escape cut across two chunks is read with the next one.
     final cut = text.lastIndexOf('\x1b');
     _tail = cut >= 0 && text.length - cut < 24 ? text.substring(cut) : '';
   }

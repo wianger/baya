@@ -1,23 +1,26 @@
-/// One of the computer's terminals, full screen, made for a phone, drawn
-/// by Ghostty's terminal engine (libghostty-vt: the computer's own widths
-/// for CJK, emoji and icons).
+/// One of the computer's terminals, styled after Herdr mobile and powered by
+/// Ghostty's terminal engine (libghostty-vt).
 ///
-/// It opens for reading: no keyboard over half the screen until asked for
-/// (a tap). Pinch to change the text size, which changes the terminal's
-/// columns too, so the program on the computer lays itself out for this
-/// screen. Dragging scrolls: a full-screen program's own history through
-/// its wheel, a shell's scrollback here; a flick keeps going. Hold to read
-/// and copy the history as text. Typing goes through a composer by default
-/// (the phone's own keyboard, with autocorrect, voice and paste), sent with
-/// the send button; "keys" mode types straight into the terminal. When the
-/// program waits for an answer, the answers are buttons. The terminal
-/// outlives this page and every connection; coming back paints it as it is
-/// now.
+/// Opens cleanly adapted to the phone's width so lines reflow naturally at any
+/// zoom level (pinch or tap A−/A+ to resize text and columns together). Users
+/// can also toggle "Keep computer size" (observe mode) from the `…` menu.
+///
+/// The minimal header swipes left/right to switch panes and opens the Herdr
+/// Space Overview (`TerminalSpacePage`) from the top-right `[◫ N]` pill.
+/// At the bottom sit Herdr's floating twin pills: a 3-page swipeable key bar
+/// (with 4-way arrow trackpad & zoom keys) on the left, and Enter / Keyboard /
+/// Compose (with paste, voice dictation, and photo upload) on the right.
 library;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/terminals/herdr_terminals.dart';
+import 'package:app/data/transfer/file_transfer.dart';
+import 'package:app/data/voice/speech_service.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
@@ -28,12 +31,15 @@ import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:libghostty/libghostty.dart' as vt;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 part 'terminal_controls.dart';
 part 'terminal_history_page.dart';
+part 'terminal_space_page.dart';
 
 class TerminalPage extends StatefulWidget {
   const TerminalPage({
@@ -41,6 +47,8 @@ class TerminalPage extends StatefulWidget {
     required this.repository,
     required this.terminal,
     this.online,
+    this.host,
+    this.sessionId,
     this.fontSize = 13,
     this.onFontSize,
     this.fixed = false,
@@ -52,12 +60,17 @@ class TerminalPage extends StatefulWidget {
   /// Whether the computer is reachable now, for the reconnecting note.
   final ValueListenable<bool>? online;
 
-  /// The text size to start at, and where a pinch's result is kept.
+  /// Optional host connection & session ID for subtitle host label and
+  /// uploading photos from the Compose sheet straight into the terminal.
+  final HostConnection? host;
+  final String? sessionId;
+
+  /// The text size to start at, and where pinch / zoom changes are saved.
   final double fontSize;
   final ValueChanged<double>? onFontSize;
 
-  /// Shown at its own size, which the computer keeps (a pane shown there
-  /// too): wider than the phone, it is dragged sideways to see all of it.
+  /// Starts in computer-size observe mode when true; defaults to false so the
+  /// terminal adapts and reflows to the phone's screen width.
   final bool fixed;
 
   @override
@@ -66,8 +79,7 @@ class TerminalPage extends StatefulWidget {
 
 const _minFont = 7.0;
 const _maxFont = 24.0;
-
-enum _Input { compose, keys }
+const _defaultFont = 13.0;
 
 class _TerminalPageState extends State<TerminalPage>
     with WidgetsBindingObserver, KeyboardFollow {
@@ -77,8 +89,6 @@ class _TerminalPageState extends State<TerminalPage>
   );
   final GlobalKey _screenKey = GlobalKey();
   final _keysFocus = FocusNode();
-  final _line = TextEditingController();
-  final _lineFocus = FocusNode();
   final _findController = TextEditingController();
   final _findFocus = FocusNode();
   late HerdrTerminal _info = widget.terminal;
@@ -87,6 +97,10 @@ class _TerminalPageState extends State<TerminalPage>
   StreamSubscription<void>? _resets;
   StreamSubscription<void>? _sizes;
   StreamSubscription<void>? _changes;
+
+  /// Whether we currently observe the computer's fixed size (`true`) or adapt
+  /// dynamically to the phone viewport (`false`).
+  late bool _fixed = widget.fixed;
 
   /// A fixed terminal's size on the computer.
   late (int, int) _size = (
@@ -98,10 +112,8 @@ class _TerminalPageState extends State<TerminalPage>
   String? _ended;
   String? _error;
   late double _fontSize = widget.fontSize.clamp(_minFont, _maxFont);
-  _Input _input = _Input.compose;
 
-  /// For `fixed: true` desktop panes, scale the whole grid to fit the phone
-  /// viewport instead of panning horizontally at 1:1 size.
+  /// When `_fixed` is true, scales the whole grid to fit the phone viewport.
   bool _fitWidth = false;
 
   /// Whether the in-terminal search bar is visible.
@@ -114,13 +126,14 @@ class _TerminalPageState extends State<TerminalPage>
   /// Scrolled back from the newest output: the way back down shows.
   bool _scrolledBack = false;
   bool _hasSelection = false;
+  bool _keyboardFocused = false;
 
-  /// While pinching or showing transient status pills (e.g. OSC 52 copied).
+  /// Floating status pill (grid dimensions while zooming, or OSC 52 copied).
   double? _pinchFrom;
   String? _grid;
   Timer? _gridHide;
 
-  // One-shot modifiers from the key bar, for the next key typed.
+  // One-shot modifiers from the floating key pill, for the next key typed.
   bool _ctrl = false;
   bool _alt = false;
 
@@ -128,13 +141,11 @@ class _TerminalPageState extends State<TerminalPage>
   void initState() {
     super.initState();
     followKeyboard();
+    _keysFocus.addListener(_onFocusChanged);
     _ghostty.addListener(_onTerminalChanged);
-    // Its status (waiting for an answer, working) as hc reports it.
     _changes = widget.repository.changes.listen((_) => _refresh());
-    // The terminals beside it, for the tabs.
     unawaited(_refresh());
-    // At its own size: no layout to wait for.
-    if (widget.fixed) {
+    if (_fixed) {
       final cell = terminalCellSize(_fontSize);
       _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
       unawaited(_attach(_size.$1, _size.$2));
@@ -152,15 +163,21 @@ class _TerminalPageState extends State<TerminalPage>
     _gridHide?.cancel();
     _hold?.cancel();
     _wheel.dispose();
+    _keysFocus
+      ..removeListener(_onFocusChanged)
+      ..dispose();
     _ghostty
       ..removeListener(_onTerminalChanged)
       ..dispose();
-    _keysFocus.dispose();
-    _line.dispose();
-    _lineFocus.dispose();
     _findController.dispose();
     _findFocus.dispose();
     super.dispose();
+  }
+
+  void _onFocusChanged() {
+    if (_keyboardFocused != _keysFocus.hasFocus && mounted) {
+      setState(() => _keyboardFocused = _keysFocus.hasFocus);
+    }
   }
 
   void _handleOsc52Copy(String text) {
@@ -172,13 +189,12 @@ class _TerminalPageState extends State<TerminalPage>
   void _showPill(String text) {
     _gridHide?.cancel();
     setState(() => _grid = text);
-    _gridHide = Timer(const Duration(milliseconds: 900), () {
+    _gridHide = Timer(const Duration(milliseconds: 950), () {
       if (mounted) setState(() => _grid = null);
     });
   }
 
-  /// The terminals beside this one: its herdr-app space's, else its
-  /// folder's (the agent's and the shells opened next to it).
+  /// The terminals beside this one: its herdr-app space's, else its folder's.
   List<HerdrTerminal> _siblings = const [];
 
   bool _besides(HerdrTerminal other) {
@@ -208,7 +224,7 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Another terminal of the same place, in this page's stead.
+  /// Switches to another terminal in this space, preserving current fit mode.
   void _switchTo(HerdrTerminal terminal) {
     if (terminal.address == widget.terminal.address) return;
     unawaited(HapticFeedback.selectionClick());
@@ -220,17 +236,28 @@ class _TerminalPageState extends State<TerminalPage>
             repository: widget.repository,
             terminal: terminal,
             online: widget.online,
+            host: widget.host,
+            sessionId: widget.sessionId,
             fontSize: _fontSize,
             onFontSize: widget.onFontSize,
-            // Every terminal at the computer's size, whichever it was
-            // reached from.
-            fixed: true,
+            fixed: _fixed,
           ),
           transitionsBuilder: (_, animation, _, child) =>
               FadeTransition(opacity: animation, child: child),
         ),
       ),
     );
+  }
+
+  /// Swiping the header left/right cycles sibling terminals like Herdr mobile.
+  void _cycleSibling(int delta) {
+    if (_siblings.length < 2) return;
+    final current = _siblings.indexWhere(
+      (t) => t.address == widget.terminal.address,
+    );
+    if (current < 0) return;
+    final next = (current + delta) % _siblings.length;
+    _switchTo(_siblings[next]);
   }
 
   /// Ends [terminal]; closing the one in view shows a neighbour, or leaves.
@@ -282,11 +309,60 @@ class _TerminalPageState extends State<TerminalPage>
 
   void _toBottom() => _ghostty.toBottom();
 
+  /// Adjusts font size manually (from menu, dock Page 3, or reset) and triggers
+  /// immediate grid reflow when adapting to phone width.
+  void _setFontSize(double next) {
+    final stepped = ((next.clamp(_minFont, _maxFont)) * 2).roundToDouble() / 2;
+    if (stepped == _fontSize) return;
+    unawaited(HapticFeedback.selectionClick());
+    setState(() => _fontSize = stepped);
+    widget.onFontSize?.call(stepped);
+    if (_fixed) {
+      final cell = terminalCellSize(stepped);
+      _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
+      _showPill('${_size.$1} × ${_size.$2} · ${stepped.toStringAsFixed(1)}pt');
+    } else {
+      _showPill('${stepped.toStringAsFixed(1)} pt');
+    }
+  }
+
+  /// Switches live between phone-adapted reflow (`fixed: false`) and desktop
+  /// observe mode (`fixed: true`), re-attaching the stream cleanly.
+  void _setFixedMode(bool fixed) {
+    if (_fixed == fixed) return;
+    unawaited(HapticFeedback.selectionClick());
+    final old = _stream;
+    final oldBytes = _bytes;
+    final oldResets = _resets;
+    final oldSizes = _sizes;
+    _stream = null;
+    _bytes = null;
+    _resets = null;
+    _sizes = null;
+    unawaited(oldBytes?.cancel());
+    unawaited(oldResets?.cancel());
+    unawaited(oldSizes?.cancel());
+    unawaited(old?.close());
+    _ghostty.reset();
+    setState(() {
+      _fixed = fixed;
+      _fitWidth = false;
+      _ended = null;
+      _error = null;
+    });
+    if (fixed) {
+      final cell = terminalCellSize(_fontSize);
+      _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
+      unawaited(_attach(_size.$1, _size.$2));
+    }
+  }
+
   /// The view laid out, rotated or zoomed: the first size attaches.
   void _resized(int cols, int rows) {
-    // Its size is the computer's.
-    if (widget.fixed) return;
-    if (_pinchFrom != null) _showGrid(cols, rows);
+    if (_fixed) return;
+    if (_pinchFrom != null || _grid != null) {
+      _showGrid(cols, rows);
+    }
     final stream = _stream;
     if (stream != null) {
       stream.resize(cols, rows);
@@ -295,7 +371,8 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  void _showGrid(int cols, int rows) => _showPill('$cols × $rows');
+  void _showGrid(int cols, int rows) =>
+      _showPill('$cols × $rows · ${_fontSize.toStringAsFixed(1)}pt');
 
   Future<void> _attach(int cols, int rows) async {
     if (_attaching || _stream != null || _ended != null) return;
@@ -305,7 +382,7 @@ class _TerminalPageState extends State<TerminalPage>
         widget.terminal.address,
         cols: cols,
         rows: rows,
-        observe: widget.fixed,
+        observe: _fixed,
       );
       if (!mounted) {
         await stream.close();
@@ -317,7 +394,7 @@ class _TerminalPageState extends State<TerminalPage>
       _sizes = stream.sizes.listen(_sized);
       unawaited(
         stream.ended.then((reason) {
-          if (mounted) setState(() => _ended = reason);
+          if (mounted && _stream == stream) setState(() => _ended = reason);
         }),
       );
       setState(() {
@@ -335,8 +412,10 @@ class _TerminalPageState extends State<TerminalPage>
   void _sized((int, int) size) {
     if (size == _size) return;
     setState(() => _size = size);
-    final cell = terminalCellSize(_fontSize);
-    _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
+    if (_fixed) {
+      final cell = terminalCellSize(_fontSize);
+      _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
+    }
   }
 
   /// Text typed straight into the terminal, with the key bar's one-shot
@@ -384,20 +463,135 @@ class _TerminalPageState extends State<TerminalPage>
     _toBottom();
   }
 
-  /// The composer's line, encoded safely for bracketed paste, then Enter.
-  void _submit() {
-    final text = _line.text;
+  void _sendComposed(String text) {
     unawaited(HapticFeedback.lightImpact());
     if (text.isNotEmpty) {
       _stream?.input(_ghostty.encodePaste(text));
     }
     _stream?.input('\r');
-    _line.clear();
     _toBottom();
   }
 
-  /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`,
-  /// accounting for padding and any `FittedBox` scaling.
+  /// Shows or dismisses the soft keyboard for direct raw typing.
+  void _toggleKeyboard() {
+    if (_ended != null) return;
+    unawaited(HapticFeedback.selectionClick());
+    if (_keysFocus.hasFocus && MediaQuery.viewInsetsOf(context).bottom > 0) {
+      _keysFocus.unfocus();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+    } else {
+      _keysFocus.requestFocus();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+    }
+  }
+
+  /// Opens the Herdr-style Compose modal sheet (multiline text + paste + voice
+  /// dictation + photo upload).
+  Future<void> _openCompose() async {
+    if (_ended != null) return;
+    unawaited(HapticFeedback.selectionClick());
+    SpeechService? speech;
+    try {
+      speech = context.read<SpeechService?>();
+    } catch (_) {
+      speech = null;
+    }
+    final text = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _HerdrComposeSheet(
+        speech: speech,
+        host: widget.host,
+        sessionId: widget.sessionId,
+      ),
+    );
+    if (!mounted || text == null) return;
+    _sendComposed(text);
+  }
+
+  /// Opens the Herdr-style Space / Panes Overview screen (`photo-173041.jpg`).
+  Future<void> _openSpaceOverview() async {
+    unawaited(HapticFeedback.selectionClick());
+    final terminals = _siblings.isNotEmpty ? _siblings : [_info];
+    final result = await Navigator.of(context).push<_SpaceAction>(
+      MaterialPageRoute<_SpaceAction>(
+        builder: (_) => TerminalSpacePage(
+          title: _spaceTitle,
+          repository: widget.repository,
+          terminals: terminals,
+          activeAddress: widget.terminal.address,
+          activeController: _ghostty,
+          onCloseTerminal: _close,
+        ),
+      ),
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case _SpaceSelect(:final terminal):
+        _switchTo(terminal);
+      case _SpaceCreate():
+        unawaited(_newTerminal());
+    }
+  }
+
+  /// Opens the `…` overflow menu with Zoom (`A−`/`A+`/`Reset`), Phone-Fit vs
+  /// Computer-Size toggle, Find, History, New, and Close.
+  Future<void> _openMenu() async {
+    unawaited(HapticFeedback.selectionClick());
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => _HerdrMenuSheet(
+          fontSize: _fontSize,
+          cols: _ghostty.cols,
+          rows: _ghostty.rows,
+          fixed: _fixed,
+          fitWidth: _fitWidth,
+          onZoomOut: () {
+            _setFontSize(_fontSize - 1);
+            setSheetState(() {});
+          },
+          onZoomIn: () {
+            _setFontSize(_fontSize + 1);
+            setSheetState(() {});
+          },
+          onZoomReset: () {
+            _setFontSize(_defaultFont);
+            setSheetState(() {});
+          },
+          onToggleFixed: (fixed) {
+            Navigator.of(sheetContext).pop();
+            _setFixedMode(fixed);
+          },
+          onToggleFitWidth: () {
+            Navigator.of(sheetContext).pop();
+            setState(() => _fitWidth = !_fitWidth);
+          },
+          onFind: () {
+            Navigator.of(sheetContext).pop();
+            _toggleFind();
+          },
+          onHistory: () {
+            Navigator.of(sheetContext).pop();
+            unawaited(_openHistory());
+          },
+          onNewTerminal: () {
+            Navigator.of(sheetContext).pop();
+            unawaited(_newTerminal());
+          },
+          onCloseTerminal: () {
+            Navigator.of(sheetContext).pop();
+            unawaited(_close(_info));
+          },
+        ),
+      ),
+    );
+  }
+
+  /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`.
   (int, int)? _cellAtGlobal(Offset globalPosition) {
     final box = _screenKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return null;
@@ -418,7 +612,7 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   /// A tap on the terminal clears selection, reveals a tapped link if present,
-  /// or brings up the keyboard for typing.
+  /// or brings up the keyboard for direct typing.
   void _tapped(Offset globalPosition) {
     if (_ghostty.hasSelection) {
       _ghostty.clearSelection();
@@ -438,12 +632,8 @@ class _TerminalPageState extends State<TerminalPage>
     }
     if (_activeLink != null) setState(() => _activeLink = null);
     if (_ended != null) return;
-    final focus = _input == _Input.compose ? _lineFocus : _keysFocus;
-    // Already its field's (the keyboard put away by hand): show it again.
-    if (focus.hasFocus || _input == _Input.keys) {
-      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
-    }
-    focus.requestFocus();
+    _keysFocus.requestFocus();
+    unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
   }
 
   Future<void> _copySelection() async {
@@ -487,18 +677,6 @@ class _TerminalPageState extends State<TerminalPage>
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
-  void _toggleInput() {
-    unawaited(HapticFeedback.selectionClick());
-    setState(() {
-      _input = _input == _Input.compose ? _Input.keys : _Input.compose;
-    });
-    // Once the view has rebuilt for the new mode.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      (_input == _Input.keys ? _keysFocus : _lineFocus).requestFocus();
-    });
-  }
-
   // ── touch: tap, hold, drag, pinch ─────────────────────────────────────
 
   final _pointers = <int, Offset>{};
@@ -509,14 +687,8 @@ class _TerminalPageState extends State<TerminalPage>
     return (points[0] - points[1]).distance;
   }
 
-  /// Where and when a one-finger touch began, to tell a tap from a drag.
   (Offset, Duration)? _touch;
-
-  /// Holding still opens the history as text, to select and copy.
   Timer? _hold;
-
-  /// A drag turns the program's wheel (a full-screen program keeps its own
-  /// history) or scrolls the scrollback here, flicks included.
   late final _wheel = WheelDriver(onTurns: _turn);
 
   void _down(PointerDownEvent event) {
@@ -556,12 +728,10 @@ class _TerminalPageState extends State<TerminalPage>
     final from = _pinchFrom;
     if (_pointers.length == 2 && start != null && from != null && start > 8) {
       final size = (from * _spread / start).clamp(_minFont, _maxFont);
-      // Half-point steps: each one changes the grid, so not every frame.
       final stepped = (size * 2).roundToDouble() / 2;
       if (stepped != _fontSize) setState(() => _fontSize = stepped);
       return;
     }
-    // One finger, mostly up or down (sideways sees a wide terminal).
     if (_pointers.length != 1 || event.delta.dy.abs() < event.delta.dx.abs()) {
       return;
     }
@@ -594,15 +764,12 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// [turns] of the wheel, up when positive: to a full-screen program, or
-  /// this view's scrollback on the main screen.
   void _turn(int turns) {
     if (!_ghostty.altScreen) {
       _ghostty.scroll(-turns);
       return;
     }
     final up = turns > 0;
-    // The middle of the screen, 1-based, where the program's main view is.
     final x = _ghostty.cols ~/ 2 + 1;
     final y = _ghostty.rows ~/ 2 + 1;
     final button = up ? 64 : 65;
@@ -614,8 +781,6 @@ class _TerminalPageState extends State<TerminalPage>
     _stream?.input(one * turns.abs());
   }
 
-  /// A shell beside this terminal: its folder, its herdr-app space, at the
-  /// size the computer gives it.
   Future<void> _newTerminal() async {
     final info = _info;
     try {
@@ -624,7 +789,6 @@ class _TerminalPageState extends State<TerminalPage>
         space: info.labels['herdr.space'],
       );
       if (!mounted) return;
-      // Among the tabs, in this page's stead: back still leads to the chat.
       _switchTo(terminal);
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
@@ -641,10 +805,26 @@ class _TerminalPageState extends State<TerminalPage>
     ),
   );
 
-  /// A fixed terminal at its own size: either scaled cleanly to fit the phone
-  /// viewport (overview) or shown 1:1 and dragged sideways.
+  String get _spaceTitle {
+    final space = _info.labels['herdr.space'];
+    if (space != null && space.isNotEmpty) return space;
+    if (_info.folder.isNotEmpty) return _info.folder;
+    return _info.label;
+  }
+
+  String get _headerSubtitle {
+    final hostName = widget.host?.host.name ?? '';
+    final parts = <String>[
+      if (_info.folder.isNotEmpty) _info.folder,
+      if (hostName.isNotEmpty) hostName,
+      _info.address,
+    ];
+    return parts.join(' · ');
+  }
+
+  /// Fixed desktop terminal: either scaled to fit width or panned sideways.
   Widget _fit(Widget view) {
-    if (!widget.fixed) return view;
+    if (!_fixed) return view;
     if (_fitWidth) {
       return SizedBox.expand(
         key: const Key('terminal-fit-box'),
@@ -668,49 +848,24 @@ class _TerminalPageState extends State<TerminalPage>
     final l10n = context.l10n;
     final info = _info;
     final live = _ended == null;
+    final paneCount = math.max(1, _siblings.length);
+
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: BayaHeader(
-        title: info.label,
-        subtitle: '${info.address} · ${info.folder}',
-        monoSubtitle: true,
-        actions: [
-          if (widget.fixed)
-            HeaderAction(
-              key: const Key('terminal-fit-width'),
-              icon: _fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
-              tooltip: _fitWidth ? l10n.actualSize : l10n.fitToWidth,
-              onPressed: () {
-                unawaited(HapticFeedback.selectionClick());
-                setState(() => _fitWidth = !_fitWidth);
-              },
-            ),
-          HeaderAction(
-            key: const Key('terminal-find-toggle'),
-            icon: LucideIcons.search,
-            tooltip: l10n.findInTerminal,
-            onPressed: _toggleFind,
-          ),
-          HeaderAction(
-            key: const Key('terminal-new'),
-            icon: LucideIcons.squarePlus,
-            tooltip: l10n.newTerminalHere,
-            onPressed: _newTerminal,
-          ),
-        ],
-      ),
       body: SafeArea(
-        top: false,
         child: Column(
           children: [
+            _HerdrTerminalHeader(
+              title: info.label,
+              subtitle: _headerSubtitle,
+              paneCount: paneCount,
+              onBack: () => Navigator.of(context).maybePop(),
+              onOpenSpaces: _openSpaceOverview,
+              onOpenMenu: _openMenu,
+              onSwipePrev: () => _cycleSibling(-1),
+              onSwipeNext: () => _cycleSibling(1),
+            ),
             _Notice(online: widget.online, ended: _ended, error: _error),
-            if (_siblings.isNotEmpty)
-              _Tabs(
-                terminals: _siblings,
-                current: widget.terminal.address,
-                onPick: _switchTo,
-                onClose: _close,
-              ),
             if (_finding)
               _FindBar(
                 controller: _findController,
@@ -734,14 +889,14 @@ class _TerminalPageState extends State<TerminalPage>
                           key: const Key('terminal-screen'),
                           controller: _ghostty,
                           fontSize: _fontSize,
-                          fixed: widget.fixed,
+                          fixed: _fixed,
                           onResize: _resized,
                         ),
                       ),
                     ),
                   ),
-                  // Keys mode: what the phone's keyboard types goes in.
-                  if (live && _input == _Input.keys)
+                  // Direct typing into the terminal whenever the terminal is live.
+                  if (live)
                     _RawKeys(focus: _keysFocus, onText: _output, onKey: _key),
                   // In-place selection actions: Copy, Select All, Full History.
                   if (_hasSelection)
@@ -781,7 +936,7 @@ class _TerminalPageState extends State<TerminalPage>
                         onClose: () => setState(() => _activeLink = null),
                       ),
                     ),
-                  // The grid while pinching: the program's new size.
+                  // Grid size / zoom / OSC 52 pill.
                   Positioned(
                     top: 12,
                     left: 0,
@@ -799,8 +954,7 @@ class _TerminalPageState extends State<TerminalPage>
                       ),
                     ),
                   ),
-                  // Back in the scrollback: further back is the whole
-                  // history as text, on its own page.
+                  // Back in scrollback: jump to full history or latest output.
                   if (!_hasSelection)
                     Positioned(
                       top: 10,
@@ -851,45 +1005,28 @@ class _TerminalPageState extends State<TerminalPage>
                     ? _Answers(status: info.status!, onAnswer: _send)
                     : const SizedBox(width: double.infinity),
               ),
-              _KeyBar(
+              _HerdrFloatingDock(
                 ctrl: _ctrl,
                 alt: _alt,
+                keyboardActive: _keyboardFocused,
                 onCtrl: () {
-                  final next = !_ctrl;
-                  final switched = next && _input == _Input.compose;
-                  setState(() {
-                    _ctrl = next;
-                    if (switched) _input = _Input.keys;
-                  });
-                  if (switched) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted) _keysFocus.requestFocus();
-                    });
-                  }
+                  unawaited(HapticFeedback.selectionClick());
+                  setState(() => _ctrl = !_ctrl);
+                  if (_ctrl) _keysFocus.requestFocus();
                 },
                 onAlt: () {
-                  final next = !_alt;
-                  final switched = next && _input == _Input.compose;
-                  setState(() {
-                    _alt = next;
-                    if (switched) _input = _Input.keys;
-                  });
-                  if (switched) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted) _keysFocus.requestFocus();
-                    });
-                  }
+                  unawaited(HapticFeedback.selectionClick());
+                  setState(() => _alt = !_alt);
+                  if (_alt) _keysFocus.requestFocus();
                 },
                 onKey: _key,
                 onShiftTab: () => _key(_Key.tab, shift: true),
                 onText: _send,
-              ),
-              _Composer(
-                mode: _input,
-                controller: _line,
-                focus: _lineFocus,
-                onSubmit: _submit,
-                onToggle: _toggleInput,
+                onZoomOut: () => _setFontSize(_fontSize - 1),
+                onZoomIn: () => _setFontSize(_fontSize + 1),
+                onEnter: () => _key(_Key.enter),
+                onToggleKeyboard: _toggleKeyboard,
+                onOpenCompose: _openCompose,
               ),
             ],
           ],

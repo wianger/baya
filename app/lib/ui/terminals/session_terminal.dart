@@ -51,11 +51,13 @@ Future<void> openSessionTerminal(
                   terminal.cast<String, dynamic>(),
                 ),
                 online: online,
+                host: host,
+                sessionId: sessionId,
                 fontSize: prefs.terminalFontSize,
                 onFontSize: (size) =>
                     unawaited(prefs.setTerminalFontSize(size)),
-                // A pane shown on the computer too keeps its size there.
-                fixed: result?['observe'] == true,
+                // Adapt to the phone screen width by default (Herdr mobile
+                // style); users can toggle computer size from the menu anytime.
               );
             }
             return _Opening(

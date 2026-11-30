@@ -524,5 +524,14 @@
   "copySelection": "复制",
   "selectAll": "全选",
   "openLink": "打开链接",
-  "noMatches": "无匹配"
+  "noMatches": "无匹配",
+  "adaptToPhone": "自适应手机尺寸",
+  "computerSize": "保持电脑尺寸",
+  "textSize": "字体大小",
+  "resetSize": "重置",
+  "newTerminalCard": "Terminal",
+  "spacesOverview": "全部终端",
+  "composeReply": "编写输入",
+  "attachPhoto": "图片",
+  "voiceInput": "语音"
 }

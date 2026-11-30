@@ -1027,5 +1027,14 @@
   "copySelection": "Copy",
   "selectAll": "Select all",
   "openLink": "Open link",
-  "noMatches": "No matches"
+  "noMatches": "No matches",
+  "adaptToPhone": "Adapt to phone size",
+  "computerSize": "Keep computer size",
+  "textSize": "Text size",
+  "resetSize": "Reset",
+  "newTerminalCard": "Terminal",
+  "spacesOverview": "All terminals",
+  "composeReply": "Compose",
+  "attachPhoto": "Photo",
+  "voiceInput": "Voice"
 }

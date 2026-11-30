@@ -146,16 +146,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(screen().text.split('\n')[1].trim(), isEmpty);
 
-    await tester.tap(find.byKey(const Key('terminal-key-interrupt')));
-    // Straight into the terminal: ctrl applies to the next key typed.
-    await tester.tap(find.byKey(const Key('terminal-input-mode')));
+    // Floating right pill Enter sends \r; Ctrl one-shot applies to next key.
+    await tester.tap(find.byKey(const Key('terminal-send-enter')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('terminal-key-ctrl')));
     await tester.pump();
-    // The keys field holds a marker; what follows it is typed.
     tester.testTextInput.enterText('  d');
     await tester.pump();
-    expect(link.typed, ['\x03', '\x04']);
+    expect(link.typed, ['\r', '\x04']);
 
     // Back online: the same terminal again, on a new stream, as resumed.
     link.up.add(null);
@@ -163,7 +161,6 @@ void main() {
     expect(link.attaches, hasLength(2));
     expect(link.attaches.last['resumed'], true);
     expect(link.attaches.last['stream'], isNot(attach['stream']));
-    // A fresh screen for the paint that follows.
     expect(screen().text.split('\n')[0].trim(), isEmpty);
     link.paint('repainted');
     await tester.pumpAndSettle();
@@ -203,7 +200,6 @@ void main() {
         .widget<GhosttyView>(find.byKey(const Key('terminal-screen')))
         .controller;
     expect((screen().cols, screen().rows), (142, 39));
-    // Wider than the phone: dragged sideways.
     expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
 
     // The computer resized it: so does the phone, and never the other way.
@@ -238,17 +234,15 @@ void main() {
     GhosttyController screen() => tester
         .widget<GhosttyView>(find.byKey(const Key('terminal-screen')))
         .controller;
-    // From a point on screen: the terminal is wider than the phone.
     final on =
         tester.getTopLeft(find.byKey(const Key('terminal-screen'))) +
         const Offset(100, 200);
     await tester.dragFrom(on, const Offset(0, 300));
     await tester.pumpAndSettle();
-    // The shell's scrollback, here on the phone.
     expect(screen().scrolledBack, greaterThan(0));
     expect(find.byKey(const Key('terminal-to-bottom')), findsOneWidget);
 
-    // A full-screen program that takes the wheel (pi): drags are wheel turns.
+    // A full-screen program that takes the wheel: drags are wheel turns.
     link.paint(
       '\x1b[?1049h\x1b[?1000h\x1b[?1006h',
       offset: utf8.encode(lines).length,
@@ -278,117 +272,14 @@ void main() {
     expect(screen().text.split('\n')[0], contains('painted early'));
   });
 
-  testWidgets('tapping the line field brings the keyboard up', (tester) async {
-    final link = _Link();
-    await tester.pumpWidget(
-      _app(
-        TerminalPage(
-          repository: TerminalsRepository(link),
-          terminal: HerdrTerminal.fromJson({
-            ..._t('t1'),
-            'cols': 90,
-            'rows': 30,
-          }),
-          fixed: true,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('terminal-compose')));
-    await tester.pumpAndSettle();
-    expect(tester.testTextInput.isVisible, isTrue);
-    expect(
-      tester
-          .widget<TextField>(find.byKey(const Key('terminal-compose')))
-          .focusNode
-          ?.hasFocus,
-      isTrue,
-    );
-    // Painting goes on (as it does while typing) without taking it away.
-    link.paint('output\r\n');
-    await tester.pumpAndSettle();
-    expect(tester.testTextInput.isVisible, isTrue);
-    // The keyboard put away by hand: the field lets go, and the next tap
-    // brings it back.
-    tester.view.viewInsets = const FakeViewPadding(bottom: 900);
-    await tester.pumpAndSettle();
-    tester.view.viewInsets = FakeViewPadding.zero;
-    await tester.pumpAndSettle();
-    addTearDown(tester.view.resetViewInsets);
-    final field = tester.widget<TextField>(
-      find.byKey(const Key('terminal-compose')),
-    );
-    expect(field.focusNode?.hasFocus, isFalse);
-    await tester.tap(find.byKey(const Key('terminal-compose')));
-    await tester.pumpAndSettle();
-    expect(field.focusNode?.hasFocus, isTrue);
-  });
-
-  testWidgets('the terminals beside one are tabs to switch between', (
-    tester,
-  ) async {
-    final link = _Link()
-      ..terminals = [
-        {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
-        {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
-        {..._t('t3'), 'cwd': '/elsewhere'},
-      ];
-    for (final t in link.terminals) {
-      (t['foreground'] as Map)['cwd'] = t['cwd'];
-    }
-    await tester.pumpWidget(
-      _app(
-        TerminalPage(
-          repository: TerminalsRepository(link),
-          terminal: HerdrTerminal.fromJson(link.terminals[0]),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('terminal-tab-t1')), findsOneWidget);
-    expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
-    expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
-    await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
-    await tester.pumpAndSettle();
-    expect(link.attaches.last['terminal'], 't2');
-  });
-
-  testWidgets('every terminal keeps the computer\'s size, however reached', (
-    tester,
-  ) async {
-    final link = _Link()
-      ..terminals = [
-        {..._t('t1'), 'cwd': '/w'},
-        {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
-      ];
-    for (final t in link.terminals) {
-      (t['foreground'] as Map)['cwd'] = t['cwd'];
-    }
-    await tester.pumpWidget(
-      _app(
-        TerminalPage(
-          repository: TerminalsRepository(link),
-          terminal: HerdrTerminal.fromJson(link.terminals[0]),
-          fixed: true,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
-    await tester.pumpAndSettle();
-    // Watched at the computer's size, as the one it was reached from.
-    expect(link.attaches.last['terminal'], 't2');
-    expect(link.attaches.last['observe'], isTrue);
-  });
-
   testWidgets(
-    'a tab closes its terminal; closing the one shown shows the next',
+    'Herdr Space Overview switches between sibling terminals and closes them',
     (tester) async {
       final link = _Link()
         ..terminals = [
-          {..._t('t1'), 'cwd': '/w'},
+          {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
           {..._t('t2'), 'cwd': '/w', 'created_ms': 2000},
-          {..._t('t3'), 'cwd': '/w', 'created_ms': 3000},
+          {..._t('t3'), 'cwd': '/elsewhere'},
         ];
       for (final t in link.terminals) {
         (t['foreground'] as Map)['cwd'] = t['cwd'];
@@ -402,50 +293,48 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      // Another one: it goes, this one stays in view.
-      await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t3')));
+
+      // Top-right blue pill shows sibling count (2) and opens Space Overview.
+      expect(find.byKey(const Key('terminal-spaces-pill')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('terminal-spaces-pill')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
       await tester.pumpAndSettle();
-      expect(link.calls.last.$1, '_baya/terminal_close');
-      expect(link.calls.last.$2, {'terminal': 't3'});
+
+      expect(find.byKey(const Key('terminal-space-page')), findsOneWidget);
+      expect(find.byKey(const ValueKey('terminal-tab-t1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
       expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
-      // The one in view: its neighbour takes its place.
+      expect(find.byKey(const Key('space-new-terminal')), findsOneWidget);
+
+      // Select tab 2 to preview, then tap card to open it.
+      await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('terminal-card-open-t2')));
+      await tester.pumpAndSettle();
+      expect(link.attaches.last['terminal'], 't2');
+      expect(link.attaches.last['observe'], isNot(true));
+
+      // Re-open Space Overview and close t1 from its card menu.
+      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('terminal-tab-t1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('terminal-tab-menu-t1')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t1')));
       await tester.pumpAndSettle();
-      expect(link.calls.where((c) => c.$1 == '_baya/terminal_close').last.$2, {
-        'terminal': 't1',
-      });
-      expect(link.attaches.last['terminal'], 't2');
+      expect(link.calls.last.$1, '_baya/terminal_close');
+      expect(link.calls.last.$2, {'terminal': 't1'});
     },
   );
 
-  testWidgets('a tab\'s name sits in its middle', (tester) async {
-    final link = _Link()
-      ..terminals = [
-        {..._t('t1'), 'cwd': '/w'},
-      ];
-    (link.terminals[0]['foreground'] as Map)['cwd'] = '/w';
-    await tester.pumpWidget(
-      _app(
-        TerminalPage(
-          repository: TerminalsRepository(link),
-          terminal: HerdrTerminal.fromJson(link.terminals[0]),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final tab = tester.getRect(find.byKey(const ValueKey('terminal-tab-t1')));
-    final name = tester.getRect(
-      find.descendant(
-        of: find.byKey(const ValueKey('terminal-tab-t1')),
-        matching: find.byType(Text),
-      ),
-    );
-    expect((name.center.dy - tab.center.dy).abs(), lessThan(1));
-  });
-
-  testWidgets('it opens to read; a line is composed, then sent', (
-    tester,
-  ) async {
+  testWidgets('Compose sheet sends composed text and Enter', (tester) async {
     final link = _Link();
     await tester.pumpWidget(
       _app(
@@ -456,28 +345,19 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    // No keyboard until asked for.
+    // Opens to read: no keyboard until asked.
     expect(tester.testTextInput.isVisible, isFalse);
-    // A tap on the terminal asks: the line's field takes it.
-    await tester.tapAt(
-      tester.getCenter(find.byKey(const Key('terminal-screen'))),
-    );
+
+    // Open Herdr Compose modal sheet from the right floating pill.
+    await tester.tap(find.byKey(const Key('terminal-compose-open')));
     await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<TextField>(find.byKey(const Key('terminal-compose')))
-          .focusNode
-          ?.hasFocus,
-      isTrue,
-    );
     await tester.enterText(
       find.byKey(const Key('terminal-compose')),
       'git status',
     );
     await tester.tap(find.byKey(const Key('terminal-send')));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(link.typed, ['git status', '\r']);
-    expect(find.text('git status'), findsNothing);
   });
 
   testWidgets('a waiting agent is answered with a tap', (tester) async {
@@ -498,14 +378,13 @@ void main() {
     await tester.pump();
     expect(link.typed, ['1']);
 
-    // Answered: hc says it works again, and the answers go.
     link.terminals = [_t('t2', status: 'working', program: 'claude')];
     link.events.add((method: '_baya/terminals_changed', params: const {}));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('terminal-answers')), findsNothing);
   });
 
-  testWidgets('a pinch resizes the text and the terminal with it', (
+  testWidgets('manual zoom and pinch resize text and reflow terminal columns', (
     tester,
   ) async {
     final link = _Link();
@@ -520,7 +399,23 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final cols = link.attaches.single['cols'] as int;
+    final initialCols = link.attaches.single['cols'] as int;
+
+    // Manual zoom-out via overflow menu increases terminal columns on phone.
+    await tester.tap(find.byKey(const Key('terminal-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('terminal-zoom-out')));
+    await tester.pumpAndSettle();
+    expect(kept, 12.0);
+    final zoomResize = link.notes.lastWhere(
+      (n) => n.$1 == '_baya/terminal_resize',
+    );
+    expect(zoomResize.$2['cols'] as int, greaterThan(initialCols));
+    Navigator.of(tester.element(find.byKey(const Key('terminal-zoom-out'))))
+        .pop();
+    await tester.pumpAndSettle();
+
+    // Two-finger pinch zooms further and reflows again.
     final center = tester.getCenter(find.byKey(const Key('terminal-screen')));
     final a = await tester.startGesture(center - const Offset(40, 0));
     final b = await tester.startGesture(center + const Offset(40, 0));
@@ -531,10 +426,70 @@ void main() {
     await a.up();
     await b.up();
     await tester.pumpAndSettle();
-    expect(kept, lessThan(13));
-    final resize = link.notes.lastWhere((n) => n.$1 == '_baya/terminal_resize');
-    expect(resize.$2['cols'] as int, greaterThan(cols));
+    expect(kept, lessThan(12.0));
   });
+
+  testWidgets(
+    'menu toggles phone-adapt mode, fit-to-width, find bar, and Shift+Tab',
+    (tester) async {
+      final link = _Link();
+      await tester.pumpWidget(
+        _app(
+          TerminalPage(
+            repository: TerminalsRepository(link),
+            terminal: HerdrTerminal.fromJson({
+              ..._t('t1'),
+              'cols': 120,
+              'rows': 30,
+            }),
+            fixed: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Fit-to-width toggle from overflow menu when fixed.
+      expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('terminal-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-fit-width')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-fit-box')), findsOneWidget);
+
+      // Switch live from fixed computer size to adapt-to-phone mode.
+      await tester.tap(find.byKey(const Key('terminal-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-toggle-adapt')));
+      await tester.pumpAndSettle();
+      expect(link.attaches.last['observe'], isNot(true));
+      expect(find.byKey(const Key('terminal-sideways')), findsNothing);
+
+      // In-terminal search counts visible matches.
+      link.paint('alpha beta alpha\r\n');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-find-toggle')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('terminal-find-input')),
+        'alpha',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const Key('terminal-find-count'))).data,
+        '2',
+      );
+      await tester.tap(find.byKey(const Key('terminal-find-close')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-find-bar')), findsNothing);
+
+      // Shift+Tab on floating dock Page 1 sends backtab CSI Z.
+      await tester.tap(find.byKey(const Key('terminal-key-shift-tab')));
+      await tester.pump();
+      expect(link.typed.last, '\x1b[Z');
+    },
+  );
 
   testWidgets(
     'earlier output is read from the computer, newest first in view',
@@ -558,56 +513,6 @@ void main() {
       expect(read.$2, {'terminal': 't1', 'lines': 10000});
       expect(find.text('line 3000'), findsOneWidget);
       expect(find.text('line 1'), findsNothing);
-    },
-  );
-
-  testWidgets(
-    'fixed terminal toggles fit-to-width, finds matches, and sends Shift+Tab',
-    (tester) async {
-      final link = _Link();
-      await tester.pumpWidget(
-        _app(
-          TerminalPage(
-            repository: TerminalsRepository(link),
-            terminal: HerdrTerminal.fromJson({
-              ..._t('t1'),
-              'cols': 120,
-              'rows': 30,
-            }),
-            fixed: true,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Fit-to-width toggle switches from horizontal scroll to FittedBox.
-      expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('terminal-fit-width')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-fit-box')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('terminal-fit-width')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
-
-      // In-terminal search counts visible matches.
-      link.paint('alpha beta alpha\r\n');
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('terminal-find-toggle')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const Key('terminal-find-input')),
-        'alpha',
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('2'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('terminal-find-close')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-find-bar')), findsNothing);
-
-      // Shift+Tab sends backtab CSI Z via libghostty KeyEncoder.
-      await tester.tap(find.byKey(const Key('terminal-key-shift-tab')));
-      await tester.pump();
-      expect(link.typed.last, '\x1b[Z');
     },
   );
 

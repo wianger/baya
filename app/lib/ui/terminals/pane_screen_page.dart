@@ -313,12 +313,12 @@ class _PaneScreenPageState extends State<PaneScreenPage>
           builder: (_) => TerminalPage(
             repository: repository,
             terminal: terminal,
+            host: widget.host,
+            sessionId: widget.sessionId,
             fontSize: prefs?.terminalFontSize ?? 13,
             onFontSize: prefs == null
                 ? null
                 : (size) => unawaited(prefs.setTerminalFontSize(size)),
-            // At the computer's size, as the agent beside it.
-            fixed: true,
           ),
         ),
       );

@@ -504,6 +504,15 @@ class _GhosttyViewState extends State<GhosttyView> {
   final _state = vt.RenderState();
   final _rows = vt.RowIterator();
   final _cells = vt.CellIterator();
+  bool _forceReport = false;
+
+  @override
+  void didUpdateWidget(covariant GhosttyView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.fixed && !widget.fixed) {
+      _forceReport = true;
+    }
+  }
 
   @override
   void dispose() {
@@ -559,7 +568,10 @@ class _GhosttyViewState extends State<GhosttyView> {
           4,
           (constraints.maxHeight / metrics.height).floor(),
         );
-        if (cols != widget.controller.cols || rows != widget.controller.rows) {
+        if (_forceReport ||
+            cols != widget.controller.cols ||
+            rows != widget.controller.rows) {
+          _forceReport = false;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             widget.controller.resize(cols, rows, metrics.width, metrics.height);
