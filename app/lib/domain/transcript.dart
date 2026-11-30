@@ -31,6 +31,44 @@ class Transcript {
     _sequence = 0;
   }
 
+  /// Folds an older page of `session/update`s and prepends them before the
+  /// currently loaded rows while keeping existing row identities intact.
+  void prependUpdates(List<SessionUpdate> olderUpdates) {
+    if (olderUpdates.isEmpty) return;
+    final prefix = Transcript();
+    for (final update in olderUpdates) {
+      prefix.apply(update);
+    }
+    prefix.settle();
+    if (prefix._rows.isEmpty) return;
+    _messages = null;
+    // Give prepended generated ids a unique namespace so keys never collide.
+    final tag = 'h${_sequence++}-';
+    final shifted = <ChatMessage>[
+      for (final row in prefix._rows)
+        switch (row) {
+          UserMsg() => UserMsg(
+            id: '$tag${row.id}',
+            text: row.text,
+            status: row.status,
+            images: row.images,
+          ),
+          AssistantMsg() => AssistantMsg(
+            id: '$tag${row.id}',
+            text: row.text,
+            startup: row.startup,
+          ),
+          ThinkingMsg() => ThinkingMsg(
+            id: '$tag${row.id}',
+            text: row.text,
+            complete: row.complete,
+          ),
+          _ => row,
+        },
+    ];
+    _rows.insertAll(0, shifted);
+  }
+
   /// Shows a prompt right away; its echo from the computer replaces it.
   void addPending(UserMsg message) {
     _messages = null;

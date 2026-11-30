@@ -380,7 +380,14 @@ class GhosttyController extends ChangeNotifier {
       cellWidthPx: cellWidth.round(),
       cellHeightPx: cellHeight.round(),
     );
+    _cacheEpoch++;
     _repaint();
+  }
+
+  /// Current viewport scrollbar metrics from libghostty (`total`, `visible`, `offset`).
+  ({int total, int visible, int offset}) get scrollbar {
+    final sb = terminal.scrollbar;
+    return (total: sb.total, visible: sb.visible, offset: sb.offset);
   }
 
   /// Lines scrolled back from the newest, read accurately from libghostty's
@@ -394,11 +401,27 @@ class GhosttyController extends ChangeNotifier {
   void scroll(int lines) {
     if (lines == 0) return;
     terminal.scrollViewport(lines);
+    _cacheEpoch++;
+    _repaint();
+  }
+
+  /// Jumps the viewport to a normalized scrollback position `ratio` in `[0.0, 1.0]`
+  /// (`0.0` = oldest history, `1.0` = live bottom).
+  void scrollToRatio(double ratio) {
+    final sb = terminal.scrollbar;
+    final maxOffset = math.max(0, sb.total - sb.visible);
+    if (maxOffset == 0) return;
+    final target = (ratio.clamp(0.0, 1.0) * maxOffset).round();
+    final delta = target - sb.offset;
+    if (delta == 0) return;
+    terminal.scrollViewport(delta);
+    _cacheEpoch++;
     _repaint();
   }
 
   void toBottom() {
     terminal.scrollToBottom();
+    _cacheEpoch++;
     _repaint();
   }
 
@@ -655,19 +678,43 @@ class GhosttyController extends ChangeNotifier {
   double? _cachedCellWidth;
   int? _cachedFg;
   int? _cachedBg;
+  int? _cachedScrollOffset;
+  int? _cachedScrollTotal;
+  int? _cachedCols;
+  int? _cachedRows;
+  int? _cachedStateId;
   int _cachedEpoch = -1;
 
-  bool _prepareRowCache(double cellWidth, int fg, int bg) {
+  bool _prepareRowCache(
+    double cellWidth,
+    int fg,
+    int bg,
+    int scrollOffset,
+    int scrollTotal,
+    int cols,
+    int rows,
+    int stateId,
+  ) {
     final stale =
         _cachedCellWidth != cellWidth ||
         _cachedFg != fg ||
         _cachedBg != bg ||
+        _cachedScrollOffset != scrollOffset ||
+        _cachedScrollTotal != scrollTotal ||
+        _cachedCols != cols ||
+        _cachedRows != rows ||
+        _cachedStateId != stateId ||
         _cachedEpoch != _cacheEpoch;
     if (stale) {
       _clearRowPictures();
       _cachedCellWidth = cellWidth;
       _cachedFg = fg;
       _cachedBg = bg;
+      _cachedScrollOffset = scrollOffset;
+      _cachedScrollTotal = scrollTotal;
+      _cachedCols = cols;
+      _cachedRows = rows;
+      _cachedStateId = stateId;
       _cachedEpoch = _cacheEpoch;
     }
     return stale;
@@ -937,14 +984,23 @@ class _GhosttyPainter extends CustomPainter {
     controller._syncKittyImages();
     _paintKittyLayer(canvas, size, belowText: true);
 
-    // A new text size, theme, selection, or search query draws every row again.
+    // A new text size, theme, scroll offset, grid size, selection, or search
+    // query invalidates cached row pictures so scrolled viewports never show
+    // stale or repeated rows.
+    final sb = controller.scrollbar;
     final stale = controller._prepareRowCache(
       metrics.width,
       defaultFg,
       defaultBg,
+      sb.offset,
+      sb.total,
+      controller.cols,
+      controller.rows,
+      identityHashCode(state),
     );
     final pictures = controller._rowPictures;
-    final full = stale || dirty == vt.DirtyState.full;
+    final full =
+        stale || dirty == vt.DirtyState.full || controller.scrolledBack > 0;
     final queryLower = controller.searchQuery.toLowerCase();
     rows.reset(state);
     var y = 0;

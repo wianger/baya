@@ -7,6 +7,7 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/hosts/host_connection.dart';
+import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/launcher/launcher.dart';
 import 'package:app/data/transfer/file_transfer.dart';
 import 'package:app/domain/session_state.dart';
@@ -31,6 +32,7 @@ class SessionController extends ChangeNotifier {
     _online = host.onOnline.listen((_) => unawaited(_load()));
     host.addListener(_onHostChanged);
     _restore();
+    unawaited(_hydrateDiskCache());
     unawaited(_load());
   }
 
@@ -53,6 +55,10 @@ class SessionController extends ChangeNotifier {
   /// back (screen on, new network) fetches only what it missed.
   String? _epoch;
   int _seq = 0;
+  int _earliestIndex = 0;
+  bool _hasOlderHistory = false;
+  bool _loadingOlderHistory = false;
+  final List<Json> _rawUpdates = <Json>[];
   bool _disposed = false;
   String? _error;
   int _inFlightPrompts = 0;
@@ -76,6 +82,10 @@ class SessionController extends ChangeNotifier {
   /// The history arrived from the computer at least once.
   bool get loaded => _loaded;
   bool get loading => _loading;
+
+  /// True when the host holds older history pages before the loaded window.
+  bool get hasOlderHistory => _hasOlderHistory;
+  bool get loadingOlderHistory => _loadingOlderHistory;
 
   /// Why the session could not open, when it could not.
   String? get error => _error;
@@ -141,7 +151,64 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Clears every cached transcript (e.g. after owner identity rotation).
-  static void clearAllCache() => _kept.clear();
+  static void clearAllCache() {
+    _kept.clear();
+    unawaited(TranscriptCache.clearAll());
+  }
+
+  Future<void> _hydrateDiskCache() async {
+    if (_loaded || _disposed) return;
+    final cached = await TranscriptCache.load(host.key, sessionId);
+    if (cached == null || _loaded || _disposed || !_transcript.isEmpty) return;
+    for (final raw in cached.updates) {
+      _transcript.apply(SessionUpdate.fromJson(raw));
+    }
+    _transcript.settle();
+    _rawUpdates
+      ..clear()
+      ..addAll(cached.updates);
+    _epoch = cached.epoch;
+    _seq = cached.seq;
+    _earliestIndex = cached.earliestIndex;
+    _hasOlderHistory = cached.earliestIndex > 0;
+    _loaded = true;
+    _changed();
+  }
+
+  /// Loads the next older page of messages from the host and prepends them.
+  Future<void> loadOlderHistory({int limit = 400}) async {
+    if (_disposed ||
+        _loadingOlderHistory ||
+        !_hasOlderHistory ||
+        !host.isOnline) {
+      return;
+    }
+    _loadingOlderHistory = true;
+    _changed();
+    try {
+      final result = await host.call('_baya/history_page', {
+        'sessionId': sessionId,
+        'beforeIndex': _earliestIndex,
+        'limit': limit,
+      });
+      if (_disposed) return;
+      final rawList = result['updates'];
+      final older = <SessionUpdate>[
+        if (rawList is List)
+          for (final item in rawList)
+            if (item is Map)
+              SessionUpdate.fromJson(item.cast<String, dynamic>()),
+      ];
+      _transcript.prependUpdates(older);
+      _earliestIndex = (result['earliestIndex'] as num?)?.toInt() ?? 0;
+      _hasOlderHistory = result['hasMore'] == true && _earliestIndex > 0;
+    } catch (_) {
+      // Non-fatal: user can retry by scrolling up again.
+    } finally {
+      _loadingOlderHistory = false;
+      _changed();
+    }
+  }
 
   void _restore() {
     final kept = _kept.remove('${host.key}/$sessionId');
@@ -338,6 +405,29 @@ class SessionController extends ChangeNotifier {
   Future<Map<String, dynamic>> gitLog({int limit = 20}) =>
       host.call('_baya/git_log', {'sessionId': sessionId, 'limit': limit});
 
+  Future<Map<String, dynamic>> gitFetch() =>
+      host.call('_baya/git_fetch', {'sessionId': sessionId});
+
+  Future<Map<String, dynamic>> gitPull() =>
+      host.call('_baya/git_pull', {'sessionId': sessionId});
+
+  Future<Map<String, dynamic>> gitStage([List<String>? paths]) =>
+      host.call('_baya/git_stage', {
+        'sessionId': sessionId,
+        if (paths != null && paths.isNotEmpty) 'paths': paths,
+      });
+
+  Future<Map<String, dynamic>> gitUnstage([List<String>? paths]) =>
+      host.call('_baya/git_unstage', {
+        'sessionId': sessionId,
+        if (paths != null && paths.isNotEmpty) 'paths': paths,
+      });
+
+  Future<Map<String, dynamic>> gitCommitDiff(String hash) => host.call(
+    '_baya/git_commit_diff',
+    {'sessionId': sessionId, 'hash': hash},
+  );
+
   /// Starts a new agent session rooted in [cwd] (for example a freshly created
   /// git worktree) and returns the new `sessionId`.
   Future<String?> startSessionInFolder(String cwd, {String? title}) async {
@@ -401,6 +491,16 @@ class SessionController extends ChangeNotifier {
       } else {
         _epoch = null;
       }
+      final historyCursor = meta['historyCursor'];
+      if (historyCursor is Map &&
+          historyCursor['earliestIndex'] is num &&
+          historyCursor['hasMore'] == true) {
+        _earliestIndex = (historyCursor['earliestIndex'] as num).toInt();
+        _hasOlderHistory = _earliestIndex > 0;
+      } else if (resume == null || replaced) {
+        _earliestIndex = 0;
+        _hasOlderHistory = false;
+      }
       _setup = SessionSetup.fromJson(result);
       _config = _setup.configOptions;
       _modes = _setup.modes;
@@ -417,6 +517,7 @@ class SessionController extends ChangeNotifier {
       _held = null;
       if (replaced) {
         _transcript.clear();
+        _rawUpdates.clear();
         _seq = 0;
       }
       for (final event in held) {
@@ -454,6 +555,12 @@ class SessionController extends ChangeNotifier {
 
   void _apply(SessionEvent event) {
     _seen(event.seq);
+    if (event.raw != null) {
+      _rawUpdates.add(event.raw!);
+      if (_rawUpdates.length > 1200) {
+        _rawUpdates.removeRange(0, _rawUpdates.length - 1000);
+      }
+    }
     final update = event.update;
     switch (update) {
       case ConfigUpdate(:final options):
@@ -510,6 +617,20 @@ class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _keepForLater();
+    if (_loaded && _error == null && _rawUpdates.isNotEmpty) {
+      unawaited(
+        TranscriptCache.save(
+          host.key,
+          sessionId,
+          CachedTranscript(
+            epoch: _epoch,
+            seq: _seq,
+            earliestIndex: _earliestIndex,
+            updates: List<Json>.of(_rawUpdates),
+          ),
+        ),
+      );
+    }
     _disposed = true;
     _throttle?.cancel();
     unawaited(_drafts.close());

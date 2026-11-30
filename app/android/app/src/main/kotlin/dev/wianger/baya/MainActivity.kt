@@ -39,6 +39,9 @@ class MainActivity : FlutterActivity() {
         Agents.attach(this, flutterEngine.dartExecutor.binaryMessenger)
         Launcher.attach(this, flutterEngine.dartExecutor.binaryMessenger)
         Moonlight.attach(this, flutterEngine)
+        WebPreviewPlatformView.register(flutterEngine)
+        NetworkMonitor.attach(this, flutterEngine.dartExecutor.binaryMessenger)
+        ClipboardBridge.attach(this, flutterEngine.dartExecutor.binaryMessenger)
 
         textToSpeech = TextToSpeech(this) { status ->
             if (status != TextToSpeech.SUCCESS) return@TextToSpeech
@@ -177,6 +180,7 @@ class MainActivity : FlutterActivity() {
         if (isFinishing) Agents.detach(this)
         Launcher.detach()
         Moonlight.detach(this)
+        NetworkMonitor.detach()
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null

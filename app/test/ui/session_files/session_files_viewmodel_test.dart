@@ -1,10 +1,9 @@
-import 'package:app/domain/contracts/repository.dart';
 import 'package:app/domain/session_files/session_files_repository.dart';
 import 'package:app/ui/session_files/states/session_files_state.dart';
 import 'package:app/ui/session_files/viewmodels/session_files_viewmodel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _Repository extends Repository implements ISessionFilesRepository {
+class _Repository extends ISessionFilesRepository {
   int browseCalls = 0;
   String? lastPath;
   bool lastShowHidden = false;

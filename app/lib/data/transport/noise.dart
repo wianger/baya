@@ -197,7 +197,13 @@ class NoiseSession {
   final CipherState send;
   final CipherState receive;
   final List<int> handshakeHash;
-  const NoiseSession(this.send, this.receive, this.handshakeHash);
+  final bool postQuantum;
+  const NoiseSession(
+    this.send,
+    this.receive,
+    this.handshakeHash, {
+    this.postQuantum = false,
+  });
 }
 
 /// The phone's side of the IK handshake.
@@ -241,8 +247,11 @@ class NoiseInitiator {
     ]);
   }
 
-  /// <- e, ee, se
-  Future<(List<int>, NoiseSession)> readMessage(List<int> message) async {
+  /// <- e, ee, se (+ optional ML-KEM-768 hybrid mixKey before split)
+  Future<(List<int>, NoiseSession)> readMessage(
+    List<int> message, {
+    List<int>? Function(List<int> payload)? decapsulatePq,
+  }) async {
     if (message.length < _dhLen + _tagLen) {
       throw const NoiseException('Handshake reply too short.');
     }
@@ -251,8 +260,15 @@ class NoiseInitiator {
     await _state.mixKey(await _dh(_e, re));
     await _state.mixKey(await _dh(_s, re));
     final payload = await _state.decryptAndHash(message.sublist(_dhLen));
+    final pqSecret = decapsulatePq?.call(payload);
+    if (pqSecret != null) {
+      await _state.mixKey(pqSecret);
+    }
     final (send, receive) = await _state.split();
-    return (payload, NoiseSession(send, receive, _state.hash));
+    return (
+      payload,
+      NoiseSession(send, receive, _state.hash, postQuantum: pqSecret != null),
+    );
   }
 }
 

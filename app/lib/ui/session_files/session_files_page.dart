@@ -65,6 +65,7 @@ class _SessionFilesPageState extends State<SessionFilesPage> {
                     }
                   },
                   onRefresh: vm.refresh,
+                  onSearch: showingFile ? null : () => _openSearch(vm),
                   onToggleHidden: showingFile ? null : vm.toggleHidden,
                   onUpload: state is SessionFilesDirectory
                       ? () => _upload(vm, state.directory.path)
@@ -114,6 +115,34 @@ class _SessionFilesPageState extends State<SessionFilesPage> {
     await saveToPhone(context, transfer, path: file.path, name: file.name);
   }
 
+  Future<void> _openSearch(SessionFilesViewModel vm) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: context.colors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => _WorkspaceSearchSheet(
+        vm: vm,
+        onPickFile: (path, name, {int? line}) {
+          Navigator.of(context).pop();
+          unawaited(
+            vm.openFile(
+              SessionFileEntry(
+                name: name,
+                path: path,
+                kind: SessionFileKind.file,
+              ),
+              line: line,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildBody(
     BuildContext context,
     SessionFilesViewModel vm,
@@ -146,11 +175,13 @@ class _SessionFilesPageState extends State<SessionFilesPage> {
     if (state is SessionFilesFile) {
       return _FileView(
         file: state.file,
+        highlightLine: vm.highlightLine,
         transfer: previewKindFor(state.file.name) == null ? null : _transfer(),
         onOpenElsewhere: () => _save(state.file),
         onOpenPath: (path, name) => vm.openFile(
           SessionFileEntry(name: name, path: path, kind: SessionFileKind.file),
         ),
+        onSaveContent: (updated) => vm.saveFile(state.file, updated),
       );
     }
     final error = state as SessionFilesError;
@@ -170,11 +201,13 @@ class _FilesHeader extends StatelessWidget {
     required this.onBack,
     required this.onRefresh,
     required this.onToggleHidden,
+    this.onSearch,
     this.onUpload,
     this.onSave,
   });
 
   final SessionFilesState state;
+  final VoidCallback? onSearch;
   final VoidCallback? onUpload;
   final VoidCallback? onSave;
   final bool showHidden;
@@ -217,6 +250,13 @@ class _FilesHeader extends StatelessWidget {
           ? context.l10n.backToDirectory
           : context.l10n.backToSession,
       actions: [
+        if (onSearch != null)
+          HeaderAction(
+            key: const ValueKey('session-files-search'),
+            icon: LucideIcons.search,
+            tooltip: context.l10n.search,
+            onPressed: onSearch,
+          ),
         if (onUpload != null)
           HeaderAction(
             key: const ValueKey('session-files-upload'),
@@ -494,11 +534,15 @@ class _FileView extends StatefulWidget {
     required this.transfer,
     required this.onOpenElsewhere,
     required this.onOpenPath,
+    this.highlightLine,
+    this.onSaveContent,
   });
   final SessionFileContent file;
   final FileTransfer? transfer;
   final VoidCallback onOpenElsewhere;
   final void Function(String path, String name) onOpenPath;
+  final int? highlightLine;
+  final Future<SessionFileContent> Function(String content)? onSaveContent;
 
   @override
   State<_FileView> createState() => _FileViewState();
@@ -506,6 +550,54 @@ class _FileView extends StatefulWidget {
 
 class _FileViewState extends State<_FileView> {
   late bool _rendered = _isMarkdown || _delimiter != null;
+  bool _editing = false;
+  bool _saving = false;
+  String? _saveError;
+  late final TextEditingController _editor = TextEditingController(
+    text: widget.file.content ?? '',
+  );
+
+  @override
+  void didUpdateWidget(covariant _FileView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.file.path != widget.file.path ||
+        (!_editing && oldWidget.file.content != widget.file.content)) {
+      _editing = false;
+      _saveError = null;
+      _editor.text = widget.file.content ?? '';
+    }
+  }
+
+  @override
+  void dispose() {
+    _editor.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveEdit() async {
+    final save = widget.onSaveContent;
+    if (save == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      await save(_editor.text);
+      if (!mounted) return;
+      setState(() {
+        _editing = false;
+        _saving = false;
+      });
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(context.l10n.fileSaved)));
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _saveError = '$error';
+      });
+    }
+  }
 
   bool get _isMarkdown =>
       CodeHighlighter.languageForPath(widget.file.name) == 'markdown';
@@ -612,12 +704,95 @@ class _FileViewState extends State<_FileView> {
                           setState(() => _rendered = value.first),
                     ),
                   const Spacer(),
+                  if (!file.truncated && widget.onSaveContent != null) ...[
+                    if (_editing) ...[
+                      TextButton(
+                        key: const Key('file-edit-cancel'),
+                        onPressed: _saving
+                            ? null
+                            : () => setState(() {
+                                _editing = false;
+                                _saveError = null;
+                                _editor.text = file.content ?? '';
+                              }),
+                        child: Text(context.l10n.cancel),
+                      ),
+                      const SizedBox(width: 4),
+                      FilledButton.icon(
+                        key: const Key('file-save-button'),
+                        onPressed: _saving ? null : _saveEdit,
+                        icon: _saving
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(LucideIcons.save, size: 15),
+                        label: Text(context.l10n.save),
+                      ),
+                    ] else
+                      OutlinedButton.icon(
+                        key: const Key('file-edit-toggle'),
+                        onPressed: () => setState(() {
+                          _editor.text = file.content ?? '';
+                          _editing = true;
+                          _saveError = null;
+                        }),
+                        icon: const Icon(LucideIcons.pencil, size: 14),
+                        label: Text(context.l10n.edit),
+                      ),
+                    const SizedBox(width: 6),
+                  ],
                   BayaCopyButton(key: const Key('code-copy'), text: text),
                 ],
               ),
             ),
           ),
-          if (_delimiter != null && _rendered)
+          if (_saveError != null)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+              sliver: SliverToBoxAdapter(
+                child: Text(
+                  _saveError!,
+                  style: context.typo.sansBody.copyWith(
+                    color: context.colors.error,
+                    fontSize: BayaType.caption,
+                  ),
+                ),
+              ),
+            ),
+          if (_editing)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              sliver: SliverToBoxAdapter(
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: context.colors.codeBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: context.colors.accent),
+                  ),
+                  child: TextField(
+                    key: const Key('file-editor'),
+                    controller: _editor,
+                    maxLines: null,
+                    minLines: 14,
+                    keyboardType: TextInputType.multiline,
+                    style: codeTextStyle(context)
+                        .copyWith(color: context.colors.text),
+                    decoration: const InputDecoration(
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      isDense: true,
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else if (_delimiter != null && _rendered)
             SliverPadding(
               padding: const EdgeInsets.symmetric(horizontal: 14),
               sliver: SliverToBoxAdapter(
@@ -642,6 +817,7 @@ class _FileViewState extends State<_FileView> {
                 key: const ValueKey('session-file-content'),
                 code: text,
                 language: CodeHighlighter.languageForPath(file.name),
+                highlightLine: widget.highlightLine,
               ),
             ),
         ],
@@ -717,10 +893,16 @@ class _FileHeader extends StatelessWidget {
 /// A file's lines, numbered and wrapped, built only as they scroll into view
 /// so a large file opens at once; colour arrives from a background isolate.
 class _CodeLines extends StatefulWidget {
-  const _CodeLines({super.key, required this.code, required this.language});
+  const _CodeLines({
+    super.key,
+    required this.code,
+    required this.language,
+    this.highlightLine,
+  });
 
   final String code;
   final String? language;
+  final int? highlightLine;
 
   @override
   State<_CodeLines> createState() => _CodeLinesState();
@@ -768,28 +950,40 @@ class _CodeLinesState extends State<_CodeLines> {
         padding: const EdgeInsets.symmetric(vertical: 10),
         sliver: SliverList.builder(
           itemCount: _lines.length,
-          itemBuilder: (context, index) => Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: gutter,
-                  child: Text(
-                    '${index + 1}',
-                    textAlign: TextAlign.right,
-                    style: numberStyle,
+          itemBuilder: (context, index) {
+            final lineNo = index + 1;
+            final highlighted = widget.highlightLine == lineNo;
+            return Container(
+              color: highlighted
+                  ? colors.accent.withValues(alpha: 0.18)
+                  : Colors.transparent,
+              padding: const EdgeInsets.only(right: 12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: gutter,
+                    child: Text(
+                      '$lineNo',
+                      textAlign: TextAlign.right,
+                      style: highlighted
+                          ? numberStyle.copyWith(
+                              color: colors.accent,
+                              fontWeight: FontWeight.w700,
+                            )
+                          : numberStyle,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text.rich(
-                    CodeHighlighter.spans(_lines[index], style, brightness),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text.rich(
+                      CodeHighlighter.spans(_lines[index], style, brightness),
+                    ),
                   ),
-                ),
-              ],
-            ),
-          ),
+                ],
+              ),
+            );
+          },
         ),
       ),
     );
@@ -952,4 +1146,254 @@ String _formatDate(DateTime value) {
   String two(int number) => number.toString().padLeft(2, '0');
   return '${local.year}-${two(local.month)}-${two(local.day)} '
       '${two(local.hour)}:${two(local.minute)}';
+}
+
+/// Workspace-wide file name (`rg --files` / `git ls-files`) and full-text code
+/// search (`rg --json` / `git grep`) with direct jump to file & line.
+class _WorkspaceSearchSheet extends StatefulWidget {
+  const _WorkspaceSearchSheet({required this.vm, required this.onPickFile});
+
+  final SessionFilesViewModel vm;
+  final void Function(String path, String name, {int? line}) onPickFile;
+
+  @override
+  State<_WorkspaceSearchSheet> createState() => _WorkspaceSearchSheetState();
+}
+
+class _WorkspaceSearchSheetState extends State<_WorkspaceSearchSheet> {
+  final _query = TextEditingController();
+  int _mode = 0; // 0 = files, 1 = code grep
+  Timer? _debounce;
+  bool _searching = false;
+  String? _error;
+  List<FileSearchHit> _files = const [];
+  List<FileGrepHit> _matches = const [];
+  int _seq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_runSearch());
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _query.dispose();
+    super.dispose();
+  }
+
+  void _scheduleSearch() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 220), () {
+      if (mounted) unawaited(_runSearch());
+    });
+  }
+
+  Future<void> _runSearch() async {
+    final token = ++_seq;
+    final text = _query.text.trim();
+    if (_mode == 1 && text.isEmpty) {
+      setState(() {
+        _searching = false;
+        _error = null;
+        _matches = const [];
+      });
+      return;
+    }
+    setState(() {
+      _searching = true;
+      _error = null;
+    });
+    try {
+      if (_mode == 0) {
+        final hits = await widget.vm.searchFiles(text);
+        if (!mounted || token != _seq) return;
+        setState(() {
+          _files = hits;
+          _searching = false;
+        });
+      } else {
+        final hits = await widget.vm.grepFiles(text);
+        if (!mounted || token != _seq) return;
+        setState(() {
+          _matches = hits;
+          _searching = false;
+        });
+      }
+    } catch (error) {
+      if (!mounted || token != _seq) return;
+      setState(() {
+        _error = '$error';
+        _searching = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final bottom = MediaQuery.viewInsetsOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + bottom),
+      child: SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.72,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: SegmentedButton<int>(
+                    key: const Key('workspace-search-mode'),
+                    segments: [
+                      ButtonSegment(value: 0, label: Text(l10n.searchFilesTab)),
+                      ButtonSegment(value: 1, label: Text(l10n.searchCodeTab)),
+                    ],
+                    selected: {_mode},
+                    onSelectionChanged: (next) {
+                      setState(() => _mode = next.first);
+                      unawaited(_runSearch());
+                    },
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(LucideIcons.x, size: 18),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('workspace-search-input'),
+              controller: _query,
+              autofocus: true,
+              onChanged: (_) => _scheduleSearch(),
+              onSubmitted: (_) => unawaited(_runSearch()),
+              decoration: InputDecoration(
+                prefixIcon: const Icon(LucideIcons.search, size: 18),
+                hintText: _mode == 0
+                    ? l10n.searchFilesHint
+                    : l10n.searchCodeHint,
+                isDense: true,
+                suffixIcon: _searching
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : (_query.text.isNotEmpty
+                          ? IconButton(
+                              onPressed: () {
+                                _query.clear();
+                                unawaited(_runSearch());
+                              },
+                              icon: const Icon(LucideIcons.x, size: 16),
+                            )
+                          : null),
+              ),
+            ),
+            const SizedBox(height: 10),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  _error!,
+                  style: context.typo.sansBody.copyWith(
+                    color: colors.error,
+                    fontSize: BayaType.caption,
+                  ),
+                ),
+              ),
+            Expanded(
+              child: _mode == 0
+                  ? (_files.isEmpty && !_searching
+                        ? Center(
+                            child: Text(
+                              l10n.noSearchResults,
+                              style: TextStyle(color: colors.muted),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: _files.length,
+                            separatorBuilder: (_, _) =>
+                                Divider(height: 1, color: colors.border),
+                            itemBuilder: (_, i) {
+                              final hit = _files[i];
+                              return ListTile(
+                                key: ValueKey('search-file-$i'),
+                                dense: true,
+                                leading: Icon(
+                                  _fileIcon(hit.name),
+                                  size: 18,
+                                  color: colors.muted2,
+                                ),
+                                title: Text(hit.name),
+                                subtitle: Text(
+                                  hit.relativePath,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.typo.monoSmall.copyWith(
+                                    color: colors.muted,
+                                    fontSize: BayaType.caption,
+                                  ),
+                                ),
+                                onTap: () =>
+                                    widget.onPickFile(hit.path, hit.name),
+                              );
+                            },
+                          ))
+                  : (_matches.isEmpty && !_searching
+                        ? Center(
+                            child: Text(
+                              _query.text.trim().isEmpty
+                                  ? l10n.searchCodeHint
+                                  : l10n.noSearchResults,
+                              style: TextStyle(color: colors.muted),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: _matches.length,
+                            separatorBuilder: (_, _) =>
+                                Divider(height: 1, color: colors.border),
+                            itemBuilder: (_, i) {
+                              final hit = _matches[i];
+                              return ListTile(
+                                key: ValueKey('search-grep-$i'),
+                                dense: true,
+                                title: Text(
+                                  '${hit.relativePath}:${hit.line}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.typo.monoSmall.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  hit.text.trim(),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.typo.monoSmall.copyWith(
+                                    color: colors.muted2,
+                                    fontSize: BayaType.caption,
+                                  ),
+                                ),
+                                onTap: () => widget.onPickFile(
+                                  hit.path,
+                                  _baseName(hit.path),
+                                  line: hit.line,
+                                ),
+                              );
+                            },
+                          )),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

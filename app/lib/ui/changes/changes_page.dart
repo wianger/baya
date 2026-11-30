@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/routing/adaptive.dart';
@@ -235,10 +237,46 @@ class _ChangesPageState extends State<ChangesPage> {
                         label: '${file['path']}'.split('/').last,
                         subtitle: '${file['path']}',
                         monospaceSubtitle: true,
-                        trailing: _Counts(
-                          added: file['added'] as int? ?? 0,
-                          removed: file['removed'] as int? ?? 0,
-                          fresh: file['status'] == '?',
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _Counts(
+                              added: file['added'] as int? ?? 0,
+                              removed: file['removed'] as int? ?? 0,
+                              fresh: file['status'] == '?',
+                            ),
+                            IconButton(
+                              key: ValueKey('stage-${file['path']}'),
+                              visualDensity: VisualDensity.compact,
+                              tooltip: file['staged'] == true
+                                  ? context.l10n.gitUnstage
+                                  : context.l10n.gitStage,
+                              onPressed: _busy != null
+                                  ? null
+                                  : () => unawaited(
+                                      _run('stage', () async {
+                                        final path = '${file['path']}';
+                                        if (file['staged'] == true) {
+                                          await widget.session.gitUnstage([
+                                            path,
+                                          ]);
+                                        } else {
+                                          await widget.session.gitStage([path]);
+                                        }
+                                        _reload();
+                                      }),
+                                    ),
+                              icon: Icon(
+                                file['staged'] == true
+                                    ? LucideIcons.minusCircle
+                                    : LucideIcons.plusCircle,
+                                size: 17,
+                                color: file['staged'] == true
+                                    ? colors.warning
+                                    : colors.success,
+                              ),
+                            ),
+                          ],
                         ),
                         chevron: true,
                         onTap: () async {
@@ -997,6 +1035,35 @@ class _GitBranchesSheetState extends State<_GitBranchesSheet> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const Key('git-fetch-btn'),
+                          onPressed: _busy
+                              ? null
+                              : () => _run(() => widget.session.gitFetch()),
+                          icon: const Icon(LucideIcons.downloadCloud, size: 15),
+                          label: Text(l10n.gitFetch),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const Key('git-pull-btn'),
+                          onPressed: _busy
+                              ? null
+                              : () => _run(() => widget.session.gitPull()),
+                          icon: const Icon(
+                            LucideIcons.gitPullRequestArrow,
+                            size: 15,
+                          ),
+                          label: Text(l10n.gitPull),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 240),
                     child: SingleChildScrollView(
@@ -1147,6 +1214,17 @@ class _GitBranchesSheetState extends State<_GitBranchesSheet> {
                         subtitle:
                             '${c['hash']} · ${c['author']} · ${c['relative']}',
                         monospaceSubtitle: true,
+                        chevron: true,
+                        onTap: () => unawaited(
+                          showBayaSheet<void>(
+                            context,
+                            title: '${c['hash']} · ${c['subject']}',
+                            builder: (_) => _CommitDiffSheet(
+                              session: widget.session,
+                              hash: '${c['hash']}',
+                            ),
+                          ),
+                        ),
                       ),
                   ],
                 ),
@@ -1165,6 +1243,108 @@ class _GitBranchesSheetState extends State<_GitBranchesSheet> {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _CommitDiffSheet extends StatefulWidget {
+  const _CommitDiffSheet({required this.session, required this.hash});
+
+  final SessionController session;
+  final String hash;
+
+  @override
+  State<_CommitDiffSheet> createState() => _CommitDiffSheetState();
+}
+
+class _CommitDiffSheetState extends State<_CommitDiffSheet> {
+  late final Future<Map<String, dynamic>> _diff = widget.session.gitCommitDiff(
+    widget.hash,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return FutureBuilder<Map<String, dynamic>>(
+      future: _diff,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          );
+        }
+        if (snapshot.hasError) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: Text(
+              '${snapshot.error}',
+              style: TextStyle(color: colors.error),
+            ),
+          );
+        }
+        final data = snapshot.data!;
+        final stat = '${data['stat'] ?? ''}';
+        final patch = '${data['diff'] ?? ''}';
+        final lines = patch.split('\n');
+        return SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.65,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '${data['author'] ?? ''} · ${data['relative'] ?? ''}',
+                style: context.typo.monoSmall.copyWith(color: colors.muted2),
+              ),
+              if (stat.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: colors.codeBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    stat,
+                    style: context.typo.monoSmall.copyWith(fontSize: 11.5),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: colors.codeBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: ListView.builder(
+                    itemCount: lines.length,
+                    itemBuilder: (_, i) {
+                      final line = lines[i];
+                      final color =
+                          line.startsWith('+') && !line.startsWith('+++')
+                          ? colors.success
+                          : line.startsWith('-') && !line.startsWith('---')
+                          ? colors.error
+                          : line.startsWith('@@')
+                          ? colors.accent
+                          : colors.text;
+                      return Text(
+                        line,
+                        style: context.typo.monoSmall.copyWith(
+                          fontSize: 11.5,
+                          color: color,
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

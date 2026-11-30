@@ -311,7 +311,11 @@ class ChatPage extends StatelessWidget {
       onFiles: () => context.push('/session-files'),
       onChanges: () => openChanges(context, session),
       onWebPreview: session.host.isOnline
-          ? () => showWebPreviewSheet(context, session.host)
+          ? () => showWebPreviewSheet(
+              context,
+              session.host,
+              sessionId: session.sessionId,
+            )
           : null,
       onRename: () async {
         final name = await showSessionRenameDialog(
@@ -385,6 +389,9 @@ class ChatPage extends StatelessWidget {
       onAsk: session.askAbout,
       // The agent's TUI takes Esc as "stop", and sends what was queued.
       onSendNow: session.cancel,
+      hasOlder: session.hasOlderHistory,
+      loadingOlder: session.loadingOlderHistory,
+      onLoadOlder: () => unawaited(session.loadOlderHistory()),
     );
   }
 

@@ -1,7 +1,6 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:app/domain/contracts/repository.dart';
 import 'package:app/domain/session_files/session_files_repository.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/session_files/session_files_page.dart';
@@ -13,7 +12,7 @@ import 'package:provider/provider.dart';
 
 import '../../support/fonts.dart';
 
-class _PreviewRepository extends Repository implements ISessionFilesRepository {
+class _PreviewRepository extends ISessionFilesRepository {
   @override
   Future<SessionDirectoryListing> browse({
     String? path,

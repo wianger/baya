@@ -5,11 +5,12 @@
 /// zoom level (pinch or tap A−/A+ to resize text and columns together). Users
 /// can also toggle "Keep computer size" (observe mode) from the `…` menu.
 ///
-/// The minimal header swipes left/right to switch panes and opens the Herdr
-/// Space Overview (`TerminalSpacePage`) from the top-right `[◫ N]` pill.
+/// The Chat-matched header swipes left/right to switch panes, keeps a pure `+`
+/// button on top-right, and displays horizontal pill tabs with inline close.
 /// At the bottom sit Herdr's floating twin pills: a 3-page swipeable key bar
-/// (with 4-way arrow trackpad & zoom keys) on the left, and Enter / Keyboard /
-/// Compose (with paste, voice dictation, and photo upload) on the right.
+/// (with 4-way arrow popover) on the left, and Enter / Keyboard / Compose
+/// (borderless cursor-only editor with paste, voice dictation, and photo upload)
+/// on the right.
 library;
 
 import 'dart:async';
@@ -20,9 +21,12 @@ import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/terminals/herdr_terminals.dart';
 import 'package:app/data/transfer/file_transfer.dart';
 import 'package:app/l10n/l10n.dart';
+import 'package:app/ui/chat/voice/states/voice_input_state.dart';
+import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
+import 'package:app/ui/preview/web_preview_page.dart';
 import 'package:app/ui/preview/web_preview_sheet.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/keyboard_follow.dart';
@@ -718,7 +722,18 @@ class _TerminalPageState extends State<TerminalPage>
               : null,
         );
         if (proxied != null) {
-          await launchUrl(proxied, mode: LaunchMode.externalApplication);
+          if (mounted) {
+            await Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => WebPreviewPage(
+                  host: host,
+                  port: localPort,
+                  url: proxied,
+                  sessionId: widget.sessionId,
+                ),
+              ),
+            );
+          }
           return;
         }
       } catch (_) {
@@ -990,8 +1005,22 @@ class _TerminalPageState extends State<TerminalPage>
                       ),
                     ),
                   ),
+                  // Draggable right-edge history scrollbar for fast navigation across 20,000 lines.
                   Positioned(
-                    right: 14,
+                    top: 8,
+                    right: 2,
+                    bottom: 8,
+                    child: _TerminalScrollbar(
+                      controller: _ghostty,
+                      onScrubbing: (label) {
+                        if (label != null) {
+                          _showPill(label);
+                        }
+                      },
+                    ),
+                  ),
+                  Positioned(
+                    right: 22,
                     bottom: _activeLink != null ? 64 : 12,
                     child: AnimatedScale(
                       scale: _scrolledBack ? 1 : 0,

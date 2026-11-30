@@ -290,6 +290,12 @@ class FakeHostSocket implements HostSocket {
   Stream<Json> get messages => _messages.stream;
 
   @override
+  bool get postQuantum => false;
+
+  @override
+  String? get activeEndpoint => null;
+
+  @override
   void send(Json message) =>
       scheduleMicrotask(() => peer.receive(jsonDecode(jsonEncode(message))));
 

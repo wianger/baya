@@ -12,6 +12,7 @@ import 'dart:convert';
 
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/transport/inbound.dart';
+import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
@@ -47,6 +48,13 @@ abstract class HostSocket {
 
   /// Completes when the socket closes, with the host's code and reason.
   Future<SocketClosed> get closed;
+
+  /// True when the transport negotiated hybrid X25519 + ML-KEM-768 keys.
+  bool get postQuantum => false;
+
+  /// The endpoint URL currently carrying this connection, if known.
+  String? get activeEndpoint => null;
+
   Future<void> close();
 }
 
@@ -57,10 +65,17 @@ typedef HostSocketFactory = Future<HostSocket> Function({
 });
 
 class WsHostSocket implements HostSocket {
-  WsHostSocket._(this._ws, this._session);
+  WsHostSocket._(this._ws, this._session, this._endpoint);
 
   final WebSocketChannel _ws;
   final NoiseSession _session;
+  final String _endpoint;
+
+  @override
+  bool get postQuantum => _session.postQuantum;
+
+  @override
+  String get activeEndpoint => _endpoint;
 
   /// Decrypts and parses what arrives, off the UI isolate.
   late final InboundWorker _inbound;
@@ -119,6 +134,7 @@ class WsHostSocket implements HostSocket {
     try {
       await ws.ready;
       final edPublic = (await identity.extractPublicKey()).bytes;
+      final pqKeys = mlKem768KeyGen();
       final initiator = await NoiseInitiator.create(
         prologue: noisePrologue,
         staticKey: await x25519KeyPair(
@@ -128,11 +144,35 @@ class WsHostSocket implements HostSocket {
       );
       ws.sink.add(
         await initiator.writeMessage(
-          utf8.encode(jsonEncode({'ed25519': base64.encode(edPublic)})),
+          utf8.encode(
+            jsonEncode({
+              'ed25519': base64.encode(edPublic),
+              'pqEk': base64.encode(pqKeys.encapsulationKey),
+            }),
+          ),
         ),
       );
-      final (_, session) = await initiator.readMessage(await reply.future);
-      final ready = WsHostSocket._(ws, session);
+      final (_, session) = await initiator.readMessage(
+        await reply.future,
+        decapsulatePq: (replyPayload) {
+          try {
+            final parsed = jsonDecode(utf8.decode(replyPayload));
+            if (parsed is Map && parsed['pqCt'] is String) {
+              final ct = base64.decode(parsed['pqCt'] as String);
+              if (ct.length == mlKem768CiphertextLength) {
+                return mlKem768Decapsulate(
+                  pqKeys.decapsulationKey,
+                  Uint8List.fromList(ct),
+                );
+              }
+            }
+          } catch (_) {
+            // Classical fallback for older hosts that do not negotiate ML-KEM-768.
+          }
+          return null;
+        },
+      );
+      final ready = WsHostSocket._(ws, session, endpoint);
       await ready._startInbound();
       socket = ready;
       for (final frame in pending) {

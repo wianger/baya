@@ -66,16 +66,77 @@ class SessionFilesRepository extends Repository
   @override
   Future<SessionFileContent> read(String path) async {
     final data = await _call('_baya/read_file', {'path': path});
-    return SessionFileContent(
-      name: data['name'] as String,
-      path: data['path'] as String,
-      size: (data['size'] as num).toInt(),
-      modifiedAt: _timestamp(data['modifiedAt']),
-      content: data['content'] as String?,
-      binary: data['binary'] == true,
-      truncated: data['truncated'] == true,
-    );
+    return _parseFile(data);
   }
+
+  @override
+  Future<SessionFileContent> write(
+    String path,
+    String content, {
+    DateTime? expectedModifiedAt,
+  }) async {
+    final data = await _call('_baya/write_file', {
+      'path': path,
+      'content': content,
+      if (expectedModifiedAt != null)
+        'expectedModifiedAt': expectedModifiedAt.millisecondsSinceEpoch,
+    });
+    return _parseFile(data);
+  }
+
+  @override
+  Future<List<FileSearchHit>> searchFiles(
+    String query, {
+    int limit = 100,
+  }) async {
+    final data = await _call('_baya/file_search', {
+      'query': query,
+      'limit': limit,
+    });
+    final raw = data['files'];
+    if (raw is! List) return const [];
+    return [
+      for (final item in raw)
+        if (item is Map)
+          FileSearchHit(
+            name: '${item['name'] ?? ''}',
+            path: '${item['path'] ?? ''}',
+            relativePath: '${item['relativePath'] ?? ''}',
+          ),
+    ];
+  }
+
+  @override
+  Future<List<FileGrepHit>> grepFiles(String query, {int limit = 120}) async {
+    final data = await _call('_baya/file_grep', {
+      'query': query,
+      'limit': limit,
+    });
+    final raw = data['matches'];
+    if (raw is! List) return const [];
+    return [
+      for (final item in raw)
+        if (item is Map)
+          FileGrepHit(
+            path: '${item['path'] ?? ''}',
+            relativePath: '${item['relativePath'] ?? ''}',
+            line: (item['line'] as num?)?.toInt() ?? 1,
+            column: (item['column'] as num?)?.toInt() ?? 1,
+            text: '${item['text'] ?? ''}',
+          ),
+    ];
+  }
+
+  SessionFileContent _parseFile(Map<String, dynamic> data) =>
+      SessionFileContent(
+        name: data['name'] as String,
+        path: data['path'] as String,
+        size: (data['size'] as num).toInt(),
+        modifiedAt: _timestamp(data['modifiedAt']),
+        content: data['content'] as String?,
+        binary: data['binary'] == true,
+        truncated: data['truncated'] == true,
+      );
 
   DateTime? _timestamp(Object? raw) {
     final milliseconds = (raw as num?)?.toInt();

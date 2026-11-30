@@ -292,10 +292,16 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
 
   Future<void> _pushClipboard() async {
     unawaited(HapticFeedback.selectionClick());
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text;
-    if (text == null || text.isEmpty) return;
     try {
+      final image = await RemoteScreenSession.readLocalClipboardImage();
+      if (image != null && image.isNotEmpty) {
+        await _session.pushClipboardImage(image);
+        if (mounted) _showToast(context.l10n.clipboardImageSentToPc);
+        return;
+      }
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final text = data?.text;
+      if (text == null || text.isEmpty) return;
       await _session.pushClipboard(text);
       if (mounted) _showToast(context.l10n.clipboardSentToPc);
     } catch (_) {
@@ -306,12 +312,49 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
   Future<void> _pullClipboard() async {
     unawaited(HapticFeedback.selectionClick());
     try {
-      final text = await _session.pullClipboard();
+      final payload = await _session.pullClipboardPayload();
+      if (payload.imagePng != null && payload.imagePng!.isNotEmpty) {
+        final ok = await RemoteScreenSession.writeLocalClipboardImage(
+          payload.imagePng!,
+        );
+        if (ok && mounted) {
+          _showToast(context.l10n.clipboardImageCopiedFromPc);
+        }
+        return;
+      }
+      final text = payload.text;
       if (text == null || text.isEmpty) return;
       await Clipboard.setData(ClipboardData(text: text));
       if (mounted) _showToast(context.l10n.clipboardCopiedFromPc);
     } catch (_) {
       // Ignore host errors on older hosts.
+    }
+  }
+
+  Future<void> _toggleVirtualDisplay() async {
+    unawaited(HapticFeedback.selectionClick());
+    final next = !_session.virtualDisplayEnabled;
+    final stream = streamFor(
+      ScreenQuality.native,
+      _refresh,
+      displaySize: _displaySize,
+    );
+    final ok = await _session.setVirtualDisplay(
+      enabled: next,
+      width: stream.width,
+      height: stream.height,
+      fps: stream.fps,
+    );
+    if (!mounted) return;
+    if (ok) {
+      _showToast(
+        next
+            ? context.l10n.apolloVirtualDisplayOn
+            : context.l10n.apolloVirtualDisplayOff,
+      );
+      if (next && _quality != ScreenQuality.native) {
+        _restartStream(quality: ScreenQuality.native);
+      }
     }
   }
 
@@ -433,6 +476,9 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                         },
                         onKeyboard: _toggleKeyboard,
                         onMute: _toggleMute,
+                        onVirtualDisplay: session.virtualDisplaySupported
+                            ? () => unawaited(_toggleVirtualDisplay())
+                            : null,
                         onPushClipboard: () => unawaited(_pushClipboard()),
                         onPullClipboard: () => unawaited(_pullClipboard()),
                         onStats: _toggleStats,
@@ -730,6 +776,7 @@ class _Toolbar extends StatelessWidget {
     required this.onMode,
     required this.onKeyboard,
     required this.onMute,
+    this.onVirtualDisplay,
     required this.onPushClipboard,
     required this.onPullClipboard,
     required this.onStats,
@@ -752,6 +799,7 @@ class _Toolbar extends StatelessWidget {
   final VoidCallback onMode;
   final VoidCallback onKeyboard;
   final VoidCallback onMute;
+  final VoidCallback? onVirtualDisplay;
   final VoidCallback onPushClipboard;
   final VoidCallback onPullClipboard;
   final VoidCallback onStats;
@@ -844,6 +892,14 @@ class _Toolbar extends StatelessWidget {
                 on: muted,
                 key: const Key('remote-screen-mute'),
               ),
+              if (onVirtualDisplay != null)
+                button(
+                  LucideIcons.monitorSmartphone,
+                  l10n.apolloVirtualDisplay,
+                  onVirtualDisplay!,
+                  on: session.virtualDisplayEnabled,
+                  key: const Key('remote-screen-virtual-display'),
+                ),
               PopupMenuButton<String>(
                 key: const Key('remote-screen-clipboard'),
                 tooltip: l10n.clipboardSync,

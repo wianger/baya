@@ -1317,6 +1317,8 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
   final _focus = FocusNode();
   bool _uploading = false;
   String? _status;
+  VoiceInputViewModel? _voice;
+  StreamSubscription<String>? _voiceSub;
 
   @override
   void initState() {
@@ -1327,10 +1329,70 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    VoiceInputViewModel? next;
+    try {
+      next = context.read<VoiceInputViewModel>();
+    } catch (_) {
+      next = null;
+    }
+    if (!identical(next, _voice)) {
+      unawaited(_voiceSub?.cancel());
+      _voice = next;
+      _voiceSub = _voice?.transcripts.listen(_insertAtCursor);
+    }
+  }
+
+  @override
   void dispose() {
+    unawaited(_voiceSub?.cancel());
+    if (_voice?.state is VoiceRecording) {
+      unawaited(_voice!.cancel());
+    }
     _controller.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  void _insertAtCursor(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty || !mounted) return;
+    final sel = _controller.selection;
+    final current = _controller.text;
+    final insertAt = sel.isValid ? sel.start : current.length;
+    final endAt = sel.isValid ? sel.end : current.length;
+    final prefix = insertAt > 0 && !current.substring(0, insertAt).endsWith(' ')
+        ? ' '
+        : '';
+    final inserted = '$prefix$clean';
+    final next = current.replaceRange(insertAt, endAt, inserted);
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: insertAt + inserted.length),
+    );
+  }
+
+  Future<void> _toggleVoice() async {
+    final voice = _voice;
+    if (voice == null) return;
+    unawaited(HapticFeedback.selectionClick());
+    if (voice.state is VoiceRecording) {
+      await voice.stopAndTranscribe();
+    } else if (voice.state is! VoiceTranscribing) {
+      await voice.startRecording();
+      if (!mounted) return;
+      final s = voice.state;
+      if (s is VoiceUnavailable) {
+        setState(() {
+          _status = s.reason == VoiceUnavailableReason.permissionDenied
+              ? context.l10n.microphoneAccessOff
+              : context.l10n.enableMicrophoneInSettings;
+        });
+      } else {
+        setState(() => _status = null);
+      }
+    }
   }
 
   Future<void> _paste() async {
@@ -1393,18 +1455,27 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
     final l10n = context.l10n;
     final blue = _herdrBlue(context);
     final canAttach = widget.host != null && widget.sessionId != null;
+    VoiceInputViewModel? watchedVoice;
+    try {
+      watchedVoice = context.watch<VoiceInputViewModel>();
+    } catch (_) {
+      watchedVoice = null;
+    }
+    final voiceState = watchedVoice?.state;
+    final recording = voiceState is VoiceRecording;
+    final transcribing = voiceState is VoiceTranscribing;
 
     return Padding(
       key: const Key('terminal-inline-composer'),
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
       child: Container(
         decoration: BoxDecoration(
-          color: dark
-              ? colors.surface.withValues(alpha: 0.98)
-              : Colors.white.withValues(alpha: 0.98),
+          color: colors.surface.withValues(alpha: dark ? 0.98 : 0.99),
           borderRadius: BorderRadius.circular(24),
           border: Border.all(
-            color: dark ? colors.border : Colors.black.withValues(alpha: 0.08),
+            color: recording
+                ? colors.error.withValues(alpha: 0.6)
+                : colors.border,
           ),
           boxShadow: [
             BoxShadow(
@@ -1425,21 +1496,25 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
               focusNode: _focus,
               minLines: 1,
               maxLines: 5,
+              showCursor: true,
+              cursorColor: blue,
               keyboardType: TextInputType.multiline,
               textInputAction: TextInputAction.newline,
               style: context.typo.sansBody.copyWith(
                 fontSize: 15.5,
                 color: colors.text,
               ),
-              decoration: InputDecoration(
-                hintText: l10n.terminalComposeHint,
-                hintStyle: context.typo.sansBody.copyWith(
-                  fontSize: 15.5,
-                  color: colors.muted,
-                ),
+              decoration: const InputDecoration(
+                filled: false,
+                fillColor: Colors.transparent,
                 border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                errorBorder: InputBorder.none,
+                focusedErrorBorder: InputBorder.none,
                 isDense: true,
-                contentPadding: const EdgeInsets.fromLTRB(2, 4, 4, 8),
+                contentPadding: EdgeInsets.fromLTRB(2, 4, 4, 8),
               ),
             ),
             if (_status != null)
@@ -1482,6 +1557,26 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
                             LucideIcons.paperclip,
                             size: 19,
                             color: colors.muted2,
+                          ),
+                  ),
+                if (watchedVoice != null)
+                  IconButton(
+                    key: const Key('terminal-compose-voice'),
+                    tooltip: l10n.voiceInput,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: transcribing
+                        ? null
+                        : () => unawaited(_toggleVoice()),
+                    icon: transcribing
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            recording ? LucideIcons.square : LucideIcons.mic,
+                            size: 19,
+                            color: recording ? colors.error : colors.muted2,
                           ),
                   ),
                 const Spacer(),
@@ -1611,8 +1706,7 @@ class _RawKeysState extends State<_RawKeys> {
           controller: _field,
           focusNode: widget.focus,
           autocorrect: false,
-          enableSuggestions: false,
-          keyboardType: TextInputType.visiblePassword,
+          keyboardType: TextInputType.text,
           maxLines: null,
           onChanged: _changed,
         ),
@@ -2127,5 +2221,99 @@ class ScreenModes {
     }
     final cut = text.lastIndexOf('\x1b');
     _tail = cut >= 0 && text.length - cut < 24 ? text.substring(cut) : '';
+  }
+}
+
+/// Draggable right-edge scrollback bar for navigating up to 20,000 lines of
+/// terminal output without endless swipe flicks.
+class _TerminalScrollbar extends StatefulWidget {
+  const _TerminalScrollbar({
+    required this.controller,
+    required this.onScrubbing,
+  });
+
+  final GhosttyController controller;
+  final ValueChanged<String?> onScrubbing;
+
+  @override
+  State<_TerminalScrollbar> createState() => _TerminalScrollbarState();
+}
+
+class _TerminalScrollbarState extends State<_TerminalScrollbar> {
+  bool _dragging = false;
+
+  void _scrub(double localY, double trackHeight) {
+    if (trackHeight <= 0) return;
+    final ratio = (localY / trackHeight).clamp(0.0, 1.0);
+    widget.controller.scrollToRatio(ratio);
+    final sb = widget.controller.scrollbar;
+    widget.onScrubbing('${sb.offset + sb.visible} / ${sb.total}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        if (widget.controller.altScreen) return const SizedBox.shrink();
+        final sb = widget.controller.scrollbar;
+        final maxOffset = sb.total - sb.visible;
+        if (maxOffset <= 0 || sb.total <= 0) return const SizedBox.shrink();
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final trackH = constraints.maxHeight;
+            if (trackH <= 24) return const SizedBox.shrink();
+            final thumbH = ((sb.visible / sb.total) * trackH).clamp(
+              28.0,
+              trackH * 0.6,
+            );
+            final ratio = (sb.offset / maxOffset).clamp(0.0, 1.0);
+            final top = ratio * (trackH - thumbH);
+            return GestureDetector(
+              key: const Key('terminal-scrollbar'),
+              behavior: HitTestBehavior.translucent,
+              onVerticalDragStart: (d) {
+                setState(() => _dragging = true);
+                unawaited(HapticFeedback.selectionClick());
+                _scrub(d.localPosition.dy, trackH);
+              },
+              onVerticalDragUpdate: (d) => _scrub(d.localPosition.dy, trackH),
+              onVerticalDragEnd: (_) {
+                setState(() => _dragging = false);
+                widget.onScrubbing(null);
+              },
+              onVerticalDragCancel: () {
+                setState(() => _dragging = false);
+                widget.onScrubbing(null);
+              },
+              child: SizedBox(
+                width: 22,
+                height: trackH,
+                child: Stack(
+                  children: [
+                    Positioned(
+                      top: top,
+                      right: 2,
+                      child: AnimatedContainer(
+                        duration: BayaMotion.fast,
+                        width: _dragging ? 7 : 4,
+                        height: thumbH,
+                        decoration: BoxDecoration(
+                          color: _dragging
+                              ? colors.text.withValues(alpha: 0.78)
+                              : colors.muted2.withValues(alpha: 0.42),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 }

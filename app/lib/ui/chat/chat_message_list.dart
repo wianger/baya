@@ -254,6 +254,15 @@ class ChatMessageList extends StatefulWidget {
   /// A queued prompt asked to go now: the turn it waits behind stops.
   final VoidCallback? onSendNow;
 
+  /// True when the host holds older pages of history before [messages].
+  final bool hasOlder;
+
+  /// True while an older history page is currently being fetched.
+  final bool loadingOlder;
+
+  /// Triggered when the user scrolls near the top or taps the older-history banner.
+  final VoidCallback? onLoadOlder;
+
   const ChatMessageList({
     super.key,
     required this.messages,
@@ -262,6 +271,9 @@ class ChatMessageList extends StatefulWidget {
     this.onEdit,
     this.onAsk,
     this.onSendNow,
+    this.hasOlder = false,
+    this.loadingOlder = false,
+    this.onLoadOlder,
   });
 
   @override
@@ -331,6 +343,11 @@ class _ChatMessageListState extends State<ChatMessageList> {
         notification is UserScrollNotification) {
       final next = _isAwayFromLatest(notification.metrics);
       if (next != _showLatest) setState(() => _showLatest = next);
+      if (widget.hasOlder &&
+          !widget.loadingOlder &&
+          notification.metrics.extentAfter < 240) {
+        widget.onLoadOlder?.call();
+      }
     }
     return false;
   }
@@ -424,7 +441,8 @@ class _ChatMessageListState extends State<ChatMessageList> {
     // a tool, with nothing new to show for a while.
     final showWorkingIndicator = widget.working;
     final leadingRows = showWorkingIndicator ? 1 : 0;
-    final itemCount = items.length + leadingRows;
+    final trailingRows = widget.hasOlder ? 1 : 0;
+    final itemCount = items.length + leadingRows + trailingRows;
     // One copy action per assistant turn: tool calls can split a single reply
     // into several text segments, but only the final segment gets the button.
     final copyOwners = _copyOwners;
@@ -492,6 +510,25 @@ class _ChatMessageListState extends State<ChatMessageList> {
                 return SizedBox(height: tight ? 7 : 20);
               },
               itemBuilder: (_, i) {
+                if (widget.hasOlder && i == items.length + leadingRows) {
+                  return Center(
+                    key: const ValueKey('chat-load-older'),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: widget.loadingOlder
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : TextButton.icon(
+                              onPressed: widget.onLoadOlder,
+                              icon: const Icon(LucideIcons.history, size: 15),
+                              label: Text(context.l10n.loadOlderHistory),
+                            ),
+                    ),
+                  );
+                }
                 // `reverse: true` makes index 0 the newest row. Stable keys
                 // keep streaming insertion from rematching unrelated rows.
                 var fresh = false;

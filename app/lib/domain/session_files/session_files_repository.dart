@@ -62,6 +62,34 @@ class SessionFilesFailure implements Exception {
   String toString() => message;
 }
 
+class FileSearchHit {
+  const FileSearchHit({
+    required this.name,
+    required this.path,
+    required this.relativePath,
+  });
+
+  final String name;
+  final String path;
+  final String relativePath;
+}
+
+class FileGrepHit {
+  const FileGrepHit({
+    required this.path,
+    required this.relativePath,
+    required this.line,
+    required this.column,
+    required this.text,
+  });
+
+  final String path;
+  final String relativePath;
+  final int line;
+  final int column;
+  final String text;
+}
+
 abstract class ISessionFilesRepository extends Repository {
   Future<SessionDirectoryListing> browse({
     String? path,
@@ -69,4 +97,16 @@ abstract class ISessionFilesRepository extends Repository {
   });
 
   Future<SessionFileContent> read(String path);
+
+  Future<SessionFileContent> write(
+    String path,
+    String content, {
+    DateTime? expectedModifiedAt,
+  }) => throw const SessionFilesFailure('File editing is not supported.');
+
+  Future<List<FileSearchHit>> searchFiles(String query, {int limit = 100}) =>
+      throw const SessionFilesFailure('File search is not supported.');
+
+  Future<List<FileGrepHit>> grepFiles(String query, {int limit = 120}) =>
+      throw const SessionFilesFailure('Code search is not supported.');
 }

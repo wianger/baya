@@ -11,6 +11,7 @@ import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/device/device_name.dart';
 import 'package:app/data/transport/host_socket.dart';
+import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
 import 'package:app/l10n/l10n.dart';
 import 'package:app/pairing/storage.dart';
@@ -38,7 +39,10 @@ class SessionEvent {
 
   /// Its number among the session's live notifications; null in a replay.
   final int? seq;
-  const SessionEvent(this.sessionId, this.update, [this.seq]);
+
+  /// Raw JSON payload for optional local transcript disk caching.
+  final Json? raw;
+  const SessionEvent(this.sessionId, this.update, [this.seq, this.raw]);
 }
 
 /// Terminal output for one of this computer's sessions.
@@ -70,6 +74,9 @@ class HostConnection extends ChangeNotifier {
   HostSocket? _socket;
   JsonRpcPeer? _peer;
   Timer? _retry;
+  StreamSubscription<String>? _networkSub;
+  String? _lastNetwork;
+  bool _migrating = false;
   int _attempt = 0;
   bool _stopped = false;
   bool _opening = false;
@@ -121,6 +128,12 @@ class HostConnection extends ChangeNotifier {
   String get key => _host.remoteEpk;
   HostStatus get status => _status;
   bool get isOnline => _status == HostStatus.online;
+
+  /// True when the active transport negotiated post-quantum hybrid `Noise_IKpq`.
+  bool get isPostQuantum => _socket?.postQuantum ?? false;
+
+  /// Active reachability URL currently carrying traffic, if connected.
+  String? get activeEndpoint => _socket?.activeEndpoint ?? _host.endpoint;
 
   /// Why the last attempt failed, in words for the user.
   String? get error => _error;
@@ -190,7 +203,98 @@ class HostConnection extends ChangeNotifier {
       ];
       _notify();
     }
+    _networkSub ??= NetworkMonitor.changes.listen(_onNetworkChange);
     unawaited(_open());
+  }
+
+  void _onNetworkChange(String kind) {
+    if (_stopped || _disposed) return;
+    final prev = _lastNetwork;
+    _lastNetwork = kind;
+    if (kind == 'lost') return;
+    if (_status == HostStatus.offline) {
+      reconnectNow();
+      return;
+    }
+    if (prev != null && prev != kind && _status == HostStatus.online) {
+      unawaited(migrateNetwork());
+    }
+  }
+
+  /// Pre-warms a fresh `Noise_IKpq` socket across all candidate paths on the
+  /// new network interface (e.g. Wi-Fi -> 5G) and atomically hot-swaps the
+  /// transport without dropping sessions or flashing offline.
+  Future<void> migrateNetwork() async {
+    if (_stopped ||
+        _disposed ||
+        _migrating ||
+        _opening ||
+        _status != HostStatus.online) {
+      return;
+    }
+    _migrating = true;
+    HostSocket? nextSocket;
+    try {
+      nextSocket = await _connectBest(_host.allEndpoints);
+      if (_stopped || _disposed) {
+        await nextSocket.close();
+        return;
+      }
+      final nextPeer = JsonRpcPeer(
+        write: nextSocket.send,
+        onRequest: _onRequest,
+        onNotification: _onNotification,
+      );
+      final nextSub = nextSocket.messages.listen(nextPeer.receive);
+      final nextFrames = nextSocket.data.listen((frame) {
+        if (!_data.isClosed) _data.add(frame);
+      });
+      final boundSocket = nextSocket;
+      unawaited(
+        boundSocket.closed.then((closed) async {
+          await nextSub.cancel();
+          await nextFrames.cancel();
+          _closed(boundSocket, closed);
+        }),
+      );
+      final device = knownDeviceName;
+      final intro = await nextPeer
+          .call('initialize', {
+            'protocolVersion': protocolVersion,
+            'clientCapabilities': {
+              'fs': {'readTextFile': false, 'writeTextFile': false},
+              'terminal': false,
+            },
+            'clientInfo': {'name': 'baya-android', 'title': 'Baya'},
+            if (device != null)
+              '_meta': {
+                'baya': {'device': device},
+              },
+          })
+          .timeout(const Duration(seconds: 12));
+      if (_stopped || _disposed) {
+        await nextSocket.close();
+        return;
+      }
+      // Atomic hot-swap: detach the old socket before closing it so `_closed`
+      // ignores it and never flashes offline.
+      final oldSocket = _socket;
+      final oldPeer = _peer;
+      _socket = nextSocket;
+      _peer = nextPeer;
+      _intro = HostIntro.fromJson(intro);
+      _absorbEndpoints(intro);
+      _notify();
+      if (!_online.isClosed) _online.add(null);
+      oldPeer?.close(const RpcClosed('Migrated network interface.'));
+      if (oldSocket != null) unawaited(oldSocket.close());
+    } catch (_) {
+      if (nextSocket != null && _socket != nextSocket) {
+        unawaited(nextSocket.close());
+      }
+    } finally {
+      _migrating = false;
+    }
   }
 
   /// Retry right away (app came to the foreground, user pulled to refresh).
@@ -242,17 +346,70 @@ class HostConnection extends ChangeNotifier {
       ? appL10n.pairingRevoked
       : appL10n.hostOffline(_host.label);
 
+  /// Happy-Eyeballs parallel racing across all candidate endpoints (Tailnet,
+  /// LAN direct, and optional VPN-free tunnel): first authenticated socket wins,
+  /// all slower candidates are closed immediately.
+  Future<HostSocket> _connectBest(List<String> candidates) async {
+    final identity = await _identity();
+    if (candidates.length <= 1) {
+      return _connect(
+        endpoint: candidates.isEmpty ? _host.endpoint : candidates.first,
+        hostKey: _host.remoteEpk,
+        identity: identity,
+      ).timeout(const Duration(seconds: 12));
+    }
+    final winner = Completer<HostSocket>();
+    var remaining = candidates.length;
+    Object? lastError;
+    for (var i = 0; i < candidates.length; i++) {
+      final url = candidates[i];
+      unawaited(
+        Future<void>.delayed(Duration(milliseconds: i == 0 ? 0 : 120))
+            .then((_) async {
+              if (winner.isCompleted) return;
+              try {
+                final sock = await _connect(
+                  endpoint: url,
+                  hostKey: _host.remoteEpk,
+                  identity: identity,
+                ).timeout(const Duration(seconds: 12));
+                if (!winner.isCompleted) {
+                  winner.complete(sock);
+                } else {
+                  unawaited(sock.close());
+                }
+              } catch (error) {
+                lastError = error;
+                remaining--;
+                if (remaining == 0 && !winner.isCompleted) {
+                  winner.completeError(lastError!);
+                }
+              }
+            }),
+      );
+    }
+    return winner.future.timeout(const Duration(seconds: 13));
+  }
+
+  void _absorbEndpoints(Json intro) {
+    final raw = bayaMeta(intro)['endpoints'];
+    if (raw is! List) return;
+    final discovered = <String>[
+      for (final item in raw)
+        if (item is String && item.isNotEmpty) item,
+    ];
+    if (discovered.isEmpty || listEquals(discovered, _host.endpoints)) return;
+    _host = _host.copyWith(endpoints: discovered);
+    unawaited(_cache?.savePeer(_host));
+  }
+
   Future<void> _open() async {
     if (_stopped || _disposed || _socket != null || _opening) return;
     _opening = true;
     _setStatus(HostStatus.connecting);
     HostSocket socket;
     try {
-      socket = await _connect(
-        endpoint: _host.endpoint,
-        hostKey: _host.remoteEpk,
-        identity: await _identity(),
-      ).timeout(const Duration(seconds: 12));
+      socket = await _connectBest(_host.allEndpoints);
     } catch (error) {
       _opening = false;
       if (_stopped || _disposed) return;
@@ -304,6 +461,7 @@ class HostConnection extends ChangeNotifier {
         return;
       }
       _intro = HostIntro.fromJson(intro);
+      _absorbEndpoints(intro);
       _attempt = 0;
       _error = null;
       _setStatus(HostStatus.online);
@@ -402,11 +560,13 @@ class HostConnection extends ChangeNotifier {
         final sessionId = params['sessionId'];
         final update = params['update'];
         if (sessionId is String && update is Map && !_updates.isClosed) {
+          final map = update.cast<String, dynamic>();
           _updates.add(
             SessionEvent(
               sessionId,
-              SessionUpdate.fromJson(update.cast<String, dynamic>()),
+              SessionUpdate.fromJson(map),
               _seq(params),
+              map,
             ),
           );
         }
@@ -448,6 +608,8 @@ class HostConnection extends ChangeNotifier {
   Future<void> stop() async {
     _stopped = true;
     _retry?.cancel();
+    await _networkSub?.cancel();
+    _networkSub = null;
     final socket = _socket;
     _socket = null;
     _peer?.close(const RpcClosed('Disconnected.'));

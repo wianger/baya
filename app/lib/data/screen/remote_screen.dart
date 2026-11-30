@@ -5,6 +5,7 @@
 // low-latency mode — lands in a Flutter texture. Touches and keys go back
 // as Moonlight input.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:app/data/hosts/host_connection.dart';
@@ -183,6 +184,17 @@ class RemoteScreenSession extends ChangeNotifier {
   /// Whether remote desktop audio playback is currently muted.
   bool muted = false;
 
+  /// Streaming server backend (`apollo` or `sunshine`).
+  String serverKind = 'sunshine';
+
+  /// True when Apollo virtual display matching is available on the host.
+  bool virtualDisplaySupported = false;
+
+  /// True when an Apollo virtual display is currently enabled for this stream.
+  bool virtualDisplayEnabled = false;
+
+  static const _clipboardChannel = MethodChannel('dev.wianger.baya/clipboard');
+
   String get _certKey => 'moonlight.cert.${_host.key}';
 
   Future<void> start({
@@ -216,6 +228,8 @@ class RemoteScreenSession extends ChangeNotifier {
           info['reason'] as String? ?? 'This computer cannot be controlled.',
         );
       }
+      serverKind = '${info['serverKind'] ?? 'sunshine'}';
+      virtualDisplaySupported = info['virtualDisplaySupported'] == true;
       var cert = await _storage.read(key: _certKey);
       if (_disposed) return;
       final paired =
@@ -226,6 +240,14 @@ class RemoteScreenSession extends ChangeNotifier {
       if (!paired) cert = await _pair(address);
       if (_disposed) return;
       final stream = streamFor(quality, refresh, displaySize: displaySize);
+      if (virtualDisplaySupported && quality == ScreenQuality.native) {
+        await setVirtualDisplay(
+          enabled: true,
+          width: stream.width,
+          height: stream.height,
+          fps: stream.fps,
+        );
+      }
       _set(stage: 'stream');
       final started = await _bridge.invoke('start', {
         'address': address,
@@ -423,11 +445,48 @@ class RemoteScreenSession extends ChangeNotifier {
     );
   }
 
+  /// Configures Apollo's virtual display to match the phone's resolution/FPS.
+  Future<bool> setVirtualDisplay({
+    required bool enabled,
+    int? width,
+    int? height,
+    int? fps,
+  }) async {
+    try {
+      final result = await _host.call('_baya/screen_virtual_display', {
+        'enabled': enabled,
+        'width': ?width,
+        'height': ?height,
+        'fps': ?fps,
+      });
+      virtualDisplayEnabled = result['virtualDisplay'] == true;
+      _notify();
+      return result['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Reads the remote computer's clipboard text via `_baya/clipboard_get`.
   Future<String?> pullClipboard() async {
     final result = await _host.call('_baya/clipboard_get');
     final text = result['text'];
     return text is String ? text : null;
+  }
+
+  /// Reads either a PNG image or text from the remote computer's clipboard.
+  Future<({String? text, Uint8List? imagePng})> pullClipboardPayload() async {
+    final result = await _host.call('_baya/clipboard_get', {
+      'includeImage': true,
+    });
+    final imgB64 = result['imageBase64'];
+    if (imgB64 is String && imgB64.isNotEmpty) {
+      try {
+        return (text: null, imagePng: Uint8List.fromList(base64Decode(imgB64)));
+      } catch (_) {}
+    }
+    final text = result['text'];
+    return (text: text is String ? text : null, imagePng: null);
   }
 
   /// Writes [text] to the remote computer's clipboard via `_baya/clipboard_set`.
@@ -436,7 +495,44 @@ class RemoteScreenSession extends ChangeNotifier {
     return result['ok'] == true;
   }
 
+  /// Writes PNG image bytes to the remote computer's clipboard.
+  Future<bool> pushClipboardImage(Uint8List pngBytes) async {
+    final result = await _host.call('_baya/clipboard_set', {
+      'imageBase64': base64Encode(pngBytes),
+    });
+    return result['ok'] == true;
+  }
+
+  /// Reads an image from the Android system clipboard, if one is present.
+  static Future<Uint8List?> readLocalClipboardImage() async {
+    try {
+      return await _clipboardChannel.invokeMethod<Uint8List>('readImage');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Writes PNG image bytes onto the Android system clipboard.
+  static Future<bool> writeLocalClipboardImage(Uint8List bytes) async {
+    try {
+      return await _clipboardChannel.invokeMethod<bool>('writeImage', {
+            'bytes': bytes,
+          }) ==
+          true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> stop() async {
+    if (virtualDisplayEnabled) {
+      virtualDisplayEnabled = false;
+      unawaited(
+        _host
+            .call('_baya/screen_virtual_display', {'enabled': false})
+            .catchError((_) => <String, dynamic>{}),
+      );
+    }
     _end('stopped');
     await _events?.cancel();
     await _bridge.invoke('stop').catchError((_) => null);

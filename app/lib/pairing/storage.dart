@@ -32,15 +32,32 @@ class PeerRecord {
   /// The user's own name for it; shown instead of [name] when set.
   final String? nickname;
 
+  /// Additional reachability endpoints discovered from the host (LAN direct,
+  /// Tailscale, or VPN-free tunnel) for dual-path racing & seamless Wi-Fi/5G
+  /// migration.
+  final List<String> endpoints;
+
   const PeerRecord({
     required this.remoteEpk,
     required this.name,
     required this.endpoint,
     required this.pairedAt,
     this.nickname,
+    this.endpoints = const [],
   });
 
   String get label => nickname?.isNotEmpty == true ? nickname! : name;
+
+  /// Deduplicated candidate endpoints starting with the primary [endpoint].
+  List<String> get allEndpoints {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final raw in [endpoint, ...endpoints]) {
+      final clean = raw.trim();
+      if (clean.isNotEmpty && seen.add(clean)) out.add(clean);
+    }
+    return out;
+  }
 
   Map<String, dynamic> toJson() => {
     'remote_epk': remoteEpk,
@@ -48,6 +65,7 @@ class PeerRecord {
     'endpoint': endpoint,
     'paired_at': pairedAt,
     'nickname': nickname,
+    if (endpoints.isNotEmpty) 'endpoints': endpoints,
   };
 
   factory PeerRecord.fromJson(Map<String, dynamic> j) => PeerRecord(
@@ -56,18 +74,24 @@ class PeerRecord {
     endpoint: j['endpoint'] as String,
     pairedAt: j['paired_at'] as String,
     nickname: j['nickname'] as String?,
+    endpoints: [
+      for (final item in (j['endpoints'] as List? ?? const []))
+        if (item is String && item.isNotEmpty) item,
+    ],
   );
 
   PeerRecord copyWith({
     String? name,
     // Sentinel-typed so the caller can pass `nickname: null` to clear.
     Object? nickname = _unset,
+    List<String>? endpoints,
   }) => PeerRecord(
     remoteEpk: remoteEpk,
     name: name ?? this.name,
     endpoint: endpoint,
     pairedAt: pairedAt,
     nickname: identical(nickname, _unset) ? this.nickname : nickname as String?,
+    endpoints: endpoints ?? this.endpoints,
   );
 
   @override
@@ -77,11 +101,18 @@ class PeerRecord {
       other.name == name &&
       other.endpoint == endpoint &&
       other.pairedAt == pairedAt &&
-      other.nickname == nickname;
+      other.nickname == nickname &&
+      listEquals(other.endpoints, endpoints);
 
   @override
-  int get hashCode =>
-      Object.hash(remoteEpk, name, endpoint, pairedAt, nickname);
+  int get hashCode => Object.hash(
+    remoteEpk,
+    name,
+    endpoint,
+    pairedAt,
+    nickname,
+    Object.hashAll(endpoints),
+  );
 }
 
 // ---------------------------------------------------------------------------

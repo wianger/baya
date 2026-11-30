@@ -12,8 +12,10 @@ class SessionFilesViewModel extends ViewModel<SessionFilesState> {
   bool _loaded = false;
   bool _showHidden = false;
   SessionDirectoryListing? _lastDirectory;
+  int? _highlightLine;
 
   bool get showHidden => _showHidden;
+  int? get highlightLine => _highlightLine;
 
   Future<void> load({String? path}) async {
     if (_loaded && path == null && _lastDirectory != null) return;
@@ -60,9 +62,10 @@ class SessionFilesViewModel extends ViewModel<SessionFilesState> {
     }
   }
 
-  Future<void> openFile(SessionFileEntry entry) async {
+  Future<void> openFile(SessionFileEntry entry, {int? line}) async {
     if (entry.kind != SessionFileKind.file || _lastDirectory == null) return;
     final generation = ++_generation;
+    _highlightLine = line;
     emit(SessionFilesLoading(previous: _lastDirectory));
     try {
       final file = await _repository.read(entry.path);
@@ -81,10 +84,32 @@ class SessionFilesViewModel extends ViewModel<SessionFilesState> {
     }
   }
 
+  Future<SessionFileContent> saveFile(
+    SessionFileContent file,
+    String updatedContent,
+  ) async {
+    final saved = await _repository.write(
+      file.path,
+      updatedContent,
+      expectedModifiedAt: file.modifiedAt,
+    );
+    if (!_disposed && _lastDirectory != null) {
+      emit(SessionFilesFile(file: saved, directory: _lastDirectory!));
+    }
+    return saved;
+  }
+
+  Future<List<FileSearchHit>> searchFiles(String query) =>
+      _repository.searchFiles(query);
+
+  Future<List<FileGrepHit>> grepFiles(String query) =>
+      _repository.grepFiles(query);
+
   void closeFile() {
     final current = state;
     if (current is SessionFilesFile) {
       ++_generation;
+      _highlightLine = null;
       emit(SessionFilesDirectory(current.directory));
     }
   }

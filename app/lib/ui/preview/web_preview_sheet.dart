@@ -4,6 +4,7 @@ import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_sheet.dart';
+import 'package:app/ui/preview/web_preview_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -53,16 +54,20 @@ Future<Uri?> openWebPreview(
 /// Opens the Web Preview manager bottom sheet: quick-launch common dev-server
 /// ports (`3000`, `5173`, `8080`, `4321`, `8000`), enter any custom port, or
 /// manage active Cookie+HMR preview proxies.
-Future<void> showWebPreviewSheet(BuildContext context, HostConnection host) =>
-    showBayaSheet<void>(
-      context,
-      title: context.l10n.webPreview,
-      builder: (_) => _WebPreviewSheet(host: host),
-    );
+Future<void> showWebPreviewSheet(
+  BuildContext context,
+  HostConnection host, {
+  String? sessionId,
+}) => showBayaSheet<void>(
+  context,
+  title: context.l10n.webPreview,
+  builder: (_) => _WebPreviewSheet(host: host, sessionId: sessionId),
+);
 
 class _WebPreviewSheet extends StatefulWidget {
-  const _WebPreviewSheet({required this.host});
+  const _WebPreviewSheet({required this.host, this.sessionId});
   final HostConnection host;
+  final String? sessionId;
 
   @override
   State<_WebPreviewSheet> createState() => _WebPreviewSheetState();
@@ -91,7 +96,7 @@ class _WebPreviewSheetState extends State<_WebPreviewSheet> {
     _active = _load();
   });
 
-  Future<void> _openPort(int port) async {
+  Future<void> _openPort(int port, {bool external = false}) async {
     if (_busy) return;
     setState(() {
       _busy = true;
@@ -102,9 +107,25 @@ class _WebPreviewSheetState extends State<_WebPreviewSheet> {
       if (uri == null) {
         throw StateError('Host did not return a reachable preview URL.');
       }
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
       _port.clear();
-      if (mounted) _reload();
+      if (!mounted) return;
+      if (external) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (mounted) _reload();
+      } else {
+        final nav = Navigator.of(context);
+        nav.pop();
+        await nav.push(
+          MaterialPageRoute<void>(
+            builder: (_) => WebPreviewPage(
+              host: widget.host,
+              port: port,
+              url: uri,
+              sessionId: widget.sessionId,
+            ),
+          ),
+        );
+      }
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {

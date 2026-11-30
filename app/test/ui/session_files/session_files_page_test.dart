@@ -1,4 +1,3 @@
-import 'package:app/domain/contracts/repository.dart';
 import 'package:app/domain/session_files/session_files_repository.dart';
 import 'package:app/ui/session_files/session_files_page.dart';
 import 'package:app/ui/session_files/viewmodels/session_files_viewmodel.dart';
@@ -6,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 
-class _Repository extends Repository implements ISessionFilesRepository {
+class _Repository extends ISessionFilesRepository {
   _Repository({this.content = '# Remote Pi\n', this.name = 'README.md'});
   final String content;
   final String name;
