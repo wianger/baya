@@ -1,4 +1,5 @@
-/// A computer's Baya at a glance (`_baya/observability`): tokens and cost,
+/// A computer's Baya at a glance (`_baya/observability`): agents' plan limits,
+/// tokens and cost,
 /// the route and its encryption, CPU and memory, and each session's context,
 /// laid out as the settings are: labelled groups of rows.
 library;
@@ -14,6 +15,7 @@ import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
 import 'package:app/ui/workspaces/session_actions.dart';
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 
@@ -175,6 +177,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
                       ],
                     )
                   else if (snap != null && selectedHost != null) ...[
+                    ..._quotas(context, snap),
                     ..._usage(context, snap),
                     ..._transport(context, selectedHost, snap),
                     ..._health(context, snap),
@@ -187,6 +190,56 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         ),
       ),
     );
+  }
+
+  /// Each agent's plan limits: how much of each window is used, and when it
+  /// starts over.
+  List<Widget> _quotas(BuildContext context, Map<String, dynamic> snap) {
+    final l10n = context.l10n;
+    final raw = snap['quotas'];
+    final quotas = [
+      if (raw is List)
+        for (final q in raw)
+          if (q is Map) q.cast<String, dynamic>(),
+    ];
+    if (quotas.isEmpty) return const [];
+    final locale = Localizations.localeOf(context).toLanguageTag();
+    String window(int minutes) => minutes >= 1440 && minutes % 1440 == 0
+        ? l10n.quotaWindowDays(minutes ~/ 1440)
+        : l10n.quotaWindowHours((minutes / 60).round());
+    return [
+      BayaSectionLabel(l10n.usageLimitsTitle),
+      BayaGroup(
+        children: [
+          for (final q in quotas)
+            for (final w in [
+              if (q['windows'] is List)
+                for (final w in q['windows'] as List)
+                  if (w is Map) w.cast<String, dynamic>(),
+            ])
+              _GaugeBar(
+                icon: LucideIcons.gauge,
+                label: [
+                  _agentName(q['agent'] as String? ?? ''),
+                  if (q['plan'] case final String plan when plan.isNotEmpty)
+                    plan[0].toUpperCase() + plan.substring(1),
+                  window(_asInt(w['windowMinutes'])),
+                ].join(' · '),
+                subtitle: switch (_asIntOrNull(w['resetsAt'])) {
+                  final at? => l10n.quotaResets(
+                    DateFormat.MMMd(locale)
+                        .add_Hm()
+                        .format(DateTime.fromMillisecondsSinceEpoch(at)),
+                  ),
+                  null => null,
+                },
+                pct: _asInt(w['usedPct']),
+                value: l10n.quotaLeft(100 - _asInt(w['usedPct']).clamp(0, 100)),
+              ),
+        ],
+      ),
+      const SizedBox(height: 20),
+    ];
   }
 
   /// Tokens and cost, then how many sessions are doing what.
@@ -417,10 +470,20 @@ class _SessionContextRow extends StatelessWidget {
 /// A measure in a [BayaGroup]: a row's icon and label, its percentage, and
 /// a bar.
 class _GaugeBar extends StatelessWidget {
-  const _GaugeBar({required this.icon, required this.label, required this.pct});
+  const _GaugeBar({
+    required this.icon,
+    required this.label,
+    required this.pct,
+    this.subtitle,
+    this.value,
+  });
 
   final IconData icon;
   final String label;
+  final String? subtitle;
+
+  /// What the end shows: the percentage, unless said otherwise.
+  final String? value;
   final int pct;
 
   @override
@@ -451,7 +514,7 @@ class _GaugeBar extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      '$clamped%',
+                      value ?? '$clamped%',
                       style: context.typo.sansBody.copyWith(
                         fontSize: BayaType.subhead,
                         color: colors.muted,
@@ -459,6 +522,17 @@ class _GaugeBar extends StatelessWidget {
                     ),
                   ],
                 ),
+                if (subtitle case final text?)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      text,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: BayaType.caption,
+                        color: colors.muted,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 8),
                 _Bar(pct: clamped, warnAt: 65),
               ],
@@ -498,6 +572,14 @@ class _Bar extends StatelessWidget {
     );
   }
 }
+
+/// An agent as people call it.
+String _agentName(String agent) => switch (agent) {
+  'claude' => 'Claude Code',
+  'codex' => 'Codex',
+  'agy' => 'Antigravity',
+  _ => agent,
+};
 
 Map<String, dynamic> _asMap(Object? raw) =>
     raw is Map ? raw.cast<String, dynamic>() : const {};
