@@ -44,6 +44,7 @@ export interface HostObservabilitySnapshot {
     connectedPhones: number;
     postQuantumLinks: number;
     compressedLinks: number;
+    quicLinks: number;
     lastRttMs: number | null;
     bytesSent: number;
     bytesReceived: number;

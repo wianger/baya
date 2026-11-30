@@ -447,9 +447,19 @@ export function claudeQueue(lines: Json[]): string[] {
   const queue: string[] = [];
   for (const line of lines) {
     if (line["type"] !== "queue-operation") continue;
-    const content = typeof line["content"] === "string" ? line["content"] : null;
+    const rawContent = line["content"];
+    const content =
+      typeof rawContent === "string"
+        ? rawContent
+        : Array.isArray(rawContent)
+          ? rawContent
+              .filter(isObject)
+              .map((b) => (typeof b["text"] === "string" ? b["text"] : ""))
+              .filter(Boolean)
+              .join("\n")
+          : null;
     if (line["operation"] === "enqueue") {
-      if (content !== null) queue.push(content);
+      if (content !== null && content.length > 0) queue.push(content);
     } else if (content === null) {
       // `dequeue`: the oldest taken.
       queue.shift();

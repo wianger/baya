@@ -10,6 +10,7 @@ import { sunshineState } from "../screen/sunshine.ts";
 import { directEndpoint, tailnetPairPort, tailnetSelf } from "../tailnet/pairing_server.ts";
 import { transportStats } from "../transport/direct_server.ts";
 import type { DataFrame } from "../transport/noise.ts";
+import { quicListenPort } from "../transport/quic_server.ts";
 import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
 import { discoverAgentTools } from "../workspace/agent_tools.ts";
 import { resolveDirectory } from "../workspace/directories.ts";
@@ -248,7 +249,14 @@ export class PhoneConnection implements HubPhone {
         // the computer, the chat read from its record. The phone's
         // workspace: its sessions share one space on the computer.
         const space = typeof meta["space"] === "string" ? meta["space"].trim() : "";
-        const inPane = await this.hub.startInPane(cwd, agent, space || undefined, adopted);
+        const title = typeof meta["title"] === "string" ? meta["title"].trim() : "";
+        const inPane = await this.hub.startInPane(
+          cwd,
+          agent,
+          space || undefined,
+          adopted,
+          title || undefined,
+        );
         if (!inPane) {
           throw RpcError.invalidParams(
             "This agent can't run in herdr on this computer: start herdr, or pick Claude Code, Codex or Pi.",
@@ -451,6 +459,7 @@ export class PhoneConnection implements HubPhone {
     const endpoints = discoverCandidateEndpoints({
       tailnetEndpoint,
       localPort: tailnetPairPort(),
+      quicPort: quicListenPort(),
     });
     return {
       protocolVersion: PROTOCOL_VERSION,

@@ -58,9 +58,11 @@ import {
   hostLabel,
   serveCommand,
   TailnetPairingServer,
+  tailnetPairPort,
   tailnetSelf,
 } from "./tailnet/pairing_server.ts";
 import { DirectServer } from "./transport/direct_server.ts";
+import { QuicDirectServer } from "./transport/quic_server.ts";
 import {
   cleanUpAfterUpdate,
   clearPendingUpdate,
@@ -376,16 +378,18 @@ async function runForeground(): Promise<void> {
   const hub = new SessionHub({ panes: true });
   let control: ControlServer | null = null;
   let hookServer: HookHttpServer | null = null;
+  let quicServer: QuicDirectServer | null = null;
   let stopTailnet: (() => void) | null = null;
   let stopping = false;
   const shutdown = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
-    // Guarantee the process exits and releases port :7480 even if keep-alive
+    // Guarantee the process exits and releases port :7480/:7481 even if keep-alive
     // HTTP sockets linger.
     const deadline = setTimeout(() => process.exit(0), 1_500);
     deadline.unref();
     stopTailnet?.();
+    quicServer?.close();
     hub.stop();
     herdr.dispose();
     await Promise.race([
@@ -413,6 +417,19 @@ async function runForeground(): Promise<void> {
     }
   } catch {
     // Its settings unwritable: its TUI asks, as before.
+  }
+  // Start multi-stream BayaQUIC UDP transport alongside WS (best-effort so a
+  // busy UDP port never blocks the TCP/WS listener).
+  const quicPort = tailnetPairPort() + 1;
+  const quic = new QuicDirectServer(hub);
+  try {
+    const bound = await quic.start(quicPort);
+    quicServer = quic;
+    out(`[baya] BayaQUIC UDP transport listening on :${bound}`);
+  } catch (error) {
+    out(
+      `[baya] BayaQUIC UDP port :${quicPort} unavailable (${error instanceof Error ? error.message : error}); falling back to WebSocket.`,
+    );
   }
   // Before the control socket answers, so status knows where phones connect.
   stopTailnet = await startTailnet(hub, control);

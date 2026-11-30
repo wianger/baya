@@ -270,7 +270,8 @@ export class PhoneTerminals {
           rows,
           history: HISTORY,
           resumed: params["resumed"] === true,
-          ...(observe ? { observe: true, resize_notifications: true } : {}),
+          resize_notifications: true,
+          ...(observe ? { observe: true } : {}),
           ...(isDisplay(params["display"]) ? { display: params["display"] } : {}),
         },
         {
@@ -303,7 +304,14 @@ export class PhoneTerminals {
     const facts = result["terminal"] as Json | undefined;
     const factCols = size(facts?.["cols"], 65535);
     const factRows = size(facts?.["rows"], 65535);
-    if (!entry.size && factCols && factRows) entry.size = { cols: factCols, rows: factRows };
+    if (!entry.size && factCols && factRows) {
+      entry.size = { cols: factCols, rows: factRows };
+      if (!made && (factCols !== cols || factRows !== rows)) {
+        void inOrder(() =>
+          this.phone.notify("_baya/terminal_size", { stream, cols: factCols, rows: factRows }),
+        );
+      }
+    }
     if (made) entry.size = made;
     // Detached while the reply was on its way.
     if (this.streams.get(stream) !== entry) this.core.closeChannel(entry.channel);

@@ -151,6 +151,12 @@ class CipherState {
     return iv;
   }
 
+  /** Exports the raw 32-byte ChaCha20-Poly1305 key for per-packet UDP/QUIC AEAD. */
+  exportKey(): Buffer {
+    if (!this.key) throw new NoiseError("Cipher key is not initialized.");
+    return Buffer.from(this.key);
+  }
+
   encrypt(ad: Uint8Array, plaintext: Uint8Array): Buffer {
     if (!this.key) return Buffer.from(plaintext);
     const cipher = createCipheriv("chacha20-poly1305", this.key, this.iv(), {

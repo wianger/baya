@@ -135,7 +135,13 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     // Every entry with an id is a link in the chain (attachments and
     // system notes sit between messages); only messages are shown.
     if (typeof line["uuid"] === "string") byId.set(line["uuid"], line);
-    if (line["type"] === "user" || line["type"] === "assistant") last = line;
+    const queuedAttachment =
+      line["type"] === "attachment" &&
+      isObject(line["attachment"]) &&
+      line["attachment"]["type"] === "queued_command";
+    if (line["type"] === "user" || line["type"] === "assistant" || queuedAttachment) {
+      last = line;
+    }
   }
   // The live branch: from the newest message back through its parents, so
   // a rewound conversation shows as it now stands.

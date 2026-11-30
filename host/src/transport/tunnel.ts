@@ -93,14 +93,43 @@ export function saveTunnelUrl(url: string | null, bayaHome = BAYA_HOME): void {
   );
 }
 
+/** Discovers direct UDP/QUIC endpoints on LAN and Tailscale IPv4 interfaces. */
+export function quicDirectEndpoints(udpPort: number): string[] {
+  if (!Number.isInteger(udpPort) || udpPort <= 0 || udpPort > 65535) return [];
+  const lan: string[] = [];
+  const tailscale: string[] = [];
+  const seen = new Set<string>();
+  const ifaces = networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries ?? []) {
+      if (info.family !== "IPv4" || info.internal) continue;
+      if (isPrivateLanIpv4(info.address)) {
+        const url = `quic://${info.address}:${udpPort}`;
+        if (!seen.has(url)) {
+          seen.add(url);
+          lan.push(url);
+        }
+      } else if (isTailscaleIpv4(info.address)) {
+        const url = `quic://${info.address}:${udpPort}`;
+        if (!seen.has(url)) {
+          seen.add(url);
+          tailscale.push(url);
+        }
+      }
+    }
+  }
+  return [...lan, ...tailscale];
+}
+
 /**
  * Returns the deduplicated ordered list of reachability endpoints advertised to
- * paired phones: LAN direct (fastest on home Wi-Fi), Tailscale HTTPS, and any
- * active VPN-free tunnel URL.
+ * paired phones: BayaQUIC UDP (LAN & Tailscale), Tailscale HTTPS, LAN direct WS,
+ * and any active VPN-free tunnel URL.
  */
 export function discoverCandidateEndpoints(options: {
   tailnetEndpoint?: string | null;
   localPort: number;
+  quicPort?: number;
   label?: HostLabel;
   bayaHome?: string;
 }): string[] {
@@ -112,6 +141,11 @@ export function discoverCandidateEndpoints(options: {
     seen.add(url);
     candidates.push(url);
   };
+  if (options.quicPort && options.quicPort > 0) {
+    for (const q of quicDirectEndpoints(options.quicPort)) {
+      add(q);
+    }
+  }
   if (options.tailnetEndpoint) add(options.tailnetEndpoint);
   for (const lan of lanDirectEndpoints(options.localPort, label)) {
     add(lan);

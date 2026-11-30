@@ -126,7 +126,35 @@ export function result(payload: Uint8Array): { output: string; failed: boolean }
 
 const USER = 14;
 const REPLY = 15;
+const MSG = 101;
 const TOOL = 132;
+
+/** Extracts user message text from field 19.2 or repeated 19.3.1 blocks. */
+function extractUserText(payload: Uint8Array): string | null {
+  const userMsg = at(payload, 19);
+  if (!userMsg) return null;
+  const direct = text(at(userMsg, 2))?.trim();
+  if (direct) return direct;
+  const parts: string[] = [];
+  for (const item of all(userMsg, 3)) {
+    const piece = text(at(item, 1))?.trim();
+    if (piece) parts.push(piece);
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
+}
+
+/** Extracts a mid-turn user-queued message delivered via step_type 101, if any. */
+function extractQueuedUserText(payload: Uint8Array): string | null {
+  const raw = longest(payload, new Set([5]));
+  if (!raw) return null;
+  const req = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u.exec(raw)?.[1]?.trim();
+  if (req) return req;
+  if (/sender=user\b/u.test(raw)) {
+    const content = /\bcontent=([\s\S]+)$/u.exec(raw)?.[1]?.trim();
+    if (content) return content;
+  }
+  return null;
+}
 
 /** One thing a conversation holds, in its order. */
 export type AgyStep =
@@ -147,8 +175,11 @@ export function agySteps(path: string): AgyStep[] {
       if (!payload) continue;
       const id = `agy-${row.idx}`;
       if (row.step_type === USER) {
-        const said = text(at(payload, 19, 2))?.trim();
+        const said = extractUserText(payload);
         if (said) steps.push({ kind: "user", id, text: said });
+      } else if (row.step_type === MSG) {
+        const queued = extractQueuedUserText(payload);
+        if (queued) steps.push({ kind: "user", id, text: queued });
       } else if (row.step_type === REPLY) {
         const reply = at(payload, 20);
         const thought = text(at(reply, 3))?.trim();
@@ -187,8 +218,12 @@ export function agyRecord(id: string): string | null {
   return existsSync(file) ? file : null;
 }
 
-/** Inspects [path] once: its workspace folder and whether it contains user turns (step_type = 14). */
-function agyInspect(path: string): { folder: string | null; hasUserSteps: boolean } {
+/** Inspects [path] once: its workspace folder, step count, and user turns (step_type = 14). */
+function agyInspect(path: string): {
+  folder: string | null;
+  hasUserSteps: boolean;
+  hasAnySteps: boolean;
+} {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const row = db.prepare("SELECT data FROM trajectory_metadata_blob LIMIT 1").get() as
@@ -197,9 +232,10 @@ function agyInspect(path: string): { folder: string | null; hasUserSteps: boolea
     const url = text(at(row?.data ? new Uint8Array(row.data) : null, 1, 1));
     const folder = url?.startsWith("file://") ? fileURLToPath(url) : null;
     const userRow = db.prepare("SELECT 1 FROM steps WHERE step_type = 14 LIMIT 1").get();
-    return { folder, hasUserSteps: userRow !== undefined };
+    const anyRow = db.prepare("SELECT 1 FROM steps LIMIT 1").get();
+    return { folder, hasUserSteps: userRow !== undefined, hasAnySteps: anyRow !== undefined };
   } catch {
-    return { folder: null, hasUserSteps: false };
+    return { folder: null, hasUserSteps: false, hasAnySteps: false };
   } finally {
     db.close();
   }
@@ -208,6 +244,15 @@ function agyInspect(path: string): { folder: string | null; hasUserSteps: boolea
 /** True when [path] is a user-driven conversation (not an internal subagent database). */
 export function agyHasUserSteps(path: string): boolean {
   return agyInspect(path).hasUserSteps;
+}
+
+/**
+ * True ONLY when [path] has recorded steps yet zero `step_type = 14` user turns
+ * (i.e. an internal subagent database, distinct from a brand-new empty session).
+ */
+export function agyIsSubagent(path: string): boolean {
+  const info = agyInspect(path);
+  return info.hasAnySteps && !info.hasUserSteps;
 }
 
 /** The folder a conversation ran in, from its metadata's workspace URL. */

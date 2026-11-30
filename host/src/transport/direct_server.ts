@@ -47,6 +47,7 @@ export interface TransportStats {
   connectedPhones: number;
   postQuantumLinks: number;
   compressedLinks: number;
+  quicLinks: number;
   lastRttMs: number | null;
   bytesSent: number;
   bytesReceived: number;
@@ -62,20 +63,57 @@ const globalStats = {
 interface ActiveLinkStats {
   postQuantum: boolean;
   compressed: boolean;
+  quic: boolean;
   rttMs: number | null;
 }
 
 const activeLinks = new Set<ActiveLinkStats>();
 
+/** Registers a non-WebSocket transport link (e.g. BayaQUIC UDP) into shared telemetry. */
+export function registerExternalLink(options: {
+  postQuantum: boolean;
+  compressed: boolean;
+  quic?: boolean;
+}): {
+  record: (
+    rttMs: number | null,
+    bytesSent: number,
+    bytesReceived: number,
+    bytesUncompressedSent: number,
+  ) => void;
+  dispose: () => void;
+} {
+  const link: ActiveLinkStats = {
+    postQuantum: options.postQuantum,
+    compressed: options.compressed,
+    quic: options.quic ?? false,
+    rttMs: null,
+  };
+  activeLinks.add(link);
+  return {
+    record: (rttMs, bytesSent, bytesReceived, bytesUncompressedSent) => {
+      if (rttMs !== null) link.rttMs = rttMs;
+      globalStats.bytesSent += bytesSent;
+      globalStats.bytesReceived += bytesReceived;
+      globalStats.bytesUncompressedSent += bytesUncompressedSent;
+    },
+    dispose: () => {
+      activeLinks.delete(link);
+    },
+  };
+}
+
 /** Live host-wide transport telemetry for `_baya/observability`. */
 export function transportStats(): TransportStats {
   let postQuantumLinks = 0;
   let compressedLinks = 0;
+  let quicLinks = 0;
   let rttSum = 0;
   let rttCount = 0;
   for (const link of activeLinks) {
     if (link.postQuantum) postQuantumLinks++;
     if (link.compressed) compressedLinks++;
+    if (link.quic) quicLinks++;
     if (link.rttMs !== null) {
       rttSum += link.rttMs;
       rttCount++;
@@ -85,6 +123,7 @@ export function transportStats(): TransportStats {
     connectedPhones: activeLinks.size,
     postQuantumLinks,
     compressedLinks,
+    quicLinks,
     lastRttMs: rttCount > 0 ? Math.round(rttSum / rttCount) : null,
     bytesSent: globalStats.bytesSent,
     bytesReceived: globalStats.bytesReceived,
@@ -248,6 +287,7 @@ export class DirectServer {
     const linkStat: ActiveLinkStats = {
       postQuantum: session.postQuantum,
       compressed: true,
+      quic: false,
       rttMs: null,
     };
     activeLinks.add(linkStat);

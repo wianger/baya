@@ -7,7 +7,7 @@ import { herdr } from "../herdr/core.ts";
 import { isMirror, mirrorFor, mirrorList, setMirror } from "../herdr/mirrors.ts";
 import { type AgentSettings, useModelFetcher } from "../herdr/models.ts";
 import { PaneSession, paneSessionId } from "../herdr/pane_session.ts";
-import { agentFamily, locateRecord } from "../herdr/records.ts";
+import { agentFamily, locateRecord, recordsIn } from "../herdr/records.ts";
 import { herdrWindow } from "../herdr/window.ts";
 import { summarizeSuggestions } from "../integrations/claude_hooks.ts";
 import { isPairedKey, listPeers, markSeen, type PeerRecord } from "../pairing/storage.ts";
@@ -190,13 +190,10 @@ export class SessionHub {
         if (known) {
           known.update(pane);
         } else {
-          const session = new PaneSession(
-            pane,
-            host,
-            (changed) => this.paneChanged(changed),
-            0,
-            alias ? { id: alias } : {},
-          );
+          const session = new PaneSession(pane, host, (changed) => this.paneChanged(changed), 0, {
+            ...(alias ? { id: alias } : {}),
+            claimedRecords: () => this.claimedRecords(),
+          });
           this.panes.set(id, session);
           this.paneChanged(session);
         }
@@ -236,6 +233,15 @@ export class SessionHub {
     this.paneTimer.unref();
   }
 
+  /** Record files currently owned by live pane sessions (prevents cross-session hijacking). */
+  private claimedRecords(): Set<string> {
+    const owned = new Set<string>();
+    for (const session of this.panes.values()) {
+      if (session.recordFile) owned.add(session.recordFile);
+    }
+    return owned;
+  }
+
   /**
    * A new conversation as alma runs one: a tab in [cwd]'s herdr workspace
    * with [agent]'s own TUI started in it, visible on the computer, or
@@ -247,6 +253,7 @@ export class SessionHub {
     agent?: string,
     space?: string,
     resume?: string,
+    title?: string,
   ): Promise<PaneSession | null> {
     const id = agent ?? defaultAgentId();
     const kind = id ? HERDR_KINDS[id] : undefined;
@@ -254,17 +261,21 @@ export class SessionHub {
     // One of the agent's own conversations, reopened in its TUI.
     const args = resume ? resumeArgs(id, resume, locateRecord(id, resume, cwd) !== null) : [];
     if (!args) return null;
+    // Snapshot pre-existing records in this folder BEFORE starting a brand-new
+    // session so it can never accidentally latch onto an older active session's DB.
+    const excludedRecords = resume
+      ? undefined
+      : new Set(recordsIn(id, cwd).map((entry) => entry.path));
     const since = resume ? 0 : Date.now();
     const started = await this.startAgent(kind, cwd, args, undefined, space);
     if (!started) return null;
     const { pane, host } = started;
-    const session = new PaneSession(
-      pane,
-      host,
-      (changed) => this.paneChanged(changed),
-      since,
-      resume ? { record: resume } : {},
-    );
+    const session = new PaneSession(pane, host, (changed) => this.paneChanged(changed), since, {
+      ...(resume ? { record: resume } : {}),
+      ...(title ? { title } : {}),
+      ...(excludedRecords ? { excludedRecords } : {}),
+      claimedRecords: () => this.claimedRecords(),
+    });
     const existing = this.panes.get(session.id);
     if (existing && existing !== session) existing.destroy();
     this.panes.set(session.id, session);

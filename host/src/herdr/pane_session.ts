@@ -15,7 +15,7 @@ import {
 } from "../integrations/codex_app_server.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
-import { agyHasUserSteps } from "./agy.ts";
+import { agyHasUserSteps, agyIsSubagent } from "./agy.ts";
 import { setTitleForSession, titleForSession } from "./aliases.ts";
 import type { PaneAgent, PaneHost } from "./app.ts";
 import {
@@ -59,7 +59,6 @@ export class PaneSession {
   private readonly attached = new Set<PhoneLink>();
   private recordPath: string | null = null;
   private sent = 0;
-  private recordTitle: string | null = null;
   private customTitle: string | null = null;
   /**
    * When the agent last did something: its record's last write, or a turn
@@ -73,8 +72,10 @@ export class PaneSession {
    * can be their echo.
    */
   private queued: { id: string; text: string; after: number }[] = [];
-  /** Every update phones were sent, by content. */
+  /** Every non-text update phones were sent, by content. */
   private readonly shown = new Set<string>();
+  /** Cumulative text already sent per `(sessionUpdate:messageId)` so growing SQLite/JSONL rows only stream deltas. */
+  private readonly sentTextById = new Map<string, string>();
   /** The agent's own queue as its record says (Claude Code keeps one). */
   private agentQueue: string[] = [];
   /** The queue as phones were last told it. */
@@ -98,6 +99,10 @@ export class PaneSession {
   private readonly fixedId: string | undefined;
   /** The agent's own id of the conversation, known before its integration says. */
   private readonly knownRecord: string | undefined;
+  /** Records that already existed when this brand-new session started (must never be latched). */
+  private readonly excludedRecords: ReadonlySet<string>;
+  /** Records currently claimed by other live PaneSessions in the hub. */
+  private readonly claimedRecords: (() => ReadonlySet<string>) | undefined;
   /** Active Codex app-server live thread subscription (L3 real-time sync). */
   private codexThreadId: string | null = null;
   private codexTurnId: string | null = null;
@@ -111,16 +116,31 @@ export class PaneSession {
     app: PaneHost,
     onChange: (session: PaneSession) => void,
     since = 0,
-    known: { id?: string; record?: string; codex?: CodexAppServerClient | null } = {},
+    known: {
+      id?: string;
+      record?: string;
+      title?: string;
+      excludedRecords?: ReadonlySet<string>;
+      claimedRecords?: () => ReadonlySet<string>;
+      codex?: CodexAppServerClient | null;
+    } = {},
   ) {
     this.since = since;
     this.fixedId = known.id;
     this.knownRecord = known.record;
+    this.excludedRecords = known.excludedRecords ?? new Set<string>();
+    this.claimedRecords = known.claimedRecords;
     this.codexClient = known.codex === undefined ? sharedCodexAppServer() : known.codex;
     this.pane = pane;
     this.app = app;
     this.onChange = onChange;
-    this.customTitle = titleForSession(this.id) ?? null;
+    const initialTitle = known.title?.trim();
+    if (initialTitle) {
+      this.customTitle = initialTitle;
+      setTitleForSession(this.id, initialTitle);
+    } else {
+      this.customTitle = titleForSession(this.id) ?? null;
+    }
     this.locate();
   }
 
@@ -203,7 +223,9 @@ export class PaneSession {
   }
 
   get title(): string {
-    return this.customTitle || this.recordTitle || this.pane.title || folderName(this.pane.cwd);
+    // Session naming is strictly user-chosen (on New Session or Rename) or the
+    // herdr pane/folder name — never overwritten by the agent's record text.
+    return this.customTitle || this.pane.title || folderName(this.pane.cwd);
   }
 
   /** What the rest of the host reads of a session. */
@@ -318,7 +340,8 @@ export class PaneSession {
       const slice = start > 0 ? updates.slice(start) : updates;
       for (const update of slice) this.send(phone, update);
       this.sent = updates.length;
-      for (const update of updates) this.shown.add(JSON.stringify(update));
+      const seenCounts = new Map<string, number>();
+      for (const update of updates) this.markSent(update, seenCounts);
       if (start > 0) {
         historyCursor = {
           earliestIndex: start,
@@ -668,8 +691,14 @@ export class PaneSession {
 
   // ── the record ──────────────────────────────────────────────────────────
 
-  /** Finds the agent's record: where its integration said, else the newest in its folder. */
+  /** Finds the agent's record: where its integration said, else an unclaimed fresh record in its folder. */
   private locate(): void {
+    const claimed = this.claimedRecords?.() ?? new Set<string>();
+    const isClaimedByOther = (candidate: string) =>
+      candidate !== this.recordPath && claimed.has(candidate);
+    const isAvailable = (candidate: string, at: number) =>
+      at >= this.since && !this.excludedRecords.has(candidate) && !isClaimedByOther(candidate);
+
     const session = this.pane.session;
     let path: string | null = null;
     if (session?.kind === "path") path = session.value;
@@ -678,15 +707,21 @@ export class PaneSession {
     else if (this.knownRecord)
       path = locateRecord(this.pane.agent, this.knownRecord, this.pane.cwd);
     else if (agentFamily(this.pane.agent)) {
-      // A pane Baya just started owns no record older than itself.
-      const newest = recordsIn(this.pane.agent, this.pane.cwd)[0];
-      path = newest && newest.at >= this.since ? newest.path : null;
+      // A pane Baya just started must never latch onto an older record or a
+      // record already owned by another live session in the same folder.
+      const candidate = recordsIn(this.pane.agent, this.pane.cwd).find((r) =>
+        isAvailable(r.path, r.at),
+      );
+      path = candidate?.path ?? null;
     }
-    // If an agy pane resolved to a subagent DB (no user steps), re-bind to the
-    // real user conversation in the same folder instead.
-    if (path && agentFamily(this.pane.agent) === "agy" && !agyHasUserSteps(path)) {
-      const mainRecord = recordsIn(this.pane.agent, this.pane.cwd)[0];
-      if (mainRecord && agyHasUserSteps(mainRecord.path)) {
+    // If an agy pane resolved specifically to a subagent DB (has steps yet zero
+    // user steps — distinct from a brand-new empty DB!), re-bind only to an
+    // unclaimed, non-excluded user conversation.
+    if (path && agentFamily(this.pane.agent) === "agy" && agyIsSubagent(path)) {
+      const mainRecord = recordsIn(this.pane.agent, this.pane.cwd).find(
+        (r) => isAvailable(r.path, r.at) && agyHasUserSteps(r.path),
+      );
+      if (mainRecord) {
         path = mainRecord.path;
       }
     }
@@ -696,6 +731,7 @@ export class PaneSession {
       this.lastRecordStamp = null;
       this.sent = 0;
       this.shown.clear();
+      this.sentTextById.clear();
     }
     this.recordWritten();
   }
@@ -714,19 +750,25 @@ export class PaneSession {
   private load(): { updates: Update[]; title: string | null } {
     if (!this.recordPath) return { updates: [], title: null };
     const result = readRecord(this.pane.agent, this.recordPath);
-    if (result.title) this.recordTitle = result.title;
     this.usage = this.usageUpdate(result.usage ?? null) ?? this.usage;
     if (result.queue) this.agentQueue = result.queue;
-    // Taken by the agent: its words in the record after it was typed.
+    // Taken by the agent: its words appear in a subsequent user turn (exact OR
+    // merged with other queued messages into a single combined user turn).
     const said = (u: Update) => {
       const content = u["content"] as Json | undefined;
       return u["sessionUpdate"] === "user_message_chunk" && typeof content?.["text"] === "string"
         ? words(content["text"])
         : null;
     };
-    this.queued = this.queued.filter(
-      (q) => !result.updates.slice(q.after).some((u) => said(u) === words(q.text)),
-    );
+    this.queued = this.queued.filter((q) => {
+      const target = words(q.text);
+      if (!target) return false;
+      const from = Math.max(0, Math.min(q.after, result.updates.length) - 2);
+      return !result.updates.slice(from).some((u) => {
+        const text = said(u);
+        return text !== null && (text === target || text.includes(target));
+      });
+    });
     if (result.usage?.model) this.recordModel = result.usage.model;
     return result;
   }
@@ -831,21 +873,72 @@ export class PaneSession {
       for (const phone of this.attached) this.send(phone, this.usage);
     }
     this.tellQueue();
-    // What phones haven't been sent, by its content: a conversation that
-    // branched (a retry, a rewind) reorders the record's chat, and a count
-    // would send some of it again.
-    const fresh = updates.filter((update) => {
-      const key = JSON.stringify(update);
-      if (this.shown.has(key)) return false;
-      this.shown.add(key);
-      return true;
-    });
+    // Diff text updates by messageId+occurrence so growing records (e.g. Agy SQLite
+    // steps updated every 500ms) emit ONLY incremental deltas, while multi-block
+    // JSONL messages sharing a messageId never collide across ticks.
+    const fresh: Update[] = [];
+    const seenCounts = new Map<string, number>();
+    for (const update of updates) {
+      const diffed = this.diffUpdate(update, seenCounts);
+      if (diffed) fresh.push(diffed);
+    }
     this.sent = updates.length;
     if (fresh.length === 0) return;
     this.recordWritten();
     for (const phone of this.attached) {
       for (const update of fresh) this.send(phone, update);
     }
+  }
+
+  private textKey(
+    update: Update,
+    counts: Map<string, number>,
+  ): { key: string; text: string; content: Json } | null {
+    const kind = update["sessionUpdate"];
+    if (
+      kind !== "user_message_chunk" &&
+      kind !== "agent_message_chunk" &&
+      kind !== "agent_thought_chunk"
+    ) {
+      return null;
+    }
+    const id = update["messageId"];
+    const content = update["content"] as Json | undefined;
+    if (typeof id !== "string" || !id || !content || typeof content["text"] !== "string") {
+      return null;
+    }
+    const base = `${kind}:${id}`;
+    const idx = counts.get(base) ?? 0;
+    counts.set(base, idx + 1);
+    return { key: `${base}#${idx}`, text: content["text"], content };
+  }
+
+  private markSent(update: Update, counts: Map<string, number>): void {
+    const t = this.textKey(update, counts);
+    if (t) {
+      this.sentTextById.set(t.key, t.text);
+      return;
+    }
+    this.shown.add(JSON.stringify(update));
+  }
+
+  private diffUpdate(update: Update, counts: Map<string, number>): Update | null {
+    const t = this.textKey(update, counts);
+    if (t) {
+      const prev = this.sentTextById.get(t.key);
+      if (prev === t.text) return null;
+      this.sentTextById.set(t.key, t.text);
+      if (prev !== undefined && t.text.startsWith(prev)) {
+        const delta = t.text.slice(prev.length);
+        if (!delta) return null;
+        return { ...update, content: { ...t.content, text: delta } };
+      }
+      return update;
+    }
+    const key = JSON.stringify(update);
+    if (this.shown.has(key)) return null;
+    this.shown.add(key);
+    return update;
   }
 
   private send(phone: PhoneLink, update: Update): void {
