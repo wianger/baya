@@ -99,6 +99,7 @@ void main() {
             widget is TextField &&
             widget.decoration?.labelText == 'Folder path',
       );
+      await tester.ensureVisible(find.text('project'));
       await tester.tap(find.text('project'));
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(path).controller!.text, '/project');

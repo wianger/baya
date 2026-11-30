@@ -29,6 +29,8 @@ class _Speech implements SpeechService {
   @override
   Stream<double> get soundLevel => const Stream.empty();
   @override
+  Stream<String> get partialTranscript => const Stream.empty();
+  @override
   void dispose() {}
 }
 

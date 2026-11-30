@@ -125,7 +125,7 @@ class Transcript {
     final echoed = _rows.reversed
         .take(40)
         .whereType<UserMsg>()
-        .any((m) => _same(m.text, sent.text));
+        .any((m) => _same(m.text, sent.text) || _contains(m.text, sent.text));
     if (!echoed) {
       _rows.add(sent.copyWith(status: UserMsgStatus.confirmed));
       _confirmedHere.add(sent.id);
@@ -138,6 +138,14 @@ class Transcript {
     final left = a.replaceAll(RegExp(r'\s+'), ' ').trim();
     final right = b.replaceAll(RegExp(r'\s+'), ' ').trim();
     return left.isNotEmpty && left == right;
+  }
+
+  /// True when [haystack] contains [needle] after whitespace normalization
+  /// (handles agents merging multiple queued prompts into a single user turn).
+  static bool _contains(String haystack, String needle) {
+    final h = haystack.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final n = needle.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return n.isNotEmpty && h.contains(n);
   }
 
   /// Ends a turn: nothing is still being written.
@@ -273,19 +281,29 @@ class Transcript {
   }
 
   void _userChunk(ContentBlock content, String? messageId) {
-    final last = _rows.lastOrNull;
     final image = content is ImageContent
         ? MessageImage(data: content.data, mime: content.mimeType)
         : null;
     final text = content.displayText;
-    if (last is UserMsg && messageId != null && last.id == messageId) {
-      _rows[_rows.length - 1] = last.copyWith(
-        text: last.text + text,
-        images: image == null || last.images.contains(image)
-            ? null
-            : [...last.images, image],
+    if (messageId != null) {
+      final existingIdx = _rows.lastIndexWhere(
+        (r) => r is UserMsg && r.id == messageId,
       );
-      return;
+      if (existingIdx >= 0) {
+        final existing = _rows[existingIdx] as UserMsg;
+        final nextText = text.isEmpty || text == existing.text
+            ? existing.text
+            : text.startsWith(existing.text)
+            ? text
+            : existing.text + text;
+        _rows[existingIdx] = existing.copyWith(
+          text: nextText,
+          images: image == null || existing.images.contains(image)
+              ? null
+              : [...existing.images, image],
+        );
+        return;
+      }
     }
     // An agent's own record names no phone id: its echo of a queued
     // prompt is known by its words.
@@ -305,7 +323,8 @@ class Transcript {
     }
     final id = byText?.id ?? messageId ?? _nextId('user');
     final sent = _pending.where((m) => m.id == id).firstOrNull;
-    _pending.removeWhere((m) => m.id == id);
+    // Clear both exact id match and any pending prompts merged into this turn.
+    _pending.removeWhere((m) => m.id == id || _contains(text, m.text));
     _rows.add(
       UserMsg(
         id: id,
@@ -318,16 +337,37 @@ class Transcript {
   }
 
   void _agentChunk(String text, String? messageId, {bool startup = false}) {
-    final last = _rows.lastOrNull;
-    if (last is AssistantMsg &&
-        last.startup == startup &&
-        (messageId == null || last.id == messageId)) {
-      _rows[_rows.length - 1] = AssistantMsg(
-        id: last.id,
-        text: last.text + text,
-        startup: startup,
+    if (messageId != null) {
+      final existingIdx = _rows.lastIndexWhere(
+        (r) => r is AssistantMsg && r.id == messageId && r.startup == startup,
       );
-      return;
+      if (existingIdx >= 0) {
+        if (text.isEmpty) return;
+        final existing = _rows[existingIdx] as AssistantMsg;
+        if (text == existing.text ||
+            (text.length >= 24 && existing.text.endsWith(text))) {
+          return;
+        }
+        final nextText = text.startsWith(existing.text)
+            ? text
+            : existing.text + text;
+        _rows[existingIdx] = AssistantMsg(
+          id: existing.id,
+          text: nextText,
+          startup: startup,
+        );
+        return;
+      }
+    } else {
+      final last = _rows.lastOrNull;
+      if (last is AssistantMsg && last.startup == startup) {
+        _rows[_rows.length - 1] = AssistantMsg(
+          id: last.id,
+          text: last.text + text,
+          startup: startup,
+        );
+        return;
+      }
     }
     if (text.isEmpty) return;
     _rows.add(
@@ -340,14 +380,37 @@ class Transcript {
   }
 
   void _thoughtChunk(String text, String? messageId) {
-    final last = _rows.lastOrNull;
-    if (last is ThinkingMsg && (messageId == null || last.id == messageId)) {
-      _rows[_rows.length - 1] = ThinkingMsg(
-        id: last.id,
-        text: last.text + text,
-        complete: false,
+    if (messageId != null) {
+      final existingIdx = _rows.lastIndexWhere(
+        (r) => r is ThinkingMsg && r.id == messageId,
       );
-      return;
+      if (existingIdx >= 0) {
+        if (text.isEmpty) return;
+        final existing = _rows[existingIdx] as ThinkingMsg;
+        if (text == existing.text ||
+            (text.length >= 24 && existing.text.endsWith(text))) {
+          return;
+        }
+        final nextText = text.startsWith(existing.text)
+            ? text
+            : existing.text + text;
+        _rows[existingIdx] = ThinkingMsg(
+          id: existing.id,
+          text: nextText,
+          complete: existing.complete,
+        );
+        return;
+      }
+    } else {
+      final last = _rows.lastOrNull;
+      if (last is ThinkingMsg) {
+        _rows[_rows.length - 1] = ThinkingMsg(
+          id: last.id,
+          text: last.text + text,
+          complete: false,
+        );
+        return;
+      }
     }
     if (text.isEmpty) return;
     _rows.add(

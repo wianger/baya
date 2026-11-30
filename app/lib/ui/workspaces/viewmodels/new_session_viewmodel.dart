@@ -249,16 +249,20 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
 
   /// Starts a session here, or continues [agentSessionId] from
   /// [earlierSessions].
-  Future<OpenedWorkspace?> open({String? agentSessionId}) async {
+  Future<OpenedWorkspace?> open({String? agentSessionId, String? title}) async {
     final current = state;
     if (current is! NewSessionReady || !current.canOpen) return null;
     emit(current.copyWith(opening: true, clearError: true));
     try {
+      final cleanTitle = title?.trim();
       final result = await _repository.open(
         current.host.id,
         current.directory!.path,
         current.agent,
         agentSessionId: agentSessionId,
+        title: (cleanTitle != null && cleanTitle.isNotEmpty)
+            ? cleanTitle
+            : null,
         space: _spaceName(current),
       );
       if (_disposed) return null;

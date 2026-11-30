@@ -342,7 +342,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
                             _entry(
                               key: const Key('drawer-multi-host-hub'),
                               icon: LucideIcons.layers,
-                              label: '多主机总览',
+                              label: context.l10n.multiHostHub,
                               onTap: () {
                                 widget.close?.call();
                                 unawaited(openMultiHostHub(context));
@@ -351,7 +351,7 @@ class _SessionSidebarState extends State<SessionSidebar> {
                             _entry(
                               key: const Key('drawer-observability'),
                               icon: LucideIcons.gauge,
-                              label: '可观测性看板',
+                              label: context.l10n.observabilityTitle,
                               onTap: () {
                                 widget.close?.call();
                                 unawaited(

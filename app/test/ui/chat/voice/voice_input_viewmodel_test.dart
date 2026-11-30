@@ -27,6 +27,11 @@ class _FakeSpeechService implements SpeechService {
   @override
   Stream<double> get soundLevel => _level.stream;
 
+  final StreamController<String> _partial =
+      StreamController<String>.broadcast();
+  @override
+  Stream<String> get partialTranscript => _partial.stream;
+
   @override
   Future<void> start({
     required String localeId,
@@ -47,7 +52,10 @@ class _FakeSpeechService implements SpeechService {
   Future<void> cancel() async => cancelCalls++;
 
   @override
-  void dispose() => _level.close();
+  void dispose() {
+    unawaited(_level.close());
+    unawaited(_partial.close());
+  }
 
   void emitLevel(double level) => _level.add(level);
 }

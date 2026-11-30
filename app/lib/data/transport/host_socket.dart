@@ -14,6 +14,7 @@ import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/transport/inbound.dart';
 import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
+import 'package:app/data/transport/quic_socket.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/io.dart';
@@ -55,6 +56,9 @@ abstract class HostSocket {
   /// True when the transport negotiated per-frame raw deflate compression.
   bool get compressed => false;
 
+  /// True when the transport runs over multi-stream BayaQUIC UDP.
+  bool get isQuic => false;
+
   /// The endpoint URL currently carrying this connection, if known.
   String? get activeEndpoint => null;
 
@@ -90,6 +94,9 @@ class WsHostSocket implements HostSocket {
   bool get compressed => true;
 
   @override
+  bool get isQuic => false;
+
+  @override
   String get activeEndpoint => _endpoint;
 
   /// Decrypts and parses what arrives, off the UI isolate.
@@ -110,6 +117,13 @@ class WsHostSocket implements HostSocket {
     required String hostKey,
     required SimpleKeyPair identity,
   }) async {
+    if (endpoint.startsWith('quic://')) {
+      return QuicHostSocket.connect(
+        endpoint: endpoint,
+        hostKey: hostKey,
+        identity: identity,
+      );
+    }
     final ws = IOWebSocketChannel.connect(
       _webSocketUri(endpoint),
       pingInterval: const Duration(seconds: 20),

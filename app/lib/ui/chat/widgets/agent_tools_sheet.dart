@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 
 import 'package:app/data/hosts/session_controller.dart';
+import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:flutter/material.dart';
@@ -73,7 +74,7 @@ class _AgentToolsSheet extends StatelessWidget {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '命令 · Skills · MCP',
+                          context.l10n.agentToolsTitle,
                           style: typo.sansBody.copyWith(
                             fontSize: 16,
                             fontWeight: FontWeight.w600,
@@ -82,7 +83,7 @@ class _AgentToolsSheet extends StatelessWidget {
                         ),
                       ),
                       IconButton(
-                        tooltip: '刷新',
+                        tooltip: context.l10n.refresh,
                         onPressed: () => unawaited(session.refreshAgentTools()),
                         icon: Icon(
                           LucideIcons.refreshCw,
@@ -99,23 +100,25 @@ class _AgentToolsSheet extends StatelessWidget {
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
                     children: [
                       _SectionTitle(
-                        title: 'MCP 服务 (${mcpServers.length})',
+                        title: context.l10n.mcpServersSection(
+                          mcpServers.length,
+                        ),
                         icon: LucideIcons.plug,
                       ),
                       if (mcpServers.isEmpty)
-                        const _EmptyNote(text: '当前主机未检测到已配置的 MCP Server')
+                        _EmptyNote(text: context.l10n.noMcpServersFound)
                       else
                         for (final server in mcpServers)
                           _McpTile(server: server),
                       const SizedBox(height: 16),
                       _SectionTitle(
-                        title: '已安装 Skills (${skills.length})',
+                        title: context.l10n.installedSkillsSection(
+                          skills.length,
+                        ),
                         icon: LucideIcons.sparkles,
                       ),
                       if (skills.isEmpty)
-                        const _EmptyNote(
-                          text: '未在工作区或 ~/.agents/skills 下发现 Skill',
-                        )
+                        _EmptyNote(text: context.l10n.noSkillsFound)
                       else
                         Wrap(
                           spacing: 8,
@@ -132,7 +135,9 @@ class _AgentToolsSheet extends StatelessWidget {
                         ),
                       const SizedBox(height: 16),
                       _SectionTitle(
-                        title: 'Slash 命令 (${commands.length})',
+                        title: context.l10n.slashCommandsSection(
+                          commands.length,
+                        ),
                         icon: LucideIcons.terminal,
                       ),
                       for (final cmd in commands)
@@ -294,7 +299,9 @@ class _McpTile extends StatelessWidget {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
-                enabled ? '已启用' : '已停用',
+                enabled
+                    ? context.l10n.statusEnabled
+                    : context.l10n.statusDisabled,
                 style: context.typo.sansBody.copyWith(
                   fontSize: 11,
                   fontWeight: FontWeight.w600,

@@ -835,7 +835,7 @@ class _OfflineOutboxStrip extends StatelessWidget {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                '离线队列 · ${queue.length} 条待重连自动发送',
+                context.l10n.offlineOutboxBanner(queue.length),
                 style: context.typo.sansBody.copyWith(
                   fontSize: 12,
                   color: colors.text,
@@ -849,7 +849,7 @@ class _OfflineOutboxStrip extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   minimumSize: const Size(0, 28),
                 ),
-                child: const Text('立即发送'),
+                child: Text(context.l10n.sendNow),
               ),
             TextButton(
               onPressed: () => unawaited(
@@ -862,7 +862,10 @@ class _OfflineOutboxStrip extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 minimumSize: const Size(0, 28),
               ),
-              child: Text('清空', style: TextStyle(color: colors.muted)),
+              child: Text(
+                context.l10n.clearAction,
+                style: TextStyle(color: colors.muted),
+              ),
             ),
           ],
         ),

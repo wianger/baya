@@ -9,6 +9,7 @@ import 'dart:async';
 
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/hosts.dart';
+import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -73,7 +74,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
       setState(() {
         _loading = false;
         _snapshot = null;
-        _error = '${host.host.label} 当前离线';
+        _error = context.l10n.hostOfflineNotice(host.host.label);
       });
       return;
     }
@@ -119,15 +120,16 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     final allHosts = hosts.all;
     final selectedHost = _resolveHost(hosts);
 
+    final l10n = context.l10n;
     return Scaffold(
       backgroundColor: colors.bg,
       appBar: BayaHeader(
-        title: '可观测性看板',
-        subtitle: selectedHost?.host.label ?? 'Token · 费用 · 主机负载',
+        title: l10n.observabilityTitle,
+        subtitle: selectedHost?.host.label ?? l10n.observabilitySubtitle,
         actions: [
           HeaderAction(
             icon: LucideIcons.refreshCw,
-            tooltip: '刷新指标',
+            tooltip: l10n.refreshMetrics,
             onPressed: _loading ? null : () => unawaited(_refresh()),
           ),
         ],
@@ -147,7 +149,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
                         padding: const EdgeInsets.only(right: 8),
                         child: ChoiceChip(
                           label: Text(
-                            '${h.host.label}${h.isOnline ? '' : ' (离线)'}',
+                            '${h.host.label}${h.isOnline ? '' : ' (${l10n.statusOffline})'}',
                           ),
                           selected: selectedHost?.key == h.key,
                           onSelected: (_) {
@@ -205,6 +207,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     final cost = _asDouble(usage['totalEstimatedCostUsd']);
     final highCtx = _asInt(usage['highContextCount']);
 
+    final l10n = context.l10n;
     return BayaSurface(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -215,7 +218,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               Icon(LucideIcons.coins, size: 16, color: colors.accent),
               const SizedBox(width: 6),
               Text(
-                'Token 与估算费用',
+                l10n.tokenAndCostTitle,
                 style: context.typo.sansBody.copyWith(
                   fontWeight: FontWeight.w600,
                   color: colors.text,
@@ -223,7 +226,10 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               ),
               const Spacer(),
               if (highCtx > 0)
-                _Pill(label: '$highCtx 会话 ≥80% 上下文', color: colors.warning),
+                _Pill(
+                  label: l10n.highContextSessions(highCtx),
+                  color: colors.warning,
+                ),
             ],
           ),
           const SizedBox(height: 14),
@@ -231,14 +237,14 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             children: [
               Expanded(
                 child: _KpiMetric(
-                  label: '活跃上下文 Token',
+                  label: l10n.activeContextTokens,
                   value: _formatTokens(tokens),
                   color: colors.text,
                 ),
               ),
               Expanded(
                 child: _KpiMetric(
-                  label: '估算费用 (USD)',
+                  label: l10n.estimatedCostUsd,
                   value: '\$${cost.toStringAsFixed(3)}',
                   color: colors.accent,
                 ),
@@ -250,10 +256,16 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             spacing: 8,
             runSpacing: 6,
             children: [
-              _Pill(label: '活跃 $active', color: colors.muted),
-              _Pill(label: '运行中 $working', color: colors.working),
+              _Pill(label: l10n.activeCountPill(active), color: colors.muted),
+              _Pill(
+                label: l10n.workingCountPill(working),
+                color: colors.working,
+              ),
               if (blocked > 0)
-                _Pill(label: '待审批 $blocked', color: colors.warning),
+                _Pill(
+                  label: l10n.blockedCountPill(blocked),
+                  color: colors.warning,
+                ),
             ],
           ),
         ],
@@ -267,6 +279,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     Map<String, dynamic> snap,
   ) {
     final colors = context.colors;
+    final l10n = context.l10n;
     final net = _asMap(snap['transport']);
     final rtt = host.rttMs ?? _asIntOrNull(net['lastRttMs']);
     final savedPct = _asInt(net['compressionSavedPct']);
@@ -283,7 +296,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               Icon(LucideIcons.radio, size: 16, color: colors.success),
               const SizedBox(width: 6),
               Text(
-                '传输通道与安全',
+                l10n.transportSecurityTitle,
                 style: context.typo.sansBody.copyWith(
                   fontWeight: FontWeight.w600,
                   color: colors.text,
@@ -297,6 +310,8 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             runSpacing: 6,
             children: [
               _Pill(label: host.routeKind, color: colors.accent),
+              if (host.isQuic)
+                _Pill(label: l10n.quicMultiStreamLabel, color: colors.success),
               if (rtt != null)
                 _Pill(
                   label: 'RTT ${rtt}ms',
@@ -313,10 +328,12 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
                 color: host.isPostQuantum ? colors.success : colors.muted,
               ),
               _Pill(
-                label: host.isCompressed ? 'Deflate 压缩 (省 $savedPct%)' : '未压缩',
+                label: host.isCompressed
+                    ? l10n.deflateSavedPct(savedPct)
+                    : l10n.uncompressedLabel,
                 color: host.isCompressed ? colors.accent : colors.muted,
               ),
-              _Pill(label: '3级优先级复用', color: colors.muted),
+              _Pill(label: l10n.priorityMuxLabel, color: colors.muted),
             ],
           ),
           const SizedBox(height: 10),
@@ -334,6 +351,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
 
   Widget _buildHostHealthCard(BuildContext context, Map<String, dynamic> snap) {
     final colors = context.colors;
+    final l10n = context.l10n;
     final h = _asMap(snap['host']);
     final cpuPct = _asInt(h['cpuUsagePct']);
     final memPct = _asInt(h['memoryUsedPct']);
@@ -358,7 +376,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  '主机健康 · ${h['hostname'] ?? ''}',
+                  l10n.hostHealthTitle('${h['hostname'] ?? ''}'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: context.typo.sansBody.copyWith(
@@ -383,12 +401,20 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
           ),
           const SizedBox(height: 10),
           _GaugeBar(
-            label: '内存 (${_formatBytes(memUsed)} / ${_formatBytes(memTotal)})',
+            label: l10n.memoryUsageLabel(
+              _formatBytes(memUsed),
+              _formatBytes(memTotal),
+            ),
             pct: memPct,
           ),
           const SizedBox(height: 10),
           Text(
-            '$osLabel · Node $nodeVer · RSS ${_formatBytes(rss)} · 运行 ${_formatDuration(uptimeSec)}',
+            l10n.hostRuntimeSummary(
+              osLabel,
+              nodeVer,
+              _formatBytes(rss),
+              _formatDuration(uptimeSec),
+            ),
             style: context.typo.monoSmall.copyWith(
               fontSize: 11.5,
               color: colors.muted,
@@ -405,6 +431,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     Map<String, dynamic> snap,
   ) {
     final colors = context.colors;
+    final l10n = context.l10n;
     final usage = _asMap(snap['usage']);
     final rawList = usage['sessions'];
     final sessions = [
@@ -418,7 +445,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         Padding(
           padding: const EdgeInsets.only(left: 4, bottom: 8),
           child: Text(
-            '会话上下文水位与费用 (${sessions.length})',
+            l10n.sessionContextTitle(sessions.length),
             style: context.typo.sansBody.copyWith(
               fontSize: 13,
               fontWeight: FontWeight.w600,
@@ -431,7 +458,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             radius: 14,
             padding: const EdgeInsets.all(14),
             child: Text(
-              '当前主机没有活跃会话',
+              l10n.noActiveHostSessions,
               style: context.typo.sansBody.copyWith(color: colors.muted),
             ),
           )
@@ -542,7 +569,7 @@ class _SessionTelemetryRow extends StatelessWidget {
                 const Spacer(),
                 if (warn)
                   Text(
-                    '建议 /compact',
+                    context.l10n.suggestCompact,
                     style: context.typo.sansBody.copyWith(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,

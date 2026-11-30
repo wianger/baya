@@ -20,21 +20,28 @@ final class VoiceIdle extends VoiceInputState {
 }
 
 /// Recording in progress — drives the WhatsApp-style strip.
-/// [elapsed] is the running time; [level] is the `0..1` amplitude envelope.
+/// [elapsed] is the running time; [level] is the `0..1` amplitude envelope;
+/// [partial] is the live streaming partial transcript recognized so far.
 final class VoiceRecording extends VoiceInputState {
-  const VoiceRecording({required this.elapsed, required this.level});
+  const VoiceRecording({
+    required this.elapsed,
+    required this.level,
+    this.partial = '',
+  });
 
   final Duration elapsed;
   final double level;
+  final String partial;
 
   @override
   bool operator ==(Object other) =>
       other is VoiceRecording &&
       other.elapsed == elapsed &&
-      other.level == level;
+      other.level == level &&
+      other.partial == partial;
 
   @override
-  int get hashCode => Object.hash(elapsed, level);
+  int get hashCode => Object.hash(elapsed, level, partial);
 }
 
 /// Released (or hit the 60s cap); the recognizer is finalizing. Short-lived —

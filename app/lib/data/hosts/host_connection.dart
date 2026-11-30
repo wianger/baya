@@ -136,6 +136,9 @@ class HostConnection extends ChangeNotifier {
   /// True when the active transport negotiated per-frame raw deflate compression.
   bool get isCompressed => _socket?.compressed ?? false;
 
+  /// True when the active transport is using multi-stream BayaQUIC UDP.
+  bool get isQuic => _socket?.isQuic ?? false;
+
   /// Active reachability URL currently carrying traffic, if connected.
   String? get activeEndpoint => _socket?.activeEndpoint ?? _host.endpoint;
 
@@ -146,7 +149,10 @@ class HostConnection extends ChangeNotifier {
   /// Human-readable route class inferred from [activeEndpoint].
   String get routeKind {
     final raw = (activeEndpoint ?? '').toLowerCase();
-    if (raw.contains('.ts.net') || raw.contains('100.')) return 'Tailnet';
+    final quicPrefix = isQuic || raw.startsWith('quic://') ? 'QUIC · ' : '';
+    if (raw.contains('.ts.net') || raw.contains('100.')) {
+      return '${quicPrefix}Tailnet';
+    }
     if (raw.contains('trycloudflare.com') || raw.contains('ngrok')) {
       return 'Tunnel';
     }
@@ -155,9 +161,9 @@ class HostConnection extends ChangeNotifier {
         raw.contains('172.') ||
         raw.contains('127.0.0.1') ||
         raw.contains('localhost')) {
-      return 'LAN';
+      return '${quicPrefix}LAN';
     }
-    return 'Direct';
+    return '${quicPrefix}Direct';
   }
 
   /// Pending offline outbox entries waiting to flush for this host.

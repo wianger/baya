@@ -11,6 +11,7 @@ import 'dart:async';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/hosts/offline_outbox.dart';
+import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -96,21 +97,25 @@ class _MultiHostHubPageState extends State<MultiHostHubPage> {
           );
         });
 
+    final l10n = context.l10n;
     return Scaffold(
       backgroundColor: colors.bg,
       appBar: BayaHeader(
-        title: '多主机总览',
-        subtitle:
-            '$onlineCount/${allHosts.length} 台主机在线 · ${sessions.length} 个会话',
+        title: l10n.multiHostHub,
+        subtitle: l10n.multiHostSummary(
+          onlineCount,
+          allHosts.length,
+          sessions.length,
+        ),
         actions: [
           HeaderAction(
             icon: LucideIcons.gauge,
-            tooltip: '可观测性看板',
+            tooltip: l10n.observabilityTitle,
             onPressed: () => unawaited(openObservabilityPage(context)),
           ),
           HeaderAction(
             icon: LucideIcons.refreshCw,
-            tooltip: '刷新全部主机',
+            tooltip: l10n.refreshAllHosts,
             onPressed: () {
               hosts.reconnectAll();
               for (final h in allHosts) {
@@ -166,19 +171,19 @@ class _MultiHostHubPageState extends State<MultiHostHubPage> {
             Row(
               children: [
                 _FilterChip(
-                  label: '全部',
+                  label: l10n.filterAll,
                   selected: _filter == _StatusFilter.all,
                   onTap: () => setState(() => _filter = _StatusFilter.all),
                 ),
                 const SizedBox(width: 8),
                 _FilterChip(
-                  label: '运行中',
+                  label: l10n.filterWorking,
                   selected: _filter == _StatusFilter.working,
                   onTap: () => setState(() => _filter = _StatusFilter.working),
                 ),
                 const SizedBox(width: 8),
                 _FilterChip(
-                  label: '待审批',
+                  label: l10n.filterBlocked,
                   selected: _filter == _StatusFilter.blocked,
                   onTap: () => setState(() => _filter = _StatusFilter.blocked),
                 ),
@@ -190,7 +195,7 @@ class _MultiHostHubPageState extends State<MultiHostHubPage> {
                 padding: const EdgeInsets.symmetric(vertical: 48),
                 child: Center(
                   child: Text(
-                    '当前筛选条件下没有会话',
+                    l10n.noMatchingSessions,
                     style: typo.sansBody.copyWith(color: colors.muted),
                   ),
                 ),
@@ -259,7 +264,7 @@ class _AllHostsCard extends StatelessWidget {
                 Icon(LucideIcons.layers, size: 15, color: colors.accent),
                 const SizedBox(width: 6),
                 Text(
-                  '全部主机',
+                  context.l10n.allHostsLabel,
                   style: context.typo.sansBody.copyWith(
                     fontWeight: FontWeight.w600,
                     color: colors.text,
@@ -269,7 +274,7 @@ class _AllHostsCard extends StatelessWidget {
             ),
             const Spacer(),
             Text(
-              '$onlineHosts/$totalHosts 在线',
+              context.l10n.hostsOnlineRatio(onlineHosts, totalHosts),
               style: context.typo.monoSmall.copyWith(
                 fontSize: 12,
                 color: colors.success,
@@ -277,7 +282,7 @@ class _AllHostsCard extends StatelessWidget {
             ),
             const SizedBox(height: 2),
             Text(
-              '$totalSessions 会话${outboxCount > 0 ? ' · $outboxCount 离线待发' : ''}',
+              '${context.l10n.sessionsCountShort(totalSessions)}${outboxCount > 0 ? ' · ${context.l10n.offlineQueuedCount(outboxCount)}' : ''}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: context.typo.sansBody.copyWith(
@@ -357,7 +362,7 @@ class _HostCard extends StatelessWidget {
               runSpacing: 4,
               children: [
                 _MiniTag(
-                  label: online ? host.routeKind : '离线',
+                  label: online ? host.routeKind : context.l10n.statusOffline,
                   color: online ? colors.accent : colors.warning,
                 ),
                 if (online && host.rttMs != null)
@@ -370,7 +375,7 @@ class _HostCard extends StatelessWidget {
             ),
             const Spacer(),
             Text(
-              '${host.sessions.length} 会话${outbox > 0 ? ' · $outbox 待发' : ''}',
+              '${context.l10n.sessionsCountShort(host.sessions.length)}${outbox > 0 ? ' · ${context.l10n.offlineQueuedCount(outbox)}' : ''}',
               style: context.typo.sansBody.copyWith(
                 fontSize: 11.5,
                 color: colors.muted,
@@ -457,13 +462,14 @@ class _UnifiedSessionCard extends StatelessWidget {
         : entry.live
         ? colors.success
         : colors.muted;
+    final l10n = context.l10n;
     final statusText = s.waitingForAnswer
-        ? '待审批'
+        ? l10n.statusBlocked
         : s.working
-        ? '运行中'
+        ? l10n.statusWorking
         : entry.live
-        ? '就绪'
-        : '离线';
+        ? l10n.statusReady
+        : l10n.statusOffline;
     return BayaSurface(
       radius: 14,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -509,7 +515,7 @@ class _UnifiedSessionCard extends StatelessWidget {
                         _MiniTag(label: s.paneWorkspace!, color: colors.muted),
                       if (outboxCount > 0)
                         _MiniTag(
-                          label: '$outboxCount 离线待发',
+                          label: l10n.offlineQueuedCount(outboxCount),
                           color: colors.warning,
                         ),
                     ],

@@ -1318,6 +1318,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
   bool _uploading = false;
   String? _status;
   VoiceInputViewModel? _voice;
+  VoiceInputViewModel? _ownedVoice;
   StreamSubscription<String>? _voiceSub;
 
   @override
@@ -1335,7 +1336,10 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
     try {
       next = context.read<VoiceInputViewModel>();
     } catch (_) {
-      next = null;
+      // TerminalPage is pushed on the root Navigator outside `/chat`, so create
+      // a self-owned VoiceInputViewModel when no ancestor provides one.
+      _ownedVoice ??= VoiceInputViewModel(SpeechToTextService());
+      next = _ownedVoice;
     }
     if (!identical(next, _voice)) {
       unawaited(_voiceSub?.cancel());
@@ -1350,6 +1354,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
     if (_voice?.state is VoiceRecording) {
       unawaited(_voice!.cancel());
     }
+    _ownedVoice?.dispose();
     _controller.dispose();
     _focus.dispose();
     super.dispose();
@@ -1450,20 +1455,31 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
 
   @override
   Widget build(BuildContext context) {
+    final voice = _voice;
+    if (voice == null) return _buildComposer(context, null);
+    return ListenableBuilder(
+      listenable: voice,
+      builder: (context, _) => _buildComposer(context, voice),
+    );
+  }
+
+  Widget _buildComposer(BuildContext context, VoiceInputViewModel? voice) {
     final colors = context.colors;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final l10n = context.l10n;
     final blue = _herdrBlue(context);
     final canAttach = widget.host != null && widget.sessionId != null;
-    VoiceInputViewModel? watchedVoice;
-    try {
-      watchedVoice = context.watch<VoiceInputViewModel>();
-    } catch (_) {
-      watchedVoice = null;
-    }
-    final voiceState = watchedVoice?.state;
+    final voiceState = voice?.state;
     final recording = voiceState is VoiceRecording;
     final transcribing = voiceState is VoiceTranscribing;
+    final partial = voiceState is VoiceRecording
+        ? voiceState.partial.trim()
+        : '';
+    final elapsedSec = voiceState is VoiceRecording
+        ? voiceState.elapsed.inSeconds
+        : 0;
+    final timerLabel =
+        '${(elapsedSec ~/ 60).toString().padLeft(2, '0')}:${(elapsedSec % 60).toString().padLeft(2, '0')}';
 
     return Padding(
       key: const Key('terminal-inline-composer'),
@@ -1517,6 +1533,57 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
                 contentPadding: EdgeInsets.fromLTRB(2, 4, 4, 8),
               ),
             ),
+            if (recording)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Container(
+                  key: const Key('terminal-compose-voice-preview'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.error.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: colors.error,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        timerLabel,
+                        style: TextStyle(
+                          fontFamily: kMonoFamily,
+                          fontSize: BayaType.caption,
+                          color: colors.error,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          partial.isNotEmpty ? partial : l10n.voiceInput,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.typo.sansBody.copyWith(
+                            fontSize: BayaType.caption,
+                            color: partial.isNotEmpty
+                                ? colors.text
+                                : colors.muted2,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             if (_status != null)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
@@ -1559,7 +1626,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
                             color: colors.muted2,
                           ),
                   ),
-                if (watchedVoice != null)
+                if (voice != null)
                   IconButton(
                     key: const Key('terminal-compose-voice'),
                     tooltip: l10n.voiceInput,
@@ -2010,6 +2077,67 @@ class _FindBar extends StatelessWidget {
             onPressed: onClose,
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Draggable teardrop selection handle anchored under the start or end cell of
+/// an active terminal text selection.
+class _SelectionHandle extends StatelessWidget {
+  const _SelectionHandle({
+    super.key,
+    required this.isStart,
+    required this.onDrag,
+    required this.onDragEnd,
+  });
+
+  final bool isStart;
+  final ValueChanged<Offset> onDrag;
+  final VoidCallback onDragEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    final blue = _herdrBlue(context);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onPanUpdate: (details) => onDrag(details.globalPosition),
+      onPanEnd: (_) => onDragEnd(),
+      onPanCancel: onDragEnd,
+      child: SizedBox(
+        width: 44,
+        height: 44,
+        child: Align(
+          alignment: isStart ? Alignment.topRight : Alignment.topLeft,
+          child: Padding(
+            padding: EdgeInsets.only(
+              top: 6,
+              right: isStart ? 6 : 0,
+              left: isStart ? 0 : 6,
+            ),
+            child: Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: blue,
+                borderRadius: BorderRadius.only(
+                  topLeft: Radius.circular(isStart ? 10 : 2),
+                  topRight: Radius.circular(isStart ? 2 : 10),
+                  bottomLeft: const Radius.circular(10),
+                  bottomRight: const Radius.circular(10),
+                ),
+                border: Border.all(color: Colors.white, width: 1.5),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.28),
+                    blurRadius: 6,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

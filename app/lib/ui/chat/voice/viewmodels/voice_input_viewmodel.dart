@@ -33,9 +33,11 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
   SpeechAvailability? _availability;
   String? _localeId;
   StreamSubscription<double>? _levelSub;
+  StreamSubscription<String>? _partialSub;
   Timer? _ticker;
   Duration _elapsed = Duration.zero;
   double _level = 0;
+  String _partial = '';
   bool _starting = false;
 
   /// Finalized transcripts, delivered the same way whether the session ended
@@ -77,16 +79,28 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
 
       _elapsed = Duration.zero;
       _level = 0;
+      _partial = '';
       unawaited(_levelSub?.cancel());
+      unawaited(_partialSub?.cancel());
       _levelSub = _service.soundLevel.listen((level) {
         _level = level;
         if (state is VoiceRecording) {
-          emit(VoiceRecording(elapsed: _elapsed, level: _level));
+          emit(
+            VoiceRecording(elapsed: _elapsed, level: _level, partial: _partial),
+          );
+        }
+      });
+      _partialSub = _service.partialTranscript.listen((words) {
+        _partial = words;
+        if (state is VoiceRecording) {
+          emit(
+            VoiceRecording(elapsed: _elapsed, level: _level, partial: _partial),
+          );
         }
       });
 
       await _service.start(localeId: _localeId!, maxDuration: maxDuration);
-      emit(VoiceRecording(elapsed: _elapsed, level: _level));
+      emit(VoiceRecording(elapsed: _elapsed, level: _level, partial: _partial));
 
       _ticker = Timer.periodic(_tickInterval, (_) {
         _elapsed += _tickInterval;
@@ -97,7 +111,9 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
           return;
         }
         if (state is VoiceRecording) {
-          emit(VoiceRecording(elapsed: _elapsed, level: _level));
+          emit(
+            VoiceRecording(elapsed: _elapsed, level: _level, partial: _partial),
+          );
         }
       });
     } finally {
@@ -130,6 +146,8 @@ class VoiceInputViewModel extends ViewModel<VoiceInputState> {
     _ticker = null;
     unawaited(_levelSub?.cancel());
     _levelSub = null;
+    unawaited(_partialSub?.cancel());
+    _partialSub = null;
   }
 
   @override

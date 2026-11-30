@@ -161,7 +161,7 @@ class _SessionSheetState extends State<_SessionSheet> {
               BayaRow(
                 key: const ValueKey('session-action-tools'),
                 icon: LucideIcons.wrench,
-                label: '命令 · Skills · MCP',
+                label: l10n.agentToolsTitle,
                 chevron: true,
                 onTap: () => _then(tools),
               ),

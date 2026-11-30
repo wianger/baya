@@ -56,8 +56,10 @@ Future<void> openSessionTerminal(
                 fontSize: prefs.terminalFontSize,
                 onFontSize: (size) =>
                     unawaited(prefs.setTerminalFontSize(size)),
-                // Adapt to the phone screen width by default (Herdr mobile
-                // style); users can toggle computer size from the menu anytime.
+                // A pane shown on the computer too keeps the computer's size
+                // (matching Herdr mobile) so Ink/React TUIs never suffer
+                // column-mismatch wrapping or duplicate spinner lines.
+                fixed: result?['observe'] == true,
               );
             }
             return _Opening(

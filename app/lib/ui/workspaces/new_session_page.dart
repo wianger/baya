@@ -26,12 +26,14 @@ class NewSessionPage extends StatefulWidget {
 
 class _NewSessionPageState extends State<NewSessionPage> {
   final _path = TextEditingController();
+  final _title = TextEditingController();
   String? _lastPath;
   bool _leaving = false;
 
   @override
   void dispose() {
     _path.dispose();
+    _title.dispose();
     super.dispose();
   }
 
@@ -44,8 +46,10 @@ class _NewSessionPageState extends State<NewSessionPage> {
   }
 
   Future<void> _open({String? agentSessionId}) async {
+    final customTitle = _title.text.trim();
     final result = await context.read<NewSessionViewModel>().open(
       agentSessionId: agentSessionId,
+      title: customTitle.isEmpty ? null : customTitle,
     );
     if (!mounted || result == null) return;
     setState(() => _leaving = true);
@@ -156,7 +160,7 @@ class _NewSessionPageState extends State<NewSessionPage> {
             enabled: !locked,
             onChanged: vm.selectHost,
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 12),
           _WorkspacePickerField(
             workspaces: state.workspacesForHost,
             selected: state.selectedWorkspaceGroup,
@@ -164,7 +168,7 @@ class _NewSessionPageState extends State<NewSessionPage> {
             enabled: !locked && state.host.online,
             onChanged: (workspace) => vm.setWorkspace(workspace.workspaceKey),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           AgentPickerField(
             agents: directory?.agents ?? const [],
             selected: directory?.agents.isNotEmpty == true ? state.agent : null,
@@ -174,12 +178,25 @@ class _NewSessionPageState extends State<NewSessionPage> {
           ),
           if ((directory?.availableAgents.length ?? 0) > 1)
             _AlsoRun(state: state, vm: vm, enabled: !locked),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('new-session-title'),
+            controller: _title,
+            enabled: !locked,
+            textInputAction: TextInputAction.done,
+            decoration: InputDecoration(
+              labelText: context.l10n.sessionNameLabel,
+              hintText: context.l10n.sessionNameHint,
+              prefixIcon: const Icon(LucideIcons.tag, size: 18),
+              isDense: true,
+            ),
+          ),
           const SizedBox(height: 8),
           Text(
             context.l10n.chooseFolderHint,
             style: TextStyle(color: colors.muted2, fontSize: BayaType.caption),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           TextField(
             controller: _path,
             enabled: !locked,

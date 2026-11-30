@@ -157,12 +157,15 @@ class WorkspaceRepository extends IWorkspaceRepository {
       throw WorkspaceFailure('$error');
     }
     final sessionId = result['sessionId'] as String;
+    final cleanTitle = title?.trim();
     return OpenedWorkspace(
       hostId: host.key,
       hostLabel: host.host.label,
       path: path,
       sessionId: sessionId,
-      name: host.session(sessionId)?.title ?? folderName(path),
+      name: (cleanTitle != null && cleanTitle.isNotEmpty)
+          ? cleanTitle
+          : (host.session(sessionId)?.title ?? folderName(path)),
       agent: agent,
     );
   }

@@ -36,6 +36,9 @@ abstract class SpeechService extends Service {
   /// envelope, **not** an FFT spectrum (Risk 4).
   Stream<double> get soundLevel;
 
+  /// Live partial (streaming) recognition transcript while capturing.
+  Stream<String> get partialTranscript;
+
   /// Begin on-device capture for [localeId], hard-capped at [maxDuration].
   Future<void> start({required String localeId, required Duration maxDuration});
 
@@ -115,6 +118,8 @@ class SpeechToTextService implements SpeechService {
   final Duration _finalResultGrace;
   final StreamController<double> _levelController =
       StreamController<double>.broadcast();
+  final StreamController<String> _partialController =
+      StreamController<String>.broadcast();
 
   /// Latest recognized words (partial or final). Reset on each [start].
   String _transcript = '';
@@ -123,6 +128,9 @@ class SpeechToTextService implements SpeechService {
 
   @override
   Stream<double> get soundLevel => _levelController.stream;
+
+  @override
+  Stream<String> get partialTranscript => _partialController.stream;
 
   @override
   Future<SpeechAvailability> init({String? preferredLocaleId}) async {
@@ -152,13 +160,17 @@ class SpeechToTextService implements SpeechService {
     required Duration maxDuration,
   }) async {
     _transcript = '';
+    if (!_partialController.isClosed) _partialController.add('');
     final finalWait = Completer<void>();
     _finalResult = finalWait;
     await _plugin.listen(
       localeId: localeId,
       listenFor: maxDuration,
       onResult: (words, isFinal) {
-        if (words.isNotEmpty) _transcript = words;
+        if (words.isNotEmpty) {
+          _transcript = words;
+          if (!_partialController.isClosed) _partialController.add(words);
+        }
         if (isFinal && !finalWait.isCompleted) finalWait.complete();
       },
       onLevel: (level) {
@@ -196,6 +208,7 @@ class SpeechToTextService implements SpeechService {
   @override
   void dispose() {
     if (!_levelController.isClosed) unawaited(_levelController.close());
+    if (!_partialController.isClosed) unawaited(_partialController.close());
   }
 
   // -------------------------------------------------------------------------

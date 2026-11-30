@@ -1096,5 +1096,123 @@
   "clipboardImageCopiedFromPc": "Copied image from PC clipboard",
   "apolloVirtualDisplay": "Apollo virtual display",
   "apolloVirtualDisplayOn": "Apollo virtual display enabled",
-  "apolloVirtualDisplayOff": "Apollo virtual display disabled"
+  "apolloVirtualDisplayOff": "Apollo virtual display disabled",
+  "multiHostHub": "Multi-host Hub",
+  "multiHostSummary": "{online}/{total} hosts online · {sessions} sessions",
+  "@multiHostSummary": {
+    "placeholders": {
+      "online": {"type": "int"},
+      "total": {"type": "int"},
+      "sessions": {"type": "int"}
+    }
+  },
+  "observabilityTitle": "Observability",
+  "observabilitySubtitle": "Tokens · Cost · Host health",
+  "refreshAllHosts": "Refresh all hosts",
+  "refreshMetrics": "Refresh metrics",
+  "filterAll": "All",
+  "filterWorking": "Working",
+  "filterBlocked": "Needs approval",
+  "noMatchingSessions": "No sessions match this filter",
+  "allHostsLabel": "All hosts",
+  "hostsOnlineRatio": "{online}/{total} online",
+  "@hostsOnlineRatio": {
+    "placeholders": {
+      "online": {"type": "int"},
+      "total": {"type": "int"}
+    }
+  },
+  "sessionsCountShort": "{count} sessions",
+  "@sessionsCountShort": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "offlineQueuedCount": "{count} queued",
+  "@offlineQueuedCount": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "statusBlocked": "Needs approval",
+  "statusWorking": "Working",
+  "statusReady": "Ready",
+  "statusOffline": "Offline",
+  "hostOfflineNotice": "{host} is offline",
+  "@hostOfflineNotice": {
+    "placeholders": {"host": {"type": "String"}}
+  },
+  "tokenAndCostTitle": "Tokens & estimated cost",
+  "highContextSessions": "{count} ≥80% context",
+  "@highContextSessions": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "activeContextTokens": "Active context tokens",
+  "estimatedCostUsd": "Estimated cost (USD)",
+  "activeCountPill": "Active {count}",
+  "@activeCountPill": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "workingCountPill": "Working {count}",
+  "@workingCountPill": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "blockedCountPill": "Approval {count}",
+  "@blockedCountPill": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "transportSecurityTitle": "Transport & security",
+  "deflateSavedPct": "Deflate (saved {pct}%)",
+  "@deflateSavedPct": {
+    "placeholders": {"pct": {"type": "int"}}
+  },
+  "uncompressedLabel": "Uncompressed",
+  "priorityMuxLabel": "3-tier priority mux",
+  "quicMultiStreamLabel": "QUIC multi-stream",
+  "hostHealthTitle": "Host health · {hostname}",
+  "@hostHealthTitle": {
+    "placeholders": {"hostname": {"type": "String"}}
+  },
+  "memoryUsageLabel": "Memory ({used} / {total})",
+  "@memoryUsageLabel": {
+    "placeholders": {
+      "used": {"type": "String"},
+      "total": {"type": "String"}
+    }
+  },
+  "hostRuntimeSummary": "{os} · Node {node} · RSS {rss} · Up {uptime}",
+  "@hostRuntimeSummary": {
+    "placeholders": {
+      "os": {"type": "String"},
+      "node": {"type": "String"},
+      "rss": {"type": "String"},
+      "uptime": {"type": "String"}
+    }
+  },
+  "sessionContextTitle": "Session context & cost ({count})",
+  "@sessionContextTitle": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "noActiveHostSessions": "No active sessions on this host",
+  "suggestCompact": "Run /compact",
+  "offlineOutboxBanner": "Offline queue · {count} pending auto-send",
+  "@offlineOutboxBanner": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "clearAction": "Clear",
+  "agentToolsTitle": "Commands · Skills · MCP",
+  "mcpServersSection": "MCP Servers ({count})",
+  "@mcpServersSection": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "noMcpServersFound": "No configured MCP servers detected on this host",
+  "installedSkillsSection": "Installed Skills ({count})",
+  "@installedSkillsSection": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "noSkillsFound": "No skills found in workspace or ~/.agents/skills",
+  "slashCommandsSection": "Slash Commands ({count})",
+  "@slashCommandsSection": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "statusEnabled": "Enabled",
+  "statusDisabled": "Disabled",
+  "sessionNameLabel": "Session name",
+  "sessionNameHint": "Optional — defaults to folder name"
 }

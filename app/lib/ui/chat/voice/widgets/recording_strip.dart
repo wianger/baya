@@ -22,6 +22,7 @@ class RecordingStrip extends StatefulWidget {
     required this.elapsed,
     required this.maxDuration,
     this.cancelArmed = false,
+    this.partial = '',
   });
 
   /// `0..1` amplitude envelope (volume, not a spectrum).
@@ -32,6 +33,9 @@ class RecordingStrip extends StatefulWidget {
   /// True once the drag passed the cancel threshold — flips the hint to a
   /// "release to cancel" warning.
   final bool cancelArmed;
+
+  /// Live streaming partial transcript recognized while speaking.
+  final String partial;
 
   /// Show a countdown emphasis once this close to the cap.
   static const Duration warnBefore = Duration(seconds: 10);
@@ -140,10 +144,30 @@ class _RecordingStripState extends State<RecordingStrip>
           ),
         ),
         const SizedBox(width: 12),
-        // Waveform — collapses to the cancel hint once armed.
+        // Live streaming transcript preview when words arrive, else waveform.
         Expanded(
           child: cancel
               ? _CancelHint()
+              : widget.partial.trim().isNotEmpty
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.partial.trim(),
+                        key: const Key('recording-strip-partial'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.typo.sansBody.copyWith(
+                          fontSize: BayaType.footnote,
+                          color: colors.text,
+                          height: 1.25,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    const _SlideToCancelHint(),
+                  ],
+                )
               : Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [

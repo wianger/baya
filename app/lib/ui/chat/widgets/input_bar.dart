@@ -680,6 +680,7 @@ class _InputBarState extends State<InputBar>
                                   widget.voice?.maxDuration ??
                                   const Duration(seconds: 60),
                               cancelArmed: _cancelArmed,
+                              partial: voiceState.partial,
                             )
                           : const _TranscribingStrip(),
                     ),

@@ -293,6 +293,9 @@ class FakeHostSocket implements HostSocket {
   bool get postQuantum => false;
 
   @override
+  bool get isQuic => false;
+
+  @override
   bool get compressed => true;
 
   @override

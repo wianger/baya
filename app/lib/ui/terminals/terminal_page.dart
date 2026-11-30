@@ -20,6 +20,7 @@ import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/terminals/herdr_terminals.dart';
 import 'package:app/data/transfer/file_transfer.dart';
+import 'package:app/data/voice/speech_service.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/chat/voice/states/voice_input_state.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
@@ -127,6 +128,11 @@ class _TerminalPageState extends State<TerminalPage>
   /// Scrolled back from the newest output: the way back down shows.
   bool _scrolledBack = false;
   bool _hasSelection = false;
+  SelectionViewportBounds? _selectionBounds;
+  bool _draggingSelection = false;
+  (int, int)? _selectionDragAnchor;
+  (int, int)? _lastDragCell;
+  final GlobalKey _stackKey = GlobalKey();
   bool _keyboardFocused = false;
 
   /// Floating status pill (grid dimensions while zooming, or OSC 52 copied).
@@ -328,14 +334,17 @@ class _TerminalPageState extends State<TerminalPage>
   void _onTerminalChanged() {
     final back = _ghostty.scrolledBack > 0;
     final hasSel = _ghostty.hasSelection;
+    final bounds = hasSel ? _ghostty.selectionViewportBounds : null;
     final matches = _finding ? _ghostty.countVisibleMatches() : 0;
     if ((back != _scrolledBack ||
             hasSel != _hasSelection ||
+            bounds != _selectionBounds ||
             matches != _findMatches) &&
         mounted) {
       setState(() {
         _scrolledBack = back;
         _hasSelection = hasSel;
+        _selectionBounds = bounds;
         _findMatches = matches;
       });
     }
@@ -431,10 +440,23 @@ class _TerminalPageState extends State<TerminalPage>
           if (mounted && _stream == stream) setState(() => _ended = reason);
         }),
       );
+      final ic = info.cols;
+      final ir = info.rows;
+      final hasAuthoritativeSize = ic != null && ir != null && ic > 0 && ir > 0;
       setState(() {
         _info = info;
         _error = null;
+        if (hasAuthoritativeSize) {
+          _size = (ic, ir);
+          if (!_fixed && (ic != cols || ir != rows)) {
+            _fixed = true;
+          }
+        }
       });
+      if (hasAuthoritativeSize && (_fixed || ic != cols || ir != rows)) {
+        final cell = terminalCellSize(_fontSize);
+        _ghostty.resize(ic, ir, cell.width, cell.height);
+      }
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {
@@ -442,14 +464,15 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// A fixed terminal resized on the computer.
+  /// Authoritative PTY resize reported by herdr-core: keep Ghostty's grid
+  /// strictly aligned with the incoming byte stream to prevent wrap corruption.
   void _sized((int, int) size) {
-    if (size == _size) return;
-    setState(() => _size = size);
-    if (_fixed) {
-      final cell = terminalCellSize(_fontSize);
-      _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
+    if (size == _size && _ghostty.cols == size.$1 && _ghostty.rows == size.$2) {
+      return;
     }
+    setState(() => _size = size);
+    final cell = terminalCellSize(_fontSize);
+    _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
   }
 
   /// Text typed straight into the terminal, with the key bar's one-shot
@@ -627,24 +650,55 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`.
-  (int, int)? _cellAtGlobal(Offset globalPosition) {
+  /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`,
+  /// clamping to grid edges when [clamp] is true (for dragging selection handles).
+  (int, int)? _cellAtGlobal(Offset globalPosition, {bool clamp = false}) {
     final box = _screenKey.currentContext?.findRenderObject() as RenderBox?;
-    if (box == null || !box.hasSize) return null;
+    if (box == null ||
+        !box.hasSize ||
+        _ghostty.cols <= 0 ||
+        _ghostty.rows <= 0) {
+      return null;
+    }
     final local = box.globalToLocal(globalPosition);
-    if (local.dx < 0 ||
-        local.dy < 0 ||
-        local.dx > box.size.width ||
-        local.dy > box.size.height) {
+    if (!clamp &&
+        (local.dx < 0 ||
+            local.dy < 0 ||
+            local.dx > box.size.width ||
+            local.dy > box.size.height)) {
       return null;
     }
     final cell = terminalCellSize(_fontSize);
-    final col = ((local.dx - kTerminalHorizontalInset) / cell.width).floor();
-    final row = (local.dy / cell.height).floor();
-    if (col < 0 || row < 0 || col >= _ghostty.cols || row >= _ghostty.rows) {
+    final rawCol = ((local.dx - kTerminalHorizontalInset) / cell.width).floor();
+    final rawRow = (local.dy / cell.height).floor();
+    if (clamp) {
+      return (
+        rawCol.clamp(0, _ghostty.cols - 1),
+        rawRow.clamp(0, _ghostty.rows - 1),
+      );
+    }
+    if (rawCol < 0 ||
+        rawRow < 0 ||
+        rawCol >= _ghostty.cols ||
+        rawRow >= _ghostty.rows) {
       return null;
     }
-    return (col, row);
+    return (rawCol, rawRow);
+  }
+
+  /// Computes the offset of the terminal screen canvas inside the viewport Stack
+  /// (accounts for horizontal scroll offset in fixed-width mode).
+  Offset _screenOffsetInStack() {
+    final stackBox = _stackKey.currentContext?.findRenderObject() as RenderBox?;
+    final screenBox =
+        _screenKey.currentContext?.findRenderObject() as RenderBox?;
+    if (stackBox == null ||
+        screenBox == null ||
+        !stackBox.hasSize ||
+        !screenBox.hasSize) {
+      return Offset.zero;
+    }
+    return screenBox.localToGlobal(Offset.zero, ancestor: stackBox);
   }
 
   /// A tap on the terminal clears selection, reveals a tapped link if present,
@@ -766,17 +820,22 @@ class _TerminalPageState extends State<TerminalPage>
     _hold?.cancel();
     if (_pointers.length == 1) {
       final global = event.position;
-      _hold = Timer(const Duration(milliseconds: 550), () {
+      _hold = Timer(const Duration(milliseconds: 500), () {
         _touch = null;
         unawaited(HapticFeedback.mediumImpact());
         final cell = _cellAtGlobal(global);
         if (cell != null) {
           _ghostty.selectWordAt(cell.$1, cell.$2);
+          _draggingSelection = true;
+          _selectionDragAnchor = cell;
+          _lastDragCell = cell;
         }
       });
     }
     if (_pointers.length == 2) {
       _hold?.cancel();
+      _draggingSelection = false;
+      _selectionDragAnchor = null;
       _pinchStart = _spread;
       _pinchFrom = _fontSize;
     }
@@ -788,6 +847,16 @@ class _TerminalPageState extends State<TerminalPage>
     final touch = _touch;
     if (touch != null && (event.localPosition - touch.$1).distance > 12) {
       _hold?.cancel();
+    }
+    if (_draggingSelection && _pointers.length == 1) {
+      final anchor = _selectionDragAnchor;
+      final cell = _cellAtGlobal(event.position, clamp: true);
+      if (anchor != null && cell != null && cell != _lastDragCell) {
+        _lastDragCell = cell;
+        unawaited(HapticFeedback.selectionClick());
+        _ghostty.setSelectionRange(anchor.$1, anchor.$2, cell.$1, cell.$2);
+      }
+      return;
     }
     final start = _pinchStart;
     final from = _pinchFrom;
@@ -809,7 +878,12 @@ class _TerminalPageState extends State<TerminalPage>
   void _up(PointerEvent event) {
     _pointers.remove(event.pointer);
     _hold?.cancel();
-    if (_pointers.isEmpty) _wheel.release();
+    if (_pointers.isEmpty) {
+      _wheel.release();
+      _draggingSelection = false;
+      _selectionDragAnchor = null;
+      _lastDragCell = null;
+    }
     final touch = _touch;
     _touch = null;
     if (event is PointerUpEvent &&
@@ -930,131 +1004,250 @@ class _TerminalPageState extends State<TerminalPage>
                 onClose: _toggleFind,
               ),
             Expanded(
-              child: Stack(
-                children: [
-                  Listener(
-                    onPointerDown: _down,
-                    onPointerMove: _move,
-                    onPointerUp: _up,
-                    onPointerCancel: _up,
-                    child: _fit(
-                      KeyedSubtree(
-                        key: _screenKey,
-                        child: GhosttyView(
-                          key: const Key('terminal-screen'),
-                          controller: _ghostty,
-                          fontSize: _fontSize,
-                          fixed: _fixed,
-                          onResize: _resized,
-                        ),
-                      ),
-                    ),
-                  ),
-                  // Direct typing into the terminal whenever the terminal is live.
-                  if (live)
-                    _RawKeys(focus: _keysFocus, onText: _output, onKey: _key),
-                  // In-place selection actions: Copy, Select All.
-                  if (_hasSelection)
-                    Positioned(
-                      top: 10,
-                      left: 12,
-                      right: 12,
-                      child: Center(
-                        child: _SelectionBar(
-                          onCopy: _copySelection,
-                          onSelectAll: _ghostty.selectAll,
-                          onClear: _ghostty.clearSelection,
-                        ),
-                      ),
-                    ),
-                  // Tapped hyperlink pill: open in browser or copy.
-                  if (_activeLink != null)
-                    Positioned(
-                      left: 12,
-                      right: 12,
-                      bottom: 12,
-                      child: _LinkBar(
-                        uri: _activeLink!,
-                        onOpen: _openActiveLink,
-                        onCopy: () {
-                          final uri = _activeLink!;
-                          setState(() => _activeLink = null);
-                          unawaited(
-                            Clipboard.setData(ClipboardData(text: uri)),
-                          );
-                          _showPill(l10n.copied);
-                        },
-                        onClose: () => setState(() => _activeLink = null),
-                      ),
-                    ),
-                  // Grid size / zoom / OSC 52 pill.
-                  Positioned(
-                    top: 12,
-                    left: 0,
-                    right: 0,
-                    child: IgnorePointer(
-                      child: Center(
-                        child: AnimatedOpacity(
-                          opacity: _grid == null ? 0 : 1,
-                          duration: BayaMotion.fast,
-                          child: _Pill(
-                            key: const Key('terminal-grid'),
-                            text: _grid ?? '',
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final stackW = constraints.maxWidth;
+                  final stackH = constraints.maxHeight;
+                  final cell = terminalCellSize(_fontSize);
+                  final bounds = _selectionBounds;
+                  final origin = _hasSelection
+                      ? _screenOffsetInStack()
+                      : Offset.zero;
+                  final startX = bounds != null
+                      ? origin.dx +
+                            kTerminalHorizontalInset +
+                            bounds.startCol * cell.width
+                      : 0.0;
+                  final startBottomY = bounds != null
+                      ? origin.dy + (bounds.startRow + 1) * cell.height
+                      : 0.0;
+                  final endX = bounds != null
+                      ? origin.dx +
+                            kTerminalHorizontalInset +
+                            (bounds.endCol + 1) * cell.width
+                      : 0.0;
+                  final endBottomY = bounds != null
+                      ? origin.dy + (bounds.endRow + 1) * cell.height
+                      : 0.0;
+                  final topEdgeY = bounds != null
+                      ? origin.dy + bounds.startRow * cell.height
+                      : 10.0;
+
+                  // Anchor the floating Copy popup directly above the selected
+                  // text (flipping below when near the top of the viewport) and
+                  // horizontally aligned with the selection center.
+                  const barHeight = 36.0;
+                  const barEstWidth = 224.0;
+                  const handleClearance = 30.0;
+                  final preferredTop = topEdgeY - barHeight - 10;
+                  final barTop = bounds == null
+                      ? 10.0
+                      : preferredTop >= 8
+                      ? preferredTop
+                      : (endBottomY + handleClearance).clamp(
+                          8.0,
+                          (stackH - barHeight - 12).clamp(8.0, stackH),
+                        );
+                  final selCenterX = bounds == null
+                      ? stackW / 2
+                      : bounds.startRow == bounds.endRow
+                      ? (startX + endX) / 2
+                      : stackW / 2;
+                  final maxBarLeft = (stackW - barEstWidth - 12).clamp(
+                    12.0,
+                    stackW,
+                  );
+                  final barLeft = (selCenterX - barEstWidth / 2).clamp(
+                    12.0,
+                    maxBarLeft,
+                  );
+
+                  return Stack(
+                    key: _stackKey,
+                    children: [
+                      Listener(
+                        onPointerDown: _down,
+                        onPointerMove: _move,
+                        onPointerUp: _up,
+                        onPointerCancel: _up,
+                        child: _fit(
+                          KeyedSubtree(
+                            key: _screenKey,
+                            child: GhosttyView(
+                              key: const Key('terminal-screen'),
+                              controller: _ghostty,
+                              fontSize: _fontSize,
+                              fixed: _fixed,
+                              onResize: _resized,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                  // Draggable right-edge history scrollbar for fast navigation across 20,000 lines.
-                  Positioned(
-                    top: 8,
-                    right: 2,
-                    bottom: 8,
-                    child: _TerminalScrollbar(
-                      controller: _ghostty,
-                      onScrubbing: (label) {
-                        if (label != null) {
-                          _showPill(label);
-                        }
-                      },
-                    ),
-                  ),
-                  Positioned(
-                    right: 22,
-                    bottom: _activeLink != null ? 64 : 12,
-                    child: AnimatedScale(
-                      scale: _scrolledBack ? 1 : 0,
-                      duration: BayaMotion.standard,
-                      curve: BayaMotion.spring,
-                      child: FloatingActionButton.small(
-                        key: const Key('terminal-to-bottom'),
-                        heroTag: null,
-                        tooltip: l10n.jumpToLatest,
-                        elevation: 0,
-                        backgroundColor: colors.text,
-                        foregroundColor: colors.bg,
-                        onPressed: _toBottom,
-                        child: const Icon(LucideIcons.arrowDown, size: 18),
+                      // Direct typing into the terminal whenever the terminal is live.
+                      if (live)
+                        _RawKeys(
+                          focus: _keysFocus,
+                          onText: _output,
+                          onKey: _key,
+                        ),
+                      // Draggable teardrop start & end selection handles.
+                      if (_hasSelection && bounds != null) ...[
+                        Positioned(
+                          left: (startX - 28).clamp(-8.0, stackW - 36),
+                          top: (startBottomY - 6).clamp(0.0, stackH - 44),
+                          child: _SelectionHandle(
+                            key: const Key('terminal-selection-handle-start'),
+                            isStart: true,
+                            onDrag: (globalPos) {
+                              final target = _cellAtGlobal(
+                                Offset(
+                                  globalPos.dx,
+                                  globalPos.dy - cell.height * 0.65,
+                                ),
+                                clamp: true,
+                              );
+                              if (target != null && target != _lastDragCell) {
+                                _lastDragCell = target;
+                                unawaited(HapticFeedback.selectionClick());
+                                _ghostty.updateSelectionStart(
+                                  target.$1,
+                                  target.$2,
+                                );
+                              }
+                            },
+                            onDragEnd: () => _lastDragCell = null,
+                          ),
+                        ),
+                        Positioned(
+                          left: (endX - 16).clamp(-8.0, stackW - 36),
+                          top: (endBottomY - 6).clamp(0.0, stackH - 44),
+                          child: _SelectionHandle(
+                            key: const Key('terminal-selection-handle-end'),
+                            isStart: false,
+                            onDrag: (globalPos) {
+                              final target = _cellAtGlobal(
+                                Offset(
+                                  globalPos.dx,
+                                  globalPos.dy - cell.height * 0.65,
+                                ),
+                                clamp: true,
+                              );
+                              if (target != null && target != _lastDragCell) {
+                                _lastDragCell = target;
+                                unawaited(HapticFeedback.selectionClick());
+                                _ghostty.updateSelectionEnd(
+                                  target.$1,
+                                  target.$2,
+                                );
+                              }
+                            },
+                            onDragEnd: () => _lastDragCell = null,
+                          ),
+                        ),
+                      ],
+                      // In-place selection actions anchored next to the selection.
+                      if (_hasSelection)
+                        Positioned(
+                          top: barTop,
+                          left: barLeft,
+                          child: _SelectionBar(
+                            onCopy: _copySelection,
+                            onSelectAll: _ghostty.selectAll,
+                            onClear: _ghostty.clearSelection,
+                          ),
+                        ),
+                      // Tapped hyperlink pill: open in browser or copy.
+                      if (_activeLink != null)
+                        Positioned(
+                          left: 12,
+                          right: 12,
+                          bottom: 12,
+                          child: _LinkBar(
+                            uri: _activeLink!,
+                            onOpen: _openActiveLink,
+                            onCopy: () {
+                              final uri = _activeLink!;
+                              setState(() => _activeLink = null);
+                              unawaited(
+                                Clipboard.setData(ClipboardData(text: uri)),
+                              );
+                              _showPill(l10n.copied);
+                            },
+                            onClose: () => setState(() => _activeLink = null),
+                          ),
+                        ),
+                      // Grid size / zoom / OSC 52 pill.
+                      Positioned(
+                        top: 12,
+                        left: 0,
+                        right: 0,
+                        child: IgnorePointer(
+                          child: Center(
+                            child: AnimatedOpacity(
+                              opacity: _grid == null ? 0 : 1,
+                              duration: BayaMotion.fast,
+                              child: _Pill(
+                                key: const Key('terminal-grid'),
+                                text: _grid ?? '',
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  // Floating inverted-T directional pad popover above ✥.
-                  if (live && _dpadOpen) ...[
-                    Positioned.fill(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onTap: () => setState(() => _dpadOpen = false),
-                        child: const SizedBox.expand(),
+                      // Draggable right-edge history scrollbar for fast navigation across 20,000 lines.
+                      Positioned(
+                        top: 8,
+                        right: 2,
+                        bottom: 8,
+                        child: _TerminalScrollbar(
+                          controller: _ghostty,
+                          onScrubbing: (label) {
+                            if (label != null) {
+                              _showPill(label);
+                            }
+                          },
+                        ),
                       ),
-                    ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 4,
-                      child: Center(child: _HerdrArrowPopover(onArrow: _key)),
-                    ),
-                  ],
-                ],
+                      Positioned(
+                        right: 22,
+                        bottom: _activeLink != null ? 64 : 12,
+                        child: AnimatedScale(
+                          scale: _scrolledBack ? 1 : 0,
+                          duration: BayaMotion.standard,
+                          curve: BayaMotion.spring,
+                          child: FloatingActionButton.small(
+                            key: const Key('terminal-to-bottom'),
+                            heroTag: null,
+                            tooltip: l10n.jumpToLatest,
+                            elevation: 0,
+                            backgroundColor: colors.text,
+                            foregroundColor: colors.bg,
+                            onPressed: _toBottom,
+                            child: const Icon(LucideIcons.arrowDown, size: 18),
+                          ),
+                        ),
+                      ),
+                      // Floating inverted-T directional pad popover above ✥.
+                      if (live && _dpadOpen) ...[
+                        Positioned.fill(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onTap: () => setState(() => _dpadOpen = false),
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 4,
+                          child: Center(
+                            child: _HerdrArrowPopover(onArrow: _key),
+                          ),
+                        ),
+                      ],
+                    ],
+                  );
+                },
               ),
             ),
             if (live) ...[

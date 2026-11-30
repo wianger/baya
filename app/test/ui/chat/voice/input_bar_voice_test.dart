@@ -30,6 +30,8 @@ class _FakeSpeechService implements SpeechService {
   @override
   Stream<double> get soundLevel => _level.stream;
   @override
+  Stream<String> get partialTranscript => const Stream.empty();
+  @override
   Future<void> start({
     required String localeId,
     required Duration maxDuration,

@@ -152,6 +152,14 @@ class TerminalThemeOverride {
   }
 }
 
+/// Normalized viewport cell coordinates for an active terminal text selection.
+typedef SelectionViewportBounds = ({
+  int startCol,
+  int startRow,
+  int endCol,
+  int endRow,
+});
+
 /// Measured monospace cell size for [fontSize].
 ({double width, double height}) terminalCellSize(double fontSize) {
   final metrics = _CellMetrics.of(fontSize);
@@ -236,6 +244,26 @@ class GhosttyController extends ChangeNotifier {
 
   String? get selectedText =>
       terminal.formatSelection(unwrap: true, trim: true);
+
+  /// Normalized viewport cell coordinates `(startCol, startRow, endCol, endRow)`
+  /// for the active selection, or `null` if no selection is visible.
+  SelectionViewportBounds? get selectionViewportBounds {
+    final sel = terminal.selection;
+    if (sel == null || _cols <= 0 || _rows <= 0) return null;
+    try {
+      final ordered = sel.ordered(vt.SelectionOrder.forward);
+      final start = ordered.start.positionIn(vt.PointTag.viewport);
+      final end = ordered.end.positionIn(vt.PointTag.viewport);
+      if (start == null && end == null) return null;
+      final sCol = (start?.col ?? 0).clamp(0, _cols - 1);
+      final sRow = (start?.row ?? 0).clamp(0, _rows - 1);
+      final eCol = (end?.col ?? (_cols - 1)).clamp(0, _cols - 1);
+      final eRow = (end?.row ?? (_rows - 1)).clamp(0, _rows - 1);
+      return (startCol: sCol, startRow: sRow, endCol: eCol, endRow: eRow);
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Configures libghostty's default colors and harmonious 256-color palette
   /// for the active theme so ANSI 16-color output stays legible in both dark
@@ -453,6 +481,78 @@ class GhosttyController extends ChangeNotifier {
     terminal.selection = sel;
     _cacheEpoch++;
     _repaint();
+  }
+
+  /// Sets an explicit selection spanning viewport cells `(startCol, startRow)`
+  /// through `(endCol, endRow)` (order-independent).
+  void setSelectionRange(int startCol, int startRow, int endCol, int endRow) {
+    if (_cols <= 0 || _rows <= 0) return;
+    try {
+      final startRef = vt.GridRef.at(
+        terminal,
+        vt.Position(
+          row: startRow.clamp(0, _rows - 1),
+          col: startCol.clamp(0, _cols - 1),
+        ),
+        pointTag: vt.PointTag.viewport,
+      );
+      final endRef = vt.GridRef.at(
+        terminal,
+        vt.Position(
+          row: endRow.clamp(0, _rows - 1),
+          col: endCol.clamp(0, _cols - 1),
+        ),
+        pointTag: vt.PointTag.viewport,
+      );
+      terminal.selection = vt.Selection.fromRefs(
+        start: startRef,
+        end: endRef,
+      ).ordered(vt.SelectionOrder.forward);
+      _cacheEpoch++;
+      _repaint();
+    } catch (_) {
+      // Ignore out-of-range grid coordinates during rapid resize/scroll.
+    }
+  }
+
+  /// Moves the logical start handle of the current selection to `(col, row)`.
+  void updateSelectionStart(int col, int row) {
+    final sel = terminal.selection;
+    if (sel == null || _cols <= 0 || _rows <= 0) return;
+    try {
+      final ordered = sel.ordered(vt.SelectionOrder.forward);
+      final nextStart = vt.GridRef.at(
+        terminal,
+        vt.Position(row: row.clamp(0, _rows - 1), col: col.clamp(0, _cols - 1)),
+        pointTag: vt.PointTag.viewport,
+      );
+      terminal.selection = vt.Selection.fromRefs(
+        start: nextStart,
+        end: ordered.end,
+      ).ordered(vt.SelectionOrder.forward);
+      _cacheEpoch++;
+      _repaint();
+    } catch (_) {}
+  }
+
+  /// Moves the logical end handle of the current selection to `(col, row)`.
+  void updateSelectionEnd(int col, int row) {
+    final sel = terminal.selection;
+    if (sel == null || _cols <= 0 || _rows <= 0) return;
+    try {
+      final ordered = sel.ordered(vt.SelectionOrder.forward);
+      final nextEnd = vt.GridRef.at(
+        terminal,
+        vt.Position(row: row.clamp(0, _rows - 1), col: col.clamp(0, _cols - 1)),
+        pointTag: vt.PointTag.viewport,
+      );
+      terminal.selection = vt.Selection.fromRefs(
+        start: ordered.start,
+        end: nextEnd,
+      ).ordered(vt.SelectionOrder.forward);
+      _cacheEpoch++;
+      _repaint();
+    } catch (_) {}
   }
 
   void clearSelection() {
