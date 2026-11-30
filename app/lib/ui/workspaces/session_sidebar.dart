@@ -20,7 +20,6 @@ import 'package:app/ui/home/states/home_state.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
 import 'package:app/ui/observability/observability_page.dart';
 import 'package:app/ui/runs/run_page.dart';
-import 'package:app/ui/workspaces/multi_host_hub_page.dart';
 import 'package:app/ui/workspaces/session_actions.dart';
 import 'package:app/ui/workspaces/session_dialogs.dart';
 import 'package:app/ui/workspaces/session_search.dart';
@@ -339,15 +338,6 @@ class _SessionSidebarState extends State<SessionSidebar> {
                           // computer's own conversations, its screen, and
                           // parallel runs.
                           if (vm.selectedHost != null) ...[
-                            _entry(
-                              key: const Key('drawer-multi-host-hub'),
-                              icon: LucideIcons.layers,
-                              label: context.l10n.multiHostHub,
-                              onTap: () {
-                                widget.close?.call();
-                                unawaited(openMultiHostHub(context));
-                              },
-                            ),
                             _entry(
                               key: const Key('drawer-observability'),
                               icon: LucideIcons.gauge,
