@@ -40,7 +40,11 @@ void main() {
     await hosts.start();
     await pumpOnline(tester, hosts);
 
-    final uri = await openWebPreview(hosts.all.single, 5173, initialPath: '/hi');
+    final uri = await openWebPreview(
+      hosts.all.single,
+      5173,
+      initialPath: '/hi',
+    );
     expect(
       uri.toString(),
       'https://pc.tail.ts.net/baya-pair/wsl/preview/5173/__baya_auth?token=tok',
