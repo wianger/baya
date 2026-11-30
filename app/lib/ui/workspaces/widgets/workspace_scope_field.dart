@@ -43,7 +43,7 @@ class WorkspaceScopeField extends StatelessWidget {
       // choice, what it is in grey, and a chevron.
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: interactionKey,

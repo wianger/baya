@@ -468,7 +468,7 @@ class _ChoiceRow<T> extends StatelessWidget {
                   top: rowTop.dy + box.size.height * .6,
                   width: 220,
                   child: LiquidMorph(
-                    borderRadius: BorderRadius.circular(24),
+                    borderRadius: BorderRadius.circular(BayaRadius.xl),
                     child: BayaSurface(
                       role: BayaSurfaceRole.floating,
                       radius: 24,

@@ -83,7 +83,7 @@ class _PairStepState extends State<PairStep> {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: BayaSurface(
-        radius: 28,
+        radius: BayaRadius.panel,
         elevated: false,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -96,7 +96,7 @@ class _PairStepState extends State<PairStep> {
                 child: Text(
                   context.l10n.connectToDevice,
                   style: context.typo.sansBody.copyWith(
-                    fontSize: 28,
+                    fontSize: BayaType.display,
                     color: colors.text,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.7,
@@ -139,7 +139,7 @@ class _PairStepState extends State<PairStep> {
               const SizedBox(height: 12),
               Expanded(
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(24),
+                  borderRadius: BorderRadius.circular(BayaRadius.xl),
                   child: _buildScannerBody(state, vm),
                 ),
               ),
@@ -223,7 +223,7 @@ class _PairStepState extends State<PairStep> {
           Container(
             decoration: BoxDecoration(
               border: Border.all(color: context.colors.accent, width: 2),
-              borderRadius: BorderRadius.circular(24),
+              borderRadius: BorderRadius.circular(BayaRadius.xl),
             ),
           ),
         ],

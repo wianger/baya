@@ -166,7 +166,7 @@ class _Terminal extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: colors.codeBg,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
         border: Border.all(color: colors.border),
       ),
       clipBehavior: Clip.antiAlias,
@@ -247,7 +247,7 @@ class _Problem extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
       decoration: BoxDecoration(
         color: colors.error.withValues(alpha: .08),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

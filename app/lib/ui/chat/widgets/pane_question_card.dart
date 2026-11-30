@@ -11,6 +11,7 @@ import 'dart:math' as math;
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_action_button.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:flutter/material.dart';
@@ -89,8 +90,6 @@ List<(String, String)> questionChoices(List<String> lines) => [
 bool hasYesNoPrompt(List<String> lines) =>
     lines.reversed.take(4).any(_yesNo.hasMatch);
 
-enum PaneActionTone { primary, secondary, danger, neutral }
-
 class PaneChoiceAction {
   const PaneChoiceAction({
     required this.id,
@@ -102,7 +101,7 @@ class PaneChoiceAction {
 
   final String id;
   final String label;
-  final PaneActionTone tone;
+  final BayaActionTone tone;
   final String? text;
   final List<String> keys;
 }
@@ -137,13 +136,13 @@ final _primaryLabel = RegExp(
   caseSensitive: false,
 );
 
-PaneActionTone _classifyTone(String label, {required bool hasPrimary}) {
-  if (_dangerLabel.hasMatch(label)) return PaneActionTone.danger;
-  if (_secondaryLabel.hasMatch(label)) return PaneActionTone.secondary;
+BayaActionTone _classifyTone(String label, {required bool hasPrimary}) {
+  if (_dangerLabel.hasMatch(label)) return BayaActionTone.danger;
+  if (_secondaryLabel.hasMatch(label)) return BayaActionTone.secondary;
   if (!hasPrimary && _primaryLabel.hasMatch(label)) {
-    return PaneActionTone.primary;
+    return BayaActionTone.primary;
   }
-  return PaneActionTone.neutral;
+  return BayaActionTone.neutral;
 }
 
 String _inferKind(
@@ -199,7 +198,7 @@ ParsedPanePrompt parsePanePrompt(
       final digit = m.group(1)!;
       final label = m.group(2)!.trim();
       final tone = _classifyTone(label, hasPrimary: hasPrimary);
-      if (tone == PaneActionTone.primary) hasPrimary = true;
+      if (tone == BayaActionTone.primary) hasPrimary = true;
       actions.add(
         PaneChoiceAction(id: digit, label: label, tone: tone, text: digit),
       );
@@ -210,7 +209,7 @@ ParsedPanePrompt parsePanePrompt(
       const PaneChoiceAction(
         id: 'y',
         label: 'Allow once',
-        tone: PaneActionTone.primary,
+        tone: BayaActionTone.primary,
         text: 'y\n',
       ),
     );
@@ -219,7 +218,7 @@ ParsedPanePrompt parsePanePrompt(
         const PaneChoiceAction(
           id: 'a',
           label: 'Allow session',
-          tone: PaneActionTone.secondary,
+          tone: BayaActionTone.secondary,
           text: 'a\n',
         ),
       );
@@ -228,7 +227,7 @@ ParsedPanePrompt parsePanePrompt(
       const PaneChoiceAction(
         id: 'n',
         label: 'Decline',
-        tone: PaneActionTone.danger,
+        tone: BayaActionTone.danger,
         text: 'n\n',
       ),
     );
@@ -290,7 +289,7 @@ ParsedPanePrompt parsePanePrompt(
             'enter',
           ];
           final tone = _classifyTone(label, hasPrimary: hasPrimary);
-          if (tone == PaneActionTone.primary) hasPrimary = true;
+          if (tone == BayaActionTone.primary) hasPrimary = true;
           actions.add(
             PaneChoiceAction(
               id: 'opt-$idx',
@@ -328,7 +327,7 @@ ParsedPanePrompt parsePanePrompt(
       blockedKind == 'permission' ||
       actions.any(
         (a) =>
-            a.tone == PaneActionTone.primary || a.tone == PaneActionTone.danger,
+            a.tone == BayaActionTone.primary || a.tone == BayaActionTone.danger,
       ) ||
       RegExp(
         r'\b(approve|approval|allow|permission|run\s+this\s+command|overwrite)\b',
@@ -483,128 +482,19 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
     BuildContext context,
     PaneChoiceAction action, {
     required Key key,
-  }) {
-    final colors = context.colors;
-    final typo = context.typo;
-    final isBusy = _sendingId != null;
-    final isThisSending = _sendingId == action.id;
-    final onTap = isBusy
+  }) => BayaActionButton(
+    key: key,
+    label: action.label,
+    tone: action.tone,
+    busy: _sendingId == action.id,
+    onPressed: _sendingId != null
         ? null
         : () => _answer(
             text: action.text,
             keys: action.keys,
             actionId: action.id,
-          );
-
-    Widget labelChild(Color textColor) {
-      if (!isThisSending) {
-        return Text(
-          action.label,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.center,
-          style: typo.sansBody.copyWith(
-            fontSize: BayaType.subhead,
-            fontWeight: FontWeight.w600,
-            color: textColor,
           ),
-        );
-      }
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          SizedBox.square(
-            dimension: 14,
-            child: CircularProgressIndicator(
-              strokeWidth: 1.8,
-              color: textColor,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              action.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: typo.sansBody.copyWith(
-                fontSize: BayaType.subhead,
-                fontWeight: FontWeight.w600,
-                color: textColor,
-              ),
-            ),
-          ),
-        ],
-      );
-    }
-
-    switch (action.tone) {
-      case PaneActionTone.primary:
-        return SizedBox(
-          width: double.infinity,
-          height: 46,
-          child: FilledButton(
-            key: key,
-            onPressed: onTap,
-            style: FilledButton.styleFrom(
-              backgroundColor: colors.accent,
-              foregroundColor: Colors.white,
-              shape: const StadiumBorder(),
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-            ),
-            child: labelChild(Colors.white),
-          ),
-        );
-      case PaneActionTone.secondary:
-        return SizedBox(
-          width: double.infinity,
-          height: 42,
-          child: TextButton(
-            key: key,
-            onPressed: onTap,
-            style: TextButton.styleFrom(
-              foregroundColor: colors.text,
-              shape: const StadiumBorder(),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-            ),
-            child: labelChild(colors.text),
-          ),
-        );
-      case PaneActionTone.danger:
-        return SizedBox(
-          width: double.infinity,
-          height: 46,
-          child: FilledButton(
-            key: key,
-            onPressed: onTap,
-            style: FilledButton.styleFrom(
-              backgroundColor: colors.error.withValues(alpha: 0.16),
-              foregroundColor: colors.error,
-              elevation: 0,
-              shape: const StadiumBorder(),
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-            ),
-            child: labelChild(colors.error),
-          ),
-        );
-      case PaneActionTone.neutral:
-        return SizedBox(
-          width: double.infinity,
-          height: 44,
-          child: OutlinedButton(
-            key: key,
-            onPressed: onTap,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: colors.text,
-              side: BorderSide(color: colors.border),
-              shape: const StadiumBorder(),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-            ),
-            child: labelChild(colors.text),
-          ),
-        );
-    }
-  }
+  );
 
   Widget _keyChip(
     BuildContext context,
@@ -654,7 +544,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
       child: BayaSurface(
         key: const Key('pane-question'),
         role: BayaSurfaceRole.floating,
-        radius: 24,
+        radius: BayaRadius.panel,
         padding: const EdgeInsets.fromLTRB(18, 14, 14, 14),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -671,7 +561,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: typo.sansBody.copyWith(
-                        fontSize: 11,
+                        fontSize: BayaType.caption,
                         fontWeight: FontWeight.w600,
                         letterSpacing: 0.9,
                         color: colors.muted2,
@@ -775,7 +665,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                               parsed.detail,
                               key: const Key('pane-prompt-detail'),
                               style: typo.monoSmall.copyWith(
-                                fontSize: 13.5,
+                                fontSize: BayaType.footnote,
                                 color: colors.muted2,
                                 height: 1.45,
                               ),
@@ -793,7 +683,9 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                             decoration: BoxDecoration(
                               color: colors.bg,
                               border: Border.all(color: colors.border),
-                              borderRadius: BorderRadius.circular(14),
+                              borderRadius: BorderRadius.circular(
+                                BayaRadius.md,
+                              ),
                             ),
                             child: SingleChildScrollView(
                               scrollDirection: Axis.horizontal,
@@ -801,7 +693,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                                 reverse: true,
                                 child: GhosttyView(
                                   controller: _view,
-                                  fontSize: 11.5,
+                                  fontSize: BayaType.caption,
                                   fixed: true,
                                   onResize: (_, _) {},
                                 ),
@@ -842,7 +734,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                                   PaneChoiceAction(
                                     id: 'allow',
                                     label: l10n.allowOnce,
-                                    tone: PaneActionTone.primary,
+                                    tone: BayaActionTone.primary,
                                     keys: const ['enter'],
                                   ),
                                   key: const Key('pane-choice-allow'),
@@ -853,7 +745,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                                   PaneChoiceAction(
                                     id: 'decline',
                                     label: l10n.decline,
-                                    tone: PaneActionTone.danger,
+                                    tone: BayaActionTone.danger,
                                     keys: const ['esc'],
                                   ),
                                   key: const Key('pane-choice-decline'),

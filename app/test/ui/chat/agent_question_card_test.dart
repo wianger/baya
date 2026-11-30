@@ -5,6 +5,7 @@ import 'package:app/l10n/app_localizations.dart';
 import 'package:app/ui/chat/widgets/agent_question_card.dart';
 import 'package:app/ui/core/code/code_view.dart';
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_action_button.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -119,7 +120,7 @@ void main() {
     );
     final submit = find.byKey(const Key('question-submit'));
     // Not until every question has an answer.
-    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    expect(tester.widget<BayaActionButton>(submit).onPressed, isNull);
     await tester.tap(find.text('Vue'));
     await tester.tap(find.text('React'));
     await tester.ensureVisible(find.text('Tests'));

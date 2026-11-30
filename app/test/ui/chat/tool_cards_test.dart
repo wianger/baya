@@ -214,4 +214,16 @@ void main() {
     ]);
     expect(owners.map((m) => m.id), {'a2', 'a3'});
   });
+
+  test('words the agent went on working after are not a turn\'s reply', () {
+    final owners = assistantCopyOwnersForTurns(const [
+      UserMsg(id: 'u1', text: 'First'),
+      AssistantMsg(id: 'a1', text: 'Waiting for the build'),
+      // The agent picked up again on its own (a background job finished).
+      ToolEvent(id: 't1', toolCallId: 't1'),
+      UserMsg(id: 'u2', text: 'Second'),
+      AssistantMsg(id: 'a2', text: 'Done'),
+    ]);
+    expect(owners.map((m) => m.id), {'a2'});
+  });
 }

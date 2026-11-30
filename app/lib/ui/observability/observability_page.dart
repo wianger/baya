@@ -1,8 +1,6 @@
-/// Host observability & Token/Cost dashboard backed by `_baya/observability`.
-///
-/// Visualizes CPU / RAM / uptime, transport RTT / PQ / Deflate savings,
-/// aggregate Token usage + estimated USD cost, and per-session context
-/// pressure bars with ≥80% warnings.
+/// A computer's Baya at a glance (`_baya/observability`): tokens and cost,
+/// the route and its encryption, CPU and memory, and each session's context,
+/// laid out as the settings are: labelled groups of rows.
 library;
 
 import 'dart:async';
@@ -11,8 +9,8 @@ import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_group.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
-import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
 import 'package:app/ui/workspaces/session_actions.dart';
 import 'package:flutter/material.dart';
@@ -114,373 +112,238 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
-    final typo = context.typo;
+    final l10n = context.l10n;
     final hosts = context.watch<Hosts>();
     final allHosts = hosts.all;
     final selectedHost = _resolveHost(hosts);
-
-    final l10n = context.l10n;
-    return Scaffold(
-      backgroundColor: colors.bg,
-      appBar: BayaHeader(
-        title: l10n.observabilityTitle,
-        subtitle: selectedHost?.host.label ?? l10n.observabilitySubtitle,
-        actions: [
-          HeaderAction(
-            icon: LucideIcons.refreshCw,
-            tooltip: l10n.refreshMetrics,
-            onPressed: _loading ? null : () => unawaited(_refresh()),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: _refresh,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-          children: [
-            if (allHosts.length > 1) ...[
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final h in allHosts)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: ChoiceChip(
-                          label: Text(
-                            '${h.host.label}${h.isOnline ? '' : ' (${l10n.statusOffline})'}',
-                          ),
-                          selected: selectedHost?.key == h.key,
-                          onSelected: (_) {
-                            setState(() {
-                              _hostKey = h.key;
-                              _snapshot = null;
-                            });
-                            unawaited(_refresh());
-                          },
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-            if (_loading && _snapshot == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 48),
-                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-              )
-            else if (_error != null && _snapshot == null)
-              BayaSurface(
-                padding: const EdgeInsets.all(18),
-                child: Text(
-                  _error!,
-                  style: typo.sansBody.copyWith(color: colors.warning),
-                ),
-              )
-            else if (_snapshot != null && selectedHost != null) ...[
-              _buildUsageSummaryCard(context, _snapshot!),
-              const SizedBox(height: 12),
-              _buildTransportCard(context, selectedHost, _snapshot!),
-              const SizedBox(height: 12),
-              _buildHostHealthCard(context, _snapshot!),
-              const SizedBox(height: 16),
-              _buildSessionCostList(context, selectedHost, _snapshot!),
-            ],
+    final snap = _snapshot;
+    return BayaTintedPage(
+      child: Scaffold(
+        backgroundColor: BayaTintedPage.ground(context),
+        appBar: BayaHeader(
+          title: l10n.observabilityTitle,
+          subtitle: selectedHost?.host.label ?? l10n.observabilitySubtitle,
+          actions: [
+            HeaderAction(
+              icon: LucideIcons.refreshCw,
+              tooltip: l10n.refreshMetrics,
+              onPressed: _loading ? null : () => unawaited(_refresh()),
+            ),
           ],
+        ),
+        body: RefreshIndicator(
+          onRefresh: _refresh,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+                children: [
+                  if (allHosts.length > 1) ...[
+                    BayaSectionLabel(l10n.computer),
+                    BayaGroup(
+                      children: [
+                        for (final h in allHosts)
+                          BayaRow(
+                            icon: LucideIcons.monitor,
+                            label: h.host.label,
+                            subtitle: h.isOnline ? null : l10n.statusOffline,
+                            selected: selectedHost?.key == h.key,
+                            onTap: () {
+                              setState(() {
+                                _hostKey = h.key;
+                                _snapshot = null;
+                              });
+                              unawaited(_refresh());
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                  if (_loading && snap == null)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 48),
+                      child: Center(
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  else if (_error case final error? when snap == null)
+                    BayaGroup(
+                      children: [
+                        BayaRow(icon: LucideIcons.triangleAlert, label: error),
+                      ],
+                    )
+                  else if (snap != null && selectedHost != null) ...[
+                    ..._usage(context, snap),
+                    ..._transport(context, selectedHost, snap),
+                    ..._health(context, snap),
+                    ..._sessions(context, selectedHost, snap),
+                  ],
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildUsageSummaryCard(
-    BuildContext context,
-    Map<String, dynamic> snap,
-  ) {
-    final colors = context.colors;
+  /// Tokens and cost, then how many sessions are doing what.
+  List<Widget> _usage(BuildContext context, Map<String, dynamic> snap) {
+    final l10n = context.l10n;
     final usage = _asMap(snap['usage']);
     final active = _asInt(usage['activeSessions']);
     final working = _asInt(usage['workingSessions']);
     final blocked = _asInt(usage['blockedSessions']);
-    final tokens = _asInt(usage['totalContextTokens']);
-    final cost = _asDouble(usage['totalEstimatedCostUsd']);
     final highCtx = _asInt(usage['highContextCount']);
-
-    final l10n = context.l10n;
-    return BayaSurface(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return [
+      BayaSectionLabel(l10n.tokenAndCostTitle),
+      BayaGroup(
         children: [
-          Row(
-            children: [
-              Icon(LucideIcons.coins, size: 16, color: colors.accent),
-              const SizedBox(width: 6),
-              Text(
-                l10n.tokenAndCostTitle,
-                style: context.typo.sansBody.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: colors.text,
-                ),
-              ),
-              const Spacer(),
-              if (highCtx > 0)
-                _Pill(
-                  label: l10n.highContextSessions(highCtx),
-                  color: colors.warning,
-                ),
-            ],
+          BayaRow(
+            icon: LucideIcons.coins,
+            label: l10n.activeContextTokens,
+            value: _formatTokens(_asInt(usage['totalContextTokens'])),
           ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: _KpiMetric(
-                  label: l10n.activeContextTokens,
-                  value: _formatTokens(tokens),
-                  color: colors.text,
-                ),
-              ),
-              Expanded(
-                child: _KpiMetric(
-                  label: l10n.estimatedCostUsd,
-                  value: '\$${cost.toStringAsFixed(3)}',
-                  color: colors.accent,
-                ),
-              ),
-            ],
+          BayaRow(
+            icon: LucideIcons.receipt,
+            label: l10n.estimatedCostUsd,
+            value:
+                '\$${_asDouble(usage['totalEstimatedCostUsd']).toStringAsFixed(3)}',
           ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              _Pill(label: l10n.activeCountPill(active), color: colors.muted),
-              _Pill(
-                label: l10n.workingCountPill(working),
-                color: colors.working,
-              ),
-              if (blocked > 0)
-                _Pill(
-                  label: l10n.blockedCountPill(blocked),
-                  color: colors.warning,
-                ),
-            ],
+          BayaRow(
+            icon: LucideIcons.layers,
+            label: l10n.activeCountPill(active),
+            subtitle: [
+              l10n.workingCountPill(working),
+              if (blocked > 0) l10n.blockedCountPill(blocked),
+              if (highCtx > 0) l10n.highContextSessions(highCtx),
+            ].join(' · '),
           ),
         ],
       ),
-    );
+      const SizedBox(height: 20),
+    ];
   }
 
-  Widget _buildTransportCard(
+  /// The route to the computer, its encryption and its traffic.
+  List<Widget> _transport(
     BuildContext context,
     HostConnection host,
     Map<String, dynamic> snap,
   ) {
-    final colors = context.colors;
     final l10n = context.l10n;
     final net = _asMap(snap['transport']);
     final rtt = host.rttMs ?? _asIntOrNull(net['lastRttMs']);
-    final savedPct = _asInt(net['compressionSavedPct']);
-    final txBytes = _asInt(net['bytesSent']);
-    final rxBytes = _asInt(net['bytesReceived']);
-
-    return BayaSurface(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return [
+      BayaSectionLabel(l10n.transportSecurityTitle),
+      BayaGroup(
         children: [
-          Row(
-            children: [
-              Icon(LucideIcons.radio, size: 16, color: colors.success),
-              const SizedBox(width: 6),
-              Text(
-                l10n.transportSecurityTitle,
-                style: context.typo.sansBody.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: colors.text,
-                ),
-              ),
-            ],
+          BayaRow(
+            icon: LucideIcons.radio,
+            label: host.routeKind,
+            subtitle: host.isQuic ? l10n.quicMultiStreamLabel : null,
+            value: rtt == null ? null : 'RTT ${rtt}ms',
           ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              _Pill(label: host.routeKind, color: colors.accent),
-              if (host.isQuic)
-                _Pill(label: l10n.quicMultiStreamLabel, color: colors.success),
-              if (rtt != null)
-                _Pill(
-                  label: 'RTT ${rtt}ms',
-                  color: rtt < 80
-                      ? colors.success
-                      : rtt < 250
-                      ? colors.warning
-                      : colors.error,
-                ),
-              _Pill(
-                label: host.isPostQuantum
-                    ? 'Noise_IKpq (ML-KEM-768)'
-                    : 'Noise_IK',
-                color: host.isPostQuantum ? colors.success : colors.muted,
-              ),
-              _Pill(
-                label: host.isCompressed
-                    ? l10n.deflateSavedPct(savedPct)
-                    : l10n.uncompressedLabel,
-                color: host.isCompressed ? colors.accent : colors.muted,
-              ),
-              _Pill(label: l10n.priorityMuxLabel, color: colors.muted),
-            ],
+          BayaRow(
+            icon: LucideIcons.lock,
+            label: host.isPostQuantum ? 'Noise_IKpq (ML-KEM-768)' : 'Noise_IK',
+            subtitle: l10n.priorityMuxLabel,
           ),
-          const SizedBox(height: 10),
-          Text(
-            'Host TX ${_formatBytes(txBytes)} · RX ${_formatBytes(rxBytes)}',
-            style: context.typo.monoSmall.copyWith(
-              fontSize: 11.5,
-              color: colors.muted,
-            ),
+          BayaRow(
+            icon: LucideIcons.arrowDownUp,
+            label: host.isCompressed
+                ? l10n.deflateSavedPct(_asInt(net['compressionSavedPct']))
+                : l10n.uncompressedLabel,
+            subtitle:
+                'TX ${_formatBytes(_asInt(net['bytesSent']))} · '
+                'RX ${_formatBytes(_asInt(net['bytesReceived']))}',
+            monospaceSubtitle: true,
           ),
         ],
       ),
-    );
+      const SizedBox(height: 20),
+    ];
   }
 
-  Widget _buildHostHealthCard(BuildContext context, Map<String, dynamic> snap) {
-    final colors = context.colors;
+  /// The computer's CPU, memory and its Baya.
+  List<Widget> _health(BuildContext context, Map<String, dynamic> snap) {
     final l10n = context.l10n;
     final h = _asMap(snap['host']);
-    final cpuPct = _asInt(h['cpuUsagePct']);
-    final memPct = _asInt(h['memoryUsedPct']);
-    final memUsed = _asInt(h['memoryUsedBytes']);
-    final memTotal = _asInt(h['memoryTotalBytes']);
-    final rss = _asInt(h['processRssBytes']);
-    final cpuCount = _asInt(h['cpuCount']);
-    final load1m = _asDouble(h['loadAvg1m']);
-    final uptimeSec = _asInt(h['processUptimeSec']);
-    final version = h['version'] as String? ?? '';
-    final nodeVer = h['nodeVersion'] as String? ?? '';
-    final osLabel = '${h['platform'] ?? ''}/${h['arch'] ?? ''}';
-
-    return BayaSurface(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return [
+      BayaSectionLabel(l10n.hostHealthTitle('${h['hostname'] ?? ''}')),
+      BayaGroup(
         children: [
-          Row(
-            children: [
-              Icon(LucideIcons.cpu, size: 16, color: colors.accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  l10n.hostHealthTitle('${h['hostname'] ?? ''}'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: context.typo.sansBody.copyWith(
-                    fontWeight: FontWeight.w600,
-                    color: colors.text,
-                  ),
-                ),
-              ),
-              Text(
-                'v$version',
-                style: context.typo.monoSmall.copyWith(
-                  fontSize: 11.5,
-                  color: colors.muted,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
           _GaugeBar(
-            label: 'CPU ($cpuCount cores · load ${load1m.toStringAsFixed(2)})',
-            pct: cpuPct,
+            icon: LucideIcons.cpu,
+            label:
+                'CPU (${_asInt(h['cpuCount'])} cores · '
+                'load ${_asDouble(h['loadAvg1m']).toStringAsFixed(2)})',
+            pct: _asInt(h['cpuUsagePct']),
           ),
-          const SizedBox(height: 10),
           _GaugeBar(
+            icon: LucideIcons.memoryStick,
             label: l10n.memoryUsageLabel(
-              _formatBytes(memUsed),
-              _formatBytes(memTotal),
+              _formatBytes(_asInt(h['memoryUsedBytes'])),
+              _formatBytes(_asInt(h['memoryTotalBytes'])),
             ),
-            pct: memPct,
+            pct: _asInt(h['memoryUsedPct']),
           ),
-          const SizedBox(height: 10),
-          Text(
-            l10n.hostRuntimeSummary(
-              osLabel,
-              nodeVer,
-              _formatBytes(rss),
-              _formatDuration(uptimeSec),
+          BayaRow(
+            icon: LucideIcons.server,
+            label: 'Baya v${h['version'] as String? ?? ''}',
+            subtitle: l10n.hostRuntimeSummary(
+              '${h['platform'] ?? ''}/${h['arch'] ?? ''}',
+              h['nodeVersion'] as String? ?? '',
+              _formatBytes(_asInt(h['processRssBytes'])),
+              _formatDuration(_asInt(h['processUptimeSec'])),
             ),
-            style: context.typo.monoSmall.copyWith(
-              fontSize: 11.5,
-              color: colors.muted,
-            ),
+            monospaceSubtitle: true,
           ),
         ],
       ),
-    );
+      const SizedBox(height: 20),
+    ];
   }
 
-  Widget _buildSessionCostList(
+  /// Each session's context use; a tap opens it.
+  List<Widget> _sessions(
     BuildContext context,
     HostConnection host,
     Map<String, dynamic> snap,
   ) {
-    final colors = context.colors;
     final l10n = context.l10n;
-    final usage = _asMap(snap['usage']);
-    final rawList = usage['sessions'];
+    final rawList = _asMap(snap['usage'])['sessions'];
     final sessions = [
       if (rawList is List)
         for (final item in rawList)
           if (item is Map) item.cast<String, dynamic>(),
     ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 8),
-          child: Text(
-            l10n.sessionContextTitle(sessions.length),
-            style: context.typo.sansBody.copyWith(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: colors.text,
-            ),
-          ),
-        ),
-        if (sessions.isEmpty)
-          BayaSurface(
-            radius: 14,
-            padding: const EdgeInsets.all(14),
-            child: Text(
-              l10n.noActiveHostSessions,
-              style: context.typo.sansBody.copyWith(color: colors.muted),
-            ),
-          )
-        else
-          for (final s in sessions)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: _SessionTelemetryRow(
+    return [
+      BayaSectionLabel(l10n.sessionContextTitle(sessions.length)),
+      BayaGroup(
+        children: [
+          if (sessions.isEmpty)
+            BayaRow(label: l10n.noActiveHostSessions)
+          else
+            for (final s in sessions)
+              _SessionContextRow(
                 data: s,
                 onTap: () {
                   final sid = s['sessionId'] as String?;
                   if (sid != null) unawaited(_jumpToSession(host, sid));
                 },
               ),
-            ),
-      ],
-    );
+        ],
+      ),
+    ];
   }
 }
 
-class _SessionTelemetryRow extends StatelessWidget {
-  const _SessionTelemetryRow({required this.data, required this.onTap});
+/// A session in a [BayaGroup]: a row with its context use as a bar.
+class _SessionContextRow extends StatelessWidget {
+  const _SessionContextRow({required this.data, required this.onTap});
 
   final Map<String, dynamic> data;
   final VoidCallback onTap;
@@ -488,25 +351,16 @@ class _SessionTelemetryRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final title = data['title'] as String? ?? 'Session';
     final agent = data['agent'] as String? ?? '';
     final model = data['model'] as String?;
     final used = _asInt(data['contextUsed']);
     final window = _asInt(data['contextWindow']);
     final pct = _asInt(data['contextPct']);
     final warn = data['highContextWarning'] == true;
-    final cost = _asDouble(data['estimatedCostUsd']);
-    final barColor = pct >= 90
-        ? colors.error
-        : warn
-        ? colors.warning
-        : colors.accent;
-
-    return BayaSurface(
-      radius: 14,
-      padding: const EdgeInsets.all(14),
-      child: InkWell(
-        onTap: onTap,
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -514,70 +368,45 @@ class _SessionTelemetryRow extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    title,
+                    data['title'] as String? ?? 'Session',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: context.typo.sansBody.copyWith(
-                      fontWeight: FontWeight.w600,
+                      fontSize: BayaType.callout,
                       color: colors.text,
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 12),
                 Text(
-                  '\$${cost.toStringAsFixed(3)}',
-                  style: context.typo.monoSmall.copyWith(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: colors.accent,
+                  '\$${_asDouble(data['estimatedCostUsd']).toStringAsFixed(3)}',
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.subhead,
+                    color: colors.muted,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 2),
             Text(
-              '$agent${model != null && model.isNotEmpty ? ' · $model' : ''}',
-              maxLines: 1,
+              [
+                agent,
+                if (model != null && model.isNotEmpty) model,
+                if (window > 0)
+                  '${_formatTokens(used)} / ${_formatTokens(window)} ($pct%)'
+                else
+                  '${_formatTokens(used)} tokens',
+                if (warn) context.l10n.suggestCompact,
+              ].join(' · '),
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: context.typo.monoSmall.copyWith(
-                fontSize: 11.5,
-                color: colors.muted,
+                fontSize: BayaType.caption,
+                color: warn ? colors.warning : colors.muted,
               ),
             ),
             const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: LinearProgressIndicator(
-                value: window > 0 ? (pct / 100).clamp(0.0, 1.0) : 0,
-                minHeight: 6,
-                backgroundColor: colors.border.withValues(alpha: 0.4),
-                valueColor: AlwaysStoppedAnimation(barColor),
-              ),
-            ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Text(
-                  window > 0
-                      ? '${_formatTokens(used)} / ${_formatTokens(window)} ($pct%)'
-                      : '${_formatTokens(used)} tokens',
-                  style: context.typo.monoSmall.copyWith(
-                    fontSize: 11,
-                    color: warn ? colors.warning : colors.muted,
-                  ),
-                ),
-                const Spacer(),
-                if (warn)
-                  Text(
-                    context.l10n.suggestCompact,
-                    style: context.typo.sansBody.copyWith(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: colors.warning,
-                    ),
-                  ),
-              ],
-            ),
+            _Bar(pct: window > 0 ? pct : 0, warnAt: warn ? 0 : 90),
           ],
         ),
       ),
@@ -585,9 +414,12 @@ class _SessionTelemetryRow extends StatelessWidget {
   }
 }
 
+/// A measure in a [BayaGroup]: a row's icon and label, its percentage, and
+/// a bar.
 class _GaugeBar extends StatelessWidget {
-  const _GaugeBar({required this.label, required this.pct});
+  const _GaugeBar({required this.icon, required this.label, required this.pct});
 
+  final IconData icon;
   final String label;
   final int pct;
 
@@ -595,107 +427,76 @@ class _GaugeBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final clamped = pct.clamp(0, 100);
-    final barColor = clamped >= 85
-        ? colors.error
-        : clamped >= 65
-        ? colors.warning
-        : colors.success;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                label,
-                style: context.typo.sansBody.copyWith(
-                  fontSize: 12.5,
-                  color: colors.text,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Row(
+        children: [
+          Icon(icon, size: 20, color: colors.text),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: context.typo.sansBody.copyWith(
+                          fontSize: BayaType.callout,
+                          color: colors.text,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$clamped%',
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: BayaType.subhead,
+                        color: colors.muted,
+                      ),
+                    ),
+                  ],
                 ),
-              ),
+                const SizedBox(height: 8),
+                _Bar(pct: clamped, warnAt: 65),
+              ],
             ),
-            Text(
-              '$clamped%',
-              style: context.typo.monoSmall.copyWith(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: barColor,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: clamped / 100,
-            minHeight: 6,
-            backgroundColor: colors.border.withValues(alpha: 0.4),
-            valueColor: AlwaysStoppedAnimation(barColor),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
 
-class _KpiMetric extends StatelessWidget {
-  const _KpiMetric({
-    required this.label,
-    required this.value,
-    required this.color,
-  });
+/// A percentage as a thin bar: the text colour, the warning colour from
+/// [warnAt], the error colour from 85.
+class _Bar extends StatelessWidget {
+  const _Bar({required this.pct, required this.warnAt});
 
-  final String label;
-  final String value;
-  final Color color;
+  final int pct;
+  final int warnAt;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Text(
-        value,
-        style: context.typo.monoSmall.copyWith(
-          fontSize: 20,
-          fontWeight: FontWeight.w700,
-          color: color,
-        ),
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final clamped = pct.clamp(0, 100);
+    final color = clamped >= 85
+        ? colors.error
+        : clamped >= warnAt
+        ? colors.warning
+        : colors.text;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(BayaRadius.pill),
+      child: LinearProgressIndicator(
+        value: clamped / 100,
+        minHeight: 4,
+        backgroundColor: colors.border,
+        valueColor: AlwaysStoppedAnimation(color),
       ),
-      const SizedBox(height: 2),
-      Text(
-        label,
-        style: context.typo.sansBody.copyWith(
-          fontSize: 11.5,
-          color: context.colors.muted,
-        ),
-      ),
-    ],
-  );
-}
-
-class _Pill extends StatelessWidget {
-  const _Pill({required this.label, required this.color});
-
-  final String label;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: 0.14),
-      borderRadius: BorderRadius.circular(8),
-    ),
-    child: Text(
-      label,
-      style: context.typo.monoSmall.copyWith(
-        fontSize: 11,
-        fontWeight: FontWeight.w600,
-        color: color,
-      ),
-    ),
-  );
+    );
+  }
 }
 
 Map<String, dynamic> _asMap(Object? raw) =>

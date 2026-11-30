@@ -178,7 +178,7 @@ class _ChangesPageState extends State<ChangesPage> {
             children: [
               InkWell(
                 key: const Key('changes-branches'),
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
                 onTap: _busy == null ? _openBranches : null,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -1302,11 +1302,13 @@ class _CommitDiffSheetState extends State<_CommitDiffSheet> {
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: colors.codeBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(BayaRadius.md),
                   ),
                   child: Text(
                     stat,
-                    style: context.typo.monoSmall.copyWith(fontSize: 11.5),
+                    style: context.typo.monoSmall.copyWith(
+                      fontSize: BayaType.caption,
+                    ),
                   ),
                 ),
               ],
@@ -1316,7 +1318,7 @@ class _CommitDiffSheetState extends State<_CommitDiffSheet> {
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: colors.codeBg,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(BayaRadius.md),
                   ),
                   child: ListView.builder(
                     itemCount: lines.length,
@@ -1333,7 +1335,7 @@ class _CommitDiffSheetState extends State<_CommitDiffSheet> {
                       return Text(
                         line,
                         style: context.typo.monoSmall.copyWith(
-                          fontSize: 11.5,
+                          fontSize: BayaType.caption,
                           color: color,
                         ),
                       );
@@ -1360,12 +1362,12 @@ class _WorktreeBadge extends StatelessWidget {
     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
     decoration: BoxDecoration(
       color: color.withValues(alpha: 0.14),
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(BayaRadius.pill),
     ),
     child: Text(
       text,
       style: context.typo.sansBody.copyWith(
-        fontSize: 11,
+        fontSize: BayaType.caption,
         fontWeight: FontWeight.w600,
         color: color,
       ),

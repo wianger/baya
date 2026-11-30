@@ -625,7 +625,7 @@ class _InputBarState extends State<InputBar>
       // Claude's composer: floating, white, very round.
       child: BayaSurface(
         role: BayaSurfaceRole.floating,
-        radius: 28,
+        radius: BayaRadius.panel,
         emphasized: _focused,
         child: Stack(
           children: [

@@ -468,7 +468,7 @@ Widget _inlineCodeChip(BuildContext context, String code) {
   return DecoratedBox(
     decoration: BoxDecoration(
       color: colors.selection,
-      borderRadius: BorderRadius.circular(5),
+      borderRadius: BorderRadius.circular(BayaRadius.xs),
     ),
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),

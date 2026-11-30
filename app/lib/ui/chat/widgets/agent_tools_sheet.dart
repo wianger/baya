@@ -63,7 +63,7 @@ class _AgentToolsSheet extends StatelessWidget {
                   height: 4,
                   decoration: BoxDecoration(
                     color: colors.border,
-                    borderRadius: BorderRadius.circular(2),
+                    borderRadius: BorderRadius.circular(BayaRadius.xs),
                   ),
                 ),
                 Padding(
@@ -76,7 +76,7 @@ class _AgentToolsSheet extends StatelessWidget {
                         child: Text(
                           context.l10n.agentToolsTitle,
                           style: typo.sansBody.copyWith(
-                            fontSize: 16,
+                            fontSize: BayaType.callout,
                             fontWeight: FontWeight.w600,
                             color: colors.text,
                           ),
@@ -168,7 +168,7 @@ class _AgentToolsSheet extends StatelessWidget {
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                       style: typo.sansBody.copyWith(
-                                        fontSize: 12.5,
+                                        fontSize: BayaType.caption,
                                         color: colors.muted,
                                       ),
                                     ),
@@ -208,7 +208,7 @@ class _SectionTitle extends StatelessWidget {
           Text(
             title,
             style: context.typo.sansBody.copyWith(
-              fontSize: 13,
+              fontSize: BayaType.footnote,
               fontWeight: FontWeight.w600,
               color: colors.text,
             ),
@@ -230,7 +230,7 @@ class _EmptyNote extends StatelessWidget {
     child: Text(
       text,
       style: context.typo.sansBody.copyWith(
-        fontSize: 12.5,
+        fontSize: BayaType.caption,
         color: context.colors.muted,
       ),
     ),
@@ -283,7 +283,7 @@ class _McpTile extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: context.typo.monoSmall.copyWith(
-                        fontSize: 11.5,
+                        fontSize: BayaType.caption,
                         color: colors.muted,
                       ),
                     ),
@@ -296,14 +296,14 @@ class _McpTile extends StatelessWidget {
                 color: (enabled ? colors.success : colors.muted).withValues(
                   alpha: 0.14,
                 ),
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(BayaRadius.sm),
               ),
               child: Text(
                 enabled
                     ? context.l10n.statusEnabled
                     : context.l10n.statusDisabled,
                 style: context.typo.sansBody.copyWith(
-                  fontSize: 11,
+                  fontSize: BayaType.caption,
                   fontWeight: FontWeight.w600,
                   color: enabled ? colors.success : colors.muted,
                 ),

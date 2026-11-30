@@ -61,7 +61,7 @@ class _ToolRunGroupState extends State<ToolRunGroup> {
           label: summary,
           child: InkWell(
             key: const Key('tool-run-group'),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(BayaRadius.md),
             onTap: () {
               HoldInPlace.hold(context);
               setState(() => _open = !_open);
@@ -158,7 +158,7 @@ class _ToolRowState extends State<ToolRow> {
           expanded: _open,
           child: InkWell(
             key: ValueKey('tool-details-${tool.toolCallId}'),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(BayaRadius.md),
             onTap: () {
               HoldInPlace.hold(context);
               setState(() => _open = !_open);

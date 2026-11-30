@@ -1,4 +1,5 @@
 import 'package:app/ui/chat/widgets/pane_question_card.dart';
+import 'package:app/ui/core/widgets/baya_action_button.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -27,9 +28,9 @@ void main() {
     expect(parsed.kindLabel, 'command');
     expect(parsed.detail, 'rm -rf build');
     expect(parsed.actions.map((a) => (a.label, a.tone, a.text)), [
-      ('Yes', PaneActionTone.primary, '1'),
-      ("Yes, and don't ask again", PaneActionTone.secondary, '2'),
-      ('No', PaneActionTone.danger, '3'),
+      ('Yes', BayaActionTone.primary, '1'),
+      ("Yes, and don't ask again", BayaActionTone.secondary, '2'),
+      ('No', BayaActionTone.danger, '3'),
     ]);
   });
 
@@ -48,9 +49,9 @@ Use ↑↓ to navigate · Enter to select
     expect(parsed.kindLabel, 'command');
     expect(parsed.detail, 'pnpm db:migrate');
     expect(parsed.actions.map((a) => (a.label, a.tone, a.keys.join(','))), [
-      ('Allow once', PaneActionTone.primary, 'enter'),
-      ('Allow session', PaneActionTone.secondary, 'down,enter'),
-      ('Decline', PaneActionTone.danger, 'down,down,enter'),
+      ('Allow once', BayaActionTone.primary, 'enter'),
+      ('Allow session', BayaActionTone.secondary, 'down,enter'),
+      ('Decline', BayaActionTone.danger, 'down,down,enter'),
     ]);
   });
 

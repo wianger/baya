@@ -74,7 +74,7 @@ class _CodeBlockState extends State<CodeBlock> {
           ? null
           : BoxDecoration(
               color: colors.codeBg,
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(BayaRadius.md),
               border: Border.all(color: colors.border),
             ),
       clipBehavior: widget.bare ? Clip.none : Clip.antiAlias,
@@ -205,7 +205,7 @@ class DiffView extends StatelessWidget {
       width: double.infinity,
       decoration: BoxDecoration(
         color: colors.codeBg,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
         border: Border.all(color: colors.border),
       ),
       clipBehavior: Clip.antiAlias,

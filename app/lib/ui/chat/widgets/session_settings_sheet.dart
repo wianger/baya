@@ -302,7 +302,7 @@ class _UsageBar extends StatelessWidget {
             Text(
               '${(usage.fraction * 100).toStringAsFixed(1)}%',
               style: context.typo.sansBody.copyWith(
-                fontSize: 28,
+                fontSize: BayaType.display,
                 fontWeight: FontWeight.w600,
                 letterSpacing: -.8,
               ),
@@ -322,7 +322,7 @@ class _UsageBar extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         ClipRRect(
-          borderRadius: BorderRadius.circular(4),
+          borderRadius: BorderRadius.circular(BayaRadius.xs),
           child: LinearProgressIndicator(
             value: usage.fraction,
             minHeight: 6,

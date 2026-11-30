@@ -79,7 +79,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
       children: [
         InkWell(
           key: const ValueKey('thinking-disclosure'),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(BayaRadius.md),
           onTap: text.isEmpty
               ? null
               : () {

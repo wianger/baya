@@ -531,7 +531,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                             Text(
                               context.l10n.poorConnectionDowngrade,
                               style: context.typo.sansBody.copyWith(
-                                fontSize: 12,
+                                fontSize: BayaType.caption,
                                 fontWeight: FontWeight.w600,
                                 color: Colors.white,
                               ),
@@ -569,7 +569,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                         child: Text(
                           _toast!,
                           style: context.typo.sansBody.copyWith(
-                            fontSize: 12,
+                            fontSize: BayaType.caption,
                             color: Colors.white,
                           ),
                         ),
@@ -590,7 +590,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                     key: const Key('remote-screen-stats-hud'),
                     decoration: BoxDecoration(
                       color: Colors.black.withValues(alpha: .72),
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(BayaRadius.sm),
                       border: Border.all(
                         color: Colors.white.withValues(alpha: .16),
                       ),
@@ -606,7 +606,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                             : '…',
                         style: context.typo.monoSmall.copyWith(
                           color: Colors.white.withValues(alpha: .92),
-                          fontSize: 11,
+                          fontSize: BayaType.caption,
                           height: 1.3,
                         ),
                       ),
