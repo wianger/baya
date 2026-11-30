@@ -69,6 +69,39 @@ export function installClaudeHooks(path = settingsPath(), command = hookCommand(
   return true;
 }
 
+/** Summarizes Claude Code `permission_suggestions` into a short readable scope. */
+export function summarizeSuggestions(suggestions: unknown): string | null {
+  if (!Array.isArray(suggestions) || suggestions.length === 0) return null;
+  const parts: string[] = [];
+  for (const item of suggestions) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Json;
+    const type = typeof rec["type"] === "string" ? rec["type"] : "";
+    if (type === "addRules" && Array.isArray(rec["rules"])) {
+      for (const rule of rec["rules"]) {
+        if (!rule || typeof rule !== "object") continue;
+        const r = rule as Json;
+        const tool = typeof r["toolName"] === "string" ? r["toolName"] : "";
+        const content = typeof r["ruleContent"] === "string" ? r["ruleContent"].trim() : "";
+        if (tool && content) parts.push(`${tool}(${content})`);
+        else if (tool) parts.push(tool);
+      }
+    } else if (type === "setMode" && typeof rec["mode"] === "string") {
+      parts.push(`mode: ${rec["mode"]}`);
+    } else if (type === "addDirectories" && Array.isArray(rec["directories"])) {
+      const dirs = rec["directories"].filter((d): d is string => typeof d === "string" && d !== "");
+      if (dirs.length) parts.push(dirs.join(", "));
+    } else if (typeof rec["toolName"] === "string") {
+      const content = typeof rec["ruleContent"] === "string" ? rec["ruleContent"].trim() : "";
+      parts.push(content ? `${rec["toolName"]}(${content})` : rec["toolName"]);
+    }
+  }
+  const unique = [...new Set(parts)];
+  if (unique.length === 0) return null;
+  const joined = unique.slice(0, 3).join(", ");
+  return unique.length > 3 ? `${joined} (+${unique.length - 3})` : joined;
+}
+
 /** The question a hook's input asks, for Baya's `ask`; null when it isn't one. */
 export function hookQuestion(input: Json): Json | null {
   const event = input["hook_event_name"];
@@ -81,6 +114,10 @@ export function hookQuestion(input: Json): Json | null {
     tool_name: tool,
     tool_input: input["tool_input"] ?? {},
     permission_suggestions: input["permission_suggestions"] ?? [],
+    ...(typeof input["cwd"] === "string" && input["cwd"] ? { cwd: input["cwd"] } : {}),
+    ...(typeof input["transcript_path"] === "string" && input["transcript_path"]
+      ? { transcript_path: input["transcript_path"] }
+      : {}),
   };
 }
 
@@ -88,12 +125,12 @@ export function hookQuestion(input: Json): Json | null {
  * The phone's answer as Claude Code takes it from the hook, or null to let
  * Claude Code ask in its TUI.
  *
- * - A permission: `{ decision: "allow" | "always" | "deny" }`.
+ * - A permission: `{ decision: "allow" | "always" | "deny" | "defer" }`.
  * - Questions: `{ answers: { [question text]: label, labels joined ", ", or
- *   the person's own words } }`.
+ *   the person's own words } }` or `{ decision: "defer" }`.
  */
 export function hookOutput(input: Json, answer: Json | null): Json | null {
-  if (!answer) return null;
+  if (!answer || answer["decision"] === "defer") return null;
   if (input["hook_event_name"] === "PermissionRequest") {
     const decision = answer["decision"];
     if (decision === "deny") {

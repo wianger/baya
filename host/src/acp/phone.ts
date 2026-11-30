@@ -321,6 +321,7 @@ export class PhoneConnection implements HubPhone {
           ? params["keys"].filter((key): key is string => typeof key === "string")
           : [];
         await this.pane(params).input(optionalString(params, "text"), keys);
+        this.hub.refreshPanesSoon(250);
         return {};
       }
       case "_baya/terminal_session": {

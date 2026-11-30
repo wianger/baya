@@ -83,6 +83,14 @@ export class HerdrWindow implements PaneHost {
         (terminal["foreground"] as Json | undefined)?.["cwd"] ?? terminal["cwd"] ?? "",
       );
       const session = labels[AGENT_SESSION];
+      const blockedKind =
+        typeof status?.["kind"] === "string" && status["kind"].trim()
+          ? status["kind"].trim()
+          : undefined;
+      const blockedMessage =
+        typeof status?.["msg"] === "string" && status["msg"].trim()
+          ? status["msg"].trim()
+          : undefined;
       return [
         {
           paneId: String(terminal["address"]),
@@ -99,6 +107,8 @@ export class HerdrWindow implements PaneHost {
           workspace:
             labels[WORKSPACE] || spaces.find((s) => s.id === space)?.name || folderName(cwd),
           session: session ? { kind: "id", value: session } : null,
+          ...(blockedKind ? { blockedKind } : {}),
+          ...(blockedMessage ? { blockedMessage } : {}),
           ours: labels[AGENT] !== undefined,
         },
       ];
@@ -121,7 +131,13 @@ export class HerdrWindow implements PaneHost {
   }
 
   sendText(paneId: string, text: string): Promise<Json> {
-    const keys = [...text].map((c) => (c === " " ? "space" : c));
+    const normalized = text.replace(/\r\n/gu, "\n");
+    const keys = [...normalized].map((c) => {
+      if (c === " ") return "space";
+      if (c === "\n" || c === "\r") return "enter";
+      if (c === "\t") return "tab";
+      return c;
+    });
     return this.core.call("terminal.keys", { terminal: paneId, keys });
   }
 

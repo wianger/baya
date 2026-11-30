@@ -2,7 +2,12 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { hookOutput, hookQuestion, installClaudeHooks } from "../src/integrations/claude_hooks.ts";
+import {
+  hookOutput,
+  hookQuestion,
+  installClaudeHooks,
+  summarizeSuggestions,
+} from "../src/integrations/claude_hooks.ts";
 
 const settings = () => join(mkdtempSync(join(tmpdir(), "claude-")), "settings.json");
 
@@ -65,8 +70,15 @@ describe("Claude Code's hooks for questions on the phone", () => {
     expect(hookOutput(permission, { decision: "deny" })).toMatchObject({
       hookSpecificOutput: { decision: { behavior: "deny" } },
     });
-    // No answer: its TUI asks.
+    // Defer & no answer: its TUI asks immediately.
+    expect(hookOutput(permission, { decision: "defer" })).toBeNull();
     expect(hookOutput(permission, null)).toBeNull();
+    expect(
+      summarizeSuggestions([
+        { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "git:*" }] },
+        { type: "setMode", mode: "acceptEdits" },
+      ]),
+    ).toBe("Bash(git:*), mode: acceptEdits");
     const questions = { questions: [{ question: "Which?", options: [{ label: "A" }] }] };
     expect(
       hookOutput(

@@ -122,6 +122,22 @@ export class PaneSession {
     return this.pane.paneId;
   }
 
+  get cwd(): string {
+    return this.pane.cwd;
+  }
+
+  get agent(): string {
+    return this.pane.agent;
+  }
+
+  get recordFile(): string | null {
+    return this.recordPath;
+  }
+
+  get hasQuestion(): boolean {
+    return this.question !== null;
+  }
+
   /** What its agent asks through its hook, shown on phones; null when nothing. */
   private question: Json | null = null;
 
@@ -197,6 +213,8 @@ export class PaneSession {
             pane: this.pane.paneId,
             status: this.pane.status,
             workspace: this.pane.workspace,
+            ...(this.pane.blockedKind ? { kind: this.pane.blockedKind } : {}),
+            ...(this.pane.blockedMessage ? { message: this.pane.blockedMessage } : {}),
           },
           ...(this.question ? { question: this.question } : {}),
         },
@@ -211,12 +229,25 @@ export class PaneSession {
       this.pane.title,
       this.pane.session,
       this.pane.workspace,
+      this.pane.blockedKind,
+      this.pane.blockedMessage,
     ]);
     const wasWorking = this.working || this.pane.status === "blocked";
     const statusChanged = pane.status !== this.pane.status;
     this.pane = pane;
     if (this.turn && (this.working || this.blocked)) this.turn.sawWorking = true;
-    if (JSON.stringify([pane.status, pane.title, pane.session, pane.workspace]) === before) return;
+    if (
+      JSON.stringify([
+        pane.status,
+        pane.title,
+        pane.session,
+        pane.workspace,
+        pane.blockedKind,
+        pane.blockedMessage,
+      ]) === before
+    ) {
+      return;
+    }
     // A turn started or ended: something happened. A new title isn't, nor
     // herdr's done becoming idle as the pane is looked at on the computer.
     if (statusChanged && wasWorking !== (this.working || this.blocked)) {
@@ -291,6 +322,8 @@ export class PaneSession {
             pane: this.pane.paneId,
             status: this.pane.status,
             workspace: this.pane.workspace,
+            ...(this.pane.blockedKind ? { kind: this.pane.blockedKind } : {}),
+            ...(this.pane.blockedMessage ? { message: this.pane.blockedMessage } : {}),
           },
           ...(this.question ? { question: this.question } : {}),
           // Photos go in as files the agent opens.
@@ -327,9 +360,11 @@ export class PaneSession {
       .join("\n");
     if (!text.trim()) throw RpcError.invalidParams("The prompt is empty.");
     this.attached.add(phone);
-    if (this.blocked) {
+    if (this.blocked || this.question !== null) {
       throw RpcError.invalidParams(
-        "The agent is waiting for an answer in its terminal. Open the terminal to answer it.",
+        this.question !== null
+          ? "Answer the pending approval card before sending a message."
+          : "The agent is waiting for an answer in its terminal. Open the terminal to answer it.",
       );
     }
     // A panel its TUI shows (Claude Code's /usage, /status): never in its

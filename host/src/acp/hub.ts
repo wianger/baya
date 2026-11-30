@@ -8,6 +8,7 @@ import { type AgentSettings, useModelFetcher } from "../herdr/models.ts";
 import { PaneSession, paneSessionId } from "../herdr/pane_session.ts";
 import { agentFamily, locateRecord } from "../herdr/records.ts";
 import { herdrWindow } from "../herdr/window.ts";
+import { summarizeSuggestions } from "../integrations/claude_hooks.ts";
 import { isPairedKey, listPeers, markSeen, type PeerRecord } from "../pairing/storage.ts";
 import { findExecutable } from "../workspace/directories.ts";
 import { AgentProcess } from "./agent_process.ts";
@@ -67,9 +68,10 @@ export class SessionHub {
     string,
     Array<{
       id: string;
-      question: Parameters<PaneSession["setQuestion"]>[0];
+      question: NonNullable<Parameters<PaneSession["setQuestion"]>[0]>;
     }>
   >();
+  private noPhoneAskTimer: NodeJS.Timeout | undefined;
   private peers: PeerRecord[] = [];
 
   /** Follows herdr's panes (the host does; tests don't). */
@@ -148,6 +150,7 @@ export class SessionHub {
       for (const [id, session] of this.panes) {
         if (live.has(id)) continue;
         this.panes.delete(id);
+        this.clearAsksFor(id);
         session.destroy();
         setSessionForPane(session.paneId, null);
         this.push("_baya/session_removed", { sessionId: id });
@@ -157,6 +160,14 @@ export class SessionHub {
     }
     clearTimeout(this.paneTimer);
     this.paneTimer = setTimeout(() => void this.watchPanes(), running ? 2_000 : 10_000);
+    this.paneTimer.unref();
+  }
+
+  /** Expedites the next pane poll (e.g. right after answering a blocked TUI). */
+  refreshPanesSoon(delayMs = 250): void {
+    if (!this.followPanes) return;
+    clearTimeout(this.paneTimer);
+    this.paneTimer = setTimeout(() => void this.watchPanes(), delayMs);
     this.paneTimer.unref();
   }
 
@@ -312,6 +323,7 @@ export class SessionHub {
     const pane = this.panes.get(id);
     if (!pane) return false;
     this.closing.set(pane.paneId, Date.now() + 30_000);
+    this.clearAsksFor(id);
     await pane.close();
     this.panes.delete(id);
     // Its tab in herdr's TUI goes with it.
@@ -390,6 +402,9 @@ export class SessionHub {
 
   stop(): void {
     clearTimeout(this.paneTimer);
+    clearTimeout(this.noPhoneAskTimer);
+    this.noPhoneAskTimer = undefined;
+    for (const settle of [...this.asks.values()]) settle(null);
     for (const session of this.panes.values()) session.stop();
   }
 
@@ -555,12 +570,24 @@ export class SessionHub {
 
   connect(phone: HubPhone): void {
     this.phones.add(phone);
+    clearTimeout(this.noPhoneAskTimer);
+    this.noPhoneAskTimer = undefined;
   }
 
   disconnect(phone: HubPhone): void {
     this.phones.delete(phone);
     for (const session of this.panes.values()) session.detach(phone);
     this.seen(phone.key);
+    if (this.connectedPhones === 0 && this.asks.size > 0 && !this.noPhoneAskTimer) {
+      // Give a phone a short window to reconnect (e.g. Wi-Fi -> 5G switch) before
+      // handing pending approvals back to the computer's TUI.
+      this.noPhoneAskTimer = setTimeout(() => {
+        this.noPhoneAskTimer = undefined;
+        if (this.connectedPhones > 0) return;
+        for (const settle of [...this.asks.values()]) settle(null);
+      }, 10_000);
+      this.noPhoneAskTimer.unref();
+    }
   }
 
   /** A paired phone said hello (with the name it goes by) or left. */
@@ -581,6 +608,48 @@ export class SessionHub {
     return keys;
   }
 
+  private clearAsksFor(sessionId: string): void {
+    const queue = this.questionQueues.get(sessionId);
+    if (!queue) return;
+    for (const item of [...queue]) this.asks.get(item.id)?.(null);
+  }
+
+  private findHookSession(params: Json): PaneSession | undefined {
+    const all = [...this.panes.values()];
+    const conversation = typeof params["session_id"] === "string" ? params["session_id"] : "";
+    if (conversation) {
+      const exact = all.find((s) => s.agentSessionId === conversation);
+      if (exact) return exact;
+    }
+    const transcript =
+      typeof params["transcript_path"] === "string" ? params["transcript_path"] : "";
+    if (transcript) {
+      const byRecord = all.find((s) => s.recordFile === transcript);
+      if (byRecord) return byRecord;
+    }
+    const cwd = typeof params["cwd"] === "string" ? params["cwd"] : "";
+    if (cwd) {
+      const norm = cwd.replace(/[\\/]+$/u, "").toLowerCase();
+      const claudeMatches = all.filter(
+        (s) =>
+          agentFamily(s.agent) === "claude" && s.cwd.replace(/[\\/]+$/u, "").toLowerCase() === norm,
+      );
+      if (claudeMatches.length === 1) return claudeMatches[0];
+    }
+    return undefined;
+  }
+
+  private publishQueueHead(session: PaneSession): void {
+    const queue = this.questionQueues.get(session.id);
+    if (!queue || queue.length === 0) {
+      this.questionQueues.delete(session.id);
+      session.setQuestion(null);
+      return;
+    }
+    const head = queue[0]!;
+    session.setQuestion({ ...head.question, pendingCount: queue.length });
+  }
+
   /**
    * An agent's question (its hook's: a permission, AskUserQuestion), shown
    * on phones in its session's chat. The answer, or null when no phone is
@@ -588,19 +657,20 @@ export class SessionHub {
    * went away.
    */
   ask(params: Json, gone?: AbortSignal): Promise<Json | null> {
-    const conversation = typeof params["session_id"] === "string" ? params["session_id"] : "";
-    const session = [...this.panes.values()].find((s) => s.agentSessionId === conversation);
+    const session = this.findHookSession(params);
     if (!session || this.connectedPhones === 0) return Promise.resolve(null);
     const id = randomUUID();
-    const question: Parameters<PaneSession["setQuestion"]>[0] = {
+    const suggestions = params["permission_suggestions"];
+    const alwaysSummary = summarizeSuggestions(suggestions);
+    const question: NonNullable<Parameters<PaneSession["setQuestion"]>[0]> = {
       id,
       event: String(params["event"] ?? ""),
       tool: String(params["tool_name"] ?? ""),
       input: (params["tool_input"] ?? {}) as Json,
       // It can be allowed for good, as its TUI offers.
-      always: Array.isArray(params["permission_suggestions"])
-        ? params["permission_suggestions"].length > 0
-        : false,
+      always: Array.isArray(suggestions) ? suggestions.length > 0 : false,
+      ...(alwaysSummary ? { alwaysSummary } : {}),
+      expiresAt: Date.now() + ASK_WAIT_MS,
     };
     return new Promise((resolve) => {
       let settled = false;
@@ -614,15 +684,8 @@ export class SessionHub {
         if (queue) {
           const idx = queue.findIndex((item) => item.id === id);
           if (idx >= 0) queue.splice(idx, 1);
-          if (queue.length === 0) {
-            this.questionQueues.delete(session.id);
-            session.setQuestion(null);
-          } else if (idx === 0) {
-            session.setQuestion(queue[0]!.question);
-          }
-        } else {
-          session.setQuestion(null);
         }
+        this.publishQueueHead(session);
         resolve(answer);
       };
       const withdraw = () => settle(null);
@@ -636,7 +699,7 @@ export class SessionHub {
         this.questionQueues.set(session.id, queue);
       }
       queue.push({ id, question });
-      if (queue.length === 1) session.setQuestion(question);
+      this.publishQueueHead(session);
     });
   }
 
