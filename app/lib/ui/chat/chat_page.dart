@@ -661,7 +661,7 @@ class _RevokedBanner extends StatelessWidget {
             label: context.l10n.rePair,
             child: InkWell(
               onTap: onRePair,
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(BayaRadius.sm),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 44, minWidth: 48),
                 child: Padding(
@@ -837,7 +837,7 @@ class _OfflineOutboxStrip extends StatelessWidget {
               child: Text(
                 context.l10n.offlineOutboxBanner(queue.length),
                 style: context.typo.sansBody.copyWith(
-                  fontSize: 12,
+                  fontSize: BayaType.caption,
                   color: colors.text,
                 ),
               ),

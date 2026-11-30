@@ -176,4 +176,31 @@ abstract final class BayaType {
 
   /// Large headings.
   static const double headline = 20;
+
+  /// A screen's one big figure or title.
+  static const double display = 28;
+}
+
+/// The app's only corner radii, small to large.
+abstract final class BayaRadius {
+  /// Chips, swatches, small marks.
+  static const double xs = 4;
+
+  /// Badges and compact controls.
+  static const double sm = 8;
+
+  /// Boxes inside a card: code, fields, option rows.
+  static const double md = 12;
+
+  /// Cards and grouped rows.
+  static const double lg = 16;
+
+  /// Large cards and sheets' inner panels.
+  static const double xl = 24;
+
+  /// Floating panels: dialogs, notices, the composer, asking cards.
+  static const double panel = 28;
+
+  /// Fully rounded ends.
+  static const double pill = 999;
 }

@@ -771,7 +771,7 @@ class _FileViewState extends State<_FileView> {
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     color: context.colors.codeBg,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(BayaRadius.md),
                     border: Border.all(color: context.colors.accent),
                   ),
                   child: TextField(
@@ -944,7 +944,7 @@ class _CodeLinesState extends State<_CodeLines> {
     return DecoratedSliver(
       decoration: BoxDecoration(
         color: colors.codeBg,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
       ),
       sliver: SliverPadding(
         padding: const EdgeInsets.symmetric(vertical: 10),
@@ -1000,7 +1000,7 @@ class _MetadataChip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
         color: context.colors.modelBadgeBg,
-        borderRadius: BorderRadius.circular(99),
+        borderRadius: BorderRadius.circular(BayaRadius.pill),
         border: Border.all(color: context.colors.modelBadgeBorder),
       ),
       child: Text(

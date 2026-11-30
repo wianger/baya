@@ -171,7 +171,7 @@ void showImagePreviewDialog(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
                       color: Colors.black54,
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(BayaRadius.md),
                     ),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
@@ -183,7 +183,7 @@ void showImagePreviewDialog(
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 14,
+                          fontSize: BayaType.subhead,
                           height: 1.4,
                         ),
                       ),
@@ -275,13 +275,13 @@ class _UserImageThumbTileState extends State<_UserImageThumbTile> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(BayaRadius.md),
       child: Container(
         width: UserImageThumbStrip.tileSize,
         height: UserImageThumbStrip.tileSize,
         decoration: BoxDecoration(
           color: colors.surface,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(BayaRadius.md),
           border: Border.all(color: colors.border),
         ),
         child: _bytes.isEmpty

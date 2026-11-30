@@ -66,7 +66,7 @@ class BayaGroup extends StatelessWidget {
       // One card everywhere: the same corners and no edge; only its fill
       // follows the ground (white on grey, grey on white).
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(22)),
+        borderRadius: BorderRadius.all(Radius.circular(BayaRadius.xl)),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(

@@ -108,7 +108,7 @@ class _FeatureRow extends StatelessWidget {
           height: 40,
           decoration: BoxDecoration(
             color: colors.selection,
-            borderRadius: BorderRadius.circular(13),
+            borderRadius: BorderRadius.circular(BayaRadius.md),
           ),
           child: Icon(icon, size: 20, color: colors.accent),
         ),

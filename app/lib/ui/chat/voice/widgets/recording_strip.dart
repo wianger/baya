@@ -231,7 +231,7 @@ class _Bar extends StatelessWidget {
           color: context.colors.accent.withValues(
             alpha: 0.35 + level.clamp(0.0, 1.0) * 0.6,
           ),
-          borderRadius: BorderRadius.circular(2),
+          borderRadius: BorderRadius.circular(BayaRadius.xs),
         ),
       ),
     );

@@ -258,7 +258,7 @@ class _FilePreviewState extends State<FilePreview> {
           mainAxisSize: MainAxisSize.min,
           children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(4),
+              borderRadius: BorderRadius.circular(BayaRadius.xs),
               child: LinearProgressIndicator(
                 minHeight: 5,
                 value: _total > 0 ? _done / _total : null,

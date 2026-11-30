@@ -214,7 +214,7 @@ class _WebPreviewPageState extends State<WebPreviewPage> {
                             child: Text(
                               entry.formatLine(),
                               style: context.typo.monoSmall.copyWith(
-                                fontSize: 11.5,
+                                fontSize: BayaType.caption,
                                 color: entry.level == 'error'
                                     ? context.colors.error
                                     : context.colors.warning,
@@ -253,13 +253,13 @@ class _WebPreviewPageState extends State<WebPreviewPage> {
               overflow: TextOverflow.ellipsis,
               style: context.typo.sansBody.copyWith(
                 fontWeight: FontWeight.w600,
-                fontSize: 15,
+                fontSize: BayaType.body,
               ),
             ),
             Text(
               'localhost:${widget.port}',
               style: context.typo.monoSmall.copyWith(
-                fontSize: 11,
+                fontSize: BayaType.caption,
                 color: colors.muted,
               ),
             ),

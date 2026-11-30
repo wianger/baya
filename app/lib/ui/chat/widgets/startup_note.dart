@@ -27,7 +27,7 @@ class _StartupNoteRowState extends State<StartupNoteRow> {
       children: [
         InkWell(
           key: const ValueKey('startup-note'),
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(BayaRadius.md),
           onTap: () {
             HoldInPlace.hold(context);
             setState(() => _open = !_open);

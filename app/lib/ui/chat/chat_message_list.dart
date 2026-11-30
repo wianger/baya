@@ -62,14 +62,11 @@ class ToolRunItem {
   final List<ToolEvent> tools;
 }
 
-/// Returns the final assistant segment object of each completed user turn.
-///
-/// Tool and thinking boundaries split one logical answer across several
-/// bubbles. The result uses identity equality so segments are told apart
-/// even when ids repeat.
-/// The reply of each finished turn: the last assistant segment before the
-/// next prompt. While [working], the newest turn is still being written and
-/// gets none, so copy and read-aloud never offer half an answer.
+/// The reply of each finished turn: its last assistant segment, when nothing
+/// the agent did came after it (a tool run after its words means they were
+/// not the turn's end). While [working], the newest turn is still being
+/// written and gets none, so copy and read-aloud never offer half an answer.
+/// Identity equality tells segments apart even when ids repeat.
 Set<AssistantMsg> assistantCopyOwnersForTurns(
   List<ChatMessage> messages, {
   bool working = false,
@@ -103,6 +100,10 @@ Set<AssistantMsg> assistantCopyOwnersForTurns(
     if (i >= turnStart) break;
     if (message is AssistantMsg) {
       lastAssistant = message;
+      continue;
+    }
+    if (message is ToolEvent || message is PlanMsg) {
+      lastAssistant = null;
       continue;
     }
     if (message is UserMsg && message.status == UserMsgStatus.confirmed) {

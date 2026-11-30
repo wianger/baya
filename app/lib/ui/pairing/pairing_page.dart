@@ -167,7 +167,7 @@ class _PairingPageState extends State<PairingPage> {
                   width: 268,
                   height: 268,
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(24),
+                    borderRadius: BorderRadius.circular(BayaRadius.xl),
                     border: Border.all(color: colors.border),
                   ),
                   child: _CornerBrackets(),
@@ -308,7 +308,7 @@ class _ErrorView extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.all(28),
           child: BayaSurface(
-            radius: 28,
+            radius: BayaRadius.panel,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(26, 26, 26, 24),
               child: Column(

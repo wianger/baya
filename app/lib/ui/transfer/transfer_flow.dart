@@ -297,7 +297,7 @@ class _TransferDialogState extends State<_TransferDialog> {
                 ),
                 const SizedBox(height: 14),
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
+                  borderRadius: BorderRadius.circular(BayaRadius.xs),
                   child: LinearProgressIndicator(
                     minHeight: 6,
                     value: total > 0 ? done / total : null,

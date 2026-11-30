@@ -60,7 +60,7 @@ class DrawerLine extends StatelessWidget {
     final colors = context.colors;
     return Material(
       color: highlighted ? colors.inputFill : Colors.transparent,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(BayaRadius.md),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,

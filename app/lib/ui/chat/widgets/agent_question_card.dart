@@ -13,6 +13,7 @@ import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/code/code_view.dart';
 import 'package:app/ui/core/code/highlighter.dart';
 import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_action_button.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -167,7 +168,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
       child: BayaSurface(
         key: const Key('agent-question'),
         role: BayaSurfaceRole.floating,
-        radius: 24,
+        radius: BayaRadius.panel,
         padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -187,7 +188,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: context.typo.sansBody.copyWith(
-                        fontSize: 11,
+                        fontSize: BayaType.caption,
                         fontWeight: FontWeight.w600,
                         letterSpacing: 0.9,
                         color: colors.muted2,
@@ -347,7 +348,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
         decoration: BoxDecoration(
           color: colors.codeBg,
           border: Border.all(color: colors.border),
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(BayaRadius.md),
         ),
         child: SelectableText(
           command,
@@ -394,7 +395,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: context.typo.monoSmall.copyWith(
-                    fontSize: 11,
+                    fontSize: BayaType.caption,
                     color: colors.muted2,
                   ),
                 ),
@@ -412,7 +413,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
       decoration: BoxDecoration(
         color: colors.codeBg,
         border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
       ),
       child: SelectableText(
         text,
@@ -437,7 +438,7 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
       decoration: BoxDecoration(
         color: colors.codeBg,
         border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -471,25 +472,6 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
     );
   }
 
-  Widget _buttonChild(String label, String actionKey, {Color? spinnerColor}) {
-    if (_sendingAction != actionKey) return Text(label);
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        SizedBox.square(
-          dimension: 14,
-          child: CircularProgressIndicator(
-            strokeWidth: 1.8,
-            color: spinnerColor,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
-      ],
-    );
-  }
-
   String _permissionKindLabel(String tool) {
     final lower = tool.toLowerCase();
     if (lower == 'bash' ||
@@ -504,79 +486,28 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
   }
 
   Widget _permissionFooter(BuildContext context) {
-    final colors = context.colors;
     final l10n = context.l10n;
+    Widget answer(String label, String decision, BayaActionTone tone) =>
+        Padding(
+          padding: EdgeInsets.only(top: decision == 'allow' ? 0 : 6),
+          child: BayaActionButton(
+            key: Key('question-$decision'),
+            label: label,
+            tone: tone,
+            busy: _sendingAction == decision,
+            onPressed: _sending
+                ? null
+                : () => _send({'decision': decision}, decision),
+          ),
+        );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          width: double.infinity,
-          height: 46,
-          child: FilledButton(
-            key: const Key('question-allow'),
-            onPressed: _sending
-                ? null
-                : () => _send({'decision': 'allow'}, 'allow'),
-            style: FilledButton.styleFrom(
-              backgroundColor: colors.accent,
-              foregroundColor: Colors.white,
-              shape: const StadiumBorder(),
-            ),
-            child: _buttonChild(
-              l10n.allowOnce,
-              'allow',
-              spinnerColor: Colors.white,
-            ),
-          ),
-        ),
+        answer(l10n.allowOnce, 'allow', BayaActionTone.primary),
         if (widget.question.always)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: SizedBox(
-              width: double.infinity,
-              height: 42,
-              child: TextButton(
-                key: const Key('question-always'),
-                onPressed: _sending
-                    ? null
-                    : () => _send({'decision': 'always'}, 'always'),
-                style: TextButton.styleFrom(
-                  foregroundColor: colors.text,
-                  shape: const StadiumBorder(),
-                ),
-                child: _buttonChild(
-                  l10n.allowAlways,
-                  'always',
-                  spinnerColor: colors.text,
-                ),
-              ),
-            ),
-          ),
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: SizedBox(
-            width: double.infinity,
-            height: 46,
-            child: FilledButton(
-              key: const Key('question-deny'),
-              onPressed: _sending
-                  ? null
-                  : () => _send({'decision': 'deny'}, 'deny'),
-              style: FilledButton.styleFrom(
-                backgroundColor: colors.error.withValues(alpha: 0.16),
-                foregroundColor: colors.error,
-                elevation: 0,
-                shape: const StadiumBorder(),
-              ),
-              child: _buttonChild(
-                l10n.decline,
-                'deny',
-                spinnerColor: colors.error,
-              ),
-            ),
-          ),
-        ),
+          answer(l10n.allowAlways, 'always', BayaActionTone.secondary),
+        answer(l10n.decline, 'deny', BayaActionTone.danger),
       ],
     );
   }
@@ -634,14 +565,15 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
   }
 
   Widget _questionsFooter(BuildContext context) {
-    final l10n = context.l10n;
     final answers = _answers;
-    return FilledButton(
+    return BayaActionButton(
       key: const Key('question-submit'),
+      label: context.l10n.submitAnswers,
+      tone: BayaActionTone.primary,
+      busy: _sendingAction == 'submit',
       onPressed: _sending || answers == null
           ? null
           : () => _send({'answers': answers}, 'submit'),
-      child: _buttonChild(l10n.submitAnswers, 'submit'),
     );
   }
 }
@@ -658,12 +590,12 @@ class _HeaderBadge extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
         color: color.withValues(alpha: .14),
-        borderRadius: BorderRadius.circular(99),
+        borderRadius: BorderRadius.circular(BayaRadius.pill),
       ),
       child: Text(
         label,
         style: context.typo.monoSmall.copyWith(
-          fontSize: 11,
+          fontSize: BayaType.caption,
           fontWeight: FontWeight.w600,
           color: color,
         ),
@@ -696,7 +628,7 @@ class _Option extends StatelessWidget {
       child: Material(
         color: picked ? colors.accent.withValues(alpha: .12) : colors.inputFill,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(BayaRadius.md),
           side: BorderSide(
             color: picked ? colors.accent.withValues(alpha: .6) : colors.border,
           ),

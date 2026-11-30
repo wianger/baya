@@ -31,7 +31,7 @@ class BayaDialog extends StatelessWidget {
         constraints: const BoxConstraints(maxWidth: 420),
         child: BayaSurface(
           role: BayaSurfaceRole.overlay,
-          radius: 28,
+          radius: BayaRadius.panel,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(22, 22, 22, 16),
             child: Column(

@@ -375,7 +375,7 @@ class _MemberCard extends StatelessWidget {
       child: Material(
         type: MaterialType.transparency,
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(BayaRadius.lg),
           onTap: onOpen,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 14, 10, 12),

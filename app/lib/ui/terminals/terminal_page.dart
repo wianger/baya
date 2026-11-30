@@ -1,5 +1,5 @@
-/// One of the computer's terminals, styled after Herdr mobile and powered by
-/// Ghostty's terminal engine (libghostty-vt).
+/// One of the computer's terminals, drawn by Ghostty's terminal engine
+/// (libghostty-vt).
 ///
 /// Opens cleanly adapted to the phone's width so lines reflow naturally at any
 /// zoom level (pinch or tap A−/A+ to resize text and columns together). Users
@@ -289,7 +289,7 @@ class _TerminalPageState extends State<TerminalPage>
     );
   }
 
-  /// Swiping the header left/right cycles sibling terminals like Herdr mobile.
+  /// Swiping the header left/right cycles sibling terminals.
   void _cycleSibling(int delta) {
     if (_siblings.length < 2) return;
     final current = _siblings.indexWhere(
@@ -550,7 +550,7 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Toggles the floating inverted-T directional pad popover (`photo-182250`).
+  /// Toggles the floating inverted-T directional pad popover.
   void _toggleDpad() {
     if (_ended != null) return;
     unawaited(HapticFeedback.selectionClick());
@@ -564,7 +564,7 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   /// Toggles the Herdr inline Compose card directly above the floating pills
-  /// (`photo-182244`).
+  ///.
   void _toggleCompose() {
     if (_ended != null) return;
     unawaited(HapticFeedback.selectionClick());
@@ -586,7 +586,7 @@ class _TerminalPageState extends State<TerminalPage>
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => _HerdrMenuSheet(
+        builder: (context, setSheetState) => _TerminalMenuSheet(
           fontSize: _fontSize,
           cols: _ghostty.cols,
           rows: _ghostty.rows,
@@ -978,7 +978,7 @@ class _TerminalPageState extends State<TerminalPage>
       body: SafeArea(
         child: Column(
           children: [
-            _HerdrTerminalHeader(
+            _TerminalHeader(
               title: info.label,
               subtitle: _headerSubtitle,
               status: info.status?.state,
@@ -1035,33 +1035,16 @@ class _TerminalPageState extends State<TerminalPage>
                       ? origin.dy + bounds.startRow * cell.height
                       : 10.0;
 
-                  // Anchor the floating Copy popup directly above the selected
-                  // text (flipping below when near the top of the viewport) and
-                  // horizontally aligned with the selection center.
-                  const barHeight = 36.0;
-                  const barEstWidth = 224.0;
-                  const handleClearance = 30.0;
-                  final preferredTop = topEdgeY - barHeight - 10;
-                  final barTop = bounds == null
-                      ? 10.0
-                      : preferredTop >= 8
-                      ? preferredTop
-                      : (endBottomY + handleClearance).clamp(
-                          8.0,
-                          (stackH - barHeight - 12).clamp(8.0, stackH),
-                        );
+                  // The same toolbar as a chat's selection: above the
+                  // selection, below its end handle where there's no room.
                   final selCenterX = bounds == null
                       ? stackW / 2
                       : bounds.startRow == bounds.endRow
                       ? (startX + endX) / 2
                       : stackW / 2;
-                  final maxBarLeft = (stackW - barEstWidth - 12).clamp(
-                    12.0,
-                    stackW,
-                  );
-                  final barLeft = (selCenterX - barEstWidth / 2).clamp(
-                    12.0,
-                    maxBarLeft,
+                  final anchors = TextSelectionToolbarAnchors(
+                    primaryAnchor: Offset(selCenterX, topEdgeY),
+                    secondaryAnchor: Offset(selCenterX, endBottomY + 30),
                   );
 
                   return Stack(
@@ -1147,15 +1130,22 @@ class _TerminalPageState extends State<TerminalPage>
                           ),
                         ),
                       ],
-                      // In-place selection actions anchored next to the selection.
+                      // Copy and select all, as a chat's selection offers.
                       if (_hasSelection)
-                        Positioned(
-                          top: barTop,
-                          left: barLeft,
-                          child: _SelectionBar(
-                            onCopy: _copySelection,
-                            onSelectAll: _ghostty.selectAll,
-                            onClear: _ghostty.clearSelection,
+                        Positioned.fill(
+                          child: AdaptiveTextSelectionToolbar.buttonItems(
+                            key: const Key('terminal-selection-bar'),
+                            anchors: anchors,
+                            buttonItems: [
+                              ContextMenuButtonItem(
+                                label: l10n.copy,
+                                onPressed: () => unawaited(_copySelection()),
+                              ),
+                              ContextMenuButtonItem(
+                                label: l10n.selectAll,
+                                onPressed: _ghostty.selectAll,
+                              ),
+                            ],
                           ),
                         ),
                       // Tapped hyperlink pill: open in browser or copy.
@@ -1243,7 +1233,7 @@ class _TerminalPageState extends State<TerminalPage>
                           right: 0,
                           bottom: 4,
                           child: Center(
-                            child: _HerdrArrowPopover(onArrow: _key),
+                            child: _TerminalArrowPopover(onArrow: _key),
                           ),
                         ),
                       ],
@@ -1261,7 +1251,7 @@ class _TerminalPageState extends State<TerminalPage>
                     : const SizedBox(width: double.infinity),
               ),
               if (_composeOpen)
-                _HerdrInlineComposer(
+                _TerminalInlineComposer(
                   host: widget.host,
                   sessionId: widget.sessionId,
                   onSend: (text) {
@@ -1269,7 +1259,7 @@ class _TerminalPageState extends State<TerminalPage>
                     if (mounted) setState(() => _composeOpen = false);
                   },
                 ),
-              _HerdrFloatingDock(
+              _TerminalFloatingDock(
                 keyOrder:
                     _localKeyOrder ??
                     _maybePrefs(context, watch: true)?.terminalKeyBarOrder ??

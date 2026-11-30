@@ -1,18 +1,11 @@
 part of 'terminal_page.dart';
 
-/// Herdr mobile's signature blue accent (crisp royal blue in light mode,
-/// luminous sky blue in dark mode).
-Color _herdrBlue(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-    ? const Color(0xFF60A5FA)
-    : const Color(0xFF3B6FE8);
-
 /// Terminal top bar matching `ChatPage`'s floating header style:
 /// floating `BayaCircleButton` on the left, left-aligned swipeable title +
 /// status dot + subtle subtitle in the middle, and ONLY a floating `+` circle
 /// button on the right to spawn a new terminal.
-class _HerdrTerminalHeader extends StatelessWidget {
-  const _HerdrTerminalHeader({
+class _TerminalHeader extends StatelessWidget {
+  const _TerminalHeader({
     required this.title,
     required this.subtitle,
     this.status,
@@ -113,7 +106,7 @@ class _HerdrTerminalHeader extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: context.typo.sansBody.copyWith(
-                              fontSize: 11.5,
+                              fontSize: BayaType.caption,
                               color: colors.muted,
                               height: 1.2,
                             ),
@@ -262,16 +255,15 @@ class _Tab extends StatelessWidget {
   }
 }
 
-/// Herdr mobile's signature twin floating glass pills at the bottom of the
-/// terminal (`photo-173045.jpg`):
+/// Twin floating glass pills at the bottom of the terminal:
 ///
 /// - **Left pill**: 3-page swipeable key bar with `• · ·` page dots
 ///   - Page 1: `esc` `ctrl` `alt` `tab` `⇧tab` `✥` (4-way arrow drag pad)
 ///   - Page 2: `←` `↑` `↓` `→` `^C` `^D` `home` `end`
 ///   - Page 3: `A−` `A+` `/` `-` `|` `~` `*` `$`
-/// - **Right pill**: `↵` (blue Enter) | `⌨` (raw keyboard) | `📝` (Compose sheet)
-class _HerdrFloatingDock extends StatefulWidget {
-  const _HerdrFloatingDock({
+/// - **Right pill**: `↵` (accent Enter) | `⌨` (raw keyboard) | `📝` (Compose sheet)
+class _TerminalFloatingDock extends StatefulWidget {
+  const _TerminalFloatingDock({
     this.keyOrder = Preferences.defaultTerminalKeyBarOrder,
     required this.ctrl,
     required this.alt,
@@ -310,10 +302,10 @@ class _HerdrFloatingDock extends StatefulWidget {
   final VoidCallback onOpenCompose;
 
   @override
-  State<_HerdrFloatingDock> createState() => _HerdrFloatingDockState();
+  State<_TerminalFloatingDock> createState() => _TerminalFloatingDockState();
 }
 
-class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
+class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
   final _pages = PageController();
   int _page = 0;
 
@@ -327,13 +319,9 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
     final colors = context.colors;
     final dark = Theme.of(context).brightness == Brightness.dark;
     return BoxDecoration(
-      color: dark
-          ? colors.surface.withValues(alpha: 0.96)
-          : Colors.white.withValues(alpha: 0.96),
-      borderRadius: BorderRadius.circular(25),
-      border: Border.all(
-        color: dark ? colors.border : Colors.black.withValues(alpha: 0.08),
-      ),
+      color: (dark ? colors.surface : colors.bg).withValues(alpha: 0.96),
+      borderRadius: BorderRadius.circular(BayaRadius.xl),
+      border: Border.all(color: colors.border),
       boxShadow: [
         BoxShadow(
           color: Colors.black.withValues(alpha: dark ? 0.35 : 0.08),
@@ -354,15 +342,15 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
     String? semanticsLabel,
   }) {
     final colors = context.colors;
-    final blue = _herdrBlue(context);
-    final fg = active ? Colors.white : colors.text;
+    final accent = context.colors.accent;
+    final fg = active ? colors.onAccent : colors.text;
     return Semantics(
       button: true,
       toggled: active ? true : null,
       label: semanticsLabel ?? label,
       excludeSemantics: true,
       child: Material(
-        color: active ? blue : Colors.transparent,
+        color: active ? accent : Colors.transparent,
         shape: const StadiumBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -375,7 +363,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                 : Text(
                     label,
                     style: context.typo.monoSmall.copyWith(
-                      fontSize: 13.5,
+                      fontSize: BayaType.footnote,
                       fontWeight: FontWeight.w500,
                       color: fg,
                       height: 1,
@@ -457,7 +445,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     final l10n = context.l10n;
 
     return Padding(
@@ -483,7 +471,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                         for (final id in widget.keyOrder.take(6))
                           _buildKeyById(context, id),
                       ]),
-                      // Page 2: exact match to Herdr mobile (`photo-193550`):
+                      // Page 2:
                       // ^C  ^D  ^Z  ^L  |  ~
                       _pageRow([
                         _keyButton(
@@ -525,7 +513,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                           onTap: () => widget.onText('~'),
                         ),
                       ]),
-                      // Page 3: exact match to Herdr mobile (`photo-193553`):
+                      // Page 3:
                       // /  -  home  end  pgup  pgdn
                       _pageRow([
                         _keyButton(
@@ -616,12 +604,12 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                     icon: Icon(
                       LucideIcons.cornerDownLeft,
                       size: 19,
-                      color: blue,
+                      color: accent,
                     ),
                   ),
                 Material(
                   color: widget.keyboardActive
-                      ? blue.withValues(alpha: 0.14)
+                      ? accent.withValues(alpha: 0.14)
                       : Colors.transparent,
                   shape: const CircleBorder(),
                   clipBehavior: Clip.antiAlias,
@@ -633,13 +621,13 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                     icon: Icon(
                       LucideIcons.keyboard,
                       size: 19,
-                      color: widget.keyboardActive ? blue : colors.text,
+                      color: widget.keyboardActive ? accent : colors.text,
                     ),
                   ),
                 ),
                 Material(
                   color: widget.composeOpen
-                      ? blue.withValues(alpha: 0.14)
+                      ? accent.withValues(alpha: 0.14)
                       : Colors.transparent,
                   shape: const CircleBorder(),
                   clipBehavior: Clip.antiAlias,
@@ -651,7 +639,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                     icon: Icon(
                       LucideIcons.squarePen,
                       size: 18,
-                      color: widget.composeOpen ? blue : colors.text,
+                      color: widget.composeOpen ? accent : colors.text,
                     ),
                   ),
                 ),
@@ -665,7 +653,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
 }
 
 /// Herdr's 4-way cross (`✥`) button: tapping toggles the floating inverted-T
-/// directional pad popover (`photo-182250`); dragging sends arrows directly.
+/// directional pad popover; dragging sends arrows directly.
 class _ArrowDpad extends StatefulWidget {
   const _ArrowDpad({
     this.active = false,
@@ -689,7 +677,7 @@ class _ArrowDpadState extends State<_ArrowDpad> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     return GestureDetector(
       key: const Key('terminal-dpad'),
       behavior: HitTestBehavior.opaque,
@@ -719,18 +707,18 @@ class _ArrowDpadState extends State<_ArrowDpad> {
         child: Icon(
           LucideIcons.move,
           size: 18,
-          color: widget.active ? blue : colors.text,
+          color: widget.active ? accent : colors.text,
         ),
       ),
     );
   }
 }
 
-/// Herdr mobile's floating inverted-T directional pad popover (`photo-182250`):
-/// white rounded card with a bottom speech-bubble pointer and four pale-blue
+/// Floating inverted-T directional pad popover:
+/// white rounded card with a bottom speech-bubble pointer and four pale-accent
 /// stadium pills (`^`, `<`, `v`, `>`) supporting tap and press-hold repeat.
-class _HerdrArrowPopover extends StatelessWidget {
-  const _HerdrArrowPopover({required this.onArrow});
+class _TerminalArrowPopover extends StatelessWidget {
+  const _TerminalArrowPopover({required this.onArrow});
 
   final ValueChanged<_Key> onArrow;
 
@@ -738,10 +726,8 @@ class _HerdrArrowPopover extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final cardColor = dark ? colors.surface : Colors.white;
-    final borderColor = dark
-        ? colors.border
-        : Colors.black.withValues(alpha: 0.08);
+    final cardColor = dark ? colors.surface : colors.bg;
+    final borderColor = colors.border;
 
     return Column(
       key: const Key('terminal-dpad-popover'),
@@ -751,7 +737,7 @@ class _HerdrArrowPopover extends StatelessWidget {
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
             color: cardColor,
-            borderRadius: BorderRadius.circular(24),
+            borderRadius: BorderRadius.circular(BayaRadius.xl),
             border: Border.all(color: borderColor),
             boxShadow: [
               BoxShadow(
@@ -860,7 +846,7 @@ class _DpadPillButtonState extends State<_DpadPillButton> {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     final bgAlpha = _pressed ? (dark ? 0.36 : 0.26) : (dark ? 0.20 : 0.14);
 
     return Semantics(
@@ -877,11 +863,11 @@ class _DpadPillButtonState extends State<_DpadPillButton> {
           width: 72,
           height: 46,
           decoration: ShapeDecoration(
-            color: blue.withValues(alpha: bgAlpha),
+            color: accent.withValues(alpha: bgAlpha),
             shape: const StadiumBorder(),
           ),
           alignment: Alignment.center,
-          child: Icon(widget.icon, size: 22, color: blue),
+          child: Icon(widget.icon, size: 22, color: accent),
         ),
       ),
     );
@@ -922,8 +908,8 @@ class _DownPointerPainter extends CustomPainter {
 
 /// Overflow menu sheet (`…` in the top-right): manual font zoom (`A−`/`A+`/
 /// `Reset`), phone-fit vs computer-size toggle, search, history, new, close.
-class _HerdrMenuSheet extends StatelessWidget {
-  const _HerdrMenuSheet({
+class _TerminalMenuSheet extends StatelessWidget {
+  const _TerminalMenuSheet({
     required this.fontSize,
     required this.cols,
     required this.rows,
@@ -959,7 +945,7 @@ class _HerdrMenuSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
 
     return Material(
       color: colors.surface,
@@ -981,7 +967,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               margin: const EdgeInsets.only(bottom: 14),
               decoration: BoxDecoration(
                 color: colors.border,
-                borderRadius: BorderRadius.circular(2),
+                borderRadius: BorderRadius.circular(BayaRadius.xs),
               ),
             ),
             // Manual text size / zoom row.
@@ -989,7 +975,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: colors.inputFill,
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
               child: Row(
                 children: [
@@ -1007,7 +993,7 @@ class _HerdrMenuSheet extends StatelessWidget {
                       Text(
                         '${fontSize.toStringAsFixed(1)} pt · $cols × $rows',
                         style: context.typo.monoSmall.copyWith(
-                          fontSize: 11.5,
+                          fontSize: BayaType.caption,
                           color: colors.muted2,
                         ),
                       ),
@@ -1041,7 +1027,10 @@ class _HerdrMenuSheet extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(horizontal: 8),
                     ),
                     onPressed: onZoomReset,
-                    child: Text(l10n.resetSize, style: TextStyle(color: blue)),
+                    child: Text(
+                      l10n.resetSize,
+                      style: TextStyle(color: accent),
+                    ),
                   ),
                 ],
               ),
@@ -1052,12 +1041,12 @@ class _HerdrMenuSheet extends StatelessWidget {
               key: const Key('terminal-toggle-adapt'),
               dense: true,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
               leading: Icon(
                 fixed ? LucideIcons.smartphone : LucideIcons.monitor,
                 size: 19,
-                color: blue,
+                color: accent,
               ),
               title: Text(fixed ? l10n.adaptToPhone : l10n.computerSize),
               subtitle: Text(
@@ -1065,7 +1054,7 @@ class _HerdrMenuSheet extends StatelessWidget {
                     ? '$cols × $rows (${l10n.computerSize})'
                     : '$cols × $rows (${l10n.adaptToPhone})',
                 style: context.typo.monoSmall.copyWith(
-                  fontSize: 11.5,
+                  fontSize: BayaType.caption,
                   color: colors.muted,
                 ),
               ),
@@ -1076,7 +1065,7 @@ class _HerdrMenuSheet extends StatelessWidget {
                 key: const Key('terminal-fit-width'),
                 dense: true,
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(BayaRadius.md),
                 ),
                 leading: Icon(
                   fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
@@ -1090,7 +1079,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               key: const Key('terminal-find-toggle'),
               dense: true,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
               leading: Icon(LucideIcons.search, size: 19, color: colors.text),
               title: Text(l10n.findInTerminal),
@@ -1100,7 +1089,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               key: const Key('terminal-customize-keys'),
               dense: true,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
               leading: Icon(LucideIcons.keyboard, size: 19, color: colors.text),
               title: Text(l10n.customizeKeyBar),
@@ -1110,9 +1099,9 @@ class _HerdrMenuSheet extends StatelessWidget {
               key: const Key('terminal-menu-new'),
               dense: true,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
-              leading: Icon(LucideIcons.squarePlus, size: 19, color: blue),
+              leading: Icon(LucideIcons.squarePlus, size: 19, color: accent),
               title: Text(l10n.newTerminalHere),
               onTap: onNewTerminal,
             ),
@@ -1120,7 +1109,7 @@ class _HerdrMenuSheet extends StatelessWidget {
               key: const Key('terminal-close-current'),
               dense: true,
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(BayaRadius.md),
               ),
               leading: Icon(LucideIcons.trash2, size: 19, color: colors.error),
               title: Text(l10n.delete, style: TextStyle(color: colors.error)),
@@ -1169,7 +1158,7 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     final available = [
       for (final id in Preferences.allTerminalKeyBarIds)
         if (!_active.contains(id)) id,
@@ -1195,7 +1184,7 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
                   margin: const EdgeInsets.only(bottom: 12),
                   decoration: BoxDecoration(
                     color: colors.border,
-                    borderRadius: BorderRadius.circular(2),
+                    borderRadius: BorderRadius.circular(BayaRadius.xs),
                   ),
                 ),
               ),
@@ -1205,7 +1194,7 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
                     child: Text(
                       l10n.customizeKeyBar,
                       style: context.typo.sansBody.copyWith(
-                        fontSize: 16,
+                        fontSize: BayaType.callout,
                         fontWeight: FontWeight.w700,
                         color: colors.text,
                       ),
@@ -1218,7 +1207,10 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
                         Preferences.defaultTerminalKeyBarOrder,
                       ),
                     ),
-                    child: Text(l10n.resetSize, style: TextStyle(color: blue)),
+                    child: Text(
+                      l10n.resetSize,
+                      style: TextStyle(color: accent),
+                    ),
                   ),
                 ],
               ),
@@ -1289,8 +1281,8 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
               FilledButton(
                 key: const Key('terminal-keybar-save'),
                 style: FilledButton.styleFrom(
-                  backgroundColor: blue,
-                  foregroundColor: Colors.white,
+                  backgroundColor: accent,
+                  foregroundColor: context.colors.onAccent,
                   shape: const StadiumBorder(),
                 ),
                 onPressed: () => Navigator.of(context).pop(_active),
@@ -1305,20 +1297,25 @@ class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
 }
 
 /// Herdr-style inline Compose card positioned directly above the twin floating
-/// pills (`photo-182244`): borderless multiline editor, Paste & Paperclip on
-/// bottom-left, solid blue circular Enter/Send button on bottom-right.
-class _HerdrInlineComposer extends StatefulWidget {
-  const _HerdrInlineComposer({this.host, this.sessionId, required this.onSend});
+/// pills: borderless multiline editor, Paste & Paperclip on
+/// bottom-left, solid accent circular Enter/Send button on bottom-right.
+class _TerminalInlineComposer extends StatefulWidget {
+  const _TerminalInlineComposer({
+    this.host,
+    this.sessionId,
+    required this.onSend,
+  });
 
   final HostConnection? host;
   final String? sessionId;
   final ValueChanged<String> onSend;
 
   @override
-  State<_HerdrInlineComposer> createState() => _HerdrInlineComposerState();
+  State<_TerminalInlineComposer> createState() =>
+      _TerminalInlineComposerState();
 }
 
-class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
+class _TerminalInlineComposerState extends State<_TerminalInlineComposer> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
   bool _uploading = false;
@@ -1473,7 +1470,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
     final colors = context.colors;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final l10n = context.l10n;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     final canAttach = widget.host != null && widget.sessionId != null;
     final voiceState = voice?.state;
     final recording = voiceState is VoiceRecording;
@@ -1493,7 +1490,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
       child: Container(
         decoration: BoxDecoration(
           color: colors.surface.withValues(alpha: dark ? 0.98 : 0.99),
-          borderRadius: BorderRadius.circular(24),
+          borderRadius: BorderRadius.circular(BayaRadius.xl),
           border: Border.all(
             color: recording
                 ? colors.error.withValues(alpha: 0.6)
@@ -1519,11 +1516,11 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
               minLines: 1,
               maxLines: 5,
               showCursor: true,
-              cursorColor: blue,
+              cursorColor: accent,
               keyboardType: TextInputType.multiline,
               textInputAction: TextInputAction.newline,
               style: context.typo.sansBody.copyWith(
-                fontSize: 15.5,
+                fontSize: BayaType.body,
                 color: colors.text,
               ),
               decoration: const InputDecoration(
@@ -1550,7 +1547,7 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
                   ),
                   decoration: BoxDecoration(
                     color: colors.error.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(BayaRadius.md),
                   ),
                   child: Row(
                     children: [
@@ -1655,18 +1652,18 @@ class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
                 const Spacer(),
                 Material(
                   key: const Key('terminal-send'),
-                  color: blue,
+                  color: accent,
                   shape: const CircleBorder(),
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
                     onTap: _submit,
-                    child: const SizedBox(
+                    child: SizedBox(
                       width: 42,
                       height: 42,
                       child: Icon(
                         LucideIcons.cornerDownLeft,
                         size: 19,
-                        color: Colors.white,
+                        color: colors.onAccent,
                       ),
                     ),
                   ),
@@ -2072,7 +2069,7 @@ class _FindBar extends StatelessWidget {
                 key: const Key('terminal-find-count'),
                 style: context.typo.monoSmall.copyWith(
                   fontSize: BayaType.caption,
-                  color: matches > 0 ? _herdrBlue(context) : colors.muted,
+                  color: matches > 0 ? context.colors.accent : colors.muted,
                 ),
               ),
             ),
@@ -2104,7 +2101,7 @@ class _SelectionHandle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onPanUpdate: (details) => onDrag(details.globalPosition),
@@ -2125,14 +2122,14 @@ class _SelectionHandle extends StatelessWidget {
               width: 20,
               height: 20,
               decoration: BoxDecoration(
-                color: blue,
+                color: accent,
                 borderRadius: BorderRadius.only(
                   topLeft: Radius.circular(isStart ? 10 : 2),
                   topRight: Radius.circular(isStart ? 2 : 10),
                   bottomLeft: const Radius.circular(10),
                   bottomRight: const Radius.circular(10),
                 ),
-                border: Border.all(color: Colors.white, width: 1.5),
+                border: Border.all(color: context.colors.onAccent, width: 1.5),
                 boxShadow: [
                   BoxShadow(
                     color: Colors.black.withValues(alpha: 0.28),
@@ -2150,90 +2147,6 @@ class _SelectionHandle extends StatelessWidget {
 }
 
 /// Floating pill bar shown when text is selected in place on the terminal.
-class _SelectionBar extends StatelessWidget {
-  const _SelectionBar({
-    required this.onCopy,
-    required this.onSelectAll,
-    required this.onClear,
-  });
-
-  final VoidCallback onCopy;
-  final VoidCallback onSelectAll;
-  final VoidCallback onClear;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final l10n = context.l10n;
-    final blue = _herdrBlue(context);
-    Widget action({
-      required Key key,
-      required IconData icon,
-      required String label,
-      required VoidCallback onTap,
-      bool primary = false,
-    }) => InkWell(
-      key: key,
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 14, color: primary ? blue : colors.text),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: context.typo.sansBody.copyWith(
-                fontSize: BayaType.caption,
-                fontWeight: primary ? FontWeight.w600 : FontWeight.w500,
-                color: primary ? blue : colors.text,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    return Material(
-      key: const Key('terminal-selection-bar'),
-      color: colors.surface,
-      elevation: 4,
-      shape: StadiumBorder(side: BorderSide(color: colors.border)),
-      clipBehavior: Clip.antiAlias,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          action(
-            key: const Key('terminal-selection-copy'),
-            icon: LucideIcons.copy,
-            label: l10n.copySelection,
-            onTap: onCopy,
-            primary: true,
-          ),
-          Container(width: 1, height: 18, color: colors.border),
-          action(
-            key: const Key('terminal-selection-all'),
-            icon: LucideIcons.textSelect,
-            label: l10n.selectAll,
-            onTap: onSelectAll,
-          ),
-          Container(width: 1, height: 18, color: colors.border),
-          InkWell(
-            key: const Key('terminal-selection-clear'),
-            onTap: onClear,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Icon(LucideIcons.x, size: 14, color: colors.muted2),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// Floating pill bar shown when the user taps an OSC 8 or plain URL in the grid.
 class _LinkBar extends StatelessWidget {
   const _LinkBar({
@@ -2252,20 +2165,20 @@ class _LinkBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    final blue = _herdrBlue(context);
+    final accent = context.colors.accent;
     return Material(
       key: const Key('terminal-link-pill'),
       color: colors.surface,
       elevation: 4,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(BayaRadius.md),
         side: BorderSide(color: colors.border),
       ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
         child: Row(
           children: [
-            Icon(LucideIcons.link, size: 14, color: blue),
+            Icon(LucideIcons.link, size: 14, color: accent),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -2286,7 +2199,7 @@ class _LinkBar extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
               ),
               onPressed: onOpen,
-              child: Text(l10n.openLink, style: TextStyle(color: blue)),
+              child: Text(l10n.openLink, style: TextStyle(color: accent)),
             ),
             IconButton(
               key: const Key('terminal-link-copy'),
@@ -2437,7 +2350,7 @@ class _TerminalScrollbarState extends State<_TerminalScrollbar> {
                           color: _dragging
                               ? colors.text.withValues(alpha: 0.78)
                               : colors.muted2.withValues(alpha: 0.42),
-                          borderRadius: BorderRadius.circular(999),
+                          borderRadius: BorderRadius.circular(BayaRadius.pill),
                         ),
                       ),
                     ),

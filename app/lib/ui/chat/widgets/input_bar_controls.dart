@@ -112,7 +112,7 @@ class _AttachmentPreview extends StatelessWidget {
         clipBehavior: Clip.none,
         children: [
           ClipRRect(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(BayaRadius.md),
             child: Image.memory(
               image.bytes,
               width: 72,

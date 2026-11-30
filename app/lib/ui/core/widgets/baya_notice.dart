@@ -33,7 +33,7 @@ Future<void> showBayaNotice(
         insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         child: BayaSurface(
           role: BayaSurfaceRole.overlay,
-          radius: 28,
+          radius: BayaRadius.panel,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 340),
             child: Padding(
