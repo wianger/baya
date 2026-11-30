@@ -180,6 +180,9 @@ class RemoteScreenSession extends ChangeNotifier {
   /// The link is poor right now (Moonlight says so).
   bool poor = false;
 
+  /// Whether remote desktop audio playback is currently muted.
+  bool muted = false;
+
   String get _certKey => 'moonlight.cert.${_host.key}';
 
   Future<void> start({
@@ -188,7 +191,9 @@ class RemoteScreenSession extends ChangeNotifier {
     Size? displaySize,
     ScreenCodec codec = ScreenCodec.auto,
     bool perfOverlay = false,
+    bool muted = false,
   }) async {
+    this.muted = muted;
     _events = _bridge.events.listen(_event);
     try {
       var info = await _host.call('_baya/screen_info');
@@ -231,6 +236,7 @@ class RemoteScreenSession extends ChangeNotifier {
         'bitrate': stream.bitrate,
         'codec': codec.wireName,
         'perfOverlay': perfOverlay,
+        'muted': muted,
       });
       if (_disposed) {
         unawaited(_bridge.invoke('stop').then((_) {}, onError: (_) {}));
@@ -404,6 +410,30 @@ class RemoteScreenSession extends ChangeNotifier {
           .invoke('perfOverlay', {'enabled': enabled})
           .catchError((_) => null),
     );
+  }
+
+  /// Toggles live remote desktop audio mute without restarting the stream.
+  void setMuted(bool value) {
+    if (muted == value) return;
+    muted = value;
+    _notify();
+    if (state == ScreenState.ended || _disposed) return;
+    unawaited(
+      _bridge.invoke('setMuted', {'muted': value}).catchError((_) => null),
+    );
+  }
+
+  /// Reads the remote computer's clipboard text via `_baya/clipboard_get`.
+  Future<String?> pullClipboard() async {
+    final result = await _host.call('_baya/clipboard_get');
+    final text = result['text'];
+    return text is String ? text : null;
+  }
+
+  /// Writes [text] to the remote computer's clipboard via `_baya/clipboard_set`.
+  Future<bool> pushClipboard(String text) async {
+    final result = await _host.call('_baya/clipboard_set', {'text': text});
+    return result['ok'] == true;
   }
 
   Future<void> stop() async {

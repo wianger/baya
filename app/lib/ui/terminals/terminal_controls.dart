@@ -7,13 +7,17 @@ Color _herdrBlue(BuildContext context) =>
     ? const Color(0xFF60A5FA)
     : const Color(0xFF3B6FE8);
 
-/// Minimal centered Herdr terminal header (`photo-173045.jpg`):
-/// `[Inbox]    title / subtitle (swipeable)    [◫ N] [...]`.
+/// Terminal top bar matching `ChatPage`'s floating header style:
+/// floating `BayaCircleButton` on the left, left-aligned swipeable title +
+/// status dot + subtle subtitle in the middle, and a floating `BayaSurface`
+/// action pill on the right with `[◫ N]` and `…`.
 class _HerdrTerminalHeader extends StatelessWidget {
   const _HerdrTerminalHeader({
     required this.title,
     required this.subtitle,
     required this.paneCount,
+    this.status,
+    this.online = true,
     required this.onBack,
     required this.onOpenSpaces,
     required this.onOpenMenu,
@@ -24,6 +28,8 @@ class _HerdrTerminalHeader extends StatelessWidget {
   final String title;
   final String subtitle;
   final int paneCount;
+  final String? status;
+  final bool online;
   final VoidCallback onBack;
   final VoidCallback onOpenSpaces;
   final VoidCallback onOpenMenu;
@@ -33,8 +39,14 @@ class _HerdrTerminalHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final blue = _herdrBlue(context);
     final l10n = context.l10n;
+    final waiting = status == 'blocked';
+    final working = status == 'working';
+    final statusColor = waiting || !online
+        ? colors.warning
+        : working
+        ? colors.working
+        : colors.success;
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -46,95 +58,134 @@ class _HerdrTerminalHeader extends StatelessWidget {
           onSwipePrev();
         }
       },
-      child: Container(
-        height: 54,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        color: colors.bg,
-        child: Row(
-          children: [
-            IconButton(
-              key: const Key('terminal-back'),
-              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
-              onPressed: onBack,
-              icon: Icon(LucideIcons.inbox, size: 22, color: blue),
-            ),
-            Expanded(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: onOpenSpaces,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                      style: context.typo.sansBody.copyWith(
-                        fontSize: 16.5,
-                        fontWeight: FontWeight.w600,
-                        color: colors.text,
-                        height: 1.15,
-                      ),
-                    ),
-                    if (subtitle.isNotEmpty)
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: context.typo.sansBody.copyWith(
-                          fontSize: 12,
-                          color: colors.muted,
-                          height: 1.2,
-                        ),
-                      ),
-                  ],
-                ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+        child: SizedBox(
+          height: 58,
+          child: Row(
+            children: [
+              BayaCircleButton(
+                key: const Key('terminal-back'),
+                tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+                onPressed: onBack,
+                icon: LucideIcons.chevronLeft,
               ),
-            ),
-            const SizedBox(width: 6),
-            Tooltip(
-              message: l10n.spacesOverview,
-              child: Material(
-                key: const Key('terminal-spaces-pill'),
-                color: blue.withValues(alpha: 0.14),
-                shape: const StadiumBorder(),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
+              const SizedBox(width: 10),
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
                   onTap: onOpenSpaces,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 6,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(LucideIcons.layers, size: 15, color: blue),
-                        const SizedBox(width: 5),
-                        Text(
-                          '$paneCount',
-                          style: context.typo.sansBody.copyWith(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w600,
-                            color: blue,
-                            height: 1,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.typo.sansBody.copyWith(
+                                fontSize: BayaType.callout,
+                                fontWeight: FontWeight.w500,
+                                color: colors.text,
+                                height: 1.15,
+                              ),
+                            ),
+                          ),
+                          if (waiting || working || !online) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: statusColor,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (subtitle.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: context.typo.sansBody.copyWith(
+                              fontSize: 11.5,
+                              color: colors.muted,
+                              height: 1.2,
+                            ),
                           ),
                         ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               ),
-            ),
-            IconButton(
-              key: const Key('terminal-more'),
-              tooltip: l10n.textSize,
-              onPressed: onOpenMenu,
-              icon: Icon(LucideIcons.ellipsis, size: 22, color: blue),
-            ),
-          ],
+              const SizedBox(width: 10),
+              BayaSurface(
+                role: BayaSurfaceRole.floating,
+                radius: 26,
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Tooltip(
+                      message: l10n.spacesOverview,
+                      child: Material(
+                        key: const Key('terminal-spaces-pill'),
+                        color: Colors.transparent,
+                        shape: const StadiumBorder(),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: onOpenSpaces,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.layers,
+                                  size: 16,
+                                  color: colors.muted2,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '$paneCount',
+                                  style: context.typo.sansBody.copyWith(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.text,
+                                    height: 1,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('terminal-more'),
+                      tooltip: l10n.textSize,
+                      onPressed: onOpenMenu,
+                      icon: Icon(
+                        LucideIcons.ellipsis,
+                        size: 20,
+                        color: colors.muted2,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -151,13 +202,17 @@ class _HerdrTerminalHeader extends StatelessWidget {
 /// - **Right pill**: `↵` (blue Enter) | `⌨` (raw keyboard) | `📝` (Compose sheet)
 class _HerdrFloatingDock extends StatefulWidget {
   const _HerdrFloatingDock({
+    this.keyOrder = Preferences.defaultTerminalKeyBarOrder,
     required this.ctrl,
     required this.alt,
+    this.dpadOpen = false,
+    this.composeOpen = false,
     required this.keyboardActive,
     required this.onCtrl,
     required this.onAlt,
     required this.onKey,
     required this.onShiftTab,
+    required this.onToggleDpad,
     required this.onText,
     required this.onZoomOut,
     required this.onZoomIn,
@@ -166,13 +221,17 @@ class _HerdrFloatingDock extends StatefulWidget {
     required this.onOpenCompose,
   });
 
+  final List<String> keyOrder;
   final bool ctrl;
   final bool alt;
+  final bool dpadOpen;
+  final bool composeOpen;
   final bool keyboardActive;
   final VoidCallback onCtrl;
   final VoidCallback onAlt;
   final ValueChanged<_Key> onKey;
   final VoidCallback onShiftTab;
+  final VoidCallback onToggleDpad;
   final ValueChanged<String> onText;
   final VoidCallback onZoomOut;
   final VoidCallback onZoomIn;
@@ -192,17 +251,6 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
   void dispose() {
     _pages.dispose();
     super.dispose();
-  }
-
-  void _jumpToPage(int index) {
-    unawaited(HapticFeedback.selectionClick());
-    unawaited(
-      _pages.animateToPage(
-        index,
-        duration: BayaMotion.fast,
-        curve: Curves.easeOutCubic,
-      ),
-    );
   }
 
   BoxDecoration _pillDecoration(BuildContext context) {
@@ -277,6 +325,65 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
     ),
   );
 
+  Widget _buildKeyById(BuildContext context, String id) => switch (id) {
+    'esc' => _keyButton(context, 'esc', onTap: () => widget.onKey(_Key.escape)),
+    'ctrl' => _keyButton(
+      context,
+      'ctrl',
+      id: const Key('terminal-key-ctrl'),
+      active: widget.ctrl,
+      onTap: widget.onCtrl,
+    ),
+    'alt' => _keyButton(
+      context,
+      'alt',
+      active: widget.alt,
+      onTap: widget.onAlt,
+    ),
+    'tab' => _keyButton(context, 'tab', onTap: () => widget.onKey(_Key.tab)),
+    'shift_tab' => _keyButton(
+      context,
+      '⇧tab',
+      id: const Key('terminal-key-shift-tab'),
+      semanticsLabel: 'Shift+Tab',
+      onTap: widget.onShiftTab,
+    ),
+    'dpad' => _ArrowDpad(
+      active: widget.dpadOpen,
+      onArrow: widget.onKey,
+      onTap: widget.onToggleDpad,
+    ),
+    'ctrl_c' => _keyButton(
+      context,
+      '^C',
+      semanticsLabel: 'Ctrl+C',
+      onTap: () => widget.onText('\x03'),
+    ),
+    'ctrl_d' => _keyButton(
+      context,
+      '^D',
+      semanticsLabel: 'Ctrl+D',
+      onTap: () => widget.onText('\x04'),
+    ),
+    'zoom_out' => _keyButton(
+      context,
+      'A−',
+      semanticsLabel: 'Zoom out',
+      onTap: widget.onZoomOut,
+    ),
+    'zoom_in' => _keyButton(
+      context,
+      'A+',
+      semanticsLabel: 'Zoom in',
+      onTap: widget.onZoomIn,
+    ),
+    'slash' => _keyButton(context, '/', onTap: () => widget.onText('/')),
+    'dash' => _keyButton(context, '-', onTap: () => widget.onText('-')),
+    'pipe' => _keyButton(context, '|', onTap: () => widget.onText('|')),
+    'tilde' => _keyButton(context, '~', onTap: () => widget.onText('~')),
+    _ => _keyButton(context, id, onTap: () => widget.onText(id)),
+  };
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -301,42 +408,10 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                     controller: _pages,
                     onPageChanged: (index) => setState(() => _page = index),
                     children: [
-                      // Page 1: exact match to Herdr mobile screenshot.
+                      // Page 1: customizable key bar (defaults to exact Herdr layout).
                       _pageRow([
-                        _keyButton(
-                          context,
-                          'esc',
-                          onTap: () => widget.onKey(_Key.escape),
-                        ),
-                        _keyButton(
-                          context,
-                          'ctrl',
-                          id: const Key('terminal-key-ctrl'),
-                          active: widget.ctrl,
-                          onTap: widget.onCtrl,
-                        ),
-                        _keyButton(
-                          context,
-                          'alt',
-                          active: widget.alt,
-                          onTap: widget.onAlt,
-                        ),
-                        _keyButton(
-                          context,
-                          'tab',
-                          onTap: () => widget.onKey(_Key.tab),
-                        ),
-                        _keyButton(
-                          context,
-                          '⇧tab',
-                          id: const Key('terminal-key-shift-tab'),
-                          semanticsLabel: 'Shift+Tab',
-                          onTap: widget.onShiftTab,
-                        ),
-                        _ArrowDpad(
-                          onArrow: widget.onKey,
-                          onTap: () => _jumpToPage(1),
-                        ),
+                        for (final id in widget.keyOrder.take(6))
+                          _buildKeyById(context, id),
                       ]),
                       // Page 2: Arrows + common Ctrl shortcuts + Home/End.
                       _pageRow([
@@ -439,7 +514,7 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
             ),
           ),
           const SizedBox(width: 10),
-          // Right Pill: Enter (blue) | Raw Keyboard | Compose sheet.
+          // Right Pill: Enter (hidden while inline Compose owns Enter) | Keyboard | Compose.
           Container(
             height: 50,
             padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -447,13 +522,18 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                IconButton(
-                  key: const Key('terminal-send-enter'),
-                  tooltip: l10n.enterKey,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: widget.onEnter,
-                  icon: Icon(LucideIcons.cornerDownLeft, size: 19, color: blue),
-                ),
+                if (!widget.composeOpen)
+                  IconButton(
+                    key: const Key('terminal-send-enter'),
+                    tooltip: l10n.enterKey,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: widget.onEnter,
+                    icon: Icon(
+                      LucideIcons.cornerDownLeft,
+                      size: 19,
+                      color: blue,
+                    ),
+                  ),
                 Material(
                   color: widget.keyboardActive
                       ? blue.withValues(alpha: 0.14)
@@ -472,15 +552,22 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
                     ),
                   ),
                 ),
-                IconButton(
-                  key: const Key('terminal-compose-open'),
-                  tooltip: l10n.composeReply,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: widget.onOpenCompose,
-                  icon: Icon(
-                    LucideIcons.squarePen,
-                    size: 18,
-                    color: colors.text,
+                Material(
+                  color: widget.composeOpen
+                      ? blue.withValues(alpha: 0.14)
+                      : Colors.transparent,
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: IconButton(
+                    key: const Key('terminal-compose-open'),
+                    tooltip: l10n.composeReply,
+                    visualDensity: VisualDensity.compact,
+                    onPressed: widget.onOpenCompose,
+                    icon: Icon(
+                      LucideIcons.squarePen,
+                      size: 18,
+                      color: widget.composeOpen ? blue : colors.text,
+                    ),
                   ),
                 ),
               ],
@@ -492,11 +579,16 @@ class _HerdrFloatingDockState extends State<_HerdrFloatingDock> {
   }
 }
 
-/// Herdr's 4-way cross (`✥`) arrow trackpad button: dragging sends arrow keys
-/// smoothly; a quick tap jumps to Page 2 where individual arrows live.
+/// Herdr's 4-way cross (`✥`) button: tapping toggles the floating inverted-T
+/// directional pad popover (`photo-182250`); dragging sends arrows directly.
 class _ArrowDpad extends StatefulWidget {
-  const _ArrowDpad({required this.onArrow, required this.onTap});
+  const _ArrowDpad({
+    this.active = false,
+    required this.onArrow,
+    required this.onTap,
+  });
 
+  final bool active;
   final ValueChanged<_Key> onArrow;
   final VoidCallback onTap;
 
@@ -512,6 +604,7 @@ class _ArrowDpadState extends State<_ArrowDpad> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final blue = _herdrBlue(context);
     return GestureDetector(
       key: const Key('terminal-dpad'),
       behavior: HitTestBehavior.opaque,
@@ -538,10 +631,208 @@ class _ArrowDpadState extends State<_ArrowDpad> {
       },
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-        child: Icon(LucideIcons.move, size: 17, color: colors.text),
+        child: Icon(
+          LucideIcons.move,
+          size: 18,
+          color: widget.active ? blue : colors.text,
+        ),
       ),
     );
   }
+}
+
+/// Herdr mobile's floating inverted-T directional pad popover (`photo-182250`):
+/// white rounded card with a bottom speech-bubble pointer and four pale-blue
+/// stadium pills (`^`, `<`, `v`, `>`) supporting tap and press-hold repeat.
+class _HerdrArrowPopover extends StatelessWidget {
+  const _HerdrArrowPopover({required this.onArrow});
+
+  final ValueChanged<_Key> onArrow;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cardColor = dark ? colors.surface : Colors.white;
+    final borderColor = dark
+        ? colors.border
+        : Colors.black.withValues(alpha: 0.08);
+
+    return Column(
+      key: const Key('terminal-dpad-popover'),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: cardColor,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: borderColor),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? 0.42 : 0.14),
+                blurRadius: 22,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _DpadPillButton(
+                key: const Key('terminal-dpad-up'),
+                icon: LucideIcons.chevronUp,
+                semanticsLabel: 'Up arrow',
+                onFire: () => onArrow(_Key.up),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _DpadPillButton(
+                    key: const Key('terminal-dpad-left'),
+                    icon: LucideIcons.chevronLeft,
+                    semanticsLabel: 'Left arrow',
+                    onFire: () => onArrow(_Key.left),
+                  ),
+                  const SizedBox(width: 10),
+                  _DpadPillButton(
+                    key: const Key('terminal-dpad-down'),
+                    icon: LucideIcons.chevronDown,
+                    semanticsLabel: 'Down arrow',
+                    onFire: () => onArrow(_Key.down),
+                  ),
+                  const SizedBox(width: 10),
+                  _DpadPillButton(
+                    key: const Key('terminal-dpad-right'),
+                    icon: LucideIcons.chevronRight,
+                    semanticsLabel: 'Right arrow',
+                    onFire: () => onArrow(_Key.right),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        CustomPaint(
+          size: const Size(20, 10),
+          painter: _DownPointerPainter(fill: cardColor, border: borderColor),
+        ),
+      ],
+    );
+  }
+}
+
+class _DpadPillButton extends StatefulWidget {
+  const _DpadPillButton({
+    super.key,
+    required this.icon,
+    required this.semanticsLabel,
+    required this.onFire,
+  });
+
+  final IconData icon;
+  final String semanticsLabel;
+  final VoidCallback onFire;
+
+  @override
+  State<_DpadPillButton> createState() => _DpadPillButtonState();
+}
+
+class _DpadPillButtonState extends State<_DpadPillButton> {
+  Timer? _delay;
+  Timer? _repeat;
+  bool _pressed = false;
+
+  void _start() {
+    setState(() => _pressed = true);
+    widget.onFire();
+    _delay?.cancel();
+    _repeat?.cancel();
+    _delay = Timer(const Duration(milliseconds: 320), () {
+      _repeat = Timer.periodic(
+        const Duration(milliseconds: 95),
+        (_) => widget.onFire(),
+      );
+    });
+  }
+
+  void _stop() {
+    _delay?.cancel();
+    _repeat?.cancel();
+    _delay = null;
+    _repeat = null;
+    if (_pressed && mounted) setState(() => _pressed = false);
+  }
+
+  @override
+  void dispose() {
+    _delay?.cancel();
+    _repeat?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final blue = _herdrBlue(context);
+    final bgAlpha = _pressed ? (dark ? 0.36 : 0.26) : (dark ? 0.20 : 0.14);
+
+    return Semantics(
+      button: true,
+      label: widget.semanticsLabel,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _start(),
+        onTapUp: (_) => _stop(),
+        onTapCancel: _stop,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 80),
+          width: 72,
+          height: 46,
+          decoration: ShapeDecoration(
+            color: blue.withValues(alpha: bgAlpha),
+            shape: const StadiumBorder(),
+          ),
+          alignment: Alignment.center,
+          child: Icon(widget.icon, size: 22, color: blue),
+        ),
+      ),
+    );
+  }
+}
+
+class _DownPointerPainter extends CustomPainter {
+  const _DownPointerPainter({required this.fill, required this.border});
+
+  final Color fill;
+  final Color border;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width / 2, size.height)
+      ..lineTo(size.width, 0)
+      ..close();
+    canvas.drawPath(path, Paint()..color = fill);
+    final edge = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width / 2, size.height)
+      ..lineTo(size.width, 0);
+    canvas.drawPath(
+      edge,
+      Paint()
+        ..color = border
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_DownPointerPainter old) =>
+      old.fill != fill || old.border != border;
 }
 
 /// Overflow menu sheet (`…` in the top-right): manual font zoom (`A−`/`A+`/
@@ -559,6 +850,7 @@ class _HerdrMenuSheet extends StatelessWidget {
     required this.onToggleFixed,
     required this.onToggleFitWidth,
     required this.onFind,
+    required this.onCustomizeKeyBar,
     required this.onHistory,
     required this.onNewTerminal,
     required this.onCloseTerminal,
@@ -575,6 +867,7 @@ class _HerdrMenuSheet extends StatelessWidget {
   final ValueChanged<bool> onToggleFixed;
   final VoidCallback onToggleFitWidth;
   final VoidCallback onFind;
+  final VoidCallback onCustomizeKeyBar;
   final VoidCallback onHistory;
   final VoidCallback onNewTerminal;
   final VoidCallback onCloseTerminal;
@@ -721,6 +1014,16 @@ class _HerdrMenuSheet extends StatelessWidget {
               onTap: onFind,
             ),
             ListTile(
+              key: const Key('terminal-customize-keys'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              leading: Icon(LucideIcons.keyboard, size: 19, color: colors.text),
+              title: Text(l10n.customizeKeyBar),
+              onTap: onCustomizeKeyBar,
+            ),
+            ListTile(
               dense: true,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(12),
@@ -756,24 +1059,194 @@ class _HerdrMenuSheet extends StatelessWidget {
   }
 }
 
-/// Herdr-style Compose modal sheet: multiline editor with Paste, Voice
-/// Dictation (when SpeechService is available), and Photo upload (uploads to
-/// computer and inserts remote path into the input).
-class _HerdrComposeSheet extends StatefulWidget {
-  const _HerdrComposeSheet({this.speech, this.host, this.sessionId});
+/// Drag-and-drop sheet allowing users to reorder and pick up to 6 keys for
+/// Page 1 of the floating terminal key bar.
+class _KeyBarCustomizeSheet extends StatefulWidget {
+  const _KeyBarCustomizeSheet({required this.initialOrder});
 
-  final SpeechService? speech;
-  final HostConnection? host;
-  final String? sessionId;
+  final List<String> initialOrder;
 
   @override
-  State<_HerdrComposeSheet> createState() => _HerdrComposeSheetState();
+  State<_KeyBarCustomizeSheet> createState() => _KeyBarCustomizeSheetState();
 }
 
-class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
+class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
+  late List<String> _active = List<String>.of(widget.initialOrder.take(6));
+
+  static String _labelFor(String id) => switch (id) {
+    'esc' => 'esc',
+    'ctrl' => 'ctrl',
+    'alt' => 'alt',
+    'tab' => 'tab',
+    'shift_tab' => '⇧tab',
+    'dpad' => '✥ Arrows',
+    'ctrl_c' => '^C',
+    'ctrl_d' => '^D',
+    'zoom_out' => 'A−',
+    'zoom_in' => 'A+',
+    'slash' => '/',
+    'dash' => '-',
+    'pipe' => '|',
+    'tilde' => '~',
+    _ => id,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final blue = _herdrBlue(context);
+    final available = [
+      for (final id in Preferences.allTerminalKeyBarIds)
+        if (!_active.contains(id)) id,
+    ];
+
+    return Material(
+      key: const Key('terminal-keybar-sheet'),
+      color: colors.surface,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+      clipBehavior: Clip.antiAlias,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: colors.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      l10n.customizeKeyBar,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: colors.text,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('terminal-keybar-reset'),
+                    onPressed: () => setState(
+                      () => _active = List<String>.of(
+                        Preferences.defaultTerminalKeyBarOrder,
+                      ),
+                    ),
+                    child: Text(l10n.resetSize, style: TextStyle(color: blue)),
+                  ),
+                ],
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: ReorderableListView.builder(
+                  shrinkWrap: true,
+                  itemCount: _active.length,
+                  onReorderItem: (oldIndex, newIndex) {
+                    setState(() {
+                      final moved = _active.removeAt(oldIndex);
+                      _active.insert(newIndex, moved);
+                    });
+                  },
+                  itemBuilder: (context, index) {
+                    final id = _active[index];
+                    return ListTile(
+                      key: ValueKey('keybar-item-$id'),
+                      dense: true,
+                      leading: Icon(
+                        LucideIcons.gripVertical,
+                        size: 16,
+                        color: colors.muted,
+                      ),
+                      title: Text(
+                        _labelFor(id),
+                        style: context.typo.monoSmall.copyWith(
+                          color: colors.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      trailing: _active.length > 1
+                          ? IconButton(
+                              icon: Icon(
+                                LucideIcons.minusCircle,
+                                size: 17,
+                                color: colors.muted2,
+                              ),
+                              onPressed: () =>
+                                  setState(() => _active.removeAt(index)),
+                            )
+                          : null,
+                    );
+                  },
+                ),
+              ),
+              if (available.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final id in available)
+                      ActionChip(
+                        key: ValueKey('keybar-add-$id'),
+                        label: Text(
+                          '+ ${_labelFor(id)}',
+                          style: context.typo.monoSmall,
+                        ),
+                        onPressed: _active.length >= 6
+                            ? null
+                            : () => setState(() => _active.add(id)),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 12),
+              FilledButton(
+                key: const Key('terminal-keybar-save'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: blue,
+                  foregroundColor: Colors.white,
+                  shape: const StadiumBorder(),
+                ),
+                onPressed: () => Navigator.of(context).pop(_active),
+                child: Text(l10n.done),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Herdr-style inline Compose card positioned directly above the twin floating
+/// pills (`photo-182244`): borderless multiline editor, Paste & Paperclip on
+/// bottom-left, solid blue circular Enter/Send button on bottom-right.
+class _HerdrInlineComposer extends StatefulWidget {
+  const _HerdrInlineComposer({this.host, this.sessionId, required this.onSend});
+
+  final HostConnection? host;
+  final String? sessionId;
+  final ValueChanged<String> onSend;
+
+  @override
+  State<_HerdrInlineComposer> createState() => _HerdrInlineComposerState();
+}
+
+class _HerdrInlineComposerState extends State<_HerdrInlineComposer> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
-  bool _recording = false;
   bool _uploading = false;
   String? _status;
 
@@ -787,7 +1260,6 @@ class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
 
   @override
   void dispose() {
-    if (_recording) unawaited(widget.speech?.cancel());
     _controller.dispose();
     _focus.dispose();
     super.dispose();
@@ -808,49 +1280,16 @@ class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
     );
   }
 
-  Future<void> _toggleVoice() async {
-    final speech = widget.speech;
-    if (speech == null) return;
-    if (_recording) {
-      final heard = await speech.stop();
-      if (!mounted) return;
-      setState(() {
-        _recording = false;
-        _status = null;
-      });
-      if (heard.isNotEmpty) {
-        final sep =
-            _controller.text.isNotEmpty && !_controller.text.endsWith(' ')
-            ? ' '
-            : '';
-        _controller.text = '${_controller.text}$sep$heard';
-        _controller.selection = TextSelection.collapsed(
-          offset: _controller.text.length,
-        );
-      }
-      return;
-    }
-    final avail = await speech.init();
-    if (!mounted) return;
-    if (avail case SpeechReady(:final localeId)) {
-      setState(() {
-        _recording = true;
-        _status = context.l10n.transcribing;
-      });
-      await speech.start(
-        localeId: localeId,
-        maxDuration: const Duration(minutes: 2),
-      );
-    }
-  }
-
   Future<void> _attachPhoto() async {
     final host = widget.host;
     final sessionId = widget.sessionId;
     if (host == null || sessionId == null || _uploading) return;
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null || !mounted) return;
-    setState(() => _uploading = true);
+    setState(() {
+      _uploading = true;
+      _status = null;
+    });
     try {
       final file = File(picked.path);
       final size = await file.length();
@@ -873,93 +1312,97 @@ class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
     }
   }
 
+  void _submit() {
+    final text = _controller.text;
+    _controller.clear();
+    widget.onSend(text);
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final l10n = context.l10n;
     final blue = _herdrBlue(context);
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final canAttach = widget.host != null && widget.sessionId != null;
 
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
+      key: const Key('terminal-inline-composer'),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
       child: Container(
         decoration: BoxDecoration(
-          color: colors.surface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          color: dark
+              ? colors.surface.withValues(alpha: 0.98)
+              : Colors.white.withValues(alpha: 0.98),
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+            color: dark ? colors.border : Colors.black.withValues(alpha: 0.08),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: dark ? 0.35 : 0.08),
+              blurRadius: 16,
+              offset: const Offset(0, 4),
+            ),
+          ],
         ),
-        padding: EdgeInsets.fromLTRB(
-          16,
-          10,
-          16,
-          14 + MediaQuery.paddingOf(context).bottom,
-        ),
+        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Center(
-              child: Container(
-                width: 36,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 10),
-                decoration: BoxDecoration(
-                  color: colors.border,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
             TextField(
               key: const Key('terminal-compose'),
               controller: _controller,
               focusNode: _focus,
-              minLines: 2,
-              maxLines: 6,
+              minLines: 1,
+              maxLines: 5,
               keyboardType: TextInputType.multiline,
               textInputAction: TextInputAction.newline,
-              style: context.typo.sansBody.copyWith(fontSize: BayaType.body),
+              style: context.typo.sansBody.copyWith(
+                fontSize: 15.5,
+                color: colors.text,
+              ),
               decoration: InputDecoration(
                 hintText: l10n.terminalComposeHint,
-                filled: true,
-                fillColor: colors.inputFill,
-                contentPadding: const EdgeInsets.all(14),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  borderSide: BorderSide.none,
+                hintStyle: context.typo.sansBody.copyWith(
+                  fontSize: 15.5,
+                  color: colors.muted,
                 ),
+                border: InputBorder.none,
+                isDense: true,
+                contentPadding: const EdgeInsets.fromLTRB(2, 4, 4, 8),
               ),
             ),
             if (_status != null)
               Padding(
-                padding: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.only(bottom: 6),
                 child: Text(
                   _status!,
                   style: context.typo.sansBody.copyWith(
                     fontSize: BayaType.caption,
-                    color: _recording ? blue : colors.muted2,
+                    color: colors.muted2,
                   ),
                 ),
               ),
-            const SizedBox(height: 10),
             Row(
               children: [
-                TextButton.icon(
+                IconButton(
+                  key: const Key('terminal-compose-paste'),
+                  tooltip: l10n.paste,
+                  visualDensity: VisualDensity.compact,
                   onPressed: _paste,
-                  icon: const Icon(LucideIcons.clipboardPaste, size: 16),
-                  label: Text(l10n.paste),
-                ),
-                if (widget.speech != null)
-                  IconButton(
-                    tooltip: l10n.voiceInput,
-                    onPressed: _toggleVoice,
-                    icon: Icon(
-                      _recording ? LucideIcons.square : LucideIcons.mic,
-                      size: 19,
-                      color: _recording ? colors.error : colors.text,
-                    ),
+                  icon: Icon(
+                    LucideIcons.clipboardPaste,
+                    size: 20,
+                    color: colors.muted2,
                   ),
-                if (widget.host != null && widget.sessionId != null)
+                ),
+                if (canAttach)
                   IconButton(
+                    key: const Key('terminal-compose-attach'),
                     tooltip: l10n.attachPhoto,
+                    visualDensity: VisualDensity.compact,
                     onPressed: _uploading ? null : _attachPhoto,
                     icon: _uploading
                         ? const SizedBox(
@@ -967,19 +1410,30 @@ class _HerdrComposeSheetState extends State<_HerdrComposeSheet> {
                             height: 16,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : Icon(LucideIcons.image, size: 19, color: colors.text),
+                        : Icon(
+                            LucideIcons.paperclip,
+                            size: 19,
+                            color: colors.muted2,
+                          ),
                   ),
                 const Spacer(),
-                FilledButton.icon(
+                Material(
                   key: const Key('terminal-send'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: blue,
-                    foregroundColor: Colors.white,
-                    shape: const StadiumBorder(),
+                  color: blue,
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: _submit,
+                    child: const SizedBox(
+                      width: 42,
+                      height: 42,
+                      child: Icon(
+                        LucideIcons.cornerDownLeft,
+                        size: 19,
+                        color: Colors.white,
+                      ),
+                    ),
                   ),
-                  onPressed: () => Navigator.of(context).pop(_controller.text),
-                  icon: const Icon(LucideIcons.cornerDownLeft, size: 16),
-                  label: Text(l10n.sendMessage),
                 ),
               ],
             ),

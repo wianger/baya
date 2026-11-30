@@ -46,6 +46,9 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
   late List<HerdrTerminal> _terminals = [...widget.terminals];
   late String _selected = widget.activeAddress;
   final Map<String, GhosttyController> _previews = {};
+  final TextEditingController _searchController = TextEditingController();
+  bool _searching = false;
+  String _query = '';
 
   @override
   void initState() {
@@ -55,10 +58,24 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
 
   @override
   void dispose() {
+    _searchController.dispose();
     for (final ctrl in _previews.values) {
       ctrl.dispose();
     }
     super.dispose();
+  }
+
+  List<HerdrTerminal> get _filteredTerminals {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return _terminals;
+    return [
+      for (final t in _terminals)
+        if (t.label.toLowerCase().contains(q) ||
+            (t.program ?? '').toLowerCase().contains(q) ||
+            t.folder.toLowerCase().contains(q) ||
+            t.address.toLowerCase().contains(q))
+          t,
+    ];
   }
 
   void _loadPreview(String address) {
@@ -106,11 +123,16 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final blue = _herdrBlue(context);
     final l10n = context.l10n;
-    final selectedTerminal = _terminals.firstWhere(
-      (t) => t.address == _selected,
-      orElse: () => _terminals.first,
-    );
-    final previewController = selectedTerminal.address == widget.activeAddress
+    final visible = _filteredTerminals;
+    final selectedTerminal = visible.isEmpty
+        ? null
+        : visible.firstWhere(
+            (t) => t.address == _selected,
+            orElse: () => visible.first,
+          );
+    final previewController =
+        selectedTerminal == null ||
+            selectedTerminal.address == widget.activeAddress
         ? widget.activeController
         : (_previews[selectedTerminal.address] ?? widget.activeController);
 
@@ -175,6 +197,19 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
                     ),
                   ),
                   roundIconButton(
+                    key: const Key('space-search-toggle'),
+                    icon: _searching ? LucideIcons.x : LucideIcons.search,
+                    tooltip: l10n.searchTerminalsHint,
+                    onTap: () => setState(() {
+                      _searching = !_searching;
+                      if (!_searching) {
+                        _searchController.clear();
+                        _query = '';
+                      }
+                    }),
+                  ),
+                  const SizedBox(width: 8),
+                  roundIconButton(
                     key: const Key('space-more'),
                     icon: LucideIcons.ellipsis,
                     tooltip: l10n.newTerminalHere,
@@ -184,6 +219,40 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
                 ],
               ),
             ),
+            if (_searching)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+                child: TextField(
+                  key: const Key('space-search'),
+                  controller: _searchController,
+                  autofocus: true,
+                  onChanged: (value) => setState(() => _query = value),
+                  style: context.typo.sansBody.copyWith(fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: l10n.searchTerminalsHint,
+                    prefixIcon: Icon(
+                      LucideIcons.search,
+                      size: 16,
+                      color: colors.muted,
+                    ),
+                    filled: true,
+                    fillColor: dark ? colors.surface : Colors.white,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20),
+                      borderSide: BorderSide(color: colors.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20),
+                      borderSide: BorderSide(color: colors.border),
+                    ),
+                  ),
+                ),
+              ),
             // Numbered tab pill strip: 1  [2 v]  3  4  +
             SizedBox(
               height: 44,
@@ -195,17 +264,18 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
                   vertical: 4,
                 ),
                 children: [
-                  for (var i = 0; i < _terminals.length; i++)
+                  for (var i = 0; i < visible.length; i++)
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: _NumberedTabPill(
-                        key: ValueKey('terminal-tab-${_terminals[i].address}'),
+                        key: ValueKey('terminal-tab-${visible[i].address}'),
                         index: i + 1,
-                        selected: _terminals[i].address == _selected,
+                        selected:
+                            visible[i].address == selectedTerminal?.address,
                         onTap: () {
                           unawaited(HapticFeedback.selectionClick());
-                          final tapped = _terminals[i];
-                          if (tapped.address == _selected) {
+                          final tapped = visible[i];
+                          if (tapped.address == selectedTerminal?.address) {
                             Navigator.of(context).pop(_SpaceSelect(tapped));
                           } else {
                             setState(() => _selected = tapped.address);
@@ -243,16 +313,18 @@ class _TerminalSpacePageState extends State<TerminalSpacePage> {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
                 children: [
-                  _TerminalPreviewCard(
-                    terminal: selectedTerminal,
-                    controller: previewController,
-                    selected: true,
-                    onOpen: () =>
-                        Navigator.of(context)
-                            .pop(_SpaceSelect(selectedTerminal)),
-                    onClose: () => unawaited(_close(selectedTerminal)),
-                  ),
-                  const SizedBox(height: 16),
+                  if (selectedTerminal != null) ...[
+                    _TerminalPreviewCard(
+                      terminal: selectedTerminal,
+                      controller: previewController,
+                      selected: true,
+                      onOpen: () =>
+                          Navigator.of(context)
+                              .pop(_SpaceSelect(selectedTerminal)),
+                      onClose: () => unawaited(_close(selectedTerminal)),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
                   _DashedTerminalCard(
                     label: l10n.newTerminalCard,
                     onTap: () =>

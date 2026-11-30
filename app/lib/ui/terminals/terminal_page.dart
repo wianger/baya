@@ -18,13 +18,14 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:app/data/hosts/host_connection.dart';
+import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/terminals/herdr_terminals.dart';
 import 'package:app/data/transfer/file_transfer.dart';
-import 'package:app/data/voice/speech_service.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
+import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/terminals/ghostty_view.dart';
 import 'package:app/ui/terminals/keyboard_follow.dart';
 import 'package:app/ui/terminals/wheel_driver.dart';
@@ -136,6 +137,9 @@ class _TerminalPageState extends State<TerminalPage>
   // One-shot modifiers from the floating key pill, for the next key typed.
   bool _ctrl = false;
   bool _alt = false;
+  bool _dpadOpen = false;
+  bool _composeOpen = false;
+  List<String>? _localKeyOrder;
 
   @override
   void initState() {
@@ -145,10 +149,40 @@ class _TerminalPageState extends State<TerminalPage>
     _ghostty.addListener(_onTerminalChanged);
     _changes = widget.repository.changes.listen((_) => _refresh());
     unawaited(_refresh());
+    unawaited(_loadDesktopTheme());
     if (_fixed) {
       final cell = terminalCellSize(_fontSize);
       _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
       unawaited(_attach(_size.$1, _size.$2));
+    }
+  }
+
+  Future<void> _loadDesktopTheme() async {
+    final host = widget.host;
+    if (host == null) return;
+    try {
+      final result = await host.call(
+        '_baya/terminal_theme',
+        const <String, Object?>{},
+      );
+      if (!mounted) return;
+      if (result['found'] == true && result['theme'] is Map) {
+        final raw = Map<String, dynamic>.from(result['theme'] as Map);
+        final override = TerminalThemeOverride.fromJson(raw);
+        if (override != null) {
+          _ghostty.setThemeOverride(override);
+        }
+      }
+    } catch (_) {
+      // Older host or no desktop Ghostty theme config — fall back to app theme.
+    }
+  }
+
+  Preferences? _maybePrefs(BuildContext context, {bool watch = false}) {
+    try {
+      return watch ? context.watch<Preferences>() : context.read<Preferences>();
+    } catch (_) {
+      return null;
     }
   }
 
@@ -476,6 +510,12 @@ class _TerminalPageState extends State<TerminalPage>
   void _toggleKeyboard() {
     if (_ended != null) return;
     unawaited(HapticFeedback.selectionClick());
+    if (_dpadOpen || _composeOpen) {
+      setState(() {
+        _dpadOpen = false;
+        _composeOpen = false;
+      });
+    }
     if (_keysFocus.hasFocus && MediaQuery.viewInsetsOf(context).bottom > 0) {
       _keysFocus.unfocus();
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
@@ -485,29 +525,31 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Opens the Herdr-style Compose modal sheet (multiline text + paste + voice
-  /// dictation + photo upload).
-  Future<void> _openCompose() async {
+  /// Toggles the floating inverted-T directional pad popover (`photo-182250`).
+  void _toggleDpad() {
     if (_ended != null) return;
     unawaited(HapticFeedback.selectionClick());
-    SpeechService? speech;
-    try {
-      speech = context.read<SpeechService?>();
-    } catch (_) {
-      speech = null;
-    }
-    final text = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _HerdrComposeSheet(
-        speech: speech,
-        host: widget.host,
-        sessionId: widget.sessionId,
-      ),
-    );
-    if (!mounted || text == null) return;
-    _sendComposed(text);
+    setState(() {
+      _dpadOpen = !_dpadOpen;
+      if (_dpadOpen) {
+        _composeOpen = false;
+        _keysFocus.unfocus();
+      }
+    });
+  }
+
+  /// Toggles the Herdr inline Compose card directly above the floating pills
+  /// (`photo-182244`).
+  void _toggleCompose() {
+    if (_ended != null) return;
+    unawaited(HapticFeedback.selectionClick());
+    setState(() {
+      _composeOpen = !_composeOpen;
+      if (_composeOpen) {
+        _dpadOpen = false;
+        _keysFocus.unfocus();
+      }
+    });
   }
 
   /// Opens the Herdr-style Space / Panes Overview screen (`photo-173041.jpg`).
@@ -574,6 +616,10 @@ class _TerminalPageState extends State<TerminalPage>
             Navigator.of(sheetContext).pop();
             _toggleFind();
           },
+          onCustomizeKeyBar: () {
+            Navigator.of(sheetContext).pop();
+            unawaited(_openCustomizeKeyBar());
+          },
           onHistory: () {
             Navigator.of(sheetContext).pop();
             unawaited(_openHistory());
@@ -589,6 +635,25 @@ class _TerminalPageState extends State<TerminalPage>
         ),
       ),
     );
+  }
+
+  Future<void> _openCustomizeKeyBar() async {
+    final prefs = _maybePrefs(context);
+    final initial =
+        _localKeyOrder ??
+        prefs?.terminalKeyBarOrder ??
+        Preferences.defaultTerminalKeyBarOrder;
+    final next = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _KeyBarCustomizeSheet(initialOrder: initial),
+    );
+    if (!mounted || next == null) return;
+    setState(() => _localKeyOrder = next);
+    if (prefs != null) {
+      unawaited(prefs.setTerminalKeyBarOrder(next));
+    }
   }
 
   /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`.
@@ -859,6 +924,8 @@ class _TerminalPageState extends State<TerminalPage>
               title: info.label,
               subtitle: _headerSubtitle,
               paneCount: paneCount,
+              status: info.status?.state,
+              online: widget.online?.value ?? true,
               onBack: () => Navigator.of(context).maybePop(),
               onOpenSpaces: _openSpaceOverview,
               onOpenMenu: _openMenu,
@@ -994,6 +1061,22 @@ class _TerminalPageState extends State<TerminalPage>
                       ),
                     ),
                   ),
+                  // Floating inverted-T directional pad popover above ✥.
+                  if (live && _dpadOpen) ...[
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onTap: () => setState(() => _dpadOpen = false),
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 4,
+                      child: Center(child: _HerdrArrowPopover(onArrow: _key)),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1005,9 +1088,24 @@ class _TerminalPageState extends State<TerminalPage>
                     ? _Answers(status: info.status!, onAnswer: _send)
                     : const SizedBox(width: double.infinity),
               ),
+              if (_composeOpen)
+                _HerdrInlineComposer(
+                  host: widget.host,
+                  sessionId: widget.sessionId,
+                  onSend: (text) {
+                    _sendComposed(text);
+                    if (mounted) setState(() => _composeOpen = false);
+                  },
+                ),
               _HerdrFloatingDock(
+                keyOrder:
+                    _localKeyOrder ??
+                    _maybePrefs(context, watch: true)?.terminalKeyBarOrder ??
+                    Preferences.defaultTerminalKeyBarOrder,
                 ctrl: _ctrl,
                 alt: _alt,
+                dpadOpen: _dpadOpen,
+                composeOpen: _composeOpen,
                 keyboardActive: _keyboardFocused,
                 onCtrl: () {
                   unawaited(HapticFeedback.selectionClick());
@@ -1021,12 +1119,13 @@ class _TerminalPageState extends State<TerminalPage>
                 },
                 onKey: _key,
                 onShiftTab: () => _key(_Key.tab, shift: true),
+                onToggleDpad: _toggleDpad,
                 onText: _send,
                 onZoomOut: () => _setFontSize(_fontSize - 1),
                 onZoomIn: () => _setFontSize(_fontSize + 1),
                 onEnter: () => _key(_Key.enter),
                 onToggleKeyboard: _toggleKeyboard,
-                onOpenCompose: _openCompose,
+                onOpenCompose: _toggleCompose,
               ),
             ],
           ],

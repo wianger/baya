@@ -312,9 +312,18 @@ class HunkLines extends StatelessWidget {
           DiffKind.removed => (colors.error.withValues(alpha: .13), '−'),
           DiffKind.context => (Colors.transparent, ' '),
         };
-        final span = hunkTokens != null && i < hunkTokens.length
+        final baseSpan = hunkTokens != null && i < hunkTokens.length
             ? CodeHighlighter.spans(hunkTokens[i], style, brightness)
             : TextSpan(text: line.text, style: style);
+        final span = line.spans != null && line.spans!.isNotEmpty
+            ? _applyWordSpans(
+                baseSpan,
+                line.spans!,
+                line.kind == DiffKind.added
+                    ? colors.success.withValues(alpha: .32)
+                    : colors.error.withValues(alpha: .32),
+              )
+            : baseSpan;
         rows.add(
           ColoredBox(
             color: tint,
@@ -366,6 +375,66 @@ class HunkLines extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Overlays intra-line diff highlight backgrounds onto an existing syntax-
+/// highlighted [TextSpan] without losing token foreground colors.
+TextSpan _applyWordSpans(
+  TextSpan root,
+  List<(int, int)> ranges,
+  Color highlight,
+) {
+  final pieces = <(String, TextStyle?)>[];
+  void collect(InlineSpan span, TextStyle? inherited) {
+    if (span is! TextSpan) return;
+    final merged = inherited == null ? span.style : inherited.merge(span.style);
+    if (span.text != null && span.text!.isNotEmpty) {
+      pieces.add((span.text!, merged));
+    }
+    if (span.children != null) {
+      for (final child in span.children!) {
+        collect(child, merged);
+      }
+    }
+  }
+
+  collect(root, null);
+  final out = <TextSpan>[];
+  var offset = 0;
+  for (final (text, pieceStyle) in pieces) {
+    final pieceEnd = offset + text.length;
+    var cursor = offset;
+    for (final (start, end) in ranges) {
+      if (end <= cursor) continue;
+      if (start >= pieceEnd) break;
+      final s = start < cursor ? cursor : start;
+      final e = end > pieceEnd ? pieceEnd : end;
+      if (s > cursor) {
+        out.add(
+          TextSpan(
+            text: text.substring(cursor - offset, s - offset),
+            style: pieceStyle,
+          ),
+        );
+      }
+      out.add(
+        TextSpan(
+          text: text.substring(s - offset, e - offset),
+          style: (pieceStyle ?? const TextStyle()).copyWith(
+            backgroundColor: highlight,
+          ),
+        ),
+      );
+      cursor = e;
+    }
+    if (cursor < pieceEnd) {
+      out.add(
+        TextSpan(text: text.substring(cursor - offset), style: pieceStyle),
+      );
+    }
+    offset = pieceEnd;
+  }
+  return TextSpan(style: root.style, children: out);
 }
 
 /// Selectable code in colour. Long code shows plain for the moment it takes a

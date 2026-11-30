@@ -301,6 +301,21 @@ class SessionController extends ChangeNotifier {
         'body': body,
       }, const Duration(minutes: 2));
 
+  Future<Map<String, dynamic>> gitWorktrees() =>
+      host.call('_baya/worktree_list', {'sessionId': sessionId});
+
+  Future<Map<String, dynamic>> createWorktree(String name) => host.call(
+    '_baya/worktree_create',
+    {'sessionId': sessionId, 'name': name},
+    const Duration(minutes: 1),
+  );
+
+  Future<Map<String, dynamic>> removeWorktree(String path) => host.call(
+    '_baya/worktree_remove',
+    {'sessionId': sessionId, 'path': path},
+    const Duration(minutes: 1),
+  );
+
   /// Reload after an error.
   Future<void> retry() => _load();
 

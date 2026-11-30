@@ -533,5 +533,21 @@
   "spacesOverview": "全部终端",
   "composeReply": "编写输入",
   "attachPhoto": "图片",
-  "voiceInput": "语音"
+  "voiceInput": "语音",
+  "customizeKeyBar": "自定义按键栏",
+  "searchTerminalsHint": "搜索终端…",
+  "muteAudio": "静音",
+  "unmuteAudio": "取消静音",
+  "clipboardSync": "剪贴板同步",
+  "sendClipboardToPc": "将手机剪贴板发送到电脑",
+  "copyClipboardFromPc": "获取电脑剪贴板到手机",
+  "clipboardSentToPc": "已发送到电脑剪贴板",
+  "clipboardCopiedFromPc": "已复制电脑剪贴板",
+  "poorConnectionDowngrade": "网络较弱 · 切换 720p 流畅模式",
+  "worktrees": "工作树",
+  "worktreeCurrent": "当前",
+  "worktreeManaged": "Baya 管理",
+  "newWorktreeHint": "新工作树名称…",
+  "createWorktree": "创建",
+  "noWorktrees": "未找到工作树"
 }

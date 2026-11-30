@@ -59,8 +59,37 @@ class Preferences extends ChangeNotifier {
   static const _kThemeModeKey = 'prefs.theme_mode';
   static const _kFontScaleKey = 'prefs.font_scale';
   static const _kTerminalFontKey = 'prefs.terminal_font_size';
+  static const _kTerminalKeyBarOrderKey = 'prefs.terminal_keybar_order';
   static const _kLanguageKey = 'prefs.language';
   static const _kRunsKey = 'prefs.parallel_runs';
+
+  /// Default ordered keys shown on Page 1 of the Herdr-style floating key bar.
+  static const List<String> defaultTerminalKeyBarOrder = [
+    'esc',
+    'ctrl',
+    'alt',
+    'tab',
+    'shift_tab',
+    'dpad',
+  ];
+
+  /// Full catalog of customizable key IDs users can arrange onto Page 1.
+  static const List<String> allTerminalKeyBarIds = [
+    'esc',
+    'ctrl',
+    'alt',
+    'tab',
+    'shift_tab',
+    'dpad',
+    'ctrl_c',
+    'ctrl_d',
+    'zoom_out',
+    'zoom_in',
+    'slash',
+    'dash',
+    'pipe',
+    'tilde',
+  ];
 
   /// True → chat hides `ToolEvent` rows (only user/assistant text remain).
   bool get hideToolCalls => _hideToolCalls;
@@ -94,6 +123,13 @@ class Preferences extends ChangeNotifier {
   /// The terminal's text size, as the last pinch left it.
   double get terminalFontSize => _terminalFontSize;
   double _terminalFontSize = 13;
+
+  /// Ordered key IDs rendered on Page 1 of the terminal floating key bar.
+  List<String> get terminalKeyBarOrder =>
+      List.unmodifiable(_terminalKeyBarOrder);
+  List<String> _terminalKeyBarOrder = List<String>.of(
+    defaultTerminalKeyBarOrder,
+  );
 
   /// Hydrate from secure storage. Safe to call multiple times.
   Future<void> load() async {
@@ -164,6 +200,25 @@ class Preferences extends ChangeNotifier {
     );
     if (terminalFont != null && terminalFont >= 6 && terminalFont <= 28) {
       _terminalFontSize = terminalFont;
+    }
+
+    final keyBarRaw = await _store.read(_kTerminalKeyBarOrderKey);
+    if (keyBarRaw != null) {
+      try {
+        final decoded = jsonDecode(keyBarRaw);
+        if (decoded is List) {
+          final parsed = _normalizeKeyBarOrder([
+            for (final item in decoded)
+              if (item is String) item,
+          ]);
+          if (!listEquals(parsed, _terminalKeyBarOrder)) {
+            _terminalKeyBarOrder = parsed;
+            changed = true;
+          }
+        }
+      } on FormatException {
+        // Keep default order.
+      }
     }
 
     final scale = AppFontScale.fromName(await _store.read(_kFontScaleKey));
@@ -604,6 +659,25 @@ class Preferences extends ChangeNotifier {
     if (value == _terminalFontSize) return;
     _terminalFontSize = value;
     await _store.write(_kTerminalFontKey, value.toStringAsFixed(1));
+  }
+
+  Future<void> setTerminalKeyBarOrder(List<String> order) async {
+    final normalized = _normalizeKeyBarOrder(order);
+    if (listEquals(normalized, _terminalKeyBarOrder)) return;
+    _terminalKeyBarOrder = normalized;
+    await _store.write(_kTerminalKeyBarOrderKey, jsonEncode(normalized));
+    notifyListeners();
+  }
+
+  static List<String> _normalizeKeyBarOrder(List<String> raw) {
+    final valid = allTerminalKeyBarIds.toSet();
+    final out = <String>[];
+    for (final id in raw) {
+      if (valid.contains(id) && !out.contains(id)) {
+        out.add(id);
+      }
+    }
+    return out.isEmpty ? List<String>.of(defaultTerminalKeyBarOrder) : out;
   }
 
   static ThemeMode _themeModeFromString(String? raw) {

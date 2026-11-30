@@ -70,6 +70,87 @@ vt.RgbColor _toVtRgb(Color color) => vt.RgbColor(
   (color.b * 255).round().clamp(0, 255),
 );
 
+/// Desktop terminal color overrides (for example synced from Ghostty's
+/// `~/.config/ghostty/config` via `_baya/terminal_theme`).
+@immutable
+class TerminalThemeOverride {
+  const TerminalThemeOverride({
+    this.foreground,
+    this.background,
+    this.cursor,
+    this.palette = const {},
+  });
+
+  final Color? foreground;
+  final Color? background;
+  final Color? cursor;
+  final Map<int, Color> palette;
+
+  bool get isEmpty =>
+      foreground == null &&
+      background == null &&
+      cursor == null &&
+      palette.isEmpty;
+
+  static Color? _parseHex(Object? raw) {
+    if (raw is! String) return null;
+    final clean = raw.trim().replaceFirst('#', '');
+    if (clean.length != 6) return null;
+    final value = int.tryParse(clean, radix: 16);
+    if (value == null) return null;
+    return Color(0xFF000000 | value);
+  }
+
+  static TerminalThemeOverride? fromJson(Map<String, dynamic> json) {
+    final fg = _parseHex(json['foreground']);
+    final bg = _parseHex(json['background']);
+    final cur = _parseHex(json['cursor']);
+    final palette = <int, Color>{};
+    final rawPalette = json['palette'];
+    if (rawPalette is Map) {
+      for (final entry in rawPalette.entries) {
+        final idx = int.tryParse('${entry.key}');
+        final color = _parseHex(entry.value);
+        if (idx != null && idx >= 0 && idx < 256 && color != null) {
+          palette[idx] = color;
+        }
+      }
+    }
+    final parsed = TerminalThemeOverride(
+      foreground: fg,
+      background: bg,
+      cursor: cur,
+      palette: Map.unmodifiable(palette),
+    );
+    return parsed.isEmpty ? null : parsed;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    foreground?.toARGB32(),
+    background?.toARGB32(),
+    cursor?.toARGB32(),
+    Object.hashAll(
+      palette.entries.map((e) => Object.hash(e.key, e.value.toARGB32())),
+    ),
+  );
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! TerminalThemeOverride) return false;
+    if (foreground != other.foreground ||
+        background != other.background ||
+        cursor != other.cursor ||
+        palette.length != other.palette.length) {
+      return false;
+    }
+    for (final entry in palette.entries) {
+      if (other.palette[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+}
+
 /// Measured monospace cell size for [fontSize].
 ({double width, double height}) terminalCellSize(double fontSize) {
   final metrics = _CellMetrics.of(fontSize);
@@ -87,6 +168,7 @@ class GhosttyController extends ChangeNotifier {
     this.onClipboardCopy,
   }) {
     terminal.scrollbackMaxLines = scrollback;
+    terminal.kittyImageStorageLimit = 32 * 1024 * 1024;
     terminal.onWritePty = (data) =>
         onOutput(utf8.decode(data, allowMalformed: true));
     terminal.onColorScheme = () =>
@@ -107,8 +189,22 @@ class GhosttyController extends ChangeNotifier {
   Timer? _syncWatchdog;
   bool _isDark = true;
   int _themeKey = 0;
+  TerminalThemeOverride? _themeOverride;
   String _searchQuery = '';
   int _cacheEpoch = 0;
+  final Map<int, ({int generation, ui.Image image})> _kittyImages = {};
+  final Set<int> _kittyDecoding = {};
+  List<vt.KittyPlacement> _kittyPlacements = const [];
+
+  TerminalThemeOverride? get themeOverride => _themeOverride;
+
+  void setThemeOverride(TerminalThemeOverride? override) {
+    if (_themeOverride == override) return;
+    _themeOverride = override;
+    _themeKey = 0;
+    _cacheEpoch++;
+    _repaint();
+  }
 
   int get cols => _cols;
   int get rows => _rows;
@@ -148,24 +244,39 @@ class GhosttyController extends ChangeNotifier {
     required Color cursor,
     required bool dark,
   }) {
+    final effectiveFg = _themeOverride?.foreground ?? foreground;
+    final effectiveBg = _themeOverride?.background ?? background;
+    final effectiveCur = _themeOverride?.cursor ?? cursor;
     final key = Object.hash(
-      foreground.toARGB32(),
-      background.toARGB32(),
-      cursor.toARGB32(),
+      effectiveFg.toARGB32(),
+      effectiveBg.toARGB32(),
+      effectiveCur.toARGB32(),
       dark,
+      _themeOverride,
     );
     if (key == _themeKey) return;
     final brightnessChanged = _themeKey != 0 && _isDark != dark;
     _themeKey = key;
     _isDark = dark;
-    final fg = _toVtRgb(foreground);
-    final bg = _toVtRgb(background);
-    final cur = _toVtRgb(cursor);
+    final fg = _toVtRgb(effectiveFg);
+    final bg = _toVtRgb(effectiveBg);
+    final cur = _toVtRgb(effectiveCur);
+    final palette = List<vt.RgbColor>.of(
+      vt.generateColorPalette(background: bg, foreground: fg),
+    );
+    final overrides = _themeOverride?.palette;
+    if (overrides != null && overrides.isNotEmpty) {
+      for (final entry in overrides.entries) {
+        if (entry.key >= 0 && entry.key < palette.length) {
+          palette[entry.key] = _toVtRgb(entry.value);
+        }
+      }
+    }
     terminal
       ..foreground = fg
       ..background = bg
       ..cursorColor = cur
-      ..palette = vt.generateColorPalette(background: bg, foreground: fg);
+      ..palette = palette;
     _cacheEpoch++;
     if (brightnessChanged &&
         terminal.modeGet(const vt.TerminalMode.colorSchemeReport())) {
@@ -375,9 +486,136 @@ class GhosttyController extends ChangeNotifier {
     _syncWatchdog?.cancel();
     _syncWatchdog = null;
     _renderHeld = false;
+    _clearKittyImages();
     terminal.reset();
     _cacheEpoch++;
     _repaint();
+  }
+
+  void _clearKittyImages() {
+    for (final entry in _kittyImages.values) {
+      entry.image.dispose();
+    }
+    _kittyImages.clear();
+    _kittyDecoding.clear();
+    _kittyPlacements = const [];
+  }
+
+  /// Snapshots visible Kitty graphics placements and asynchronously decodes any
+  /// new/updated raw pixel buffers into cached GPU `ui.Image`s.
+  void _syncKittyImages() {
+    vt.KittyGraphics? kitty;
+    try {
+      kitty = vt.KittyGraphics.of(terminal);
+    } catch (_) {
+      return;
+    }
+    if (kitty == null || kitty.generation == 0) {
+      if (_kittyImages.isNotEmpty || _kittyPlacements.isNotEmpty) {
+        _clearKittyImages();
+      }
+      return;
+    }
+    final placements = kitty.placements();
+    _kittyPlacements = placements;
+    if (placements.isEmpty) {
+      if (_kittyImages.isNotEmpty) _clearKittyImages();
+      return;
+    }
+    final activeIds = <int>{};
+    for (final p in placements) {
+      activeIds.add(p.imageId);
+      if (p.isVirtual || !p.renderInfo.viewportVisible) continue;
+      final img = kitty.image(p.imageId);
+      if (img == null) continue;
+      final width = img.width;
+      final height = img.height;
+      final gen = img.generation;
+      if (width <= 0 || height <= 0) continue;
+      final cached = _kittyImages[p.imageId];
+      if (cached != null && cached.generation == gen) continue;
+      if (!_kittyDecoding.add(p.imageId)) continue;
+      final rgba = _copyImageToRgba(img, width, height);
+      if (rgba == null) {
+        _kittyDecoding.remove(p.imageId);
+        continue;
+      }
+      final imageId = p.imageId;
+      ui.decodeImageFromPixels(rgba, width, height, ui.PixelFormat.rgba8888, (
+        decoded,
+      ) {
+        _kittyDecoding.remove(imageId);
+        if (_disposed) {
+          decoded.dispose();
+          return;
+        }
+        _kittyImages[imageId]?.image.dispose();
+        _kittyImages[imageId] = (generation: gen, image: decoded);
+        _repaint();
+      });
+    }
+    final staleIds = _kittyImages.keys
+        .where((id) => !activeIds.contains(id))
+        .toList();
+    for (final id in staleIds) {
+      _kittyImages.remove(id)?.image.dispose();
+    }
+  }
+
+  static Uint8List? _copyImageToRgba(
+    vt.KittyImage image,
+    int width,
+    int height,
+  ) {
+    final pixels = width * height;
+    if (pixels <= 0 || pixels > 16 * 1024 * 1024) return null;
+    try {
+      switch (image.format) {
+        case vt.KittyImageFormat.rgba:
+          final out = Uint8List(pixels * 4);
+          image.copyPixelDataInto(out);
+          return out;
+        case vt.KittyImageFormat.rgb:
+          final src = Uint8List(pixels * 3);
+          image.copyPixelDataInto(src);
+          final out = Uint8List(pixels * 4);
+          for (var i = 0, j = 0; i < src.length; i += 3, j += 4) {
+            out[j] = src[i];
+            out[j + 1] = src[i + 1];
+            out[j + 2] = src[i + 2];
+            out[j + 3] = 255;
+          }
+          return out;
+        case vt.KittyImageFormat.grayAlpha:
+          final src = Uint8List(pixels * 2);
+          image.copyPixelDataInto(src);
+          final out = Uint8List(pixels * 4);
+          for (var i = 0, j = 0; i < src.length; i += 2, j += 4) {
+            final g = src[i];
+            out[j] = g;
+            out[j + 1] = g;
+            out[j + 2] = g;
+            out[j + 3] = src[i + 1];
+          }
+          return out;
+        case vt.KittyImageFormat.gray:
+          final src = Uint8List(pixels);
+          image.copyPixelDataInto(src);
+          final out = Uint8List(pixels * 4);
+          for (var i = 0, j = 0; i < src.length; i++, j += 4) {
+            final g = src[i];
+            out[j] = g;
+            out[j + 1] = g;
+            out[j + 2] = g;
+            out[j + 3] = 255;
+          }
+          return out;
+        case vt.KittyImageFormat.png:
+          return null;
+      }
+    } catch (_) {
+      return null;
+    }
   }
 
   /// The screen as text, a line per row (what a reader or a test sees).
@@ -466,6 +704,7 @@ class GhosttyController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _syncWatchdog?.cancel();
+    _clearKittyImages();
     _clearRowPictures();
     _keyEvent.dispose();
     _keyEncoder.dispose();
@@ -688,10 +927,13 @@ class _GhosttyPainter extends CustomPainter {
     final defaultBg = termColors.background.toArgb32;
     final palette = termColors.palette;
 
-    // Paint viewport background if OSC 11 changed it from the scaffold bg.
+    // Paint viewport background if OSC 11 or desktop theme changed it from the scaffold bg.
     if (defaultBg != background.toARGB32()) {
       canvas.drawRect(Offset.zero & size, Paint()..color = Color(defaultBg));
     }
+
+    controller._syncKittyImages();
+    _paintKittyLayer(canvas, size, belowText: true);
 
     // A new text size, theme, selection, or search query draws every row again.
     final stale = controller._prepareRowCache(
@@ -720,8 +962,62 @@ class _GhosttyPainter extends CustomPainter {
     controller._trimRowPictures(y);
     canvas.translate(0, -metrics.height * y);
     state.dirty = vt.DirtyState.clean;
+    _paintKittyLayer(canvas, size, belowText: false);
     _paintCursor(canvas, termColors.cursor?.toArgb32 ?? cursor.toARGB32());
     controller.stats.painted(watch.elapsed);
+  }
+
+  void _paintKittyLayer(Canvas canvas, Size size, {required bool belowText}) {
+    final placements = controller._kittyPlacements;
+    if (placements.isEmpty) return;
+    final matching = <vt.KittyPlacement>[
+      for (final p in placements)
+        if (!p.isVirtual &&
+            p.renderInfo.viewportVisible &&
+            (p.z < 0) == belowText &&
+            controller._kittyImages.containsKey(p.imageId))
+          p,
+    ];
+    if (matching.isEmpty) return;
+    matching.sort((a, b) => a.z.compareTo(b.z));
+    final paint = Paint()..filterQuality = FilterQuality.medium;
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    for (final p in matching) {
+      final entry = controller._kittyImages[p.imageId];
+      if (entry == null) continue;
+      final image = entry.image;
+      final info = p.renderInfo;
+      final srcW = info.sourceWidth > 0
+          ? info.sourceWidth.toDouble()
+          : image.width.toDouble();
+      final srcH = info.sourceHeight > 0
+          ? info.sourceHeight.toDouble()
+          : image.height.toDouble();
+      final src = Rect.fromLTWH(
+        info.sourceX.toDouble().clamp(0, image.width.toDouble()),
+        info.sourceY.toDouble().clamp(0, image.height.toDouble()),
+        srcW.clamp(1, image.width.toDouble()),
+        srcH.clamp(1, image.height.toDouble()),
+      );
+      final dstW = info.gridCols > 0
+          ? info.gridCols * metrics.width
+          : info.pixelWidth.toDouble();
+      final dstH = info.gridRows > 0
+          ? info.gridRows * metrics.height
+          : info.pixelHeight.toDouble();
+      if (dstW <= 0 || dstH <= 0) continue;
+      final dst = Rect.fromLTWH(
+        kTerminalHorizontalInset +
+            info.viewportCol * metrics.width +
+            p.xOffset.toDouble(),
+        info.viewportRow * metrics.height + p.yOffset.toDouble(),
+        dstW,
+        dstH,
+      );
+      canvas.drawImageRect(image, src, dst, paint);
+    }
+    canvas.restore();
   }
 
   void _paintCursor(Canvas canvas, int cursorArgb) {

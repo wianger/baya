@@ -4,12 +4,22 @@ library;
 enum DiffKind { context, added, removed }
 
 class DiffLine {
-  const DiffLine(this.kind, this.text, {this.oldNumber, this.newNumber});
+  const DiffLine(
+    this.kind,
+    this.text, {
+    this.oldNumber,
+    this.newNumber,
+    this.spans,
+  });
 
   final DiffKind kind;
   final String text;
   final int? oldNumber;
   final int? newNumber;
+
+  /// Optional intra-line `[start, end)` character spans highlighting the exact
+  /// modified words within paired removed/added lines.
+  final List<(int, int)>? spans;
 }
 
 typedef DiffHunk = List<DiffLine>;

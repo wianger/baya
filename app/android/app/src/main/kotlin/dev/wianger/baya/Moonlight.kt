@@ -14,6 +14,7 @@ import android.util.Base64
 import android.view.Surface
 import android.view.SurfaceHolder
 import com.limelight.binding.audio.AndroidAudioRenderer
+import com.limelight.nvstream.av.audio.AudioRenderer
 import com.limelight.binding.crypto.AndroidCryptoProvider
 import com.limelight.binding.video.CrashListener
 import com.limelight.binding.video.MediaCodecDecoderRenderer
@@ -60,6 +61,7 @@ object Moonlight {
     private var connection: NvConnection? = null
     private var producer: TextureRegistry.SurfaceProducer? = null
     private var decoder: MediaCodecDecoderRenderer? = null
+    private var audioRenderer: MutableAudioRenderer? = null
     private var activePrefs: PreferenceConfiguration? = null
 
     fun attach(activity: Activity, engine: FlutterEngine) {
@@ -213,6 +215,10 @@ object Moonlight {
                 activePrefs?.enablePerfOverlay = call.argument<Boolean>("enabled") == true
                 result.success(null)
             }
+            "setMuted" -> {
+                audioRenderer?.muted = call.argument<Boolean>("muted") == true
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -229,6 +235,7 @@ object Moonlight {
         val appContext = hostActivity.applicationContext
         val address = call.argument<String>("address")!!
         val cert = certificate(call.argument("cert"))
+        val startMuted = call.argument<Boolean>("muted") == true
         val prefs = PreferenceConfiguration().apply {
             width = call.argument<Int>("width") ?: 1920
             height = call.argument<Int>("height") ?: 1080
@@ -306,8 +313,13 @@ object Moonlight {
                         return@post
                     }
                     connection = conn
+                    val audio = MutableAudioRenderer(
+                        AndroidAudioRenderer(activeActivity, false),
+                        startMuted,
+                    )
+                    audioRenderer = audio
                     result.success(mapOf("texture" to texture.id()))
-                    conn.start(AndroidAudioRenderer(activeActivity, false), decoder, listener)
+                    conn.start(audio, decoder, listener)
                 }
             } catch (error: Exception) {
                 main.post {
@@ -324,9 +336,37 @@ object Moonlight {
         connection?.stop()
         connection = null
         decoder = null
+        audioRenderer = null
         activePrefs = null
         producer?.release()
         producer = null
+    }
+
+    /** Wraps [AndroidAudioRenderer] so the user can mute/unmute stream audio live. */
+    private class MutableAudioRenderer(
+        private val delegate: AndroidAudioRenderer,
+        initialMuted: Boolean,
+    ) : AudioRenderer {
+        @Volatile
+        var muted: Boolean = initialMuted
+
+        override fun setup(
+            audioConfiguration: MoonBridge.AudioConfiguration,
+            sampleRate: Int,
+            samplesPerFrame: Int,
+        ): Int = delegate.setup(audioConfiguration, sampleRate, samplesPerFrame)
+
+        override fun start() = delegate.start()
+
+        override fun playDecodedAudio(audioData: ShortArray) {
+            if (!muted) {
+                delegate.playDecodedAudio(audioData)
+            }
+        }
+
+        override fun stop() = delegate.stop()
+
+        override fun cleanup() = delegate.cleanup()
     }
 
     private class Listener : NvConnectionListener {

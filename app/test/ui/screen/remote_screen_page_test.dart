@@ -112,6 +112,28 @@ void main() {
       findsOneWidget,
     );
 
+    // Mute audio toggle forwards setMuted to native Moonlight bridge.
+    await tester.tap(find.byKey(const Key('remote-screen-mute')));
+    await tester.pump();
+    expect(bridge.calls.where((c) => c.$1 == 'setMuted').last.$2, {
+      'muted': true,
+    });
+
+    // Poor connection shows one-tap 720p fast downgrade banner.
+    bridge.feed.add({'event': 'status', 'poor': true});
+    await tester.pump();
+    expect(
+      find.byKey(const Key('remote-screen-fast-downgrade')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('remote-screen-fast-downgrade')));
+    await tester.pump();
+    await tester.runAsync(() => settle(60));
+    final latestStart = bridge.calls.where((c) => c.$1 == 'start').last.$2!;
+    expect(latestStart['width'], 1280);
+    expect(latestStart['height'], 720);
+    expect(latestStart['muted'], true);
+
     await tester.pumpWidget(const SizedBox.shrink());
     hosts.dispose();
   });

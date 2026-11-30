@@ -215,4 +215,44 @@ void main() {
       screen.dispose();
     },
   );
+
+  test('mutes audio live and syncs clipboard with the computer', () async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final computer = FakeHost();
+    String? pcClipboard = 'copied on pc';
+    computer.handlers['_baya/screen_info'] = (_) => {
+      'ready': true,
+      'address': '100.64.0.1',
+    };
+    computer.handlers['_baya/screen_pair'] = (_) => {};
+    computer.handlers['_baya/clipboard_get'] = (_) => {
+      'text': pcClipboard ?? '',
+    };
+    computer.handlers['_baya/clipboard_set'] = (params) {
+      pcClipboard = params['text'] as String?;
+      return {'ok': true};
+    };
+    final hosts = testHosts(MemoryStorage([testPeer()]), computer);
+    await hosts.start();
+    await settle(40);
+    addTearDown(hosts.dispose);
+
+    final bridge = _Bridge();
+    final screen = RemoteScreenSession(hosts.all.single, bridge: bridge);
+    await screen.start(muted: true);
+    expect(screen.muted, true);
+    expect(bridge.sent('start').single['muted'], true);
+
+    bridge.feed.add({'event': 'started'});
+    await settle();
+    screen.setMuted(false);
+    await settle();
+    expect(screen.muted, false);
+    expect(bridge.sent('setMuted').last, {'muted': false});
+
+    expect(await screen.pullClipboard(), 'copied on pc');
+    expect(await screen.pushClipboard('from phone'), true);
+    expect(pcClipboard, 'from phone');
+    screen.dispose();
+  });
 }

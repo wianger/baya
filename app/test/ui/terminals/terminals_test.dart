@@ -348,9 +348,11 @@ void main() {
     // Opens to read: no keyboard until asked.
     expect(tester.testTextInput.isVisible, isFalse);
 
-    // Open Herdr Compose modal sheet from the right floating pill.
+    // Open Herdr inline Compose card right above the floating pills.
     await tester.tap(find.byKey(const Key('terminal-compose-open')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('terminal-inline-composer')), findsOneWidget);
+    expect(find.byKey(const Key('terminal-send-enter')), findsNothing);
     await tester.enterText(
       find.byKey(const Key('terminal-compose')),
       'git status',
@@ -358,6 +360,17 @@ void main() {
     await tester.tap(find.byKey(const Key('terminal-send')));
     await tester.pumpAndSettle();
     expect(link.typed, ['git status', '\r']);
+    expect(find.byKey(const Key('terminal-inline-composer')), findsNothing);
+    expect(find.byKey(const Key('terminal-send-enter')), findsOneWidget);
+
+    // Tapping ✥ opens the floating inverted-T directional pad popover.
+    await tester.tap(find.byKey(const Key('terminal-dpad')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('terminal-dpad-popover')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('terminal-dpad-up')));
+    await tester.tap(find.byKey(const Key('terminal-dpad-right')));
+    await tester.pumpAndSettle();
+    expect(link.typed.sublist(link.typed.length - 2), ['\x1b[A', '\x1b[C']);
   });
 
   testWidgets('a waiting agent is answered with a tap', (tester) async {
@@ -551,7 +564,70 @@ void main() {
 
     ctrl.searchQuery = 'ghostty';
     expect(ctrl.countVisibleMatches(), 1);
+
+    final parsedTheme = TerminalThemeOverride.fromJson({
+      'foreground': '#CDD6F4',
+      'background': '#1E1E2E',
+      'cursor': '#F5E0DC',
+      'palette': {'1': '#F38BA8'},
+    });
+    expect(parsedTheme, isNotNull);
+    expect(parsedTheme!.background, const Color(0xFF1E1E2E));
+    expect(parsedTheme.palette[1], const Color(0xFFF38BA8));
+    ctrl.setThemeOverride(parsedTheme);
+    ctrl.applyTheme(
+      foreground: const Color(0xFFE6EDF3),
+      background: const Color(0xFF0D1117),
+      cursor: const Color(0xFF58A6FF),
+      dark: true,
+    );
+    expect(ctrl.themeOverride, parsedTheme);
   });
+
+  testWidgets(
+    'Space Overview filters terminals by search query and customizes key bar',
+    (tester) async {
+      final link = _Link()
+        ..terminals = [
+          {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
+          {..._t('t2', status: 'idle', program: 'nvim'), 'cwd': '/w'},
+        ];
+      for (final t in link.terminals) {
+        (t['foreground'] as Map)['cwd'] = t['cwd'];
+      }
+      await tester.pumpWidget(
+        _app(
+          TerminalPage(
+            repository: TerminalsRepository(link),
+            terminal: HerdrTerminal.fromJson(link.terminals[0]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Space Overview and search for "nvim" -> only t2 stays visible.
+      await tester.tap(find.byKey(const Key('terminal-spaces-pill')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('space-search-toggle')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('space-search')), 'nvim');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
+      expect(find.byKey(const ValueKey('terminal-tab-t1')), findsNothing);
+      await tester.tap(find.byKey(const Key('space-back')));
+      await tester.pumpAndSettle();
+
+      // Open Customize key bar sheet from overflow menu and save.
+      await tester.tap(find.byKey(const Key('terminal-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-customize-keys')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-keybar-sheet')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('terminal-keybar-save')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-keybar-sheet')), findsNothing);
+    },
+  );
 }
 
 /// A computer whose first paint arrives before its answer to the attach.

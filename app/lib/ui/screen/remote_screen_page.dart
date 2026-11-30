@@ -49,11 +49,14 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
   ScreenQuality _quality = ScreenQuality.best;
   ScreenCodec _codec = ScreenCodec.auto;
   bool _showStats = false;
+  bool _muted = false;
   bool _keyboard = false;
   bool _toolbarCollapsed = false;
   bool _ctrl = false;
   bool _alt = false;
   bool _shift = false;
+  String? _toast;
+  Timer? _toastHide;
 
   /// The picture at zoom 1 (fitted, letterboxed), and how the user zoomed.
   Rect _fitted = Rect.zero;
@@ -80,6 +83,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
         displaySize: _displaySize,
         codec: _codec,
         perfOverlay: _showStats,
+        muted: _muted,
       ),
     );
     _session.addListener(_changed);
@@ -87,6 +91,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
 
   @override
   void dispose() {
+    _toastHide?.cancel();
     _session.removeListener(_changed);
     _session.dispose();
     _gestures.dispose();
@@ -259,6 +264,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
         displaySize: _displaySize,
         codec: nextCodec,
         perfOverlay: _showStats,
+        muted: _muted,
       ),
     );
   }
@@ -267,6 +273,46 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     unawaited(HapticFeedback.selectionClick());
     setState(() => _showStats = !_showStats);
     _session.setPerfOverlay(_showStats);
+  }
+
+  void _toggleMute() {
+    unawaited(HapticFeedback.selectionClick());
+    setState(() => _muted = !_muted);
+    _session.setMuted(_muted);
+  }
+
+  void _showToast(String message) {
+    _toastHide?.cancel();
+    if (!mounted) return;
+    setState(() => _toast = message);
+    _toastHide = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _toast = null);
+    });
+  }
+
+  Future<void> _pushClipboard() async {
+    unawaited(HapticFeedback.selectionClick());
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty) return;
+    try {
+      await _session.pushClipboard(text);
+      if (mounted) _showToast(context.l10n.clipboardSentToPc);
+    } catch (_) {
+      // Ignore host errors on older hosts.
+    }
+  }
+
+  Future<void> _pullClipboard() async {
+    unawaited(HapticFeedback.selectionClick());
+    try {
+      final text = await _session.pullClipboard();
+      if (text == null || text.isEmpty) return;
+      await Clipboard.setData(ClipboardData(text: text));
+      if (mounted) _showToast(context.l10n.clipboardCopiedFromPc);
+    } catch (_) {
+      // Ignore host errors on older hosts.
+    }
   }
 
   @override
@@ -371,6 +417,7 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                         session: session,
                         mode: _gestures.mode,
                         keyboard: _keyboard,
+                        muted: _muted,
                         statsOn: _showStats,
                         quality: _quality,
                         codec: _codec,
@@ -385,6 +432,9 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                           });
                         },
                         onKeyboard: _toggleKeyboard,
+                        onMute: _toggleMute,
+                        onPushClipboard: () => unawaited(_pushClipboard()),
+                        onPullClipboard: () => unawaited(_pullClipboard()),
                         onStats: _toggleStats,
                         onQuality: (q) => _restartStream(quality: q),
                         onCodec: (c) => _restartStream(codec: c),
@@ -399,6 +449,90 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
               ),
             ),
           ),
+          if (session.poor &&
+              session.state == ScreenState.live &&
+              _quality != ScreenQuality.saver)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 58),
+                  child: Material(
+                    color: Colors.black.withValues(alpha: .74),
+                    shape: StadiumBorder(
+                      side: BorderSide(
+                        color: Colors.amber.withValues(alpha: .45),
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      key: const Key('remote-screen-fast-downgrade'),
+                      onTap: () => _restartStream(quality: ScreenQuality.saver),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              LucideIcons.wifiLow,
+                              size: 15,
+                              color: Colors.amber,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              context.l10n.poorConnectionDowngrade,
+                              style: context.typo.sansBody.copyWith(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_toast != null)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  padding: EdgeInsets.only(top: session.poor ? 96 : 58),
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      key: const Key('remote-screen-toast'),
+                      decoration: ShapeDecoration(
+                        color: Colors.black.withValues(alpha: .76),
+                        shape: StadiumBorder(
+                          side: BorderSide(
+                            color: Colors.white.withValues(alpha: .16),
+                          ),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        child: Text(
+                          _toast!,
+                          style: context.typo.sansBody.copyWith(
+                            fontSize: 12,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_showStats && session.state == ScreenState.live)
             Positioned(
               left: 12,
@@ -588,12 +722,16 @@ class _Toolbar extends StatelessWidget {
     required this.session,
     required this.mode,
     required this.keyboard,
+    required this.muted,
     required this.statsOn,
     required this.quality,
     required this.codec,
     required this.zoomed,
     required this.onMode,
     required this.onKeyboard,
+    required this.onMute,
+    required this.onPushClipboard,
+    required this.onPullClipboard,
     required this.onStats,
     required this.onQuality,
     required this.onCodec,
@@ -606,12 +744,16 @@ class _Toolbar extends StatelessWidget {
   final RemoteScreenSession session;
   final PointerMode mode;
   final bool keyboard;
+  final bool muted;
   final bool statsOn;
   final ScreenQuality quality;
   final ScreenCodec codec;
   final bool zoomed;
   final VoidCallback onMode;
   final VoidCallback onKeyboard;
+  final VoidCallback onMute;
+  final VoidCallback onPushClipboard;
+  final VoidCallback onPullClipboard;
   final VoidCallback onStats;
   final ValueChanged<ScreenQuality> onQuality;
   final ValueChanged<ScreenCodec> onCodec;
@@ -639,137 +781,176 @@ class _Toolbar extends StatelessWidget {
       ),
       icon: Icon(icon, size: 20),
     );
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        color: Colors.black.withValues(alpha: .62),
-        shape: StadiumBorder(
-          side: BorderSide(color: Colors.white.withValues(alpha: .14)),
-        ),
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: math.max(240, MediaQuery.sizeOf(context).width - 16),
       ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            button(
-              LucideIcons.x,
-              l10n.close,
-              onClose,
-              key: const Key('remote-screen-close'),
-            ),
-            if (session.poor)
-              Tooltip(
-                message: l10n.poorConnection,
-                child: Semantics(
-                  label: l10n.poorConnection,
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 6),
-                    child: Icon(
-                      LucideIcons.wifiLow,
-                      key: Key('remote-screen-poor'),
-                      size: 18,
-                      color: Colors.white70,
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: Colors.black.withValues(alpha: .62),
+          shape: StadiumBorder(
+            side: BorderSide(color: Colors.white.withValues(alpha: .14)),
+          ),
+        ),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              button(
+                LucideIcons.x,
+                l10n.close,
+                onClose,
+                key: const Key('remote-screen-close'),
+              ),
+              if (session.poor)
+                Tooltip(
+                  message: l10n.poorConnection,
+                  child: Semantics(
+                    label: l10n.poorConnection,
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6),
+                      child: Icon(
+                        LucideIcons.wifiLow,
+                        key: Key('remote-screen-poor'),
+                        size: 18,
+                        color: Colors.white70,
+                      ),
                     ),
                   ),
                 ),
+              button(
+                mode == PointerMode.touchpad
+                    ? LucideIcons.squareMousePointer
+                    : LucideIcons.pointer,
+                mode == PointerMode.touchpad
+                    ? l10n.pointerTouchpad
+                    : l10n.pointerDirect,
+                onMode,
+                key: const Key('remote-screen-mode'),
               ),
-            button(
-              mode == PointerMode.touchpad
-                  ? LucideIcons.squareMousePointer
-                  : LucideIcons.pointer,
-              mode == PointerMode.touchpad
-                  ? l10n.pointerTouchpad
-                  : l10n.pointerDirect,
-              onMode,
-              key: const Key('remote-screen-mode'),
-            ),
-            button(
-              LucideIcons.keyboard,
-              l10n.keyboard,
-              onKeyboard,
-              on: keyboard,
-              key: const Key('remote-screen-keyboard'),
-            ),
-            button(
-              LucideIcons.activity,
-              l10n.streamStats,
-              onStats,
-              on: statsOn,
-              key: const Key('remote-screen-stats-toggle'),
-            ),
-            AnimatedSize(
-              duration: BayaMotion.fast,
-              child: zoomed
-                  ? button(LucideIcons.minimize, l10n.fitScreen, onFit)
-                  : const SizedBox.shrink(),
-            ),
-            PopupMenuButton<_StreamOption>(
-              key: const Key('remote-screen-quality-menu'),
-              tooltip: l10n.quality,
-              icon: const Icon(
-                LucideIcons.gauge,
-                size: 20,
-                color: Colors.white,
+              button(
+                LucideIcons.keyboard,
+                l10n.keyboard,
+                onKeyboard,
+                on: keyboard,
+                key: const Key('remote-screen-keyboard'),
               ),
-              onSelected: (option) {
-                switch (option) {
-                  case _QualityOption(:final quality):
-                    onQuality(quality);
-                  case _CodecOption(:final codec):
-                    onCodec(codec);
-                }
-              },
-              itemBuilder: (_) => [
-                CheckedPopupMenuItem(
-                  value: const _QualityOption(ScreenQuality.native),
-                  checked: quality == ScreenQuality.native,
-                  child: Text(l10n.qualityNative),
+              button(
+                muted ? LucideIcons.volumeX : LucideIcons.volume2,
+                muted ? l10n.unmuteAudio : l10n.muteAudio,
+                onMute,
+                on: muted,
+                key: const Key('remote-screen-mute'),
+              ),
+              PopupMenuButton<String>(
+                key: const Key('remote-screen-clipboard'),
+                tooltip: l10n.clipboardSync,
+                icon: const Icon(
+                  LucideIcons.clipboard,
+                  size: 19,
+                  color: Colors.white,
                 ),
-                CheckedPopupMenuItem(
-                  value: const _QualityOption(ScreenQuality.best),
-                  checked: quality == ScreenQuality.best,
-                  child: Text(l10n.qualityBest),
+                onSelected: (action) {
+                  if (action == 'push') {
+                    onPushClipboard();
+                  } else if (action == 'pull') {
+                    onPullClipboard();
+                  }
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'push',
+                    child: Text(l10n.sendClipboardToPc),
+                  ),
+                  PopupMenuItem(
+                    value: 'pull',
+                    child: Text(l10n.copyClipboardFromPc),
+                  ),
+                ],
+              ),
+              button(
+                LucideIcons.activity,
+                l10n.streamStats,
+                onStats,
+                on: statsOn,
+                key: const Key('remote-screen-stats-toggle'),
+              ),
+              AnimatedSize(
+                duration: BayaMotion.fast,
+                child: zoomed
+                    ? button(LucideIcons.minimize, l10n.fitScreen, onFit)
+                    : const SizedBox.shrink(),
+              ),
+              PopupMenuButton<_StreamOption>(
+                key: const Key('remote-screen-quality-menu'),
+                tooltip: l10n.quality,
+                icon: const Icon(
+                  LucideIcons.gauge,
+                  size: 20,
+                  color: Colors.white,
                 ),
-                CheckedPopupMenuItem(
-                  value: const _QualityOption(ScreenQuality.balanced),
-                  checked: quality == ScreenQuality.balanced,
-                  child: Text(l10n.qualityBalanced),
-                ),
-                CheckedPopupMenuItem(
-                  value: const _QualityOption(ScreenQuality.saver),
-                  checked: quality == ScreenQuality.saver,
-                  child: Text(l10n.qualitySaver),
-                ),
-                const PopupMenuDivider(),
-                CheckedPopupMenuItem(
-                  value: const _CodecOption(ScreenCodec.auto),
-                  checked: codec == ScreenCodec.auto,
-                  child: Text(l10n.codecAuto),
-                ),
-                CheckedPopupMenuItem(
-                  value: const _CodecOption(ScreenCodec.hevc),
-                  checked: codec == ScreenCodec.hevc,
-                  child: Text(l10n.codecHevc),
-                ),
-                CheckedPopupMenuItem(
-                  value: const _CodecOption(ScreenCodec.av1),
-                  checked: codec == ScreenCodec.av1,
-                  child: Text(l10n.codecAv1),
-                ),
-                CheckedPopupMenuItem(
-                  value: const _CodecOption(ScreenCodec.h264),
-                  checked: codec == ScreenCodec.h264,
-                  child: Text(l10n.codecH264),
-                ),
-              ],
-            ),
-            button(
-              LucideIcons.chevronUp,
-              l10n.hideToolbar,
-              onCollapse,
-              key: const Key('remote-screen-collapse-toolbar'),
-            ),
-          ],
+                onSelected: (option) {
+                  switch (option) {
+                    case _QualityOption(:final quality):
+                      onQuality(quality);
+                    case _CodecOption(:final codec):
+                      onCodec(codec);
+                  }
+                },
+                itemBuilder: (_) => [
+                  CheckedPopupMenuItem(
+                    value: const _QualityOption(ScreenQuality.native),
+                    checked: quality == ScreenQuality.native,
+                    child: Text(l10n.qualityNative),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _QualityOption(ScreenQuality.best),
+                    checked: quality == ScreenQuality.best,
+                    child: Text(l10n.qualityBest),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _QualityOption(ScreenQuality.balanced),
+                    checked: quality == ScreenQuality.balanced,
+                    child: Text(l10n.qualityBalanced),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _QualityOption(ScreenQuality.saver),
+                    checked: quality == ScreenQuality.saver,
+                    child: Text(l10n.qualitySaver),
+                  ),
+                  const PopupMenuDivider(),
+                  CheckedPopupMenuItem(
+                    value: const _CodecOption(ScreenCodec.auto),
+                    checked: codec == ScreenCodec.auto,
+                    child: Text(l10n.codecAuto),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _CodecOption(ScreenCodec.hevc),
+                    checked: codec == ScreenCodec.hevc,
+                    child: Text(l10n.codecHevc),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _CodecOption(ScreenCodec.av1),
+                    checked: codec == ScreenCodec.av1,
+                    child: Text(l10n.codecAv1),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: const _CodecOption(ScreenCodec.h264),
+                    checked: codec == ScreenCodec.h264,
+                    child: Text(l10n.codecH264),
+                  ),
+                ],
+              ),
+              button(
+                LucideIcons.chevronUp,
+                l10n.hideToolbar,
+                onCollapse,
+                key: const Key('remote-screen-collapse-toolbar'),
+              ),
+            ],
+          ),
         ),
       ),
     );

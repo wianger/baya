@@ -91,4 +91,103 @@ void main() {
     session.dispose();
     hosts.dispose();
   });
+
+  testWidgets('manages git worktrees and parses intra-line diff spans', (
+    tester,
+  ) async {
+    final parsed = gitHunkLines({
+      'oldStart': 1,
+      'newStart': 1,
+      'lines': [
+        {
+          'kind': '-',
+          'text': 'const a = 1;',
+          'spans': [
+            [10, 11],
+          ],
+        },
+        {
+          'kind': '+',
+          'text': 'const a = 2;',
+          'spans': [
+            [10, 11],
+          ],
+        },
+      ],
+    });
+    expect(parsed[0].spans, [(10, 11)]);
+    expect(parsed[1].spans, [(10, 11)]);
+
+    var worktrees = <Map<String, dynamic>>[
+      {
+        'path': '/repo',
+        'branch': 'main',
+        'head': '1234567890',
+        'current': true,
+        'managed': false,
+      },
+      {
+        'path': '/repo/.baya/worktrees/fix-1',
+        'branch': 'baya/fix-1',
+        'head': 'abcdef1234',
+        'current': false,
+        'managed': true,
+      },
+    ];
+    final host = FakeHost(sessions: [testSession()]);
+    host.handlers['_baya/git_status'] = (_) => {
+      'branch': 'main',
+      'upstream': 'origin/main',
+      'ahead': 0,
+      'behind': 0,
+      'files': const <Map<String, dynamic>>[],
+    };
+    host.handlers['_baya/worktree_list'] = (_) => {'worktrees': worktrees};
+    host.handlers['_baya/worktree_create'] = (params) {
+      final name = params['name'] as String;
+      final created = {
+        'path': '/repo/.baya/worktrees/$name',
+        'branch': 'baya/$name',
+        'head': '9999999',
+        'current': false,
+        'managed': true,
+      };
+      worktrees = [...worktrees, created];
+      return created;
+    };
+    host.handlers['_baya/worktree_remove'] = (params) {
+      worktrees = worktrees.where((w) => w['path'] != params['path']).toList();
+      return {'ok': true};
+    };
+
+    final hosts = testHosts(MemoryStorage([testPeer()]), host);
+    await hosts.start();
+    await pumpOnline(tester, hosts);
+    final session = SessionController(hosts.all.single, 's1');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildDarkTheme(),
+        home: ChangesPage(session: session),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('changes-worktrees')));
+    await tester.pumpAndSettle();
+    expect(find.text('baya/fix-1'), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('worktree-name')), 'exp-2');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('worktree-create')));
+    await tester.pumpAndSettle();
+    expect(find.text('baya/exp-2'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('worktree-remove-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('baya/fix-1'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    hosts.dispose();
+  });
 }

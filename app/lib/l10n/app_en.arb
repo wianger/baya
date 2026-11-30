@@ -1036,5 +1036,21 @@
   "spacesOverview": "All terminals",
   "composeReply": "Compose",
   "attachPhoto": "Photo",
-  "voiceInput": "Voice"
+  "voiceInput": "Voice",
+  "customizeKeyBar": "Customize key bar",
+  "searchTerminalsHint": "Search terminals…",
+  "muteAudio": "Mute audio",
+  "unmuteAudio": "Unmute audio",
+  "clipboardSync": "Clipboard sync",
+  "sendClipboardToPc": "Send phone clipboard to PC",
+  "copyClipboardFromPc": "Copy PC clipboard to phone",
+  "clipboardSentToPc": "Sent clipboard to PC",
+  "clipboardCopiedFromPc": "Copied PC clipboard",
+  "poorConnectionDowngrade": "Weak link · Switch to 720p",
+  "worktrees": "Worktrees",
+  "worktreeCurrent": "Current",
+  "worktreeManaged": "Baya",
+  "newWorktreeHint": "New worktree name…",
+  "createWorktree": "Create",
+  "noWorktrees": "No worktrees found"
 }

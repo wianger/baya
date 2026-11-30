@@ -99,6 +99,15 @@ class _ChangesPageState extends State<ChangesPage> {
     });
   }
 
+  Future<void> _openWorktrees() async {
+    await showBayaSheet<void>(
+      context,
+      title: context.l10n.worktrees,
+      builder: (_) => _WorktreesSheet(session: widget.session),
+    );
+    if (mounted) _reload();
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -107,6 +116,12 @@ class _ChangesPageState extends State<ChangesPage> {
       appBar: BayaHeader(
         title: context.l10n.changes,
         actions: [
+          HeaderAction(
+            key: const Key('changes-worktrees'),
+            icon: LucideIcons.gitFork,
+            tooltip: context.l10n.worktrees,
+            onPressed: _busy == null ? _openWorktrees : null,
+          ),
           HeaderAction(
             icon: LucideIcons.refreshCw,
             tooltip: context.l10n.refresh,
@@ -549,15 +564,35 @@ class _FileChangesState extends State<_FileChanges> {
 List<DiffLine> gitHunkLines(Map<String, dynamic> hunk) {
   var oldNo = hunk['oldStart'] as int? ?? 1;
   var newNo = hunk['newStart'] as int? ?? 1;
+  List<(int, int)>? parseSpans(Object? raw) {
+    if (raw is! List || raw.isEmpty) return null;
+    final spans = <(int, int)>[];
+    for (final item in raw) {
+      if (item is List &&
+          item.length >= 2 &&
+          item[0] is int &&
+          item[1] is int) {
+        spans.add((item[0] as int, item[1] as int));
+      }
+    }
+    return spans.isEmpty ? null : spans;
+  }
+
   return [
     for (final line
         in (hunk['lines'] as List? ?? const []).cast<Map<String, dynamic>>())
       switch (line['kind']) {
-        '+' => DiffLine(DiffKind.added, '${line['text']}', newNumber: newNo++),
+        '+' => DiffLine(
+          DiffKind.added,
+          '${line['text']}',
+          newNumber: newNo++,
+          spans: parseSpans(line['spans']),
+        ),
         '-' => DiffLine(
           DiffKind.removed,
           '${line['text']}',
           oldNumber: oldNo++,
+          spans: parseSpans(line['spans']),
         ),
         _ => DiffLine(
           DiffKind.context,
@@ -567,4 +602,236 @@ List<DiffLine> gitHunkLines(Map<String, dynamic> hunk) {
         ),
       },
   ];
+}
+
+/// Manages Git worktrees for the current repository directly from mobile:
+/// list active worktrees, create a new isolated worktree, or remove Baya-
+/// managed worktrees.
+class _WorktreesSheet extends StatefulWidget {
+  const _WorktreesSheet({required this.session});
+  final SessionController session;
+
+  @override
+  State<_WorktreesSheet> createState() => _WorktreesSheetState();
+}
+
+class _WorktreesSheetState extends State<_WorktreesSheet> {
+  late Future<Map<String, dynamic>> _future = widget.session.gitWorktrees();
+  final _name = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _reload() => setState(() {
+    _error = null;
+    _future = widget.session.gitWorktrees();
+  });
+
+  Future<void> _create() async {
+    final name = _name.text.trim();
+    if (name.isEmpty || _busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.session.createWorktree(name);
+      _name.clear();
+      if (mounted) _reload();
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _remove(String path) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.session.removeWorktree(path);
+      if (mounted) _reload();
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FutureBuilder<Map<String, dynamic>>(
+          future: _future,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              );
+            }
+            if (snapshot.hasError) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Text(
+                  '${snapshot.error}',
+                  style: TextStyle(color: colors.error),
+                ),
+              );
+            }
+            final items = (snapshot.data?['worktrees'] as List? ?? const [])
+                .cast<Map<String, dynamic>>();
+            if (items.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Text(
+                  l10n.noWorktrees,
+                  style: TextStyle(color: colors.muted),
+                ),
+              );
+            }
+            return ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                child: BayaGroup(
+                  children: [
+                    for (var i = 0; i < items.length; i++)
+                      _WorktreeRow(
+                        index: i,
+                        item: items[i],
+                        busy: _busy,
+                        onRemove: () => _remove('${items[i]['path']}'),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            _error!,
+            style: context.typo.sansBody.copyWith(
+              fontSize: BayaType.caption,
+              color: colors.error,
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('worktree-name'),
+                controller: _name,
+                enabled: !_busy,
+                onChanged: (_) => setState(() {}),
+                onSubmitted: (_) => _create(),
+                decoration: InputDecoration(hintText: l10n.newWorktreeHint),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              key: const Key('worktree-create'),
+              onPressed: !_busy && _name.text.trim().isNotEmpty
+                  ? _create
+                  : null,
+              child: _busy ? const _Spinner() : Text(l10n.createWorktree),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _WorktreeRow extends StatelessWidget {
+  const _WorktreeRow({
+    required this.index,
+    required this.item,
+    required this.busy,
+    required this.onRemove,
+  });
+
+  final int index;
+  final Map<String, dynamic> item;
+  final bool busy;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final path = '${item['path'] ?? ''}';
+    final branch = item['branch'] as String?;
+    final head = '${item['head'] ?? ''}';
+    final shortHead = head.length > 7 ? head.substring(0, 7) : head;
+    final current = item['current'] == true;
+    final managed = item['managed'] == true;
+    final title = branch != null && branch.isNotEmpty
+        ? branch
+        : (shortHead.isNotEmpty ? shortHead : path.split('/').last);
+
+    return BayaRow(
+      key: ValueKey('worktree-$index'),
+      icon: LucideIcons.gitBranch,
+      label: title,
+      subtitle: path,
+      monospaceSubtitle: true,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (current)
+            _WorktreeBadge(text: l10n.worktreeCurrent, color: colors.accent)
+          else if (managed)
+            _WorktreeBadge(text: l10n.worktreeManaged, color: colors.muted2),
+          if (managed && !current)
+            IconButton(
+              key: ValueKey('worktree-remove-$index'),
+              tooltip: l10n.delete,
+              onPressed: busy ? null : onRemove,
+              icon: Icon(LucideIcons.trash2, size: 17, color: colors.error),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WorktreeBadge extends StatelessWidget {
+  const _WorktreeBadge({required this.text, required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(999),
+    ),
+    child: Text(
+      text,
+      style: context.typo.sansBody.copyWith(
+        fontSize: 11,
+        fontWeight: FontWeight.w600,
+        color: color,
+      ),
+    ),
+  );
 }
