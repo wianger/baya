@@ -392,8 +392,53 @@ export async function grepSessionFiles(
         text,
       });
     }
+    return { root, query: needle, matches, truncated };
   } catch {
-    // Neither rg nor git grep available in this folder.
+    // Neither rg nor git grep available in this folder: fall back to pure-Node scan.
+  }
+
+  const lowerNeedle = needle.toLowerCase();
+  const relFiles = await listWorkspaceRelativeFiles(root);
+  for (const rel of relFiles) {
+    if (matches.length >= max) {
+      truncated = true;
+      break;
+    }
+    const full = join(root, rel);
+    try {
+      const info = await stat(full);
+      if (!info.isFile() || info.size === 0 || info.size > MAX_FILE_BYTES) continue;
+      const buf = Buffer.alloc(info.size);
+      const handle = await open(full, "r");
+      try {
+        await handle.read(buf, 0, info.size, 0);
+      } finally {
+        await handle.close();
+      }
+      if (buf.includes(0)) continue;
+      const lines = buf.toString("utf8").split(/\r?\n/u);
+      let fileHits = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const lineText = lines[i]!;
+        const colIdx = lineText.toLowerCase().indexOf(lowerNeedle);
+        if (colIdx < 0) continue;
+        if (matches.length >= max) {
+          truncated = true;
+          break;
+        }
+        matches.push({
+          path: full,
+          relativePath: rel.replace(/\\/gu, "/"),
+          line: i + 1,
+          column: colIdx + 1,
+          text: lineText.slice(0, 240),
+        });
+        fileHits++;
+        if (fileHits >= 5) break;
+      }
+    } catch {
+      // Skip unreadable files.
+    }
   }
 
   return { root, query: needle, matches, truncated };

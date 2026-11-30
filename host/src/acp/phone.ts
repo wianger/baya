@@ -24,6 +24,46 @@ import {
 import { BAYA_META, PROTOCOL_VERSION } from "./schema.ts";
 
 const NOT_PAIRED = -32000;
+const TAILNET_PROBE_TIMEOUT_MS = 150;
+const TAILNET_CACHE_TTL_MS = 60_000;
+
+let tailnetEndpointCache: { value: string | null; at: number } | null = null;
+let tailnetEndpointInFlight: Promise<string | null> | null = null;
+
+/**
+ * Best-effort Tailnet endpoint lookup that never stalls `initialize` if the
+ * local `tailscale` CLI is slow or unavailable. Refreshes in the background
+ * and reuses the last known value within TTL.
+ */
+async function resolveTailnetEndpointFast(): Promise<string | null> {
+  const now = Date.now();
+  if (tailnetEndpointCache && now - tailnetEndpointCache.at < TAILNET_CACHE_TTL_MS) {
+    return tailnetEndpointCache.value;
+  }
+  if (!tailnetEndpointInFlight) {
+    tailnetEndpointInFlight = tailnetSelf()
+      .then((self) => (self ? directEndpoint(self) : null))
+      .catch(() => null)
+      .then((value) => {
+        tailnetEndpointCache = { value, at: Date.now() };
+        tailnetEndpointInFlight = null;
+        return value;
+      });
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<string | null>((resolve) => {
+    timer = setTimeout(
+      () => resolve(tailnetEndpointCache?.value ?? null),
+      TAILNET_PROBE_TIMEOUT_MS,
+    );
+    timer.unref();
+  });
+  try {
+    return await Promise.race([tailnetEndpointInFlight, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * One phone connection. To the phone, this computer is a single ACP agent
@@ -389,9 +429,7 @@ export class PhoneConnection implements HubPhone {
     const [screen, agents, tailnetEndpoint] = await Promise.all([
       sunshineState().then((s) => s.ready),
       this.hub.agents(),
-      tailnetSelf()
-        .then((self) => (self ? directEndpoint(self) : null))
-        .catch(() => null),
+      resolveTailnetEndpointFast(),
     ]);
     const endpoints = discoverCandidateEndpoints({
       tailnetEndpoint,
