@@ -1,6 +1,12 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Json } from "../src/acp/jsonrpc.ts";
+import type { PaneHost } from "../src/herdr/app.ts";
 import type { HerdrCore } from "../src/herdr/core.ts";
+import { PaneSession } from "../src/herdr/pane_session.ts";
+import { userMessageUpdates } from "../src/herdr/record_parsers.ts";
 import { HerdrWindow } from "../src/herdr/window.ts";
 
 /** herdr-core, as far as the window backend uses it. */
@@ -101,5 +107,79 @@ describe("HerdrWindow", () => {
       .map((c) => (c.params["labels"] as Record<string, string>)["herdr.space"]);
     expect(spaces[0]).toMatch(/^baya-ws-[0-9a-f]{12}$/u);
     expect(spaces[1]).toBe(spaces[0]);
+  });
+
+  it("extracts local Baya uploaded image paths into inline image chunks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "baya-img-test-"));
+    try {
+      const imgDir = join(dir, ".baya", "tmp", "images");
+      mkdirSync(imgDir, { recursive: true });
+      const imgPath = join(imgDir, "sample.png");
+      const pngBytes = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      writeFileSync(imgPath, pngBytes);
+      const updates = userMessageUpdates(`Check this screenshot\n${imgPath}`, "u-1");
+      expect(updates).toEqual([
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "u-1",
+          content: { type: "text", text: "Check this screenshot" },
+        },
+        {
+          sessionUpdate: "user_message_chunk",
+          messageId: "u-1",
+          content: {
+            type: "image",
+            data: pngBytes.toString("base64"),
+            mimeType: "image/png",
+          },
+        },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates PaneSession.rename to the underlying PaneHost", () => {
+    const renamed: Array<{ paneId: string; title: string; tabId: string | undefined }> = [];
+    const fakeHost: PaneHost = {
+      available: async () => true,
+      size: async () => null,
+      agents: async () => [],
+      prompt: async () => ({}),
+      sendKeys: async () => ({}),
+      sendText: async () => ({}),
+      screen: async () => ({ text: "", rows: 0 }),
+      terminal: async () => null,
+      start: async () => "t1",
+      prepare: async () => {},
+      close: async () => {},
+      rename: async (paneId, title, tabId) => {
+        renamed.push({ paneId, title, tabId });
+      },
+    };
+    const session = new PaneSession(
+      {
+        paneId: "w1:p2",
+        tabId: "w1:t2",
+        workspaceId: "w1",
+        agent: "claude",
+        status: "idle",
+        cwd: "/tmp/project",
+        title: "Claude Code",
+        workspace: "project",
+        session: null,
+        turn: 0,
+      },
+      fakeHost,
+      () => {},
+      0,
+      { codex: null },
+    );
+    session.rename("API Refactor");
+    expect(session.title).toBe("API Refactor");
+    expect(renamed).toEqual([{ paneId: "w1:p2", title: "API Refactor", tabId: "w1:t2" }]);
   });
 });

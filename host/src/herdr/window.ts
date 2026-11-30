@@ -235,6 +235,21 @@ export class HerdrWindow implements PaneHost {
     await this.core.call("terminal.rm", { terminal: paneId });
   }
 
+  /** Syncs a session rename from Baya into Herdr App's tab/pane and any Herdr TUI mirror tab. */
+  async rename(paneId: string, title: string): Promise<void> {
+    const clean = title.trim();
+    const located = await windowFindTerminal(paneId).catch(() => null);
+    if (located) {
+      await windowDo("tab.rename", { id: located.tabId, name: clean }).catch(() => {});
+      await windowDo("pane.rename", { pane: located.paneId, name: clean }).catch(() => {});
+    }
+    const mirror = mirrorFor(paneId);
+    if (mirror) {
+      const mirrorLabel = clean ? `${clean} (${paneId})` : paneId;
+      await herdrApp.rename(mirror, mirrorLabel).catch(() => {});
+    }
+  }
+
   async terminal(paneId: string): Promise<Json | null> {
     const listed = await this.core.call("terminal.list", {});
     const terminals = (listed["terminals"] as Json[] | undefined) ?? [];
@@ -370,6 +385,27 @@ async function windowLs(): Promise<SpaceInfo[]> {
     name: String(space["name"] ?? ""),
     folder: String(space["folder"] ?? ""),
   }));
+}
+
+/** Finds the Herdr App tab and pane hosting herdr-core terminal [terminalAddress]. */
+async function windowFindTerminal(
+  terminalAddress: string,
+): Promise<{ spaceId: string; tabId: string; paneId: string } | null> {
+  const out = await runWindow(["ls"]).catch(() => null);
+  if (!out) return null;
+  const parsed = JSON.parse(out) as Json;
+  for (const space of (parsed["spaces"] as Json[] | undefined) ?? []) {
+    const spaceId = String(space["id"] ?? "");
+    for (const tab of (space["tabs"] as Json[] | undefined) ?? []) {
+      const tabId = String(tab["id"] ?? "");
+      for (const term of (tab["terminals"] as Json[] | undefined) ?? []) {
+        if (String(term["terminal"] ?? "") === terminalAddress) {
+          return { spaceId, tabId, paneId: String(term["pane"] ?? "") };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /**

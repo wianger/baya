@@ -142,7 +142,7 @@ export class TailnetPairingServer {
     this.direct = direct;
   }
 
-  async start(self: TailnetSelf, port = tailnetPairPort(this.info.label)): Promise<void> {
+  async start(self: TailnetSelf | null, port = tailnetPairPort(this.info.label)): Promise<void> {
     const base = servePath(this.info.label);
     const handler = async (request: IncomingMessage, response: ServerResponse) => {
       const reply = (status: number, body: object) => {
@@ -180,7 +180,7 @@ export class TailnetPairingServer {
             : null;
       if (!action) return reply(404, {});
       const login = request.headers["tailscale-user-login"];
-      if (typeof login !== "string" || !sameSecret(login, self.login)) {
+      if (!self || typeof login !== "string" || !sameSecret(login, self.login)) {
         log(`refused ${String(login ?? "an unknown caller")}`);
         return reply(403, { error: "This device is not signed in to your Tailscale account." });
       }
@@ -217,7 +217,10 @@ export class TailnetPairingServer {
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(port, "127.0.0.1", () => resolve());
+      // Listen on all interfaces so same-LAN phones can connect directly over
+      // Noise_IKpq WebSocket without a VPN, while `/info` and `/pair` remain
+      // strictly restricted to loopback Tailscale requests above.
+      server.listen(port, "0.0.0.0", () => resolve());
     });
     this.server = server;
   }

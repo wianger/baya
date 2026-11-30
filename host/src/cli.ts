@@ -64,6 +64,12 @@ import {
 import { DirectServer } from "./transport/direct_server.ts";
 import { QuicDirectServer } from "./transport/quic_server.ts";
 import {
+  discoverCandidateEndpoints,
+  readTunnelUrl,
+  saveTunnelUrl,
+  startQuickTunnel,
+} from "./transport/tunnel.ts";
+import {
   cleanUpAfterUpdate,
   clearPendingUpdate,
   compareVersions,
@@ -107,6 +113,7 @@ ${bold("Phones")}
 
 ${bold("Host")}
   baya start | stop | restart
+  baya tunnel [set <url>|clear]   Expose host without VPN (Cloudflare Quick Tunnel or custom HTTPS)
   baya logs [-f]          Show the host log  ${dim("-f follows it")}
   baya doctor             Check Tailscale, identity, agents and pairing
   baya autostart on|off   Start Baya when you log in  ${dim("(no admin rights)")}
@@ -131,6 +138,7 @@ const COMMANDS = [
   "doctor",
   "agents",
   "remote",
+  "tunnel",
   "autostart",
   "update",
   "help",
@@ -447,11 +455,8 @@ async function runForeground(): Promise<void> {
  */
 async function startTailnet(hub: SessionHub, control: ControlServer): Promise<() => void> {
   const self = await tailnetSelf();
-  if (!self) {
-    out("[baya] Tailscale is not running; phones cannot reach this host. See: baya doctor");
-    return () => {};
-  }
   const label = hostLabel();
+  const port = tailnetPairPort(label);
   const identity = await getOrCreateEd25519Keypair();
   const server = new TailnetPairingServer(
     {
@@ -463,27 +468,94 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<()
     new DirectServer(hub),
   );
   try {
-    await server.start(self);
+    await server.start(self, port);
   } catch (error) {
-    out(`[baya] Tailscale endpoint unavailable: ${error instanceof Error ? error.message : error}`);
+    out(`[baya] Direct endpoint unavailable: ${error instanceof Error ? error.message : error}`);
     return () => {};
   }
-  control.tailnetName = self.name;
-  control.direct = await directEndpoint(self, label);
-  out(
-    control.direct
-      ? `[baya] Phones reach this host at ${control.direct}; to pair, they type "${self.name}"`
-      : `[baya] Phones need one route to reach this host: ${serveCommand(label)}`,
-  );
-  // Picks up a serve route added while running.
+  const resolveDirect = async () => {
+    const tailnet = self ? await directEndpoint(self, label) : null;
+    if (tailnet) return tailnet;
+    const candidates = discoverCandidateEndpoints({ localPort: port, label });
+    return (
+      candidates.find((url) => url.startsWith("https://")) ??
+      candidates.find((url) => url.startsWith("http://")) ??
+      null
+    );
+  };
+  control.tailnetName = self?.name ?? null;
+  control.direct = await resolveDirect();
+  if (self) {
+    out(
+      control.direct
+        ? `[baya] Phones reach this host at ${control.direct}; to pair, they type "${self.name}"`
+        : `[baya] Phones need one route to reach this host: ${serveCommand(label)}`,
+    );
+  } else if (control.direct) {
+    out(`[baya] Tailscale not active; VPN-free direct endpoint active at ${control.direct}`);
+  } else {
+    out("[baya] Tailscale is not running; run `baya tunnel` or connect on the same LAN.");
+  }
+  // Picks up a serve route or tunnel URL added while running.
   const routeCheck = setInterval(async () => {
-    control.direct = await directEndpoint(self, label);
+    control.direct = await resolveDirect();
   }, 30_000);
   routeCheck.unref();
   return () => {
     clearInterval(routeCheck);
     server.close();
   };
+}
+
+/** Manages VPN-free HTTPS tunnel reachability (`cloudflared` quick tunnel or custom URL). */
+async function tunnelCommand(args: ParsedArgs): Promise<void> {
+  const sub = args.positionals[0];
+  const label = hostLabel();
+  const port = tailnetPairPort(label);
+  if (sub === "clear" || sub === "stop") {
+    saveTunnelUrl(null);
+    out(ok("Cleared saved VPN-free tunnel URL."));
+    return;
+  }
+  if (sub === "set") {
+    const raw = args.positionals[1]?.trim();
+    if (!raw || !/^https?:\/\//iu.test(raw)) {
+      throw new Error("Pass an http:// or https:// base URL: `baya tunnel set https://...`");
+    }
+    saveTunnelUrl(raw);
+    out(ok(`Saved VPN-free tunnel URL ${dim(raw)}`), hint("baya pair"));
+    return;
+  }
+  if (sub === "status") {
+    const current = readTunnelUrl();
+    const candidates = discoverCandidateEndpoints({ localPort: port, quicPort: port + 1, label });
+    out(
+      current ? ok(`Tunnel URL: ${dim(current)}`) : dim("No VPN-free tunnel URL configured."),
+      ...candidates.map((c) => dim(`  candidate: ${c}`)),
+    );
+    return;
+  }
+  await startBackground();
+  out(dim(`Starting Cloudflare Quick Tunnel to 127.0.0.1:${port}…`));
+  const handle = await startQuickTunnel(port, label);
+  out(
+    ok(`VPN-free tunnel online: ${bold(handle.url)}`),
+    dim(`  Direct endpoint: ${handle.directUrl}`),
+    dim("  All traffic stays end-to-end encrypted with Noise_IKpq (X25519 + ML-KEM-768)."),
+    dim("  Press Ctrl+C to stop the tunnel."),
+  );
+  if ((await listPeers()).length === 0) {
+    out("");
+    await printPairingCode(await controlCall<PairInvite>("pair"));
+  }
+  await new Promise<void>((resolve) => {
+    const stop = () => {
+      handle.stop();
+      resolve();
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
 }
 
 // ── sessions ────────────────────────────────────────────────────────────────
@@ -687,6 +759,8 @@ async function main(): Promise<void> {
       return agentsCommand(args);
     case "remote":
       return remoteCommand(args);
+    case "tunnel":
+      return tunnelCommand(args);
     case "autostart":
       return autostart(args);
     case "update":

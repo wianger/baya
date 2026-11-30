@@ -69,6 +69,8 @@ export interface PaneHost {
   prepare(): Promise<void>;
   /** Ends the agent in [paneId] and closes its pane on the computer. */
   close(paneId: string): Promise<void>;
+  /** Renames the pane/tab in herdr TUI and/or herdr-app (best-effort). */
+  rename?(paneId: string, title: string, tabId?: string): Promise<void>;
 }
 
 /** Where herdr's server listens on this computer. */
@@ -319,6 +321,24 @@ class HerdrApp implements PaneHost {
     await this.closePane(paneId);
   }
 
+  /** Syncs a session rename from Baya into Herdr TUI's pane and tab labels. */
+  async rename(paneId: string, title: string, tabId?: string): Promise<void> {
+    const clean = title.trim();
+    await this.call("pane.rename", { pane_id: paneId, label: clean || null }).catch(() => {});
+    let resolvedTabId = tabId?.trim() || "";
+    if (!resolvedTabId) {
+      const listed = await this.call("pane.list", {}).catch(() => null);
+      const panes = (listed?.["panes"] as Json[] | undefined) ?? [];
+      const found = panes.find((p) => String(p["pane_id"]) === paneId);
+      if (found && typeof found["tab_id"] === "string") {
+        resolvedTabId = found["tab_id"];
+      }
+    }
+    if (resolvedTabId && clean) {
+      await this.call("tab.rename", { tab_id: resolvedTabId, label: clean }).catch(() => {});
+    }
+  }
+
   /**
    * A fresh pane for [cwd]: a new tab in the workspace named [space] (the
    * phone's workspace) or else in its folder's, or the first tab of a
@@ -460,6 +480,12 @@ function cliArgs(method: string, params: Json): string[] {
       ];
     case "pane.close":
       return ["pane", "close", str("pane_id")];
+    case "pane.rename":
+      return params["label"]
+        ? ["pane", "rename", str("pane_id"), str("label")]
+        : ["pane", "rename", str("pane_id"), "--clear"];
+    case "tab.rename":
+      return ["tab", "rename", str("tab_id"), str("label")];
     case "pane.read":
       return ["pane", "read", str("pane_id"), "--source", "visible", "--ansi"];
     case "pane.layout":

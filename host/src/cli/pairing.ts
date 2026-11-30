@@ -4,7 +4,13 @@ import type { HostStatus } from "../control/protocol.ts";
 import { buildQRUri, displayQR } from "../pairing/qr.ts";
 import { getOrCreateEd25519Keypair, listPeers, removePeers } from "../pairing/storage.ts";
 import type { PendingPairToken } from "../pairing/token_store.ts";
-import { directEndpoint, hostLabel, tailnetSelf } from "../tailnet/pairing_server.ts";
+import {
+  directEndpoint,
+  hostLabel,
+  tailnetPairPort,
+  tailnetSelf,
+} from "../tailnet/pairing_server.ts";
+import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
 import { booleanFlag, type ParsedArgs, stringFlag } from "./args.ts";
 import { bold, dim, duration, green, hint, ok, out, table, warn } from "./ui.ts";
 
@@ -30,10 +36,22 @@ function printJson(value: unknown): void {
 /** A pairing code naming where the phone reaches this host. */
 export async function pairingUri(invite: PairInvite): Promise<string> {
   const identity = await getOrCreateEd25519Keypair();
+  const label = hostLabel();
   const self = await tailnetSelf();
-  const endpoint = self ? await directEndpoint(self) : null;
-  if (!endpoint) throw new Error("Phones can't reach this host yet. Run `baya doctor`.");
-  const name = `${hostname()} (${LABEL_NAMES[hostLabel()]})`;
+  const tailnet = self ? await directEndpoint(self, label) : null;
+  const candidates = discoverCandidateEndpoints({
+    tailnetEndpoint: tailnet,
+    localPort: tailnetPairPort(label),
+    label,
+  });
+  const endpoint =
+    tailnet ??
+    candidates.find((url) => url.startsWith("https://")) ??
+    candidates.find((url) => url.startsWith("http://")) ??
+    null;
+  if (!endpoint)
+    throw new Error("Phones can't reach this host yet. Run `baya doctor` or `baya tunnel`.");
+  const name = `${hostname()} (${LABEL_NAMES[label]})`;
   return buildQRUri({ token: invite.token, publicKey: identity.publicKey, name, endpoint });
 }
 

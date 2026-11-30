@@ -2,10 +2,88 @@
  * Per-agent transcript parsers that turn Claude Code, Antigravity (agy), Pi,
  * Codex and DeepSeek (dsh) disk records into ACP session/update entries.
  */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname } from "node:path";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
 import { agySteps } from "./agy.ts";
 
 export type Update = Json;
+
+const BAYA_IMAGE_PATH_LINE =
+  /^\s*((?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif)))\s*$/iu;
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
+const IMAGE_CACHE_LIMIT = 96;
+const imageCache = new Map<string, { mtimeMs: number; data: string; mimeType: string }>();
+
+function readCachedUserImage(path: string): { data: string; mimeType: string } | null {
+  try {
+    if (!existsSync(path)) return null;
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_INLINE_IMAGE_BYTES) return null;
+    const cached = imageCache.get(path);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return { data: cached.data, mimeType: cached.mimeType };
+    }
+    const mimeType = MIME_BY_EXT[extname(path).toLowerCase()];
+    if (!mimeType) return null;
+    const data = readFileSync(path).toString("base64");
+    imageCache.set(path, { mtimeMs: stat.mtimeMs, data, mimeType });
+    if (imageCache.size > IMAGE_CACHE_LIMIT) {
+      const oldest = imageCache.keys().next().value;
+      if (oldest !== undefined) imageCache.delete(oldest);
+    }
+    return { data, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Turns a user message that includes local Baya uploaded image paths into clean
+ * text + inline image `user_message_chunk` updates sharing [messageId], so the
+ * mobile chat bubble displays side-by-side image thumbnails instead of raw paths.
+ */
+export function userMessageUpdates(rawText: string, messageId: string): Update[] {
+  const lines = rawText.split(/\r?\n/u);
+  const keptLines: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+  for (const line of lines) {
+    const match = BAYA_IMAGE_PATH_LINE.exec(line);
+    if (match) {
+      const loaded = readCachedUserImage(match[1]!);
+      if (loaded) {
+        images.push(loaded);
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+  if (images.length === 0) {
+    return [text("user_message_chunk", rawText, messageId)];
+  }
+  const updates: Update[] = [];
+  const caption = keptLines.join("\n").trim();
+  if (caption) {
+    updates.push(text("user_message_chunk", caption, messageId));
+  }
+  for (const img of images) {
+    updates.push({
+      sessionUpdate: "user_message_chunk",
+      messageId,
+      content: { type: "image", data: img.data, mimeType: img.mimeType },
+    });
+  }
+  return updates;
+}
 
 /** Text the agent's harness wrote for itself: `<task-notification>…`. */
 const isSystemText = (text: string) => /^\s*<[a-z][\w-]*[\s>]/u.test(text);
@@ -167,7 +245,7 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     ) {
       const said = personText(queued["prompt"]);
       const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
-      if (said) updates.push(text("user_message_chunk", said, id));
+      if (said) updates.push(...userMessageUpdates(said, id));
       continue;
     }
     if (line["type"] !== "user" && line["type"] !== "assistant") continue;
@@ -192,7 +270,7 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
           updates.push(toolResult(String(block["tool_use_id"]), out, block["is_error"] === true));
         } else if (block["type"] === "text" && typeof block["text"] === "string") {
           const said = personText(block["text"]);
-          if (said) updates.push(text("user_message_chunk", said, id));
+          if (said) updates.push(...userMessageUpdates(said, id));
         }
       }
     } else {
@@ -236,7 +314,7 @@ export function fromAgy(path: string): { updates: Update[]; title: string | null
     switch (step.kind) {
       case "user":
         title ??= step.text.split("\n")[0]!.slice(0, 80);
-        updates.push(text("user_message_chunk", step.text, step.id));
+        updates.push(...userMessageUpdates(step.text, step.id));
         break;
       case "thought":
         updates.push(text("agent_thought_chunk", step.text, step.id));
@@ -289,7 +367,7 @@ export function fromPi(lines: Json[]): { updates: Update[]; title: string | null
     const role = message["role"];
     if (role === "user") {
       const value = plain(message["content"]);
-      if (isPersonText(value)) updates.push(text("user_message_chunk", value, id));
+      if (isPersonText(value)) updates.push(...userMessageUpdates(value, id));
     } else if (role === "assistant") {
       for (const block of blocks(message["content"])) {
         if (block["type"] === "text" && typeof block["text"] === "string" && block["text"].trim()) {
@@ -334,7 +412,7 @@ export function fromCodex(lines: Json[]): { updates: Update[]; title: string | n
           .map((b) => (typeof b["text"] === "string" ? b["text"] : ""))
           .join("\n");
         if (item["role"] === "user" && isPersonText(value) && !isSystemText(value)) {
-          updates.push(text("user_message_chunk", value, id));
+          updates.push(...userMessageUpdates(value, id));
         } else if (item["role"] === "assistant" && value.trim()) {
           updates.push(text("agent_message_chunk", value, id));
         }
@@ -393,7 +471,7 @@ export function fromDsh(lines: Json[]): { updates: Update[]; title: string | nul
         const id = typeof data["id"] === "string" ? data["id"] : String(line["seq"]);
         for (const block of blocks(data["content"])) {
           if (block["type"] === "text" && typeof block["text"] === "string") {
-            updates.push(text("user_message_chunk", block["text"], id));
+            updates.push(...userMessageUpdates(block["text"], id));
           }
         }
         break;

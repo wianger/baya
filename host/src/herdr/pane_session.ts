@@ -138,6 +138,7 @@ export class PaneSession {
     if (initialTitle) {
       this.customTitle = initialTitle;
       setTitleForSession(this.id, initialTitle);
+      void this.app.rename?.(this.pane.paneId, initialTitle, this.pane.tabId).catch(() => {});
     } else {
       this.customTitle = titleForSession(this.id) ?? null;
     }
@@ -639,6 +640,7 @@ export class PaneSession {
     setTitleForSession(this.id, this.customTitle);
     const update: Update = { sessionUpdate: "session_info_update", title: this.title };
     for (const phone of this.attached) this.send(phone, update);
+    void this.app.rename?.(this.pane.paneId, clean, this.pane.tabId).catch(() => {});
     this.onChange(this);
   }
 
@@ -756,21 +758,47 @@ export class PaneSession {
     const result = readRecord(this.pane.agent, this.recordPath);
     this.usage = this.usageUpdate(result.usage ?? null) ?? this.usage;
     if (result.queue) this.agentQueue = result.queue;
-    // Taken by the agent: its words appear in a subsequent user turn (exact OR
-    // merged with other queued messages into a single combined user turn).
+    // Taken by the agent: its words appear in a subsequent user turn (exact,
+    // merged with other queued messages, or stripped of local Baya image paths).
+    const stripPaths = (raw: string) =>
+      raw
+        .split(/\r?\n/u)
+        .filter(
+          (line) =>
+            !/^\s*(?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic))\s*$/iu.test(
+              line,
+            ),
+        )
+        .join("\n");
     const said = (u: Update) => {
       const content = u["content"] as Json | undefined;
       return u["sessionUpdate"] === "user_message_chunk" && typeof content?.["text"] === "string"
-        ? words(content["text"])
+        ? content["text"]
         : null;
     };
     this.queued = this.queued.filter((q) => {
       const target = words(q.text);
-      if (!target) return false;
+      const targetStripped = words(stripPaths(q.text));
+      if (!target && !targetStripped) return false;
       const from = Math.max(0, Math.min(q.after, result.updates.length) - 2);
-      return !result.updates.slice(from).some((u) => {
-        const text = said(u);
-        return text !== null && (text === target || text.includes(target));
+      const tail = result.updates.slice(from);
+      if (targetStripped === "" && target !== "") {
+        // Image-only prompt: cleared once a subsequent user image chunk appears.
+        return !tail.some((u) => {
+          const content = u["content"] as Json | undefined;
+          return u["sessionUpdate"] === "user_message_chunk" && content?.["type"] === "image";
+        });
+      }
+      return !tail.some((u) => {
+        const raw = said(u);
+        if (raw === null) return false;
+        const text = words(raw);
+        const stripped = words(stripPaths(raw));
+        return (
+          (target !== "" && (text === target || text.includes(target))) ||
+          (targetStripped !== "" &&
+            (stripped === targetStripped || stripped.includes(targetStripped)))
+        );
       });
     });
     if (result.usage?.model) this.recordModel = result.usage.model;
@@ -876,7 +904,6 @@ export class PaneSession {
     if (this.usage && JSON.stringify(this.usage) !== before) {
       for (const phone of this.attached) this.send(phone, this.usage);
     }
-    this.tellQueue();
     // Diff text updates by messageId+occurrence so growing records (e.g. Agy SQLite
     // steps updated every 500ms) emit ONLY incremental deltas, while multi-block
     // JSONL messages sharing a messageId never collide across ticks.
@@ -887,11 +914,16 @@ export class PaneSession {
       if (diffed) fresh.push(diffed);
     }
     this.sent = updates.length;
-    if (fresh.length === 0) return;
-    this.recordWritten();
-    for (const phone of this.attached) {
-      for (const update of fresh) this.send(phone, update);
+    // Emit confirmed record updates BEFORE queue_update so phones match the
+    // real user_message_chunk directly against pending prompts instead of
+    // promoting an optimistic duplicate row first.
+    if (fresh.length > 0) {
+      this.recordWritten();
+      for (const phone of this.attached) {
+        for (const update of fresh) this.send(phone, update);
+      }
     }
+    this.tellQueue();
   }
 
   private textKey(
