@@ -3,8 +3,20 @@
  * `host-v<version>` release, after checking it against the release's
  * SHA256SUMS. A Baya run from source is updated with git instead.
  */
+import { execFileSync } from "node:child_process";
 import { createHash, verify } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { writeFileAtomicSync } from "./atomic_file.ts";
+import { BAYA_HOME, ensureBayaHome } from "./config.ts";
 
 const RELEASES_BASE = "https://api.github.com/repos/wianger/baya/releases?per_page=100";
 const OWNED_DOWNLOAD_PREFIX = "https://github.com/wianger/baya/releases/download/";
@@ -213,4 +225,119 @@ export async function installRelease(
 export function cleanUpAfterUpdate(executable: string): void {
   const old = `${executable}.old`;
   if (existsSync(old)) rmSync(old, { force: true });
+}
+
+export interface PendingUpdateRecord {
+  fromVersion: string;
+  toVersion: string;
+  executable: string;
+  backup: string;
+  startedAt: string;
+}
+
+const pendingUpdatePath = (bayaHome = BAYA_HOME) => join(bayaHome, "pending-update.json");
+
+/** Smoke-checks a staged binary by running `--version` and checking [expectedVersion]. */
+export function smokeVerifyBinary(stagedPath: string, expectedVersion: string): void {
+  const out = execFileSync(stagedPath, ["--version"], {
+    timeout: 5_000,
+    encoding: "utf8",
+    windowsHide: true,
+  }).trim();
+  if (!out.includes(expectedVersion)) {
+    throw new Error(
+      `Staged binary reported version "${out}" instead of "${expectedVersion}"; aborting update.`,
+    );
+  }
+}
+
+export function writePendingUpdate(record: PendingUpdateRecord, bayaHome = BAYA_HOME): void {
+  if (bayaHome === BAYA_HOME) ensureBayaHome();
+  writeFileAtomicSync(pendingUpdatePath(bayaHome), `${JSON.stringify(record, null, 2)}\n`, 0o600);
+}
+
+export function readPendingUpdate(bayaHome = BAYA_HOME): PendingUpdateRecord | null {
+  try {
+    const file = pendingUpdatePath(bayaHome);
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<PendingUpdateRecord>;
+    if (
+      typeof raw.fromVersion === "string" &&
+      typeof raw.toVersion === "string" &&
+      typeof raw.executable === "string" &&
+      typeof raw.backup === "string"
+    ) {
+      return {
+        fromVersion: raw.fromVersion,
+        toVersion: raw.toVersion,
+        executable: raw.executable,
+        backup: raw.backup,
+        startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingUpdate(bayaHome = BAYA_HOME): void {
+  rmSync(pendingUpdatePath(bayaHome), { force: true });
+}
+
+/**
+ * Restores `${executable}.old` back over [executable] if a newly installed
+ * release fails post-restart health verification.
+ */
+export function rollbackRelease(executable: string, bayaHome = BAYA_HOME): boolean {
+  const backup = `${executable}.old`;
+  if (!existsSync(backup)) {
+    clearPendingUpdate(bayaHome);
+    return false;
+  }
+  const failed = `${executable}.failed`;
+  rmSync(failed, { force: true });
+  try {
+    if (existsSync(executable)) {
+      renameSync(executable, failed);
+    }
+    renameSync(backup, executable);
+    if (process.platform !== "win32") chmodSync(executable, 0o755);
+    rmSync(failed, { force: true });
+    clearPendingUpdate(bayaHome);
+    return true;
+  } catch (error) {
+    // Try to put the current binary back if restore itself failed.
+    if (!existsSync(executable) && existsSync(failed)) {
+      try {
+        renameSync(failed, executable);
+      } catch {
+        // Best-effort recovery.
+      }
+    }
+    throw error;
+  }
+}
+
+/**
+ * Polls [probe] for up to [timeoutMs] after an update restart. Returns `true`
+ * as soon as [probe] succeeds, or `false` if the updated host never became healthy.
+ */
+export async function verifyRunningHealth(
+  probe: () => Promise<boolean>,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const intervalMs = options.intervalMs ?? 500;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    try {
+      if (await probe()) return true;
+    } catch {
+      // Keep polling until deadline.
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return false;
 }

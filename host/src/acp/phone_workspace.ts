@@ -4,9 +4,19 @@
  */
 import { readDesktopTerminalTheme } from "../herdr/theme.ts";
 import { adbConnect, adbDisconnect, adbPair, adbStatus } from "../integrations/adb.ts";
-import { installSunshine, sunshinePin, sunshineState } from "../screen/sunshine.ts";
+import {
+  configureVirtualDisplay,
+  installSunshine,
+  sunshinePin,
+  sunshineState,
+} from "../screen/sunshine.ts";
 import { directEndpoint, tailnetSelf } from "../tailnet/pairing_server.ts";
-import { readClipboard, writeClipboard } from "../workspace/clipboard.ts";
+import {
+  readClipboard,
+  readClipboardImage,
+  writeClipboard,
+  writeClipboardImage,
+} from "../workspace/clipboard.ts";
 import { browseDirectory, resolveDirectory } from "../workspace/directories.ts";
 import { convertToPdf, extractEntry, listArchive } from "../workspace/file_views.ts";
 import {
@@ -14,19 +24,30 @@ import {
   gitBranches,
   gitCheckout,
   gitCommit,
+  gitCommitDiff,
   gitDiff,
+  gitFetch,
   gitLog,
+  gitPull,
   gitPush,
   gitRevertFile,
   gitRevertHunk,
+  gitStage,
   gitStash,
   gitStatus,
+  gitUnstage,
   listWorktrees,
   openPullRequest,
   removeWorktree,
 } from "../workspace/git.ts";
 import { previewProxies } from "../workspace/preview_proxy.ts";
-import { browseSessionFiles, readSessionFile } from "../workspace/session_files.ts";
+import {
+  browseSessionFiles,
+  grepSessionFiles,
+  readSessionFile,
+  searchSessionFiles,
+  writeSessionFile,
+} from "../workspace/session_files.ts";
 import { type Json, RpcError } from "./jsonrpc.ts";
 
 export const UNHANDLED = Symbol("unhandled");
@@ -73,6 +94,28 @@ export async function handleWorkspaceMethod(
       );
     case "_baya/read_file":
       return readSessionFile(sessionCwd(), stringParam(params, "path"));
+    case "_baya/write_file": {
+      const content = params["content"];
+      if (typeof content !== "string") throw RpcError.invalidParams("content is required.");
+      return writeSessionFile(
+        sessionCwd(),
+        stringParam(params, "path"),
+        content,
+        optionalNumber(params, "expectedModifiedAt"),
+      );
+    }
+    case "_baya/file_search":
+      return searchSessionFiles(
+        sessionCwd(),
+        optionalString(params, "query") ?? "",
+        optionalNumber(params, "limit") ?? 100,
+      );
+    case "_baya/file_grep":
+      return grepSessionFiles(
+        sessionCwd(),
+        stringParam(params, "query"),
+        optionalNumber(params, "limit") ?? 120,
+      );
     case "_baya/archive_list":
       return listArchive(sessionCwd(), stringParam(params, "path"));
     case "_baya/archive_extract":
@@ -114,6 +157,26 @@ export async function handleWorkspaceMethod(
     }
     case "_baya/git_log":
       return gitLog(sessionCwd(), optionalNumber(params, "limit") ?? 20);
+    case "_baya/git_fetch":
+      return gitFetch(sessionCwd());
+    case "_baya/git_pull":
+      return gitPull(sessionCwd());
+    case "_baya/git_stage": {
+      const rawPaths = params["paths"];
+      const paths = Array.isArray(rawPaths)
+        ? rawPaths.filter((p): p is string => typeof p === "string")
+        : undefined;
+      return gitStage(sessionCwd(), paths);
+    }
+    case "_baya/git_unstage": {
+      const rawPaths = params["paths"];
+      const paths = Array.isArray(rawPaths)
+        ? rawPaths.filter((p): p is string => typeof p === "string")
+        : undefined;
+      return gitUnstage(sessionCwd(), paths);
+    }
+    case "_baya/git_commit_diff":
+      return gitCommitDiff(sessionCwd(), stringParam(params, "hash"));
     case "_baya/pr_create":
       return openPullRequest(
         sessionCwd(),
@@ -133,11 +196,23 @@ export async function handleWorkspaceMethod(
     }
     case "_baya/worktree_remove":
       return removeWorktree(stringParam(params, "path"));
-    case "_baya/clipboard_get":
-      return readClipboard();
+    case "_baya/clipboard_get": {
+      const includeImage = params["includeImage"] === true;
+      const textResult = await readClipboard().catch(() => ({ text: "" }));
+      if (includeImage) {
+        const img = await readClipboardImage().catch(() => null);
+        if (img) return { text: textResult.text, ...img };
+      }
+      return textResult;
+    }
     case "_baya/clipboard_set": {
+      const imageBase64 = params["imageBase64"];
+      if (typeof imageBase64 === "string" && imageBase64.trim()) {
+        return writeClipboardImage(imageBase64);
+      }
       const text = params["text"];
-      if (typeof text !== "string") throw RpcError.invalidParams("text is required.");
+      if (typeof text !== "string")
+        throw RpcError.invalidParams("text or imageBase64 is required.");
       return writeClipboard(text);
     }
     case "_baya/terminal_theme":
@@ -157,11 +232,18 @@ export async function handleWorkspaceMethod(
     case "_baya/preview_list":
       return { previews: previewProxies.list() };
     case "_baya/screen_info": {
-      // Where the phone's Moonlight core reaches Sunshine: this computer's
-      // tailnet name, and whether Sunshine is ready to stream.
+      // Where the phone's Moonlight core reaches Sunshine/Apollo: this computer's
+      // tailnet name, whether it is ready, and whether Apollo virtual display is available.
       const [state, self] = await Promise.all([sunshineState(), tailnetSelf()]);
       return { ...state, address: self?.dnsName ?? null };
     }
+    case "_baya/screen_virtual_display":
+      return configureVirtualDisplay({
+        enabled: params["enabled"] === true,
+        width: optionalNumber(params, "width"),
+        height: optionalNumber(params, "height"),
+        fps: optionalNumber(params, "fps"),
+      });
     case "_baya/screen_install":
       // Remote control asked for and Sunshine not here yet: put it in.
       return installSunshine();

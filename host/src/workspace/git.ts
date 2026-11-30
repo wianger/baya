@@ -185,6 +185,12 @@ export async function gitStatus(cwd: string): Promise<Json> {
     const [added, removed, path] = line.split("\t");
     if (path) counts.set(path, [Number(added) || 0, Number(removed) || 0]);
   }
+  const stagedSet = new Set(
+    (await git(repo, ["diff", "--cached", "--name-only"]).catch(() => ""))
+      .split(/\r?\n/u)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
   const files: Json[] = [];
   const names = await git(repo, ["diff", "--name-status", "HEAD"]).catch(() => "");
   for (const line of names.split("\n")) {
@@ -192,10 +198,10 @@ export async function gitStatus(cwd: string): Promise<Json> {
     const path = rest.at(-1);
     if (!status || !path) continue;
     const [added, removed] = counts.get(path) ?? [0, 0];
-    files.push({ path, status: status[0], added, removed });
+    files.push({ path, status: status[0], added, removed, staged: stagedSet.has(path) });
   }
   for (const path of await untrackedFiles(repo)) {
-    files.push({ path, status: "?", added: 0, removed: 0 });
+    files.push({ path, status: "?", added: 0, removed: 0, staged: false });
   }
   return {
     root: repo,
@@ -500,4 +506,81 @@ export async function gitLog(cwd: string, limit = 20): Promise<{ commits: Commit
     if (hash) commits.push({ hash, subject, author, relative: relativeTime });
   }
   return { commits };
+}
+
+/** Fetches remote tracking refs (`git fetch --prune`). */
+export async function gitFetch(cwd: string): Promise<{ ok: true; output: string }> {
+  const repo = await root(cwd);
+  const output = (await git(repo, ["fetch", "--prune"])).trim();
+  return { ok: true, output };
+}
+
+/** Fast-forward pulls the current branch (`git pull --ff-only`). */
+export async function gitPull(cwd: string): Promise<{ ok: true; output: string }> {
+  const repo = await root(cwd);
+  const output = (await git(repo, ["pull", "--ff-only"])).trim();
+  return { ok: true, output };
+}
+
+/** Stages [paths] (or all changes if empty) and returns refreshed git status. */
+export async function gitStage(cwd: string, paths?: string[]): Promise<Json> {
+  const repo = await root(cwd);
+  const clean = (paths ?? []).map((p) => p.trim()).filter(Boolean);
+  if (clean.length === 0) {
+    await git(repo, ["add", "-A"]);
+  } else {
+    for (const p of clean) inside(repo, p);
+    await git(repo, ["add", "--", ...clean]);
+  }
+  return gitStatus(repo);
+}
+
+/** Unstages [paths] (or all staged changes if empty) and returns refreshed git status. */
+export async function gitUnstage(cwd: string, paths?: string[]): Promise<Json> {
+  const repo = await root(cwd);
+  const clean = (paths ?? []).map((p) => p.trim()).filter(Boolean);
+  if (clean.length === 0) {
+    await git(repo, ["reset", "HEAD"]);
+  } else {
+    for (const p of clean) inside(repo, p);
+    await git(repo, ["reset", "HEAD", "--", ...clean]);
+  }
+  return gitStatus(repo);
+}
+
+/** Returns metadata and unified diff for a specific commit [hash]. */
+export async function gitCommitDiff(
+  cwd: string,
+  hash: string,
+): Promise<{
+  hash: string;
+  subject: string;
+  author: string;
+  relative: string;
+  stat: string;
+  diff: string;
+  truncated: boolean;
+}> {
+  const clean = hash.trim();
+  if (!/^[0-9a-f]{4,40}$/iu.test(clean)) {
+    throw RpcError.invalidParams("Invalid commit hash.");
+  }
+  const repo = await root(cwd);
+  const metaRaw = await git(repo, ["show", "-s", "--format=%h\t%s\t%an\t%ar", clean]);
+  const [shortHash = clean, subject = "", author = "", relativeTime = ""] = metaRaw
+    .trim()
+    .split("\t");
+  const stat = (await git(repo, ["show", "--stat", "--format=", clean])).trim();
+  const fullDiff = await git(repo, ["show", "--patch", "--format=", "--no-color", clean]);
+  const maxChars = 128 * 1024;
+  const truncated = fullDiff.length > maxChars;
+  return {
+    hash: shortHash,
+    subject,
+    author,
+    relative: relativeTime,
+    stat,
+    diff: truncated ? fullDiff.slice(0, maxChars) : fullDiff,
+    truncated,
+  };
 }

@@ -37,7 +37,7 @@ export function hostLabel(): HostLabel {
 }
 
 /** One port per label so a Windows and a WSL host can listen side by side. */
-function tailnetPairPort(label: HostLabel = hostLabel()): number {
+export function tailnetPairPort(label: HostLabel = hostLabel()): number {
   const override = Number(process.env["BAYA_TAILNET_PORT"]);
   if (Number.isInteger(override) && override > 0) return override;
   return label === "windows" ? 7481 : 7480;

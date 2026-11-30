@@ -63,9 +63,14 @@ import {
 import { DirectServer } from "./transport/direct_server.ts";
 import {
   cleanUpAfterUpdate,
+  clearPendingUpdate,
   compareVersions,
   installRelease,
   latestHostRelease,
+  rollbackRelease,
+  smokeVerifyBinary,
+  verifyRunningHealth,
+  writePendingUpdate,
 } from "./update.ts";
 import { resolveDirectory } from "./workspace/directories.ts";
 
@@ -546,11 +551,49 @@ async function update(args: ParsedArgs): Promise<void> {
     );
   }
   out(dim(`Downloading Baya ${release.version}…`));
-  await installRelease(release, process.execPath);
-  out(ok(`Updated to ${release.version}`));
-  if (await hostStatus()) {
+  await installRelease(release, process.execPath, {
+    verifyBinary: (staged) => smokeVerifyBinary(staged, release.version),
+  });
+  out(ok(`Installed ${release.version}; verifying host health…`));
+  const wasRunning = Boolean(await hostStatus());
+  if (wasRunning) {
+    writePendingUpdate({
+      fromVersion: current,
+      toVersion: release.version,
+      executable: process.execPath,
+      backup: `${process.execPath}.old`,
+      startedAt: new Date().toISOString(),
+    });
     await stopHost();
-    await printStatus(await startBackground());
+    let restarted: Awaited<ReturnType<typeof startBackground>> | null = null;
+    try {
+      restarted = await startBackground();
+    } catch {
+      restarted = null;
+    }
+    const healthy =
+      restarted !== null &&
+      (await verifyRunningHealth(async () => Boolean(await hostStatus()), {
+        timeoutMs: 10_000,
+        intervalMs: 500,
+      }));
+    if (!healthy || !restarted) {
+      await stopHost().catch(() => {});
+      const rolledBack = rollbackRelease(process.execPath);
+      if (rolledBack) {
+        await startBackground().catch(() => {});
+        throw new Error(
+          `Baya ${release.version} failed health check after restart; automatically rolled back to ${current}.`,
+        );
+      }
+      throw new Error(`Baya ${release.version} failed health check after restart.`);
+    }
+    clearPendingUpdate();
+    cleanUpAfterUpdate(process.execPath);
+    await printStatus(restarted);
+  } else {
+    clearPendingUpdate();
+    cleanUpAfterUpdate(process.execPath);
   }
 }
 

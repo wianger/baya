@@ -34,3 +34,31 @@ export interface SessionFileContent {
   binary: boolean;
   truncated: boolean;
 }
+
+export interface FileSearchEntry {
+  name: string;
+  path: string;
+  relativePath: string;
+}
+
+export interface FileSearchResult {
+  root: string;
+  query: string;
+  files: FileSearchEntry[];
+  truncated: boolean;
+}
+
+export interface FileGrepMatch {
+  path: string;
+  relativePath: string;
+  line: number;
+  column: number;
+  text: string;
+}
+
+export interface FileGrepResult {
+  root: string;
+  query: string;
+  matches: FileGrepMatch[];
+  truncated: boolean;
+}

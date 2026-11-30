@@ -6,7 +6,9 @@ import { logOnce } from "../log_once.ts";
 import { pairPhone } from "../pairing/service.ts";
 import { packageVersion } from "../runtime/version.ts";
 import { sunshineState } from "../screen/sunshine.ts";
+import { directEndpoint, tailnetPairPort, tailnetSelf } from "../tailnet/pairing_server.ts";
 import type { DataFrame } from "../transport/noise.ts";
+import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
 import { resolveDirectory } from "../workspace/directories.ts";
 import { openDownload, uploads } from "../workspace/transfer.ts";
 import type { Conversation, HubPhone, SessionHub } from "./hub.ts";
@@ -214,6 +216,16 @@ export class PhoneConnection implements HubPhone {
       }
       case "session/load":
         return this.session(params).attach(this, true);
+      case "_baya/history_page": {
+        const sess = this.session(params);
+        if ("historyPage" in sess && typeof sess.historyPage === "function") {
+          return sess.historyPage(
+            numberParam(params, "beforeIndex"),
+            optionalNumber(params, "limit") ?? 400,
+          );
+        }
+        return { updates: [], earliestIndex: 0, totalUpdates: 0, hasMore: false };
+      }
       case "session/prompt":
         return this.session(params).prompt(this, params);
       case "session/set_config_option":
@@ -374,6 +386,17 @@ export class PhoneConnection implements HubPhone {
   }
 
   private async initialize(): Promise<Json> {
+    const [screen, agents, tailnetEndpoint] = await Promise.all([
+      sunshineState().then((s) => s.ready),
+      this.hub.agents(),
+      tailnetSelf()
+        .then((self) => (self ? directEndpoint(self) : null))
+        .catch(() => null),
+    ]);
+    const endpoints = discoverCandidateEndpoints({
+      tailnetEndpoint,
+      localPort: tailnetPairPort(),
+    });
     return {
       protocolVersion: PROTOCOL_VERSION,
       agentInfo: { name: "baya", title: "Baya", version: packageVersion() },
@@ -388,8 +411,9 @@ export class PhoneConnection implements HubPhone {
         [BAYA_META]: {
           hostname: hostname(),
           // Whether this computer's screen can be controlled from the phone.
-          screen: (await sunshineState()).ready,
-          agents: (await this.hub.agents()).map(({ id, name, available }) => ({
+          screen,
+          endpoints,
+          agents: agents.map(({ id, name, available }) => ({
             id,
             name,
             available,

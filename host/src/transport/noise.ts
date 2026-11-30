@@ -5,7 +5,10 @@ import {
   createHmac,
   createPrivateKey,
   createPublicKey,
+  decapsulate,
   diffieHellman,
+  encapsulate,
+  generateKeyPairSync,
   randomBytes,
 } from "node:crypto";
 
@@ -33,6 +36,39 @@ const MAX_MESSAGE = 65_535;
 
 const PKCS8_X25519 = Buffer.from("302e020100300506032b656e04220420", "hex");
 const SPKI_X25519 = Buffer.from("302a300506032b656e032100", "hex");
+/** ASN.1 SPKI DER prefix for FIPS 203 ML-KEM-768 raw 1184-byte encapsulation keys. */
+const SPKI_MLKEM768 = Buffer.from("308204b2300b0609608648016503040402038204a100", "hex");
+export const MLKEM768_EK_LEN = 1184;
+export const MLKEM768_CT_LEN = 1088;
+
+/** Encapsulates a 32-byte shared secret to a raw 1184-byte FIPS 203 ML-KEM-768 key. */
+export function encapsulateMlKem768(rawEncapsulationKey: Uint8Array): {
+  ciphertext: Buffer;
+  sharedKey: Buffer;
+} {
+  if (rawEncapsulationKey.length !== MLKEM768_EK_LEN) {
+    throw new NoiseError("Invalid ML-KEM-768 encapsulation key length.");
+  }
+  const pub = createPublicKey({
+    key: Buffer.concat([SPKI_MLKEM768, rawEncapsulationKey]),
+    format: "der",
+    type: "spki",
+  });
+  return encapsulate(pub);
+}
+
+/** Generates an ephemeral ML-KEM-768 keypair (used in tests and host-initiated checks). */
+export function generateMlKem768KeyPair(): {
+  encapsulationKey: Buffer;
+  decapsulate: (ciphertext: Uint8Array) => Buffer;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync("ml-kem-768");
+  const der = publicKey.export({ type: "spki", format: "der" });
+  return {
+    encapsulationKey: Buffer.from(der.subarray(der.length - MLKEM768_EK_LEN)),
+    decapsulate: (ciphertext: Uint8Array) => decapsulate(privateKey, Buffer.from(ciphertext)),
+  };
+}
 
 export class NoiseError extends Error {
   override readonly name = "NoiseError";
@@ -201,6 +237,8 @@ interface Session {
   handshakeHash: Buffer;
   /** The other side's static public key. */
   remoteStatic: Buffer;
+  /** True when ML-KEM-768 hybrid post-quantum key material was mixed into the keys. */
+  postQuantum: boolean;
 }
 
 /** The phone's side: knows the computer's static key up front. */
@@ -232,18 +270,29 @@ export class Initiator {
     return Buffer.concat([this.e.publicKey, encryptedStatic, this.state.encryptAndHash(payload)]);
   }
 
-  /** <- e, ee, se */
-  readMessage(message: Uint8Array): { payload: Buffer; session: Session } {
+  /** <- e, ee, se (+ optional ML-KEM-768 hybrid mixKey before split) */
+  readMessage(
+    message: Uint8Array,
+    decapsulatePq?: (payload: Buffer) => Uint8Array | null,
+  ): { payload: Buffer; session: Session } {
     if (message.length < DH_LEN + TAG_LEN) throw new NoiseError("Handshake reply too short.");
     const re = Buffer.from(message.subarray(0, DH_LEN));
     this.state.mixHash(re);
     this.state.mixKey(dh(this.e, re));
     this.state.mixKey(dh(this.s, re));
     const payload = this.state.decryptAndHash(message.subarray(DH_LEN));
+    const pqSecret = decapsulatePq?.(payload) ?? null;
+    if (pqSecret) this.state.mixKey(pqSecret);
     const [send, receive] = this.state.split();
     return {
       payload,
-      session: { send, receive, handshakeHash: this.state.hash, remoteStatic: this.rs },
+      session: {
+        send,
+        receive,
+        handshakeHash: this.state.hash,
+        remoteStatic: this.rs,
+        postQuantum: pqSecret !== null,
+      },
     };
   }
 }
@@ -278,17 +327,27 @@ export class Responder {
     return { payload, remoteStatic: rs };
   }
 
-  /** <- e, ee, se */
-  writeMessage(payload: Uint8Array): { message: Buffer; session: Session } {
+  /** <- e, ee, se (+ optional ML-KEM-768 hybrid mixKey before split) */
+  writeMessage(
+    payload: Uint8Array,
+    pqSharedSecret?: Uint8Array | null,
+  ): { message: Buffer; session: Session } {
     if (!this.re || !this.rs) throw new NoiseError("Read the first message first.");
     this.state.mixHash(this.e.publicKey);
     this.state.mixKey(dh(this.e, this.re));
     this.state.mixKey(dh(this.e, this.rs));
     const message = Buffer.concat([this.e.publicKey, this.state.encryptAndHash(payload)]);
+    if (pqSharedSecret) this.state.mixKey(pqSharedSecret);
     const [receive, send] = this.state.split();
     return {
       message,
-      session: { send, receive, handshakeHash: this.state.hash, remoteStatic: this.rs },
+      session: {
+        send,
+        receive,
+        handshakeHash: this.state.hash,
+        remoteStatic: this.rs,
+        postQuantum: Boolean(pqSharedSecret),
+      },
     };
   }
 }

@@ -16,15 +16,20 @@ import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 
 const API = { host: "127.0.0.1", port: 47990 };
-const EXECUTABLE = "C:\\Program Files\\Sunshine\\sunshine.exe";
+const EXECUTABLES = [
+  { kind: "apollo" as const, path: "C:\\Program Files\\Apollo\\apollo.exe" },
+  { kind: "sunshine" as const, path: "C:\\Program Files\\Sunshine\\sunshine.exe" },
+];
 
 interface Account {
   username: string;
   password: string;
 }
 
+export type StreamServerKind = "apollo" | "sunshine";
+
 export type SunshineState =
-  | { ready: true }
+  | { ready: true; serverKind?: StreamServerKind; virtualDisplaySupported?: boolean }
   | { ready: false; reason: "not_windows" | "not_installed" | "not_running" | "foreign_account" };
 
 export interface SunshineOptions {
@@ -101,14 +106,46 @@ function api(
   });
 }
 
+async function detectServerKind(
+  account: Account | null,
+  opts: SunshineOptions,
+  apolloInstalled: boolean,
+): Promise<{ serverKind: StreamServerKind; virtualDisplaySupported: boolean }> {
+  if (apolloInstalled) return { serverKind: "apollo", virtualDisplaySupported: true };
+  if (!account) return { serverKind: "sunshine", virtualDisplaySupported: false };
+  try {
+    const cfg = await api("GET", "/api/config", {
+      account,
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.port ? { port: opts.port } : {}),
+    });
+    const json = cfg.json ?? {};
+    const isApollo =
+      "headless_mode" in json ||
+      "virtual_display_mode" in json ||
+      "dd_configuration_option" in json ||
+      String(json["sunshine_name"] ?? "")
+        .toLowerCase()
+        .includes("apollo");
+    return {
+      serverKind: isApollo ? "apollo" : "sunshine",
+      virtualDisplaySupported: isApollo,
+    };
+  } catch {
+    return { serverKind: "sunshine", virtualDisplaySupported: false };
+  }
+}
+
 /**
- * Whether Sunshine can stream this screen now, setting Baya's account on
- * a fresh install.
+ * Whether Sunshine or Apollo can stream this screen now, setting Baya's account
+ * on a fresh install.
  */
 export async function sunshineState(opts: SunshineOptions = {}): Promise<SunshineState> {
   const platform = opts.platform ?? process.platform;
   if (platform !== "win32") return { ready: false, reason: "not_windows" };
-  const exists = opts.executableExists ?? (() => existsSync(EXECUTABLE));
+  const apolloInstalled = !opts.executableExists && existsSync(EXECUTABLES[0]!.path);
+  const exists =
+    opts.executableExists ?? (() => EXECUTABLES.some((entry) => existsSync(entry.path)));
   if (!exists()) return { ready: false, reason: "not_installed" };
   const home = opts.bayaHome ?? BAYA_HOME;
   let account = readAccount(home);
@@ -122,7 +159,10 @@ export async function sunshineState(opts: SunshineOptions = {}): Promise<Sunshin
   } catch {
     return { ready: false, reason: "not_running" };
   }
-  if (probe.status === 200) return { ready: true };
+  if (probe.status === 200) {
+    const caps = await detectServerKind(account, opts, apolloInstalled);
+    return { ready: true, ...caps };
+  }
   // A fresh install sends everything to /welcome until an account exists.
   if (probe.status === 307 || probe.status === 302) {
     const created = { username: "baya", password: randomBytes(18).toString("base64url") };
@@ -139,19 +179,70 @@ export async function sunshineState(opts: SunshineOptions = {}): Promise<Sunshin
       if (!opts.bayaHome) ensureBayaHome();
       writeFileAtomicSync(accountPath(home), `${JSON.stringify(created, null, 2)}\n`, 0o600);
       account = created;
-      return (
-        await api("GET", "/api/pin", {
-          account,
-          ...(opts.host ? { host: opts.host } : {}),
-          ...(opts.port ? { port: opts.port } : {}),
-        })
-      ).status === 200
-        ? { ready: true }
-        : { ready: false, reason: "foreign_account" };
+      if (
+        (
+          await api("GET", "/api/pin", {
+            account,
+            ...(opts.host ? { host: opts.host } : {}),
+            ...(opts.port ? { port: opts.port } : {}),
+          })
+        ).status === 200
+      ) {
+        const caps = await detectServerKind(account, opts, apolloInstalled);
+        return { ready: true, ...caps };
+      }
+      return { ready: false, reason: "foreign_account" };
     }
   }
   // Someone set Sunshine up by hand: `baya remote login` takes that account.
   return { ready: false, reason: "foreign_account" };
+}
+
+/**
+ * Configures Apollo's built-in headless virtual display to match the phone's
+ * aspect ratio and refresh rate (`enabled: true`), or restores default mode.
+ */
+export async function configureVirtualDisplay(
+  params: {
+    enabled: boolean;
+    width?: number | undefined;
+    height?: number | undefined;
+    fps?: number | undefined;
+  },
+  opts: SunshineOptions = {},
+): Promise<{ ok: boolean; serverKind: StreamServerKind; virtualDisplay: boolean }> {
+  const home = opts.bayaHome ?? BAYA_HOME;
+  const account = readAccount(home);
+  if (!account) {
+    return { ok: false, serverKind: "sunshine", virtualDisplay: false };
+  }
+  const body: Record<string, unknown> = {
+    headless_mode: params.enabled ? "enabled" : "disabled",
+    dd_configuration_option: params.enabled ? "ensure_only_display" : "disabled",
+  };
+  if (params.enabled && params.width && params.height) {
+    body["dd_resolution_option"] = "auto";
+    body["dd_manual_resolution"] = `${Math.round(params.width)}x${Math.round(params.height)}`;
+  }
+  if (params.enabled && params.fps) {
+    body["dd_refresh_rate_option"] = "auto";
+    body["dd_manual_refresh_rate"] = String(Math.round(params.fps));
+  }
+  try {
+    const res = await api("POST", "/api/config", {
+      account,
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.port ? { port: opts.port } : {}),
+      body,
+    });
+    return {
+      ok: res.status === 200,
+      serverKind: "apollo",
+      virtualDisplay: params.enabled && res.status === 200,
+    };
+  } catch {
+    return { ok: false, serverKind: "sunshine", virtualDisplay: false };
+  }
 }
 
 /** Keeps an account someone set in Sunshine's web UI, after checking it. */
@@ -242,7 +333,7 @@ export async function installSunshine(): Promise<SunshineState> {
     child.once("exit", resolve);
   });
   // Already there counts too: winget says so with a code of its own.
-  if (code !== 0 && !existsSync(EXECUTABLE)) {
+  if (code !== 0 && !EXECUTABLES.some((entry) => existsSync(entry.path))) {
     throw new Error("winget could not install Sunshine on the computer.");
   }
   // Its service takes a moment to answer after the install.

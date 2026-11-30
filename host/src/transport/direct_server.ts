@@ -7,10 +7,12 @@ import { logOnce } from "../log_once.ts";
 import type { Ed25519Keypair } from "../pairing/crypto.ts";
 import { getOrCreateEd25519Keypair } from "../pairing/storage.ts";
 import {
+  encapsulateMlKem768,
   type KeyPair,
   keyPairFromPrivate,
   MAX_DATA_BYTES,
   MessageReader,
+  MLKEM768_EK_LEN,
   NoiseError,
   Responder,
   sealData,
@@ -123,7 +125,10 @@ export class DirectServer {
   ): void {
     const responder = new Responder({ prologue: PROLOGUE, staticKey: noise });
     const { payload, remoteStatic } = responder.readMessage(hello);
-    const claim = JSON.parse(payload.toString("utf8")) as { ed25519?: unknown };
+    const claim = JSON.parse(payload.toString("utf8")) as {
+      ed25519?: unknown;
+      pqEk?: unknown;
+    };
     if (typeof claim.ed25519 !== "string") {
       throw new NoiseError("The phone's identity is missing.");
     }
@@ -131,7 +136,23 @@ export class DirectServer {
     if (phoneKey.length !== 32 || !x25519PublicFromEd25519(phoneKey).equals(remoteStatic)) {
       throw new NoiseError("The phone's identity does not match its key.");
     }
-    const { message, session } = responder.writeMessage(Buffer.from("{}"));
+    let replyPayload: Record<string, unknown> = {};
+    let pqSharedKey: Buffer | null = null;
+    if (typeof claim.pqEk === "string") {
+      const ekBytes = Buffer.from(claim.pqEk, "base64");
+      if (ekBytes.length === MLKEM768_EK_LEN) {
+        const encap = encapsulateMlKem768(ekBytes);
+        pqSharedKey = encap.sharedKey;
+        replyPayload = {
+          pqSuite: "ml-kem-768",
+          pqCt: encap.ciphertext.toString("base64"),
+        };
+      }
+    }
+    const { message, session } = responder.writeMessage(
+      Buffer.from(JSON.stringify(replyPayload)),
+      pqSharedKey,
+    );
     socket.send(message);
 
     const reader = new MessageReader();

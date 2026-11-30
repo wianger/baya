@@ -15,6 +15,7 @@ import {
 } from "../integrations/codex_app_server.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
+import { agyHasUserSteps } from "./agy.ts";
 import { setTitleForSession, titleForSession } from "./aliases.ts";
 import type { PaneAgent, PaneHost } from "./app.ts";
 import {
@@ -291,11 +292,23 @@ export class PaneSession {
     // from existing watchers.
     if (this.attached.size > 0) this.read();
     this.attached.add(phone);
+    let historyCursor: { earliestIndex: number; totalUpdates: number; hasMore: boolean } | null =
+      null;
     if (replay) {
       const { updates } = this.load();
-      for (const update of updates) this.send(phone, update);
+      const pageSize = 400;
+      const start = updates.length > pageSize ? updates.length - pageSize : 0;
+      const slice = start > 0 ? updates.slice(start) : updates;
+      for (const update of slice) this.send(phone, update);
       this.sent = updates.length;
       for (const update of updates) this.shown.add(JSON.stringify(update));
+      if (start > 0) {
+        historyCursor = {
+          earliestIndex: start,
+          totalUpdates: updates.length,
+          hasMore: true,
+        };
+      }
     }
     if (!replay) this.load();
     if (this.usage) this.send(phone, this.usage);
@@ -343,11 +356,29 @@ export class PaneSession {
             ...(this.pane.blockedMessage ? { message: this.pane.blockedMessage } : {}),
           },
           ...(this.question ? { question: this.question } : {}),
+          ...(historyCursor ? { historyCursor } : {}),
           // Photos go in as files the agent opens.
           promptCapabilities: { image: true },
           canFork: false,
         },
       },
+    };
+  }
+
+  /** Returns an older page of updates prior to [beforeIndex] for massive chats. */
+  historyPage(
+    beforeIndex: number,
+    limit = 400,
+  ): { updates: Update[]; earliestIndex: number; totalUpdates: number; hasMore: boolean } {
+    const { updates } = this.load();
+    const clampedEnd = Math.max(0, Math.min(Math.floor(beforeIndex), updates.length));
+    const clampedLimit = Math.max(1, Math.min(Math.floor(limit), 1000));
+    const start = Math.max(0, clampedEnd - clampedLimit);
+    return {
+      updates: updates.slice(start, clampedEnd),
+      earliestIndex: start,
+      totalUpdates: updates.length,
+      hasMore: start > 0,
     };
   }
 
@@ -621,6 +652,14 @@ export class PaneSession {
       // A pane Baya just started owns no record older than itself.
       const newest = recordsIn(this.pane.agent, this.pane.cwd)[0];
       path = newest && newest.at >= this.since ? newest.path : null;
+    }
+    // If an agy pane resolved to a subagent DB (no user steps), re-bind to the
+    // real user conversation in the same folder instead.
+    if (path && agentFamily(this.pane.agent) === "agy" && !agyHasUserSteps(path)) {
+      const mainRecord = recordsIn(this.pane.agent, this.pane.cwd)[0];
+      if (mainRecord && agyHasUserSteps(mainRecord.path)) {
+        path = mainRecord.path;
+      }
     }
     if (path && path !== this.recordPath) {
       this.unwatch();

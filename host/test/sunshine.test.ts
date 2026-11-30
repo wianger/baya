@@ -115,7 +115,11 @@ describe("Sunshine integration", () => {
       bayaHome: home,
       port,
     });
-    expect(state).toEqual({ ready: true });
+    expect(state).toEqual({
+      ready: true,
+      serverKind: "sunshine",
+      virtualDisplaySupported: false,
+    });
     const saved = JSON.parse(readFileSync(join(home, "sunshine.json"), "utf8")) as {
       username: string;
       password: string;
@@ -150,7 +154,11 @@ describe("Sunshine integration", () => {
         bayaHome: home,
         port,
       }),
-    ).toEqual({ ready: true });
+    ).toEqual({
+      ready: true,
+      serverKind: "sunshine",
+      virtualDisplaySupported: false,
+    });
   });
 
   test("sunshinePin validates PIN format, polls pending pairings, and submits newest id", async () => {

@@ -172,33 +172,63 @@ export function agyRecord(id: string): string | null {
   return existsSync(file) ? file : null;
 }
 
-/** The folder a conversation ran in, from its metadata's workspace URL. */
-export function agyFolder(path: string): string | null {
+/** Inspects [path] once: its workspace folder and whether it contains user turns (step_type = 14). */
+function agyInspect(path: string): { folder: string | null; hasUserSteps: boolean } {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const row = db.prepare("SELECT data FROM trajectory_metadata_blob LIMIT 1").get() as
       | { data: Uint8Array | null }
       | undefined;
     const url = text(at(row?.data ? new Uint8Array(row.data) : null, 1, 1));
-    return url?.startsWith("file://") ? fileURLToPath(url) : null;
+    const folder = url?.startsWith("file://") ? fileURLToPath(url) : null;
+    const userRow = db.prepare("SELECT 1 FROM steps WHERE step_type = 14 LIMIT 1").get();
+    return { folder, hasUserSteps: userRow !== undefined };
   } catch {
-    return null;
+    return { folder: null, hasUserSteps: false };
   } finally {
     db.close();
   }
 }
 
-/** The conversations in [cwd], newest first. */
-export function agyRecordsIn(cwd: string): { id: string; path: string; at: number }[] {
-  const dir = conversations();
+/** True when [path] is a user-driven conversation (not an internal subagent database). */
+export function agyHasUserSteps(path: string): boolean {
+  return agyInspect(path).hasUserSteps;
+}
+
+/** The folder a conversation ran in, from its metadata's workspace URL. */
+export function agyFolder(path: string): string | null {
+  return agyInspect(path).folder;
+}
+
+/**
+ * The user conversations in [cwd], newest first.
+ * Excludes Antigravity subagent databases (which have zero `step_type = 14` user turns)
+ * so chat mirroring never latches onto a finished subagent instead of the main thread.
+ */
+export function agyRecordsIn(
+  cwd: string,
+  dir = conversations(),
+): { id: string; path: string; at: number }[] {
   if (!existsSync(dir)) return [];
   const folder = cwd.replace(/[\\/]+$/u, "");
-  return readdirSync(dir)
-    .filter((n) => n.endsWith(".db"))
-    .map((n) => join(dir, n))
-    .filter((path) => agyFolder(path)?.replace(/[\\/]+$/u, "") === folder)
-    .map((path) => ({ path, id: path.split(/[\\/]/u).pop()!.slice(0, -3), at: lastWrite(path) }))
-    .sort((a, b) => b.at - a.at);
+  const allMatched: { id: string; path: string; at: number; hasUserSteps: boolean }[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".db")) continue;
+    const path = join(dir, name);
+    // Snapshot mtime BEFORE opening SQLite so WAL read-only open never skews ordering.
+    const at = lastWrite(path);
+    const meta = agyInspect(path);
+    if (meta.folder?.replace(/[\\/]+$/u, "") !== folder) continue;
+    allMatched.push({
+      path,
+      id: name.slice(0, -3),
+      at,
+      hasUserSteps: meta.hasUserSteps,
+    });
+  }
+  const userThreads = allMatched.filter((item) => item.hasUserSteps);
+  const chosen = userThreads.length > 0 ? userThreads : allMatched;
+  return chosen.sort((a, b) => b.at - a.at).map(({ id, path, at }) => ({ id, path, at }));
 }
 
 /** Its last write: the database or, in WAL mode, its log. */

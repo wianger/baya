@@ -44,8 +44,8 @@ describe("reviewing changes", () => {
     const status = await gitStatus(dir);
     expect(status["branch"]).toBe("main");
     expect(status["files"]).toEqual([
-      { path: "a.txt", status: "M", added: 2, removed: 2 },
-      { path: "new.txt", status: "?", added: 0, removed: 0 },
+      { path: "a.txt", status: "M", added: 2, removed: 2, staged: false },
+      { path: "new.txt", status: "?", added: 0, removed: 0, staged: false },
     ]);
     const diff = await gitDiff(dir, "a.txt");
     const hunks = diff["hunks"] as ReturnType<typeof parseHunks>;
