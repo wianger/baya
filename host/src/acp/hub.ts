@@ -190,10 +190,19 @@ export class SessionHub {
         if (known) {
           known.update(pane);
         } else {
-          const session = new PaneSession(pane, host, (changed) => this.paneChanged(changed), 0, {
-            ...(alias ? { id: alias } : {}),
-            claimedRecords: () => this.claimedRecords(),
-          });
+          // A pane discovered with no explicit session id must never latch onto
+          // historical records written before this terminal was created.
+          const since = pane.session ? 0 : (pane.createdAt ?? 0);
+          const session = new PaneSession(
+            pane,
+            host,
+            (changed) => this.paneChanged(changed),
+            since,
+            {
+              ...(alias ? { id: alias } : {}),
+              claimedRecords: () => this.claimedRecords(),
+            },
+          );
           this.panes.set(id, session);
           this.paneChanged(session);
         }

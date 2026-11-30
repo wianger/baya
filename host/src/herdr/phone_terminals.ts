@@ -14,15 +14,15 @@ export interface TerminalPhone {
  * Scrollback sent above the screen when a phone attaches so scrolling up in
  * the terminal directly shows the full conversation history.
  */
-const HISTORY = 10_000;
+const HISTORY = 100_000;
 /**
  * Terminal bytes the phone's socket may hold before hc is told to wait. Large
  * enough for the full initial scrollback burst without triggering hc to drop
  * history to a viewport-only paint.
  */
-const SOCKET_BUFFER = 2 * 1024 * 1024;
+const SOCKET_BUFFER = 8 * 1024 * 1024;
 /** The most history one read returns. */
-const MAX_READ = 10_000;
+const MAX_READ = 100_000;
 /** Events that land within this long reach phones as one change. */
 const SETTLE_MS = 150;
 

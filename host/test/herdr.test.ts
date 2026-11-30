@@ -51,18 +51,18 @@ describe("herdr-core", () => {
     const attached = await terminals.attach({ terminal: "t1", stream: 9, cols: 50, rows: 20 });
     expect(attached["terminal"]).toMatchObject({ address: "t1" });
     await until(() => phone.bytes.length === 1);
-    expect(phone.bytes[0]).toEqual({ stream: 9, offset: 0, text: "paint 50x20 history=10000" });
+    expect(phone.bytes[0]).toEqual({ stream: 9, offset: 0, text: "paint 50x20 history=100000" });
 
     terminals.input(9, "ls\r");
     terminals.resize(9, 61, 17);
     await until(() => phone.bytes.length === 3);
     expect(phone.bytes.slice(1)).toEqual([
-      { stream: 9, offset: 25, text: "echo:ls\r" },
-      { stream: 9, offset: 33, text: "size:61x17" },
+      { stream: 9, offset: 26, text: "echo:ls\r" },
+      { stream: 9, offset: 34, text: "size:61x17" },
     ]);
     // Every byte the phone took went back to hc as credit.
     const { credit } = await hc.call("terminal.get", { terminal: "t1" });
-    expect(credit).toBe(43);
+    expect(credit).toBe(44);
 
     // Its program ends on the computer: the phone hears why.
     await hc.call("terminal.kill", { terminal: "t1" });
@@ -97,7 +97,7 @@ describe("herdr-core", () => {
     await until(() => phone.bytes.length === 1);
     // Viewed (so hc keeps its size), not watched only, and the phone told
     // that size before the first paint.
-    expect(phone.bytes[0]).toMatchObject({ stream: 4, text: "paint 100x30 history=10000" });
+    expect(phone.bytes[0]).toMatchObject({ stream: 4, text: "paint 100x30 history=100000" });
     expect(phone.notes.find((n) => n.method === "_baya/terminal_size")?.params).toEqual({
       stream: 4,
       cols: 100,
@@ -127,11 +127,11 @@ describe("herdr-core", () => {
     });
   });
 
-  it("reads a terminal's history as text, at most ten thousand lines", async () => {
+  it("reads a terminal's history as text, at most one hundred thousand lines", async () => {
     core = new HerdrCore(async () => [process.execPath, fake]);
     const terminals = new PhoneTerminals(new Phone(), core);
     expect(await terminals.read("t1", 500)).toMatchObject({ text: "read t1 lines=500" });
-    expect(await terminals.read("t1", 99_999)).toMatchObject({ text: "read t1 lines=10000" });
+    expect(await terminals.read("t1", 200_000)).toMatchObject({ text: "read t1 lines=100000" });
     terminals.close();
   });
 

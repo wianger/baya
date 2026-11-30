@@ -180,6 +180,10 @@ export class HerdrWindow implements PaneHost {
           session: session ? { kind: "id", value: session } : null,
           ...(blockedKind ? { blockedKind } : {}),
           ...(blockedMessage ? { blockedMessage } : {}),
+          ...(typeof terminal["created_ms"] === "number"
+            ? { createdAt: terminal["created_ms"] }
+            : {}),
+          ...(typeof terminal["turn"] === "number" ? { turn: terminal["turn"] } : {}),
           ours: labels[AGENT] !== undefined,
         },
       ];

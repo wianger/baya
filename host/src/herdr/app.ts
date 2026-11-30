@@ -33,6 +33,10 @@ export interface PaneAgent {
   /** Structured reason why the agent is blocked (e.g. permission/question/auth). */
   blockedKind?: string;
   blockedMessage?: string;
+  /** Terminal creation epoch in milliseconds, when reported by herdr-core. */
+  createdAt?: number;
+  /** Completed turn count reported by herdr-core (0 for a brand-new untouched terminal). */
+  turn?: number;
   /** Started by Baya (or moved here by it): it has a tab in herdr's TUI. */
   ours?: boolean;
 }

@@ -335,7 +335,7 @@ export class PaneSession {
       null;
     if (replay) {
       const { updates } = this.load();
-      const pageSize = 400;
+      const pageSize = 800;
       const start = updates.length > pageSize ? updates.length - pageSize : 0;
       const slice = start > 0 ? updates.slice(start) : updates;
       for (const update of slice) this.send(phone, update);
@@ -408,11 +408,11 @@ export class PaneSession {
   /** Returns an older page of updates prior to [beforeIndex] for massive chats. */
   historyPage(
     beforeIndex: number,
-    limit = 400,
+    limit = 1200,
   ): { updates: Update[]; earliestIndex: number; totalUpdates: number; hasMore: boolean } {
     const { updates } = this.load();
     const clampedEnd = Math.max(0, Math.min(Math.floor(beforeIndex), updates.length));
-    const clampedLimit = Math.max(1, Math.min(Math.floor(limit), 1000));
+    const clampedLimit = Math.max(1, Math.min(Math.floor(limit), 4000));
     const start = Math.max(0, clampedEnd - clampedLimit);
     return {
       updates: updates.slice(start, clampedEnd),
@@ -706,7 +706,11 @@ export class PaneSession {
       path = locateRecord(this.pane.agent, session.value, this.pane.cwd);
     else if (this.knownRecord)
       path = locateRecord(this.pane.agent, this.knownRecord, this.pane.cwd);
-    else if (agentFamily(this.pane.agent)) {
+    else if (this.pane.turn === 0 && this.pane.status !== "working") {
+      // A brand-new untouched terminal (turn 0, not yet prompted) owns no
+      // conversation record yet — never hijack an earlier session in this cwd.
+      path = null;
+    } else if (agentFamily(this.pane.agent)) {
       // A pane Baya just started must never latch onto an older record or a
       // record already owned by another live session in the same folder.
       const candidate = recordsIn(this.pane.agent, this.pane.cwd).find((r) =>
