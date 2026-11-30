@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { PaneSession } from "../herdr/pane_session.ts";
 import { PhoneTerminals } from "../herdr/phone_terminals.ts";
 import { logOnce } from "../log_once.ts";
 import { pairPhone } from "../pairing/service.ts";
+import { collectObservability } from "../runtime/observability.ts";
 import { packageVersion } from "../runtime/version.ts";
 import { sunshineState } from "../screen/sunshine.ts";
 import { directEndpoint, tailnetPairPort, tailnetSelf } from "../tailnet/pairing_server.ts";
+import { transportStats } from "../transport/direct_server.ts";
 import type { DataFrame } from "../transport/noise.ts";
 import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
+import { discoverAgentTools } from "../workspace/agent_tools.ts";
 import { resolveDirectory } from "../workspace/directories.ts";
 import { openDownload, uploads } from "../workspace/transfer.ts";
 import type { Conversation, HubPhone, SessionHub } from "./hub.ts";
@@ -353,6 +356,20 @@ export class PhoneConnection implements HubPhone {
           ...(typeof space === "string" ? { space } : {}),
           ...(size ?? {}),
         });
+      }
+      case "_baya/ping":
+        return {
+          ts: Date.now(),
+          transport: transportStats(),
+        };
+      case "_baya/observability":
+        return collectObservability(this.hub) as unknown as Json;
+      case "_baya/agent_tools": {
+        const sid = optionalString(params, "sessionId");
+        const sess = sid ? this.hub.get(sid) : undefined;
+        const rawCwd = optionalString(params, "cwd") ?? sess?.record.cwd ?? homedir();
+        const cwd = await resolveDirectory(rawCwd).catch(() => rawCwd);
+        return discoverAgentTools(cwd) as unknown as Json;
       }
       case "_baya/question_answer": {
         const answer = params["answer"];

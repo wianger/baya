@@ -273,16 +273,31 @@ async function stopHost(): Promise<boolean> {
   if (!info || !alive(info.pid)) return false;
   // Asked to stop: the process behind that pid is Baya's (a stale file's
   // pid may be another program's now, left alone).
-  const asked = await controlCall("stop", undefined, 5_000).then(
+  const asked = await controlCall("stop", undefined, 3_000).then(
     () => true,
     () => false,
   );
-  if (!asked) return false;
-  for (let attempt = 0; attempt < 100; attempt++) {
+  if (!asked) {
+    // Control HTTP timed out or failed: fall back to SIGTERM directly.
+    try {
+      process.kill(info.pid, "SIGTERM");
+    } catch {
+      return false;
+    }
+  }
+  for (let attempt = 0; attempt < 50; attempt++) {
     if (!alive(info.pid)) return true;
     await new Promise((done) => setTimeout(done, 100));
   }
-  process.kill(info.pid, "SIGKILL");
+  try {
+    process.kill(info.pid, "SIGKILL");
+  } catch {
+    // Already exited.
+  }
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (!alive(info.pid)) return true;
+    await new Promise((done) => setTimeout(done, 50));
+  }
   return true;
 }
 
@@ -366,11 +381,17 @@ async function runForeground(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
+    // Guarantee the process exits and releases port :7480 even if keep-alive
+    // HTTP sockets linger.
+    const deadline = setTimeout(() => process.exit(0), 1_500);
+    deadline.unref();
     stopTailnet?.();
-    await hookServer?.close();
-    await control?.close();
     hub.stop();
     herdr.dispose();
+    await Promise.race([
+      Promise.allSettled([hookServer?.close(), control?.close()]),
+      new Promise((resolve) => setTimeout(resolve, 600)),
+    ]);
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());

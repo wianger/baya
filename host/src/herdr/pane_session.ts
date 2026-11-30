@@ -103,6 +103,8 @@ export class PaneSession {
   private codexTurnId: string | null = null;
   private codexUnsubscribe: (() => void) | null = null;
   private readonly codexClient: CodexAppServerClient | null;
+  /** Client messageIds already submitted (10 min TTL) so outbox retries stay idempotent. */
+  private readonly seenMessageIds = new Map<string, number>();
 
   constructor(
     pane: PaneAgent,
@@ -151,6 +153,21 @@ export class PaneSession {
 
   get hasQuestion(): boolean {
     return this.question !== null;
+  }
+
+  /** Context usage & active model snapshot for `_baya/observability`. */
+  tokenMetrics(): { contextUsed: number; contextWindow: number; model: string | null } {
+    if (!this.usage && this.recordPath) {
+      // Populate lazily when observability is queried before a phone attaches.
+      this.load();
+    }
+    const used = Number(this.usage?.["used"] ?? 0);
+    const size = Number(this.usage?.["size"] ?? 0);
+    return {
+      contextUsed: Number.isFinite(used) && used > 0 ? used : 0,
+      contextWindow: Number.isFinite(size) && size > 0 ? size : 0,
+      model: this.recordModel ?? this.chosen["model"] ?? null,
+    };
   }
 
   /** What its agent asks through its hook, shown on phones; null when nothing. */
@@ -425,6 +442,18 @@ export class PaneSession {
     const meta = (params["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
     const messageId = typeof meta?.["messageId"] === "string" ? meta["messageId"] : null;
     if (messageId) {
+      const now = Date.now();
+      for (const [key, seenAt] of this.seenMessageIds) {
+        if (now - seenAt > 10 * 60_000) this.seenMessageIds.delete(key);
+      }
+      if (this.seenMessageIds.has(messageId)) {
+        return { stopReason: "end_turn" };
+      }
+      this.seenMessageIds.set(messageId, now);
+      if (this.seenMessageIds.size > 500) {
+        const oldest = this.seenMessageIds.keys().next().value;
+        if (oldest !== undefined) this.seenMessageIds.delete(oldest);
+      }
       this.queued.push({ id: messageId, text, after: this.sent });
       this.tellQueue();
     }

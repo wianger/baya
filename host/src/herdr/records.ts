@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
-import { agyRecord, agyRecordsIn, lastWrite } from "./agy.ts";
+import { agyRecord, agyRecordsIn, agyUsage, lastWrite } from "./agy.ts";
 import {
   fromAgy,
   fromClaude,
@@ -389,7 +389,7 @@ export function readRecord(
   /** The agent's own queue, where its record keeps one (Claude Code). */
   queue?: string[];
 } {
-  if (agentFamily(agent) === "agy") return { ...fromAgy(path), usage: null };
+  if (agentFamily(agent) === "agy") return { ...fromAgy(path), usage: agyUsage(path) };
   const lines = recordLines(path);
   const usage = usageOf(agent, lines);
   const chat = chatOf(agent, lines);

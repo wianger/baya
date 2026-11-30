@@ -11,6 +11,7 @@ import {
   generateKeyPairSync,
   randomBytes,
 } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 /**
  * The Noise Protocol Framework (revision 34), the one pattern Baya uses:
@@ -355,21 +356,47 @@ export class Responder {
 /**
  * Transport framing over Noise: a JSON-RPC message may exceed one Noise
  * message (64 KiB), so each WebSocket frame carries one Noise message whose
- * plaintext is a flag byte (1 = last piece) and a piece of the message.
+ * plaintext starts with a flag byte:
+ *   0 = uncompressed JSON piece (more coming)
+ *   1 = uncompressed JSON piece (last)
+ *   2 = uncompressed DataFrame `[2][stream u32][offset u64][bytes]`
+ *   3 = deflateRaw-compressed JSON piece (more coming)
+ *   4 = deflateRaw-compressed JSON piece (last)
+ *   5 = deflateRaw-compressed DataFrame `[5][stream u32][offset u64][bytes]`
  */
 export const MAX_PIECE = MAX_MESSAGE - TAG_LEN - 1;
+const COMPRESS_JSON_THRESHOLD = 1024;
+const COMPRESS_DATA_THRESHOLD = 512;
 
-export function sealMessage(cipher: CipherState, plaintext: Uint8Array): Buffer[] {
+export function sealMessage(
+  cipher: CipherState,
+  plaintext: Uint8Array,
+  options?: { compress?: boolean },
+): Buffer[] {
+  let payload: Uint8Array = plaintext;
+  let compressed = false;
+  if (options?.compress && plaintext.length >= COMPRESS_JSON_THRESHOLD) {
+    const deflated = deflateRawSync(plaintext, { level: 3 });
+    if (deflated.length + 16 < plaintext.length) {
+      payload = deflated;
+      compressed = true;
+    }
+  }
+  const contFlag = compressed ? 3 : 0;
+  const lastFlag = compressed ? 4 : 1;
   const frames: Buffer[] = [];
   let offset = 0;
   do {
-    const piece = plaintext.subarray(offset, offset + MAX_PIECE);
+    const piece = payload.subarray(offset, offset + MAX_PIECE);
     offset += piece.length;
-    const last = offset >= plaintext.length;
+    const last = offset >= payload.length;
     frames.push(
-      cipher.encrypt(Buffer.alloc(0), Buffer.concat([Buffer.from([last ? 1 : 0]), piece])),
+      cipher.encrypt(
+        Buffer.alloc(0),
+        Buffer.concat([Buffer.from([last ? lastFlag : contFlag]), piece]),
+      ),
     );
-  } while (offset < plaintext.length);
+  } while (offset < payload.length);
   return frames;
 }
 
@@ -383,21 +410,31 @@ export interface DataFrame {
 /** Largest payload inside one Noise data frame: 65 535 - 16 tag - 13 header. */
 export const MAX_DATA_BYTES = MAX_MESSAGE - TAG_LEN - 13;
 
-/** Flag 2: a data frame, `[2][stream u32][offset u64][bytes]`, one Noise message. */
+/** Flag 2 (raw) or 5 (deflateRaw): `[flag][stream u32][offset u64][bytes]`. */
 export function sealData(
   cipher: CipherState,
   stream: number,
   offset: number,
   bytes: Uint8Array,
+  options?: { compress?: boolean },
 ): Buffer {
   if (bytes.length > MAX_DATA_BYTES) {
     throw new NoiseError("Data frame exceeds Noise message limit.");
   }
+  let payload: Uint8Array = bytes;
+  let flag = 2;
+  if (options?.compress && bytes.length >= COMPRESS_DATA_THRESHOLD) {
+    const deflated = deflateRawSync(bytes, { level: 3 });
+    if (deflated.length + 16 < bytes.length && deflated.length <= MAX_DATA_BYTES) {
+      payload = deflated;
+      flag = 5;
+    }
+  }
   const header = Buffer.alloc(13);
-  header[0] = 2;
+  header[0] = flag;
   header.writeUInt32BE(stream, 1);
   header.writeBigUInt64BE(BigInt(offset), 5);
-  return cipher.encrypt(Buffer.alloc(0), Buffer.concat([header, bytes]));
+  return cipher.encrypt(Buffer.alloc(0), Buffer.concat([header, payload]));
 }
 
 /**
@@ -408,6 +445,7 @@ export function sealData(
 export class MessageReader {
   private pieces: Buffer[] = [];
   private size = 0;
+  private compressed: boolean | null = null;
   private readonly limit: number;
 
   constructor(limit = 32 * 1024 * 1024) {
@@ -416,22 +454,38 @@ export class MessageReader {
 
   read(cipher: CipherState, frame: Uint8Array): Buffer | DataFrame | null {
     const plaintext = cipher.decrypt(Buffer.alloc(0), frame);
-    if (plaintext.length >= 13 && plaintext[0] === 2) {
+    if (plaintext.length >= 13 && (plaintext[0] === 2 || plaintext[0] === 5)) {
+      const raw = plaintext.subarray(13);
+      const bytes = plaintext[0] === 5 ? inflateRawSync(raw, { maxOutputLength: this.limit }) : raw;
       return {
         stream: plaintext.readUInt32BE(1),
         offset: Number(plaintext.readBigUInt64BE(5)),
-        bytes: plaintext.subarray(13),
+        bytes,
       };
     }
-    if (plaintext.length < 1 || plaintext[0]! > 1) throw new NoiseError("Bad frame.");
+    if (plaintext.length < 1) throw new NoiseError("Bad frame.");
+    const flag = plaintext[0]!;
+    if (flag !== 0 && flag !== 1 && flag !== 3 && flag !== 4) {
+      throw new NoiseError("Bad frame.");
+    }
+    const isComp = flag === 3 || flag === 4;
+    if (this.compressed === null) this.compressed = isComp;
+    else if (this.compressed !== isComp) throw new NoiseError("Mismatched frame compression.");
     this.size += plaintext.length - 1;
     if (this.size > this.limit) throw new NoiseError("Message too large.");
     this.pieces.push(plaintext.subarray(1));
-    if (plaintext[0] !== 1) return null;
-    const message = Buffer.concat(this.pieces);
+    if (flag === 0 || flag === 3) return null;
+    const raw = Buffer.concat(this.pieces);
+    const wasCompressed = this.compressed;
     this.pieces = [];
     this.size = 0;
-    return message;
+    this.compressed = null;
+    if (!wasCompressed) return raw;
+    try {
+      return inflateRawSync(raw, { maxOutputLength: this.limit });
+    } catch {
+      throw new NoiseError("Failed to inflate compressed frame.");
+    }
   }
 }
 

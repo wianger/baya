@@ -1,0 +1,171 @@
+/**
+ * Host & session observability snapshot: CPU / RAM / uptime, Noise transport
+ * RTT & compression ratio, and per-session Token usage + estimated USD cost.
+ */
+import { arch, cpus, freemem, hostname, loadavg, platform, totalmem, uptime } from "node:os";
+import type { SessionHub } from "../acp/hub.ts";
+import { PaneSession } from "../herdr/pane_session.ts";
+import { transportStats } from "../transport/direct_server.ts";
+import { packageVersion } from "./version.ts";
+
+export interface SessionTokenTelemetry {
+  sessionId: string;
+  title: string;
+  agent: string;
+  workspace: string;
+  model: string | null;
+  status: string;
+  contextUsed: number;
+  contextWindow: number;
+  contextPct: number;
+  highContextWarning: boolean;
+  estimatedCostUsd: number;
+}
+
+export interface HostObservabilitySnapshot {
+  collectedAt: number;
+  host: {
+    hostname: string;
+    platform: string;
+    arch: string;
+    version: string;
+    nodeVersion: string;
+    processUptimeSec: number;
+    systemUptimeSec: number;
+    cpuCount: number;
+    loadAvg1m: number;
+    cpuUsagePct: number;
+    memoryTotalBytes: number;
+    memoryUsedBytes: number;
+    memoryUsedPct: number;
+    processRssBytes: number;
+  };
+  transport: {
+    connectedPhones: number;
+    postQuantumLinks: number;
+    compressedLinks: number;
+    lastRttMs: number | null;
+    bytesSent: number;
+    bytesReceived: number;
+    bytesUncompressedSent: number;
+    compressionSavedPct: number;
+  };
+  usage: {
+    activeSessions: number;
+    workingSessions: number;
+    blockedSessions: number;
+    totalContextTokens: number;
+    totalEstimatedCostUsd: number;
+    highContextCount: number;
+    sessions: SessionTokenTelemetry[];
+  };
+}
+
+/** Rough blended USD price per 1M tokens for mobile cost visibility. */
+function blendedRatePerMillion(agent: string, model: string | null): number {
+  const probe = `${agent} ${model ?? ""}`.toLowerCase();
+  if (probe.includes("opus")) return 25.0;
+  if (probe.includes("haiku")) return 1.25;
+  if (probe.includes("claude") || probe.includes("sonnet")) return 4.5;
+  if (probe.includes("deepseek") || probe.includes("dsh")) return 0.45;
+  if (probe.includes("gemini") || probe.includes("agy") || probe.includes("antigravity")) {
+    return 1.75;
+  }
+  if (probe.includes("codex") || probe.includes("gpt") || probe.includes("o3")) return 3.5;
+  return 2.5;
+}
+
+/** Estimates USD cost from token volume + agent/model family (clearly approximate). */
+export function estimateTokenCostUsd(tokens: number, agent: string, model: string | null): number {
+  if (!Number.isFinite(tokens) || tokens <= 0) return 0;
+  const usd = (tokens / 1_000_000) * blendedRatePerMillion(agent, model);
+  return Math.round(usd * 10_000) / 10_000;
+}
+
+export function collectObservability(hub: SessionHub): HostObservabilitySnapshot {
+  const cpuCount = Math.max(1, cpus().length);
+  const load1m = loadavg()[0] ?? 0;
+  const cpuUsagePct =
+    platform() === "win32" ? 0 : Math.min(100, Math.max(0, Math.round((load1m / cpuCount) * 100)));
+  const memTotal = totalmem();
+  const memFree = freemem();
+  const memUsed = Math.max(0, memTotal - memFree);
+  const memUsedPct = memTotal > 0 ? Math.round((memUsed / memTotal) * 100) : 0;
+
+  const net = transportStats();
+  const savedPct =
+    net.bytesUncompressedSent > 0 && net.bytesUncompressedSent > net.bytesSent
+      ? Math.round(((net.bytesUncompressedSent - net.bytesSent) / net.bytesUncompressedSent) * 100)
+      : 0;
+
+  const sessions: SessionTokenTelemetry[] = [];
+  let workingSessions = 0;
+  let blockedSessions = 0;
+  let totalContextTokens = 0;
+  let totalEstimatedCostUsd = 0;
+  let highContextCount = 0;
+
+  for (const conv of hub.list()) {
+    if (!(conv instanceof PaneSession)) continue;
+    const metrics = conv.tokenMetrics();
+    const contextPct =
+      metrics.contextWindow > 0
+        ? Math.min(100, Math.round((metrics.contextUsed / metrics.contextWindow) * 100))
+        : 0;
+    const highContextWarning = contextPct >= 80;
+    const cost = estimateTokenCostUsd(metrics.contextUsed, conv.agent, metrics.model);
+    if (conv.working) workingSessions++;
+    if (conv.blocked || conv.hasQuestion) blockedSessions++;
+    totalContextTokens += metrics.contextUsed;
+    totalEstimatedCostUsd += cost;
+    if (highContextWarning) highContextCount++;
+    sessions.push({
+      sessionId: conv.id,
+      title: conv.record.title || conv.id,
+      agent: conv.agent,
+      workspace: conv.workspace,
+      model: metrics.model,
+      status: conv.blocked || conv.hasQuestion ? "blocked" : conv.working ? "working" : "idle",
+      contextUsed: metrics.contextUsed,
+      contextWindow: metrics.contextWindow,
+      contextPct,
+      highContextWarning,
+      estimatedCostUsd: cost,
+    });
+  }
+
+  sessions.sort((a, b) => b.contextUsed - a.contextUsed);
+
+  return {
+    collectedAt: Date.now(),
+    host: {
+      hostname: hostname(),
+      platform: platform(),
+      arch: arch(),
+      version: packageVersion(),
+      nodeVersion: process.version,
+      processUptimeSec: Math.round(process.uptime()),
+      systemUptimeSec: Math.round(uptime()),
+      cpuCount,
+      loadAvg1m: Math.round(load1m * 100) / 100,
+      cpuUsagePct,
+      memoryTotalBytes: memTotal,
+      memoryUsedBytes: memUsed,
+      memoryUsedPct: memUsedPct,
+      processRssBytes: process.memoryUsage().rss,
+    },
+    transport: {
+      ...net,
+      compressionSavedPct: savedPct,
+    },
+    usage: {
+      activeSessions: sessions.length,
+      workingSessions,
+      blockedSessions,
+      totalContextTokens,
+      totalEstimatedCostUsd: Math.round(totalEstimatedCostUsd * 10_000) / 10_000,
+      highContextCount,
+      sessions,
+    },
+  };
+}

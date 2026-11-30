@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { type AgentDefinition, defaultAgentId, loadConfig } from "../config.ts";
 import { resumeArgs, sessionForPane, setSessionForPane } from "../herdr/aliases.ts";
 import { herdrApp, type PaneAgent, type PaneHost } from "../herdr/app.ts";
+import { herdr } from "../herdr/core.ts";
 import { isMirror, mirrorFor, mirrorList, setMirror } from "../herdr/mirrors.ts";
 import { type AgentSettings, useModelFetcher } from "../herdr/models.ts";
 import { PaneSession, paneSessionId } from "../herdr/pane_session.ts";
@@ -78,6 +79,12 @@ export class SessionHub {
   private readonly followPanes: boolean;
   /** What each mirror tab last told herdr, so it is told only changes. */
   private readonly mirrorStates = new Map<string, string>();
+  /** Terminals whose TUI mirror was manually closed by the user this session. */
+  private readonly dismissedMirrors = new Set<string>();
+  /** Live herdr-core `events.subscribe` channel for sub-second terminal sync. */
+  private coreEventsChannel: number | null = null;
+  private coreEventsRetry: NodeJS.Timeout | undefined;
+  private stopped = false;
 
   constructor(options: { panes?: boolean } = {}) {
     this.followPanes = options.panes ?? false;
@@ -93,7 +100,45 @@ export class SessionHub {
 
   async start(): Promise<void> {
     this.peers = await listPeers();
-    if (this.followPanes) void this.watchPanes(true);
+    if (this.followPanes) {
+      void this.watchPanes(true);
+      void this.watchCoreEvents();
+    }
+  }
+
+  /** Subscribes to herdr-core terminal events so Herdr App launches sync immediately. */
+  private async watchCoreEvents(): Promise<void> {
+    if (this.stopped || this.coreEventsChannel !== null) return;
+    let partial = "";
+    try {
+      const opened = await herdr.open(
+        "events.subscribe",
+        {},
+        {
+          data: (bytes) => {
+            partial += bytes.toString("utf8");
+            const lines = partial.split("\n");
+            partial = lines.pop() ?? "";
+            if (lines.some((l) => l.includes('"method":"event"') || l.includes('"missed"'))) {
+              this.refreshPanesSoon(150);
+            }
+          },
+          close: () => {
+            this.coreEventsChannel = null;
+            if (this.stopped) return;
+            clearTimeout(this.coreEventsRetry);
+            this.coreEventsRetry = setTimeout(() => void this.watchCoreEvents(), 3_000);
+            this.coreEventsRetry.unref();
+          },
+        },
+      );
+      this.coreEventsChannel = opened["channel"] as number;
+    } catch {
+      if (this.stopped) return;
+      clearTimeout(this.coreEventsRetry);
+      this.coreEventsRetry = setTimeout(() => void this.watchCoreEvents(), 5_000);
+      this.coreEventsRetry.unref();
+    }
   }
 
   // ── herdr panes ─────────────────────────────────────────────────────────
@@ -115,7 +160,9 @@ export class SessionHub {
         herdrApp.list().catch(() => null),
       ]);
       if (!inWindow && !server) throw new Error("no herdr");
-      if (inWindow && server && first) await this.repairMirrors(inWindow, server.ids);
+      if (inWindow && server && first) {
+        await this.repairMirrors(inWindow, server.ids, server.titles);
+      }
       if (inWindow && server) await this.syncMirrors(inWindow, server.ids);
       const agents: [PaneAgent, PaneHost][] = [
         ...(inWindow ?? []).map((pane): [PaneAgent, PaneHost] => [pane, herdrWindow]),
@@ -238,37 +285,61 @@ export class SessionHub {
   }
 
   /**
-   * Keeps herdr's TUI tabs that mirror window agents in step: each shows
-   * its agent's status there; a tab whose agent ended closes; a tab closed
-   * by hand is forgotten (the agent stays in the window).
+   * At start: removes orphaned legacy zombie mirror tabs (left over from
+   * earlier restarts where `pane-mirrors.json` was lost), preserves already-live
+   * tracked mirrors instead of duplicating them, and opens mirrors for any live
+   * herdr-core agent pane (both Baya-started and Herdr-App-started) that lacks one.
+   * Mutates `serverPanes` in place so `syncMirrors` never discards new mirrors.
    */
-  /**
-   * At start: each of Baya's window agents gets a TUI tab that attaches
-   * again whenever herdr-core comes back. Tabs from before (a plain attach,
-   * stopped at "lost the core" once the core restarted) are opened anew,
-   * and one missing (a move whose tab failed) is opened.
-   */
-  private async repairMirrors(inWindow: PaneAgent[], serverPanes: Set<string>): Promise<void> {
-    for (const pane of inWindow) {
-      if (!pane.ours) continue;
-      const mirror = mirrorFor(pane.paneId);
-      if (mirror && serverPanes.has(mirror)) {
-        await herdrApp.closePane(mirror).catch(() => {});
+  private async repairMirrors(
+    inWindow: PaneAgent[],
+    serverPanes: Set<string>,
+    serverTitles: Map<string, string>,
+  ): Promise<void> {
+    const trackedPanes = new Set(mirrorList().map(([, paneId]) => paneId));
+    // Clean up legacy zombie mirror tabs (`sh -c 'while :; do h ...'`) that are
+    // no longer tracked in `pane-mirrors.json`.
+    for (const [paneId, title] of serverTitles) {
+      if (trackedPanes.has(paneId)) continue;
+      if (title.startsWith("sh -c 'while :; do h")) {
+        await herdrApp.closePane(paneId).catch(() => {});
+        serverPanes.delete(paneId);
       }
-      setMirror(pane.paneId, null);
-      this.mirrorStates.delete(mirror ?? "");
-      const reopened = await herdrApp
-        .openMirror(pane.cwd, pane.paneId, pane.agent, pane.workspace)
+    }
+
+    for (const pane of inWindow) {
+      const existing = mirrorFor(pane.paneId);
+      if (existing && serverPanes.has(existing)) {
+        // Already mirrored and live in Herdr TUI: keep it without duplicating.
+        continue;
+      }
+      if (existing) {
+        setMirror(pane.paneId, null);
+        this.mirrorStates.delete(existing);
+      }
+      const label = pane.title.trim() || pane.agent;
+      const opened = await herdrApp
+        .openMirror(pane.cwd, pane.paneId, label, pane.workspace)
         .catch(() => null);
-      if (reopened) setMirror(pane.paneId, reopened);
+      if (opened) {
+        setMirror(pane.paneId, opened);
+        serverPanes.add(opened);
+      }
     }
   }
 
   private async syncMirrors(inWindow: PaneAgent[], serverPanes: Set<string>): Promise<void> {
+    // Prune closed/ended mirrors first.
     for (const [terminal, mirror] of mirrorList()) {
       const agent = inWindow.find((p) => p.paneId === terminal);
       if (!serverPanes.has(mirror) || !agent) {
-        if (!agent && serverPanes.has(mirror)) await herdrApp.closePane(mirror).catch(() => {});
+        if (!agent && serverPanes.has(mirror)) {
+          await herdrApp.closePane(mirror).catch(() => {});
+          serverPanes.delete(mirror);
+        } else if (agent && !serverPanes.has(mirror)) {
+          // User closed this mirror tab by hand in Herdr TUI: don't force reopen.
+          this.dismissedMirrors.add(terminal);
+        }
         setMirror(terminal, null);
         this.mirrorStates.delete(mirror);
         continue;
@@ -280,6 +351,25 @@ export class SessionHub {
         .then(() => true)
         .catch(() => false);
       if (reported) this.mirrorStates.set(mirror, state);
+    }
+
+    // Mirror newly launched Herdr-App / Baya agents into Herdr TUI automatically.
+    for (const agent of inWindow) {
+      if (mirrorFor(agent.paneId) || this.dismissedMirrors.has(agent.paneId)) continue;
+      const label = agent.title.trim() || agent.agent;
+      const opened = await herdrApp
+        .openMirror(agent.cwd, agent.paneId, label, agent.workspace)
+        .catch(() => null);
+      if (opened) {
+        setMirror(agent.paneId, opened);
+        serverPanes.add(opened);
+        const state = agent.status === "done" ? "idle" : agent.status;
+        const reported = await herdrApp
+          .reportAgent(opened, agent.agent, state, agent.session?.value)
+          .then(() => true)
+          .catch(() => false);
+        if (reported) this.mirrorStates.set(opened, state);
+      }
     }
   }
 
@@ -401,7 +491,13 @@ export class SessionHub {
   }
 
   stop(): void {
+    this.stopped = true;
     clearTimeout(this.paneTimer);
+    clearTimeout(this.coreEventsRetry);
+    if (this.coreEventsChannel !== null) {
+      herdr.closeChannel(this.coreEventsChannel);
+      this.coreEventsChannel = null;
+    }
     clearTimeout(this.noPhoneAskTimer);
     this.noPhoneAskTimer = undefined;
     for (const settle of [...this.asks.values()]) settle(null);

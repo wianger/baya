@@ -51,6 +51,64 @@ interface SpaceInfo {
   folder: string;
 }
 
+/** Shells that never count as coding agents on their own. */
+const SHELL_NAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "nu",
+  "nushell",
+  "dash",
+  "ash",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "cmd.exe",
+]);
+
+/** Extracts workspace and tab names from herdr-core's `where` label (`baya / tab 5`). */
+function parseWhere(where: string | undefined): { workspace?: string; tab?: string } {
+  if (!where) return {};
+  const parts = where
+    .split("/")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return {};
+  return {
+    ...(parts[0] ? { workspace: parts[0] } : {}),
+    ...(parts[1] ? { tab: parts.slice(1).join(" / ") } : {}),
+  };
+}
+
+/**
+ * Infers a coding agent name from a live terminal's foreground process when
+ * `status.app` has not been reported yet (e.g. an agent just launched inside
+ * a plain shell tab in Herdr App).
+ */
+function inferAgentFromForeground(foreground: Json | undefined): string {
+  if (!foreground) return "";
+  const rawName = typeof foreground["name"] === "string" ? foreground["name"].trim() : "";
+  const argv = Array.isArray(foreground["argv"])
+    ? foreground["argv"].filter((x): x is string => typeof x === "string")
+    : [];
+  const candidates = [rawName, ...argv.slice(0, 3).map((arg) => arg.split(/[\\/]/u).pop() ?? arg)]
+    .map((s) => s.toLowerCase().replace(/\.exe$/u, ""))
+    .filter(Boolean);
+
+  for (const token of candidates) {
+    if (SHELL_NAMES.has(token)) continue;
+    if (token === "claude" || token === "claude-code") return "claude-code";
+    if (token === "codex" || token === "codex-acp") return "codex";
+    if (token === "dsh" || token === "dsh-tui" || token === "dst") return "dsh-tui";
+    if (token === "pi" || token === "pi-acp") return "pi";
+    if (token === "agy" || token === "antigravity" || token === "antigravity-cli") {
+      return "antigravity";
+    }
+  }
+  return "";
+}
+
 export class HerdrWindow implements PaneHost {
   readonly inWindow = true;
 
@@ -73,15 +131,25 @@ export class HerdrWindow implements PaneHost {
     const spaces = await this.spaceList();
     return terminals.flatMap((terminal) => {
       const labels = (terminal["labels"] as Record<string, string> | undefined) ?? {};
-      const space = labels[SPACE];
+      const foreground = terminal["foreground"] as Json | undefined;
       const status = terminal["status"] as Json | null | undefined;
-      const agent = labels[AGENT] ?? (typeof status?.["app"] === "string" ? status["app"] : "");
-      // In the window, and an agent: one conversation.
-      if (!space || !agent || terminal["state"] !== "live") return [];
+      const agent =
+        labels[AGENT] ??
+        (typeof status?.["app"] === "string" && status["app"].trim() ? status["app"].trim() : "") ??
+        inferAgentFromForeground(foreground);
+      const resolvedAgent = agent || inferAgentFromForeground(foreground);
+      // Any live herdr-core terminal running an agent (whether started by Baya,
+      // Herdr App with `herdr.space`, or a fresh Herdr App tab with `where`).
+      if (!resolvedAgent || terminal["state"] !== "live") return [];
+      const cwd = String(foreground?.["cwd"] ?? terminal["cwd"] ?? "");
+      const parsedWhere = parseWhere(labels["where"]);
+      const space =
+        labels[SPACE] ||
+        (parsedWhere.workspace
+          ? `where-${createHash("sha256").update(parsedWhere.workspace.toLowerCase()).digest("hex").slice(0, 12)}`
+          : "");
+      if (!space) return [];
       const state = String(status?.["state"] ?? "unknown");
-      const cwd = String(
-        (terminal["foreground"] as Json | undefined)?.["cwd"] ?? terminal["cwd"] ?? "",
-      );
       const session = labels[AGENT_SESSION];
       const blockedKind =
         typeof status?.["kind"] === "string" && status["kind"].trim()
@@ -94,9 +162,9 @@ export class HerdrWindow implements PaneHost {
       return [
         {
           paneId: String(terminal["address"]),
-          tabId: labels["herdr.tab"] ?? "",
+          tabId: labels["herdr.tab"] ?? parsedWhere.tab ?? "",
           workspaceId: space,
-          agent,
+          agent: resolvedAgent,
           status: (["idle", "working", "blocked", "done"].includes(state)
             ? state
             : state === "error"
@@ -105,7 +173,10 @@ export class HerdrWindow implements PaneHost {
           cwd,
           title: String(terminal["title"] ?? ""),
           workspace:
-            labels[WORKSPACE] || spaces.find((s) => s.id === space)?.name || folderName(cwd),
+            labels[WORKSPACE] ||
+            spaces.find((s) => s.id === space)?.name ||
+            parsedWhere.workspace ||
+            folderName(cwd),
           session: session ? { kind: "id", value: session } : null,
           ...(blockedKind ? { blockedKind } : {}),
           ...(blockedMessage ? { blockedMessage } : {}),

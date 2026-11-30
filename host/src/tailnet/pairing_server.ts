@@ -223,6 +223,7 @@ export class TailnetPairingServer {
   }
 
   close(): void {
+    this.server?.closeAllConnections?.();
     this.server?.close();
     this.server = null;
   }

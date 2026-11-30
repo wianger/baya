@@ -176,11 +176,21 @@ class HerdrApp implements PaneHost {
     return (await this.list()).agents;
   }
 
-  /** Every pane's id, and the agents among them. */
-  async list(): Promise<{ ids: Set<string>; agents: PaneAgent[] }> {
+  /** Every pane's id and title, and the agents among them. */
+  async list(): Promise<{
+    ids: Set<string>;
+    titles: Map<string, string>;
+    agents: PaneAgent[];
+  }> {
     const result = await this.call("pane.list", {});
     const panes = (result["panes"] as Json[] | undefined) ?? [];
     const ids = new Set(panes.map((pane) => String(pane["pane_id"])));
+    const titles = new Map(
+      panes.map((pane) => [
+        String(pane["pane_id"]),
+        String(pane["terminal_title_stripped"] ?? pane["terminal_title"] ?? ""),
+      ]),
+    );
     const spaces = await this.call("workspace.list", {}).catch(() => ({}) as Json);
     const label = new Map(
       ((spaces["workspaces"] as Json[] | undefined) ?? []).map((w) => [
@@ -210,7 +220,7 @@ class HerdrApp implements PaneHost {
         },
       ];
     });
-    return { ids, agents };
+    return { ids, titles, agents };
   }
 
   /** Types [text] into the agent in [paneId] and presses Enter. */
@@ -271,13 +281,15 @@ class HerdrApp implements PaneHost {
     if (!/^[A-Za-z0-9._:@/-]+$/u.test(terminal)) {
       throw new Error("Invalid terminal address.");
     }
-    const pane = await this.tabFor(cwd, label, space);
-    // Attached again whenever herdr-core comes back (it restarts, and a
-    // plain attach then stops at "lost the core"); the tab closes with it.
+    const cleanLabel = label.replace(/[\0\r\n'"]/gu, "").trim() || terminal;
+    const tabLabel = `${cleanLabel} (${terminal})`;
+    const pane = await this.tabFor(cwd, tabLabel, space);
+    // Emit a clean OSC title so the TUI tab never displays raw `sh -c 'while :; do ...'`,
+    // and keep re-attaching if herdr-core restarts.
     const attach =
       process.platform === "win32"
         ? `hc attach ${terminal}`
-        : `sh -c 'while :; do hc attach ${terminal}; sleep 1; done'`;
+        : `sh -c 'printf "\\033]0;%s\\007" "$1"; while :; do hc attach "$2"; sleep 1; done' baya-mirror '${tabLabel}' ${terminal}`;
     await this.call("pane.send_text", { pane_id: pane, text: attach });
     await this.call("pane.send_keys", { pane_id: pane, keys: ["enter"] });
     return pane;

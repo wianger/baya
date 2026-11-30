@@ -10,10 +10,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
-/** One protobuf field: its number and its value (bytes for length-delimited). */
+/** One protobuf field: its number and its value (bytes for length-delimited, varint for wire 0). */
 interface Field {
   n: number;
   bytes: Uint8Array | null;
+  varint?: number;
 }
 
 function varint(b: Uint8Array, at: number): [number, number] {
@@ -39,8 +40,13 @@ export function fields(b: Uint8Array): Field[] | null {
       const n = Math.floor(key / 8);
       const wire = key & 7;
       if (n === 0) return null;
-      if (wire === 0) i = varint(b, i)[1];
-      else if (wire === 1) i += 8;
+      if (wire === 0) {
+        const [v, after] = varint(b, i);
+        i = after;
+        out.push({ n, bytes: null, varint: v });
+        continue;
+      }
+      if (wire === 1) i += 8;
       else if (wire === 5) i += 4;
       else if (wire === 2) {
         const [len, start] = varint(b, i);
@@ -55,6 +61,15 @@ export function fields(b: Uint8Array): Field[] | null {
     return null;
   }
   return i === b.length ? out : null;
+}
+
+/** Varint value at [path] (length-delimited parents followed by a wire-0 leaf), or 0. */
+function varintAt(b: Uint8Array | null, ...path: number[]): number {
+  if (!b || path.length === 0) return 0;
+  const parent = path.length > 1 ? at(b, ...path.slice(0, -1)) : b;
+  if (!parent) return 0;
+  const leaf = path[path.length - 1]!;
+  return fields(parent)?.find((f) => f.n === leaf && f.varint !== undefined)?.varint ?? 0;
 }
 
 /** The bytes at [path] (field numbers, first of each), or null. */
@@ -229,6 +244,46 @@ export function agyRecordsIn(
   const userThreads = allMatched.filter((item) => item.hasUserSteps);
   const chosen = userThreads.length > 0 ? userThreads : allMatched;
   return chosen.sort((a, b) => b.at - a.at).map(({ id, path, at }) => ({ id, path, at }));
+}
+
+/**
+ * Latest context window usage recorded in Antigravity's `gen_metadata` table.
+ * Protobuf paths observed in agy SQLite records:
+ *   - `1.9.10.1`: active context tokens used
+ *   - `1.9.10.4`: context window limit (e.g. 512000)
+ *   - `1.4.2` / `1.4.5` / `1.4.3`: uncached input / cached input / output tokens (fallback)
+ */
+export function agyUsage(
+  path: string,
+): { used: number; size: number; model: string | null } | null {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 12").all() as {
+      data: Uint8Array | null;
+    }[];
+    let fallbackWindow = 0;
+    for (const row of rows) {
+      if (!row.data) continue;
+      const buf = new Uint8Array(row.data);
+      const cfgWindow = varintAt(buf, 3, 6);
+      if (cfgWindow > fallbackWindow) fallbackWindow = cfgWindow;
+      const ctxUsed = varintAt(buf, 1, 9, 10, 1);
+      const ctxMax = varintAt(buf, 1, 9, 10, 4);
+      const inTok = varintAt(buf, 1, 4, 2);
+      const outTok = varintAt(buf, 1, 4, 3);
+      const cacheTok = varintAt(buf, 1, 4, 5);
+      const used = ctxUsed || inTok + cacheTok + outTok;
+      if (used > 0) {
+        const size = ctxMax || fallbackWindow || 512_000;
+        return { used, size, model: null };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
 }
 
 /** Its last write: the database or, in WAL mode, its log. */

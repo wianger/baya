@@ -1,5 +1,7 @@
 import { homedir } from "node:os";
+import { herdrApp } from "./app.ts";
 import { FRAME, type HerdrCore, HerdrError, herdr } from "./core.ts";
+import { mirrorFor } from "./mirrors.ts";
 
 type Json = Record<string, unknown>;
 
@@ -116,6 +118,8 @@ interface Stream {
   observe: boolean;
   /** Its size as hc last told an observer. */
   size?: { cols: number; rows: number };
+  /** Desktop size to restore when a mobile-width attach detaches. */
+  restoreSize?: { cols: number; rows: number };
   /** An observer's attach for keys, opened at the first key. */
   typing?: { channel: number; queued: Buffer[] } | undefined;
   /** The last byte or size handed to the phone. */
@@ -217,15 +221,37 @@ export class PhoneTerminals {
     // puts it back to its headless 200x120. It is viewed at the size it was
     // made at instead, and the phone told that size.
     let made: { cols: number; rows: number } | null = null;
+    let restoreSize: { cols: number; rows: number } | undefined;
+    const info = await this.core.call("terminal.get", { terminal }).catch(() => null);
     if (observe) {
-      const info = await this.core.call("terminal.get", { terminal }).catch(() => null);
       made = ownSize((info?.["labels"] as Json | undefined)?.[OWN_SIZE]);
       if (made) {
         observe = false;
         ({ cols, rows } = made);
       }
+    } else if (!ownSize((info?.["labels"] as Json | undefined)?.[OWN_SIZE])) {
+      // Shared desktop terminal temporarily narrowed by a phone: remember its
+      // desktop grid size so Herdr TUI / Herdr App snaps back on detach.
+      const prevCols = size(info?.["cols"], 65535);
+      const prevRows = size(info?.["rows"], 65535);
+      if (prevCols && prevRows && prevCols >= 80 && cols < prevCols) {
+        restoreSize = { cols: prevCols, rows: prevRows };
+      } else {
+        const mirror = mirrorFor(terminal);
+        const mirrorSize = mirror ? await herdrApp.size(mirror).catch(() => null) : null;
+        if (mirrorSize && mirrorSize.cols >= 80 && cols < mirrorSize.cols) {
+          restoreSize = mirrorSize;
+        }
+      }
     }
-    const entry: Stream = { terminal, channel: -1, offset: 0, observe, sent: Promise.resolve() };
+    const entry: Stream = {
+      terminal,
+      channel: -1,
+      offset: 0,
+      observe,
+      ...(restoreSize ? { restoreSize } : {}),
+      sent: Promise.resolve(),
+    };
     this.streams.set(stream, entry);
     // Bytes and sizes reach the phone in the order hc sent them.
     const inOrder = (send: () => Promise<void> | void) => {
@@ -291,7 +317,21 @@ export class PhoneTerminals {
     const entry = this.streams.get(stream);
     if (!entry) return;
     this.streams.delete(stream);
-    if (entry.channel >= 0) this.core.closeChannel(entry.channel);
+    if (entry.channel >= 0) {
+      // Restore the desktop grid before closing when no other mobile-sized
+      // stream is still attached to this shared terminal.
+      const stillResized = [...this.streams.values()].some(
+        (other) => other.terminal === entry.terminal && !other.observe,
+      );
+      if (!stillResized && entry.restoreSize) {
+        this.core.send(
+          entry.channel,
+          FRAME.resize,
+          sizeFrame(entry.restoreSize.cols, entry.restoreSize.rows),
+        );
+      }
+      this.core.closeChannel(entry.channel);
+    }
     this.endTyping(entry);
   }
 

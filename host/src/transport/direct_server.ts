@@ -43,6 +43,95 @@ const MAX_CONNECTIONS = 64;
 /** Closed: the handshake or the transport failed. */
 const CLOSE_NOISE = 4002;
 
+export interface TransportStats {
+  connectedPhones: number;
+  postQuantumLinks: number;
+  compressedLinks: number;
+  lastRttMs: number | null;
+  bytesSent: number;
+  bytesReceived: number;
+  bytesUncompressedSent: number;
+}
+
+const globalStats = {
+  bytesSent: 0,
+  bytesReceived: 0,
+  bytesUncompressedSent: 0,
+};
+
+interface ActiveLinkStats {
+  postQuantum: boolean;
+  compressed: boolean;
+  rttMs: number | null;
+}
+
+const activeLinks = new Set<ActiveLinkStats>();
+
+/** Live host-wide transport telemetry for `_baya/observability`. */
+export function transportStats(): TransportStats {
+  let postQuantumLinks = 0;
+  let compressedLinks = 0;
+  let rttSum = 0;
+  let rttCount = 0;
+  for (const link of activeLinks) {
+    if (link.postQuantum) postQuantumLinks++;
+    if (link.compressed) compressedLinks++;
+    if (link.rttMs !== null) {
+      rttSum += link.rttMs;
+      rttCount++;
+    }
+  }
+  return {
+    connectedPhones: activeLinks.size,
+    postQuantumLinks,
+    compressedLinks,
+    lastRttMs: rttCount > 0 ? Math.round(rttSum / rttCount) : null,
+    bytesSent: globalStats.bytesSent,
+    bytesReceived: globalStats.bytesReceived,
+    bytesUncompressedSent: globalStats.bytesUncompressedSent,
+  };
+}
+
+/**
+ * 3-tier priority outbound queue sitting strictly *before* Noise encryption so
+ * urgent control/RPC frames preempt bulk terminal bursts & file downloads
+ * without ever violating Noise's monotonic nonce order.
+ */
+class PrioritySender {
+  private readonly urgent: (() => void)[] = [];
+  private readonly normal: (() => void)[] = [];
+  private readonly bulk: (() => void)[] = [];
+  private draining = false;
+  private closed = false;
+
+  enqueue(priority: 0 | 1 | 2, task: () => void): void {
+    if (this.closed) return;
+    if (priority === 0) this.urgent.push(task);
+    else if (priority === 1) this.normal.push(task);
+    else this.bulk.push(task);
+    if (!this.draining) {
+      this.draining = true;
+      queueMicrotask(() => this.drain());
+    }
+  }
+
+  private drain(): void {
+    while (!this.closed) {
+      const next = this.urgent.shift() ?? this.normal.shift() ?? this.bulk.shift();
+      if (!next) break;
+      next();
+    }
+    this.draining = false;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.urgent.length = 0;
+    this.normal.length = 0;
+    this.bulk.length = 0;
+  }
+}
+
 export class DirectServer {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   private readonly hub: SessionHub;
@@ -136,17 +225,18 @@ export class DirectServer {
     if (phoneKey.length !== 32 || !x25519PublicFromEd25519(phoneKey).equals(remoteStatic)) {
       throw new NoiseError("The phone's identity does not match its key.");
     }
-    let replyPayload: Record<string, unknown> = {};
+    const replyPayload: Record<string, unknown> = {
+      compress: "deflate",
+      priorityMux: true,
+    };
     let pqSharedKey: Buffer | null = null;
     if (typeof claim.pqEk === "string") {
       const ekBytes = Buffer.from(claim.pqEk, "base64");
       if (ekBytes.length === MLKEM768_EK_LEN) {
         const encap = encapsulateMlKem768(ekBytes);
         pqSharedKey = encap.sharedKey;
-        replyPayload = {
-          pqSuite: "ml-kem-768",
-          pqCt: encap.ciphertext.toString("base64"),
-        };
+        replyPayload["pqSuite"] = "ml-kem-768";
+        replyPayload["pqCt"] = encap.ciphertext.toString("base64");
       }
     }
     const { message, session } = responder.writeMessage(
@@ -155,20 +245,34 @@ export class DirectServer {
     );
     socket.send(message);
 
+    const linkStat: ActiveLinkStats = {
+      postQuantum: session.postQuantum,
+      compressed: true,
+      rttMs: null,
+    };
+    activeLinks.add(linkStat);
+    const sender = new PrioritySender();
     const reader = new MessageReader();
     const phone = new PhoneConnection({
       key: phoneKey.toString("base64"),
       hub: this.hub,
       send: (json) => {
         if (socket.readyState !== socket.OPEN) return;
-        for (const frame of sealMessage(session.send, Buffer.from(JSON.stringify(json)))) {
-          socket.send(frame);
-        }
+        const raw = Buffer.from(JSON.stringify(json));
+        const isUrgent = raw.length < 8192;
+        sender.enqueue(isUrgent ? 0 : 1, () => {
+          if (socket.readyState !== socket.OPEN) return;
+          globalStats.bytesUncompressedSent += raw.length;
+          for (const frame of sealMessage(session.send, raw, { compress: true })) {
+            globalStats.bytesSent += frame.length;
+            socket.send(frame);
+          }
+        });
       },
       close: (code, reason) => socket.close(code, reason),
       sendData: async (stream, offset, bytes, buffer = SEND_BUFFER) => {
-        // Slice payloads larger than one Noise transport frame (e.g. a large
-        // herdr-core terminal burst) while honouring socket backpressure.
+        // Slice payloads larger than one Noise transport frame while honouring
+        // socket backpressure and yielding to urgent control/RPC frames.
         let sent = 0;
         do {
           while (socket.readyState === socket.OPEN && socket.bufferedAmount > buffer) {
@@ -176,7 +280,22 @@ export class DirectServer {
           }
           if (socket.readyState !== socket.OPEN) throw new Error("The phone disconnected.");
           const chunk = bytes.subarray(sent, sent + MAX_DATA_BYTES);
-          socket.send(sealData(session.send, stream, offset + sent, chunk));
+          const chunkOffset = offset + sent;
+          await new Promise<void>((resolve, reject) => {
+            sender.enqueue(2, () => {
+              if (socket.readyState !== socket.OPEN) {
+                reject(new Error("The phone disconnected."));
+                return;
+              }
+              globalStats.bytesUncompressedSent += chunk.length;
+              const frame = sealData(session.send, stream, chunkOffset, chunk, {
+                compress: true,
+              });
+              globalStats.bytesSent += frame.length;
+              socket.send(frame);
+              resolve();
+            });
+          });
           sent += chunk.length;
         } while (sent < bytes.length);
       },
@@ -184,18 +303,25 @@ export class DirectServer {
     // A phone that drops off the network without closing (sleep, lost
     // signal) leaves a socket that never errors; one missed pong ends it.
     let answered = true;
+    let pingSentAt = 0;
     socket.on("pong", () => {
       answered = true;
+      if (pingSentAt > 0) {
+        linkStat.rttMs = Math.max(1, Date.now() - pingSentAt);
+      }
     });
     const ping = setInterval(() => {
       if (!answered) return socket.terminate();
       answered = false;
+      pingSentAt = Date.now();
       socket.ping();
     }, PING_MS);
     const onMessage = (raw: RawData, isBinary: boolean) => {
       try {
         if (!isBinary) throw new NoiseError("Expected a binary frame.");
-        const message = reader.read(session.receive, toBuffer(raw));
+        const buf = toBuffer(raw);
+        globalStats.bytesReceived += buf.length;
+        const message = reader.read(session.receive, buf);
         if (message === null) return;
         if (Buffer.isBuffer(message)) phone.receive(JSON.parse(message.toString("utf8")));
         else phone.receiveData(message);
@@ -208,6 +334,8 @@ export class DirectServer {
     socket.on("message", onMessage);
     socket.on("close", () => {
       clearInterval(ping);
+      sender.close();
+      activeLinks.delete(linkStat);
       phone.closed();
     });
     for (const item of queued) {
