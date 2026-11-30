@@ -97,11 +97,100 @@ class AgentMarkdown extends StatelessWidget {
         color: colors.muted2,
       ),
     );
-    final prepared = streaming ? remendStreamingMarkdown(data) : data;
-    final markdown = GptMarkdown(
+    final blocks = splitMarkdownBlocks(separateTables(data));
+    final useBlocks = blocks.length > 1 && (streaming || data.length >= 1600);
+
+    Widget body;
+    if (!useBlocks) {
+      body = _MarkdownPiece(raw: data, streaming: streaming, base: base);
+    } else {
+      body = Column(
+        key: const Key('agent-markdown-blocks'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < blocks.length; i++)
+            Padding(
+              padding: EdgeInsets.only(bottom: i < blocks.length - 1 ? 8 : 0),
+              child: i < blocks.length - 1
+                  ? _FrozenMarkdownBlock(
+                      key: ValueKey('md-block-$i'),
+                      raw: blocks[i],
+                      base: base,
+                      themeKey: _themeSignature(
+                        colors,
+                        Theme.of(context).brightness,
+                      ),
+                    )
+                  : _MarkdownPiece(
+                      key: ValueKey('md-tail-$i'),
+                      raw: blocks[i],
+                      streaming: streaming,
+                      base: base,
+                    ),
+            ),
+        ],
+      );
+    }
+
+    final themed = GptMarkdownTheme(gptThemeData: mdTheme, child: body);
+    return selectable ? SelectionArea(child: themed) : themed;
+  }
+
+  static int _themeSignature(AppColors colors, Brightness brightness) =>
+      Object.hash(
+        brightness,
+        colors.text.toARGB32(),
+        colors.muted2.toARGB32(),
+        colors.accent.toARGB32(),
+        colors.codeBg.toARGB32(),
+        colors.border.toARGB32(),
+      );
+
+  static Future<void> _openLink(BuildContext context, String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (ok || !context.mounted) return;
+      await showBayaNotice(
+        context,
+        title: context.l10n.couldNotOpenLink,
+        message: url,
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      await showBayaNotice(
+        context,
+        title: context.l10n.couldNotOpenLink,
+        message: url,
+      );
+    }
+  }
+}
+
+/// Renders one Markdown slice (either a completed frozen block or the active
+/// streaming tail).
+class _MarkdownPiece extends StatelessWidget {
+  const _MarkdownPiece({
+    super.key,
+    required this.raw,
+    required this.streaming,
+    required this.base,
+  });
+
+  final String raw;
+  final bool streaming;
+  final TextStyle base;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final prepared = streaming ? remendStreamingMarkdown(raw) : raw;
+    return GptMarkdown(
       spaceCjk(separateTables(linkLocalhost(prepared))),
       style: base,
-      onLinkTap: (url, _) => _openLink(context, url),
+      onLinkTap: (url, _) => AgentMarkdown._openLink(context, url),
       // A chip that takes its own room in the line, so the words around
       // it keep their spaces.
       inlineCodeBuilder: (context, code, style, codeStyle) =>
@@ -178,30 +267,129 @@ class AgentMarkdown extends StatelessWidget {
       tableBuilder: (context, rows, style, config) =>
           _MarkdownTable(rows: rows, style: style),
     );
-    final themed = GptMarkdownTheme(gptThemeData: mdTheme, child: markdown);
-    return selectable ? SelectionArea(child: themed) : themed;
   }
+}
 
-  static Future<void> _openLink(BuildContext context, String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    try {
-      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-      if (ok || !context.mounted) return;
-      await showBayaNotice(
-        context,
-        title: context.l10n.couldNotOpenLink,
-        message: url,
-      );
-    } catch (_) {
-      if (!context.mounted) return;
-      await showBayaNotice(
-        context,
-        title: context.l10n.couldNotOpenLink,
-        message: url,
-      );
+/// Memoizes a completed Markdown block inside a [RepaintBoundary] so streaming
+/// tokens appended to the tail block never re-parse or re-highlight finished
+/// paragraphs, tables, or fenced code blocks.
+class _FrozenMarkdownBlock extends StatefulWidget {
+  const _FrozenMarkdownBlock({
+    super.key,
+    required this.raw,
+    required this.base,
+    required this.themeKey,
+  });
+
+  final String raw;
+  final TextStyle base;
+  final int themeKey;
+
+  @override
+  State<_FrozenMarkdownBlock> createState() => _FrozenMarkdownBlockState();
+}
+
+class _FrozenMarkdownBlockState extends State<_FrozenMarkdownBlock> {
+  Widget? _cached;
+
+  @override
+  void didUpdateWidget(covariant _FrozenMarkdownBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.raw != widget.raw ||
+        oldWidget.base != widget.base ||
+        oldWidget.themeKey != widget.themeKey) {
+      _cached = null;
     }
   }
+
+  @override
+  Widget build(BuildContext context) {
+    return _cached ??= RepaintBoundary(
+      child: _MarkdownPiece(
+        raw: widget.raw,
+        streaming: false,
+        base: widget.base,
+      ),
+    );
+  }
+}
+
+final _refLinkDef = RegExp(r'^\s{0,3}\[[^\]]+\]:\s+\S', multiLine: true);
+
+/// Splits [markdown] into independent top-level blocks (paragraphs, fenced
+/// code blocks, tables, headings, lists, blockquotes) so completed prefix
+/// blocks can be memoized while only the trailing block updates during
+/// streaming.
+///
+/// Falls back to a single block if the document defines reference-style links
+/// (`[id]: https://...`) whose targets must stay visible across blocks.
+@visibleForTesting
+List<String> splitMarkdownBlocks(String markdown) {
+  if (markdown.isEmpty) return const [''];
+  if (_refLinkDef.hasMatch(markdown)) return [markdown];
+
+  final lines = markdown.split('\n');
+  final blocks = <String>[];
+  final current = <String>[];
+  String? openFence;
+
+  void flush() {
+    if (current.isEmpty) return;
+    final text = current.join('\n').trim();
+    if (text.isNotEmpty) blocks.add(text);
+    current.clear();
+  }
+
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    final fenceMatch = _fenceOpen.firstMatch(line);
+    if (fenceMatch != null) {
+      final token = fenceMatch.group(1)!;
+      if (openFence == null) {
+        // Isolate a new fenced block from any preceding prose.
+        flush();
+        openFence = token;
+        current.add(line);
+        continue;
+      } else if (token[0] == openFence[0] &&
+          token.length >= openFence.length &&
+          line.trim().length == token.length) {
+        current.add(line);
+        openFence = null;
+        flush();
+        continue;
+      }
+    }
+
+    if (openFence != null) {
+      current.add(line);
+      continue;
+    }
+
+    if (line.trim().isEmpty) {
+      // Keep indented loose-list continuations attached to their list item.
+      String? nextNonEmpty;
+      for (var j = i + 1; j < lines.length; j++) {
+        if (lines[j].trim().isNotEmpty) {
+          nextNonEmpty = lines[j];
+          break;
+        }
+      }
+      if (current.isNotEmpty &&
+          nextNonEmpty != null &&
+          RegExp(r'^ {2,}\S').hasMatch(nextNonEmpty)) {
+        current.add(line);
+      } else {
+        flush();
+      }
+      continue;
+    }
+
+    current.add(line);
+  }
+  flush();
+
+  return blocks.isEmpty ? [markdown] : blocks;
 }
 
 final _bareLocal = RegExp(

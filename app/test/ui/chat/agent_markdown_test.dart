@@ -168,4 +168,70 @@ void main() {
     );
     expect(remendStreamingMarkdown('**done** and `ok`'), '**done** and `ok`');
   });
+
+  test(
+    'splitMarkdownBlocks isolates paragraphs, fences, and tables safely',
+    () {
+      expect(
+        splitMarkdownBlocks(
+          'Intro paragraph.\n\n```dart\nfinal a = 1;\n\nfinal b = 2;\n```\n\nClosing **tail',
+        ),
+        [
+          'Intro paragraph.',
+          '```dart\nfinal a = 1;\n\nfinal b = 2;\n```',
+          'Closing **tail',
+        ],
+      );
+
+      // Unclosed trailing fence stays in a single trailing block.
+      expect(
+        splitMarkdownBlocks('Header\n\n```python\ndef f():\n\n    return 1'),
+        ['Header', '```python\ndef f():\n\n    return 1'],
+      );
+
+      // Reference-style links keep the whole document together.
+      const withRef = 'See [docs][1].\n\n[1]: https://example.com';
+      expect(splitMarkdownBlocks(withRef), [withRef]);
+    },
+  );
+
+  testWidgets(
+    'streaming AgentMarkdown freezes completed prefix blocks and updates only the tail',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: AgentMarkdown(
+              'First completed paragraph.\n\n```dart\nfinal x = 1;\n```\n\nTyping **now',
+              streaming: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('agent-markdown-blocks')), findsOneWidget);
+      final frozenBefore = tester.element(
+        find.byKey(const ValueKey('md-block-0')),
+      );
+      expect(find.textContaining('Typing now'), findsOneWidget);
+
+      // Append more tokens to the active tail: block 0 element is reused untouched.
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: AgentMarkdown(
+              'First completed paragraph.\n\n```dart\nfinal x = 1;\n```\n\nTyping **now** and more',
+              streaming: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final frozenAfter = tester.element(
+        find.byKey(const ValueKey('md-block-0')),
+      );
+      expect(identical(frozenBefore, frozenAfter), isTrue);
+      expect(find.textContaining('Typing now and more'), findsOneWidget);
+    },
+  );
 }
