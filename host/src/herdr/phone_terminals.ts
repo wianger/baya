@@ -165,7 +165,11 @@ export class PhoneTerminals {
     if (!(await this.core.available())) return { available: false, terminals: [] };
     watch.add(this.phone);
     const result = await this.core.call("terminal.list", {});
-    return { available: true, terminals: withSpaces((result["terminals"] as Json[]) ?? []) };
+    const terminals = ((result["terminals"] as Json[]) ?? []).filter(
+      // Baya's own short look at an agent's limits.
+      (t) => !(t["labels"] as Json | undefined)?.["baya.probe"],
+    );
+    return { available: true, terminals: withSpaces(terminals) };
   }
 
   /** A new terminal: the computer's shell, or [argv] or a [line] (an agent, a server). */

@@ -42,6 +42,13 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
   Map<String, dynamic>? _snapshot;
   bool _loading = false;
   String? _error;
+  Timer? _again;
+
+  @override
+  void dispose() {
+    _again?.cancel();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -90,6 +97,14 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         _snapshot = data;
         _loading = false;
       });
+      // The computer is still reading agents' limits: look again shortly.
+      _again?.cancel();
+      if (data['quotasPending'] == true) {
+        _again = Timer(
+          const Duration(seconds: 15),
+          () => unawaited(_refresh()),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -207,11 +222,24 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     String window(int minutes) => minutes >= 1440 && minutes % 1440 == 0
         ? l10n.quotaWindowDays(minutes ~/ 1440)
         : l10n.quotaWindowHours((minutes / 60).round());
+    // What an agent calls a limit, when it names more than its length: a
+    // model group (Antigravity), not Claude's "Current session".
+    String? named(Object? label) => switch (label) {
+      final String l when l.isNotEmpty && !l.startsWith('Current ') => l,
+      _ => null,
+    };
     return [
-      BayaSectionLabel(l10n.usageLimitsTitle),
-      BayaGroup(
-        children: [
-          for (final q in quotas)
+      for (final q in quotas) ...[
+        BayaSectionLabel(
+          [
+            l10n.usageLimitsTitle,
+            _agentName(q['agent'] as String? ?? ''),
+            if (q['plan'] case final String plan when plan.isNotEmpty)
+              plan[0].toUpperCase() + plan.substring(1),
+          ].join(' · '),
+        ),
+        BayaGroup(
+          children: [
             for (final w in [
               if (q['windows'] is List)
                 for (final w in q['windows'] as List)
@@ -220,25 +248,29 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               _GaugeBar(
                 icon: LucideIcons.gauge,
                 label: [
-                  _agentName(q['agent'] as String? ?? ''),
-                  if (q['plan'] case final String plan when plan.isNotEmpty)
-                    plan[0].toUpperCase() + plan.substring(1),
+                  ?named(w['label']),
                   window(_asInt(w['windowMinutes'])),
                 ].join(' · '),
-                subtitle: switch (_asIntOrNull(w['resetsAt'])) {
-                  final at? => l10n.quotaResets(
+                subtitle: switch ((
+                  _asIntOrNull(w['resetsAt']),
+                  w['resetsText'],
+                )) {
+                  (final int at, _) => l10n.quotaResets(
                     DateFormat.MMMd(locale)
                         .add_Hm()
                         .format(DateTime.fromMillisecondsSinceEpoch(at)),
                   ),
-                  null => null,
+                  (null, final String text) when text.isNotEmpty =>
+                    l10n.quotaResets(text),
+                  _ => null,
                 },
                 pct: _asInt(w['usedPct']),
                 value: l10n.quotaLeft(100 - _asInt(w['usedPct']).clamp(0, 100)),
               ),
-        ],
-      ),
-      const SizedBox(height: 20),
+          ],
+        ),
+        const SizedBox(height: 20),
+      ],
     ];
   }
 

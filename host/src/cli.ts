@@ -304,11 +304,12 @@ async function stopHost(): Promise<boolean> {
   } catch {
     // Already exited.
   }
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 60; attempt++) {
     if (!alive(info.pid)) return true;
     await new Promise((done) => setTimeout(done, 50));
   }
-  return true;
+  // Still there: a second host beside it would find its ports taken.
+  throw new Error(`Baya host ${info.pid} did not stop; stop it and try again.`);
 }
 
 /** `baya`: the one command a new user needs. */
