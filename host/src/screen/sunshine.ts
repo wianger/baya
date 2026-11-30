@@ -27,11 +27,20 @@ export type SunshineState =
   | { ready: true }
   | { ready: false; reason: "not_windows" | "not_installed" | "not_running" | "foreign_account" };
 
-const accountPath = () => join(BAYA_HOME, "sunshine.json");
+export interface SunshineOptions {
+  host?: string;
+  port?: number;
+  platform?: NodeJS.Platform;
+  executableExists?: () => boolean;
+  bayaHome?: string;
+  pollIntervalMs?: number;
+}
 
-function readAccount(): Account | null {
+const accountPath = (bayaHome = BAYA_HOME) => join(bayaHome, "sunshine.json");
+
+function readAccount(bayaHome = BAYA_HOME): Account | null {
   try {
-    const value = JSON.parse(readFileSync(accountPath(), "utf8")) as Partial<Account>;
+    const value = JSON.parse(readFileSync(accountPath(bayaHome), "utf8")) as Partial<Account>;
     return typeof value.username === "string" && typeof value.password === "string"
       ? { username: value.username, password: value.password }
       : null;
@@ -44,14 +53,15 @@ function readAccount(): Account | null {
 function api(
   method: "GET" | "POST",
   path: string,
-  options: { account?: Account | null; body?: unknown } = {},
+  options: { account?: Account | null; body?: unknown; host?: string; port?: number } = {},
 ): Promise<{ status: number; json: Record<string, unknown> | null }> {
   return new Promise((resolve, reject) => {
     const body = options.body === undefined ? undefined : JSON.stringify(options.body);
     const account = options.account;
     const req = request(
       {
-        ...API,
+        host: options.host ?? API.host,
+        port: options.port ?? API.port,
         method,
         path,
         rejectUnauthorized: false,
@@ -95,13 +105,20 @@ function api(
  * Whether Sunshine can stream this screen now, setting Baya's account on
  * a fresh install.
  */
-export async function sunshineState(): Promise<SunshineState> {
-  if (process.platform !== "win32") return { ready: false, reason: "not_windows" };
-  if (!existsSync(EXECUTABLE)) return { ready: false, reason: "not_installed" };
-  let account = readAccount();
+export async function sunshineState(opts: SunshineOptions = {}): Promise<SunshineState> {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32") return { ready: false, reason: "not_windows" };
+  const exists = opts.executableExists ?? (() => existsSync(EXECUTABLE));
+  if (!exists()) return { ready: false, reason: "not_installed" };
+  const home = opts.bayaHome ?? BAYA_HOME;
+  let account = readAccount(home);
   let probe: Awaited<ReturnType<typeof api>>;
   try {
-    probe = await api("GET", "/api/pin", { account });
+    probe = await api("GET", "/api/pin", {
+      account,
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.port ? { port: opts.port } : {}),
+    });
   } catch {
     return { ready: false, reason: "not_running" };
   }
@@ -110,6 +127,8 @@ export async function sunshineState(): Promise<SunshineState> {
   if (probe.status === 307 || probe.status === 302) {
     const created = { username: "baya", password: randomBytes(18).toString("base64url") };
     const set = await api("POST", "/api/password", {
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.port ? { port: opts.port } : {}),
       body: {
         newUsername: created.username,
         newPassword: created.password,
@@ -117,10 +136,16 @@ export async function sunshineState(): Promise<SunshineState> {
       },
     });
     if (set.status === 200 && set.json?.["status"] === true) {
-      ensureBayaHome();
-      writeFileAtomicSync(accountPath(), `${JSON.stringify(created, null, 2)}\n`, 0o600);
+      if (!opts.bayaHome) ensureBayaHome();
+      writeFileAtomicSync(accountPath(home), `${JSON.stringify(created, null, 2)}\n`, 0o600);
       account = created;
-      return (await api("GET", "/api/pin", { account })).status === 200
+      return (
+        await api("GET", "/api/pin", {
+          account,
+          ...(opts.host ? { host: opts.host } : {}),
+          ...(opts.port ? { port: opts.port } : {}),
+        })
+      ).status === 200
         ? { ready: true }
         : { ready: false, reason: "foreign_account" };
     }
@@ -130,11 +155,21 @@ export async function sunshineState(): Promise<SunshineState> {
 }
 
 /** Keeps an account someone set in Sunshine's web UI, after checking it. */
-export async function sunshineLogin(username: string, password: string): Promise<boolean> {
+export async function sunshineLogin(
+  username: string,
+  password: string,
+  opts: SunshineOptions = {},
+): Promise<boolean> {
   const account = { username, password };
-  if ((await api("GET", "/api/pin", { account })).status !== 200) return false;
-  ensureBayaHome();
-  writeFileAtomicSync(accountPath(), `${JSON.stringify(account, null, 2)}\n`, 0o600);
+  const res = await api("GET", "/api/pin", {
+    account,
+    ...(opts.host ? { host: opts.host } : {}),
+    ...(opts.port ? { port: opts.port } : {}),
+  });
+  if (res.status !== 200) return false;
+  const home = opts.bayaHome ?? BAYA_HOME;
+  if (!opts.bayaHome) ensureBayaHome();
+  writeFileAtomicSync(accountPath(home), `${JSON.stringify(account, null, 2)}\n`, 0o600);
   return true;
 }
 
@@ -142,13 +177,24 @@ export async function sunshineLogin(username: string, password: string): Promise
  * Completes a phone's pairing with [pin]: the phone asked Sunshine to pair
  * a moment ago, and its request waits in Sunshine's list until then.
  */
-export async function sunshinePin(pin: string, name: string, timeoutMs = 20_000): Promise<void> {
+export async function sunshinePin(
+  pin: string,
+  name: string,
+  timeoutMs = 20_000,
+  opts: SunshineOptions = {},
+): Promise<void> {
   if (!/^\d{4}$/u.test(pin)) throw new Error("A pairing PIN is four digits.");
-  const account = readAccount();
+  const home = opts.bayaHome ?? BAYA_HOME;
+  const account = readAccount(home);
   if (!account) throw new Error("Baya has no Sunshine account here yet.");
+  const pollMs = opts.pollIntervalMs ?? 400;
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
-    const pending = await api("GET", "/api/pin", { account });
+    const pending = await api("GET", "/api/pin", {
+      account,
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.port ? { port: opts.port } : {}),
+    });
     const pairings = Array.isArray(pending.json?.["pairings"])
       ? (pending.json["pairings"] as Array<Record<string, unknown>>)
       : [];
@@ -157,12 +203,14 @@ export async function sunshinePin(pin: string, name: string, timeoutMs = 20_000)
     if (typeof id === "string") {
       const done = await api("POST", "/api/pin", {
         account,
+        ...(opts.host ? { host: opts.host } : {}),
+        ...(opts.port ? { port: opts.port } : {}),
         body: { pairing_id: id, pin, name: name.slice(0, 64) || "Baya" },
       });
       if (done.status === 200 && done.json?.["status"] !== false) return;
       throw new Error(`Sunshine refused the PIN (${String(done.json?.["error"] ?? done.status)}).`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   throw new Error("The phone's pairing request did not reach Sunshine.");
 }

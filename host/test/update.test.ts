@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   assetName,
+  cleanUpAfterUpdate,
   compareVersions,
   expectedDigest,
   installRelease,
+  latestHostRelease,
   newestRelease,
 } from "../src/update.ts";
 
@@ -112,5 +114,55 @@ describe("self update", () => {
       exe,
     );
     expect(readFileSync(exe, "utf8")).toBe("new-binary");
+  });
+
+  test("latestHostRelease paginates past app-v* releases and cleans up stale .old binaries", async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      tag_name: `app-v2.${i}.0+${i}`,
+      draft: false,
+      assets: [],
+    }));
+    const page2 = [
+      {
+        tag_name: "moonlight-deps-openssl-4.0.2-opus-1.5.2",
+        draft: false,
+        assets: [],
+      },
+      {
+        tag_name: "host-v4.58.0",
+        draft: false,
+        assets: [
+          {
+            name: "SHA256SUMS",
+            browser_download_url:
+              "https://github.com/wianger/baya/releases/download/host-v4.58.0/SHA256SUMS",
+          },
+        ],
+      },
+    ];
+    const requestedPages: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requestedPages.push(url);
+        return new Response(JSON.stringify(url.includes("page=2") ? page2 : page1), {
+          status: 200,
+        });
+      }),
+    );
+
+    const found = await latestHostRelease();
+    expect(found?.version).toBe("4.58.0");
+    expect(requestedPages).toHaveLength(2);
+
+    const dir = mkdtempSync(join(tmpdir(), "baya-upd-clean-"));
+    dirs.push(dir);
+    const exe = join(dir, "baya.exe");
+    const old = `${exe}.old`;
+    writeFileSync(exe, "live");
+    writeFileSync(old, "stale");
+    cleanUpAfterUpdate(exe);
+    expect(readFileSync(exe, "utf8")).toBe("live");
+    expect(() => readFileSync(old)).toThrow();
   });
 });
