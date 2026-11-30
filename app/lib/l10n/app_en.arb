@@ -1080,6 +1080,8 @@
   "@quotaWindowDays": {
     "placeholders": {"days": {"type": "int"}}
   },
+  "quotaFiveHour": "5-hour",
+  "quotaWeek": "Weekly",
   "quotaLeft": "{pct}% left",
   "@quotaLeft": {
     "placeholders": {"pct": {"type": "int"}}
