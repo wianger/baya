@@ -1,0 +1,69 @@
+name: Moonlight native deps
+
+# Reproducibly compiles the arm64-v8a static libraries (libcrypto.a, libopus.a)
+# for embedded Moonlight from official OpenSSL and Opus source tarballs and
+# publishes them with SHA256SUMS + Sigstore build provenance.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. moonlight-deps-openssl-4.0.2-opus-1.5.2)"
+        required: true
+        default: "moonlight-deps-openssl-4.0.2-opus-1.5.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install ninja-build
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Locate Android NDK
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            NDK_DIR="$ANDROID_HOME/ndk/$(ls "$ANDROID_HOME/ndk" | sort -V | tail -1)"
+          fi
+          test -d "$NDK_DIR" || { echo "Android NDK not found"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+      - name: Build OpenSSL and Opus static libraries from source
+        run: ./scripts/build-moonlight-deps.sh
+      - name: Package release assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/deps"
+          cp app/android/app/src/main/jni/moonlight-core/openssl/arm64-v8a/libcrypto.a "$RUNNER_TEMP/deps/libcrypto.a"
+          cp app/android/app/src/main/jni/moonlight-core/opus/arm64-v8a/libopus.a "$RUNNER_TEMP/deps/libopus.a"
+          (cd "$RUNNER_TEMP/deps" && sha256sum libcrypto.a libopus.a > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/deps/SHA256SUMS.txt"
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ runner.temp }}/deps/*.a
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$RUNNER_TEMP/deps/libcrypto.a" \
+              "$RUNNER_TEMP/deps/libopus.a" \
+              "$RUNNER_TEMP/deps/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" \
+              "$RUNNER_TEMP/deps/libcrypto.a" \
+              "$RUNNER_TEMP/deps/libopus.a" \
+              "$RUNNER_TEMP/deps/SHA256SUMS.txt" \
+              --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "Moonlight native deps ($TAG)" \
+              --notes "Reproducible arm64-v8a static libraries (\`libcrypto.a\`, \`libopus.a\`) built from official OpenSSL and Opus source tarballs via \`scripts/build-moonlight-deps.sh\`."
+          fi
