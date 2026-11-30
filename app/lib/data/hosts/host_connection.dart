@@ -10,6 +10,7 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/device/device_name.dart';
+import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
@@ -132,8 +133,65 @@ class HostConnection extends ChangeNotifier {
   /// True when the active transport negotiated post-quantum hybrid `Noise_IKpq`.
   bool get isPostQuantum => _socket?.postQuantum ?? false;
 
+  /// True when the active transport negotiated per-frame raw deflate compression.
+  bool get isCompressed => _socket?.compressed ?? false;
+
   /// Active reachability URL currently carrying traffic, if connected.
   String? get activeEndpoint => _socket?.activeEndpoint ?? _host.endpoint;
+
+  /// Last measured round-trip latency in milliseconds, if probed.
+  int? get rttMs => _rttMs;
+  int? _rttMs;
+
+  /// Human-readable route class inferred from [activeEndpoint].
+  String get routeKind {
+    final raw = (activeEndpoint ?? '').toLowerCase();
+    if (raw.contains('.ts.net') || raw.contains('100.')) return 'Tailnet';
+    if (raw.contains('trycloudflare.com') || raw.contains('ngrok')) {
+      return 'Tunnel';
+    }
+    if (raw.contains('192.168.') ||
+        raw.contains('10.') ||
+        raw.contains('172.') ||
+        raw.contains('127.0.0.1') ||
+        raw.contains('localhost')) {
+      return 'LAN';
+    }
+    return 'Direct';
+  }
+
+  /// Pending offline outbox entries waiting to flush for this host.
+  int get pendingOutboxCount => OfflineOutbox.instance.countForHost(key);
+
+  /// Measures round-trip latency via `_baya/ping` (Priority 0).
+  Future<int?> measureRtt() async {
+    if (!isOnline) return null;
+    final sw = Stopwatch()..start();
+    try {
+      await call('_baya/ping', const {}, const Duration(seconds: 5));
+      sw.stop();
+      _rttMs = sw.elapsedMilliseconds.clamp(1, 60000);
+      _notify();
+      return _rttMs;
+    } catch (_) {
+      return _rttMs;
+    }
+  }
+
+  /// Flushes any queued offline prompts for this host in FIFO order.
+  Future<void> flushOutbox() async {
+    if (!isOnline) return;
+    await OfflineOutbox.instance.flushHost(key, (entry) async {
+      await call('session/prompt', {
+        'sessionId': entry.sessionId,
+        'prompt': [TextContent(entry.text).toJson()],
+        '_meta': {
+          'baya': {'messageId': entry.messageId},
+        },
+      }, Duration.zero);
+    });
+    _notify();
+  }
 
   /// Why the last attempt failed, in words for the user.
   String? get error => _error;
@@ -470,6 +528,8 @@ class HostConnection extends ChangeNotifier {
       _sessionsLive = true;
       _notify();
       if (!_online.isClosed) _online.add(null);
+      unawaited(measureRtt());
+      unawaited(flushOutbox());
     } on RpcError catch (error) {
       if (error.code == RpcError.notPaired) {
         _becomeUnpaired();

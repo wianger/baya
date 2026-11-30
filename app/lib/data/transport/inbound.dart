@@ -44,6 +44,7 @@ class InboundWorker {
   static Future<InboundWorker> start(
     CipherState cipher, {
     CipherState? sendCipher,
+    bool compress = false,
     required void Function(Json message) onMessage,
     required void Function(DataFrame frame) onData,
     required void Function(Object error) onError,
@@ -72,6 +73,7 @@ class InboundWorker {
         sendResults.sendPort,
         sendExported.$1,
         sendExported.$2,
+        compress,
       ), debugName: 'baya-noise-tx');
     }
 
@@ -261,8 +263,8 @@ void _recvMain((SendPort, List<int>, int) setup) {
   });
 }
 
-void _sendMain((SendPort, List<int>, int) setup) {
-  final (out, sendKey, sendNonce) = setup;
+void _sendMain((SendPort, List<int>, int, bool) setup) {
+  final (out, sendKey, sendNonce, compress) = setup;
   final sendCipher = CipherState.resume(sendKey, sendNonce);
   final commands = ReceivePort();
   out.send(commands.sendPort);
@@ -278,7 +280,11 @@ void _sendMain((SendPort, List<int>, int) setup) {
           }
           try {
             final plaintext = utf8.encode(jsonEncode(message));
-            final frames = await sealMessage(sendCipher, plaintext);
+            final frames = await sealMessage(
+              sendCipher,
+              plaintext,
+              compress: compress,
+            );
             out.send((
               'sealed',
               id,
@@ -305,7 +311,13 @@ void _sendMain((SendPort, List<int>, int) setup) {
             return;
           }
           try {
-            final frame = await sealData(sendCipher, stream, offset, bytes);
+            final frame = await sealData(
+              sendCipher,
+              stream,
+              offset,
+              bytes,
+              compress: compress,
+            );
             out.send((
               'sealed',
               id,

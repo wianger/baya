@@ -102,18 +102,24 @@ final class SpeechUnsupported extends SpeechAvailability {
 /// The plugin is reached through the [SttPlugin] seam so the locale-resolution
 /// / cap / transcript-accumulation logic is unit-testable without a device.
 class SpeechToTextService implements SpeechService {
-  SpeechToTextService([SttPlugin? plugin, SoundLevelScale? levelScale])
-    : _plugin = plugin ?? SttPluginImpl(),
-      _levelScale = levelScale ?? SoundLevelScale.android;
+  SpeechToTextService([
+    SttPlugin? plugin,
+    SoundLevelScale? levelScale,
+    Duration finalResultGrace = const Duration(milliseconds: 450),
+  ]) : _plugin = plugin ?? SttPluginImpl(),
+       _levelScale = levelScale ?? SoundLevelScale.android,
+       _finalResultGrace = finalResultGrace;
 
   final SttPlugin _plugin;
   final SoundLevelScale _levelScale;
+  final Duration _finalResultGrace;
   final StreamController<double> _levelController =
       StreamController<double>.broadcast();
 
   /// Latest recognized words (partial or final). Reset on each [start].
   String _transcript = '';
   bool _initialized = false;
+  Completer<void>? _finalResult;
 
   @override
   Stream<double> get soundLevel => _levelController.stream;
@@ -146,13 +152,14 @@ class SpeechToTextService implements SpeechService {
     required Duration maxDuration,
   }) async {
     _transcript = '';
+    final finalWait = Completer<void>();
+    _finalResult = finalWait;
     await _plugin.listen(
       localeId: localeId,
       listenFor: maxDuration,
-      onResult: (words, _) {
-        // Decision #6 — partial results are accumulated but never shown live;
-        // the latest text wins and only materializes on stop().
+      onResult: (words, isFinal) {
         if (words.isNotEmpty) _transcript = words;
+        if (isFinal && !finalWait.isCompleted) finalWait.complete();
       },
       onLevel: (level) {
         if (!_levelController.isClosed) {
@@ -164,13 +171,25 @@ class SpeechToTextService implements SpeechService {
 
   @override
   Future<String> stop() async {
+    final finalWait = _finalResult;
     await _plugin.stop();
+    // Android SpeechRecognizer delivers `onResults(finalResult: true)`
+    // asynchronously shortly after `stopListening()` returns.
+    if (finalWait != null &&
+        !finalWait.isCompleted &&
+        _finalResultGrace > Duration.zero) {
+      await finalWait.future.timeout(_finalResultGrace, onTimeout: () {});
+    }
+    _finalResult = null;
     return _transcript.trim();
   }
 
   @override
   Future<void> cancel() async {
     _transcript = '';
+    final finalWait = _finalResult;
+    _finalResult = null;
+    if (finalWait != null && !finalWait.isCompleted) finalWait.complete();
     await _plugin.cancel();
   }
 
@@ -313,11 +332,10 @@ class SttPluginImpl implements SttPlugin {
           onResult(r.recognizedWords, r.finalResult),
       onSoundLevelChange: onLevel,
       listenOptions: stt.SpeechListenOptions(
-        // Decision #7 — local recognition only; audio never leaves the device.
-        onDevice: true,
-        // Hold-to-talk: don't auto-stop on a pause; only the user release or
-        // the listenFor cap ends the session.
-        pauseFor: listenFor,
+        // Uses defaults: onDevice=false (allows system fallback when no offline
+        // pack is pre-installed), partialResults=true, cancelOnError=false.
+        listenMode: stt.ListenMode.dictation,
+        pauseFor: const Duration(seconds: 10),
         listenFor: listenFor,
         localeId: localeId,
       ),

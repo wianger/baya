@@ -12,6 +12,7 @@
 // round trip authenticates both sides, and ephemeral keys give forward
 // secrecy.
 
+import 'dart:io' show ZLibDecoder, ZLibEncoder;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -272,27 +273,46 @@ class NoiseInitiator {
   }
 }
 
-/// Splits [plaintext] into frames: a flag byte (1 = last piece) and a piece,
-/// each one Noise transport message.
+const _compressJsonThreshold = 1024;
+const _compressDataThreshold = 512;
+final _deflateEncoder = ZLibEncoder(raw: true, level: 3);
+final _deflateDecoder = ZLibDecoder(raw: true);
+
+/// Splits [plaintext] into frames: a flag byte and a piece, each one Noise
+/// transport message:
+///   0/1 = uncompressed JSON piece (continue/last)
+///   3/4 = deflateRaw-compressed JSON piece (continue/last)
 Future<List<Uint8List>> sealMessage(
   CipherState cipher,
-  List<int> plaintext,
-) async {
+  List<int> plaintext, {
+  bool compress = true,
+}) async {
+  var payload = plaintext;
+  var compressed = false;
+  if (compress && plaintext.length >= _compressJsonThreshold) {
+    final deflated = _deflateEncoder.convert(plaintext);
+    if (deflated.length + 16 < plaintext.length) {
+      payload = deflated;
+      compressed = true;
+    }
+  }
+  final contFlag = compressed ? 3 : 0;
+  final lastFlag = compressed ? 4 : 1;
   final frames = <Uint8List>[];
   var offset = 0;
   do {
-    final end = (offset + maxPiece).clamp(0, plaintext.length);
-    final last = end >= plaintext.length;
+    final end = (offset + maxPiece).clamp(0, payload.length);
+    final last = end >= payload.length;
     frames.add(
       Uint8List.fromList(
         await cipher.encrypt(const [], [
-          last ? 1 : 0,
-          ...plaintext.sublist(offset, end),
+          last ? lastFlag : contFlag,
+          ...payload.sublist(offset, end),
         ]),
       ),
     );
     offset = end;
-  } while (offset < plaintext.length);
+  } while (offset < payload.length);
   return frames;
 }
 
@@ -307,20 +327,32 @@ class DataFrame {
 /// Bytes of file data one frame carries.
 const dataPiece = 64000;
 
-/// Flag 2: a data frame, `[2][stream u32][offset u64][bytes]`, one Noise
-/// message.
+/// Flag 2 (raw) or 5 (deflateRaw): `[flag][stream u32][offset u64][bytes]`.
 Future<Uint8List> sealData(
   CipherState cipher,
   int stream,
   int offset,
-  List<int> bytes,
-) async {
+  List<int> bytes, {
+  bool compress = true,
+}) async {
+  var payload = bytes;
+  var flag = 2;
+  if (compress && bytes.length >= _compressDataThreshold) {
+    final deflated = _deflateEncoder.convert(bytes);
+    if (deflated.length + 16 < bytes.length && deflated.length <= dataPiece) {
+      payload = deflated;
+      flag = 5;
+    }
+  }
   final header = ByteData(13)
-    ..setUint8(0, 2)
+    ..setUint8(0, flag)
     ..setUint32(1, stream)
     ..setUint64(5, offset);
   return Uint8List.fromList(
-    await cipher.encrypt(const [], [...header.buffer.asUint8List(), ...bytes]),
+    await cipher.encrypt(const [], [
+      ...header.buffer.asUint8List(),
+      ...payload,
+    ]),
   );
 }
 
@@ -328,29 +360,56 @@ Future<Uint8List> sealData(
 /// or a [DataFrame] as it comes (between messages, never inside one).
 class MessageReader {
   final _pieces = BytesBuilder(copy: false);
+  bool? _compressed;
   final int limit;
   MessageReader([this.limit = 32 * 1024 * 1024]);
 
   Future<Object?> read(CipherState cipher, List<int> frame) async {
     final plaintext = await cipher.decrypt(const [], frame);
-    if (plaintext.length >= 13 && plaintext[0] == 2) {
+    if (plaintext.length >= 13 && (plaintext[0] == 2 || plaintext[0] == 5)) {
       final bytes = Uint8List.fromList(plaintext);
       final view = ByteData.sublistView(bytes);
-      return DataFrame(
-        view.getUint32(1),
-        view.getUint64(5),
-        Uint8List.sublistView(bytes, 13),
-      );
+      final raw = Uint8List.sublistView(bytes, 13);
+      final body = plaintext[0] == 5
+          ? Uint8List.fromList(_deflateDecoder.convert(raw))
+          : raw;
+      if (body.length > limit) {
+        throw const NoiseException('Data frame too large.');
+      }
+      return DataFrame(view.getUint32(1), view.getUint64(5), body);
     }
-    if (plaintext.isEmpty || plaintext[0] > 1) {
+    if (plaintext.isEmpty) {
       throw const NoiseException('Bad frame.');
+    }
+    final flag = plaintext[0];
+    if (flag != 0 && flag != 1 && flag != 3 && flag != 4) {
+      throw const NoiseException('Bad frame.');
+    }
+    final isComp = flag == 3 || flag == 4;
+    if (_compressed == null) {
+      _compressed = isComp;
+    } else if (_compressed != isComp) {
+      throw const NoiseException('Mismatched frame compression.');
     }
     _pieces.add(plaintext.sublist(1));
     if (_pieces.length > limit) {
       throw const NoiseException('Message too large.');
     }
-    if (plaintext[0] != 1) return null;
-    return _pieces.takeBytes();
+    if (flag == 0 || flag == 3) return null;
+    final raw = _pieces.takeBytes();
+    final wasComp = _compressed ?? false;
+    _compressed = null;
+    if (!wasComp) return raw;
+    try {
+      final inflated = Uint8List.fromList(_deflateDecoder.convert(raw));
+      if (inflated.length > limit) {
+        throw const NoiseException('Message too large.');
+      }
+      return inflated;
+    } catch (e) {
+      if (e is NoiseException) rethrow;
+      throw const NoiseException('Failed to inflate compressed frame.');
+    }
   }
 }
 

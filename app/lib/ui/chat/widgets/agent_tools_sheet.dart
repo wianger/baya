@@ -1,0 +1,310 @@
+/// Bottom sheet inspecting workspace slash commands, installed Skills, and
+/// configured MCP servers discovered by the host via `_baya/agent_tools`.
+library;
+
+import 'dart:async';
+
+import 'package:app/data/hosts/session_controller.dart';
+import 'package:app/ui/core/themes/themes.dart';
+import 'package:app/ui/core/widgets/baya_surface.dart';
+import 'package:flutter/material.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+
+Future<String?> showAgentToolsSheet(
+  BuildContext context,
+  SessionController session,
+) {
+  unawaited(session.refreshAgentTools());
+  return showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => _AgentToolsSheet(session: session),
+  );
+}
+
+class _AgentToolsSheet extends StatelessWidget {
+  const _AgentToolsSheet({required this.session});
+
+  final SessionController session;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final typo = context.typo;
+    return ListenableBuilder(
+      listenable: session,
+      builder: (context, _) {
+        final commands = session.commands;
+        final skills = session.discoveredSkills;
+        final mcpServers = session.mcpServers;
+        return DraggableScrollableSheet(
+          initialChildSize: 0.72,
+          minChildSize: 0.45,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (context, scroll) => Container(
+            decoration: BoxDecoration(
+              color: colors.surface,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(24),
+              ),
+              border: Border(
+                top: BorderSide(color: colors.border.withValues(alpha: 0.6)),
+              ),
+            ),
+            child: Column(
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: colors.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                  child: Row(
+                    children: [
+                      Icon(LucideIcons.wrench, size: 18, color: colors.accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '命令 · Skills · MCP',
+                          style: typo.sansBody.copyWith(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                            color: colors.text,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '刷新',
+                        onPressed: () => unawaited(session.refreshAgentTools()),
+                        icon: Icon(
+                          LucideIcons.refreshCw,
+                          size: 18,
+                          color: colors.muted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    controller: scroll,
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                    children: [
+                      _SectionTitle(
+                        title: 'MCP 服务 (${mcpServers.length})',
+                        icon: LucideIcons.plug,
+                      ),
+                      if (mcpServers.isEmpty)
+                        const _EmptyNote(text: '当前主机未检测到已配置的 MCP Server')
+                      else
+                        for (final server in mcpServers)
+                          _McpTile(server: server),
+                      const SizedBox(height: 16),
+                      _SectionTitle(
+                        title: '已安装 Skills (${skills.length})',
+                        icon: LucideIcons.sparkles,
+                      ),
+                      if (skills.isEmpty)
+                        const _EmptyNote(
+                          text: '未在工作区或 ~/.agents/skills 下发现 Skill',
+                        )
+                      else
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final skill in skills)
+                              ActionChip(
+                                label: Text('/${skill.name}'),
+                                tooltip: skill.description,
+                                onPressed: () =>
+                                    Navigator.of(context).pop('/${skill.name}'),
+                              ),
+                          ],
+                        ),
+                      const SizedBox(height: 16),
+                      _SectionTitle(
+                        title: 'Slash 命令 (${commands.length})',
+                        icon: LucideIcons.terminal,
+                      ),
+                      for (final cmd in commands)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: BayaSurface(
+                            radius: 12,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            child: InkWell(
+                              onTap: () =>
+                                  Navigator.of(context).pop('/${cmd.name}'),
+                              child: Row(
+                                children: [
+                                  Text(
+                                    '/${cmd.name}',
+                                    style: typo.monoSmall.copyWith(
+                                      color: colors.accent,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      cmd.description,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: typo.sansBody.copyWith(
+                                        fontSize: 12.5,
+                                        color: colors.muted,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _SectionTitle extends StatelessWidget {
+  const _SectionTitle({required this.title, required this.icon});
+
+  final String title;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Icon(icon, size: 15, color: colors.muted),
+          const SizedBox(width: 6),
+          Text(
+            title,
+            style: context.typo.sansBody.copyWith(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: colors.text,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyNote extends StatelessWidget {
+  const _EmptyNote({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Text(
+      text,
+      style: context.typo.sansBody.copyWith(
+        fontSize: 12.5,
+        color: context.colors.muted,
+      ),
+    ),
+  );
+}
+
+class _McpTile extends StatelessWidget {
+  const _McpTile({required this.server});
+
+  final Map<String, dynamic> server;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final name = server['name'] as String? ?? 'unknown';
+    final transport = server['transport'] as String? ?? 'stdio';
+    final target = server['target'] as String? ?? '';
+    final source = server['source'] as String? ?? '';
+    final enabled = server['enabled'] != false;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: BayaSurface(
+        radius: 12,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: enabled ? colors.success : colors.muted,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    style: context.typo.sansBody.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: colors.text,
+                    ),
+                  ),
+                  if (target.isNotEmpty)
+                    Text(
+                      '$transport · $target${source.isNotEmpty ? ' ($source)' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: context.typo.monoSmall.copyWith(
+                        fontSize: 11.5,
+                        color: colors.muted,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: (enabled ? colors.success : colors.muted).withValues(
+                  alpha: 0.14,
+                ),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                enabled ? '已启用' : '已停用',
+                style: context.typo.sansBody.copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: enabled ? colors.success : colors.muted,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

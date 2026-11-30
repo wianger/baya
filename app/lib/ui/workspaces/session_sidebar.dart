@@ -18,7 +18,9 @@ import 'package:app/ui/core/widgets/baya_popover.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/home/states/home_state.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
+import 'package:app/ui/observability/observability_page.dart';
 import 'package:app/ui/runs/run_page.dart';
+import 'package:app/ui/workspaces/multi_host_hub_page.dart';
 import 'package:app/ui/workspaces/session_actions.dart';
 import 'package:app/ui/workspaces/session_dialogs.dart';
 import 'package:app/ui/workspaces/session_search.dart';
@@ -337,6 +339,29 @@ class _SessionSidebarState extends State<SessionSidebar> {
                           // computer's own conversations, its screen, and
                           // parallel runs.
                           if (vm.selectedHost != null) ...[
+                            _entry(
+                              key: const Key('drawer-multi-host-hub'),
+                              icon: LucideIcons.layers,
+                              label: '多主机总览',
+                              onTap: () {
+                                widget.close?.call();
+                                unawaited(openMultiHostHub(context));
+                              },
+                            ),
+                            _entry(
+                              key: const Key('drawer-observability'),
+                              icon: LucideIcons.gauge,
+                              label: '可观测性看板',
+                              onTap: () {
+                                widget.close?.call();
+                                unawaited(
+                                  openObservabilityPage(
+                                    context,
+                                    initialHostKey: vm.selectedDevice,
+                                  ),
+                                );
+                              },
+                            ),
                             _entry(
                               key: const Key('drawer-computer-sessions'),
                               icon: LucideIcons.squareTerminal,

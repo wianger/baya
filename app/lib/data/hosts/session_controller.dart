@@ -7,6 +7,7 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/hosts/host_connection.dart';
+import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/launcher/launcher.dart';
 import 'package:app/data/transfer/file_transfer.dart';
@@ -29,11 +30,17 @@ class SessionController extends ChangeNotifier {
       _transcript.terminal(event.snapshot);
       if (!_loading) _changed();
     });
-    _online = host.onOnline.listen((_) => unawaited(_load()));
+    _online = host.onOnline.listen((_) {
+      unawaited(_load());
+      unawaited(refreshAgentTools());
+    });
     host.addListener(_onHostChanged);
+    OfflineOutbox.instance.addListener(_onOutboxChanged);
     _restore();
+    unawaited(OfflineOutbox.instance.ensureLoaded());
     unawaited(_hydrateDiskCache());
     unawaited(_load());
+    unawaited(refreshAgentTools());
   }
 
   final HostConnection host;
@@ -67,8 +74,15 @@ class SessionController extends ChangeNotifier {
   List<ConfigOption> _config = const [];
   SessionModes? _modes;
   List<AgentCommandInfo> _commands = const [];
+  List<AgentCommandInfo> _discoveredCommands = const [];
+  List<AgentCommandInfo> _discoveredSkills = const [];
+  List<Map<String, dynamic>> _mcpServers = const [];
   Usage? _usage;
   List<ResourceLinkContent> _files = const [];
+
+  void _onOutboxChanged() {
+    if (!_disposed) _changed();
+  }
 
   // ── state ───────────────────────────────────────────────────────────────
 
@@ -97,7 +111,59 @@ class SessionController extends ChangeNotifier {
   ConfigOption? configFor(String category) =>
       _config.where((option) => option.category == category).firstOrNull;
   SessionModes? get modes => _modes;
-  List<AgentCommandInfo> get commands => _commands;
+
+  /// Merged slash commands: agent-reported commands + workspace/user commands + skills.
+  List<AgentCommandInfo> get commands {
+    if (_discoveredCommands.isEmpty && _discoveredSkills.isEmpty) {
+      return _commands;
+    }
+    final seen = <String>{};
+    final out = <AgentCommandInfo>[];
+    for (final list in [_commands, _discoveredCommands, _discoveredSkills]) {
+      for (final cmd in list) {
+        if (seen.add(cmd.name)) out.add(cmd);
+      }
+    }
+    return out;
+  }
+
+  List<AgentCommandInfo> get discoveredSkills => _discoveredSkills;
+  List<Map<String, dynamic>> get mcpServers => _mcpServers;
+
+  /// Offline messages queued for this session awaiting reconnect flush.
+  List<OutboxEntry> get offlineQueue =>
+      OfflineOutbox.instance.forSession(host.key, sessionId);
+
+  Future<void> refreshAgentTools() async {
+    if (_disposed || !host.isOnline) return;
+    try {
+      final result = await host.call('_baya/agent_tools', {
+        'sessionId': sessionId,
+      }, const Duration(seconds: 10));
+      if (_disposed) return;
+      List<AgentCommandInfo> parseCmds(Object? raw) => [
+        if (raw is List)
+          for (final item in raw)
+            if (item is Map && item['name'] is String)
+              AgentCommandInfo(
+                item['name'] as String,
+                item['description'] as String? ?? '',
+              ),
+      ];
+      _discoveredCommands = parseCmds(result['commands']);
+      _discoveredSkills = parseCmds(result['skills']);
+      final rawMcp = result['mcpServers'];
+      _mcpServers = [
+        if (rawMcp is List)
+          for (final item in rawMcp)
+            if (item is Map) item.cast<String, dynamic>(),
+      ];
+      _changed();
+    } catch (_) {
+      // Older hosts do not implement `_baya/agent_tools`.
+    }
+  }
+
   Usage? get usage => _usage;
   bool get acceptsImages => _setup.acceptsImages;
 
@@ -171,7 +237,6 @@ class SessionController extends ChangeNotifier {
     _seq = cached.seq;
     _earliestIndex = cached.earliestIndex;
     _hasOlderHistory = cached.earliestIndex > 0;
-    _loaded = true;
     _changed();
   }
 
@@ -280,6 +345,24 @@ class SessionController extends ChangeNotifier {
         images: images,
       ),
     );
+    // Offline text prompt: persist in Outbox for automatic FIFO idempotent flush
+    // on reconnect instead of failing immediately.
+    if (!host.isOnline &&
+        images.isEmpty &&
+        files.isEmpty &&
+        text.trim().isNotEmpty) {
+      await OfflineOutbox.instance.enqueue(
+        OutboxEntry(
+          messageId: id,
+          hostKey: host.key,
+          sessionId: sessionId,
+          text: text,
+          createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      _changed();
+      return;
+    }
     _inFlightPrompts++;
     _changed();
     try {
@@ -301,11 +384,30 @@ class SessionController extends ChangeNotifier {
         _transcript.apply(const NoticeUpdate('warning', 'The agent refused.'));
       }
     } catch (error) {
-      _transcript.dropPending(id);
-      // A turn that failed on the computer already left a notice there.
-      final reported =
-          error is RpcError && error.code != RpcError.invalidParams;
-      if (!reported) _transcript.apply(NoticeUpdate('error', _describe(error)));
+      if (error is RpcClosed &&
+          images.isEmpty &&
+          files.isEmpty &&
+          text.trim().isNotEmpty) {
+        // Connection dropped mid-send: queue with identical `messageId` so host
+        // deduplicates if it already received it.
+        await OfflineOutbox.instance.enqueue(
+          OutboxEntry(
+            messageId: id,
+            hostKey: host.key,
+            sessionId: sessionId,
+            text: text,
+            createdAtMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+      } else {
+        _transcript.dropPending(id);
+        // A turn that failed on the computer already left a notice there.
+        final reported =
+            error is RpcError && error.code != RpcError.invalidParams;
+        if (!reported) {
+          _transcript.apply(NoticeUpdate('error', _describe(error)));
+        }
+      }
     } finally {
       _inFlightPrompts = (_inFlightPrompts - 1).clamp(0, 1 << 20);
       if (!_localWorking) _transcript.settle();
@@ -462,14 +564,11 @@ class SessionController extends ChangeNotifier {
     _loading = true;
     _error = null;
     _changed();
-    // A first load shows the history as it streams in. A catch-up holds
-    // what comes until the answer says it is one, or the whole history.
+    // Hold incoming replay events until `session/load` settles so any instant
+    // disk-cache preview is atomically replaced (never duplicated on top of
+    // itself), while a failed load preserves what is already on screen.
     final held = <Object>[];
-    if (resume != null) {
-      _held = held;
-    } else {
-      _transcript.clear();
-    }
+    _held = held;
     var replaced = false;
     int? cursorSeq;
     try {
@@ -483,7 +582,7 @@ class SessionController extends ChangeNotifier {
           },
       }, const Duration(minutes: 3));
       final meta = bayaMeta(result);
-      replaced = resume != null && meta['resumed'] != true;
+      replaced = resume == null || meta['resumed'] != true;
       final cursor = meta['cursor'];
       if (cursor is Map && cursor['epoch'] is String && cursor['seq'] is int) {
         _epoch = cursor['epoch'] as String;
@@ -638,6 +737,7 @@ class SessionController extends ChangeNotifier {
     unawaited(_terminals.cancel());
     unawaited(_online.cancel());
     host.removeListener(_onHostChanged);
+    OfflineOutbox.instance.removeListener(_onOutboxChanged);
     // Stop receiving this session's updates only once no other controller
     // (e.g. a newly pushed route during an exit transition) still holds it.
     host.releaseSession(sessionId);

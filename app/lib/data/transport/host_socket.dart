@@ -52,6 +52,9 @@ abstract class HostSocket {
   /// True when the transport negotiated hybrid X25519 + ML-KEM-768 keys.
   bool get postQuantum => false;
 
+  /// True when the transport negotiated per-frame raw deflate compression.
+  bool get compressed => false;
+
   /// The endpoint URL currently carrying this connection, if known.
   String? get activeEndpoint => null;
 
@@ -64,6 +67,15 @@ typedef HostSocketFactory = Future<HostSocket> Function({
   required SimpleKeyPair identity,
 });
 
+/// Methods that preempt queued bulk uploads / large payloads.
+const _urgentMethods = <String>{
+  '_baya/terminal_input',
+  '_baya/terminal_resize',
+  '_baya/ping',
+  'session/cancel',
+  '_baya/answer',
+};
+
 class WsHostSocket implements HostSocket {
   WsHostSocket._(this._ws, this._session, this._endpoint);
 
@@ -75,6 +87,9 @@ class WsHostSocket implements HostSocket {
   bool get postQuantum => _session.postQuantum;
 
   @override
+  bool get compressed => true;
+
+  @override
   String get activeEndpoint => _endpoint;
 
   /// Decrypts and parses what arrives, off the UI isolate.
@@ -82,8 +97,13 @@ class WsHostSocket implements HostSocket {
   final _messages = StreamController<Json>.broadcast();
   final _data = StreamController<DataFrame>.broadcast();
   final _closed = Completer<SocketClosed>();
-  // Encryption is async and the counter must stay in order: one chain.
-  Future<void> _outbound = Future.value();
+  // 3-tier priority queues drained strictly one-by-one before encryption so
+  // interactive keystrokes preempt bulk uploads while keeping Noise nonces
+  // strictly monotonic.
+  final _urgentQueue = <Future<void> Function()>[];
+  final _normalQueue = <Future<void> Function()>[];
+  final _bulkQueue = <Future<void> Function()>[];
+  bool _draining = false;
 
   static Future<HostSocket> connect({
     required String endpoint,
@@ -148,6 +168,7 @@ class WsHostSocket implements HostSocket {
             jsonEncode({
               'ed25519': base64.encode(edPublic),
               'pqEk': base64.encode(pqKeys.encapsulationKey),
+              'compress': 'deflate',
             }),
           ),
         ),
@@ -155,19 +176,15 @@ class WsHostSocket implements HostSocket {
       final (_, session) = await initiator.readMessage(
         await reply.future,
         decapsulatePq: (replyPayload) {
-          try {
-            final parsed = jsonDecode(utf8.decode(replyPayload));
-            if (parsed is Map && parsed['pqCt'] is String) {
-              final ct = base64.decode(parsed['pqCt'] as String);
-              if (ct.length == mlKem768CiphertextLength) {
-                return mlKem768Decapsulate(
-                  pqKeys.decapsulationKey,
-                  Uint8List.fromList(ct),
-                );
-              }
+          final parsed = jsonDecode(utf8.decode(replyPayload));
+          if (parsed is Map && parsed['pqCt'] is String) {
+            final ct = base64.decode(parsed['pqCt'] as String);
+            if (ct.length == mlKem768CiphertextLength) {
+              return mlKem768Decapsulate(
+                pqKeys.decapsulationKey,
+                Uint8List.fromList(ct),
+              );
             }
-          } catch (_) {
-            // Classical fallback for older hosts that do not negotiate ML-KEM-768.
           }
           return null;
         },
@@ -192,20 +209,57 @@ class WsHostSocket implements HostSocket {
   @override
   Future<SocketClosed> get closed => _closed.future;
 
+  void _enqueueOutbound(int priority, Future<void> Function() task) {
+    if (_closed.isCompleted) return;
+    if (priority == 0) {
+      _urgentQueue.add(task);
+    } else if (priority == 1) {
+      _normalQueue.add(task);
+    } else {
+      _bulkQueue.add(task);
+    }
+    if (!_draining) {
+      _draining = true;
+      unawaited(_drainOutbound());
+    }
+  }
+
+  Future<void> _drainOutbound() async {
+    try {
+      while (!_closed.isCompleted) {
+        final next = _urgentQueue.isNotEmpty
+            ? _urgentQueue.removeAt(0)
+            : _normalQueue.isNotEmpty
+            ? _normalQueue.removeAt(0)
+            : _bulkQueue.isNotEmpty
+            ? _bulkQueue.removeAt(0)
+            : null;
+        if (next == null) break;
+        await next();
+      }
+    } finally {
+      _draining = false;
+    }
+  }
+
   @override
   void send(Json message) {
-    _outbound = _outbound
-        .then((_) async {
-          final frames = await _inbound.sealJson(message);
-          for (final frame in frames) {
-            if (_closed.isCompleted) return;
-            _ws.sink.add(frame);
-          }
-        })
-        .catchError((Object error) {
-          debugPrint('[host] send failed: $error');
-          unawaited(close());
-        });
+    final method = message['method'];
+    final priority = method is String && _urgentMethods.contains(method)
+        ? 0
+        : 1;
+    _enqueueOutbound(priority, () async {
+      try {
+        final frames = await _inbound.sealJson(message);
+        for (final frame in frames) {
+          if (_closed.isCompleted) return;
+          _ws.sink.add(frame);
+        }
+      } catch (error) {
+        debugPrint('[host] send failed: $error');
+        unawaited(close());
+      }
+    });
   }
 
   @override
@@ -213,20 +267,32 @@ class WsHostSocket implements HostSocket {
 
   @override
   Future<void> sendData(int stream, int offset, List<int> bytes) {
-    final sent = _outbound.then((_) async {
-      final frame = await _inbound.sealFileData(stream, offset, bytes);
-      if (_closed.isCompleted) throw StateError('The socket closed.');
-      _ws.sink.add(frame);
+    final completer = Completer<void>();
+    _enqueueOutbound(2, () async {
+      try {
+        if (_closed.isCompleted) {
+          completer.completeError(StateError('The socket closed.'));
+          return;
+        }
+        final frame = await _inbound.sealFileData(stream, offset, bytes);
+        if (_closed.isCompleted) {
+          completer.completeError(StateError('The socket closed.'));
+          return;
+        }
+        _ws.sink.add(frame);
+        completer.complete();
+      } catch (error, st) {
+        if (!completer.isCompleted) completer.completeError(error, st);
+      }
     });
-    // The chain carries on whatever this frame did.
-    _outbound = sent.catchError((Object _) {});
-    return sent;
+    return completer.future;
   }
 
   Future<void> _startInbound() async {
     _inbound = await InboundWorker.start(
       _session.receive,
       sendCipher: _session.send,
+      compress: true,
       onMessage: (message) {
         if (!_messages.isClosed) _messages.add(message);
       },
@@ -244,6 +310,9 @@ class WsHostSocket implements HostSocket {
   void _receive(List<int> frame) => _inbound.add(frame);
 
   void _finish(SocketClosed closed) {
+    _urgentQueue.clear();
+    _normalQueue.clear();
+    _bulkQueue.clear();
     _inbound.close();
     if (!_closed.isCompleted) _closed.complete(closed);
     unawaited(_messages.close());

@@ -114,7 +114,7 @@ void main() {
     final a = CipherState()..initialize(List.filled(32, 1));
     final b = CipherState()..initialize(List.filled(32, 1));
     final big = List.filled(maxPiece * 2 + 5, 9);
-    final frames = await sealMessage(a, big);
+    final frames = await sealMessage(a, big, compress: false);
     expect(frames, hasLength(3));
     final reader = MessageReader();
     expect(await reader.read(b, frames[0]), isNull);

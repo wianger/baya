@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:app/data/hosts/hosts.dart';
+import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/domain/entities/agent_command.dart';
@@ -13,6 +14,7 @@ import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
 import 'package:app/ui/chat/chat_message_list.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
 import 'package:app/ui/chat/widgets/agent_question_card.dart';
+import 'package:app/ui/chat/widgets/agent_tools_sheet.dart';
 import 'package:app/ui/chat/widgets/attach_sheet.dart';
 import 'package:app/ui/chat/widgets/context_usage_button.dart';
 import 'package:app/ui/chat/widgets/file_picker_sheet.dart';
@@ -119,6 +121,8 @@ class ChatPage extends StatelessWidget {
                         title: session.title,
                       ),
                     ),
+                  if (session.offlineQueue.isNotEmpty)
+                    _OfflineOutboxStrip(session: session),
                   if (session.attachedFiles.isNotEmpty)
                     _AttachedFiles(session: session),
                   // Keep the chat composer tucked away while an approval or
@@ -317,6 +321,14 @@ class ChatPage extends StatelessWidget {
               sessionId: session.sessionId,
             )
           : null,
+      onTools: session.host.isOnline
+          ? () async {
+              final picked = await showAgentToolsSheet(context, session);
+              if (picked != null && picked.isNotEmpty) {
+                session.editAgain(UserMsg(id: askDraftId, text: '$picked '));
+              }
+            }
+          : null,
       onRename: () async {
         final name = await showSessionRenameDialog(
           context,
@@ -409,7 +421,9 @@ class ChatPage extends StatelessWidget {
         session.configFor('model')?.current?.name,
         session.configFor('thought_level')?.current?.name,
       ].nonNulls.join(' · ').ifEmpty(context.l10n.settings),
-      disabled: !online,
+      // Allow typing while temporarily offline so messages queue in the
+      // persistent OfflineOutbox and auto-flush idempotently on reconnect.
+      disabled: session.host.status.name == 'unpaired',
       streaming: session.working,
       onCancel: session.working ? session.cancel : null,
       onOpenQuickActions: online ? () => showSessionSettings(context) : null,
@@ -798,4 +812,61 @@ class _TurnHapticsState extends State<_TurnHaptics>
 
   @override
   Widget build(BuildContext context) => widget.child;
+}
+
+class _OfflineOutboxStrip extends StatelessWidget {
+  const _OfflineOutboxStrip({required this.session});
+
+  final SessionController session;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final queue = session.offlineQueue;
+    if (queue.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: BayaSurface(
+        radius: 12,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Icon(LucideIcons.cloudOff, size: 15, color: colors.warning),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '离线队列 · ${queue.length} 条待重连自动发送',
+                style: context.typo.sansBody.copyWith(
+                  fontSize: 12,
+                  color: colors.text,
+                ),
+              ),
+            ),
+            if (session.online)
+              TextButton(
+                onPressed: () => unawaited(session.host.flushOutbox()),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 28),
+                ),
+                child: const Text('立即发送'),
+              ),
+            TextButton(
+              onPressed: () => unawaited(
+                OfflineOutbox.instance.clearSession(
+                  session.host.key,
+                  session.sessionId,
+                ),
+              ),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 28),
+              ),
+              child: Text('清空', style: TextStyle(color: colors.muted)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
