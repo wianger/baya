@@ -71,7 +71,6 @@ class _HerdrTerminalHeader extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: GestureDetector(
-                  key: const Key('terminal-more'),
                   behavior: HitTestBehavior.opaque,
                   onTap: onOpenMenu,
                   child: Column(
@@ -124,12 +123,19 @@ class _HerdrTerminalHeader extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               BayaCircleButton(
                 key: const Key('terminal-new'),
                 tooltip: l10n.newTerminalHere,
                 onPressed: onNewTerminal,
                 icon: LucideIcons.plus,
+              ),
+              const SizedBox(width: 8),
+              BayaCircleButton(
+                key: const Key('terminal-more'),
+                tooltip: l10n.more,
+                onPressed: onOpenMenu,
+                icon: LucideIcons.ellipsis,
               ),
             ],
           ),

@@ -434,9 +434,9 @@ class _TerminalPageState extends State<TerminalPage>
       final ic = info.cols;
       final ir = info.rows;
       final hasAuthoritativeSize = ic != null && ir != null && ic > 0 && ir > 0;
-      if (hasAuthoritativeSize && (_fixed || ic != cols || ir != rows)) {
-        // Resize Ghostty BEFORE draining buffered history bytes so scrollback
-        // parses directly at the authoritative PTY geometry without wrap loss.
+      if (_fixed && hasAuthoritativeSize) {
+        // In computer-size observe mode, resize Ghostty BEFORE draining
+        // buffered history bytes so scrollback parses at desktop geometry.
         final cell = terminalCellSize(_fontSize);
         _ghostty.resize(ic, ir, cell.width, cell.height);
       }
@@ -454,9 +454,6 @@ class _TerminalPageState extends State<TerminalPage>
         _error = null;
         if (hasAuthoritativeSize) {
           _size = (ic, ir);
-          if (!_fixed && (ic != cols || ir != rows)) {
-            _fixed = true;
-          }
         }
       });
     } catch (error) {
@@ -466,15 +463,18 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Authoritative PTY resize reported by herdr-core: keep Ghostty's grid
-  /// strictly aligned with the incoming byte stream to prevent wrap corruption.
+  /// Authoritative PTY resize reported by herdr-core: update desktop grid size
+  /// and keep Ghostty aligned when observing the computer's fixed dimensions.
   void _sized((int, int) size) {
-    if (size == _size && _ghostty.cols == size.$1 && _ghostty.rows == size.$2) {
+    if (size == _size &&
+        (!_fixed || (_ghostty.cols == size.$1 && _ghostty.rows == size.$2))) {
       return;
     }
     setState(() => _size = size);
-    final cell = terminalCellSize(_fontSize);
-    _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
+    if (_fixed) {
+      final cell = terminalCellSize(_fontSize);
+      _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
+    }
   }
 
   /// Text typed straight into the terminal, with the key bar's one-shot
