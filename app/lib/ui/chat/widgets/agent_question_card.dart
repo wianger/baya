@@ -5,10 +5,12 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/l10n/l10n.dart';
+import 'package:app/ui/core/code/code_view.dart';
 import 'package:app/ui/core/code/highlighter.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -22,11 +24,13 @@ class AgentQuestionCard extends StatefulWidget {
     required this.host,
     required this.question,
     required this.agentName,
+    this.onOpenTerminal,
   });
 
   final HostConnection host;
   final AgentQuestion question;
   final String agentName;
+  final VoidCallback? onOpenTerminal;
 
   @override
   State<AgentQuestionCard> createState() => _AgentQuestionCardState();
@@ -38,21 +42,60 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
 
   /// Per question: the person's own words, when they chose to write.
   final _own = <String, TextEditingController>{};
-  bool _sending = false;
+  String? _sendingAction;
   String? _error;
+  Timer? _countdownTimer;
+
+  bool get _sending => _sendingAction != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncCountdown();
+  }
+
+  @override
+  void didUpdateWidget(covariant AgentQuestionCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.question.id != widget.question.id) {
+      _sendingAction = null;
+      _error = null;
+    }
+    if (oldWidget.question.expiresAt != widget.question.expiresAt) {
+      _syncCountdown();
+    }
+  }
+
+  void _syncCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    if (widget.question.expiresAt != null) {
+      _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _countdownTimer?.cancel();
     for (final c in _own.values) {
       c.dispose();
     }
     super.dispose();
   }
 
-  Future<void> _send(Map<String, Object> answer) async {
+  int? get _remainingSeconds {
+    final expiresAt = widget.question.expiresAt;
+    if (expiresAt == null) return null;
+    final ms = expiresAt - DateTime.now().millisecondsSinceEpoch;
+    return math.max(0, (ms / 1000).ceil());
+  }
+
+  Future<void> _send(Map<String, Object> answer, String actionKey) async {
     unawaited(HapticFeedback.selectionClick());
     setState(() {
-      _sending = true;
+      _sendingAction = actionKey;
       _error = null;
     });
     try {
@@ -63,11 +106,16 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
     } catch (error) {
       if (mounted) {
         setState(() {
-          _sending = false;
+          _sendingAction = null;
           _error = '$error';
         });
       }
     }
+  }
+
+  Future<void> _deferToTerminal() async {
+    await _send({'decision': 'defer'}, 'defer');
+    if (mounted) widget.onOpenTerminal?.call();
   }
 
   /// Each question's answer as AskUserQuestion takes it: its label, labels
@@ -107,106 +155,223 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
     final colors = context.colors;
     final l10n = context.l10n;
     final q = widget.question;
+    final media = MediaQuery.of(context);
+    // Keep the card well clear of the top bar even when the soft keyboard opens.
+    final availableHeight =
+        media.size.height - media.viewInsets.bottom - media.padding.top - 110;
+    final maxHeight = availableHeight.clamp(200.0, 520.0);
+    final remaining = _remainingSeconds;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: BayaSurface(
         key: const Key('agent-question'),
         role: BayaSurfaceRole.floating,
-        radius: 28,
+        radius: 26,
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
         child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * .6,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    Icon(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Pinned header: icon, title, queue/timer badges, and defer-to-terminal action.
+              Row(
+                children: [
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: colors.warning.withValues(alpha: .14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(
                       q.isPermission
                           ? LucideIcons.shieldQuestionMark
                           : LucideIcons.messageCircleQuestionMark,
-                      size: 18,
+                      size: 16,
                       color: colors.warning,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        q.isPermission
-                            ? l10n.agentAsksPermission(widget.agentName, q.tool)
-                            : l10n.agentAsksQuestion(widget.agentName),
-                        style: context.typo.sansBody.copyWith(
-                          fontSize: BayaType.subhead,
-                          fontWeight: FontWeight.w600,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          q.isPermission
+                              ? l10n.agentAsksPermission(
+                                  widget.agentName,
+                                  q.tool,
+                                )
+                              : l10n.agentAsksQuestion(widget.agentName),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: context.typo.sansBody.copyWith(
+                            fontSize: BayaType.subhead,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                if (q.isPermission)
-                  ..._permission(context)
-                else
-                  ..._questions(context),
-                if (_error case final error?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(
-                      error,
-                      style: context.typo.sansBody.copyWith(
-                        fontSize: BayaType.caption,
-                        color: colors.error,
-                      ),
+                      ],
                     ),
                   ),
-              ],
-            ),
+                  if (q.pendingCount > 1)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: _HeaderBadge(
+                        key: const Key('question-queue-badge'),
+                        label: '1/${q.pendingCount}',
+                        color: colors.warning,
+                      ),
+                    ),
+                  if (remaining != null)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: _HeaderBadge(
+                        key: const Key('question-countdown'),
+                        label: '${remaining}s',
+                        color: remaining <= 20 ? colors.error : colors.muted2,
+                      ),
+                    ),
+                  if (widget.onOpenTerminal != null)
+                    IconButton(
+                      key: const Key('question-defer'),
+                      tooltip: l10n.answerInTerminal,
+                      onPressed: _sending ? null : _deferToTerminal,
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        LucideIcons.squareTerminal,
+                        size: 18,
+                        color: colors.muted2,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              // Scrollable body (details / diff / code / question options).
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (q.isPermission)
+                        ..._permissionBody(context)
+                      else
+                        ..._questionsBody(context),
+                    ],
+                  ),
+                ),
+              ),
+              if (_error case final error?)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    error,
+                    style: context.typo.sansBody.copyWith(
+                      fontSize: BayaType.caption,
+                      color: colors.error,
+                    ),
+                  ),
+                ),
+              // Pinned action footer so buttons never scroll out of view.
+              const SizedBox(height: 10),
+              if (q.isPermission)
+                _permissionFooter(context)
+              else
+                _questionsFooter(context),
+            ],
           ),
         ),
       ),
     );
   }
 
-  /// What it would do, then once, for good, or not.
-  List<Widget> _permission(BuildContext context) {
+  /// Rich preview of what the tool wants to do (diff for Edit, code for Write/Bash,
+  /// structured fields for search/fetch/MCP).
+  List<Widget> _permissionBody(BuildContext context) {
     final colors = context.colors;
-    final l10n = context.l10n;
+    final tool = widget.question.tool;
     final input = widget.question.input;
-    final what = switch (input) {
-      {'command': final String command} => command,
-      {'file_path': final String path} => path,
-      {'url': final String url} => url,
-      _ => const JsonEncoder.withIndent('  ').convert(input),
-    };
     final note = switch (input) {
       {'description': final String d} when d.trim().isNotEmpty => d.trim(),
+      {'prompt': final String p} when p.trim().isNotEmpty => p.trim(),
       _ => null,
     };
-    Widget button(
-      String label,
-      String decision, {
-      bool primary = false,
-    }) => Padding(
-      padding: const EdgeInsets.only(top: 6),
-      child: primary
-          ? FilledButton(
-              key: Key('question-$decision'),
-              onPressed: _sending ? null : () => _send({'decision': decision}),
-              child: Text(label),
-            )
-          : OutlinedButton(
-              key: Key('question-$decision'),
-              onPressed: _sending ? null : () => _send({'decision': decision}),
-              child: Text(label),
+
+    Widget preview;
+    if (tool == 'Edit' &&
+        input['file_path'] is String &&
+        input['new_string'] is String) {
+      final path = input['file_path'] as String;
+      final oldStr = input['old_string'] as String? ?? '';
+      final newStr = input['new_string'] as String;
+      preview = KeyedSubtree(
+        key: const Key('question-what'),
+        child: DiffView(path: path, oldText: oldStr, newText: newStr),
+      );
+    } else if (tool == 'MultiEdit' &&
+        input['file_path'] is String &&
+        input['edits'] is List) {
+      final path = input['file_path'] as String;
+      final edits = (input['edits'] as List).whereType<Map<Object?, Object?>>();
+      preview = Column(
+        key: const Key('question-what'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final edit in edits.take(4))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: DiffView(
+                path: path,
+                oldText: edit['old_string'] as String? ?? '',
+                newText: edit['new_string'] as String? ?? '',
+              ),
             ),
-    );
+        ],
+      );
+    } else if (tool == 'Write' &&
+        input['file_path'] is String &&
+        input['content'] is String) {
+      final path = input['file_path'] as String;
+      final content = input['content'] as String;
+      preview = KeyedSubtree(
+        key: const Key('question-what'),
+        child: CodeBlock(
+          code: content,
+          language: CodeHighlighter.languageForPath(path),
+          title: path,
+          foldAfter: 12,
+        ),
+      );
+    } else if (input case {'command': final String command}) {
+      preview = Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: colors.codeBg,
+          border: Border.all(color: colors.border),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: SelectableText(
+          command,
+          key: const Key('question-what'),
+          style: codeTextStyle(context).copyWith(color: colors.text),
+        ),
+      );
+    } else if (input case {'file_path': final String path}) {
+      preview = _monoBox(context, path);
+    } else if (input case {'url': final String url}) {
+      preview = _monoBox(context, url);
+    } else if (input.isNotEmpty) {
+      preview = _structuredFields(context, input);
+    } else {
+      preview = _monoBox(context, tool);
+    }
+
     return [
       if (note != null)
         Padding(
-          padding: const EdgeInsets.only(bottom: 6),
+          padding: const EdgeInsets.only(bottom: 8),
           child: Text(
             note,
             style: context.typo.sansBody.copyWith(
@@ -215,37 +380,177 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
             ),
           ),
         ),
-      Container(
-        constraints: const BoxConstraints(maxHeight: 180),
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: colors.codeBg,
-          border: Border.all(color: colors.border),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: SingleChildScrollView(
-          child: SelectableText(
-            what,
-            key: const Key('question-what'),
-            style: codeTextStyle(
-              context,
-              size: 12,
-            ).copyWith(color: colors.text),
+      preview,
+      if (widget.question.always &&
+          widget.question.alwaysSummary != null &&
+          widget.question.alwaysSummary!.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Row(
+            children: [
+              Icon(LucideIcons.shieldCheck, size: 13, color: colors.muted2),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  widget.question.alwaysSummary!,
+                  key: const Key('question-always-scope'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.typo.monoSmall.copyWith(
+                    fontSize: 11,
+                    color: colors.muted2,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-      ),
-      const SizedBox(height: 4),
-      button(l10n.allowOnce, 'allow', primary: true),
-      if (widget.question.always) button(l10n.allowAlways, 'always'),
-      button(l10n.decline, 'deny'),
     ];
   }
 
-  /// Each question, its options as rows to pick, and a line for own words.
-  List<Widget> _questions(BuildContext context) {
+  Widget _monoBox(BuildContext context, String text) {
+    final colors = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.codeBg,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: SelectableText(
+        text,
+        key: const Key('question-what'),
+        style: codeTextStyle(context, size: 12).copyWith(color: colors.text),
+      ),
+    );
+  }
+
+  Widget _structuredFields(BuildContext context, Map<String, dynamic> input) {
+    final colors = context.colors;
+    final entries = input.entries.where((e) => e.key != 'description').toList();
+    if (entries.isEmpty) {
+      return _monoBox(
+        context,
+        const JsonEncoder.withIndent('  ').convert(input),
+      );
+    }
+    return Container(
+      key: const Key('question-what'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.codeBg,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final entry in entries.take(6))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: RichText(
+                text: TextSpan(
+                  style: codeTextStyle(context, size: 12),
+                  children: [
+                    TextSpan(
+                      text: '${entry.key}: ',
+                      style: TextStyle(
+                        color: colors.muted2,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    TextSpan(
+                      text: entry.value is String
+                          ? entry.value as String
+                          : jsonEncode(entry.value),
+                      style: TextStyle(color: colors.text),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buttonChild(String label, String actionKey, {Color? spinnerColor}) {
+    if (_sendingAction != actionKey) return Text(label);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        SizedBox.square(
+          dimension: 14,
+          child: CircularProgressIndicator(
+            strokeWidth: 1.8,
+            color: spinnerColor,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+      ],
+    );
+  }
+
+  Widget _permissionFooter(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
-    final answers = _answers;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                key: const Key('question-deny'),
+                onPressed: _sending
+                    ? null
+                    : () => _send({'decision': 'deny'}, 'deny'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.error,
+                  side: BorderSide(color: colors.error.withValues(alpha: .45)),
+                ),
+                child: _buttonChild(
+                  l10n.decline,
+                  'deny',
+                  spinnerColor: colors.error,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 2,
+              child: FilledButton(
+                key: const Key('question-allow'),
+                onPressed: _sending
+                    ? null
+                    : () => _send({'decision': 'allow'}, 'allow'),
+                child: _buttonChild(l10n.allowOnce, 'allow'),
+              ),
+            ),
+          ],
+        ),
+        if (widget.question.always)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: OutlinedButton(
+              key: const Key('question-always'),
+              onPressed: _sending
+                  ? null
+                  : () => _send({'decision': 'always'}, 'always'),
+              child: _buttonChild(l10n.allowAlways, 'always'),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// Each question, its options as rows to pick, and a line for own words.
+  List<Widget> _questionsBody(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
     return [
       for (final q in widget.question.questions) ...[
         if (q.header.isNotEmpty)
@@ -291,14 +596,45 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
           ),
         ),
       ],
-      FilledButton(
-        key: const Key('question-submit'),
-        onPressed: _sending || answers == null
-            ? null
-            : () => _send({'answers': answers}),
-        child: Text(l10n.submitAnswers),
-      ),
     ];
+  }
+
+  Widget _questionsFooter(BuildContext context) {
+    final l10n = context.l10n;
+    final answers = _answers;
+    return FilledButton(
+      key: const Key('question-submit'),
+      onPressed: _sending || answers == null
+          ? null
+          : () => _send({'answers': answers}, 'submit'),
+      child: _buttonChild(l10n.submitAnswers, 'submit'),
+    );
+  }
+}
+
+class _HeaderBadge extends StatelessWidget {
+  const _HeaderBadge({super.key, required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: .14),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        label,
+        style: context.typo.monoSmall.copyWith(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
   }
 }
 

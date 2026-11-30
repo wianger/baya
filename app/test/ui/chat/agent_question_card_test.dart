@@ -3,6 +3,7 @@ import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/l10n/app_localizations.dart';
 import 'package:app/ui/chat/widgets/agent_question_card.dart';
+import 'package:app/ui/core/code/code_view.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
@@ -32,7 +33,11 @@ class _Host extends HostConnection {
   }
 }
 
-Future<_Host> _show(WidgetTester tester, AgentQuestion question) async {
+Future<_Host> _show(
+  WidgetTester tester,
+  AgentQuestion question, {
+  VoidCallback? onOpenTerminal,
+}) async {
   final host = _Host();
   await tester.pumpWidget(
     MaterialApp(
@@ -44,6 +49,7 @@ Future<_Host> _show(WidgetTester tester, AgentQuestion question) async {
           host: host,
           question: question,
           agentName: 'Claude Code',
+          onOpenTerminal: onOpenTerminal,
         ),
       ),
     ),
@@ -132,5 +138,57 @@ void main() {
         },
       },
     });
+  });
+
+  testWidgets(
+    'Edit preview shows DiffView, always scope, queue counter, and defer action',
+    (tester) async {
+      var openedTerminal = false;
+      final host = await _show(
+        tester,
+        const AgentQuestion(
+          id: 'q3',
+          event: 'PermissionRequest',
+          tool: 'Edit',
+          input: {
+            'file_path': '/repo/lib/main.dart',
+            'old_string': 'const port = 3000;',
+            'new_string': 'const port = 8080;',
+          },
+          always: true,
+          alwaysSummary: 'Edit in /repo/lib',
+          pendingCount: 3,
+        ),
+        onOpenTerminal: () => openedTerminal = true,
+      );
+      expect(find.byType(DiffView), findsOneWidget);
+      expect(find.text('1/3'), findsOneWidget);
+      expect(find.text('Edit in /repo/lib'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('question-defer')));
+      await tester.pumpAndSettle();
+      expect(openedTerminal, isTrue);
+      expect(host.calls.single.$1, '_baya/question_answer');
+      expect(host.calls.single.$2, {
+        'id': 'q3',
+        'answer': {'decision': 'defer'},
+      });
+    },
+  );
+
+  testWidgets('Write preview shows CodeBlock', (tester) async {
+    await _show(
+      tester,
+      const AgentQuestion(
+        id: 'q4',
+        event: 'PermissionRequest',
+        tool: 'Write',
+        input: {
+          'file_path': '/repo/hello.py',
+          'content': 'print("hello world")\n',
+        },
+      ),
+    );
+    expect(find.byType(CodeBlock), findsOneWidget);
+    expect(find.text('/repo/hello.py'), findsOneWidget);
   });
 }

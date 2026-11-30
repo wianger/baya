@@ -20,5 +20,14 @@ void main() {
       ('2', "Yes, and don't ask again"),
       ('3', 'No'),
     ]);
+    expect(hasYesNoPrompt(lines), isFalse);
+  });
+
+  test('detects y/N prompts and strips OSC ST sequences', () {
+    const screen =
+        '\x1b]8;;https://example.com\x1b\\Proceed with overwrite? (y/N)\x1b]8;;\x1b\\\n';
+    final lines = questionLines(screen);
+    expect(lines, ['Proceed with overwrite? (y/N)']);
+    expect(hasYesNoPrompt(lines), isTrue);
   });
 }

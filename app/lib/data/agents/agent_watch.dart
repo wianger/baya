@@ -148,7 +148,9 @@ class AgentWatch {
       title: working.isEmpty
           ? l10n.waitingForYouCount(questions.length)
           : l10n.agentsAtWork(working.length),
-      text: waiting && working.isNotEmpty
+      text: working.isEmpty
+          ? [for (final q in questions) q.text].join(' · ')
+          : waiting
           ? l10n.waitingForYouCount(questions.length)
           : [for (final (_, s) in working) _title(s)].join(' · '),
       chip: waiting ? l10n.approveChip : null,
@@ -176,13 +178,71 @@ class AgentWatch {
         ),
       );
 
-  AgentAlert _question(HostConnection host, SessionSummary session) =>
-      AgentAlert(
-        id: 'ask:${host.key}|${session.sessionId}',
-        title: appL10n.agentHasQuestion(_agent(session)),
-        text: _title(session),
+  AgentAlert _question(HostConnection host, SessionSummary session) {
+    final l10n = appL10n;
+    final q = session.question;
+    final alertId = q != null
+        ? 'ask:${host.key}|${session.sessionId}|${q.id}'
+        : 'ask:${host.key}|${session.sessionId}';
+    if (q != null && q.isPermission) {
+      final summary = _permissionSummary(q);
+      final title = l10n.agentAsksPermission(_agent(session), q.tool);
+      final text = summary != null
+          ? '${_title(session)} · $summary'
+          : _title(session);
+      return AgentAlert(
+        id: alertId,
+        title: title,
+        text: text,
         opens: (host: host.key, session: session.sessionId),
+        actions: [
+          NotificationAction(
+            l10n.allowOnce,
+            _answerPayload(host.key, q.id, 'allow', alertId),
+          ),
+          NotificationAction(
+            l10n.decline,
+            _answerPayload(host.key, q.id, 'deny', alertId),
+          ),
+        ],
       );
+    }
+    return AgentAlert(
+      id: alertId,
+      title: l10n.agentHasQuestion(_agent(session)),
+      text: session.blockedMessage ?? _title(session),
+      opens: (host: host.key, session: session.sessionId),
+    );
+  }
+
+  static String? _permissionSummary(AgentQuestion q) {
+    final raw = switch (q.input) {
+      {'command': final String cmd} when cmd.trim().isNotEmpty => cmd.trim(),
+      {'file_path': final String path} when path.trim().isNotEmpty =>
+        path.trim(),
+      {'url': final String url} when url.trim().isNotEmpty => url.trim(),
+      _ => null,
+    };
+    if (raw == null) return null;
+    final singleLine = raw.replaceAll(RegExp(r'\s+'), ' ');
+    return singleLine.length > 80
+        ? '${singleLine.substring(0, 80)}…'
+        : singleLine;
+  }
+
+  static String _answerPayload(
+    String hostKey,
+    String questionId,
+    String decision,
+    String alertId,
+  ) => jsonEncode({
+    'answer': {
+      'host': hostKey,
+      'id': questionId,
+      'decision': decision,
+      'alertId': alertId,
+    },
+  });
 
   static String _agent(SessionSummary session) =>
       session.agentName.isEmpty ? session.agent : session.agentName;
@@ -229,6 +289,33 @@ class AgentWatch {
         _hosts.byKey(host)?.notify('session/cancel', {'sessionId': id});
       case {'reply': {'host': final String host, 'session': final String id}}:
         if (tapped.text case final text?) unawaited(_reply(host, id, text));
+      case {
+        'answer': {
+          'host': final String host,
+          'id': final String id,
+          'decision': final String decision,
+          'alertId': final String alertId,
+        },
+      }:
+        _alerts.remove(alertId);
+        unawaited(_answerQuestion(host, id, decision));
+    }
+  }
+
+  Future<void> _answerQuestion(
+    String hostKey,
+    String questionId,
+    String decision,
+  ) async {
+    final host = _hosts.byKey(hostKey);
+    if (host == null || !host.isOnline) return;
+    try {
+      await host.call('_baya/question_answer', {
+        'id': questionId,
+        'answer': {'decision': decision},
+      });
+    } on Object {
+      // Already answered or expired; next session_changed clears it.
     }
   }
 

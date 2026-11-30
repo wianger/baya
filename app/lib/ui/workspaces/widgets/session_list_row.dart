@@ -118,8 +118,10 @@ class SessionListRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final waiting = item.session.waitingForAnswer;
     final working = vm.isRoomWorking(item.peer.remoteEpk, item.sessionId);
     final unread =
+        !waiting &&
         !working &&
         (context.watch<Preferences?>()?.isUnread(
               item.peer.remoteEpk,
@@ -128,7 +130,9 @@ class SessionListRow extends StatelessWidget {
             false);
     final more = onMore;
     return DrawerLine(
-      icon: LucideIcons.messageCircle,
+      icon: waiting
+          ? LucideIcons.shieldQuestionMark
+          : LucideIcons.messageCircle,
       label: vm.displayNameOf(item),
       highlighted: highlighted,
       onTap: onOpen,
@@ -138,7 +142,17 @@ class SessionListRow extends StatelessWidget {
               unawaited(HapticFeedback.mediumImpact());
               more();
             },
-      trailing: working
+      trailing: waiting
+          ? Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: Icon(
+                LucideIcons.circleAlert,
+                key: const Key('session-waiting'),
+                size: 14,
+                color: colors.warning,
+              ),
+            )
+          : working
           ? Padding(
               padding: const EdgeInsets.only(left: 8),
               child: SizedBox.square(

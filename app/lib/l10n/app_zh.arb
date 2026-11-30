@@ -514,5 +514,15 @@
   "codecAuto": "编码：自动",
   "codecHevc": "编码：HEVC",
   "codecAv1": "编码：AV1",
-  "codecH264": "编码：H.264"
+  "codecH264": "编码：H.264",
+  "answerInTerminal": "在终端处理",
+  "waitingForApproval": "等待审批",
+  "typeReplyHint": "输入回复并发送到终端…",
+  "fitToWidth": "适配屏宽",
+  "actualSize": "原始尺寸",
+  "findInTerminal": "在终端中查找",
+  "copySelection": "复制",
+  "selectAll": "全选",
+  "openLink": "打开链接",
+  "noMatches": "无匹配"
 }

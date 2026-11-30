@@ -180,7 +180,13 @@ class HostConnection extends ChangeNotifier {
     if (_sessions.isEmpty && cached.isNotEmpty) {
       // Nothing is live until the computer says so.
       _sessions = [
-        for (final s in cached) s.copyWith(working: false, running: false),
+        for (final s in cached)
+          s.copyWith(
+            working: false,
+            running: false,
+            clearQuestion: true,
+            clearBlocked: true,
+          ),
       ];
       _notify();
     }
@@ -325,7 +331,8 @@ class HostConnection extends ChangeNotifier {
     _peer?.close(RpcClosed(_offlineMessage));
     _peer = null;
     _setSessions([
-      for (final s in _sessions) s.copyWith(working: false),
+      for (final s in _sessions)
+        s.copyWith(working: false, clearQuestion: true, clearBlocked: true),
     ], save: false);
     if (closed.code == HostClose.unpaired) {
       _becomeUnpaired();

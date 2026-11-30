@@ -36,9 +36,11 @@ class SessionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final waiting = item.session.waitingForAnswer;
     final working = vm.isRoomWorking(item.peer.remoteEpk, item.sessionId);
     final online = vm.isRoomLive(item.peer.remoteEpk, item.sessionId);
     final unread =
+        !waiting &&
         !working &&
         (context.watch<Preferences?>()?.isUnread(
               item.peer.remoteEpk,
@@ -50,8 +52,12 @@ class SessionRow extends StatelessWidget {
         .lastWhere((part) => part.isNotEmpty, orElse: () => item.session.cwd);
     final when = item.session.updatedAt;
     return BayaRow(
-      icon: working ? LucideIcons.loaderCircle : LucideIcons.messageSquare,
-      spinning: working,
+      icon: waiting
+          ? LucideIcons.shieldQuestionMark
+          : working
+          ? LucideIcons.loaderCircle
+          : LucideIcons.messageSquare,
+      spinning: !waiting && working,
       label: vm.displayNameOf(item),
       subtitle: [
         item.session.agentName,
@@ -62,9 +68,22 @@ class SessionRow extends StatelessWidget {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (waiting)
+            Padding(
+              padding: EdgeInsets.only(left: 10, right: onMore == null ? 6 : 0),
+              child: Semantics(
+                label: context.l10n.waitingForApproval,
+                child: Icon(
+                  LucideIcons.circleAlert,
+                  key: const Key('session-waiting'),
+                  size: 16,
+                  color: colors.warning,
+                ),
+              ),
+            )
           // Working spins its icon; the dot says what is new, or that the
           // computer is away.
-          if (unread || !online)
+          else if (unread || !online)
             Padding(
               padding: EdgeInsets.only(left: 10, right: onMore == null ? 6 : 0),
               child: Semantics(

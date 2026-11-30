@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/data/preferences/preferences.dart';
 import 'package:app/domain/entities/agent_command.dart';
@@ -86,19 +87,30 @@ class ChatPage extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   // Its agent asks through its hook: answered as it asks.
-                  if (session.summary?.question case final question?)
+                  if (session.online && session.summary?.question != null)
                     AgentQuestionCard(
-                      key: ValueKey('agent-question-${question.id}'),
+                      key: ValueKey(
+                        'agent-question-${session.summary!.question!.id}',
+                      ),
                       host: session.host,
-                      question: question,
+                      question: session.summary!.question!,
                       agentName: session.summary?.agentName ?? '',
+                      onOpenTerminal: () => openSessionTerminal(
+                        context,
+                        host: session.host,
+                        sessionId: session.sessionId,
+                        title: session.title,
+                      ),
                     )
                   // Its agent waits in its herdr pane for an answer.
-                  else if (session.summary?.waitingForAnswer == true)
+                  else if (session.online &&
+                      session.summary?.waitingForAnswer == true)
                     PaneQuestionCard(
                       key: ValueKey('pane-question-${session.sessionId}'),
                       host: session.host,
                       sessionId: session.sessionId,
+                      blockedKind: session.summary?.blockedKind,
+                      blockedMessage: session.summary?.blockedMessage,
                       onOpenTerminal: () => openSessionTerminal(
                         context,
                         host: session.host,
@@ -108,7 +120,12 @@ class ChatPage extends StatelessWidget {
                     ),
                   if (session.attachedFiles.isNotEmpty)
                     _AttachedFiles(session: session),
-                  _buildInput(context, session),
+                  // Keep the chat composer tucked away while an approval or
+                  // question card owns the interaction so users don't type
+                  // answers into the wrong field.
+                  if (!(session.online &&
+                      session.summary?.waitingForAnswer == true))
+                    _buildInput(context, session),
                 ],
               ),
             ),
@@ -122,15 +139,34 @@ class ChatPage extends StatelessWidget {
     final colors = context.colors;
     final online = session.online || (!session.loaded && initialOnline);
     final working = session.working;
+    final waiting = session.online && session.summary?.waitingForAnswer == true;
+    final otherWaiting = context.select<Hosts?, bool>(
+      (hosts) =>
+          hosts?.all.any(
+            (h) =>
+                h.isOnline &&
+                h.sessions.any(
+                  (s) =>
+                      s.waitingForAnswer &&
+                      !(h.key == session.host.key &&
+                          s.sessionId == session.sessionId),
+                ),
+          ) ??
+          false,
+    );
     final title = session.title.isNotEmpty
         ? session.title
         : initialTitle ?? kAppName;
-    final statusColor = working
+    final statusColor = waiting
+        ? colors.warning
+        : working
         ? colors.working
         : online
         ? colors.success
         : colors.warning;
-    final status = working
+    final status = waiting
+        ? context.l10n.waitingForApproval
+        : working
         ? context.l10n.statusWorking
         : online
         ? context.l10n.statusReady
@@ -148,16 +184,40 @@ class ChatPage extends StatelessWidget {
       // in an ellipsis instead of running under them.
       child: Row(
         children: [
-          BayaCircleButton(
-            tooltip: menu != null ? context.l10n.sessions : context.l10n.back,
-            onPressed: leadingAction,
-            icon: menu != null
-                ? LucideIcons.textAlignStart
-                : LucideIcons.chevronLeft,
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              BayaCircleButton(
+                tooltip: menu != null
+                    ? context.l10n.sessions
+                    : context.l10n.back,
+                onPressed: leadingAction,
+                icon: menu != null
+                    ? LucideIcons.textAlignStart
+                    : LucideIcons.chevronLeft,
+              ),
+              if (menu != null && otherWaiting)
+                Positioned(
+                  right: 2,
+                  top: 2,
+                  child: IgnorePointer(
+                    child: Container(
+                      key: const Key('chat-other-waiting-dot'),
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: colors.warning,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: colors.bg, width: 1.5),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(width: 10),
           // DeepSeek's header: the title beside the menu circle, alone;
-          // a dot after it only while the agent works or the link is down.
+          // a dot after it only while waiting, working, or offline.
           Expanded(
             child: Row(
               children: [
@@ -177,7 +237,7 @@ class ChatPage extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (working || !online) ...[
+                if (waiting || working || !online) ...[
                   const SizedBox(width: 8),
                   Container(
                     key: const Key('chat-status-dot'),

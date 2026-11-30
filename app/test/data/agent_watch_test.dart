@@ -213,4 +213,50 @@ void main() {
     await settle();
     expect(notifier.alerts, isEmpty);
   });
+
+  test('a permission question shows non-empty live text and lock-screen Allow/Decline actions', () async {
+    watch.foreground = false;
+    host.push('_baya/session_changed', {
+      'session': {
+        ...testSession(
+          id: 'a',
+          title: 'Fix the login redirect',
+          updatedAt: DateTime.now().add(Duration(seconds: ++tick)),
+        ).toJson(),
+        '_meta': {
+          'baya': {
+            'question': {
+              'id': 'q-lock-1',
+              'event': 'PermissionRequest',
+              'tool': 'Bash',
+              'input': {'command': 'git status'},
+              'always': true,
+            },
+          },
+        },
+      },
+    });
+    await settle();
+
+    // Live activity stays populated (never blank) while waiting on approval.
+    expect(notifier.shown, isNotNull);
+    expect(notifier.shown!.text, isNotEmpty);
+
+    // Background alert exposes Allow once / Decline lock-screen actions.
+    final askAlert = notifier.alerts.values.single;
+    expect(askAlert.title, contains('Bash'));
+    expect(askAlert.text, contains('git status'));
+    expect(askAlert.actions.map((a) => a.label), ['Allow once', 'Decline']);
+
+    // Tapping Allow once answers the question without opening the app.
+    notifier.tap(askAlert.actions.first);
+    await settle();
+    final answer = host.calls.lastWhere(
+      (c) => c.method == '_baya/question_answer',
+    );
+    expect(answer.params, {
+      'id': 'q-lock-1',
+      'answer': {'decision': 'allow'},
+    });
+  });
 }

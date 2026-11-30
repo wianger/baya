@@ -661,6 +661,9 @@ class AgentQuestion {
     required this.tool,
     required this.input,
     this.always = false,
+    this.alwaysSummary,
+    this.expiresAt,
+    this.pendingCount = 1,
   });
 
   final String id;
@@ -672,6 +675,15 @@ class AgentQuestion {
 
   /// It can be allowed for good, as its TUI offers.
   final bool always;
+
+  /// Human-readable summary of the persistent rule(s) granted by "always".
+  final String? alwaysSummary;
+
+  /// Epoch milliseconds when the host hook will time out and fall back to TUI.
+  final int? expiresAt;
+
+  /// Total queued questions waiting on this session (including this one).
+  final int pendingCount;
 
   bool get isPermission => event == 'PermissionRequest';
 
@@ -704,6 +716,11 @@ class AgentQuestion {
       tool: _string(json['tool']) ?? '',
       input: _map(json['input']),
       always: json['always'] == true,
+      alwaysSummary: _string(json['alwaysSummary']),
+      expiresAt: json['expiresAt'] is int ? json['expiresAt'] as int : null,
+      pendingCount: json['pendingCount'] is int
+          ? (json['pendingCount'] as int).clamp(1, 999)
+          : 1,
     );
   }
 
@@ -713,6 +730,9 @@ class AgentQuestion {
     'tool': tool,
     'input': input,
     'always': always,
+    if (alwaysSummary != null) 'alwaysSummary': alwaysSummary,
+    if (expiresAt != null) 'expiresAt': expiresAt,
+    if (pendingCount > 1) 'pendingCount': pendingCount,
   };
 }
 
@@ -755,6 +775,10 @@ class SessionSummary {
   /// The herdr workspace its pane sits in, by name.
   final String? paneWorkspace;
 
+  /// Structured blocked reason from herdr-core (e.g. permission/question/auth).
+  final String? blockedKind;
+  final String? blockedMessage;
+
   /// The agent runs in a herdr pane: one process, its own TUI.
   bool get inPane => paneStatus != null;
 
@@ -776,6 +800,8 @@ class SessionSummary {
     this.error,
     this.paneStatus,
     this.paneWorkspace,
+    this.blockedKind,
+    this.blockedMessage,
     this.question,
   });
 
@@ -783,6 +809,7 @@ class SessionSummary {
     final baya = bayaMeta(json);
     final cwd = _string(json['cwd']) ?? '';
     final agent = _string(baya['agent']) ?? '';
+    final herdr = baya['herdr'];
     return SessionSummary(
       sessionId: _string(json['sessionId']) ?? '',
       cwd: cwd,
@@ -793,13 +820,21 @@ class SessionSummary {
       working: baya['working'] == true,
       running: baya['running'] == true,
       error: _string(baya['error']),
-      paneStatus: switch (baya['herdr']) {
+      paneStatus: switch (herdr) {
         {'status': final String status} => status,
         _ => null,
       },
-      paneWorkspace: switch (baya['herdr']) {
+      paneWorkspace: switch (herdr) {
         {'workspace': final String workspace} when workspace.isNotEmpty =>
           workspace,
+        _ => null,
+      },
+      blockedKind: switch (herdr) {
+        {'kind': final String kind} when kind.isNotEmpty => kind,
+        _ => null,
+      },
+      blockedMessage: switch (herdr) {
+        {'message': final String message} when message.isNotEmpty => message,
         _ => null,
       },
       question: AgentQuestion.fromJson(baya['question']),
@@ -819,27 +854,38 @@ class SessionSummary {
         'running': running,
         if (error != null) 'error': error,
         if (paneStatus != null)
-          'herdr': {'status': paneStatus, 'workspace': ?paneWorkspace},
-        if (question != null) 'question': question!.toJson(),
+          'herdr': {
+            'status': paneStatus,
+            'workspace': ?paneWorkspace,
+            'kind': ?blockedKind,
+            'message': ?blockedMessage,
+          },
       },
     },
   };
 
-  SessionSummary copyWith({String? title, bool? working, bool? running}) =>
-      SessionSummary(
-        sessionId: sessionId,
-        cwd: cwd,
-        title: title ?? this.title,
-        updatedAt: updatedAt,
-        agent: agent,
-        agentName: agentName,
-        working: working ?? this.working,
-        running: running ?? this.running,
-        error: error,
-        paneStatus: paneStatus,
-        paneWorkspace: paneWorkspace,
-        question: question,
-      );
+  SessionSummary copyWith({
+    String? title,
+    bool? working,
+    bool? running,
+    bool clearQuestion = false,
+    bool clearBlocked = false,
+  }) => SessionSummary(
+    sessionId: sessionId,
+    cwd: cwd,
+    title: title ?? this.title,
+    updatedAt: updatedAt,
+    agent: agent,
+    agentName: agentName,
+    working: working ?? this.working,
+    running: running ?? this.running,
+    error: error,
+    paneStatus: clearBlocked && paneStatus == 'blocked' ? 'idle' : paneStatus,
+    paneWorkspace: paneWorkspace,
+    blockedKind: clearBlocked ? null : blockedKind,
+    blockedMessage: clearBlocked ? null : blockedMessage,
+    question: clearQuestion ? null : question,
+  );
 
   @override
   bool operator ==(Object other) =>
@@ -852,7 +898,10 @@ class SessionSummary {
       other.agentName == agentName &&
       other.paneStatus == paneStatus &&
       other.paneWorkspace == paneWorkspace &&
+      other.blockedKind == blockedKind &&
+      other.blockedMessage == blockedMessage &&
       other.question?.id == question?.id &&
+      other.question?.pendingCount == question?.pendingCount &&
       other.working == working &&
       other.running == running &&
       other.error == error;
@@ -867,7 +916,10 @@ class SessionSummary {
     agentName,
     paneStatus,
     paneWorkspace,
+    blockedKind,
+    blockedMessage,
     question?.id,
+    question?.pendingCount,
     working,
     running,
     error,

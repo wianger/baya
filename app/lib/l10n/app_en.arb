@@ -1017,5 +1017,15 @@
   "codecAuto": "Codec: Auto",
   "codecHevc": "Codec: HEVC",
   "codecAv1": "Codec: AV1",
-  "codecH264": "Codec: H.264"
+  "codecH264": "Codec: H.264",
+  "answerInTerminal": "Answer in terminal",
+  "waitingForApproval": "Waiting for approval",
+  "typeReplyHint": "Type a reply to the terminal…",
+  "fitToWidth": "Fit width",
+  "actualSize": "Actual size",
+  "findInTerminal": "Find in terminal",
+  "copySelection": "Copy",
+  "selectAll": "Select all",
+  "openLink": "Open link",
+  "noMatches": "No matches"
 }
