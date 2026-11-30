@@ -63,11 +63,59 @@ function inside(repo: string, path: string): string {
   return rel.split("\\").join("/");
 }
 
+interface DiffLine {
+  kind: "+" | "-" | " ";
+  text: string;
+  /** Pre-computed intra-line changed `[start, end)` character spans. */
+  spans?: [number, number][];
+}
+
 interface DiffHunk {
   header: string;
   oldStart: number;
   newStart: number;
-  lines: { kind: "+" | "-" | " "; text: string }[];
+  lines: DiffLine[];
+}
+
+/**
+ * Computes common-prefix / common-suffix changed spans between an adjacent
+ * removed and added line so mobile clients render word-level diff highlights
+ * with zero client-side diff cost.
+ */
+function annotatePairedSpans(lines: DiffLine[]): void {
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i]!.kind !== "-") {
+      i++;
+      continue;
+    }
+    const delStart = i;
+    while (i < lines.length && lines[i]!.kind === "-") i++;
+    const addStart = i;
+    while (i < lines.length && lines[i]!.kind === "+") i++;
+    const pairs = Math.min(addStart - delStart, i - addStart);
+    for (let k = 0; k < pairs; k++) {
+      const a = lines[delStart + k]!.text;
+      const b = lines[addStart + k]!.text;
+      if (!a || !b || a === b) continue;
+      let prefix = 0;
+      const maxPrefix = Math.min(a.length, b.length);
+      while (prefix < maxPrefix && a[prefix] === b[prefix]) prefix++;
+      let suffix = 0;
+      const maxSuffix = Math.min(a.length - prefix, b.length - prefix);
+      while (suffix < maxSuffix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) {
+        suffix++;
+      }
+      const aEnd = a.length - suffix;
+      const bEnd = b.length - suffix;
+      if (aEnd > prefix && aEnd - prefix < a.length) {
+        lines[delStart + k]!.spans = [[prefix, aEnd]];
+      }
+      if (bEnd > prefix && bEnd - prefix < b.length) {
+        lines[addStart + k]!.spans = [[prefix, bEnd]];
+      }
+    }
+  }
 }
 
 /** Hunks of one file's unified diff; the file headers are left out. */
@@ -91,6 +139,7 @@ export function parseHunks(patch: string): DiffHunk[] {
       hunk.lines.push({ kind, text: line.slice(1) });
     }
   }
+  for (const hunk of hunks) annotatePairedSpans(hunk.lines);
   return hunks;
 }
 
@@ -282,4 +331,66 @@ export async function removeWorktree(path: string): Promise<Json> {
     await git(resolve(common, ".."), ["branch", "-D", branch]).catch(() => "");
   }
   return {};
+}
+
+export interface WorktreeEntry {
+  path: string;
+  head: string;
+  branch: string | null;
+  detached: boolean;
+  bare: boolean;
+  current: boolean;
+  managed: boolean;
+}
+
+/** Lists every git worktree of [cwd]'s repository, marking current & Baya-managed ones. */
+export async function listWorktrees(cwd: string): Promise<{ worktrees: WorktreeEntry[] }> {
+  const repo = realpathSync(await root(cwd));
+  const baseRaw = worktreesBase();
+  const base = existsSync(baseRaw) ? realpathSync(baseRaw) : baseRaw;
+  const raw = await git(repo, ["worktree", "list", "--porcelain"]);
+  const entries: WorktreeEntry[] = [];
+
+  for (const block of raw.trim().split(/\r?\n\r?\n/u)) {
+    if (!block.trim()) continue;
+    let path = "";
+    let head = "";
+    let branch: string | null = null;
+    let detached = false;
+    let bare = false;
+    for (const line of block.split(/\r?\n/u)) {
+      if (line.startsWith("worktree ")) {
+        path = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("HEAD ")) {
+        head = line.slice("HEAD ".length).trim().slice(0, 8);
+      } else if (line.startsWith("branch ")) {
+        branch = line
+          .slice("branch ".length)
+          .trim()
+          .replace(/^refs\/heads\//u, "");
+      } else if (line === "detached") {
+        detached = true;
+      } else if (line === "bare") {
+        bare = true;
+      }
+    }
+    if (!path) continue;
+    const canonical = existsSync(path) ? realpathSync(path) : path;
+    const relToBase = relative(base, canonical);
+    const managed =
+      Boolean(relToBase) &&
+      relToBase !== ".." &&
+      !relToBase.startsWith(`..${sep}`) &&
+      !isAbsolute(relToBase);
+    entries.push({
+      path: canonical,
+      head,
+      branch,
+      detached,
+      bare,
+      current: canonical === repo,
+      managed,
+    });
+  }
+  return { worktrees: entries };
 }

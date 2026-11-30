@@ -2,9 +2,11 @@
  * Workspace, file, archive, git, worktree, ADB, and remote-screen `_baya/*`
  * JSON-RPC handlers delegated from PhoneConnection.
  */
+import { readDesktopTerminalTheme } from "../herdr/theme.ts";
 import { adbConnect, adbDisconnect, adbPair, adbStatus } from "../integrations/adb.ts";
 import { installSunshine, sunshinePin, sunshineState } from "../screen/sunshine.ts";
 import { tailnetSelf } from "../tailnet/pairing_server.ts";
+import { readClipboard, writeClipboard } from "../workspace/clipboard.ts";
 import { browseDirectory, resolveDirectory } from "../workspace/directories.ts";
 import { convertToPdf, extractEntry, listArchive } from "../workspace/file_views.ts";
 import {
@@ -15,9 +17,11 @@ import {
   gitRevertFile,
   gitRevertHunk,
   gitStatus,
+  listWorktrees,
   openPullRequest,
   removeWorktree,
 } from "../workspace/git.ts";
+import { previewProxies } from "../workspace/preview_proxy.ts";
 import { browseSessionFiles, readSessionFile } from "../workspace/session_files.ts";
 import { type Json, RpcError } from "./jsonrpc.ts";
 
@@ -99,13 +103,34 @@ export async function handleWorkspaceMethod(
         stringParam(params, "title"),
         optionalString(params, "body") ?? "",
       );
-    case "_baya/worktree_create":
+    case "_baya/worktree_list": {
+      const target = optionalString(params, "cwd");
+      return listWorktrees(target ? await resolveDirectory(target) : sessionCwd());
+    }
+    case "_baya/worktree_create": {
+      const target = optionalString(params, "cwd");
       return createWorktree(
-        await resolveDirectory(stringParam(params, "cwd")),
+        target ? await resolveDirectory(target) : sessionCwd(),
         stringParam(params, "name"),
       );
+    }
     case "_baya/worktree_remove":
       return removeWorktree(stringParam(params, "path"));
+    case "_baya/clipboard_get":
+      return readClipboard();
+    case "_baya/clipboard_set": {
+      const text = params["text"];
+      if (typeof text !== "string") throw RpcError.invalidParams("text is required.");
+      return writeClipboard(text);
+    }
+    case "_baya/terminal_theme":
+      return { theme: readDesktopTerminalTheme() };
+    case "_baya/preview_open":
+      return previewProxies.open(numberParam(params, "port"));
+    case "_baya/preview_close":
+      return { closed: await previewProxies.close(numberParam(params, "port")) };
+    case "_baya/preview_list":
+      return { previews: previewProxies.list() };
     case "_baya/screen_info": {
       // Where the phone's Moonlight core reaches Sunshine: this computer's
       // tailnet name, and whether Sunshine is ready to stream.

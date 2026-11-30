@@ -50,7 +50,9 @@ describe("reviewing changes", () => {
     const diff = await gitDiff(dir, "a.txt");
     const hunks = diff["hunks"] as ReturnType<typeof parseHunks>;
     expect(hunks).toHaveLength(2);
-    expect(hunks[0]!.lines).toContainEqual({ kind: "+", text: "line two" });
+    expect(hunks[0]!.lines).toContainEqual(
+      expect.objectContaining({ kind: "+", text: "line two" }),
+    );
     const added = await gitDiff(dir, "new.txt");
     expect(added["untracked"]).toBe(true);
     expect(added["hunks"]).toEqual([
@@ -103,7 +105,9 @@ describe("reviewing changes", () => {
 
 describe("worktrees", () => {
   test("makes one per agent outside the repository, and removes it", async () => {
-    const { createWorktree, removeWorktree } = await import("../src/workspace/git.ts");
+    const { createWorktree, listWorktrees, removeWorktree } = await import(
+      "../src/workspace/git.ts"
+    );
     const home = mkdtempSync(join(tmpdir(), "baya-home-"));
     dirs.push(home);
     const previous = process.env["HOME"];
@@ -117,6 +121,10 @@ describe("worktrees", () => {
       expect(first.branch).toMatch(/^baya\/claude-code-\d{12}$/u);
       expect(second.root).not.toBe(first.root);
       expect(readFileSync(join(first.root, "a.txt"), "utf8")).toContain("line 30");
+      const listed = await listWorktrees(dir);
+      expect(listed.worktrees).toHaveLength(3);
+      expect(listed.worktrees.filter((w) => w.managed)).toHaveLength(2);
+      expect(listed.worktrees.filter((w) => w.current)).toHaveLength(1);
       await removeWorktree(first.root);
       expect(existsSync(first.root)).toBe(false);
       const branches = execFileSync(
