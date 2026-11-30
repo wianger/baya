@@ -2,14 +2,34 @@ import { describe, expect, test } from "vitest";
 import {
   BAYA_RUN_KEY,
   BAYA_RUN_VALUE,
+  BAYA_TASK_NAME,
   buildWindowsStartupCommand,
+  buildWindowsTaskXml,
   windowsArgument,
 } from "../src/service.ts";
 
 describe("per-user Windows startup", () => {
-  test("uses the current-user Run key", () => {
+  test("uses the current-user Task Scheduler name and legacy Run key", () => {
+    expect(BAYA_TASK_NAME).toBe("BayaHost");
     expect(BAYA_RUN_KEY).toBe("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     expect(BAYA_RUN_VALUE).toBe("BayaHost");
+  });
+
+  test("builds Task Scheduler XML with crash restart, battery resilience, and XML escaping", () => {
+    const xml = buildWindowsTaskXml({
+      command: ["C:\\Program Files\\baya.exe"],
+      cwd: "C:\\Users\\A&B\\repo",
+      logDir: "C:\\Users\\A&B\\.baya\\logs",
+      systemRoot: "C:\\Windows",
+    });
+    expect(xml).toContain("<LogonTrigger>");
+    expect(xml).toContain("<RunLevel>LeastPrivilege</RunLevel>");
+    expect(xml).toContain("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
+    expect(xml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
+    expect(xml).toContain("<RestartOnFailure>");
+    expect(xml).toContain("<Command>C:\\Windows\\System32\\conhost.exe</Command>");
+    expect(xml).toContain("<WorkingDirectory>C:\\Users\\A&amp;B\\repo</WorkingDirectory>");
+    expect(xml).toContain("--headless &quot;C:\\Program Files\\baya.exe&quot; serve");
   });
 
   test("the Run key starts the host in a headless console, quoted for CreateProcess", () => {
