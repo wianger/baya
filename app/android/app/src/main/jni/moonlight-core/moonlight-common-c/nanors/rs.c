@@ -92,6 +92,8 @@ static int invert_mat(reed_solomon *rs, u8 *src, u8 *wrk, u8 **dst, int V0, int 
 
 void reed_solomon_init(void)
 {
+    struct oblas_impl impl;
+    oblas_get_impl(&impl);
 }
 
 reed_solomon *reed_solomon_new_static(void *buf, size_t len, int ds, int ps)
@@ -101,7 +103,7 @@ reed_solomon *reed_solomon_new_static(void *buf, size_t len, int ds, int ps)
 
     reed_solomon *rs = (reed_solomon *)buf;
 
-    if (ds <= 0 || ds > DATA_SHARDS_MAX || ps <= 0 || ps > DATA_SHARDS_MAX || (ds + ps) > DATA_SHARDS_MAX)
+    if (ds <= 0 || ds > RS8_DATA_SHARDS_MAX || ps <= 0 || ps > RS8_DATA_SHARDS_MAX || (ds + ps) > RS8_DATA_SHARDS_MAX)
         return NULL;
 
     if (len < reed_solomon_bufsize(ds, ps))
@@ -131,7 +133,7 @@ reed_solomon *reed_solomon_new_static(void *buf, size_t len, int ds, int ps)
 
 reed_solomon *reed_solomon_new(int ds, int ps)
 {
-    if (ds <= 0 || ds > DATA_SHARDS_MAX || ps <= 0 || ps > DATA_SHARDS_MAX || (ds + ps) > DATA_SHARDS_MAX)
+    if (ds <= 0 || ds > RS8_DATA_SHARDS_MAX || ps <= 0 || ps > RS8_DATA_SHARDS_MAX || (ds + ps) > RS8_DATA_SHARDS_MAX)
         return NULL;
 
     struct oblas_impl impl;
@@ -157,12 +159,15 @@ void reed_solomon_release(reed_solomon *rs)
 
 int reed_solomon_padded_size(int bs)
 {
-    if (!bs)
+    if (bs <= 0)
         return 0;
     struct oblas_impl impl;
     oblas_get_impl(&impl);
     if (impl.align_size > 1) {
-        return (int)((bs + impl.align_size - 1) & ~(impl.align_size - 1));
+        size_t size = (size_t)bs;
+        if (size > (size_t)INT32_MAX - (impl.align_size - 1))
+            return 0;
+        return (int)((size + impl.align_size - 1) & ~(impl.align_size - 1));
     }
     return bs;
 }
@@ -173,6 +178,8 @@ void *reed_solomon_aligned_alloc(size_t size)
     oblas_get_impl(&impl);
     size_t padded = size;
     if (impl.align_size > 1) {
+        if (size > SIZE_MAX - (impl.align_size - 1))
+            return NULL;
         padded = (size + impl.align_size - 1) & ~(impl.align_size - 1);
     }
     return obl_alloc(1, padded, impl.align_size);
@@ -189,8 +196,8 @@ int reed_solomon_decode(reed_solomon *rs, u8 **data, u8 *marks, int nr_shards, i
         return -1;
 
     u8 *wrk = rs->p + 1 * rs->ps * rs->ds;
-    u8 erasures[DATA_SHARDS_MAX], colperm[DATA_SHARDS_MAX];
-    u8 gaps = 0, rowperm[DATA_SHARDS_MAX];
+    u8 erasures[RS8_DATA_SHARDS_MAX], colperm[RS8_DATA_SHARDS_MAX];
+    u8 gaps = 0, rowperm[RS8_DATA_SHARDS_MAX];
 
     for (int i = 0; i < rs->ds; i++)
         if (marks[i])
