@@ -381,7 +381,7 @@ void main() {
     expect(find.byKey(const Key('terminal-answers')), findsNothing);
   });
 
-  testWidgets('manual zoom and pinch resize text and reflow terminal columns', (
+  testWidgets('pinch resizes text and reflows terminal columns', (
     tester,
   ) async {
     final link = _Link();
@@ -398,21 +398,7 @@ void main() {
     await tester.pumpAndSettle();
     final initialCols = link.attaches.single['cols'] as int;
 
-    // Manual zoom-out via menu (tap header title) increases terminal columns.
-    await tester.tap(find.byKey(const Key('terminal-more')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('terminal-zoom-out')));
-    await tester.pumpAndSettle();
-    expect(kept, 12.0);
-    final zoomResize = link.notes.lastWhere(
-      (n) => n.$1 == '_baya/terminal_resize',
-    );
-    expect(zoomResize.$2['cols'] as int, greaterThan(initialCols));
-    Navigator.of(tester.element(find.byKey(const Key('terminal-zoom-out'))))
-        .pop();
-    await tester.pumpAndSettle();
-
-    // Two-finger pinch zooms further and reflows again.
+    // Two-finger pinch zooms out and reflows to more columns.
     final center = tester.getCenter(find.byKey(const Key('terminal-screen')));
     final a = await tester.startGesture(center - const Offset(40, 0));
     final b = await tester.startGesture(center + const Offset(40, 0));
@@ -423,11 +409,15 @@ void main() {
     await a.up();
     await b.up();
     await tester.pumpAndSettle();
-    expect(kept, lessThan(12.0));
+    expect(kept, lessThan(13.0));
+    final zoomResize = link.notes.lastWhere(
+      (n) => n.$1 == '_baya/terminal_resize',
+    );
+    expect(zoomResize.$2['cols'] as int, greaterThan(initialCols));
   });
 
   testWidgets(
-    'menu toggles phone-adapt mode, fit-to-width, find bar, and Shift+Tab',
+    'the size button cycles computer size, fitted, phone; Shift+Tab',
     (tester) async {
       final link = _Link();
       await tester.pumpWidget(
@@ -444,44 +434,20 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-more')), findsNothing);
 
-      Future<void> openDockMenu() async {
-        await tester.tap(find.byKey(const Key('terminal-more')));
-        await tester.pumpAndSettle();
-      }
-
-      // Fit-to-width toggle from overflow menu when fixed.
+      // Computer size, panned sideways → fitted to the phone's width.
       expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
-      await openDockMenu();
-      await tester.tap(find.byKey(const Key('terminal-fit-width')));
+      await tester.tap(find.byKey(const Key('terminal-size')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('terminal-fit-box')), findsOneWidget);
 
-      // Switch live from fixed computer size to adapt-to-phone mode.
-      await openDockMenu();
-      await tester.tap(find.byKey(const Key('terminal-toggle-adapt')));
+      // → the phone's width: attached anew, sized by the phone.
+      await tester.tap(find.byKey(const Key('terminal-size')));
       await tester.pumpAndSettle();
       expect(link.attaches.last['observe'], isNot(true));
       expect(find.byKey(const Key('terminal-sideways')), findsNothing);
-
-      // In-terminal search counts visible matches.
-      link.paint('alpha beta alpha\r\n');
-      await tester.pumpAndSettle();
-      await openDockMenu();
-      await tester.tap(find.byKey(const Key('terminal-find-toggle')));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const Key('terminal-find-input')),
-        'alpha',
-      );
-      await tester.pumpAndSettle();
-      expect(
-        tester.widget<Text>(find.byKey(const Key('terminal-find-count'))).data,
-        '2',
-      );
-      await tester.tap(find.byKey(const Key('terminal-find-close')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('terminal-find-bar')), findsNothing);
+      expect(find.byKey(const Key('terminal-fit-box')), findsNothing);
 
       // Shift+Tab on floating dock Page 1 sends backtab CSI Z.
       await tester.tap(find.byKey(const Key('terminal-key-shift-tab')));
@@ -530,60 +496,60 @@ void main() {
     },
   );
 
-  test('GhosttyController supports OSC 52 copy, word selection, hyperlinks, and search', () {
-    String? copied;
-    final ctrl = GhosttyController(
-      onOutput: (_) {},
-      onClipboardCopy: (text) => copied = text,
-    );
-    addTearDown(ctrl.dispose);
-    ctrl.applyTheme(
-      foreground: const Color(0xFFE6EDF3),
-      background: const Color(0xFF0D1117),
-      cursor: const Color(0xFF58A6FF),
-      dark: true,
-    );
-    ctrl.write(
-      Uint8List.fromList(
-        utf8.encode(
-          'hello world https://example.com/docs\r\n'
-          '\x1b]8;;https://ghostty.org\x07Ghostty\x1b]8;;\x07\r\n'
-          '\x1b]52;c;${base64Encode(utf8.encode('from-remote'))}\x07',
+  test(
+    'GhosttyController supports OSC 52 copy, word selection and hyperlinks',
+    () {
+      String? copied;
+      final ctrl = GhosttyController(
+        onOutput: (_) {},
+        onClipboardCopy: (text) => copied = text,
+      );
+      addTearDown(ctrl.dispose);
+      ctrl.applyTheme(
+        foreground: const Color(0xFFE6EDF3),
+        background: const Color(0xFF0D1117),
+        cursor: const Color(0xFF58A6FF),
+        dark: true,
+      );
+      ctrl.write(
+        Uint8List.fromList(
+          utf8.encode(
+            'hello world https://example.com/docs\r\n'
+            '\x1b]8;;https://ghostty.org\x07Ghostty\x1b]8;;\x07\r\n'
+            '\x1b]52;c;${base64Encode(utf8.encode('from-remote'))}\x07',
+          ),
         ),
-      ),
-    );
+      );
 
-    expect(copied, 'from-remote');
-    expect(ctrl.selectWordAt(1, 0), isTrue);
-    expect(ctrl.hasSelection, isTrue);
-    expect(ctrl.selectedText, 'hello');
-    ctrl.clearSelection();
-    expect(ctrl.hasSelection, isFalse);
+      expect(copied, 'from-remote');
+      expect(ctrl.selectWordAt(1, 0), isTrue);
+      expect(ctrl.hasSelection, isTrue);
+      expect(ctrl.selectedText, 'hello');
+      ctrl.clearSelection();
+      expect(ctrl.hasSelection, isFalse);
 
-    expect(ctrl.hyperlinkAt(15, 0), 'https://example.com/docs');
-    expect(ctrl.hyperlinkAt(2, 1), 'https://ghostty.org');
+      expect(ctrl.hyperlinkAt(15, 0), 'https://example.com/docs');
+      expect(ctrl.hyperlinkAt(2, 1), 'https://ghostty.org');
 
-    ctrl.searchQuery = 'ghostty';
-    expect(ctrl.countVisibleMatches(), 1);
-
-    final parsedTheme = TerminalThemeOverride.fromJson({
-      'foreground': '#CDD6F4',
-      'background': '#1E1E2E',
-      'cursor': '#F5E0DC',
-      'palette': {'1': '#F38BA8'},
-    });
-    expect(parsedTheme, isNotNull);
-    expect(parsedTheme!.background, const Color(0xFF1E1E2E));
-    expect(parsedTheme.palette[1], const Color(0xFFF38BA8));
-    ctrl.setThemeOverride(parsedTheme);
-    ctrl.applyTheme(
-      foreground: const Color(0xFFE6EDF3),
-      background: const Color(0xFF0D1117),
-      cursor: const Color(0xFF58A6FF),
-      dark: true,
-    );
-    expect(ctrl.themeOverride, parsedTheme);
-  });
+      final parsedTheme = TerminalThemeOverride.fromJson({
+        'foreground': '#CDD6F4',
+        'background': '#1E1E2E',
+        'cursor': '#F5E0DC',
+        'palette': {'1': '#F38BA8'},
+      });
+      expect(parsedTheme, isNotNull);
+      expect(parsedTheme!.background, const Color(0xFF1E1E2E));
+      expect(parsedTheme.palette[1], const Color(0xFFF38BA8));
+      ctrl.setThemeOverride(parsedTheme);
+      ctrl.applyTheme(
+        foreground: const Color(0xFFE6EDF3),
+        background: const Color(0xFF0D1117),
+        cursor: const Color(0xFF58A6FF),
+        dark: true,
+      );
+      expect(ctrl.themeOverride, parsedTheme);
+    },
+  );
 
   test(
     'decodePngToRgba decodes valid PNG bytes and rejects invalid payloads',
@@ -600,34 +566,6 @@ void main() {
       expect(decodePngToRgba(Uint8List.fromList([1, 2, 3, 4])), isNull);
     },
   );
-
-  testWidgets('dock menu opens customize key bar sheet and saves', (
-    tester,
-  ) async {
-    final link = _Link()
-      ..terminals = [
-        {..._t('t1', status: 'idle', program: 'claude'), 'cwd': '/w'},
-      ];
-    await tester.pumpWidget(
-      _app(
-        TerminalPage(
-          repository: TerminalsRepository(link),
-          terminal: HerdrTerminal.fromJson(link.terminals[0]),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // Open Customize key bar sheet from header title menu.
-    await tester.tap(find.byKey(const Key('terminal-more')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('terminal-customize-keys')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('terminal-keybar-sheet')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('terminal-keybar-save')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('terminal-keybar-sheet')), findsNothing);
-  });
 }
 
 /// A computer whose first paint arrives before its answer to the attach.

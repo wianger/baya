@@ -202,7 +202,6 @@ class GhosttyController extends ChangeNotifier {
   bool _isDark = true;
   int _themeKey = 0;
   TerminalThemeOverride? _themeOverride;
-  String _searchQuery = '';
   int _cacheEpoch = 0;
   final Map<int, ({int generation, ui.Image image})> _kittyImages = {};
   final Set<int> _kittyDecoding = {};
@@ -231,16 +230,6 @@ class GhosttyController extends ChangeNotifier {
   bool get mouseTracking => terminal.isMouseTracking;
   bool get sgrMouse => terminal.modeGet(const vt.TerminalMode.sgrMouse());
   bool get syncOutput => terminal.modeGet(const vt.TerminalMode.syncOutput());
-
-  /// Current case-insensitive search highlight query.
-  String get searchQuery => _searchQuery;
-  set searchQuery(String value) {
-    final trimmed = value.trim();
-    if (trimmed == _searchQuery) return;
-    _searchQuery = trimmed;
-    _cacheEpoch++;
-    _repaint();
-  }
 
   bool get hasSelection => terminal.selection != null;
 
@@ -590,24 +579,6 @@ class GhosttyController extends ChangeNotifier {
     return null;
   }
 
-  /// Counts case-insensitive occurrences of [_searchQuery] on the visible grid.
-  int countVisibleMatches() {
-    if (_searchQuery.isEmpty) return 0;
-    final lower = _searchQuery.toLowerCase();
-    var count = 0;
-    for (final line in text.split('\n')) {
-      final hay = line.toLowerCase();
-      var from = 0;
-      while (true) {
-        final idx = hay.indexOf(lower, from);
-        if (idx < 0) break;
-        count++;
-        from = idx + lower.length;
-      }
-    }
-    return count;
-  }
-
   /// A fresh screen: the computer paints it again after a reconnect.
   void reset() {
     _syncWatchdog?.cancel();
@@ -941,7 +912,6 @@ class _GhosttyViewState extends State<GhosttyView> {
             background: colors.bg,
             cursor: colors.text,
             selectionColor: colors.accent.withValues(alpha: .28),
-            matchColor: colors.warning.withValues(alpha: .36),
           ),
         ),
       );
@@ -983,7 +953,6 @@ class _GhosttyViewState extends State<GhosttyView> {
               background: colors.bg,
               cursor: colors.text,
               selectionColor: colors.accent.withValues(alpha: .28),
-              matchColor: colors.warning.withValues(alpha: .36),
             ),
           ),
         );
@@ -1041,7 +1010,6 @@ class _GhosttyPainter extends CustomPainter {
     required this.background,
     required this.cursor,
     required this.selectionColor,
-    required this.matchColor,
   }) : super(repaint: controller);
 
   final GhosttyController controller;
@@ -1053,7 +1021,6 @@ class _GhosttyPainter extends CustomPainter {
   final Color background;
   final Color cursor;
   final Color selectionColor;
-  final Color matchColor;
 
   /// Laid-out glyphs by text and style.
   static final _glyphs = <(String, int, bool, bool, double), ui.Paragraph>{};
@@ -1086,8 +1053,8 @@ class _GhosttyPainter extends CustomPainter {
     controller._syncKittyImages();
     _paintKittyLayer(canvas, size, belowText: true);
 
-    // A new text size, theme, scroll offset, grid size, selection, or search
-    // query invalidates cached row pictures so scrolled viewports never show
+    // A new text size, theme, scroll offset, grid size or selection
+    // invalidates cached row pictures so scrolled viewports never show
     // stale or repeated rows.
     final sb = controller.scrollbar;
     final stale = controller._prepareRowCache(
@@ -1103,7 +1070,6 @@ class _GhosttyPainter extends CustomPainter {
     final pictures = controller._rowPictures;
     final full =
         stale || dirty == vt.DirtyState.full || controller.scrolledBack > 0;
-    final queryLower = controller.searchQuery.toLowerCase();
     rows.reset(state);
     var y = 0;
     while (rows.next()) {
@@ -1112,7 +1078,7 @@ class _GhosttyPainter extends CustomPainter {
       }
       if (full || rows.dirty || pictures[y] == null) {
         pictures[y]?.dispose();
-        pictures[y] = _recordRow(defaultFg, defaultBg, palette, queryLower);
+        pictures[y] = _recordRow(defaultFg, defaultBg, palette);
         rows.dirty = false;
       }
       canvas.drawPicture(pictures[y]!);
@@ -1219,15 +1185,12 @@ class _GhosttyPainter extends CustomPainter {
     int defaultFg,
     int defaultBg,
     List<vt.RgbColor> palette,
-    String queryLower,
   ) {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
-    final rowBuf = queryLower.isNotEmpty ? StringBuffer() : null;
-    final matchCols = <int>{};
 
     // Pass 1: collect cell descriptors so we can merge contiguous backgrounds
-    // (eliminating hairline subpixel seams) and run search matching on the row.
+    // (eliminating hairline subpixel seams).
     final bgRuns = <({double left, double right, int color})>[];
     final selectedCols = <({double left, double right})>[];
     final drawCells =
@@ -1280,9 +1243,6 @@ class _GhosttyPainter extends CustomPainter {
       }
       final hasText = cells.hasText && !style.invisible;
       final text = hasText ? cells.content : '';
-      if (rowBuf != null) {
-        rowBuf.write(hasText ? text : ' ');
-      }
       if (hasText ||
           style.underline != vt.UnderlineStyle.none ||
           style.strikethrough ||
@@ -1302,19 +1262,6 @@ class _GhosttyPainter extends CustomPainter {
       }
     }
 
-    if (rowBuf != null && queryLower.isNotEmpty) {
-      final line = rowBuf.toString().toLowerCase();
-      var from = 0;
-      while (true) {
-        final idx = line.indexOf(queryLower, from);
-        if (idx < 0) break;
-        for (var c = idx; c < idx + queryLower.length; c++) {
-          matchCols.add(c);
-        }
-        from = idx + queryLower.length;
-      }
-    }
-
     // Paint merged background rectangles (slight +0.35 overlap prevents DPR gaps).
     final bgPaint = Paint();
     for (final run in bgRuns) {
@@ -1323,18 +1270,6 @@ class _GhosttyPainter extends CustomPainter {
         Rect.fromLTRB(run.left, 0, run.right + 0.35, metrics.height + 0.35),
         bgPaint,
       );
-    }
-
-    // Paint search match highlights.
-    if (matchCols.isNotEmpty) {
-      final mPaint = Paint()..color = matchColor;
-      for (final col in matchCols) {
-        final x = kTerminalHorizontalInset + col * metrics.width;
-        canvas.drawRect(
-          Rect.fromLTWH(x, 0, metrics.width, metrics.height),
-          mPaint,
-        );
-      }
     }
 
     // Paint selection highlights.

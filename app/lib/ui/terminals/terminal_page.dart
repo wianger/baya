@@ -17,13 +17,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:app/data/hosts/host_connection.dart';
-import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/terminals/herdr_terminals.dart';
 import 'package:app/data/transfer/file_transfer.dart';
 import 'package:app/data/voice/speech_service.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/chat/voice/states/voice_input_state.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
+import 'package:app/ui/chat/voice/widgets/voice_hold_button.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
@@ -38,6 +38,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:libghostty/libghostty.dart' as vt;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -81,7 +82,6 @@ class TerminalPage extends StatefulWidget {
 
 const _minFont = 7.0;
 const _maxFont = 24.0;
-const _defaultFont = 13.0;
 
 class _TerminalPageState extends State<TerminalPage>
     with WidgetsBindingObserver, KeyboardFollow {
@@ -91,8 +91,6 @@ class _TerminalPageState extends State<TerminalPage>
   );
   final GlobalKey _screenKey = GlobalKey();
   final _keysFocus = FocusNode();
-  final _findController = TextEditingController();
-  final _findFocus = FocusNode();
   late HerdrTerminal _info = widget.terminal;
   TerminalStream? _stream;
   StreamSubscription<void>? _bytes;
@@ -118,10 +116,6 @@ class _TerminalPageState extends State<TerminalPage>
   /// When `_fixed` is true, scales the whole grid to fit the phone viewport.
   bool _fitWidth = false;
 
-  /// Whether the in-terminal search bar is visible.
-  bool _finding = false;
-  int _findMatches = 0;
-
   /// Active link tapped in the terminal (OSC 8 or plain URL).
   String? _activeLink;
 
@@ -145,7 +139,6 @@ class _TerminalPageState extends State<TerminalPage>
   bool _alt = false;
   bool _dpadOpen = false;
   bool _composeOpen = false;
-  List<String>? _localKeyOrder;
 
   @override
   void initState() {
@@ -184,14 +177,6 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  Preferences? _maybePrefs(BuildContext context, {bool watch = false}) {
-    try {
-      return watch ? context.watch<Preferences>() : context.read<Preferences>();
-    } catch (_) {
-      return null;
-    }
-  }
-
   @override
   void dispose() {
     stopFollowingKeyboard();
@@ -209,8 +194,6 @@ class _TerminalPageState extends State<TerminalPage>
     _ghostty
       ..removeListener(_onTerminalChanged)
       ..dispose();
-    _findController.dispose();
-    _findFocus.dispose();
     super.dispose();
   }
 
@@ -335,39 +318,19 @@ class _TerminalPageState extends State<TerminalPage>
     final back = _ghostty.scrolledBack > 0;
     final hasSel = _ghostty.hasSelection;
     final bounds = hasSel ? _ghostty.selectionViewportBounds : null;
-    final matches = _finding ? _ghostty.countVisibleMatches() : 0;
     if ((back != _scrolledBack ||
             hasSel != _hasSelection ||
-            bounds != _selectionBounds ||
-            matches != _findMatches) &&
+            bounds != _selectionBounds) &&
         mounted) {
       setState(() {
         _scrolledBack = back;
         _hasSelection = hasSel;
         _selectionBounds = bounds;
-        _findMatches = matches;
       });
     }
   }
 
   void _toBottom() => _ghostty.toBottom();
-
-  /// Adjusts font size manually (from menu, dock Page 3, or reset) and triggers
-  /// immediate grid reflow when adapting to phone width.
-  void _setFontSize(double next) {
-    final stepped = ((next.clamp(_minFont, _maxFont)) * 2).roundToDouble() / 2;
-    if (stepped == _fontSize) return;
-    unawaited(HapticFeedback.selectionClick());
-    setState(() => _fontSize = stepped);
-    widget.onFontSize?.call(stepped);
-    if (_fixed) {
-      final cell = terminalCellSize(stepped);
-      _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
-      _showPill('${_size.$1} × ${_size.$2} · ${stepped.toStringAsFixed(1)}pt');
-    } else {
-      _showPill('${stepped.toStringAsFixed(1)} pt');
-    }
-  }
 
   /// Switches live between phone-adapted reflow (`fixed: false`) and desktop
   /// observe mode (`fixed: true`), re-attaching the stream cleanly.
@@ -577,78 +540,16 @@ class _TerminalPageState extends State<TerminalPage>
     });
   }
 
-  /// Opens the `…` overflow menu with Zoom (`A−`/`A+`/`Reset`), Phone-Fit vs
-  /// Computer-Size toggle, Find, Customize Key Bar, History, New, and Close.
-  Future<void> _openMenu() async {
-    unawaited(HapticFeedback.selectionClick());
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => _TerminalMenuSheet(
-          fontSize: _fontSize,
-          cols: _ghostty.cols,
-          rows: _ghostty.rows,
-          fixed: _fixed,
-          fitWidth: _fitWidth,
-          onZoomOut: () {
-            _setFontSize(_fontSize - 1);
-            setSheetState(() {});
-          },
-          onZoomIn: () {
-            _setFontSize(_fontSize + 1);
-            setSheetState(() {});
-          },
-          onZoomReset: () {
-            _setFontSize(_defaultFont);
-            setSheetState(() {});
-          },
-          onToggleFixed: (fixed) {
-            Navigator.of(sheetContext).pop();
-            _setFixedMode(fixed);
-          },
-          onToggleFitWidth: () {
-            Navigator.of(sheetContext).pop();
-            setState(() => _fitWidth = !_fitWidth);
-          },
-          onFind: () {
-            Navigator.of(sheetContext).pop();
-            _toggleFind();
-          },
-          onCustomizeKeyBar: () {
-            Navigator.of(sheetContext).pop();
-            unawaited(_openCustomizeKeyBar());
-          },
-          onNewTerminal: () {
-            Navigator.of(sheetContext).pop();
-            unawaited(_newTerminal());
-          },
-          onCloseTerminal: () {
-            Navigator.of(sheetContext).pop();
-            unawaited(_close(_info));
-          },
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openCustomizeKeyBar() async {
-    final prefs = _maybePrefs(context);
-    final initial =
-        _localKeyOrder ??
-        prefs?.terminalKeyBarOrder ??
-        Preferences.defaultTerminalKeyBarOrder;
-    final next = await showModalBottomSheet<List<String>>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _KeyBarCustomizeSheet(initialOrder: initial),
-    );
-    if (!mounted || next == null) return;
-    setState(() => _localKeyOrder = next);
-    if (prefs != null) {
-      unawaited(prefs.setTerminalKeyBarOrder(next));
+  /// The next way to size it: the phone's width, the computer's size, the
+  /// computer's size fitted to the phone's width, and round again.
+  void _cycleSize() {
+    if (!_fixed) {
+      _setFixedMode(true);
+    } else if (!_fitWidth) {
+      unawaited(HapticFeedback.selectionClick());
+      setState(() => _fitWidth = true);
+    } else {
+      _setFixedMode(false);
     }
   }
 
@@ -736,28 +637,6 @@ class _TerminalPageState extends State<TerminalPage>
       if (mounted) _showPill(context.l10n.copied);
     }
     _ghostty.clearSelection();
-  }
-
-  void _toggleFind() {
-    unawaited(HapticFeedback.selectionClick());
-    setState(() {
-      _finding = !_finding;
-      if (!_finding) {
-        _findController.clear();
-        _ghostty.searchQuery = '';
-        _findMatches = 0;
-      }
-    });
-    if (_finding) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _findFocus.requestFocus();
-      });
-    }
-  }
-
-  void _onFindChanged(String query) {
-    _ghostty.searchQuery = query;
-    setState(() => _findMatches = _ghostty.countVisibleMatches());
   }
 
   Future<void> _openActiveLink() async {
@@ -984,7 +863,12 @@ class _TerminalPageState extends State<TerminalPage>
               status: info.status?.state,
               online: widget.online?.value ?? true,
               onBack: () => Navigator.of(context).maybePop(),
-              onOpenMenu: _openMenu,
+              size: !_fixed
+                  ? _SizeMode.phone
+                  : _fitWidth
+                  ? _SizeMode.fitted
+                  : _SizeMode.computer,
+              onCycleSize: _cycleSize,
               onNewTerminal: () => unawaited(_newTerminal()),
               onSwipePrev: () => _cycleSibling(-1),
               onSwipeNext: () => _cycleSibling(1),
@@ -996,14 +880,6 @@ class _TerminalPageState extends State<TerminalPage>
                 current: widget.terminal.address,
                 onPick: _switchTo,
                 onClose: (terminal) => unawaited(_close(terminal)),
-              ),
-            if (_finding)
-              _FindBar(
-                controller: _findController,
-                focusNode: _findFocus,
-                matches: _findMatches,
-                onChanged: _onFindChanged,
-                onClose: _toggleFind,
               ),
             Expanded(
               child: LayoutBuilder(
@@ -1260,15 +1136,14 @@ class _TerminalPageState extends State<TerminalPage>
                   },
                 ),
               _TerminalFloatingDock(
-                keyOrder:
-                    _localKeyOrder ??
-                    _maybePrefs(context, watch: true)?.terminalKeyBarOrder ??
-                    Preferences.defaultTerminalKeyBarOrder,
                 ctrl: _ctrl,
                 alt: _alt,
                 dpadOpen: _dpadOpen,
                 composeOpen: _composeOpen,
-                keyboardActive: _keyboardFocused,
+                // Up on screen, not only focused.
+                keyboardActive:
+                    _keyboardFocused &&
+                    MediaQuery.viewInsetsOf(context).bottom > 0,
                 onCtrl: () {
                   unawaited(HapticFeedback.selectionClick());
                   setState(() => _ctrl = !_ctrl);
@@ -1283,8 +1158,6 @@ class _TerminalPageState extends State<TerminalPage>
                 onShiftTab: () => _key(_Key.tab, shift: true),
                 onToggleDpad: _toggleDpad,
                 onText: _send,
-                onZoomOut: () => _setFontSize(_fontSize - 1),
-                onZoomIn: () => _setFontSize(_fontSize + 1),
                 onEnter: () => _key(_Key.enter),
                 onToggleKeyboard: _toggleKeyboard,
                 onOpenCompose: _toggleCompose,

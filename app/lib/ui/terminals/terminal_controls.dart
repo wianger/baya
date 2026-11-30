@@ -1,9 +1,20 @@
 part of 'terminal_page.dart';
 
-/// Terminal top bar matching `ChatPage`'s floating header style:
-/// floating `BayaCircleButton` on the left, left-aligned swipeable title +
-/// status dot + subtle subtitle in the middle, and ONLY a floating `+` circle
-/// button on the right to spawn a new terminal.
+/// How the terminal is sized on the phone.
+enum _SizeMode {
+  /// Reflowed to the phone's width.
+  phone,
+
+  /// The computer's columns and rows, panned sideways.
+  computer,
+
+  /// The computer's columns and rows, scaled to the phone's width.
+  fitted,
+}
+
+/// Terminal top bar matching `ChatPage`'s floating header style: back on the
+/// left, the swipeable title in the middle, and on the right a new terminal
+/// and how it's sized (a tap moves to the next way).
 class _TerminalHeader extends StatelessWidget {
   const _TerminalHeader({
     required this.title,
@@ -11,7 +22,8 @@ class _TerminalHeader extends StatelessWidget {
     this.status,
     this.online = true,
     required this.onBack,
-    required this.onOpenMenu,
+    required this.size,
+    required this.onCycleSize,
     required this.onNewTerminal,
     required this.onSwipePrev,
     required this.onSwipeNext,
@@ -22,7 +34,8 @@ class _TerminalHeader extends StatelessWidget {
   final String? status;
   final bool online;
   final VoidCallback onBack;
-  final VoidCallback onOpenMenu;
+  final _SizeMode size;
+  final VoidCallback onCycleSize;
   final VoidCallback onNewTerminal;
   final VoidCallback onSwipePrev;
   final VoidCallback onSwipeNext;
@@ -65,7 +78,6 @@ class _TerminalHeader extends StatelessWidget {
               Expanded(
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: onOpenMenu,
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -125,10 +137,19 @@ class _TerminalHeader extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               BayaCircleButton(
-                key: const Key('terminal-more'),
-                tooltip: l10n.more,
-                onPressed: onOpenMenu,
-                icon: LucideIcons.ellipsis,
+                key: const Key('terminal-size'),
+                tooltip: switch (size) {
+                  _SizeMode.phone => l10n.adaptToPhone,
+                  _SizeMode.computer => l10n.computerSize,
+                  _SizeMode.fitted =>
+                    '${l10n.computerSize} · ${l10n.fitToWidth}',
+                },
+                onPressed: onCycleSize,
+                icon: switch (size) {
+                  _SizeMode.phone => LucideIcons.smartphone,
+                  _SizeMode.computer => LucideIcons.monitor,
+                  _SizeMode.fitted => LucideIcons.monitorSmartphone,
+                },
               ),
             ],
           ),
@@ -259,12 +280,11 @@ class _Tab extends StatelessWidget {
 ///
 /// - **Left pill**: 3-page swipeable key bar with `• · ·` page dots
 ///   - Page 1: `esc` `ctrl` `alt` `tab` `⇧tab` `✥` (4-way arrow drag pad)
-///   - Page 2: `←` `↑` `↓` `→` `^C` `^D` `home` `end`
-///   - Page 3: `A−` `A+` `/` `-` `|` `~` `*` `$`
+///   - Page 2: `^C` `^D` `^Z` `^L` `|` `~`
+///   - Page 3: `/` `-` `home` `end` `pgup` `pgdn`
 /// - **Right pill**: `↵` (accent Enter) | `⌨` (raw keyboard) | `📝` (Compose sheet)
 class _TerminalFloatingDock extends StatefulWidget {
   const _TerminalFloatingDock({
-    this.keyOrder = Preferences.defaultTerminalKeyBarOrder,
     required this.ctrl,
     required this.alt,
     this.dpadOpen = false,
@@ -276,14 +296,11 @@ class _TerminalFloatingDock extends StatefulWidget {
     required this.onShiftTab,
     required this.onToggleDpad,
     required this.onText,
-    required this.onZoomOut,
-    required this.onZoomIn,
     required this.onEnter,
     required this.onToggleKeyboard,
     required this.onOpenCompose,
   });
 
-  final List<String> keyOrder;
   final bool ctrl;
   final bool alt;
   final bool dpadOpen;
@@ -295,8 +312,6 @@ class _TerminalFloatingDock extends StatefulWidget {
   final VoidCallback onShiftTab;
   final VoidCallback onToggleDpad;
   final ValueChanged<String> onText;
-  final VoidCallback onZoomOut;
-  final VoidCallback onZoomIn;
   final VoidCallback onEnter;
   final VoidCallback onToggleKeyboard;
   final VoidCallback onOpenCompose;
@@ -383,65 +398,6 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
     ),
   );
 
-  Widget _buildKeyById(BuildContext context, String id) => switch (id) {
-    'esc' => _keyButton(context, 'esc', onTap: () => widget.onKey(_Key.escape)),
-    'ctrl' => _keyButton(
-      context,
-      'ctrl',
-      id: const Key('terminal-key-ctrl'),
-      active: widget.ctrl,
-      onTap: widget.onCtrl,
-    ),
-    'alt' => _keyButton(
-      context,
-      'alt',
-      active: widget.alt,
-      onTap: widget.onAlt,
-    ),
-    'tab' => _keyButton(context, 'tab', onTap: () => widget.onKey(_Key.tab)),
-    'shift_tab' => _keyButton(
-      context,
-      '⇧tab',
-      id: const Key('terminal-key-shift-tab'),
-      semanticsLabel: 'Shift+Tab',
-      onTap: widget.onShiftTab,
-    ),
-    'dpad' => _ArrowDpad(
-      active: widget.dpadOpen,
-      onArrow: widget.onKey,
-      onTap: widget.onToggleDpad,
-    ),
-    'ctrl_c' => _keyButton(
-      context,
-      '^C',
-      semanticsLabel: 'Ctrl+C',
-      onTap: () => widget.onText('\x03'),
-    ),
-    'ctrl_d' => _keyButton(
-      context,
-      '^D',
-      semanticsLabel: 'Ctrl+D',
-      onTap: () => widget.onText('\x04'),
-    ),
-    'zoom_out' => _keyButton(
-      context,
-      'A−',
-      semanticsLabel: 'Zoom out',
-      onTap: widget.onZoomOut,
-    ),
-    'zoom_in' => _keyButton(
-      context,
-      'A+',
-      semanticsLabel: 'Zoom in',
-      onTap: widget.onZoomIn,
-    ),
-    'slash' => _keyButton(context, '/', onTap: () => widget.onText('/')),
-    'dash' => _keyButton(context, '-', onTap: () => widget.onText('-')),
-    'pipe' => _keyButton(context, '|', onTap: () => widget.onText('|')),
-    'tilde' => _keyButton(context, '~', onTap: () => widget.onText('~')),
-    _ => _keyButton(context, id, onTap: () => widget.onText(id)),
-  };
-
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -466,10 +422,43 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
                     controller: _pages,
                     onPageChanged: (index) => setState(() => _page = index),
                     children: [
-                      // Page 1: customizable key bar (defaults to exact Herdr layout).
+                      // Page 1: esc ctrl alt tab ⇧tab ✥
                       _pageRow([
-                        for (final id in widget.keyOrder.take(6))
-                          _buildKeyById(context, id),
+                        _keyButton(
+                          context,
+                          'esc',
+                          onTap: () => widget.onKey(_Key.escape),
+                        ),
+                        _keyButton(
+                          context,
+                          'ctrl',
+                          id: const Key('terminal-key-ctrl'),
+                          active: widget.ctrl,
+                          onTap: widget.onCtrl,
+                        ),
+                        _keyButton(
+                          context,
+                          'alt',
+                          active: widget.alt,
+                          onTap: widget.onAlt,
+                        ),
+                        _keyButton(
+                          context,
+                          'tab',
+                          onTap: () => widget.onKey(_Key.tab),
+                        ),
+                        _keyButton(
+                          context,
+                          '⇧tab',
+                          id: const Key('terminal-key-shift-tab'),
+                          semanticsLabel: 'Shift+Tab',
+                          onTap: widget.onShiftTab,
+                        ),
+                        _ArrowDpad(
+                          active: widget.dpadOpen,
+                          onArrow: widget.onKey,
+                          onTap: widget.onToggleDpad,
+                        ),
                       ]),
                       // Page 2:
                       // ^C  ^D  ^Z  ^L  |  ~
@@ -607,22 +596,20 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
                       color: accent,
                     ),
                   ),
-                Material(
-                  color: widget.keyboardActive
-                      ? accent.withValues(alpha: 0.14)
-                      : Colors.transparent,
-                  shape: const CircleBorder(),
-                  clipBehavior: Clip.antiAlias,
-                  child: IconButton(
-                    key: const Key('terminal-keyboard-toggle'),
-                    tooltip: l10n.typeIntoTerminal,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: widget.onToggleKeyboard,
-                    icon: Icon(
-                      LucideIcons.keyboard,
-                      size: 19,
-                      color: widget.keyboardActive ? accent : colors.text,
-                    ),
+                // Brings the keyboard up; while it's up, puts it away.
+                IconButton(
+                  key: const Key('terminal-keyboard-toggle'),
+                  tooltip: widget.keyboardActive
+                      ? l10n.hideKeyboard
+                      : l10n.typeIntoTerminal,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onToggleKeyboard,
+                  icon: Icon(
+                    widget.keyboardActive
+                        ? LucideIcons.keyboardOff
+                        : LucideIcons.keyboard,
+                    size: 19,
+                    color: colors.text,
                   ),
                 ),
                 Material(
@@ -906,396 +893,6 @@ class _DownPointerPainter extends CustomPainter {
       old.fill != fill || old.border != border;
 }
 
-/// Overflow menu sheet (`…` in the top-right): manual font zoom (`A−`/`A+`/
-/// `Reset`), phone-fit vs computer-size toggle, search, history, new, close.
-class _TerminalMenuSheet extends StatelessWidget {
-  const _TerminalMenuSheet({
-    required this.fontSize,
-    required this.cols,
-    required this.rows,
-    required this.fixed,
-    required this.fitWidth,
-    required this.onZoomOut,
-    required this.onZoomIn,
-    required this.onZoomReset,
-    required this.onToggleFixed,
-    required this.onToggleFitWidth,
-    required this.onFind,
-    required this.onCustomizeKeyBar,
-    required this.onNewTerminal,
-    required this.onCloseTerminal,
-  });
-
-  final double fontSize;
-  final int cols;
-  final int rows;
-  final bool fixed;
-  final bool fitWidth;
-  final VoidCallback onZoomOut;
-  final VoidCallback onZoomIn;
-  final VoidCallback onZoomReset;
-  final ValueChanged<bool> onToggleFixed;
-  final VoidCallback onToggleFitWidth;
-  final VoidCallback onFind;
-  final VoidCallback onCustomizeKeyBar;
-  final VoidCallback onNewTerminal;
-  final VoidCallback onCloseTerminal;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final l10n = context.l10n;
-    final accent = context.colors.accent;
-
-    return Material(
-      color: colors.surface,
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-      clipBehavior: Clip.antiAlias,
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          10,
-          16,
-          16 + MediaQuery.paddingOf(context).bottom,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 36,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 14),
-              decoration: BoxDecoration(
-                color: colors.border,
-                borderRadius: BorderRadius.circular(BayaRadius.xs),
-              ),
-            ),
-            // Manual text size / zoom row.
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: colors.inputFill,
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              child: Row(
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        l10n.textSize,
-                        style: context.typo.sansBody.copyWith(
-                          fontSize: BayaType.footnote,
-                          fontWeight: FontWeight.w600,
-                          color: colors.text,
-                        ),
-                      ),
-                      Text(
-                        '${fontSize.toStringAsFixed(1)} pt · $cols × $rows',
-                        style: context.typo.monoSmall.copyWith(
-                          fontSize: BayaType.caption,
-                          color: colors.muted2,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const Spacer(),
-                  OutlinedButton(
-                    key: const Key('terminal-zoom-out'),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(44, 36),
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                    ),
-                    onPressed: onZoomOut,
-                    child: const Text('A−'),
-                  ),
-                  const SizedBox(width: 6),
-                  OutlinedButton(
-                    key: const Key('terminal-zoom-in'),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size(44, 36),
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                    ),
-                    onPressed: onZoomIn,
-                    child: const Text('A+'),
-                  ),
-                  const SizedBox(width: 6),
-                  TextButton(
-                    key: const Key('terminal-zoom-reset'),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(44, 36),
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                    ),
-                    onPressed: onZoomReset,
-                    child: Text(
-                      l10n.resetSize,
-                      style: TextStyle(color: accent),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            // Adapt to phone size vs Keep computer size.
-            ListTile(
-              key: const Key('terminal-toggle-adapt'),
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              leading: Icon(
-                fixed ? LucideIcons.smartphone : LucideIcons.monitor,
-                size: 19,
-                color: accent,
-              ),
-              title: Text(fixed ? l10n.adaptToPhone : l10n.computerSize),
-              subtitle: Text(
-                fixed
-                    ? '$cols × $rows (${l10n.computerSize})'
-                    : '$cols × $rows (${l10n.adaptToPhone})',
-                style: context.typo.monoSmall.copyWith(
-                  fontSize: BayaType.caption,
-                  color: colors.muted,
-                ),
-              ),
-              onTap: () => onToggleFixed(!fixed),
-            ),
-            if (fixed)
-              ListTile(
-                key: const Key('terminal-fit-width'),
-                dense: true,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(BayaRadius.md),
-                ),
-                leading: Icon(
-                  fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
-                  size: 19,
-                  color: colors.text,
-                ),
-                title: Text(fitWidth ? l10n.actualSize : l10n.fitToWidth),
-                onTap: onToggleFitWidth,
-              ),
-            ListTile(
-              key: const Key('terminal-find-toggle'),
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              leading: Icon(LucideIcons.search, size: 19, color: colors.text),
-              title: Text(l10n.findInTerminal),
-              onTap: onFind,
-            ),
-            ListTile(
-              key: const Key('terminal-customize-keys'),
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              leading: Icon(LucideIcons.keyboard, size: 19, color: colors.text),
-              title: Text(l10n.customizeKeyBar),
-              onTap: onCustomizeKeyBar,
-            ),
-            ListTile(
-              key: const Key('terminal-menu-new'),
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              leading: Icon(LucideIcons.squarePlus, size: 19, color: accent),
-              title: Text(l10n.newTerminalHere),
-              onTap: onNewTerminal,
-            ),
-            ListTile(
-              key: const Key('terminal-close-current'),
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(BayaRadius.md),
-              ),
-              leading: Icon(LucideIcons.trash2, size: 19, color: colors.error),
-              title: Text(l10n.delete, style: TextStyle(color: colors.error)),
-              onTap: onCloseTerminal,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Drag-and-drop sheet allowing users to reorder and pick up to 6 keys for
-/// Page 1 of the floating terminal key bar.
-class _KeyBarCustomizeSheet extends StatefulWidget {
-  const _KeyBarCustomizeSheet({required this.initialOrder});
-
-  final List<String> initialOrder;
-
-  @override
-  State<_KeyBarCustomizeSheet> createState() => _KeyBarCustomizeSheetState();
-}
-
-class _KeyBarCustomizeSheetState extends State<_KeyBarCustomizeSheet> {
-  late List<String> _active = List<String>.of(widget.initialOrder.take(6));
-
-  static String _labelFor(String id) => switch (id) {
-    'esc' => 'esc',
-    'ctrl' => 'ctrl',
-    'alt' => 'alt',
-    'tab' => 'tab',
-    'shift_tab' => '⇧tab',
-    'dpad' => '✥ Arrows',
-    'ctrl_c' => '^C',
-    'ctrl_d' => '^D',
-    'zoom_out' => 'A−',
-    'zoom_in' => 'A+',
-    'slash' => '/',
-    'dash' => '-',
-    'pipe' => '|',
-    'tilde' => '~',
-    _ => id,
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final l10n = context.l10n;
-    final accent = context.colors.accent;
-    final available = [
-      for (final id in Preferences.allTerminalKeyBarIds)
-        if (!_active.contains(id)) id,
-    ];
-
-    return Material(
-      key: const Key('terminal-keybar-sheet'),
-      color: colors.surface,
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
-      clipBehavior: Clip.antiAlias,
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: colors.border,
-                    borderRadius: BorderRadius.circular(BayaRadius.xs),
-                  ),
-                ),
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      l10n.customizeKeyBar,
-                      style: context.typo.sansBody.copyWith(
-                        fontSize: BayaType.callout,
-                        fontWeight: FontWeight.w700,
-                        color: colors.text,
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    key: const Key('terminal-keybar-reset'),
-                    onPressed: () => setState(
-                      () => _active = List<String>.of(
-                        Preferences.defaultTerminalKeyBarOrder,
-                      ),
-                    ),
-                    child: Text(
-                      l10n.resetSize,
-                      style: TextStyle(color: accent),
-                    ),
-                  ),
-                ],
-              ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 280),
-                child: ReorderableListView.builder(
-                  shrinkWrap: true,
-                  itemCount: _active.length,
-                  onReorderItem: (oldIndex, newIndex) {
-                    setState(() {
-                      final moved = _active.removeAt(oldIndex);
-                      _active.insert(newIndex, moved);
-                    });
-                  },
-                  itemBuilder: (context, index) {
-                    final id = _active[index];
-                    return ListTile(
-                      key: ValueKey('keybar-item-$id'),
-                      dense: true,
-                      leading: Icon(
-                        LucideIcons.gripVertical,
-                        size: 16,
-                        color: colors.muted,
-                      ),
-                      title: Text(
-                        _labelFor(id),
-                        style: context.typo.monoSmall.copyWith(
-                          color: colors.text,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      trailing: _active.length > 1
-                          ? IconButton(
-                              icon: Icon(
-                                LucideIcons.minusCircle,
-                                size: 17,
-                                color: colors.muted2,
-                              ),
-                              onPressed: () =>
-                                  setState(() => _active.removeAt(index)),
-                            )
-                          : null,
-                    );
-                  },
-                ),
-              ),
-              if (available.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final id in available)
-                      ActionChip(
-                        key: ValueKey('keybar-add-$id'),
-                        label: Text(
-                          '+ ${_labelFor(id)}',
-                          style: context.typo.monoSmall,
-                        ),
-                        onPressed: _active.length >= 6
-                            ? null
-                            : () => setState(() => _active.add(id)),
-                      ),
-                  ],
-                ),
-              ],
-              const SizedBox(height: 12),
-              FilledButton(
-                key: const Key('terminal-keybar-save'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: accent,
-                  foregroundColor: context.colors.onAccent,
-                  shape: const StadiumBorder(),
-                ),
-                onPressed: () => Navigator.of(context).pop(_active),
-                child: Text(l10n.done),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// Herdr-style inline Compose card positioned directly above the twin floating
 /// pills: borderless multiline editor, Paste & Paperclip on
 /// bottom-left, solid accent circular Enter/Send button on bottom-right.
@@ -1323,6 +920,7 @@ class _TerminalInlineComposerState extends State<_TerminalInlineComposer> {
   VoiceInputViewModel? _voice;
   VoiceInputViewModel? _ownedVoice;
   StreamSubscription<String>? _voiceSub;
+  bool _cancelArmed = false;
 
   @override
   void initState() {
@@ -1379,28 +977,6 @@ class _TerminalInlineComposerState extends State<_TerminalInlineComposer> {
       text: next,
       selection: TextSelection.collapsed(offset: insertAt + inserted.length),
     );
-  }
-
-  Future<void> _toggleVoice() async {
-    final voice = _voice;
-    if (voice == null) return;
-    unawaited(HapticFeedback.selectionClick());
-    if (voice.state is VoiceRecording) {
-      await voice.stopAndTranscribe();
-    } else if (voice.state is! VoiceTranscribing) {
-      await voice.startRecording();
-      if (!mounted) return;
-      final s = voice.state;
-      if (s is VoiceUnavailable) {
-        setState(() {
-          _status = s.reason == VoiceUnavailableReason.permissionDenied
-              ? context.l10n.microphoneAccessOff
-              : context.l10n.enableMicrophoneInSettings;
-        });
-      } else {
-        setState(() => _status = null);
-      }
-    }
   }
 
   Future<void> _paste() async {
@@ -1472,206 +1048,157 @@ class _TerminalInlineComposerState extends State<_TerminalInlineComposer> {
     final l10n = context.l10n;
     final accent = context.colors.accent;
     final canAttach = widget.host != null && widget.sessionId != null;
-    final voiceState = voice?.state;
-    final recording = voiceState is VoiceRecording;
-    final transcribing = voiceState is VoiceTranscribing;
-    final partial = voiceState is VoiceRecording
-        ? voiceState.partial.trim()
-        : '';
-    final elapsedSec = voiceState is VoiceRecording
-        ? voiceState.elapsed.inSeconds
-        : 0;
-    final timerLabel =
-        '${(elapsedSec ~/ 60).toString().padLeft(2, '0')}:${(elapsedSec % 60).toString().padLeft(2, '0')}';
+    final listening =
+        voice != null &&
+        (voice.state is VoiceRecording || voice.state is VoiceTranscribing);
 
     return Padding(
       key: const Key('terminal-inline-composer'),
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-      child: Container(
-        decoration: BoxDecoration(
-          color: colors.surface.withValues(alpha: dark ? 0.98 : 0.99),
-          borderRadius: BorderRadius.circular(BayaRadius.xl),
-          border: Border.all(
-            color: recording
-                ? colors.error.withValues(alpha: 0.6)
-                : colors.border,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: dark ? 0.35 : 0.08),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              key: const Key('terminal-compose'),
-              controller: _controller,
-              focusNode: _focus,
-              minLines: 1,
-              maxLines: 5,
-              showCursor: true,
-              cursorColor: accent,
-              keyboardType: TextInputType.multiline,
-              textInputAction: TextInputAction.newline,
-              style: context.typo.sansBody.copyWith(
-                fontSize: BayaType.body,
-                color: colors.text,
-              ),
-              decoration: const InputDecoration(
-                filled: false,
-                fillColor: Colors.transparent,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                disabledBorder: InputBorder.none,
-                errorBorder: InputBorder.none,
-                focusedErrorBorder: InputBorder.none,
-                isDense: true,
-                contentPadding: EdgeInsets.fromLTRB(2, 4, 4, 8),
-              ),
-            ),
-            if (recording)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Container(
-                  key: const Key('terminal-compose-voice-preview'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: colors.error.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(BayaRadius.md),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: colors.error,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        timerLabel,
-                        style: TextStyle(
-                          fontFamily: kMonoFamily,
-                          fontSize: BayaType.caption,
-                          color: colors.error,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          partial.isNotEmpty ? partial : l10n.voiceInput,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: context.typo.sansBody.copyWith(
-                            fontSize: BayaType.caption,
-                            color: partial.isNotEmpty
-                                ? colors.text
-                                : colors.muted2,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            if (_status != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  _status!,
-                  style: context.typo.sansBody.copyWith(
-                    fontSize: BayaType.caption,
-                    color: colors.muted2,
-                  ),
-                ),
-              ),
-            Row(
-              children: [
-                IconButton(
-                  key: const Key('terminal-compose-paste'),
-                  tooltip: l10n.paste,
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _paste,
-                  icon: Icon(
-                    LucideIcons.clipboardPaste,
-                    size: 20,
-                    color: colors.muted2,
-                  ),
-                ),
-                if (canAttach)
-                  IconButton(
-                    key: const Key('terminal-compose-attach'),
-                    tooltip: l10n.attachPhoto,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _uploading ? null : _attachPhoto,
-                    icon: _uploading
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Icon(
-                            LucideIcons.paperclip,
-                            size: 19,
-                            color: colors.muted2,
-                          ),
-                  ),
-                if (voice != null)
-                  IconButton(
-                    key: const Key('terminal-compose-voice'),
-                    tooltip: l10n.voiceInput,
-                    visualDensity: VisualDensity.compact,
-                    onPressed: transcribing
-                        ? null
-                        : () => unawaited(_toggleVoice()),
-                    icon: transcribing
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Icon(
-                            recording ? LucideIcons.square : LucideIcons.mic,
-                            size: 19,
-                            color: recording ? colors.error : colors.muted2,
-                          ),
-                  ),
-                const Spacer(),
-                Material(
-                  key: const Key('terminal-send'),
-                  color: accent,
-                  shape: const CircleBorder(),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: _submit,
-                    child: SizedBox(
-                      width: 42,
-                      height: 42,
-                      child: Icon(
-                        LucideIcons.cornerDownLeft,
-                        size: 19,
-                        color: colors.onAccent,
-                      ),
-                    ),
-                  ),
+      child: Stack(
+        children: [
+          Container(
+            decoration: BoxDecoration(
+              color: colors.surface.withValues(alpha: dark ? 0.98 : 0.99),
+              borderRadius: BorderRadius.circular(BayaRadius.xl),
+              border: Border.all(color: colors.border),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.35 : 0.08),
+                  blurRadius: 16,
+                  offset: const Offset(0, 4),
                 ),
               ],
             ),
-          ],
-        ),
+            padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  key: const Key('terminal-compose'),
+                  controller: _controller,
+                  focusNode: _focus,
+                  minLines: 1,
+                  maxLines: 5,
+                  showCursor: true,
+                  cursorColor: accent,
+                  keyboardType: TextInputType.multiline,
+                  textInputAction: TextInputAction.newline,
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.body,
+                    color: colors.text,
+                  ),
+                  decoration: const InputDecoration(
+                    filled: false,
+                    fillColor: Colors.transparent,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    disabledBorder: InputBorder.none,
+                    errorBorder: InputBorder.none,
+                    focusedErrorBorder: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.fromLTRB(2, 4, 4, 8),
+                  ),
+                ),
+                if (_status != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      _status!,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: BayaType.caption,
+                        color: colors.muted2,
+                      ),
+                    ),
+                  ),
+                Row(
+                  children: [
+                    IconButton(
+                      key: const Key('terminal-compose-paste'),
+                      tooltip: l10n.paste,
+                      visualDensity: VisualDensity.compact,
+                      onPressed: _paste,
+                      icon: Icon(
+                        LucideIcons.clipboardPaste,
+                        size: 20,
+                        color: colors.muted2,
+                      ),
+                    ),
+                    if (canAttach)
+                      IconButton(
+                        key: const Key('terminal-compose-attach'),
+                        tooltip: l10n.attachPhoto,
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _uploading ? null : _attachPhoto,
+                        icon: _uploading
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Icon(
+                                LucideIcons.paperclip,
+                                size: 19,
+                                color: colors.muted2,
+                              ),
+                      ),
+                    const Spacer(),
+                    if (voice != null)
+                      VoiceHoldButton(
+                        voice: voice,
+                        onCancelArmed: (armed) =>
+                            setState(() => _cancelArmed = armed),
+                        onPermissionDenied: () =>
+                            setState(() => _status = l10n.microphoneAccessOff),
+                      ),
+                    const SizedBox(width: 4),
+                    GestureDetector(
+                      key: const Key('terminal-send'),
+                      onTap: _submit,
+                      child: SizedBox.square(
+                        dimension: 48,
+                        child: Center(
+                          child: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: colors.text,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              LucideIcons300.arrowUp,
+                              size: 18,
+                              color: colors.bg,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          // While it listens, the chat's recording strip covers it.
+          if (listening)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: colors.surface,
+                    borderRadius: BorderRadius.circular(BayaRadius.xl),
+                    border: Border.all(color: colors.border),
+                  ),
+                  alignment: Alignment.center,
+                  child: VoiceStrip(voice: voice, cancelArmed: _cancelArmed),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -2004,84 +1531,6 @@ enum _Key {
       delete => '\x1b[3~',
     };
     return alt ? '\x1b$out' : out;
-  }
-}
-
-/// Compact search bar anchored above the terminal screen.
-class _FindBar extends StatelessWidget {
-  const _FindBar({
-    required this.controller,
-    required this.focusNode,
-    required this.matches,
-    required this.onChanged,
-    required this.onClose,
-  });
-
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final int matches;
-  final ValueChanged<String> onChanged;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final l10n = context.l10n;
-    final hasQuery = controller.text.trim().isNotEmpty;
-    return Container(
-      key: const Key('terminal-find-bar'),
-      padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        border: Border(bottom: BorderSide(color: colors.border)),
-      ),
-      child: Row(
-        children: [
-          Icon(LucideIcons.search, size: 15, color: colors.muted),
-          const SizedBox(width: 8),
-          Expanded(
-            child: TextField(
-              key: const Key('terminal-find-input'),
-              controller: controller,
-              focusNode: focusNode,
-              onChanged: onChanged,
-              style: context.typo.monoSmall.copyWith(
-                fontSize: BayaType.footnote,
-                color: colors.text,
-              ),
-              decoration: InputDecoration(
-                isDense: true,
-                border: InputBorder.none,
-                hintText: l10n.findInTerminal,
-                hintStyle: context.typo.sansBody.copyWith(
-                  fontSize: BayaType.footnote,
-                  color: colors.muted,
-                ),
-                contentPadding: const EdgeInsets.symmetric(vertical: 6),
-              ),
-            ),
-          ),
-          if (hasQuery)
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: Text(
-                matches > 0 ? '$matches' : l10n.noMatches,
-                key: const Key('terminal-find-count'),
-                style: context.typo.monoSmall.copyWith(
-                  fontSize: BayaType.caption,
-                  color: matches > 0 ? context.colors.accent : colors.muted,
-                ),
-              ),
-            ),
-          IconButton(
-            key: const Key('terminal-find-close'),
-            visualDensity: VisualDensity.compact,
-            icon: Icon(LucideIcons.x, size: 16, color: colors.muted2),
-            onPressed: onClose,
-          ),
-        ],
-      ),
-    );
   }
 }
 

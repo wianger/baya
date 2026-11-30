@@ -10,6 +10,7 @@ import 'package:app/ui/chat/attachment/viewmodels/attachment_viewmodel.dart';
 import 'package:app/ui/chat/voice/states/voice_input_state.dart';
 import 'package:app/ui/chat/voice/viewmodels/voice_input_viewmodel.dart';
 import 'package:app/ui/chat/voice/widgets/recording_strip.dart';
+import 'package:app/ui/chat/voice/widgets/voice_hold_button.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_motion.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -682,7 +683,7 @@ class _InputBarState extends State<InputBar>
                               cancelArmed: _cancelArmed,
                               partial: voiceState.partial,
                             )
-                          : const _TranscribingStrip(),
+                          : const TranscribingStrip(),
                     ),
                   ),
                 ),
