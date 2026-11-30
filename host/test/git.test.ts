@@ -111,8 +111,10 @@ describe("worktrees", () => {
     const home = mkdtempSync(join(tmpdir(), "baya-home-"));
     dirs.push(home);
     const previous = process.env["HOME"];
+    const previousBaya = process.env["BAYA_HOME"];
     process.env["HOME"] = home;
     process.env["USERPROFILE"] = home;
+    process.env["BAYA_HOME"] = join(home, ".baya");
     try {
       const dir = repo();
       const first = (await createWorktree(dir, "Claude Code")) as { root: string; branch: string };
@@ -142,6 +144,7 @@ describe("worktrees", () => {
     } finally {
       process.env["HOME"] = previous;
       process.env["USERPROFILE"] = previous;
+      process.env["BAYA_HOME"] = previousBaya;
     }
   });
 });
