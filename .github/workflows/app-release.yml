@@ -100,7 +100,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           cp "$apk" "$RUNNER_TEMP/out/Baya-Android.apk"
           (cd "$RUNNER_TEMP/out" && sha256sum Baya-Android.apk > SHA256SUMS.txt)
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: steps.fresh.outputs.go == 'true'
         with:
           subject-path: ${{ runner.temp }}/out/Baya-Android.apk
