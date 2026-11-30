@@ -508,5 +508,11 @@
   "hideToolbar": "收起工具栏",
   "showToolbar": "展开工具栏",
   "wrapLines": "自动换行",
-  "unwrapLines": "横向滚动"
+  "unwrapLines": "横向滚动",
+  "qualityNative": "原生 1:1（匹配手机分辨率）",
+  "streamStats": "性能统计",
+  "codecAuto": "编码：自动",
+  "codecHevc": "编码：HEVC",
+  "codecAv1": "编码：AV1",
+  "codecH264": "编码：H.264"
 }

@@ -47,6 +47,8 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
   final _typing = TextEditingController(text: _blank);
   final _typingFocus = FocusNode();
   ScreenQuality _quality = ScreenQuality.best;
+  ScreenCodec _codec = ScreenCodec.auto;
+  bool _showStats = false;
   bool _keyboard = false;
   bool _toolbarCollapsed = false;
   bool _ctrl = false;
@@ -71,7 +73,15 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
-    unawaited(_session.start(quality: _quality, refresh: _refresh));
+    unawaited(
+      _session.start(
+        quality: _quality,
+        refresh: _refresh,
+        displaySize: _displaySize,
+        codec: _codec,
+        perfOverlay: _showStats,
+      ),
+    );
     _session.addListener(_changed);
   }
 
@@ -160,6 +170,17 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     }
   }
 
+  /// The phone screen's physical pixel size, for 1:1 native streaming.
+  Size? get _displaySize {
+    try {
+      final size =
+          WidgetsBinding.instance.platformDispatcher.displays.first.size;
+      return size.isEmpty ? null : size;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // ── keyboard ───────────────────────────────────────────────────────────
 
   void _toggleKeyboard() {
@@ -217,17 +238,35 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
     );
   }
 
-  /// Starts over at [quality]: the computer encodes for it from the start.
-  void _requality(ScreenQuality quality) {
-    if (quality == _quality) return;
+  /// Starts over with updated [quality] or [codec]: the computer encodes for it
+  /// from the start.
+  void _restartStream({ScreenQuality? quality, ScreenCodec? codec}) {
+    final nextQuality = quality ?? _quality;
+    final nextCodec = codec ?? _codec;
+    if (nextQuality == _quality && nextCodec == _codec) return;
     _session
       ..removeListener(_changed)
       ..dispose();
     setState(() {
-      _quality = quality;
+      _quality = nextQuality;
+      _codec = nextCodec;
       _session = widget.connect()..addListener(_changed);
     });
-    unawaited(_session.start(quality: quality, refresh: _refresh));
+    unawaited(
+      _session.start(
+        quality: nextQuality,
+        refresh: _refresh,
+        displaySize: _displaySize,
+        codec: nextCodec,
+        perfOverlay: _showStats,
+      ),
+    );
+  }
+
+  void _toggleStats() {
+    unawaited(HapticFeedback.selectionClick());
+    setState(() => _showStats = !_showStats);
+    _session.setPerfOverlay(_showStats);
   }
 
   @override
@@ -332,7 +371,9 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                         session: session,
                         mode: _gestures.mode,
                         keyboard: _keyboard,
+                        statsOn: _showStats,
                         quality: _quality,
+                        codec: _codec,
                         zoomed: _scale > 1,
                         onMode: () {
                           unawaited(HapticFeedback.selectionClick());
@@ -344,7 +385,9 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
                           });
                         },
                         onKeyboard: _toggleKeyboard,
-                        onQuality: _requality,
+                        onStats: _toggleStats,
+                        onQuality: (q) => _restartStream(quality: q),
+                        onCodec: (c) => _restartStream(codec: c),
                         onFit: () => setState(() {
                           _scale = 1;
                           _pan = Offset.zero;
@@ -356,6 +399,42 @@ class _RemoteScreenPageState extends State<RemoteScreenPage> {
               ),
             ),
           ),
+          if (_showStats && session.state == ScreenState.live)
+            Positioned(
+              left: 12,
+              bottom: _keyboard ? 56 : 12,
+              child: IgnorePointer(
+                child: SafeArea(
+                  top: false,
+                  child: DecoratedBox(
+                    key: const Key('remote-screen-stats-hud'),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: .72),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: .16),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      child: Text(
+                        session.stats?.trim().isNotEmpty == true
+                            ? session.stats!.trim()
+                            : '…',
+                        style: context.typo.monoSmall.copyWith(
+                          color: Colors.white.withValues(alpha: .92),
+                          fontSize: 11,
+                          height: 1.3,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_keyboard)
             Positioned(
               left: 0,
@@ -487,19 +566,37 @@ class _Status extends StatelessWidget {
   }
 }
 
-/// A small floating bar: pointer mode, keyboard, quality, fit, close, and
-/// how fast the link is.
+sealed class _StreamOption {
+  const _StreamOption();
+}
+
+final class _QualityOption extends _StreamOption {
+  const _QualityOption(this.quality);
+  final ScreenQuality quality;
+}
+
+final class _CodecOption extends _StreamOption {
+  const _CodecOption(this.codec);
+  final ScreenCodec codec;
+}
+
+/// A small floating bar: pointer mode, keyboard, stats, quality/codec, fit,
+/// close, and how fast the link is.
 class _Toolbar extends StatelessWidget {
   const _Toolbar({
     required this.label,
     required this.session,
     required this.mode,
     required this.keyboard,
+    required this.statsOn,
     required this.quality,
+    required this.codec,
     required this.zoomed,
     required this.onMode,
     required this.onKeyboard,
+    required this.onStats,
     required this.onQuality,
+    required this.onCodec,
     required this.onFit,
     required this.onCollapse,
     required this.onClose,
@@ -509,11 +606,15 @@ class _Toolbar extends StatelessWidget {
   final RemoteScreenSession session;
   final PointerMode mode;
   final bool keyboard;
+  final bool statsOn;
   final ScreenQuality quality;
+  final ScreenCodec codec;
   final bool zoomed;
   final VoidCallback onMode;
   final VoidCallback onKeyboard;
+  final VoidCallback onStats;
   final ValueChanged<ScreenQuality> onQuality;
+  final ValueChanged<ScreenCodec> onCodec;
   final VoidCallback onFit;
   final VoidCallback onCollapse;
   final VoidCallback onClose;
@@ -589,33 +690,76 @@ class _Toolbar extends StatelessWidget {
               on: keyboard,
               key: const Key('remote-screen-keyboard'),
             ),
+            button(
+              LucideIcons.activity,
+              l10n.streamStats,
+              onStats,
+              on: statsOn,
+              key: const Key('remote-screen-stats-toggle'),
+            ),
             AnimatedSize(
               duration: BayaMotion.fast,
               child: zoomed
                   ? button(LucideIcons.minimize, l10n.fitScreen, onFit)
                   : const SizedBox.shrink(),
             ),
-            PopupMenuButton<ScreenQuality>(
+            PopupMenuButton<_StreamOption>(
+              key: const Key('remote-screen-quality-menu'),
               tooltip: l10n.quality,
               icon: const Icon(
                 LucideIcons.gauge,
                 size: 20,
                 color: Colors.white,
               ),
-              initialValue: quality,
-              onSelected: onQuality,
+              onSelected: (option) {
+                switch (option) {
+                  case _QualityOption(:final quality):
+                    onQuality(quality);
+                  case _CodecOption(:final codec):
+                    onCodec(codec);
+                }
+              },
               itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: ScreenQuality.best,
+                CheckedPopupMenuItem(
+                  value: const _QualityOption(ScreenQuality.native),
+                  checked: quality == ScreenQuality.native,
+                  child: Text(l10n.qualityNative),
+                ),
+                CheckedPopupMenuItem(
+                  value: const _QualityOption(ScreenQuality.best),
+                  checked: quality == ScreenQuality.best,
                   child: Text(l10n.qualityBest),
                 ),
-                PopupMenuItem(
-                  value: ScreenQuality.balanced,
+                CheckedPopupMenuItem(
+                  value: const _QualityOption(ScreenQuality.balanced),
+                  checked: quality == ScreenQuality.balanced,
                   child: Text(l10n.qualityBalanced),
                 ),
-                PopupMenuItem(
-                  value: ScreenQuality.saver,
+                CheckedPopupMenuItem(
+                  value: const _QualityOption(ScreenQuality.saver),
+                  checked: quality == ScreenQuality.saver,
                   child: Text(l10n.qualitySaver),
+                ),
+                const PopupMenuDivider(),
+                CheckedPopupMenuItem(
+                  value: const _CodecOption(ScreenCodec.auto),
+                  checked: codec == ScreenCodec.auto,
+                  child: Text(l10n.codecAuto),
+                ),
+                CheckedPopupMenuItem(
+                  value: const _CodecOption(ScreenCodec.hevc),
+                  checked: codec == ScreenCodec.hevc,
+                  child: Text(l10n.codecHevc),
+                ),
+                CheckedPopupMenuItem(
+                  value: const _CodecOption(ScreenCodec.av1),
+                  checked: codec == ScreenCodec.av1,
+                  child: Text(l10n.codecAv1),
+                ),
+                CheckedPopupMenuItem(
+                  value: const _CodecOption(ScreenCodec.h264),
+                  checked: codec == ScreenCodec.h264,
+                  child: Text(l10n.codecH264),
                 ),
               ],
             ),

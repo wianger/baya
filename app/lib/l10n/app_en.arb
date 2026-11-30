@@ -1011,5 +1011,11 @@
   "hideToolbar": "Hide toolbar",
   "showToolbar": "Show toolbar",
   "wrapLines": "Wrap lines",
-  "unwrapLines": "Scroll sideways"
+  "unwrapLines": "Scroll sideways",
+  "qualityNative": "Native 1:1 (match phone)",
+  "streamStats": "Performance stats",
+  "codecAuto": "Codec: Auto",
+  "codecHevc": "Codec: HEVC",
+  "codecAv1": "Codec: AV1",
+  "codecH264": "Codec: H.264"
 }

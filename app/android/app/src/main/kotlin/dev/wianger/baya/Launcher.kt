@@ -52,16 +52,11 @@ object Launcher {
 
     private fun sharedText(intent: Intent?): String? {
         if (intent?.action != Intent.ACTION_SEND) return null
-        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()
-        val whole = when {
-            text.isNullOrEmpty() -> subject
-            subject.isNullOrEmpty() || text.contains(subject) -> text
-            else -> "$subject\n\n$text"
-        }
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
         // Handled: a configuration change must not share it again.
         intent.action = Intent.ACTION_MAIN
-        return whole?.takeIf { it.isNotEmpty() }?.take(MAX_SHARED)
+        return NativeHelpers.combineSharedText(text, subject)
     }
 
     /** The launcher icon's long-press menu: the sessions used last. */
@@ -77,9 +72,7 @@ object Launcher {
                 .setAction(Intent.ACTION_VIEW)
                 .putExtra(Agents.EXTRA_HOST, host)
                 .putExtra(Agents.EXTRA_SESSION, id)
-            // Keep the full session id (UUIDv7) ahead of a short host prefix so
-            // simultaneous sessions on the same host never collide after 64 chars.
-            ShortcutInfo.Builder(activity, "session:$id:${host.take(16)}".take(64))
+            ShortcutInfo.Builder(activity, NativeHelpers.shortcutId(id, host))
                 .setShortLabel(title.take(24))
                 .setLongLabel((session["subtitle"] as? String)?.let { "$title · $it" }?.take(48) ?: title.take(48))
                 .setIcon(icon)

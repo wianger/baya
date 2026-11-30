@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:app/data/screen/remote_screen.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -160,6 +161,58 @@ void main() {
       expect(streamFor(ScreenQuality.best, 60).fps, 60);
       expect(streamFor(ScreenQuality.best, 120).fps, 120);
       expect(streamFor(ScreenQuality.saver, 120).height, 720);
+    },
+  );
+
+  test(
+    'native quality aligns phone display pixels to multiples of 8 in landscape',
+    () {
+      // Portrait 1084x2412 -> landscape 2416x1088 (nearest multiples of 8).
+      final native = streamFor(
+        ScreenQuality.native,
+        120,
+        displaySize: const Size(1084, 2412),
+      );
+      expect(native.width, 2416);
+      expect(native.height, 1088);
+      expect(native.width % 8, 0);
+      expect(native.height % 8, 0);
+      expect(native.fps, 120);
+
+      // Missing displaySize falls back to 1440p.
+      final fallback = streamFor(ScreenQuality.native, 60);
+      expect([fallback.width, fallback.height, fallback.fps], [2560, 1440, 60]);
+    },
+  );
+
+  test(
+    'forwards codec selection and toggles perfOverlay live without restart',
+    () async {
+      final screen = await session();
+      bridge.paired = true;
+      await screen.start(
+        quality: ScreenQuality.balanced,
+        codec: ScreenCodec.av1,
+        perfOverlay: true,
+      );
+      final start = bridge.sent('start').single;
+      expect(start['codec'], 'av1');
+      expect(start['perfOverlay'], true);
+
+      bridge.feed.add({'event': 'started'});
+      bridge.feed.add({'event': 'stats', 'text': '120 fps · 4.2 ms decode'});
+      await settle();
+      expect(screen.stats, '120 fps · 4.2 ms decode');
+
+      screen.setPerfOverlay(false);
+      await settle();
+      expect(screen.stats, isNull);
+      expect(bridge.sent('perfOverlay').single, {'enabled': false});
+
+      screen.setPerfOverlay(true);
+      await settle();
+      expect(bridge.sent('perfOverlay').last, {'enabled': true});
+      screen.dispose();
     },
   );
 }

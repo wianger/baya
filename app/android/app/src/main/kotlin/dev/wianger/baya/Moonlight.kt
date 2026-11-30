@@ -60,6 +60,7 @@ object Moonlight {
     private var connection: NvConnection? = null
     private var producer: TextureRegistry.SurfaceProducer? = null
     private var decoder: MediaCodecDecoderRenderer? = null
+    private var activePrefs: PreferenceConfiguration? = null
 
     fun attach(activity: Activity, engine: FlutterEngine) {
         this.activity = activity
@@ -208,6 +209,10 @@ object Moonlight {
                 connection?.sendUtf8Text(call.argument<String>("text") ?: "")
                 result.success(null)
             }
+            "perfOverlay" -> {
+                activePrefs?.enablePerfOverlay = call.argument<Boolean>("enabled") == true
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
@@ -229,13 +234,10 @@ object Moonlight {
             height = call.argument<Int>("height") ?: 1080
             fps = call.argument<Int>("fps") ?: 60
             bitrate = call.argument<Int>("bitrate") ?: 20000
-            videoFormat = when (call.argument<String>("codec")) {
-                "h264" -> PreferenceConfiguration.FormatOption.FORCE_H264
-                "hevc" -> PreferenceConfiguration.FormatOption.FORCE_HEVC
-                "av1" -> PreferenceConfiguration.FormatOption.FORCE_AV1
-                else -> PreferenceConfiguration.FormatOption.AUTO
-            }
+            videoFormat = NativeHelpers.parseCodec(call.argument<String>("codec"))
+            enablePerfOverlay = call.argument<Boolean>("perfOverlay") == true
         }
+        activePrefs = prefs
         // Moonlight picks decoder workarounds by GPU (Adreno, PowerVR...).
         MediaCodecHelper.initialize(appContext, glRenderer())
         val texture = textureRegistry.createSurfaceProducer()
@@ -267,9 +269,11 @@ object Moonlight {
                 val app = apps.firstOrNull { it.appName.equals("Desktop", ignoreCase = true) }
                     ?: apps.firstOrNull()
                     ?: NvApp("Desktop")
-                var formats = MoonBridge.VIDEO_FORMAT_H264
-                if (decoder.isHevcSupported) formats = formats or MoonBridge.VIDEO_FORMAT_H265
-                if (decoder.isAv1Supported) formats = formats or MoonBridge.VIDEO_FORMAT_AV1_MAIN8
+                val formats = NativeHelpers.supportedVideoFormats(
+                    prefs.videoFormat,
+                    decoder.isHevcSupported,
+                    decoder.isAv1Supported,
+                )
                 val config = StreamConfiguration.Builder()
                     .setResolution(prefs.width, prefs.height)
                     .setLaunchRefreshRate(prefs.fps)
@@ -320,6 +324,7 @@ object Moonlight {
         connection?.stop()
         connection = null
         decoder = null
+        activePrefs = null
         producer?.release()
         producer = null
     }

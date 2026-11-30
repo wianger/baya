@@ -13,7 +13,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// How the picture trades sharpness and smoothness for data.
-enum ScreenQuality { best, balanced, saver }
+enum ScreenQuality { native, best, balanced, saver }
+
+/// Video codec preference forwarded to Moonlight's MediaCodec decoder.
+enum ScreenCodec {
+  auto('auto'),
+  hevc('hevc'),
+  av1('av1'),
+  h264('h264');
+
+  const ScreenCodec(this.wireName);
+  final String wireName;
+}
 
 enum ScreenState { connecting, live, ended }
 
@@ -38,14 +49,42 @@ class ChannelMoonlight implements MoonlightBridge {
   Stream<Map<Object?, Object?>> get events => _stream;
 }
 
+int _align8(double value, int minVal, int maxVal) {
+  final rounded = (value / 8).round() * 8;
+  return rounded.clamp(minVal, maxVal);
+}
+
 /// The stream's size, rate and bitrate (kbit/s) for [quality] on a phone
-/// whose screen refreshes at [refresh] Hz.
+/// whose screen refreshes at [refresh] Hz. When [quality] is
+/// [ScreenQuality.native] and [displaySize] is supplied, aligns the phone's
+/// physical landscape dimensions to multiples of 8 for 1:1 text sharpness.
 ({int width, int height, int fps, int bitrate}) streamFor(
   ScreenQuality quality,
-  double refresh,
-) {
+  double refresh, {
+  Size? displaySize,
+}) {
   final fast = refresh >= 100 ? 120 : 60;
   return switch (quality) {
+    ScreenQuality.native => () {
+      if (displaySize == null || displaySize.isEmpty) {
+        return (
+          width: 2560,
+          height: 1440,
+          fps: fast,
+          bitrate: fast == 120 ? 80000 : 50000,
+        );
+      }
+      final longSide = max(displaySize.width, displaySize.height);
+      final shortSide = min(displaySize.width, displaySize.height);
+      final w = _align8(longSide, 640, 3840);
+      final h = _align8(shortSide, 360, 2160);
+      return (
+        width: w,
+        height: h,
+        fps: fast,
+        bitrate: fast == 120 ? 80000 : 50000,
+      );
+    }(),
     // As sharp and smooth as the phone shows: 1440p at its refresh rate.
     ScreenQuality.best => (
       width: 2560,
@@ -146,6 +185,9 @@ class RemoteScreenSession extends ChangeNotifier {
   Future<void> start({
     ScreenQuality quality = ScreenQuality.best,
     double refresh = 60,
+    Size? displaySize,
+    ScreenCodec codec = ScreenCodec.auto,
+    bool perfOverlay = false,
   }) async {
     _events = _bridge.events.listen(_event);
     try {
@@ -178,7 +220,7 @@ class RemoteScreenSession extends ChangeNotifier {
       if (_disposed) return;
       if (!paired) cert = await _pair(address);
       if (_disposed) return;
-      final stream = streamFor(quality, refresh);
+      final stream = streamFor(quality, refresh, displaySize: displaySize);
       _set(stage: 'stream');
       final started = await _bridge.invoke('start', {
         'address': address,
@@ -187,6 +229,8 @@ class RemoteScreenSession extends ChangeNotifier {
         'height': stream.height,
         'fps': stream.fps,
         'bitrate': stream.bitrate,
+        'codec': codec.wireName,
+        'perfOverlay': perfOverlay,
       });
       if (_disposed) {
         unawaited(_bridge.invoke('stop').then((_) {}, onError: (_) {}));
@@ -346,6 +390,21 @@ class RemoteScreenSession extends ChangeNotifier {
         'down': down,
         'modifiers': modifiers,
       });
+
+  /// Toggles Moonlight's live performance telemetry without restarting the
+  /// active stream.
+  void setPerfOverlay(bool enabled) {
+    if (!enabled && stats != null) {
+      stats = null;
+      _notify();
+    }
+    if (state == ScreenState.ended || _disposed) return;
+    unawaited(
+      _bridge
+          .invoke('perfOverlay', {'enabled': enabled})
+          .catchError((_) => null),
+    );
+  }
 
   Future<void> stop() async {
     _end('stopped');
