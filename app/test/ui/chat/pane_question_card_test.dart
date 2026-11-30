@@ -21,6 +21,37 @@ void main() {
       ('3', 'No'),
     ]);
     expect(hasYesNoPrompt(lines), isFalse);
+
+    final parsed = parsePanePrompt(screen, blockedKind: 'permission');
+    expect(parsed.isApproval, isTrue);
+    expect(parsed.kindLabel, 'command');
+    expect(parsed.detail, 'rm -rf build');
+    expect(parsed.actions.map((a) => (a.label, a.tone, a.text)), [
+      ('Yes', PaneActionTone.primary, '1'),
+      ("Yes, and don't ask again", PaneActionTone.secondary, '2'),
+      ('No', PaneActionTone.danger, '3'),
+    ]);
+  });
+
+  test('parses unnumbered cursor-selected TUI approval menus into arrow-key actions', () {
+    const screen = '''
+Approval needed
+  pnpm db:migrate
+
+❯ Allow once
+  Allow session
+  Decline
+Use ↑↓ to navigate · Enter to select
+''';
+    final parsed = parsePanePrompt(screen, blockedKind: 'permission');
+    expect(parsed.isApproval, isTrue);
+    expect(parsed.kindLabel, 'command');
+    expect(parsed.detail, 'pnpm db:migrate');
+    expect(parsed.actions.map((a) => (a.label, a.tone, a.keys.join(','))), [
+      ('Allow once', PaneActionTone.primary, 'enter'),
+      ('Allow session', PaneActionTone.secondary, 'down,enter'),
+      ('Decline', PaneActionTone.danger, 'down,down,enter'),
+    ]);
   });
 
   test('detects y/N prompts and strips OSC ST sequences', () {

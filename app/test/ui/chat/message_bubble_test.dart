@@ -143,6 +143,45 @@ void main() {
     expect(find.text('queued…'), findsNothing);
   });
 
+  testWidgets(
+    'UserBubble displays multiple uploaded images side-by-side above text',
+    (tester) async {
+      const png =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              child: UserBubble(
+                UserMsg(
+                  id: 'u-img',
+                  text: 'check these two screenshots',
+                  images: [
+                    MessageImage(data: png, mime: 'image/png'),
+                    MessageImage(data: png, mime: 'image/png'),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final tile0 = find.byKey(const ValueKey('user-image-thumb-0'));
+      final tile1 = find.byKey(const ValueKey('user-image-thumb-1'));
+      expect(tile0, findsOneWidget);
+      expect(tile1, findsOneWidget);
+      expect(find.text('check these two screenshots'), findsOneWidget);
+      // Side-by-side on the same row.
+      expect(tester.getTopLeft(tile0).dy, tester.getTopLeft(tile1).dy);
+      expect(
+        tester.getTopLeft(tile1).dx,
+        greaterThan(tester.getTopLeft(tile0).dx),
+      );
+    },
+  );
+
   testWidgets('notices and plans render', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(

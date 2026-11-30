@@ -167,52 +167,31 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
       child: BayaSurface(
         key: const Key('agent-question'),
         role: BayaSurfaceRole.floating,
-        radius: 26,
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        radius: 24,
+        padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Pinned header: icon, title, queue/timer badges, and defer-to-terminal action.
+              // Clean eyebrow row with queue/timer badges and defer-to-terminal action.
               Row(
                 children: [
-                  Container(
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      color: colors.warning.withValues(alpha: .14),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      q.isPermission
-                          ? LucideIcons.shieldQuestionMark
-                          : LucideIcons.messageCircleQuestionMark,
-                      size: 16,
-                      color: colors.warning,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          q.isPermission
-                              ? l10n.agentAsksPermission(
-                                  widget.agentName,
-                                  q.tool,
-                                )
-                              : l10n.agentAsksQuestion(widget.agentName),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: context.typo.sansBody.copyWith(
-                            fontSize: BayaType.subhead,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
+                    child: Text(
+                      (q.isPermission
+                              ? l10n.waitingForApproval
+                              : l10n.agentAsksQuestion(widget.agentName))
+                          .toUpperCase(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.9,
+                        color: colors.muted2,
+                      ),
                     ),
                   ),
                   if (q.pendingCount > 1)
@@ -239,15 +218,33 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
                       tooltip: l10n.answerInTerminal,
                       onPressed: _sending ? null : _deferToTerminal,
                       visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      padding: EdgeInsets.zero,
                       icon: Icon(
                         LucideIcons.squareTerminal,
-                        size: 18,
+                        size: 16,
                         color: colors.muted2,
                       ),
                     ),
                 ],
               ),
-              const SizedBox(height: 10),
+              if (q.isPermission)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    _permissionKindLabel(q.tool),
+                    style: context.typo.sansBody.copyWith(
+                      fontSize: BayaType.title,
+                      fontWeight: FontWeight.w700,
+                      color: colors.text,
+                      height: 1.25,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 8),
               // Scrollable body (details / diff / code / question options).
               Flexible(
                 child: SingleChildScrollView(
@@ -493,6 +490,19 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
     );
   }
 
+  String _permissionKindLabel(String tool) {
+    final lower = tool.toLowerCase();
+    if (lower == 'bash' ||
+        lower == 'shell' ||
+        lower == 'execute' ||
+        lower == 'run_command') {
+      return 'command';
+    }
+    if (lower == 'edit' || lower == 'multiedit') return 'edit';
+    if (lower == 'write') return 'write';
+    return tool.isEmpty ? 'tool' : tool;
+  }
+
   Widget _permissionFooter(BuildContext context) {
     final colors = context.colors;
     final l10n = context.l10n;
@@ -500,49 +510,73 @@ class _AgentQuestionCardState extends State<AgentQuestionCard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton(
-                key: const Key('question-deny'),
-                onPressed: _sending
-                    ? null
-                    : () => _send({'decision': 'deny'}, 'deny'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colors.error,
-                  side: BorderSide(color: colors.error.withValues(alpha: .45)),
-                ),
-                child: _buttonChild(
-                  l10n.decline,
-                  'deny',
-                  spinnerColor: colors.error,
-                ),
-              ),
+        SizedBox(
+          width: double.infinity,
+          height: 46,
+          child: FilledButton(
+            key: const Key('question-allow'),
+            onPressed: _sending
+                ? null
+                : () => _send({'decision': 'allow'}, 'allow'),
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.accent,
+              foregroundColor: Colors.white,
+              shape: const StadiumBorder(),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              flex: 2,
-              child: FilledButton(
-                key: const Key('question-allow'),
-                onPressed: _sending
-                    ? null
-                    : () => _send({'decision': 'allow'}, 'allow'),
-                child: _buttonChild(l10n.allowOnce, 'allow'),
-              ),
+            child: _buttonChild(
+              l10n.allowOnce,
+              'allow',
+              spinnerColor: Colors.white,
             ),
-          ],
+          ),
         ),
         if (widget.question.always)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: OutlinedButton(
-              key: const Key('question-always'),
-              onPressed: _sending
-                  ? null
-                  : () => _send({'decision': 'always'}, 'always'),
-              child: _buttonChild(l10n.allowAlways, 'always'),
+            child: SizedBox(
+              width: double.infinity,
+              height: 42,
+              child: TextButton(
+                key: const Key('question-always'),
+                onPressed: _sending
+                    ? null
+                    : () => _send({'decision': 'always'}, 'always'),
+                style: TextButton.styleFrom(
+                  foregroundColor: colors.text,
+                  shape: const StadiumBorder(),
+                ),
+                child: _buttonChild(
+                  l10n.allowAlways,
+                  'always',
+                  spinnerColor: colors.text,
+                ),
+              ),
             ),
           ),
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: SizedBox(
+            width: double.infinity,
+            height: 46,
+            child: FilledButton(
+              key: const Key('question-deny'),
+              onPressed: _sending
+                  ? null
+                  : () => _send({'decision': 'deny'}, 'deny'),
+              style: FilledButton.styleFrom(
+                backgroundColor: colors.error.withValues(alpha: 0.16),
+                foregroundColor: colors.error,
+                elevation: 0,
+                shape: const StadiumBorder(),
+              ),
+              child: _buttonChild(
+                l10n.decline,
+                'deny',
+                spinnerColor: colors.error,
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }

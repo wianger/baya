@@ -1,6 +1,7 @@
 /// When an agent in a herdr pane stops for an answer (a permission, a
-/// choice), its question is shown above the composer as its TUI asks it,
-/// with the keys that answer it: no trip to the terminal for a yes.
+/// choice), its TUI prompt is parsed into a clean native approval/question
+/// card with one-tap full-width actions. Users can optionally reveal the raw
+/// terminal preview or jump to the full terminal if needed.
 library;
 
 import 'dart:async';
@@ -27,11 +28,24 @@ final _frame = RegExp(
 );
 final _rule = RegExp(r'^[\s─━═╌╍┄┅\-_╭╮╰╯┌┐└┘│┃║]*$');
 
-/// A choice as TUIs list them: `❯ 1. Yes`, `2) No`.
+/// A numbered choice as TUIs list them: `❯ 1. Yes`, `2) No`.
 final _choice = RegExp(r'^(?:[❯›>▶●○◯◉*]\s*)?(\d)[.)]\s+(.+)$');
+
+/// A cursor-selected unnumbered TUI menu item: `❯ Allow once`, `▶ Yes`.
+final _selectedMarker = RegExp(r'^([❯›▶●◉])\s+(.+)$');
+
+/// An unselected bullet TUI menu item: `○ No`, `◯ Decline`.
+final _unselectedBullet = RegExp(r'^[○◯]\s+(.+)$');
 
 /// A yes/no confirmation prompt like `[y/N]`, `(Y/n)`, `[y/n/a]`.
 final _yesNo = RegExp(r'[\[(]\s*[yY]\s*/\s*[nN](?:\s*/\s*[aA])?\s*[\])]');
+final _yesNoAlways = RegExp(r'[\[(]\s*[yY]\s*/\s*[nN]\s*/\s*[aA]\s*[\])]');
+
+/// Footer navigation hints commonly printed below TUI menus.
+final _tuiHint = RegExp(
+  r'^(?:use\s+[↑↓←→/]|press\s+|esc\s+to|enter\s+to|tab\s+to|↑/↓|↑↓|←/→|\(esc|type\s+to\s+filter|ctrl\+|shift\+)',
+  caseSensitive: false,
+);
 
 /// Display cell width for a line (CJK / emoji take 2 columns).
 int _displayCells(String line) {
@@ -59,7 +73,7 @@ List<String> questionLines(String screen) {
         in screen.replaceAll(_ansi, '').replaceAll('\r', '').split('\n'))
       if (!_rule.hasMatch(raw)) raw.replaceAll(_frame, '').trimRight(),
   ].where((line) => line.trim().isNotEmpty).toList();
-  return lines.skip(lines.length > 12 ? lines.length - 12 : 0).toList();
+  return lines.skip(lines.length > 16 ? lines.length - 16 : 0).toList();
 }
 
 /// The numbered choices among [lines], as `(digit, label)`.
@@ -74,6 +88,269 @@ List<(String, String)> questionChoices(List<String> lines) => [
 @visibleForTesting
 bool hasYesNoPrompt(List<String> lines) =>
     lines.reversed.take(4).any(_yesNo.hasMatch);
+
+enum PaneActionTone { primary, secondary, danger, neutral }
+
+class PaneChoiceAction {
+  const PaneChoiceAction({
+    required this.id,
+    required this.label,
+    required this.tone,
+    this.text,
+    this.keys = const [],
+  });
+
+  final String id;
+  final String label;
+  final PaneActionTone tone;
+  final String? text;
+  final List<String> keys;
+}
+
+class ParsedPanePrompt {
+  const ParsedPanePrompt({
+    required this.isApproval,
+    required this.kindLabel,
+    required this.detail,
+    required this.actions,
+  });
+
+  final bool isApproval;
+  final String kindLabel;
+  final String detail;
+  final List<PaneChoiceAction> actions;
+
+  bool get hasStructured =>
+      actions.isNotEmpty || detail.isNotEmpty || kindLabel.isNotEmpty;
+}
+
+final _dangerLabel = RegExp(
+  r'\b(no|deny|decline|reject|cancel|abort|block|skip|stop)\b|拒绝|取消|不同意|否',
+  caseSensitive: false,
+);
+final _secondaryLabel = RegExp(
+  r"\b(session|always|don't ask|forever|remember|workspace|all\s+future|this\s+project|auto)\b|本会话|始终|不再询问|总是",
+  caseSensitive: false,
+);
+final _primaryLabel = RegExp(
+  r'\b(yes|allow|approve|run|confirm|accept|proceed|continue|ok|once)\b|允许|同意|确认|执行|继续',
+  caseSensitive: false,
+);
+
+PaneActionTone _classifyTone(String label, {required bool hasPrimary}) {
+  if (_dangerLabel.hasMatch(label)) return PaneActionTone.danger;
+  if (_secondaryLabel.hasMatch(label)) return PaneActionTone.secondary;
+  if (!hasPrimary && _primaryLabel.hasMatch(label)) {
+    return PaneActionTone.primary;
+  }
+  return PaneActionTone.neutral;
+}
+
+String _inferKind(
+  String heading,
+  String detail, {
+  String? blockedKind,
+  String? blockedMessage,
+}) {
+  final probe = '$heading $detail ${blockedMessage ?? ''}'.toLowerCase();
+  if (RegExp(r'\b(command|bash|shell|exec|run\s+cmd|terminal)\b')
+          .hasMatch(probe) ||
+      RegExp(
+        r'^\s*(npm|pnpm|yarn|bun|git|cargo|flutter|dart|python|node|sh|bash|rm|mv|cp|mkdir|curl|docker|kubectl|make)\b',
+      ).hasMatch(detail.trim())) {
+    return 'command';
+  }
+  if (RegExp(r'\b(edit|patch|modify|replace|diff)\b').hasMatch(probe)) {
+    return 'edit';
+  }
+  if (RegExp(r'\b(write|create\s+file|overwrite|save)\b').hasMatch(probe)) {
+    return 'write';
+  }
+  if (RegExp(r'\b(mcp|tool|fetch|web|read)\b').hasMatch(probe)) {
+    return 'tool';
+  }
+  if (heading.isNotEmpty) return heading;
+  if (blockedMessage != null && blockedMessage.trim().isNotEmpty) {
+    return blockedMessage.trim();
+  }
+  if (blockedKind == 'permission') return 'command';
+  return '';
+}
+
+/// Parses a raw herdr pane TUI screen into a structured native prompt card
+/// (category title, command/detail text, and one-tap actions).
+@visibleForTesting
+ParsedPanePrompt parsePanePrompt(
+  String screen, {
+  String? blockedKind,
+  String? blockedMessage,
+}) {
+  final lines = questionLines(screen);
+  final numbered = questionChoices(lines);
+  final actions = <PaneChoiceAction>[];
+  final choiceLineIndexes = <int>{};
+
+  if (numbered.isNotEmpty) {
+    var hasPrimary = false;
+    for (var i = 0; i < lines.length; i++) {
+      final m = _choice.firstMatch(lines[i].trim());
+      if (m == null) continue;
+      choiceLineIndexes.add(i);
+      final digit = m.group(1)!;
+      final label = m.group(2)!.trim();
+      final tone = _classifyTone(label, hasPrimary: hasPrimary);
+      if (tone == PaneActionTone.primary) hasPrimary = true;
+      actions.add(
+        PaneChoiceAction(id: digit, label: label, tone: tone, text: digit),
+      );
+    }
+  } else if (hasYesNoPrompt(lines)) {
+    final hasAlways = lines.reversed.take(4).any(_yesNoAlways.hasMatch);
+    actions.add(
+      const PaneChoiceAction(
+        id: 'y',
+        label: 'Allow once',
+        tone: PaneActionTone.primary,
+        text: 'y\n',
+      ),
+    );
+    if (hasAlways) {
+      actions.add(
+        const PaneChoiceAction(
+          id: 'a',
+          label: 'Allow session',
+          tone: PaneActionTone.secondary,
+          text: 'a\n',
+        ),
+      );
+    }
+    actions.add(
+      const PaneChoiceAction(
+        id: 'n',
+        label: 'Decline',
+        tone: PaneActionTone.danger,
+        text: 'n\n',
+      ),
+    );
+  } else {
+    // Detect unnumbered cursor-selected TUI menus (e.g. `❯ Allow once` /
+    // `  Allow for session` / `  Decline`).
+    final selectedIdx = lines.lastIndexWhere(
+      (l) => _selectedMarker.hasMatch(l.trim()),
+    );
+    if (selectedIdx >= 0) {
+      final menuEntries = <(int, String)>[];
+      // Scan upward from selectedIdx for adjacent short options.
+      for (var i = selectedIdx - 1; i >= math.max(0, selectedIdx - 5); i--) {
+        final t = lines[i].trim();
+        if (_tuiHint.hasMatch(t) ||
+            t.length > 64 ||
+            t.endsWith('?') ||
+            t.endsWith(':')) {
+          break;
+        }
+        final bullet = _unselectedBullet.firstMatch(t);
+        if (bullet != null) {
+          menuEntries.insert(0, (i, bullet.group(1)!.trim()));
+        } else if (_primaryLabel.hasMatch(t) ||
+            _secondaryLabel.hasMatch(t) ||
+            _dangerLabel.hasMatch(t)) {
+          menuEntries.insert(0, (i, t));
+        } else {
+          break;
+        }
+      }
+      final selMatch = _selectedMarker.firstMatch(lines[selectedIdx].trim())!;
+      final selMenuPos = menuEntries.length;
+      menuEntries.add((selectedIdx, selMatch.group(2)!.trim()));
+      // Scan downward from selectedIdx for sibling options.
+      for (
+        var i = selectedIdx + 1;
+        i < math.min(lines.length, selectedIdx + 6);
+        i++
+      ) {
+        final t = lines[i].trim();
+        if (_tuiHint.hasMatch(t) || t.length > 64) break;
+        final bullet = _unselectedBullet.firstMatch(t);
+        if (bullet != null) {
+          menuEntries.add((i, bullet.group(1)!.trim()));
+        } else if (t.isNotEmpty) {
+          menuEntries.add((i, t));
+        }
+      }
+      if (menuEntries.length >= 2) {
+        var hasPrimary = false;
+        for (var idx = 0; idx < menuEntries.length; idx++) {
+          final (lineIdx, label) = menuEntries[idx];
+          choiceLineIndexes.add(lineIdx);
+          final delta = idx - selMenuPos;
+          final keys = <String>[
+            if (delta > 0) ...List.filled(delta, 'down'),
+            if (delta < 0) ...List.filled(-delta, 'up'),
+            'enter',
+          ];
+          final tone = _classifyTone(label, hasPrimary: hasPrimary);
+          if (tone == PaneActionTone.primary) hasPrimary = true;
+          actions.add(
+            PaneChoiceAction(
+              id: 'opt-$idx',
+              label: label,
+              tone: tone,
+              keys: keys,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  // Remaining non-choice, non-hint lines form the prompt heading & detail.
+  final bodyLines = <String>[];
+  for (var i = 0; i < lines.length; i++) {
+    if (choiceLineIndexes.contains(i)) continue;
+    final trimmed = lines[i].trim();
+    if (trimmed.isEmpty || _tuiHint.hasMatch(trimmed)) continue;
+    bodyLines.add(trimmed);
+  }
+
+  var heading = '';
+  var detail = '';
+  if (bodyLines.length == 1) {
+    detail = bodyLines.first;
+  } else if (bodyLines.length >= 2) {
+    heading = bodyLines.first;
+    detail = bodyLines.skip(1).join('\n');
+  } else if (blockedMessage != null && blockedMessage.trim().isNotEmpty) {
+    detail = blockedMessage.trim();
+  }
+
+  final isApproval =
+      blockedKind == 'permission' ||
+      actions.any(
+        (a) =>
+            a.tone == PaneActionTone.primary || a.tone == PaneActionTone.danger,
+      ) ||
+      RegExp(
+        r'\b(approve|approval|allow|permission|run\s+this\s+command|overwrite)\b',
+        caseSensitive: false,
+      ).hasMatch('$heading $detail ${blockedMessage ?? ''}');
+
+  final kindLabel = _inferKind(
+    heading,
+    detail,
+    blockedKind: blockedKind,
+    blockedMessage: blockedMessage,
+  );
+  // Avoid duplicating identical heading and detail lines.
+  final cleanDetail = detail == kindLabel ? '' : detail;
+
+  return ParsedPanePrompt(
+    isApproval: isApproval,
+    kindLabel: kindLabel,
+    detail: cleanDetail,
+    actions: actions,
+  );
+}
 
 class PaneQuestionCard extends StatefulWidget {
   const PaneQuestionCard({
@@ -95,21 +372,21 @@ class PaneQuestionCard extends StatefulWidget {
   State<PaneQuestionCard> createState() => _PaneQuestionCardState();
 }
 
-/// Rows of the bottom of the screen the card draws: where a TUI asks.
+/// Rows of the bottom of the screen the card draws when raw terminal view is shown.
 const _shownRows = 16;
 
 class _PaneQuestionCardState extends State<PaneQuestionCard> {
-  List<String> _lines = const [];
   String _screen = '';
   bool _busy = false;
   bool _loaded = false;
+  String? _sendingId;
   String? _error;
   Timer? _poll;
   final _replyController = TextEditingController();
   bool _showReply = false;
+  bool _showRawTerminal = false;
 
-  /// The bottom of the pane's screen, drawn as the TUI draws it: colours,
-  /// frames and marks, whatever the question looks like.
+  /// Optional raw terminal preview, only shown when toggled on or unparseable.
   final _view = GhosttyController(onOutput: (_) {});
 
   @override
@@ -130,7 +407,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
     super.dispose();
   }
 
-  /// The bottom of the pane's screen: where a TUI asks.
+  /// Reads the bottom of the pane's screen to parse the agent's active prompt.
   Future<void> _read() async {
     if (_busy || !widget.host.isOnline) return;
     _busy = true;
@@ -158,7 +435,9 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
             utf8.encode('\x1b[H\x1b[2J${bottom.join('\r\n')}'),
           ),
         );
-      setState(() => _lines = questionLines(text));
+      setState(() {
+        _sendingId = null;
+      });
     } catch (_) {
       // Shown again on the next read.
     } finally {
@@ -166,9 +445,16 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
     }
   }
 
-  Future<void> _answer({String? text, List<String> keys = const []}) async {
+  Future<void> _answer({
+    String? text,
+    List<String> keys = const [],
+    String? actionId,
+  }) async {
     unawaited(HapticFeedback.selectionClick());
-    if (_error != null) setState(() => _error = null);
+    setState(() {
+      _sendingId = actionId;
+      _error = null;
+    });
     try {
       await widget.host.call('_baya/pane_input', {
         'sessionId': widget.sessionId,
@@ -177,7 +463,12 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
       });
       unawaited(Future<void>.delayed(const Duration(milliseconds: 250), _read));
     } catch (error) {
-      if (mounted) setState(() => _error = '$error');
+      if (mounted) {
+        setState(() {
+          _sendingId = null;
+          _error = '$error';
+        });
+      }
     }
   }
 
@@ -185,130 +476,255 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
     final text = _replyController.text.trim();
     if (text.isEmpty) return;
     _replyController.clear();
-    await _answer(text: '$text\n');
+    await _answer(text: '$text\n', actionId: 'reply');
+  }
+
+  Widget _buildActionButton(
+    BuildContext context,
+    PaneChoiceAction action, {
+    required Key key,
+  }) {
+    final colors = context.colors;
+    final typo = context.typo;
+    final isBusy = _sendingId != null;
+    final isThisSending = _sendingId == action.id;
+    final onTap = isBusy
+        ? null
+        : () => _answer(
+            text: action.text,
+            keys: action.keys,
+            actionId: action.id,
+          );
+
+    Widget labelChild(Color textColor) {
+      if (!isThisSending) {
+        return Text(
+          action.label,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: typo.sansBody.copyWith(
+            fontSize: BayaType.subhead,
+            fontWeight: FontWeight.w600,
+            color: textColor,
+          ),
+        );
+      }
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          SizedBox.square(
+            dimension: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.8,
+              color: textColor,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              action.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: typo.sansBody.copyWith(
+                fontSize: BayaType.subhead,
+                fontWeight: FontWeight.w600,
+                color: textColor,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    switch (action.tone) {
+      case PaneActionTone.primary:
+        return SizedBox(
+          width: double.infinity,
+          height: 46,
+          child: FilledButton(
+            key: key,
+            onPressed: onTap,
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.accent,
+              foregroundColor: Colors.white,
+              shape: const StadiumBorder(),
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+            ),
+            child: labelChild(Colors.white),
+          ),
+        );
+      case PaneActionTone.secondary:
+        return SizedBox(
+          width: double.infinity,
+          height: 42,
+          child: TextButton(
+            key: key,
+            onPressed: onTap,
+            style: TextButton.styleFrom(
+              foregroundColor: colors.text,
+              shape: const StadiumBorder(),
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+            ),
+            child: labelChild(colors.text),
+          ),
+        );
+      case PaneActionTone.danger:
+        return SizedBox(
+          width: double.infinity,
+          height: 46,
+          child: FilledButton(
+            key: key,
+            onPressed: onTap,
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.error.withValues(alpha: 0.16),
+              foregroundColor: colors.error,
+              elevation: 0,
+              shape: const StadiumBorder(),
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+            ),
+            child: labelChild(colors.error),
+          ),
+        );
+      case PaneActionTone.neutral:
+        return SizedBox(
+          width: double.infinity,
+          height: 44,
+          child: OutlinedButton(
+            key: key,
+            onPressed: onTap,
+            style: OutlinedButton.styleFrom(
+              foregroundColor: colors.text,
+              side: BorderSide(color: colors.border),
+              shape: const StadiumBorder(),
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+            ),
+            child: labelChild(colors.text),
+          ),
+        );
+    }
+  }
+
+  Widget _keyChip(
+    BuildContext context,
+    String label,
+    VoidCallback onTap, {
+    Key? key,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: OutlinedButton(
+        key: key,
+        onPressed: onTap,
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(42, 34),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          shape: const StadiumBorder(),
+        ),
+        child: Text(label),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final typo = context.typo;
     final l10n = context.l10n;
-    final choices = questionChoices(_lines);
-    final yesNo = choices.isEmpty && hasYesNoPrompt(_lines);
+    final parsed = parsePanePrompt(
+      _screen,
+      blockedKind: widget.blockedKind,
+      blockedMessage: widget.blockedMessage,
+    );
+    final showTerminal =
+        _showRawTerminal ||
+        (_loaded && !parsed.hasStructured && _screen.isNotEmpty);
     final media = MediaQuery.of(context);
     final maxHeight =
         (media.size.height - media.viewInsets.bottom - media.padding.top - 110)
-            .clamp(200.0, 500.0);
+            .clamp(220.0, 520.0);
 
-    Widget answer(
-      String label,
-      VoidCallback onTap, {
-      Key? key,
-      bool primary = false,
-      bool danger = false,
-    }) => Padding(
-      padding: const EdgeInsets.only(right: 6),
-      child: primary
-          ? FilledButton(
-              key: key,
-              onPressed: onTap,
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(44, 38),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                shape: const StadiumBorder(),
-              ),
-              child: Text(label),
-            )
-          : OutlinedButton(
-              key: key,
-              onPressed: onTap,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: danger ? colors.error : null,
-                side: danger
-                    ? BorderSide(color: colors.error.withValues(alpha: .45))
-                    : null,
-                minimumSize: const Size(44, 38),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                shape: const StadiumBorder(),
-              ),
-              child: Text(label),
-            ),
-    );
+    final eyebrow = parsed.isApproval
+        ? l10n.waitingForApproval.toUpperCase()
+        : l10n.paneWaitingForAnswer.toUpperCase();
 
-    final subtitle = widget.blockedMessage?.trim();
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: BayaSurface(
         key: const Key('pane-question'),
         role: BayaSurfaceRole.floating,
-        radius: 26,
-        padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+        radius: 24,
+        padding: const EdgeInsets.fromLTRB(18, 14, 14, 14),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
+              // Clean eyebrow row with subtle utility toggles.
               Row(
                 children: [
-                  Container(
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      color: colors.warning.withValues(alpha: .14),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      widget.blockedKind == 'permission'
-                          ? LucideIcons.shieldQuestionMark
-                          : LucideIcons.messageCircleQuestionMark,
-                      size: 16,
-                      color: colors.warning,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.blockedKind == 'permission'
-                              ? l10n.waitingForApproval
-                              : l10n.paneWaitingForAnswer,
-                          style: context.typo.sansBody.copyWith(
-                            fontSize: BayaType.subhead,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (subtitle != null && subtitle.isNotEmpty)
-                          Text(
-                            subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: context.typo.sansBody.copyWith(
-                              fontSize: BayaType.caption,
-                              color: colors.muted2,
-                            ),
-                          ),
-                      ],
+                    child: Text(
+                      eyebrow,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: typo.sansBody.copyWith(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.9,
+                        color: colors.muted2,
+                      ),
                     ),
                   ),
+                  if (_screen.isNotEmpty)
+                    IconButton(
+                      key: const Key('pane-toggle-terminal'),
+                      tooltip: l10n.sessionTerminal,
+                      onPressed: () =>
+                          setState(() => _showRawTerminal = !_showRawTerminal),
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        LucideIcons.terminal,
+                        size: 16,
+                        color: _showRawTerminal ? colors.accent : colors.muted2,
+                      ),
+                    ),
                   IconButton(
+                    key: const Key('pane-toggle-reply'),
                     tooltip: l10n.keyboard,
                     onPressed: () => setState(() => _showReply = !_showReply),
                     visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 32,
+                      height: 32,
+                    ),
+                    padding: EdgeInsets.zero,
                     icon: Icon(
                       LucideIcons.keyboard,
-                      size: 18,
-                      color: _showReply ? colors.text : colors.muted2,
+                      size: 16,
+                      color: _showReply ? colors.accent : colors.muted2,
                     ),
                   ),
                   IconButton(
-                    tooltip: l10n.sessionTerminal,
+                    key: const Key('pane-open-terminal'),
+                    tooltip: l10n.answerInTerminal,
                     onPressed: widget.onOpenTerminal,
                     visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 32,
+                      height: 32,
+                    ),
+                    padding: EdgeInsets.zero,
                     icon: Icon(
                       LucideIcons.squareTerminal,
-                      size: 18,
+                      size: 16,
                       color: colors.muted2,
                     ),
                   ),
@@ -322,7 +738,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                     children: [
                       if (!_loaded)
                         Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          padding: const EdgeInsets.symmetric(vertical: 16),
                           child: Center(
                             child: SizedBox.square(
                               dimension: 18,
@@ -333,67 +749,129 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                             ),
                           ),
                         )
-                      else if (_screen.isNotEmpty)
-                        Container(
-                          key: const Key('pane-question-text'),
-                          margin: const EdgeInsets.only(top: 8, bottom: 10),
-                          constraints: const BoxConstraints(maxHeight: 210),
-                          padding: const EdgeInsets.all(8),
-                          clipBehavior: Clip.antiAlias,
-                          decoration: BoxDecoration(
-                            color: colors.bg,
-                            border: Border.all(color: colors.border),
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          // Legible fixed-size terminal viewport with horizontal
-                          // scroll so wide desktop panes stay readable.
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: SingleChildScrollView(
-                              reverse: true,
-                              child: GhosttyView(
-                                controller: _view,
-                                fontSize: 11.5,
-                                fixed: true,
-                                onResize: (_, _) {},
-                              ),
-                            ),
-                          ),
-                        ),
-                      // Its choices as it numbers them, each a tap.
-                      for (final (digit, label) in choices)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: OutlinedButton(
-                            key: Key('pane-choice-$digit'),
-                            onPressed: () => _answer(text: digit),
-                            style: OutlinedButton.styleFrom(
-                              alignment: Alignment.centerLeft,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                            ),
+                      else ...[
+                        if (parsed.kindLabel.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2, right: 4),
                             child: Text(
-                              '$digit. $label',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
+                              parsed.kindLabel,
+                              key: const Key('pane-prompt-title'),
+                              style: typo.sansBody.copyWith(
+                                fontSize: BayaType.title,
+                                fontWeight: FontWeight.w700,
+                                color: colors.text,
+                                height: 1.25,
+                              ),
                             ),
                           ),
-                        ),
+                        if (parsed.detail.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(
+                              top: 6,
+                              bottom: 12,
+                              right: 4,
+                            ),
+                            child: SelectableText(
+                              parsed.detail,
+                              key: const Key('pane-prompt-detail'),
+                              style: typo.monoSmall.copyWith(
+                                fontSize: 13.5,
+                                color: colors.muted2,
+                                height: 1.45,
+                              ),
+                            ),
+                          )
+                        else
+                          const SizedBox(height: 10),
+                        if (showTerminal)
+                          Container(
+                            key: const Key('pane-question-text'),
+                            margin: const EdgeInsets.only(bottom: 12, right: 4),
+                            constraints: const BoxConstraints(maxHeight: 190),
+                            padding: const EdgeInsets.all(8),
+                            clipBehavior: Clip.antiAlias,
+                            decoration: BoxDecoration(
+                              color: colors.bg,
+                              border: Border.all(color: colors.border),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SingleChildScrollView(
+                                reverse: true,
+                                child: GhosttyView(
+                                  controller: _view,
+                                  fontSize: 11.5,
+                                  fixed: true,
+                                  onResize: (_, _) {},
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (parsed.actions.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                for (final (i, action)
+                                    in parsed.actions.indexed)
+                                  Padding(
+                                    padding: EdgeInsets.only(
+                                      top: i == 0 ? 0 : 8,
+                                    ),
+                                    child: _buildActionButton(
+                                      context,
+                                      action,
+                                      key: Key('pane-choice-${action.id}'),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          )
+                        else if (parsed.isApproval)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _buildActionButton(
+                                  context,
+                                  PaneChoiceAction(
+                                    id: 'allow',
+                                    label: l10n.allowOnce,
+                                    tone: PaneActionTone.primary,
+                                    keys: const ['enter'],
+                                  ),
+                                  key: const Key('pane-choice-allow'),
+                                ),
+                                const SizedBox(height: 8),
+                                _buildActionButton(
+                                  context,
+                                  PaneChoiceAction(
+                                    id: 'decline',
+                                    label: l10n.decline,
+                                    tone: PaneActionTone.danger,
+                                    keys: const ['esc'],
+                                  ),
+                                  key: const Key('pane-choice-decline'),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 ),
               ),
               if (_error case final error?)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.only(top: 8, right: 4),
                   child: Text(
                     error,
-                    style: context.typo.sansBody.copyWith(
+                    style: typo.sansBody.copyWith(
                       fontSize: BayaType.caption,
                       color: colors.error,
                     ),
@@ -401,7 +879,7 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                 ),
               if (_showReply)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.only(top: 10, right: 4),
                   child: Row(
                     children: [
                       Expanded(
@@ -425,41 +903,27 @@ class _PaneQuestionCardState extends State<PaneQuestionCard> {
                     ],
                   ),
                 ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    if (yesNo) ...[
-                      answer(
-                        'y',
-                        () => _answer(text: 'y\n'),
-                        key: const Key('pane-answer-y'),
-                        primary: true,
-                      ),
-                      answer(
-                        'n',
-                        () => _answer(text: 'n\n'),
-                        key: const Key('pane-answer-n'),
-                        danger: true,
-                      ),
-                    ] else if (choices.isEmpty) ...[
-                      answer(
-                        '1',
-                        () => _answer(text: '1'),
-                        key: const Key('pane-answer-1'),
-                      ),
-                      answer('2', () => _answer(text: '2')),
-                      answer('3', () => _answer(text: '3')),
-                    ],
-                    answer('⏎', () => _answer(keys: ['enter'])),
-                    answer('esc', () => _answer(keys: ['esc'])),
-                    answer('↑', () => _answer(keys: ['up'])),
-                    answer('↓', () => _answer(keys: ['down'])),
-                    answer('tab', () => _answer(keys: ['tab'])),
-                    answer('space', () => _answer(keys: ['space'])),
-                  ],
+              if (showTerminal)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _keyChip(context, '⏎', () => _answer(keys: ['enter'])),
+                        _keyChip(context, 'esc', () => _answer(keys: ['esc'])),
+                        _keyChip(context, '↑', () => _answer(keys: ['up'])),
+                        _keyChip(context, '↓', () => _answer(keys: ['down'])),
+                        _keyChip(context, 'tab', () => _answer(keys: ['tab'])),
+                        _keyChip(
+                          context,
+                          'space',
+                          () => _answer(keys: ['space']),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-              ),
             ],
           ),
         ),

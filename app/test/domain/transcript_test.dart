@@ -93,6 +93,63 @@ void main() {
     expect(users.single.status, UserMsgStatus.confirmed);
   });
 
+  test('a queued prompt with images confirmed before echo with file paths is not duplicated', () {
+    const img1 = MessageImage(data: 'AAAA', mime: 'image/jpeg');
+    const img2 = MessageImage(data: 'BBBB', mime: 'image/jpeg');
+    final t = Transcript()
+      ..addPending(
+        const UserMsg(
+          id: 'p1',
+          text: '打开全新session里面却有对话记录',
+          status: UserMsgStatus.pending,
+          images: [img1, img2],
+        ),
+      )
+      ..confirmPending('p1')
+      ..apply(
+        u(
+          chunk(
+            'user_message_chunk',
+            '打开全新session里面却有对话记录\n/home/wiang/.baya/tmp/images/5bd4ab1d.jpg\n/home/wiang/.baya/tmp/images/4fe0ad60.jpg',
+            'agy-4494',
+          ),
+        ),
+      );
+    final users = t.messages.whereType<UserMsg>().toList();
+    expect(users, hasLength(1));
+    expect(users.single.text, '打开全新session里面却有对话记录');
+    expect(users.single.images, [img1, img2]);
+  });
+
+  test(
+    'merged queued prompts confirmed before echo collapse into one user row',
+    () {
+      final t = Transcript()
+        ..addPending(
+          const UserMsg(
+            id: 'q1',
+            text: 'first task',
+            status: UserMsgStatus.pending,
+          ),
+        )
+        ..addPending(
+          const UserMsg(
+            id: 'q2',
+            text: 'second task',
+            status: UserMsgStatus.pending,
+          ),
+        )
+        ..confirmPending('q1')
+        ..confirmPending('q2')
+        ..apply(
+          u(chunk('user_message_chunk', 'first task\nsecond task', 'agy-9')),
+        );
+      final users = t.messages.whereType<UserMsg>().toList();
+      expect(users, hasLength(1));
+      expect(users.single.text, 'first task\nsecond task');
+    },
+  );
+
   test('the computer\'s queue shows what waits and lets go of what left', () {
     final t = Transcript()
       ..setQueue([(id: 'q1', text: 'typed at the computer')]);

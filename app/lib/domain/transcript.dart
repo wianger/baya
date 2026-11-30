@@ -91,7 +91,7 @@ class Transcript {
     final now = DateTime.now();
     for (final sent in _pending.toList()) {
       final waiting = queued.any(
-        (q) => q.id == sent.id || _same(q.text, sent.text),
+        (q) => q.id == sent.id || _matchesPrompt(q.text, sent.text),
       );
       final since = _pendingSince[sent.id];
       final fresh =
@@ -99,10 +99,16 @@ class Transcript {
       if (!waiting && !fresh) confirmPending(sent.id);
     }
     for (final q in queued) {
-      final shown = _pending.any((p) => p.id == q.id || _same(p.text, q.text));
+      final shown = _pending.any(
+        (p) => p.id == q.id || _matchesPrompt(q.text, p.text),
+      );
       if (!shown) {
         _pending.add(
-          UserMsg(id: q.id, text: q.text, status: UserMsgStatus.pending),
+          UserMsg(
+            id: q.id,
+            text: _stripImagePaths(q.text),
+            status: UserMsgStatus.pending,
+          ),
         );
       }
     }
@@ -125,11 +131,27 @@ class Transcript {
     final echoed = _rows.reversed
         .take(40)
         .whereType<UserMsg>()
-        .any((m) => _same(m.text, sent.text) || _contains(m.text, sent.text));
+        .any((m) => _matchesPrompt(m.text, sent.text));
     if (!echoed) {
       _rows.add(sent.copyWith(status: UserMsgStatus.confirmed));
       _confirmedHere.add(sent.id);
     }
+  }
+
+  /// Strips standalone Baya local image paths that the host appends when typing
+  /// image attachments into a TUI so text matching works before/after echo.
+  static final _bayaImagePathLine = RegExp(
+    r'^\s*(?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic))\s*$',
+    caseSensitive: false,
+  );
+
+  static String _stripImagePaths(String value) {
+    final lines = value.split(RegExp(r'\r?\n'));
+    final kept = [
+      for (final line in lines)
+        if (!_bayaImagePathLine.hasMatch(line)) line,
+    ];
+    return kept.join('\n').trim();
   }
 
   /// The same non-empty words, whatever the spacing and line breaks.
@@ -146,6 +168,16 @@ class Transcript {
     final h = haystack.replaceAll(RegExp(r'\s+'), ' ').trim();
     final n = needle.replaceAll(RegExp(r'\s+'), ' ').trim();
     return n.isNotEmpty && h.contains(n);
+  }
+
+  /// True when echoed/queued text [haystack] represents the same prompt as
+  /// [needle] (exact, merged into a combined turn, or differing only by local
+  /// Baya temp/upload image paths).
+  static bool _matchesPrompt(String haystack, String needle) {
+    if (_same(haystack, needle) || _contains(haystack, needle)) return true;
+    final cleanH = _stripImagePaths(haystack);
+    final cleanN = _stripImagePaths(needle);
+    return _same(cleanH, cleanN) || _contains(cleanH, cleanN);
   }
 
   /// Ends a turn: nothing is still being written.
@@ -306,32 +338,84 @@ class Transcript {
       }
     }
     // An agent's own record names no phone id: its echo of a queued
-    // prompt is known by its words.
-    final byText = _pending.any((m) => m.id == messageId)
-        ? null
-        : _pending.where((m) => _same(m.text, text)).firstOrNull;
+    // prompt is known by its words (including merged turns or image paths).
+    final matchedPending = <UserMsg>[
+      for (final m in _pending)
+        if ((messageId != null && m.id == messageId) ||
+            (text.isNotEmpty && _matchesPrompt(text, m.text)) ||
+            (image != null && m.images.contains(image)))
+          m,
+    ];
+    final byText = matchedPending.firstOrNull;
     if (byText == null) {
-      final early = _rows.reversed
-          .take(40)
-          .whereType<UserMsg>()
-          .where((m) => _confirmedHere.contains(m.id) && _same(m.text, text))
-          .firstOrNull;
-      if (early != null) {
-        _confirmedHere.remove(early.id);
+      final windowStart = (_rows.length - 40).clamp(0, _rows.length);
+      final matchedEarlyIdx = <int>[];
+      for (var i = windowStart; i < _rows.length; i++) {
+        final row = _rows[i];
+        if (row is UserMsg &&
+            _confirmedHere.contains(row.id) &&
+            ((text.isNotEmpty && _matchesPrompt(text, row.text)) ||
+                (image != null && row.images.contains(image)))) {
+          matchedEarlyIdx.add(i);
+        }
+      }
+      if (matchedEarlyIdx.isNotEmpty) {
+        final keepIdx = matchedEarlyIdx.first;
+        final kept = _rows[keepIdx] as UserMsg;
+        final mergedImages = <MessageImage>[...kept.images];
+        for (final idx in matchedEarlyIdx.skip(1)) {
+          final extra = _rows[idx] as UserMsg;
+          for (final img in extra.images) {
+            if (!mergedImages.contains(img)) mergedImages.add(img);
+          }
+        }
+        if (image != null && !mergedImages.contains(image)) {
+          mergedImages.add(image);
+        }
+        final nextId = messageId ?? kept.id;
+        final nextText = text.isNotEmpty ? _stripImagePaths(text) : kept.text;
+        _rows[keepIdx] = UserMsg(
+          id: nextId,
+          text: nextText.isNotEmpty ? nextText : kept.text,
+          images: mergedImages,
+        );
+        for (final idx in matchedEarlyIdx.reversed) {
+          final row = _rows[idx] as UserMsg;
+          _confirmedHere.remove(row.id);
+          if (idx != keepIdx) _rows.removeAt(idx);
+        }
         return;
       }
     }
-    final id = byText?.id ?? messageId ?? _nextId('user');
-    final sent = _pending.where((m) => m.id == id).firstOrNull;
-    // Clear both exact id match and any pending prompts merged into this turn.
-    _pending.removeWhere((m) => m.id == id || _contains(text, m.text));
+    final id = messageId ?? byText?.id ?? _nextId('user');
+    final carriedImages = <MessageImage>[];
+    for (final m in matchedPending) {
+      for (final img in m.images) {
+        if (!carriedImages.contains(img)) carriedImages.add(img);
+      }
+    }
+    if (image != null && !carriedImages.contains(image)) {
+      carriedImages.add(image);
+    }
+    // Clear matched pending prompts (id, text, merged text, or image match).
+    final matchedIds = {for (final m in matchedPending) m.id};
+    _pending.removeWhere(
+      (m) =>
+          m.id == id ||
+          matchedIds.contains(m.id) ||
+          (text.isNotEmpty && _matchesPrompt(text, m.text)),
+    );
+    for (final removedId in matchedIds) {
+      _pendingSince.remove(removedId);
+    }
+    _pendingSince.remove(id);
     _rows.add(
       UserMsg(
         id: id,
         text: text,
         // Its photos as sent here, when the echo leaves them out (a pane
         // agent's record names their files) or brings them after the words.
-        images: image != null ? [image] : (sent?.images ?? const []),
+        images: carriedImages,
       ),
     );
   }

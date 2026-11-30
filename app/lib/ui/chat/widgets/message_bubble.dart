@@ -53,24 +53,22 @@ class UserBubble extends StatelessWidget {
                 opacity: isPending ? 0.64 : 1,
                 duration: BayaMotion.fast,
                 curve: BayaMotion.enter,
-                child: images.isNotEmpty
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          for (final (i, image) in images.indexed)
-                            Padding(
-                              padding: EdgeInsets.only(top: i == 0 ? 0 : 6),
-                              // The words go under the last photo.
-                              child: ImageBubble(
-                                image: image,
-                                caption: i == images.length - 1
-                                    ? message.text
-                                    : '',
-                              ),
-                            ),
-                        ],
-                      )
-                    : BayaSurface(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (images.isNotEmpty)
+                      Padding(
+                        padding: EdgeInsets.only(
+                          bottom: message.text.trim().isNotEmpty ? 6 : 0,
+                        ),
+                        child: UserImageThumbStrip(
+                          images: images,
+                          caption: message.text,
+                        ),
+                      ),
+                    if (message.text.trim().isNotEmpty || images.isEmpty)
+                      BayaSurface(
                         role: BayaSurfaceRole.user,
                         // DeepSeek's bubble: round, its last corner tucked.
                         borderRadius: const BorderRadius.only(
@@ -94,6 +92,8 @@ class UserBubble extends StatelessWidget {
                           ),
                         ),
                       ),
+                  ],
+                ),
               ),
               if (!isPending && onEdit != null)
                 _UserActions(text: message.text, onEdit: onEdit!),
