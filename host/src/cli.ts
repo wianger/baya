@@ -42,6 +42,7 @@ import {
 } from "./cli/ui.ts";
 import { BAYA_HOME, defaultAgentId, ensureBayaHome, loadConfig } from "./config.ts";
 import { controlCall, readControlInfo } from "./control/client.ts";
+import { HookHttpServer } from "./control/hook_server.ts";
 import type { HostStatus, SessionStatus } from "./control/protocol.ts";
 import { ControlServer } from "./control/server.ts";
 import { herdr } from "./herdr/core.ts";
@@ -353,21 +354,15 @@ async function hook(args: ParsedArgs): Promise<void> {
 async function runForeground(): Promise<void> {
   if (await hostStatus()) throw new Error("Baya is already running. See `baya status`.");
   const hub = new SessionHub({ panes: true });
-  // Claude Code's questions reach the phone through its hooks.
-  try {
-    if (installClaudeHooks()) {
-      process.stdout.write("[baya] Claude Code hooks installed: its questions reach the phone.\n");
-    }
-  } catch {
-    // Its settings unwritable: its TUI asks, as before.
-  }
   let control: ControlServer | null = null;
+  let hookServer: HookHttpServer | null = null;
   let stopTailnet: (() => void) | null = null;
   let stopping = false;
   const shutdown = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
     stopTailnet?.();
+    await hookServer?.close();
     await control?.close();
     hub.stop();
     herdr.dispose();
@@ -378,6 +373,21 @@ async function runForeground(): Promise<void> {
 
   await hub.start();
   control = new ControlServer(hub, () => void shutdown());
+  // Start the loopback HTTP hook endpoint before installing Claude hooks so
+  // approvals arrive directly over localhost without spawning a child process.
+  hookServer = new HookHttpServer(hub);
+  const hookEndpoint = await hookServer.start();
+  try {
+    const hookTarget =
+      process.env["BAYA_HOOK_MODE"] === "command"
+        ? undefined
+        : { url: hookEndpoint.url, token: hookEndpoint.token };
+    if (installClaudeHooks(undefined, hookTarget)) {
+      process.stdout.write("[baya] Claude Code hooks installed: its questions reach the phone.\n");
+    }
+  } catch {
+    // Its settings unwritable: its TUI asks, as before.
+  }
   // Before the control socket answers, so status knows where phones connect.
   stopTailnet = await startTailnet(hub, control);
   const info = await control.start();

@@ -11,13 +11,27 @@ import { dirname, join } from "node:path";
 import type { Json } from "../acp/jsonrpc.ts";
 import { selfCommand } from "../runtime/self.ts";
 
-/** What marks a hook as Baya's, in Claude Code's settings. */
+/** What marks a legacy CLI hook as Baya's, in Claude Code's settings. */
 const MARK = "hook claude";
+
+/** Loopback HTTP hook path owned by Baya's HookHttpServer. */
+const HTTP_MARK = /^http:\/\/127\.0\.0\.1:\d+\/hooks\/claude$/u;
+
+export interface ClaudeHttpHookTarget {
+  url: string;
+  token: string;
+}
 
 const quote = (part: string) => `"${part.replace(/"/gu, '\\"')}"`;
 
 function hookCommand(): string {
   return [...selfCommand().map(quote), MARK].join(" ");
+}
+
+function isBayaHook(hook: Json): boolean {
+  if (String(hook["command"] ?? "").endsWith(MARK)) return true;
+  if (hook["type"] === "http" && HTTP_MARK.test(String(hook["url"] ?? ""))) return true;
+  return false;
 }
 
 const settingsPath = () => join(homedir(), ".claude", "settings.json");
@@ -32,9 +46,12 @@ const OURS: { event: string; matcher: string }[] = [
 
 /**
  * Puts Baya's hooks in Claude Code's user settings, once: others' hooks
- * (herdr's) stay; Baya's from an older path are replaced.
+ * (herdr's) stay; any older Baya command or HTTP hook is replaced cleanly.
  */
-export function installClaudeHooks(path = settingsPath(), command = hookCommand()): boolean {
+export function installClaudeHooks(
+  path = settingsPath(),
+  target: string | ClaudeHttpHookTarget = hookCommand(),
+): boolean {
   let settings: Json = {};
   if (existsSync(path)) {
     try {
@@ -46,18 +63,25 @@ export function installClaudeHooks(path = settingsPath(), command = hookCommand(
   }
   const hooks = (settings["hooks"] ?? {}) as Record<string, Json[]>;
   const before = JSON.stringify(hooks);
+  const entry: Json =
+    typeof target === "string"
+      ? { type: "command", command: target, timeout: HOOK_TIMEOUT_S }
+      : {
+          type: "http",
+          url: target.url,
+          timeout: HOOK_TIMEOUT_S,
+          headers: { Authorization: `Bearer ${target.token}` },
+        };
   for (const { event, matcher } of OURS) {
     const groups: Json[] = (hooks[event] ?? [])
       .map(
         (group): Json => ({
           ...group,
-          hooks: ((group["hooks"] as Json[] | undefined) ?? []).filter(
-            (hook) => !String(hook["command"] ?? "").endsWith(MARK),
-          ),
+          hooks: ((group["hooks"] as Json[] | undefined) ?? []).filter((hook) => !isBayaHook(hook)),
         }),
       )
       .filter((group) => (group["hooks"] as Json[]).length > 0);
-    groups.push({ matcher, hooks: [{ type: "command", command, timeout: HOOK_TIMEOUT_S }] });
+    groups.push({ matcher, hooks: [entry] });
     hooks[event] = groups;
   }
   if (JSON.stringify(hooks) === before) return false;

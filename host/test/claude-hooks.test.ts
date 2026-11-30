@@ -1,7 +1,9 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Json } from "../src/acp/jsonrpc.ts";
+import { HookHttpServer } from "../src/control/hook_server.ts";
 import {
   hookOutput,
   hookQuestion,
@@ -92,5 +94,115 @@ describe("Claude Code's hooks for questions on the phone", () => {
         updatedInput: { ...questions, answers: { "Which?": "A" } },
       },
     });
+  });
+
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("installs native HTTP hooks, replaces legacy command hooks, and preserves others", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-http-"));
+    dirs.push(dir);
+    const path = join(dir, "settings.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        hooks: {
+          PermissionRequest: [
+            { matcher: "*", hooks: [{ type: "command", command: '"/old/baya" hook claude' }] },
+            { matcher: "*", hooks: [{ type: "command", command: "herdr-guard.sh" }] },
+          ],
+        },
+      }),
+    );
+    const target = { url: "http://127.0.0.1:41937/hooks/claude", token: "secret-tok" };
+    expect(installClaudeHooks(path, target)).toBe(true);
+    expect(installClaudeHooks(path, target)).toBe(false);
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    expect(saved.hooks.PermissionRequest).toEqual([
+      { matcher: "*", hooks: [{ type: "command", command: "herdr-guard.sh" }] },
+      {
+        matcher: "*",
+        hooks: [
+          {
+            type: "http",
+            url: "http://127.0.0.1:41937/hooks/claude",
+            timeout: 150,
+            headers: { Authorization: "Bearer secret-tok" },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("HookHttpServer authenticates requests, forwards answers, and handles defer/abort", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hook-srv-"));
+    dirs.push(dir);
+    let nextAnswer: Json | null = { decision: "allow" };
+    let lastQuestion: Json | null = null;
+    const server = new HookHttpServer(
+      {
+        async ask(question) {
+          lastQuestion = question;
+          return nextAnswer;
+        },
+      },
+      { configPath: join(dir, "hook.json"), port: 0 },
+    );
+    const endpoint = await server.start();
+    try {
+      // Missing/wrong bearer token is rejected.
+      const unauth = await fetch(endpoint.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+        body: JSON.stringify({}),
+      });
+      expect(unauth.status).toBe(401);
+
+      // Valid PermissionRequest returns Claude's hookSpecificOutput.
+      const ok = await fetch(endpoint.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${endpoint.token}`,
+        },
+        body: JSON.stringify({
+          hook_event_name: "PermissionRequest",
+          session_id: "sess-1",
+          tool_name: "Bash",
+          tool_input: { command: "pnpm test" },
+          cwd: "/repo",
+        }),
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow" },
+        },
+      });
+      expect(lastQuestion).toMatchObject({ session_id: "sess-1", cwd: "/repo" });
+
+      // Defer returns empty JSON object so Claude Code falls back to its TUI.
+      nextAnswer = { decision: "defer" };
+      const deferred = await fetch(endpoint.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${endpoint.token}`,
+        },
+        body: JSON.stringify({
+          hook_event_name: "PermissionRequest",
+          session_id: "sess-1",
+          tool_name: "Bash",
+          tool_input: { command: "rm -rf build" },
+        }),
+      });
+      expect(deferred.status).toBe(200);
+      expect(await deferred.json()).toEqual({});
+    } finally {
+      await server.close();
+    }
   });
 });
