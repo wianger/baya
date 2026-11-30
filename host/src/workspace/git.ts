@@ -394,3 +394,110 @@ export async function listWorktrees(cwd: string): Promise<{ worktrees: WorktreeE
   }
   return { worktrees: entries };
 }
+
+export interface BranchEntry {
+  name: string;
+  current: boolean;
+  upstream?: string;
+}
+
+/** Lists local branches of [cwd]'s repository. */
+export async function gitBranches(
+  cwd: string,
+): Promise<{ current: string; branches: BranchEntry[] }> {
+  const repo = await root(cwd);
+  const raw = await git(repo, [
+    "for-each-ref",
+    "--sort=-committerdate",
+    "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)",
+    "refs/heads",
+  ]);
+  const branches: BranchEntry[] = [];
+  let current = "";
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.trim()) continue;
+    const [head, name = "", upstream = ""] = line.split("\t");
+    if (!name) continue;
+    const isCurrent = head === "*";
+    if (isCurrent) current = name;
+    branches.push({
+      name,
+      current: isCurrent,
+      ...(upstream ? { upstream } : {}),
+    });
+  }
+  return { current, branches };
+}
+
+/** Switches to [branch], or creates and checks it out when [create] is true. */
+export async function gitCheckout(
+  cwd: string,
+  branch: string,
+  create = false,
+): Promise<{ branch: string }> {
+  const clean = branch.trim();
+  if (!clean || clean.startsWith("-") || /\s/u.test(clean) || clean.includes("..")) {
+    throw RpcError.invalidParams("Invalid branch name.");
+  }
+  const repo = await root(cwd);
+  await git(repo, create ? ["checkout", "-b", clean] : ["checkout", clean]);
+  return { branch: clean };
+}
+
+export interface StashEntry {
+  ref: string;
+  message: string;
+}
+
+/** Lists, pushes, or pops git stashes in [cwd]'s repository. */
+export async function gitStash(
+  cwd: string,
+  action: "list" | "push" | "pop",
+  message?: string,
+): Promise<{ ok: boolean; stashes?: StashEntry[] }> {
+  const repo = await root(cwd);
+  if (action === "list") {
+    const raw = await git(repo, ["stash", "list", "--format=%gd\t%s"]);
+    const stashes: StashEntry[] = [];
+    for (const line of raw.split(/\r?\n/u)) {
+      if (!line.trim()) continue;
+      const [ref = "", ...rest] = line.split("\t");
+      if (ref) stashes.push({ ref, message: rest.join("\t") });
+    }
+    return { ok: true, stashes };
+  }
+  if (action === "push") {
+    const args = ["stash", "push", "--include-untracked"];
+    if (message?.trim()) args.push("-m", message.trim());
+    await git(repo, args);
+    return { ok: true };
+  }
+  if (action === "pop") {
+    await git(repo, ["stash", "pop"]);
+    return { ok: true };
+  }
+  throw RpcError.invalidParams("action must be 'list', 'push', or 'pop'.");
+}
+
+export interface CommitEntry {
+  hash: string;
+  subject: string;
+  author: string;
+  relative: string;
+}
+
+/** Returns the most recent commits of [cwd]'s repository. */
+export async function gitLog(cwd: string, limit = 20): Promise<{ commits: CommitEntry[] }> {
+  const repo = await root(cwd);
+  const clamped = Math.max(1, Math.min(50, Math.floor(limit)));
+  const raw = await git(repo, ["log", "-n", String(clamped), "--format=%h\t%s\t%an\t%ar"]).catch(
+    () => "",
+  );
+  const commits: CommitEntry[] = [];
+  for (const line of raw.split(/\r?\n/u)) {
+    if (!line.trim()) continue;
+    const [hash = "", subject = "", author = "", relativeTime = ""] = line.split("\t");
+    if (hash) commits.push({ hash, subject, author, relative: relativeTime });
+  }
+  return { commits };
+}

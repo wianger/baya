@@ -2,8 +2,10 @@ import { execFile } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import { promisify } from "node:util";
 import type { DirectServer } from "../transport/direct_server.ts";
+import { previewProxies } from "../workspace/preview_proxy.ts";
 
 const run = promisify(execFile);
 
@@ -156,7 +158,20 @@ export class TailnetPairingServer {
         return reply(403, { error: "Loopback only." });
       }
       const url = request.url ?? "";
-      const path = url.split("?")[0];
+      const path = url.split("?")[0] ?? "";
+      const previewMatch = new RegExp(`^(${base}/preview/(\\d+))(/.*)?$`).exec(path);
+      if (previewMatch) {
+        const mountPrefix = previewMatch[1]!;
+        const targetPort = Number(previewMatch[2]);
+        const query = url.includes("?") ? url.slice(url.indexOf("?")) : "";
+        const stripped = `${previewMatch[3] || "/"}${query}`;
+        if (
+          previewProxies.handleMountedHttp(targetPort, stripped, request, response, mountPrefix)
+        ) {
+          return;
+        }
+        return reply(404, { error: "Preview proxy is not open for this port." });
+      }
       const action =
         request.method === "GET" && path === `${base}/info`
           ? "info"
@@ -182,11 +197,23 @@ export class TailnetPairingServer {
     const server = createServer(handler);
     server.on("upgrade", (request, socket, head) => {
       const url = request.url ?? "";
-      if (url.split("?")[0] !== `${base}/direct`) {
-        socket.destroy();
+      const path = url.split("?")[0] ?? "";
+      if (path === `${base}/direct`) {
+        this.direct.handleUpgrade(request, socket, head);
         return;
       }
-      this.direct.handleUpgrade(request, socket, head);
+      const previewMatch = new RegExp(`^(${base}/preview/(\\d+))(/.*)?$`).exec(path);
+      if (previewMatch) {
+        const targetPort = Number(previewMatch[2]);
+        const query = url.includes("?") ? url.slice(url.indexOf("?")) : "";
+        const stripped = `${previewMatch[3] || "/"}${query}`;
+        if (
+          previewProxies.handleMountedUpgrade(targetPort, stripped, request, socket as Socket, head)
+        ) {
+          return;
+        }
+      }
+      socket.destroy();
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

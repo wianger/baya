@@ -2,6 +2,11 @@ import { createServer } from "node:http";
 import { afterEach, describe, expect, test } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { parseGhosttyTheme } from "../src/herdr/theme.ts";
+import {
+  CodexAppServerClient,
+  type CodexTransport,
+  mapCodexNotification,
+} from "../src/integrations/codex_app_server.ts";
 import { parseHunks } from "../src/workspace/git.ts";
 import { PreviewProxyManager } from "../src/workspace/preview_proxy.ts";
 
@@ -115,5 +120,86 @@ describe("PreviewProxyManager (cookie-auth HTTP + WebSocket HMR)", () => {
       wss.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
+  });
+});
+
+describe("CodexAppServerClient", () => {
+  test("handshakes, resumes thread, sends turns, streams deltas, and interrupts", async () => {
+    const sent: Record<string, unknown>[] = [];
+    let emitLine: (line: string) => void = () => {};
+    const fakeTransport: CodexTransport = {
+      send(line) {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        sent.push(msg);
+        if (msg["method"] === "initialize") {
+          emitLine(JSON.stringify({ jsonrpc: "2.0", id: msg["id"], result: {} }));
+        } else if (msg["method"] === "thread/resume") {
+          emitLine(
+            JSON.stringify({ jsonrpc: "2.0", id: msg["id"], result: { thread: { id: "th_1" } } }),
+          );
+        } else if (msg["method"] === "turn/start") {
+          emitLine(
+            JSON.stringify({ jsonrpc: "2.0", id: msg["id"], result: { turn: { id: "turn_9" } } }),
+          );
+        } else if (msg["method"] === "turn/interrupt" || msg["method"] === "thread/unsubscribe") {
+          emitLine(JSON.stringify({ jsonrpc: "2.0", id: msg["id"], result: {} }));
+        }
+      },
+      onLine(handler) {
+        emitLine = handler;
+      },
+      onClose() {},
+      close() {},
+    };
+
+    const client = new CodexAppServerClient(() => fakeTransport);
+    const events: unknown[] = [];
+    const unsub = client.subscribe("th_1", (e) => events.push(e));
+
+    expect(await client.resumeThread("th_1", "/repo")).toBe(true);
+    const { turnId } = await client.sendTurn("th_1", "fix tests");
+    expect(turnId).toBe("turn_9");
+
+    emitLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "item/agentMessage/delta",
+        params: { threadId: "th_1", turnId: "turn_9", itemId: "it_1", delta: "Done!" },
+      }),
+    );
+    emitLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "turn/completed",
+        params: { threadId: "th_1", turn: { id: "turn_9", status: "completed" } },
+      }),
+    );
+
+    expect(events).toHaveLength(2);
+    expect(
+      mapCodexNotification("item/reasoning/summaryTextDelta", {
+        threadId: "th_1",
+        delta: "thinking",
+      }),
+    ).toEqual({
+      threadId: "th_1",
+      update: {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "thinking" },
+      },
+    });
+
+    await client.interrupt("th_1", "turn_9");
+    unsub();
+    await client.unsubscribe("th_1");
+    client.close();
+    expect(sent.map((m) => m["method"])).toEqual([
+      "initialize",
+      "initialized",
+      "thread/resume",
+      "turn/start",
+      "turn/interrupt",
+      "thread/unsubscribe",
+    ]);
   });
 });

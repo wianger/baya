@@ -145,3 +145,30 @@ describe("worktrees", () => {
     }
   });
 });
+
+describe("branches, stash, and log", () => {
+  test("lists/switches branches, saves/pops stashes, and returns commit log", async () => {
+    const { gitBranches, gitCheckout, gitLog, gitStash } = await import("../src/workspace/git.ts");
+    const dir = repo();
+    const initial = await gitBranches(dir);
+    expect(initial.current).toBe("main");
+    expect(initial.branches.some((b) => b.name === "main" && b.current)).toBe(true);
+
+    await gitCheckout(dir, "feat/demo", true);
+    expect((await gitBranches(dir)).current).toBe("feat/demo");
+    await expect(gitCheckout(dir, "--evil")).rejects.toThrow("Invalid branch name.");
+
+    writeFileSync(join(dir, "wip.txt"), "draft\n");
+    await gitStash(dir, "push", "wip draft");
+    const listed = await gitStash(dir, "list");
+    expect(listed.stashes?.length).toBeGreaterThanOrEqual(1);
+    expect(existsSync(join(dir, "wip.txt"))).toBe(false);
+
+    await gitStash(dir, "pop");
+    expect(existsSync(join(dir, "wip.txt"))).toBe(true);
+
+    const log = await gitLog(dir, 5);
+    expect(log.commits.length).toBeGreaterThanOrEqual(1);
+    expect(log.commits[0]?.subject).toBe("start");
+  });
+});

@@ -65,7 +65,10 @@ export class PreviewProxyManager {
   }
 
   /** Opens (or reuses) an authenticated HTTP+WebSocket proxy for `127.0.0.1:<targetPort>`. */
-  async open(targetPort: number): Promise<{
+  async open(
+    targetPort: number,
+    initialPath?: string,
+  ): Promise<{
     targetPort: number;
     proxyPort: number;
     authPath: string;
@@ -82,12 +85,44 @@ export class PreviewProxyManager {
     this.touch(entry);
     const token = randomBytes(24).toString("base64url");
     entry.tokens.set(token, Date.now() + EXCHANGE_TTL_MS);
+    const safeNext =
+      initialPath?.startsWith("/") && !initialPath.startsWith("//")
+        ? `&next=${encodeURIComponent(initialPath)}`
+        : "";
     return {
       targetPort,
       proxyPort: entry.listenPort,
-      authPath: `${AUTH_PATH}?token=${encodeURIComponent(token)}`,
+      authPath: `${AUTH_PATH}?token=${encodeURIComponent(token)}${safeNext}`,
       token,
     };
+  }
+
+  /** Handles an HTTP request forwarded under a mounted prefix (e.g. Tailscale Serve). */
+  handleMountedHttp(
+    targetPort: number,
+    strippedUrl: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    mountPrefix: string,
+  ): boolean {
+    const entry = this.proxies.get(targetPort);
+    if (!entry) return false;
+    this.handleHttp(entry, req, res, strippedUrl, mountPrefix);
+    return true;
+  }
+
+  /** Handles a WebSocket HMR upgrade forwarded under a mounted prefix. */
+  handleMountedUpgrade(
+    targetPort: number,
+    strippedUrl: string,
+    req: IncomingMessage,
+    socket: Socket,
+    head: Buffer,
+  ): boolean {
+    const entry = this.proxies.get(targetPort);
+    if (!entry) return false;
+    this.handleUpgrade(entry, req, socket, head, strippedUrl);
+    return true;
   }
 
   async close(targetPort: number): Promise<boolean> {
@@ -162,9 +197,16 @@ export class PreviewProxyManager {
     return entry;
   }
 
-  private handleHttp(entry: PreviewEntry, req: IncomingMessage, res: ServerResponse): void {
+  private handleHttp(
+    entry: PreviewEntry,
+    req: IncomingMessage,
+    res: ServerResponse,
+    overrideUrl?: string,
+    mountPrefix = "",
+  ): void {
     this.touch(entry);
-    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const effectiveUrl = overrideUrl ?? req.url ?? "/";
+    const parsed = new URL(effectiveUrl, "http://127.0.0.1");
 
     // One-time token -> HttpOnly cookie exchange.
     if (parsed.pathname === AUTH_PATH) {
@@ -182,9 +224,11 @@ export class PreviewProxyManager {
       entry.tokens.delete(token);
       const next = parsed.searchParams.get("next") ?? "/";
       const safeNext = next.startsWith("/") && !next.startsWith("//") ? next : "/";
+      const cookiePath = mountPrefix ? `${mountPrefix}/` : "/";
+      const location = mountPrefix ? `${mountPrefix}${safeNext}` : safeNext;
       res.writeHead(302, {
-        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(entry.sessionSecret)}; Path=/; HttpOnly; SameSite=Lax`,
-        Location: safeNext,
+        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(entry.sessionSecret)}; Path=${cookiePath}; HttpOnly; SameSite=Lax`,
+        Location: location,
         "Cache-Control": "no-store",
       });
       res.end();
@@ -204,7 +248,7 @@ export class PreviewProxyManager {
         host: "127.0.0.1",
         port: entry.targetPort,
         method: req.method,
-        path: req.url,
+        path: effectiveUrl,
         headers,
       },
       (upRes) => {
@@ -226,6 +270,7 @@ export class PreviewProxyManager {
     req: IncomingMessage,
     clientSocket: Socket,
     head: Buffer,
+    overrideUrl?: string,
   ): void {
     this.touch(entry);
     if (!this.isAuthorized(entry, req)) {
@@ -233,9 +278,10 @@ export class PreviewProxyManager {
       clientSocket.destroy();
       return;
     }
+    const effectiveUrl = overrideUrl ?? req.url ?? "/";
     const upstream = netConnect(entry.targetPort, "127.0.0.1", () => {
       // Reconstruct the HTTP upgrade request line & headers cleanly.
-      const lines = [`${req.method ?? "GET"} ${req.url ?? "/"} HTTP/1.1`];
+      const lines = [`${req.method ?? "GET"} ${effectiveUrl} HTTP/1.1`];
       for (const [key, value] of Object.entries(req.headers)) {
         if (value === undefined || key.toLowerCase() === "cookie") continue;
         const headerVal =

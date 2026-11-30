@@ -9,17 +9,16 @@ export interface TerminalPhone {
 }
 
 /**
- * Scrollback sent above the screen when a phone attaches: a few screens, so
- * the first paint is quick; the phone parses every byte of it.
+ * Scrollback sent above the screen when a phone attaches so scrolling up in
+ * the terminal directly shows the full conversation history.
  */
-const HISTORY = 300;
+const HISTORY = 10_000;
 /**
- * Terminal bytes the phone's socket may hold before hc is told to wait. Kept
- * small so a keystroke's echo never queues behind seconds of output: past
- * it hc falls behind, and a viewer far enough behind gets a fresh paint of
- * the screen rather than the backlog.
+ * Terminal bytes the phone's socket may hold before hc is told to wait. Large
+ * enough for the full initial scrollback burst without triggering hc to drop
+ * history to a viewport-only paint.
  */
-const SOCKET_BUFFER = 256 * 1024;
+const SOCKET_BUFFER = 2 * 1024 * 1024;
 /** The most history one read returns. */
 const MAX_READ = 10_000;
 /** Events that land within this long reach phones as one change. */

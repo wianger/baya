@@ -9,6 +9,10 @@ import { statSync, unwatchFile, watchFile } from "node:fs";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
+import {
+  type CodexAppServerClient,
+  sharedCodexAppServer,
+} from "../integrations/codex_app_server.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
 import { setTitleForSession, titleForSession } from "./aliases.ts";
@@ -46,9 +50,6 @@ import {
 } from "./records.ts";
 
 export { imageFile, isPanelCommand, panelText, paneSessionId, screenUsage, typedPrompt };
-
-/** How much of a long conversation a phone is sent when it opens it. */
-const REPLAY = 800;
 
 export class PaneSession {
   private pane: PaneAgent;
@@ -96,22 +97,35 @@ export class PaneSession {
   private readonly fixedId: string | undefined;
   /** The agent's own id of the conversation, known before its integration says. */
   private readonly knownRecord: string | undefined;
+  /** Active Codex app-server live thread subscription (L3 real-time sync). */
+  private codexThreadId: string | null = null;
+  private codexTurnId: string | null = null;
+  private codexUnsubscribe: (() => void) | null = null;
+  private readonly codexClient: CodexAppServerClient | null;
 
   constructor(
     pane: PaneAgent,
     app: PaneHost,
     onChange: (session: PaneSession) => void,
     since = 0,
-    known: { id?: string; record?: string } = {},
+    known: { id?: string; record?: string; codex?: CodexAppServerClient | null } = {},
   ) {
     this.since = since;
     this.fixedId = known.id;
     this.knownRecord = known.record;
+    this.codexClient = known.codex === undefined ? sharedCodexAppServer() : known.codex;
     this.pane = pane;
     this.app = app;
     this.onChange = onChange;
     this.customTitle = titleForSession(this.id) ?? null;
     this.locate();
+  }
+
+  /** Sync fidelity tier exposed to mobile UI (`live` | `mirror` | `terminal`). */
+  get syncLevel(): "live" | "mirror" | "terminal" {
+    if (this.codexThreadId) return "live";
+    if (this.recordPath) return "mirror";
+    return "terminal";
   }
 
   get id(): string {
@@ -209,6 +223,7 @@ export class PaneSession {
           agentName: agentLabel(this.pane.agent),
           working: this.working,
           running: true,
+          syncLevel: this.syncLevel,
           herdr: {
             pane: this.pane.paneId,
             status: this.pane.status,
@@ -278,7 +293,7 @@ export class PaneSession {
     this.attached.add(phone);
     if (replay) {
       const { updates } = this.load();
-      for (const update of updates.slice(-REPLAY)) this.send(phone, update);
+      for (const update of updates) this.send(phone, update);
       this.sent = updates.length;
       for (const update of updates) this.shown.add(JSON.stringify(update));
     }
@@ -287,6 +302,7 @@ export class PaneSession {
     void this.readScreenUsage();
     this.send(phone, this.queueUpdate());
     this.watch();
+    void this.attachCodexLive();
     // The agent's own slash commands, for the phone's `/` list.
     const commands = paneCommands(this.pane.agent);
     const sendCommands = (list: Json[]) =>
@@ -318,6 +334,7 @@ export class PaneSession {
           agentName: agentLabel(this.pane.agent),
           title: this.title,
           working: this.working,
+          syncLevel: this.syncLevel,
           herdr: {
             pane: this.pane.paneId,
             status: this.pane.status,
@@ -336,7 +353,10 @@ export class PaneSession {
 
   detach(phone: PhoneLink): void {
     this.attached.delete(phone);
-    if (this.attached.size === 0) this.unwatch();
+    if (this.attached.size === 0) {
+      this.unwatch();
+      this.detachCodexLive();
+    }
   }
 
   isAttached(phone: PhoneLink): boolean {
@@ -376,6 +396,22 @@ export class PaneSession {
     if (messageId) {
       this.queued.push({ id: messageId, text, after: this.sent });
       this.tellQueue();
+    }
+    // L3 Codex live sync: submit directly to Codex app-server when attached,
+    // falling back to PTY typing if unavailable or rejected.
+    if (this.codexThreadId && this.codexClient) {
+      try {
+        const localImages = blocks
+          .filter((b) => b["type"] === "image" && typeof b["data"] === "string")
+          .map((b) => imageFile(String(b["data"]), String(b["mimeType"] ?? "image/png")));
+        const { turnId } = await this.codexClient.sendTurn(this.codexThreadId, text, localImages);
+        if (turnId) this.codexTurnId = turnId;
+        this.watch();
+        this.startTurn();
+        return new Promise((resolve) => this.waiting.push(resolve));
+      } catch {
+        this.detachCodexLive();
+      }
     }
     await this.app.prompt(this.pane.paneId, typedPrompt(text));
     // A photo or file named in it is read in by the TUI (a path becomes
@@ -467,8 +503,11 @@ export class PaneSession {
     return this.app.close(this.pane.paneId);
   }
 
-  /** Esc, as its TUI stops a turn. */
+  /** Esc, as its TUI stops a turn, plus direct Codex app-server interrupt when live. */
   cancel(): void {
+    if (this.codexThreadId && this.codexTurnId && this.codexClient) {
+      void this.codexClient.interrupt(this.codexThreadId, this.codexTurnId);
+    }
     void this.app.sendKeys(this.pane.paneId, ["esc"]).catch(() => {});
   }
 
@@ -523,6 +562,42 @@ export class PaneSession {
   stop(): void {
     if (this.turn) clearInterval(this.turn.timer);
     this.unwatch();
+    this.detachCodexLive();
+  }
+
+  private async attachCodexLive(): Promise<void> {
+    if (agentFamily(this.pane.agent) !== "codex" || !this.codexClient) return;
+    const threadId = this.agentSessionId;
+    if (!threadId || this.codexThreadId === threadId) return;
+    const ok = await this.codexClient.resumeThread(threadId, this.pane.cwd);
+    if (!ok || this.attached.size === 0) return;
+    this.codexThreadId = threadId;
+    this.codexUnsubscribe?.();
+    this.codexUnsubscribe = this.codexClient.subscribe(threadId, (event) => {
+      if (event.turnStarted) {
+        this.codexTurnId = event.turnStarted;
+        this.updatedAt = Date.now();
+      }
+      if (event.update) {
+        this.updatedAt = Date.now();
+        for (const phone of this.attached) this.send(phone, event.update);
+      }
+      if (event.turnCompleted) {
+        this.codexTurnId = null;
+        this.endTurn();
+      }
+    });
+    this.onChange(this);
+  }
+
+  private detachCodexLive(): void {
+    this.codexUnsubscribe?.();
+    this.codexUnsubscribe = null;
+    if (this.codexThreadId && this.codexClient) {
+      void this.codexClient.unsubscribe(this.codexThreadId);
+    }
+    this.codexThreadId = null;
+    this.codexTurnId = null;
   }
 
   destroy(): void {

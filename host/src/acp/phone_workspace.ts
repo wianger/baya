@@ -5,17 +5,21 @@
 import { readDesktopTerminalTheme } from "../herdr/theme.ts";
 import { adbConnect, adbDisconnect, adbPair, adbStatus } from "../integrations/adb.ts";
 import { installSunshine, sunshinePin, sunshineState } from "../screen/sunshine.ts";
-import { tailnetSelf } from "../tailnet/pairing_server.ts";
+import { directEndpoint, tailnetSelf } from "../tailnet/pairing_server.ts";
 import { readClipboard, writeClipboard } from "../workspace/clipboard.ts";
 import { browseDirectory, resolveDirectory } from "../workspace/directories.ts";
 import { convertToPdf, extractEntry, listArchive } from "../workspace/file_views.ts";
 import {
   createWorktree,
+  gitBranches,
+  gitCheckout,
   gitCommit,
   gitDiff,
+  gitLog,
   gitPush,
   gitRevertFile,
   gitRevertHunk,
+  gitStash,
   gitStatus,
   listWorktrees,
   openPullRequest,
@@ -97,6 +101,19 @@ export async function handleWorkspaceMethod(
       return gitCommit(sessionCwd(), stringParam(params, "message"));
     case "_baya/git_push":
       return gitPush(sessionCwd());
+    case "_baya/git_branches":
+      return gitBranches(sessionCwd());
+    case "_baya/git_checkout":
+      return gitCheckout(sessionCwd(), stringParam(params, "branch"), params["create"] === true);
+    case "_baya/git_stash": {
+      const action = stringParam(params, "action");
+      if (action !== "list" && action !== "push" && action !== "pop") {
+        throw RpcError.invalidParams("action must be list, push, or pop.");
+      }
+      return gitStash(sessionCwd(), action, optionalString(params, "message"));
+    }
+    case "_baya/git_log":
+      return gitLog(sessionCwd(), optionalNumber(params, "limit") ?? 20);
     case "_baya/pr_create":
       return openPullRequest(
         sessionCwd(),
@@ -125,8 +142,16 @@ export async function handleWorkspaceMethod(
     }
     case "_baya/terminal_theme":
       return { theme: readDesktopTerminalTheme() };
-    case "_baya/preview_open":
-      return previewProxies.open(numberParam(params, "port"));
+    case "_baya/preview_open": {
+      const port = numberParam(params, "port");
+      const opened = await previewProxies.open(port, optionalString(params, "path"));
+      const self = await tailnetSelf().catch(() => null);
+      const endpoint = self ? await directEndpoint(self).catch(() => null) : null;
+      const url = endpoint
+        ? `${endpoint.replace(/\/direct$/, "")}/preview/${opened.targetPort}${opened.authPath}`
+        : `http://127.0.0.1:${opened.proxyPort}${opened.authPath}`;
+      return { ...opened, url };
+    }
     case "_baya/preview_close":
       return { closed: await previewProxies.close(numberParam(params, "port")) };
     case "_baya/preview_list":
