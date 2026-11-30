@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -11,6 +11,7 @@ import {
   installRelease,
   latestHostRelease,
   newestRelease,
+  verifySumsSignature,
 } from "../src/update.ts";
 
 const dirs: string[] = [];
@@ -164,5 +165,113 @@ describe("self update", () => {
     cleanUpAfterUpdate(exe);
     expect(readFileSync(exe, "utf8")).toBe("live");
     expect(() => readFileSync(old)).toThrow();
+  });
+
+  test("verifies Ed25519 SHA256SUMS.sig and keeps live binary untouched on verification failure", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const payload = Buffer.from("signed-new-binary");
+    const name = assetName();
+    const digest = createHash("sha256").update(payload).digest("hex");
+    const sums = Buffer.from(`${digest}  ${name}\n`, "utf8");
+    const validSig = sign(null, sums, privateKey).toString("base64");
+
+    expect(verifySumsSignature(sums, validSig, pubPem)).toBe(true);
+    expect(verifySumsSignature(Buffer.from("tampered"), validSig, pubPem)).toBe(false);
+    expect(verifySumsSignature(sums, "not-a-valid-sig", pubPem)).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), "baya-upd-sig-"));
+    dirs.push(dir);
+    const exe = join(dir, "baya");
+    writeFileSync(exe, "original-live");
+    const base = "https://github.com/wianger/baya/releases/download/host-v9.9.9";
+
+    // Missing required signature is rejected.
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `${base}/${name}`],
+            ["SHA256SUMS", `${base}/SHA256SUMS`],
+          ]),
+        },
+        exe,
+        { publicKeyPem: pubPem, requireSignature: true },
+      ),
+    ).rejects.toThrow(/missing SHA256SUMS\.sig/);
+
+    // Tampered signature is rejected before touching the live binary.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("SHA256SUMS.sig")) return new Response(`${"A".repeat(86)}==\n`);
+        if (url.endsWith("SHA256SUMS")) return new Response(sums);
+        return new Response(payload);
+      }),
+    );
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `${base}/${name}`],
+            ["SHA256SUMS", `${base}/SHA256SUMS`],
+            ["SHA256SUMS.sig", `${base}/SHA256SUMS.sig`],
+          ]),
+        },
+        exe,
+        { publicKeyPem: pubPem, requireSignature: true },
+      ),
+    ).rejects.toThrow(/signature check failed/);
+    expect(readFileSync(exe, "utf8")).toBe("original-live");
+
+    // Valid signature passes, but failing staged verifyBinary aborts cleanly.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("SHA256SUMS.sig")) return new Response(`${validSig}\n`);
+        if (url.endsWith("SHA256SUMS")) return new Response(sums);
+        return new Response(payload);
+      }),
+    );
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `${base}/${name}`],
+            ["SHA256SUMS", `${base}/SHA256SUMS`],
+            ["SHA256SUMS.sig", `${base}/SHA256SUMS.sig`],
+          ]),
+        },
+        exe,
+        {
+          publicKeyPem: pubPem,
+          requireSignature: true,
+          verifyBinary: () => {
+            throw new Error("smoke test failed");
+          },
+        },
+      ),
+    ).rejects.toThrow(/smoke test failed/);
+    expect(readFileSync(exe, "utf8")).toBe("original-live");
+    expect(existsSync(`${exe}.new`)).toBe(false);
+
+    // Valid signature + passing smoke test swaps cleanly and preserves .old backup.
+    await installRelease(
+      {
+        version: "9.9.9",
+        assets: new Map([
+          [name, `${base}/${name}`],
+          ["SHA256SUMS", `${base}/SHA256SUMS`],
+          ["SHA256SUMS.sig", `${base}/SHA256SUMS.sig`],
+        ]),
+      },
+      exe,
+      { publicKeyPem: pubPem, requireSignature: true },
+    );
+    expect(readFileSync(exe, "utf8")).toBe("signed-new-binary");
+    expect(readFileSync(`${exe}.old`, "utf8")).toBe("original-live");
   });
 });

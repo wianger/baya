@@ -120,6 +120,10 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           path: bin
@@ -127,9 +131,15 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          HOST_SIGNING_PRIVATE_KEY: ${{ secrets.HOST_SIGNING_PRIVATE_KEY }}
         run: |
           cd bin
           sha256sum baya-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" baya-* SHA256SUMS \
+          assets=(baya-* SHA256SUMS)
+          if [ -n "$HOST_SIGNING_PRIVATE_KEY" ]; then
+            node ../host/scripts/sign-release.mjs SHA256SUMS
+            assets+=(SHA256SUMS.sig)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Baya host ${GITHUB_REF_NAME#host-v}" \
             --notes "Single-file Baya host. Download the one for your computer, make it executable, and run \`baya\`; \`baya update\` keeps it current. Check a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."

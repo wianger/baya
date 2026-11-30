@@ -3,8 +3,8 @@
  * `host-v<version>` release, after checking it against the release's
  * SHA256SUMS. A Baya run from source is updated with git instead.
  */
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, verify } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 const RELEASES_BASE = "https://api.github.com/repos/wianger/baya/releases?per_page=100";
 const OWNED_DOWNLOAD_PREFIX = "https://github.com/wianger/baya/releases/download/";
@@ -62,6 +62,30 @@ export function expectedDigest(sums: string, name: string): string | null {
   return null;
 }
 
+/** Verifies a detached base64 Ed25519 signature (`SHA256SUMS.sig`) over [sums]. */
+export function verifySumsSignature(
+  sums: Buffer,
+  signatureBase64: string,
+  publicKeyPem: string,
+): boolean {
+  try {
+    const sig = Buffer.from(signatureBase64.trim(), "base64");
+    if (sig.length !== 64) return false;
+    return verify(null, sums, publicKeyPem, sig);
+  } catch {
+    return false;
+  }
+}
+
+export interface InstallReleaseOptions {
+  /** Optional Ed25519 public key (PEM) to verify `SHA256SUMS.sig`. */
+  publicKeyPem?: string;
+  /** When true, refuse an update if `SHA256SUMS.sig` is absent. */
+  requireSignature?: boolean;
+  /** Optional smoke check on the staged executable before swapping it live. */
+  verifyBinary?: (stagedPath: string) => void;
+}
+
 function isOwnedDownloadUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
@@ -107,38 +131,81 @@ export async function latestHostRelease(): Promise<HostRelease | null> {
 }
 
 /** Downloads [release]'s executable for this computer, checks and installs it. */
-export async function installRelease(release: HostRelease, executable: string): Promise<void> {
+export async function installRelease(
+  release: HostRelease,
+  executable: string,
+  options: InstallReleaseOptions = {},
+): Promise<void> {
   const name = assetName();
   const url = release.assets.get(name);
   const sumsUrl = release.assets.get("SHA256SUMS");
   if (!url || !sumsUrl) throw new Error(`Release ${release.version} has no ${name}.`);
-  const [binary, sums] = await Promise.all([download(url), download(sumsUrl)]);
+
+  const publicKey = options.publicKeyPem ?? process.env["BAYA_UPDATE_PUBLIC_KEY"]?.trim();
+  const sigUrl = release.assets.get("SHA256SUMS.sig");
+  if (publicKey && options.requireSignature && !sigUrl) {
+    throw new Error(`Release ${release.version} is missing SHA256SUMS.sig; nothing was changed.`);
+  }
+
+  const [binary, sums, sig] = await Promise.all([
+    download(url),
+    download(sumsUrl),
+    publicKey && sigUrl ? download(sigUrl) : Promise.resolve<Buffer | null>(null),
+  ]);
+
+  if (publicKey && sig) {
+    if (!verifySumsSignature(sums, sig.toString("utf8"), publicKey)) {
+      throw new Error("SHA256SUMS signature check failed; nothing was changed.");
+    }
+  }
+
   const expected = expectedDigest(sums.toString("utf8"), name);
   const actual = createHash("sha256").update(binary).digest("hex");
   if (!expected || expected !== actual) {
     throw new Error(`${name} does not match its checksum; nothing was changed.`);
   }
+
+  // Stage and validate the new executable before touching the live binary.
+  const staged = `${executable}.new`;
+  const backup = `${executable}.old`;
+  writeFileSync(staged, binary);
+  if (process.platform !== "win32") chmodSync(staged, 0o755);
+  try {
+    options.verifyBinary?.(staged);
+  } catch (error) {
+    rmSync(staged, { force: true });
+    throw error;
+  }
+
   if (process.platform === "win32") {
     // A running .exe cannot be overwritten, but it can be moved aside.
-    const old = `${executable}.old`;
-    rmSync(old, { force: true });
-    renameSync(executable, old);
+    rmSync(backup, { force: true });
+    renameSync(executable, backup);
     try {
-      writeFileSync(executable, binary);
+      renameSync(staged, executable);
     } catch (error) {
-      // Restore the original executable if writing the new binary fails.
+      rmSync(staged, { force: true });
       try {
-        renameSync(old, executable);
+        renameSync(backup, executable);
       } catch {
         // Nothing else to recover.
       }
       throw error;
     }
   } else {
-    const next = `${executable}.new`;
-    writeFileSync(next, binary);
-    chmodSync(next, 0o755);
-    renameSync(next, executable);
+    if (existsSync(executable)) {
+      try {
+        copyFileSync(executable, backup);
+      } catch {
+        // Best-effort backup; atomic rename still protects the live binary.
+      }
+    }
+    try {
+      renameSync(staged, executable);
+    } catch (error) {
+      rmSync(staged, { force: true });
+      throw error;
+    }
   }
 }
 
