@@ -512,6 +512,7 @@ class _KeyBar extends StatelessWidget {
     required this.onCtrl,
     required this.onAlt,
     required this.onKey,
+    required this.onShiftTab,
     required this.onText,
   });
 
@@ -520,6 +521,7 @@ class _KeyBar extends StatelessWidget {
   final VoidCallback onCtrl;
   final VoidCallback onAlt;
   final ValueChanged<_Key> onKey;
+  final VoidCallback onShiftTab;
   final ValueChanged<String> onText;
 
   @override
@@ -596,6 +598,12 @@ class _KeyBar extends StatelessWidget {
             key('alt', on: alt, onTap: onAlt),
             key('tab', onTap: () => onKey(_Key.tab)),
             key(
+              '⇧tab',
+              id: const Key('terminal-key-shift-tab'),
+              semanticsLabel: 'Shift+Tab',
+              onTap: onShiftTab,
+            ),
+            key(
               '^C',
               id: const Key('terminal-key-interrupt'),
               semanticsLabel: 'Ctrl+C',
@@ -654,6 +662,22 @@ enum _Key {
   pageDown,
   delete;
 
+  vt.Key get vtKey => switch (this) {
+    escape => vt.Key.escape,
+    tab => vt.Key.tab,
+    enter => vt.Key.enter,
+    backspace => vt.Key.backspace,
+    up => vt.Key.arrowUp,
+    down => vt.Key.arrowDown,
+    right => vt.Key.arrowRight,
+    left => vt.Key.arrowLeft,
+    home => vt.Key.home,
+    end => vt.Key.end,
+    pageUp => vt.Key.pageUp,
+    pageDown => vt.Key.pageDown,
+    delete => vt.Key.delete,
+  };
+
   /// Its bytes; arrows in the program's cursor mode (`application`: SS3,
   /// as vim and less ask for), [alt] as a leading Esc.
   String sequence({required bool alt, bool application = false}) {
@@ -674,6 +698,250 @@ enum _Key {
       delete => '\x1b[3~',
     };
     return alt ? '\x1b$out' : out;
+  }
+}
+
+/// Compact search bar anchored above the terminal screen.
+class _FindBar extends StatelessWidget {
+  const _FindBar({
+    required this.controller,
+    required this.focusNode,
+    required this.matches,
+    required this.onChanged,
+    required this.onClose,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final int matches;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final hasQuery = controller.text.trim().isNotEmpty;
+    return Container(
+      key: const Key('terminal-find-bar'),
+      padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(bottom: BorderSide(color: colors.border)),
+      ),
+      child: Row(
+        children: [
+          Icon(LucideIcons.search, size: 15, color: colors.muted),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              key: const Key('terminal-find-input'),
+              controller: controller,
+              focusNode: focusNode,
+              onChanged: onChanged,
+              style: context.typo.monoSmall.copyWith(
+                fontSize: BayaType.footnote,
+                color: colors.text,
+              ),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                hintText: l10n.findInTerminal,
+                hintStyle: context.typo.sansBody.copyWith(
+                  fontSize: BayaType.footnote,
+                  color: colors.muted,
+                ),
+                contentPadding: const EdgeInsets.symmetric(vertical: 6),
+              ),
+            ),
+          ),
+          if (hasQuery)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Text(
+                matches > 0 ? '$matches' : l10n.noMatches,
+                key: const Key('terminal-find-count'),
+                style: context.typo.monoSmall.copyWith(
+                  fontSize: BayaType.caption,
+                  color: matches > 0 ? colors.accent : colors.muted,
+                ),
+              ),
+            ),
+          IconButton(
+            key: const Key('terminal-find-close'),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(LucideIcons.x, size: 16, color: colors.muted2),
+            onPressed: onClose,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Floating pill bar shown when text is selected in place on the terminal.
+class _SelectionBar extends StatelessWidget {
+  const _SelectionBar({
+    required this.onCopy,
+    required this.onSelectAll,
+    required this.onHistory,
+    required this.onClear,
+  });
+
+  final VoidCallback onCopy;
+  final VoidCallback onSelectAll;
+  final VoidCallback onHistory;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    Widget action({
+      required Key key,
+      required IconData icon,
+      required String label,
+      required VoidCallback onTap,
+      bool primary = false,
+    }) => InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: primary ? colors.accent : colors.text),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: context.typo.sansBody.copyWith(
+                fontSize: BayaType.caption,
+                fontWeight: primary ? FontWeight.w600 : FontWeight.w500,
+                color: primary ? colors.accent : colors.text,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    return Material(
+      key: const Key('terminal-selection-bar'),
+      color: colors.surface,
+      elevation: 4,
+      shape: StadiumBorder(side: BorderSide(color: colors.border)),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          action(
+            key: const Key('terminal-selection-copy'),
+            icon: LucideIcons.copy,
+            label: l10n.copySelection,
+            onTap: onCopy,
+            primary: true,
+          ),
+          Container(width: 1, height: 18, color: colors.border),
+          action(
+            key: const Key('terminal-selection-all'),
+            icon: LucideIcons.textSelect,
+            label: l10n.selectAll,
+            onTap: onSelectAll,
+          ),
+          Container(width: 1, height: 18, color: colors.border),
+          action(
+            key: const Key('terminal-selection-history'),
+            icon: LucideIcons.history,
+            label: l10n.earlierOutput,
+            onTap: onHistory,
+          ),
+          Container(width: 1, height: 18, color: colors.border),
+          InkWell(
+            key: const Key('terminal-selection-clear'),
+            onTap: onClear,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              child: Icon(LucideIcons.x, size: 14, color: colors.muted2),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Floating pill bar shown when the user taps an OSC 8 or plain URL in the grid.
+class _LinkBar extends StatelessWidget {
+  const _LinkBar({
+    required this.uri,
+    required this.onOpen,
+    required this.onCopy,
+    required this.onClose,
+  });
+
+  final String uri;
+  final VoidCallback onOpen;
+  final VoidCallback onCopy;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    return Material(
+      key: const Key('terminal-link-pill'),
+      color: colors.surface,
+      elevation: 4,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: colors.border),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+        child: Row(
+          children: [
+            Icon(LucideIcons.link, size: 14, color: colors.accent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                uri,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: context.typo.monoSmall.copyWith(
+                  fontSize: BayaType.caption,
+                  color: colors.text,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            TextButton(
+              key: const Key('terminal-link-open'),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: onOpen,
+              child: Text(l10n.openLink),
+            ),
+            IconButton(
+              key: const Key('terminal-link-copy'),
+              visualDensity: VisualDensity.compact,
+              icon: Icon(LucideIcons.copy, size: 14, color: colors.muted2),
+              tooltip: l10n.copy,
+              onPressed: onCopy,
+            ),
+            IconButton(
+              key: const Key('terminal-link-close'),
+              visualDensity: VisualDensity.compact,
+              icon: Icon(LucideIcons.x, size: 14, color: colors.muted2),
+              onPressed: onClose,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

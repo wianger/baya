@@ -28,7 +28,9 @@ import 'package:app/ui/terminals/wheel_driver.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:libghostty/libghostty.dart' as vt;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 part 'terminal_controls.dart';
 part 'terminal_history_page.dart';
@@ -71,10 +73,14 @@ class _TerminalPageState extends State<TerminalPage>
     with WidgetsBindingObserver, KeyboardFollow {
   late final _ghostty = GhosttyController(
     onOutput: (data) => _stream?.input(data),
+    onClipboardCopy: _handleOsc52Copy,
   );
+  final GlobalKey _screenKey = GlobalKey();
   final _keysFocus = FocusNode();
   final _line = TextEditingController();
   final _lineFocus = FocusNode();
+  final _findController = TextEditingController();
+  final _findFocus = FocusNode();
   late HerdrTerminal _info = widget.terminal;
   TerminalStream? _stream;
   StreamSubscription<void>? _bytes;
@@ -94,10 +100,22 @@ class _TerminalPageState extends State<TerminalPage>
   late double _fontSize = widget.fontSize.clamp(_minFont, _maxFont);
   _Input _input = _Input.compose;
 
+  /// For `fixed: true` desktop panes, scale the whole grid to fit the phone
+  /// viewport instead of panning horizontally at 1:1 size.
+  bool _fitWidth = false;
+
+  /// Whether the in-terminal search bar is visible.
+  bool _finding = false;
+  int _findMatches = 0;
+
+  /// Active link tapped in the terminal (OSC 8 or plain URL).
+  String? _activeLink;
+
   /// Scrolled back from the newest output: the way back down shows.
   bool _scrolledBack = false;
+  bool _hasSelection = false;
 
-  /// While pinching: the size it started at, and the grid to show.
+  /// While pinching or showing transient status pills (e.g. OSC 52 copied).
   double? _pinchFrom;
   String? _grid;
   Timer? _gridHide;
@@ -110,14 +128,15 @@ class _TerminalPageState extends State<TerminalPage>
   void initState() {
     super.initState();
     followKeyboard();
-    _ghostty.addListener(_scrolled);
+    _ghostty.addListener(_onTerminalChanged);
     // Its status (waiting for an answer, working) as hc reports it.
     _changes = widget.repository.changes.listen((_) => _refresh());
     // The terminals beside it, for the tabs.
     unawaited(_refresh());
     // At its own size: no layout to wait for.
     if (widget.fixed) {
-      _ghostty.resize(_size.$1, _size.$2, 8, 16);
+      final cell = terminalCellSize(_fontSize);
+      _ghostty.resize(_size.$1, _size.$2, cell.width, cell.height);
       unawaited(_attach(_size.$1, _size.$2));
     }
   }
@@ -134,12 +153,28 @@ class _TerminalPageState extends State<TerminalPage>
     _hold?.cancel();
     _wheel.dispose();
     _ghostty
-      ..removeListener(_scrolled)
+      ..removeListener(_onTerminalChanged)
       ..dispose();
     _keysFocus.dispose();
     _line.dispose();
     _lineFocus.dispose();
+    _findController.dispose();
+    _findFocus.dispose();
     super.dispose();
+  }
+
+  void _handleOsc52Copy(String text) {
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+    if (!mounted) return;
+    _showPill(context.l10n.copied);
+  }
+
+  void _showPill(String text) {
+    _gridHide?.cancel();
+    setState(() => _grid = text);
+    _gridHide = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _grid = null);
+    });
   }
 
   /// The terminals beside this one: its herdr-app space's, else its
@@ -229,9 +264,20 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  void _scrolled() {
+  void _onTerminalChanged() {
     final back = _ghostty.scrolledBack > 0;
-    if (back != _scrolledBack && mounted) setState(() => _scrolledBack = back);
+    final hasSel = _ghostty.hasSelection;
+    final matches = _finding ? _ghostty.countVisibleMatches() : 0;
+    if ((back != _scrolledBack ||
+            hasSel != _hasSelection ||
+            matches != _findMatches) &&
+        mounted) {
+      setState(() {
+        _scrolledBack = back;
+        _hasSelection = hasSel;
+        _findMatches = matches;
+      });
+    }
   }
 
   void _toBottom() => _ghostty.toBottom();
@@ -249,13 +295,7 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  void _showGrid(int cols, int rows) {
-    _gridHide?.cancel();
-    setState(() => _grid = '$cols × $rows');
-    _gridHide = Timer(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _grid = null);
-    });
-  }
+  void _showGrid(int cols, int rows) => _showPill('$cols × $rows');
 
   Future<void> _attach(int cols, int rows) async {
     if (_attaching || _stream != null || _ended != null) return;
@@ -295,7 +335,8 @@ class _TerminalPageState extends State<TerminalPage>
   void _sized((int, int) size) {
     if (size == _size) return;
     setState(() => _size = size);
-    _ghostty.resize(size.$1, size.$2, 8, 16);
+    final cell = terminalCellSize(_fontSize);
+    _ghostty.resize(size.$1, size.$2, cell.width, cell.height);
   }
 
   /// Text typed straight into the terminal, with the key bar's one-shot
@@ -318,11 +359,22 @@ class _TerminalPageState extends State<TerminalPage>
     _toBottom();
   }
 
-  void _key(_Key key) {
+  void _key(_Key key, {bool shift = false}) {
     unawaited(HapticFeedback.selectionClick());
+    final ctrl = _ctrl;
     final alt = _alt;
     if (_ctrl || _alt) setState(() => _ctrl = _alt = false);
-    _stream?.input(key.sequence(alt: alt, application: _ghostty.cursorKeys));
+    final encoded = _ghostty.encodeKey(
+      key.vtKey,
+      ctrl: ctrl,
+      alt: alt,
+      shift: shift,
+    );
+    _stream?.input(
+      encoded.isNotEmpty
+          ? encoded
+          : key.sequence(alt: alt, application: _ghostty.cursorKeys),
+    );
     _toBottom();
   }
 
@@ -332,27 +384,59 @@ class _TerminalPageState extends State<TerminalPage>
     _toBottom();
   }
 
-  /// The composer's line, as the program takes a paste, then Enter.
+  /// The composer's line, encoded safely for bracketed paste, then Enter.
   void _submit() {
     final text = _line.text;
     unawaited(HapticFeedback.lightImpact());
     if (text.isNotEmpty) {
-      if (_ghostty.bracketedPaste) {
-        // Strip bracketed-paste end markers so pasted text cannot inject keys.
-        final safe = text.replaceAll('\x1b[201~', '');
-        _stream?.input('\x1b[200~$safe\x1b[201~');
-      } else {
-        _stream?.input(text);
-      }
+      _stream?.input(_ghostty.encodePaste(text));
     }
     _stream?.input('\r');
     _line.clear();
     _toBottom();
   }
 
-  /// A tap on the terminal is for typing: the keyboard comes up, for the
-  /// line composed or (keys mode) straight into the terminal.
-  void _tapped() {
+  /// Maps a global pointer coordinate to a `(col, row)` cell in `_ghostty`,
+  /// accounting for padding and any `FittedBox` scaling.
+  (int, int)? _cellAtGlobal(Offset globalPosition) {
+    final box = _screenKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    final local = box.globalToLocal(globalPosition);
+    if (local.dx < 0 ||
+        local.dy < 0 ||
+        local.dx > box.size.width ||
+        local.dy > box.size.height) {
+      return null;
+    }
+    final cell = terminalCellSize(_fontSize);
+    final col = ((local.dx - kTerminalHorizontalInset) / cell.width).floor();
+    final row = (local.dy / cell.height).floor();
+    if (col < 0 || row < 0 || col >= _ghostty.cols || row >= _ghostty.rows) {
+      return null;
+    }
+    return (col, row);
+  }
+
+  /// A tap on the terminal clears selection, reveals a tapped link if present,
+  /// or brings up the keyboard for typing.
+  void _tapped(Offset globalPosition) {
+    if (_ghostty.hasSelection) {
+      _ghostty.clearSelection();
+      return;
+    }
+    final cell = _cellAtGlobal(globalPosition);
+    if (cell != null) {
+      final uri = _ghostty.hyperlinkAt(cell.$1, cell.$2);
+      if (uri != null && uri.isNotEmpty) {
+        final parsed = Uri.tryParse(uri);
+        if (parsed != null &&
+            (parsed.scheme == 'http' || parsed.scheme == 'https')) {
+          setState(() => _activeLink = uri);
+          return;
+        }
+      }
+    }
+    if (_activeLink != null) setState(() => _activeLink = null);
     if (_ended != null) return;
     final focus = _input == _Input.compose ? _lineFocus : _keysFocus;
     // Already its field's (the keyboard put away by hand): show it again.
@@ -360,6 +444,47 @@ class _TerminalPageState extends State<TerminalPage>
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
     }
     focus.requestFocus();
+  }
+
+  Future<void> _copySelection() async {
+    final text = _ghostty.selectedText;
+    if (text != null && text.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: text));
+      unawaited(HapticFeedback.selectionClick());
+      if (mounted) _showPill(context.l10n.copied);
+    }
+    _ghostty.clearSelection();
+  }
+
+  void _toggleFind() {
+    unawaited(HapticFeedback.selectionClick());
+    setState(() {
+      _finding = !_finding;
+      if (!_finding) {
+        _findController.clear();
+        _ghostty.searchQuery = '';
+        _findMatches = 0;
+      }
+    });
+    if (_finding) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _findFocus.requestFocus();
+      });
+    }
+  }
+
+  void _onFindChanged(String query) {
+    _ghostty.searchQuery = query;
+    setState(() => _findMatches = _ghostty.countVisibleMatches());
+  }
+
+  Future<void> _openActiveLink() async {
+    final raw = _activeLink;
+    if (raw == null) return;
+    final uri = Uri.tryParse(raw);
+    setState(() => _activeLink = null);
+    if (uri == null) return;
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
   void _toggleInput() {
@@ -402,9 +527,14 @@ class _TerminalPageState extends State<TerminalPage>
         : null;
     _hold?.cancel();
     if (_pointers.length == 1) {
+      final global = event.position;
       _hold = Timer(const Duration(milliseconds: 550), () {
         _touch = null;
         unawaited(HapticFeedback.mediumImpact());
+        final cell = _cellAtGlobal(global);
+        if (cell != null && _ghostty.selectWordAt(cell.$1, cell.$2)) {
+          return;
+        }
         unawaited(_openHistory());
       });
     }
@@ -452,7 +582,7 @@ class _TerminalPageState extends State<TerminalPage>
         _pointers.isEmpty &&
         (event.localPosition - touch.$1).distance < 12 &&
         event.timeStamp - touch.$2 < const Duration(milliseconds: 350)) {
-      _tapped();
+      _tapped(event.position);
     }
     if (_pointers.length < 2 && _pinchFrom != null) {
       if (_fontSize != _pinchFrom) {
@@ -511,10 +641,16 @@ class _TerminalPageState extends State<TerminalPage>
     ),
   );
 
-  /// A fixed terminal at its own size: wider than the phone, it is dragged
-  /// sideways; taller, its bottom (where an agent asks) shows.
+  /// A fixed terminal at its own size: either scaled cleanly to fit the phone
+  /// viewport (overview) or shown 1:1 and dragged sideways.
   Widget _fit(Widget view) {
     if (!widget.fixed) return view;
+    if (_fitWidth) {
+      return SizedBox.expand(
+        key: const Key('terminal-fit-box'),
+        child: FittedBox(alignment: Alignment.topCenter, child: view),
+      );
+    }
     return SingleChildScrollView(
       key: const Key('terminal-sideways'),
       scrollDirection: Axis.horizontal,
@@ -539,6 +675,22 @@ class _TerminalPageState extends State<TerminalPage>
         subtitle: '${info.address} · ${info.folder}',
         monoSubtitle: true,
         actions: [
+          if (widget.fixed)
+            HeaderAction(
+              key: const Key('terminal-fit-width'),
+              icon: _fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
+              tooltip: _fitWidth ? l10n.actualSize : l10n.fitToWidth,
+              onPressed: () {
+                unawaited(HapticFeedback.selectionClick());
+                setState(() => _fitWidth = !_fitWidth);
+              },
+            ),
+          HeaderAction(
+            key: const Key('terminal-find-toggle'),
+            icon: LucideIcons.search,
+            tooltip: l10n.findInTerminal,
+            onPressed: _toggleFind,
+          ),
           HeaderAction(
             key: const Key('terminal-new'),
             icon: LucideIcons.squarePlus,
@@ -559,6 +711,14 @@ class _TerminalPageState extends State<TerminalPage>
                 onPick: _switchTo,
                 onClose: _close,
               ),
+            if (_finding)
+              _FindBar(
+                controller: _findController,
+                focusNode: _findFocus,
+                matches: _findMatches,
+                onChanged: _onFindChanged,
+                onClose: _toggleFind,
+              ),
             Expanded(
               child: Stack(
                 children: [
@@ -568,18 +728,59 @@ class _TerminalPageState extends State<TerminalPage>
                     onPointerUp: _up,
                     onPointerCancel: _up,
                     child: _fit(
-                      GhosttyView(
-                        key: const Key('terminal-screen'),
-                        controller: _ghostty,
-                        fontSize: _fontSize,
-                        fixed: widget.fixed,
-                        onResize: _resized,
+                      KeyedSubtree(
+                        key: _screenKey,
+                        child: GhosttyView(
+                          key: const Key('terminal-screen'),
+                          controller: _ghostty,
+                          fontSize: _fontSize,
+                          fixed: widget.fixed,
+                          onResize: _resized,
+                        ),
                       ),
                     ),
                   ),
                   // Keys mode: what the phone's keyboard types goes in.
                   if (live && _input == _Input.keys)
                     _RawKeys(focus: _keysFocus, onText: _output, onKey: _key),
+                  // In-place selection actions: Copy, Select All, Full History.
+                  if (_hasSelection)
+                    Positioned(
+                      top: 10,
+                      left: 12,
+                      right: 12,
+                      child: Center(
+                        child: _SelectionBar(
+                          onCopy: _copySelection,
+                          onSelectAll: _ghostty.selectAll,
+                          onHistory: () {
+                            _ghostty.clearSelection();
+                            unawaited(_openHistory());
+                          },
+                          onClear: _ghostty.clearSelection,
+                        ),
+                      ),
+                    ),
+                  // Tapped hyperlink pill: open in browser or copy.
+                  if (_activeLink != null)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: _LinkBar(
+                        uri: _activeLink!,
+                        onOpen: _openActiveLink,
+                        onCopy: () {
+                          final uri = _activeLink!;
+                          setState(() => _activeLink = null);
+                          unawaited(
+                            Clipboard.setData(ClipboardData(text: uri)),
+                          );
+                          _showPill(l10n.copied);
+                        },
+                        onClose: () => setState(() => _activeLink = null),
+                      ),
+                    ),
                   // The grid while pinching: the program's new size.
                   Positioned(
                     top: 12,
@@ -600,28 +801,29 @@ class _TerminalPageState extends State<TerminalPage>
                   ),
                   // Back in the scrollback: further back is the whole
                   // history as text, on its own page.
-                  Positioned(
-                    top: 10,
-                    left: 0,
-                    right: 0,
-                    child: Center(
-                      child: AnimatedScale(
-                        scale: _scrolledBack ? 1 : 0,
-                        duration: BayaMotion.standard,
-                        curve: BayaMotion.spring,
-                        child: ActionChip(
-                          key: const Key('terminal-earlier'),
-                          avatar: const Icon(LucideIcons.history, size: 16),
-                          label: Text(l10n.earlierOutput),
-                          onPressed: _openHistory,
-                          shape: const StadiumBorder(),
+                  if (!_hasSelection)
+                    Positioned(
+                      top: 10,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: AnimatedScale(
+                          scale: _scrolledBack ? 1 : 0,
+                          duration: BayaMotion.standard,
+                          curve: BayaMotion.spring,
+                          child: ActionChip(
+                            key: const Key('terminal-earlier'),
+                            avatar: const Icon(LucideIcons.history, size: 16),
+                            label: Text(l10n.earlierOutput),
+                            onPressed: _openHistory,
+                            shape: const StadiumBorder(),
+                          ),
                         ),
                       ),
                     ),
-                  ),
                   Positioned(
                     right: 14,
-                    bottom: 12,
+                    bottom: _activeLink != null ? 64 : 12,
                     child: AnimatedScale(
                       scale: _scrolledBack ? 1 : 0,
                       duration: BayaMotion.standard,
@@ -679,6 +881,7 @@ class _TerminalPageState extends State<TerminalPage>
                   }
                 },
                 onKey: _key,
+                onShiftTab: () => _key(_Key.tab, shift: true),
                 onText: _send,
               ),
               _Composer(

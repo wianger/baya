@@ -1,23 +1,28 @@
 /// The terminal engine: Ghostty's libghostty-vt keeps the screen
-/// (parsing, scrollback, modes), and this view paints it.
+/// (parsing, scrollback, modes, selection, palette), and this view paints it.
 ///
-/// Painting follows the research notes: rows the engine reports unchanged
-/// are replayed from a recorded picture, so an idle or slowly changing
-/// screen costs almost nothing; each glyph is laid out once per style and
-/// cached; and every glyph is placed in its cells and squeezed to fit them,
-/// so Nerd Font icons and wide characters line up as on the computer.
+/// Painting records unchanged rows as cached `ui.Picture`s, merges adjacent
+/// cell backgrounds to avoid subpixel seams, renders box-drawing and block
+/// elements procedurally to exact cell bounds (no row-gap seams), draws full
+/// SGR styles (bold, italic, faint, inverse, underline styles, strikethrough,
+/// overline), honors native cursor shapes, and squeezes wide/Nerd-Font glyphs
+/// into their wcwidth cell span.
 library;
 
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:libghostty/libghostty.dart' as vt;
+
+/// Horizontal padding on the left/right edges of the terminal canvas.
+const double kTerminalHorizontalInset = 6;
 
 /// How fast the engine took the bytes and how long a frame took to paint,
 /// for comparing engines on the phone.
@@ -58,20 +63,52 @@ class TerminalStats extends ChangeNotifier {
       'p95 ${paintP95.toStringAsFixed(1)} ms';
 }
 
+/// Converts a Flutter [Color] into a libghostty [vt.RgbColor].
+vt.RgbColor _toVtRgb(Color color) => vt.RgbColor(
+  (color.r * 255).round().clamp(0, 255),
+  (color.g * 255).round().clamp(0, 255),
+  (color.b * 255).round().clamp(0, 255),
+);
+
+/// Measured monospace cell size for [fontSize].
+({double width, double height}) terminalCellSize(double fontSize) {
+  final metrics = _CellMetrics.of(fontSize);
+  return (width: metrics.width, height: metrics.height);
+}
+
+final _plainUrlPattern = RegExp(r'https?://[^\s<>\[\]()"`\x27]+');
+
 /// The engine, fed bytes from the computer; answers it writes (cursor
-/// reports, device attributes) go to [onOutput].
+/// reports, device attributes, color scheme replies) go to [onOutput].
 class GhosttyController extends ChangeNotifier {
-  GhosttyController({required this.onOutput, int scrollback = 10000}) {
-    terminal
-      ..scrollbackMaxLines = scrollback
-      ..onWritePty = (data) => onOutput(String.fromCharCodes(data));
+  GhosttyController({
+    required this.onOutput,
+    int scrollback = 10000,
+    this.onClipboardCopy,
+  }) {
+    terminal.scrollbackMaxLines = scrollback;
+    terminal.onWritePty = (data) =>
+        onOutput(utf8.decode(data, allowMalformed: true));
+    terminal.onColorScheme = () =>
+        _isDark ? vt.ColorScheme.dark : vt.ColorScheme.light;
+    terminal.onXtversion = () => 'baya';
+    terminal.onRenderHold = _handleRenderHold;
+    terminal.onClipboardWrite = _handleClipboardWrite;
   }
 
   final void Function(String) onOutput;
+  final void Function(String text)? onClipboardCopy;
   final vt.Terminal terminal = vt.Terminal(cols: 80, rows: 24);
+  final vt.KeyEncoder _keyEncoder = vt.KeyEncoder();
+  final vt.KeyEvent _keyEvent = vt.KeyEvent();
   final stats = TerminalStats();
   bool _scheduled = false;
+  bool _renderHeld = false;
   Timer? _syncWatchdog;
+  bool _isDark = true;
+  int _themeKey = 0;
+  String _searchQuery = '';
+  int _cacheEpoch = 0;
 
   int get cols => _cols;
   int get rows => _rows;
@@ -87,15 +124,130 @@ class GhosttyController extends ChangeNotifier {
   bool get sgrMouse => terminal.modeGet(const vt.TerminalMode.sgrMouse());
   bool get syncOutput => terminal.modeGet(const vt.TerminalMode.syncOutput());
 
+  /// Current case-insensitive search highlight query.
+  String get searchQuery => _searchQuery;
+  set searchQuery(String value) {
+    final trimmed = value.trim();
+    if (trimmed == _searchQuery) return;
+    _searchQuery = trimmed;
+    _cacheEpoch++;
+    _repaint();
+  }
+
+  bool get hasSelection => terminal.selection != null;
+
+  String? get selectedText =>
+      terminal.formatSelection(unwrap: true, trim: true);
+
+  /// Configures libghostty's default colors and harmonious 256-color palette
+  /// for the active theme so ANSI 16-color output stays legible in both dark
+  /// and light modes.
+  void applyTheme({
+    required Color foreground,
+    required Color background,
+    required Color cursor,
+    required bool dark,
+  }) {
+    final key = Object.hash(
+      foreground.toARGB32(),
+      background.toARGB32(),
+      cursor.toARGB32(),
+      dark,
+    );
+    if (key == _themeKey) return;
+    final brightnessChanged = _themeKey != 0 && _isDark != dark;
+    _themeKey = key;
+    _isDark = dark;
+    final fg = _toVtRgb(foreground);
+    final bg = _toVtRgb(background);
+    final cur = _toVtRgb(cursor);
+    terminal
+      ..foreground = fg
+      ..background = bg
+      ..cursorColor = cur
+      ..palette = vt.generateColorPalette(background: bg, foreground: fg);
+    _cacheEpoch++;
+    if (brightnessChanged &&
+        terminal.modeGet(const vt.TerminalMode.colorSchemeReport())) {
+      final reply = (dark ? vt.ColorScheme.dark : vt.ColorScheme.light)
+          .encode();
+      onOutput(reply);
+    }
+  }
+
+  void _handleRenderHold(bool held) {
+    _renderHeld = held;
+    if (held) {
+      _syncWatchdog ??= Timer(const Duration(milliseconds: 120), () {
+        _syncWatchdog = null;
+        _renderHeld = false;
+        _repaint();
+      });
+    } else {
+      _syncWatchdog?.cancel();
+      _syncWatchdog = null;
+      _repaint();
+    }
+  }
+
+  vt.ClipboardWriteResult _handleClipboardWrite(vt.ClipboardWrite write) {
+    if (write.contents.isEmpty) return vt.ClipboardWriteResult.success;
+    final preferred = write.contents.firstWhere(
+      (c) => c.mime.startsWith('text/plain') && c.data.isNotEmpty,
+      orElse: () => write.contents.first,
+    );
+    if (preferred.data.isEmpty) return vt.ClipboardWriteResult.unsupported;
+    final text = utf8.decode(preferred.data, allowMalformed: true);
+    if (onClipboardCopy != null) {
+      onClipboardCopy!(text);
+    } else {
+      unawaited(Clipboard.setData(ClipboardData(text: text)));
+    }
+    return vt.ClipboardWriteResult.success;
+  }
+
+  /// Encodes a key press using libghostty's stateful KeyEncoder (synced with
+  /// DECCKM, DECBKM, modifyOtherKeys, and Kitty keyboard protocol flags).
+  String encodeKey(
+    vt.Key key, {
+    bool ctrl = false,
+    bool alt = false,
+    bool shift = false,
+    String? text,
+  }) {
+    var mods = const vt.Mods.none();
+    if (ctrl) mods = mods | const vt.Mods.ctrl();
+    if (alt) mods = mods | const vt.Mods.alt();
+    if (shift) mods = mods | const vt.Mods.shift();
+    _keyEncoder.sync(terminal);
+    _keyEvent
+      ..action = vt.KeyAction.press
+      ..key = key
+      ..mods = mods
+      ..consumedMods = const vt.Mods.none()
+      ..composing = false
+      ..unshiftedCodepoint = 0
+      ..utf8 = text;
+    return _keyEncoder.encode(_keyEvent);
+  }
+
+  /// Encodes pasted text safely for the terminal's current bracketed-paste
+  /// mode, stripping control-byte / escape-sequence injection payloads.
+  String encodePaste(String text) {
+    final encoded = vt.pasteEncode(text, bracketed: bracketedPaste);
+    return utf8.decode(encoded, allowMalformed: true);
+  }
+
   void write(Uint8List bytes) {
     final watch = Stopwatch()..start();
     terminal.write(bytes);
     stats.wrote(bytes.length, watch.elapsed);
     // Honor DEC 2026 synchronized output: defer painting until the program
     // finishes its atomic frame (with a 120 ms safety cap).
-    if (syncOutput) {
+    if (_renderHeld || syncOutput) {
       _syncWatchdog ??= Timer(const Duration(milliseconds: 120), () {
         _syncWatchdog = null;
+        _renderHeld = false;
         _repaint();
       });
       return;
@@ -118,30 +270,113 @@ class GhosttyController extends ChangeNotifier {
     _repaint();
   }
 
-  /// Lines scrolled back from the newest, as far as this view knows.
-  int get scrolledBack => _back;
-  int _back = 0;
+  /// Lines scrolled back from the newest, read accurately from libghostty's
+  /// scrollbar so it never drifts past the actual scrollback buffer.
+  int get scrolledBack {
+    final sb = terminal.scrollbar;
+    return math.max(0, sb.total - sb.visible - sb.offset);
+  }
 
   /// Scrolls the view [lines] up (negative) or down.
   void scroll(int lines) {
     if (lines == 0) return;
     terminal.scrollViewport(lines);
-    _back = math.max(0, _back - lines);
     _repaint();
   }
 
   void toBottom() {
     terminal.scrollToBottom();
-    _back = 0;
     _repaint();
+  }
+
+  /// Selects the word under viewport cell `(col, row)`.
+  bool selectWordAt(int col, int row) {
+    if (_cols <= 0 || _rows <= 0) return false;
+    final clampedCol = col.clamp(0, _cols - 1);
+    final clampedRow = row.clamp(0, _rows - 1);
+    try {
+      final ref = vt.GridRef.at(
+        terminal,
+        vt.Position(row: clampedRow, col: clampedCol),
+        pointTag: vt.PointTag.viewport,
+      );
+      final sel = terminal.selectWord(ref);
+      if (sel == null) return false;
+      terminal.selection = sel;
+      _cacheEpoch++;
+      _repaint();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void selectAll() {
+    final sel = terminal.selectAll();
+    if (sel == null) return;
+    terminal.selection = sel;
+    _cacheEpoch++;
+    _repaint();
+  }
+
+  void clearSelection() {
+    if (terminal.selection == null) return;
+    terminal.selection = null;
+    _cacheEpoch++;
+    _repaint();
+  }
+
+  /// Returns an OSC 8 hyperlink URI or plain `http(s)://` URL at viewport cell
+  /// `(col, row)`, or `null` if none is there.
+  String? hyperlinkAt(int col, int row) {
+    if (col < 0 || row < 0 || col >= _cols || row >= _rows) return null;
+    try {
+      final ref = vt.GridRef.at(
+        terminal,
+        vt.Position(row: row, col: col),
+        pointTag: vt.PointTag.viewport,
+      );
+      final osc = ref.hyperlinkUri;
+      if (osc != null && osc.isNotEmpty) return osc;
+    } catch (_) {
+      // Out of bounds: fall through to plain-text URL scan.
+    }
+    final lines = text.split('\n');
+    if (row >= lines.length) return null;
+    final line = lines[row];
+    for (final match in _plainUrlPattern.allMatches(line)) {
+      if (col >= match.start && col < match.end) {
+        return match.group(0)?.replaceAll(RegExp(r'[.,;:!?]+$'), '');
+      }
+    }
+    return null;
+  }
+
+  /// Counts case-insensitive occurrences of [_searchQuery] on the visible grid.
+  int countVisibleMatches() {
+    if (_searchQuery.isEmpty) return 0;
+    final lower = _searchQuery.toLowerCase();
+    var count = 0;
+    for (final line in text.split('\n')) {
+      final hay = line.toLowerCase();
+      var from = 0;
+      while (true) {
+        final idx = hay.indexOf(lower, from);
+        if (idx < 0) break;
+        count++;
+        from = idx + lower.length;
+      }
+    }
+    return count;
   }
 
   /// A fresh screen: the computer paints it again after a reconnect.
   void reset() {
     _syncWatchdog?.cancel();
     _syncWatchdog = null;
+    _renderHeld = false;
     terminal.reset();
-    _back = 0;
+    _cacheEpoch++;
     _repaint();
   }
 
@@ -158,7 +393,10 @@ class GhosttyController extends ChangeNotifier {
         cells.reset(rows);
         final line = StringBuffer();
         while (cells.next()) {
-          if (cells.wide == vt.CellWidth.spacerTail) continue;
+          if (cells.wide == vt.CellWidth.spacerTail ||
+              cells.wide == vt.CellWidth.spacerHead) {
+            continue;
+          }
           line.write(cells.hasText ? cells.content : ' ');
         }
         lines.add(line.toString().trimRight());
@@ -171,18 +409,34 @@ class GhosttyController extends ChangeNotifier {
     }
   }
 
-  bool _disposed = false;
-  (double, int, int)? _rowCacheKey;
+  /// Recorded row pictures owned by this controller so they are disposed
+  /// cleanly when the terminal closes or its metrics/theme change.
   final List<ui.Picture?> _rowPictures = [];
+  double? _cachedCellWidth;
+  int? _cachedFg;
+  int? _cachedBg;
+  int _cachedEpoch = -1;
 
-  /// Prepares the per-row Picture cache for the given cell width and theme
-  /// colors, disposing stale GPU pictures whenever metrics or theme change.
-  bool _prepareRowCache(double width, int fg, int bg) {
-    final key = (width, fg, bg);
-    if (_rowCacheKey == key) return false;
-    _clearRowPictures();
-    _rowCacheKey = key;
-    return true;
+  bool _prepareRowCache(double cellWidth, int fg, int bg) {
+    final stale =
+        _cachedCellWidth != cellWidth ||
+        _cachedFg != fg ||
+        _cachedBg != bg ||
+        _cachedEpoch != _cacheEpoch;
+    if (stale) {
+      _clearRowPictures();
+      _cachedCellWidth = cellWidth;
+      _cachedFg = fg;
+      _cachedBg = bg;
+      _cachedEpoch = _cacheEpoch;
+    }
+    return stale;
+  }
+
+  void _trimRowPictures(int count) {
+    while (_rowPictures.length > count) {
+      _rowPictures.removeLast()?.dispose();
+    }
   }
 
   void _clearRowPictures() {
@@ -190,39 +444,46 @@ class GhosttyController extends ChangeNotifier {
       picture?.dispose();
     }
     _rowPictures.clear();
-    _rowCacheKey = null;
   }
 
-  /// At most one paint per frame, however many writes came in.
+  /// At most one paint per vsync: a burst of frames coalesces into one.
   void _repaint() {
-    if (_scheduled || _disposed) return;
+    if (_scheduled) return;
     _scheduled = true;
-    SchedulerBinding.instance.scheduleFrameCallback((_) {
+    final scheduler = SchedulerBinding.instance;
+    if (scheduler.schedulerPhase == SchedulerPhase.idle) {
+      scheduler.scheduleFrame();
+    }
+    scheduler.addPostFrameCallback((_) {
       _scheduled = false;
       if (!_disposed) notifyListeners();
     });
-    SchedulerBinding.instance.scheduleFrame();
   }
+
+  bool _disposed = false;
 
   @override
   void dispose() {
     _disposed = true;
     _syncWatchdog?.cancel();
-    _syncWatchdog = null;
     _clearRowPictures();
+    _keyEvent.dispose();
+    _keyEncoder.dispose();
     terminal.dispose();
     stats.dispose();
     super.dispose();
   }
 }
 
+/// Paints [controller]'s screen; when [fixed] is false, sizes the grid to
+/// fit the view and reports each change through [onResize].
 class GhosttyView extends StatefulWidget {
   const GhosttyView({
     super.key,
     required this.controller,
     required this.fontSize,
-    required this.onResize,
     this.fixed = false,
+    required this.onResize,
   });
 
   final GhosttyController controller;
@@ -255,12 +516,22 @@ class _GhosttyViewState extends State<GhosttyView> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    widget.controller.applyTheme(
+      foreground: colors.text,
+      background: colors.bg,
+      cursor: colors.text,
+      dark: dark,
+    );
     final metrics = _CellMetrics.of(widget.fontSize);
     if (widget.fixed) {
       final c = widget.controller;
       return RepaintBoundary(
         child: CustomPaint(
-          size: Size(12 + c.cols * metrics.width, c.rows * metrics.height),
+          size: Size(
+            kTerminalHorizontalInset * 2 + c.cols * metrics.width,
+            c.rows * metrics.height,
+          ),
           painter: _GhosttyPainter(
             controller: c,
             state: _state,
@@ -270,6 +541,8 @@ class _GhosttyViewState extends State<GhosttyView> {
             foreground: colors.text,
             background: colors.bg,
             cursor: colors.text,
+            selectionColor: colors.accent.withValues(alpha: .28),
+            matchColor: colors.warning.withValues(alpha: .36),
           ),
         ),
       );
@@ -278,7 +551,9 @@ class _GhosttyViewState extends State<GhosttyView> {
       builder: (context, constraints) {
         final cols = math.max(
           10,
-          ((constraints.maxWidth - 12) / metrics.width).floor(),
+          ((constraints.maxWidth - kTerminalHorizontalInset * 2) /
+                  metrics.width)
+              .floor(),
         );
         final rows = math.max(
           4,
@@ -305,6 +580,8 @@ class _GhosttyViewState extends State<GhosttyView> {
               foreground: colors.text,
               background: colors.bg,
               cursor: colors.text,
+              selectionColor: colors.accent.withValues(alpha: .28),
+              matchColor: colors.warning.withValues(alpha: .36),
             ),
           ),
         );
@@ -361,6 +638,8 @@ class _GhosttyPainter extends CustomPainter {
     required this.foreground,
     required this.background,
     required this.cursor,
+    required this.selectionColor,
+    required this.matchColor,
   }) : super(repaint: controller);
 
   final GhosttyController controller;
@@ -371,22 +650,46 @@ class _GhosttyPainter extends CustomPainter {
   final Color foreground;
   final Color background;
   final Color cursor;
+  final Color selectionColor;
+  final Color matchColor;
 
   /// Laid-out glyphs by text and style.
   static final _glyphs = <(String, int, bool, bool, double), ui.Paragraph>{};
+
+  int _resolveCellColor(
+    vt.CellColor? color,
+    List<vt.RgbColor> palette,
+    int fallback,
+  ) => switch (color) {
+    vt.RgbColor() => color.toArgb32,
+    vt.PaletteColor(:final index) when index >= 0 && index < palette.length =>
+      palette[index].toArgb32,
+    _ => fallback,
+  };
 
   @override
   void paint(Canvas canvas, Size size) {
     final watch = Stopwatch()..start();
     final dirty = state.update(controller.terminal);
-    // A new text size or theme color draws every row again.
+    final termColors = state.colors;
+    final defaultFg = termColors.foreground.toArgb32;
+    final defaultBg = termColors.background.toArgb32;
+    final palette = termColors.palette;
+
+    // Paint viewport background if OSC 11 changed it from the scaffold bg.
+    if (defaultBg != background.toARGB32()) {
+      canvas.drawRect(Offset.zero & size, Paint()..color = Color(defaultBg));
+    }
+
+    // A new text size, theme, selection, or search query draws every row again.
     final stale = controller._prepareRowCache(
       metrics.width,
-      foreground.toARGB32(),
-      background.toARGB32(),
+      defaultFg,
+      defaultBg,
     );
     final pictures = controller._rowPictures;
     final full = stale || dirty == vt.DirtyState.full;
+    final queryLower = controller.searchQuery.toLowerCase();
     rows.reset(state);
     var y = 0;
     while (rows.next()) {
@@ -395,61 +698,509 @@ class _GhosttyPainter extends CustomPainter {
       }
       if (full || rows.dirty || pictures[y] == null) {
         pictures[y]?.dispose();
-        pictures[y] = _recordRow();
+        pictures[y] = _recordRow(defaultFg, defaultBg, palette, queryLower);
         rows.dirty = false;
       }
       canvas.drawPicture(pictures[y]!);
       canvas.translate(0, metrics.height);
       y++;
     }
+    controller._trimRowPictures(y);
     canvas.translate(0, -metrics.height * y);
     state.dirty = vt.DirtyState.clean;
-    final at = state.cursor;
-    if (at.visible && at.viewportHasValue) {
-      canvas.drawRect(
-        Rect.fromLTWH(
-          6 + at.viewportX * metrics.width,
-          at.viewportY * metrics.height,
-          metrics.width,
-          metrics.height,
-        ),
-        Paint()..color = cursor.withValues(alpha: .55),
-      );
-    }
+    _paintCursor(canvas, termColors.cursor?.toArgb32 ?? cursor.toARGB32());
     controller.stats.painted(watch.elapsed);
   }
 
-  ui.Picture _recordRow() {
+  void _paintCursor(Canvas canvas, int cursorArgb) {
+    final at = state.cursor;
+    if (!at.visible || !at.viewportHasValue) return;
+    final x = kTerminalHorizontalInset + at.viewportX * metrics.width;
+    final y = at.viewportY * metrics.height;
+    final w = metrics.width;
+    final h = metrics.height;
+    final c = Color(cursorArgb);
+    switch (at.visualStyle) {
+      case vt.CursorShape.bar:
+        canvas.drawRect(
+          Rect.fromLTWH(x, y + 1, 2.0, math.max(2, h - 2)),
+          Paint()..color = c,
+        );
+      case vt.CursorShape.underline:
+        canvas.drawRect(
+          Rect.fromLTWH(x, y + h - 2.2, w, 2.0),
+          Paint()..color = c,
+        );
+      case vt.CursorShape.blockHollow:
+        canvas.drawRect(
+          Rect.fromLTWH(x + 0.75, y + 0.75, w - 1.5, h - 1.5),
+          Paint()
+            ..color = c
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5,
+        );
+      case vt.CursorShape.block:
+        canvas.drawRect(
+          Rect.fromLTWH(x, y, w, h),
+          Paint()..color = c.withValues(alpha: .55),
+        );
+    }
+  }
+
+  ui.Picture _recordRow(
+    int defaultFg,
+    int defaultBg,
+    List<vt.RgbColor> palette,
+    String queryLower,
+  ) {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
+    final rowBuf = queryLower.isNotEmpty ? StringBuffer() : null;
+    final matchCols = <int>{};
+
+    // Pass 1: collect cell descriptors so we can merge contiguous backgrounds
+    // (eliminating hairline subpixel seams) and run search matching on the row.
+    final bgRuns = <({double left, double right, int color})>[];
+    final selectedCols = <({double left, double right})>[];
+    final drawCells =
+        <
+          ({
+            int col,
+            double x,
+            double width,
+            int fg,
+            int codepoint,
+            String text,
+            bool hasText,
+            vt.Style style,
+            bool hasHyperlink,
+          })
+        >[];
+
     cells.reset(rows);
     while (cells.next()) {
-      if (cells.wide == vt.CellWidth.spacerTail) continue;
+      if (cells.wide == vt.CellWidth.spacerTail ||
+          cells.wide == vt.CellWidth.spacerHead) {
+        continue;
+      }
       final span = cells.wide == vt.CellWidth.wide ? 2 : 1;
-      final x = 6 + cells.col * metrics.width;
+      final x = kTerminalHorizontalInset + cells.col * metrics.width;
       final width = metrics.width * span;
       final style = cells.style;
       var fg = cells.foregroundArgb;
       var bg = cells.backgroundArgb;
-      if (style.inverse) (fg, bg) = (bg ?? background.toARGB32(), fg);
+      if (style.inverse) {
+        // Properly invert default foreground onto background as well.
+        (fg, bg) = (bg ?? defaultBg, fg ?? defaultFg);
+      }
       if (bg != null) {
+        if (bgRuns.isNotEmpty &&
+            bgRuns.last.color == bg &&
+            (bgRuns.last.right - x).abs() < 0.5) {
+          final prev = bgRuns.removeLast();
+          bgRuns.add((left: prev.left, right: x + width, color: bg));
+        } else {
+          bgRuns.add((left: x, right: x + width, color: bg));
+        }
+      }
+      if (cells.isSelected) {
+        selectedCols.add((left: x, right: x + width));
+      }
+      var fgColor = fg ?? defaultFg;
+      if (style.faint) {
+        fgColor = Color(fgColor).withValues(alpha: .56).toARGB32();
+      }
+      final hasText = cells.hasText && !style.invisible;
+      final text = hasText ? cells.content : '';
+      if (rowBuf != null) {
+        rowBuf.write(hasText ? text : ' ');
+      }
+      if (hasText ||
+          style.underline != vt.UnderlineStyle.none ||
+          style.strikethrough ||
+          style.overline ||
+          cells.hasHyperlink) {
+        drawCells.add((
+          col: cells.col,
+          x: x,
+          width: width,
+          fg: fgColor,
+          codepoint: hasText ? cells.codepoint : 0,
+          text: text,
+          hasText: hasText,
+          style: style,
+          hasHyperlink: cells.hasHyperlink,
+        ));
+      }
+    }
+
+    if (rowBuf != null && queryLower.isNotEmpty) {
+      final line = rowBuf.toString().toLowerCase();
+      var from = 0;
+      while (true) {
+        final idx = line.indexOf(queryLower, from);
+        if (idx < 0) break;
+        for (var c = idx; c < idx + queryLower.length; c++) {
+          matchCols.add(c);
+        }
+        from = idx + queryLower.length;
+      }
+    }
+
+    // Paint merged background rectangles (slight +0.35 overlap prevents DPR gaps).
+    final bgPaint = Paint();
+    for (final run in bgRuns) {
+      bgPaint.color = Color(run.color);
+      canvas.drawRect(
+        Rect.fromLTRB(run.left, 0, run.right + 0.35, metrics.height + 0.35),
+        bgPaint,
+      );
+    }
+
+    // Paint search match highlights.
+    if (matchCols.isNotEmpty) {
+      final mPaint = Paint()..color = matchColor;
+      for (final col in matchCols) {
+        final x = kTerminalHorizontalInset + col * metrics.width;
         canvas.drawRect(
-          Rect.fromLTWH(x, 0, width, metrics.height),
-          Paint()..color = Color(bg),
+          Rect.fromLTWH(x, 0, metrics.width, metrics.height),
+          mPaint,
         );
       }
-      if (!cells.hasText || style.invisible) continue;
-      final color = fg ?? foreground.toARGB32();
-      final glyph = _glyph(cells.content, color, style.bold, style.italic);
-      // Into its cells: squeezed when the font draws it wider.
-      final natural = glyph.maxIntrinsicWidth;
-      canvas.save();
-      canvas.translate(x, 0);
-      if (natural > width + .5) canvas.scale(width / natural, 1);
-      canvas.drawParagraph(glyph, Offset.zero);
-      canvas.restore();
     }
+
+    // Paint selection highlights.
+    if (selectedCols.isNotEmpty) {
+      final sPaint = Paint()..color = selectionColor;
+      for (final sel in selectedCols) {
+        canvas.drawRect(
+          Rect.fromLTRB(sel.left, 0, sel.right + 0.35, metrics.height),
+          sPaint,
+        );
+      }
+    }
+
+    // Pass 2: paint glyphs, procedural box-drawing/block elements, and text decorations.
+    for (final cell in drawCells) {
+      if (cell.hasText) {
+        if (!_drawProceduralBoxOrBlock(
+          canvas,
+          cell.codepoint,
+          cell.x,
+          cell.width,
+          metrics.height,
+          Color(cell.fg),
+        )) {
+          final glyph = _glyph(
+            cell.text,
+            cell.fg,
+            cell.style.bold,
+            cell.style.italic,
+          );
+          final natural = glyph.maxIntrinsicWidth;
+          canvas.save();
+          canvas.translate(cell.x, 0);
+          if (natural > cell.width + .5) {
+            canvas.scale(cell.width / natural, 1);
+          }
+          canvas.drawParagraph(glyph, Offset.zero);
+          canvas.restore();
+        }
+      }
+
+      final underline = cell.style.underline;
+      if (underline != vt.UnderlineStyle.none || cell.hasHyperlink) {
+        final ulColor = cell.style.underlineColor != null
+            ? _resolveCellColor(cell.style.underlineColor, palette, cell.fg)
+            : cell.fg;
+        _drawUnderline(
+          canvas,
+          cell.x,
+          cell.width,
+          metrics.height,
+          Color(ulColor),
+          underline != vt.UnderlineStyle.none
+              ? underline
+              : vt.UnderlineStyle.dotted,
+        );
+      }
+      if (cell.style.strikethrough) {
+        final yMid = metrics.height * 0.52;
+        canvas.drawLine(
+          Offset(cell.x, yMid),
+          Offset(cell.x + cell.width, yMid),
+          Paint()
+            ..color = Color(cell.fg)
+            ..strokeWidth = 1.0,
+        );
+      }
+      if (cell.style.overline) {
+        canvas.drawLine(
+          Offset(cell.x, 0.8),
+          Offset(cell.x + cell.width, 0.8),
+          Paint()
+            ..color = Color(cell.fg)
+            ..strokeWidth = 1.0,
+        );
+      }
+    }
+
     return recorder.endRecording();
+  }
+
+  void _drawUnderline(
+    Canvas canvas,
+    double x,
+    double w,
+    double h,
+    Color color,
+    vt.UnderlineStyle style,
+  ) {
+    final y = h - 1.5;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.0
+      ..style = PaintingStyle.stroke;
+    switch (style) {
+      case vt.UnderlineStyle.none:
+        return;
+      case vt.UnderlineStyle.single:
+        canvas.drawLine(Offset(x, y), Offset(x + w, y), paint);
+      case vt.UnderlineStyle.double:
+        canvas.drawLine(Offset(x, y - 1.6), Offset(x + w, y - 1.6), paint);
+        canvas.drawLine(Offset(x, y), Offset(x + w, y), paint);
+      case vt.UnderlineStyle.dotted:
+        for (var dx = 0.0; dx < w; dx += 3.0) {
+          canvas.drawLine(
+            Offset(x + dx, y),
+            Offset(math.min(x + w, x + dx + 1.2), y),
+            paint,
+          );
+        }
+      case vt.UnderlineStyle.dashed:
+        canvas.drawLine(Offset(x + 0.5, y), Offset(x + w * 0.65, y), paint);
+      case vt.UnderlineStyle.curly:
+        final path = Path()..moveTo(x, y);
+        final mid = x + w / 2;
+        path
+          ..quadraticBezierTo(x + w * 0.25, y - 2.0, mid, y)
+          ..quadraticBezierTo(x + w * 0.75, y + 2.0, x + w, y);
+        canvas.drawPath(path, paint);
+    }
+  }
+
+  /// Procedurally paints common Unicode box-drawing (`U+2500..U+257F`) and
+  /// block elements (`U+2580..U+259F`) to exact cell bounds so TUI borders
+  /// and progress bars connect seamlessly with zero row-height gaps.
+  bool _drawProceduralBoxOrBlock(
+    Canvas canvas,
+    int cp,
+    double x,
+    double w,
+    double h,
+    Color color,
+  ) {
+    if (cp < 0x2500 || cp > 0x259F) return false;
+
+    // Block elements U+2580..U+259F
+    if (cp >= 0x2580 && cp <= 0x259F) {
+      final fill = Paint()..color = color;
+      if (cp == 0x2588) {
+        // Full block █
+        canvas.drawRect(Rect.fromLTWH(x, 0, w + 0.35, h + 0.35), fill);
+        return true;
+      }
+      if (cp == 0x2580) {
+        // Upper half ▀
+        canvas.drawRect(Rect.fromLTWH(x, 0, w + 0.35, h / 2), fill);
+        return true;
+      }
+      if (cp >= 0x2581 && cp <= 0x2587) {
+        // Lower 1/8..7/8 blocks ▁..▇
+        final frac = (cp - 0x2580) / 8.0;
+        final bh = h * frac;
+        canvas.drawRect(Rect.fromLTWH(x, h - bh, w + 0.35, bh + 0.35), fill);
+        return true;
+      }
+      if (cp >= 0x2589 && cp <= 0x258F) {
+        // Left 7/8..1/8 blocks ▉..▏
+        final frac = (0x2590 - cp) / 8.0;
+        canvas.drawRect(Rect.fromLTWH(x, 0, w * frac, h + 0.35), fill);
+        return true;
+      }
+      if (cp == 0x2590) {
+        // Right half ▐
+        canvas.drawRect(
+          Rect.fromLTWH(x + w / 2, 0, w / 2 + 0.35, h + 0.35),
+          fill,
+        );
+        return true;
+      }
+      if (cp == 0x2591 || cp == 0x2592 || cp == 0x2593) {
+        // Light/medium/dark shade ░▒▓
+        final alpha = cp == 0x2591 ? 0.25 : (cp == 0x2592 ? 0.5 : 0.75);
+        canvas.drawRect(
+          Rect.fromLTWH(x, 0, w + 0.35, h + 0.35),
+          Paint()..color = color.withValues(alpha: color.a * alpha),
+        );
+        return true;
+      }
+      return false;
+    }
+
+    // Common light, heavy, rounded, and double box-drawing characters.
+    final cx = x + w / 2;
+    final cy = h / 2;
+    final light = math.max(1.0, (metrics.style.fontSize ?? 13) * 0.085);
+    final heavy = light * 1.9;
+    Paint stroke(double sw) => Paint()
+      ..color = color
+      ..strokeWidth = sw
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.square;
+
+    void segs({
+      double up = 0,
+      double down = 0,
+      double left = 0,
+      double right = 0,
+    }) {
+      if (up > 0) canvas.drawLine(Offset(cx, 0), Offset(cx, cy), stroke(up));
+      if (down > 0) {
+        canvas.drawLine(Offset(cx, cy), Offset(cx, h), stroke(down));
+      }
+      if (left > 0) {
+        canvas.drawLine(Offset(x, cy), Offset(cx, cy), stroke(left));
+      }
+      if (right > 0) {
+        canvas.drawLine(Offset(cx, cy), Offset(x + w, cy), stroke(right));
+      }
+    }
+
+    switch (cp) {
+      case 0x2500: // ─
+        canvas.drawLine(Offset(x, cy), Offset(x + w, cy), stroke(light));
+        return true;
+      case 0x2501: // ━
+        canvas.drawLine(Offset(x, cy), Offset(x + w, cy), stroke(heavy));
+        return true;
+      case 0x2502: // │
+        canvas.drawLine(Offset(cx, 0), Offset(cx, h), stroke(light));
+        return true;
+      case 0x2503: // ┃
+        canvas.drawLine(Offset(cx, 0), Offset(cx, h), stroke(heavy));
+        return true;
+      case 0x250C: // ┌
+        segs(down: light, right: light);
+        return true;
+      case 0x250F: // ┏
+        segs(down: heavy, right: heavy);
+        return true;
+      case 0x2510: // ┐
+        segs(down: light, left: light);
+        return true;
+      case 0x2513: // ┓
+        segs(down: heavy, left: heavy);
+        return true;
+      case 0x2514: // └
+        segs(up: light, right: light);
+        return true;
+      case 0x2517: // ┗
+        segs(up: heavy, right: heavy);
+        return true;
+      case 0x2518: // ┘
+        segs(up: light, left: light);
+        return true;
+      case 0x251B: // ┛
+        segs(up: heavy, left: heavy);
+        return true;
+      case 0x251C: // ├
+        segs(up: light, down: light, right: light);
+        return true;
+      case 0x2523: // ┣
+        segs(up: heavy, down: heavy, right: heavy);
+        return true;
+      case 0x2524: // ┤
+        segs(up: light, down: light, left: light);
+        return true;
+      case 0x252B: // ┫
+        segs(up: heavy, down: heavy, left: heavy);
+        return true;
+      case 0x252C: // ┬
+        segs(left: light, right: light, down: light);
+        return true;
+      case 0x2533: // ┳
+        segs(left: heavy, right: heavy, down: heavy);
+        return true;
+      case 0x2534: // ┴
+        segs(left: light, right: light, up: light);
+        return true;
+      case 0x253B: // ┻
+        segs(left: heavy, right: heavy, up: heavy);
+        return true;
+      case 0x253C: // ┼
+        segs(up: light, down: light, left: light, right: light);
+        return true;
+      case 0x254B: // ╋
+        segs(up: heavy, down: heavy, left: heavy, right: heavy);
+        return true;
+      case 0x256D: // ╭ rounded top-left
+        final r = math.min(w, h) * 0.45;
+        final p = Path()
+          ..moveTo(cx, h)
+          ..lineTo(cx, cy + r)
+          ..quadraticBezierTo(cx, cy, cx + r, cy)
+          ..lineTo(x + w, cy);
+        canvas.drawPath(p, stroke(light));
+        return true;
+      case 0x256E: // ╮ rounded top-right
+        final r = math.min(w, h) * 0.45;
+        final p = Path()
+          ..moveTo(x, cy)
+          ..lineTo(cx - r, cy)
+          ..quadraticBezierTo(cx, cy, cx, cy + r)
+          ..lineTo(cx, h);
+        canvas.drawPath(p, stroke(light));
+        return true;
+      case 0x256F: // ╯ rounded bottom-right
+        final r = math.min(w, h) * 0.45;
+        final p = Path()
+          ..moveTo(cx, 0)
+          ..lineTo(cx, cy - r)
+          ..quadraticBezierTo(cx, cy, cx - r, cy)
+          ..lineTo(x, cy);
+        canvas.drawPath(p, stroke(light));
+        return true;
+      case 0x2570: // ╰ rounded bottom-left
+        final r = math.min(w, h) * 0.45;
+        final p = Path()
+          ..moveTo(cx, 0)
+          ..lineTo(cx, cy - r)
+          ..quadraticBezierTo(cx, cy, cx + r, cy)
+          ..lineTo(x + w, cy);
+        canvas.drawPath(p, stroke(light));
+        return true;
+      case 0x2550: // ═
+        final d = light * 1.4;
+        canvas.drawLine(
+          Offset(x, cy - d),
+          Offset(x + w, cy - d),
+          stroke(light),
+        );
+        canvas.drawLine(
+          Offset(x, cy + d),
+          Offset(x + w, cy + d),
+          stroke(light),
+        );
+        return true;
+      case 0x2551: // ║
+        final d = light * 1.4;
+        canvas.drawLine(Offset(cx - d, 0), Offset(cx - d, h), stroke(light));
+        canvas.drawLine(Offset(cx + d, 0), Offset(cx + d, h), stroke(light));
+        return true;
+      default:
+        return false;
+    }
   }
 
   ui.Paragraph _glyph(String text, int color, bool bold, bool italic) {
@@ -492,6 +1243,8 @@ class _GhosttyPainter extends CustomPainter {
   @override
   bool shouldRepaint(_GhosttyPainter old) =>
       old.metrics.width != metrics.width ||
+      old.metrics.height != metrics.height ||
       old.foreground != foreground ||
-      old.background != background;
+      old.background != background ||
+      old.cursor != cursor;
 }

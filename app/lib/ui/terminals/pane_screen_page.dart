@@ -42,7 +42,9 @@ class PaneScreenPage extends StatefulWidget {
   State<PaneScreenPage> createState() => _PaneScreenPageState();
 }
 
-final _ansi = RegExp(r'\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*\x07');
+final _ansi = RegExp(
+  r'\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)',
+);
 
 /// Cells a line takes: wide characters (CJK, emoji) take two.
 int _cells(String line) {
@@ -69,6 +71,7 @@ class _PaneScreenPageState extends State<PaneScreenPage>
   final _lineFocus = FocusNode();
   double _font = 13;
   bool _fontLoaded = false;
+  bool _fitWidth = false;
 
   // One finger: a tap, or a drag that turns the wheel. Two: a pinch.
   final _pointers = <int, Offset>{};
@@ -159,9 +162,10 @@ class _PaneScreenPageState extends State<PaneScreenPage>
           _screen.write(Uint8List.fromList(utf8.encode(patch.toString())));
         }
       } else {
+        final cell = terminalCellSize(_font);
         _screen
           ..reset()
-          ..resize(cols, math.max(1, lines.length), 8, 16)
+          ..resize(cols, math.max(1, lines.length), cell.width, cell.height)
           ..write(
             Uint8List.fromList(
               utf8.encode('\x1b[H\x1b[2J${lines.join('\r\n')}'),
@@ -357,6 +361,15 @@ class _PaneScreenPageState extends State<PaneScreenPage>
         subtitle: l10n.paneScreenHint,
         actions: [
           HeaderAction(
+            key: const Key('pane-fit-width'),
+            icon: _fitWidth ? LucideIcons.maximize2 : LucideIcons.minimize2,
+            tooltip: _fitWidth ? l10n.actualSize : l10n.fitToWidth,
+            onPressed: () {
+              unawaited(HapticFeedback.selectionClick());
+              setState(() => _fitWidth = !_fitWidth);
+            },
+          ),
+          HeaderAction(
             key: const Key('pane-to-window'),
             icon: LucideIcons.appWindow,
             tooltip: l10n.moveToHerdrApp,
@@ -385,29 +398,43 @@ class _PaneScreenPageState extends State<PaneScreenPage>
                   ),
                 ),
               ),
-            // The pane at its own size, the rest of it a drag sideways.
+            // The pane at its own size (dragged sideways) or scaled to fit.
             Expanded(
               child: Listener(
                 onPointerDown: _down,
                 onPointerMove: _move,
                 onPointerUp: _up,
                 onPointerCancel: _up,
-                child: SingleChildScrollView(
-                  key: const Key('pane-screen-sideways'),
-                  scrollDirection: Axis.horizontal,
-                  // Up and down is the program's wheel, not this view.
-                  child: SingleChildScrollView(
-                    physics: const NeverScrollableScrollPhysics(),
-                    reverse: true,
-                    child: GhosttyView(
-                      key: const Key('pane-screen'),
-                      controller: _screen,
-                      fontSize: _font,
-                      fixed: true,
-                      onResize: (_, _) {},
-                    ),
-                  ),
-                ),
+                child: _fitWidth
+                    ? SizedBox.expand(
+                        key: const Key('pane-screen-fit-box'),
+                        child: FittedBox(
+                          alignment: Alignment.topCenter,
+                          child: GhosttyView(
+                            key: const Key('pane-screen'),
+                            controller: _screen,
+                            fontSize: _font,
+                            fixed: true,
+                            onResize: (_, _) {},
+                          ),
+                        ),
+                      )
+                    : SingleChildScrollView(
+                        key: const Key('pane-screen-sideways'),
+                        scrollDirection: Axis.horizontal,
+                        // Up and down is the program's wheel, not this view.
+                        child: SingleChildScrollView(
+                          physics: const NeverScrollableScrollPhysics(),
+                          reverse: true,
+                          child: GhosttyView(
+                            key: const Key('pane-screen'),
+                            controller: _screen,
+                            fontSize: _font,
+                            fixed: true,
+                            onResize: (_, _) {},
+                          ),
+                        ),
+                      ),
               ),
             ),
             SizedBox(

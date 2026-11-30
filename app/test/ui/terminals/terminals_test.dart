@@ -560,6 +560,93 @@ void main() {
       expect(find.text('line 1'), findsNothing);
     },
   );
+
+  testWidgets(
+    'fixed terminal toggles fit-to-width, finds matches, and sends Shift+Tab',
+    (tester) async {
+      final link = _Link();
+      await tester.pumpWidget(
+        _app(
+          TerminalPage(
+            repository: TerminalsRepository(link),
+            terminal: HerdrTerminal.fromJson({
+              ..._t('t1'),
+              'cols': 120,
+              'rows': 30,
+            }),
+            fixed: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Fit-to-width toggle switches from horizontal scroll to FittedBox.
+      expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('terminal-fit-width')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-fit-box')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('terminal-fit-width')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-sideways')), findsOneWidget);
+
+      // In-terminal search counts visible matches.
+      link.paint('alpha beta alpha\r\n');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('terminal-find-toggle')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('terminal-find-input')),
+        'alpha',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('terminal-find-close')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('terminal-find-bar')), findsNothing);
+
+      // Shift+Tab sends backtab CSI Z via libghostty KeyEncoder.
+      await tester.tap(find.byKey(const Key('terminal-key-shift-tab')));
+      await tester.pump();
+      expect(link.typed.last, '\x1b[Z');
+    },
+  );
+
+  test('GhosttyController supports OSC 52 copy, word selection, hyperlinks, and search', () {
+    String? copied;
+    final ctrl = GhosttyController(
+      onOutput: (_) {},
+      onClipboardCopy: (text) => copied = text,
+    );
+    addTearDown(ctrl.dispose);
+    ctrl.applyTheme(
+      foreground: const Color(0xFFE6EDF3),
+      background: const Color(0xFF0D1117),
+      cursor: const Color(0xFF58A6FF),
+      dark: true,
+    );
+    ctrl.write(
+      Uint8List.fromList(
+        utf8.encode(
+          'hello world https://example.com/docs\r\n'
+          '\x1b]8;;https://ghostty.org\x07Ghostty\x1b]8;;\x07\r\n'
+          '\x1b]52;c;${base64Encode(utf8.encode('from-remote'))}\x07',
+        ),
+      ),
+    );
+
+    expect(copied, 'from-remote');
+    expect(ctrl.selectWordAt(1, 0), isTrue);
+    expect(ctrl.hasSelection, isTrue);
+    expect(ctrl.selectedText, 'hello');
+    ctrl.clearSelection();
+    expect(ctrl.hasSelection, isFalse);
+
+    expect(ctrl.hyperlinkAt(15, 0), 'https://example.com/docs');
+    expect(ctrl.hyperlinkAt(2, 1), 'https://ghostty.org');
+
+    ctrl.searchQuery = 'ghostty';
+    expect(ctrl.countVisibleMatches(), 1);
+  });
 }
 
 /// A computer whose first paint arrives before its answer to the attach.
