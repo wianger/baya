@@ -42,6 +42,7 @@ class MainActivity : FlutterActivity() {
         WebPreviewPlatformView.register(flutterEngine)
         NetworkMonitor.attach(this, flutterEngine.dartExecutor.binaryMessenger)
         ClipboardBridge.attach(this, flutterEngine.dartExecutor.binaryMessenger)
+        NativeCrypto.attach(flutterEngine.dartExecutor.binaryMessenger)
 
         textToSpeech = TextToSpeech(this) { status ->
             if (status != TextToSpeech.SUCCESS) return@TextToSpeech
@@ -181,6 +182,7 @@ class MainActivity : FlutterActivity() {
         Launcher.detach()
         Moonlight.detach(this)
         NetworkMonitor.detach()
+        NativeCrypto.detach()
         textToSpeech?.stop()
         textToSpeech?.shutdown()
         textToSpeech = null

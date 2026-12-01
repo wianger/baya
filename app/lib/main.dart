@@ -7,6 +7,7 @@ import 'package:app/data/device/device_name.dart';
 import 'package:app/data/hosts/hosts.dart';
 import 'package:app/data/launcher/launcher.dart';
 import 'package:app/data/preferences/preferences.dart';
+import 'package:app/data/transport/native_crypto.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/pairing/backed_up_identity_store.dart';
 import 'package:app/routing/adaptive.dart';
@@ -29,6 +30,7 @@ final bool _underTest = Platform.environment.containsKey('FLUTTER_TEST');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  BayaNativeCryptography.install();
   registerAppFontLicenses();
   // Before any host connects, so each one learns what to call this phone.
   await deviceName();

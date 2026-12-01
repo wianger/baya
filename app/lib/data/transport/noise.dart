@@ -29,7 +29,7 @@ const int maxPiece = maxNoiseMessage - _tagLen - 1;
 
 final BigInt _p = (BigInt.one << 255) - BigInt.from(19);
 final _x25519 = X25519();
-final _aead = Chacha20.poly1305Aead();
+Chacha20 get _aead => Chacha20.poly1305Aead();
 final _sha256 = Sha256();
 final _hmac = Hmac.sha256();
 
