@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -42,6 +43,7 @@ object Agents {
     private const val ACCENT = 0xFFE0A93B.toInt()
     private const val WORKING_COLOR = 0xFF3B6FE8.toInt()
     private const val WAITING_COLOR = 0xFFF59E0B.toInt()
+    private const val REMAINING_COLOR = 0xFF334155.toInt()
 
     private var channel: MethodChannel? = null
 
@@ -78,6 +80,26 @@ object Agents {
                             false
                         }
                     )
+                    "openPromotedSettings" -> {
+                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                            Intent(Settings.ACTION_MANAGE_APP_PROMOTED_NOTIFICATIONS).apply {
+                                data = Uri.fromParts("package", activity.packageName, null)
+                            }
+                        } else {
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                            }
+                        }
+                        try {
+                            activity.startActivity(intent)
+                        } catch (_: Exception) {
+                            activity.startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                                }
+                            )
+                        }
+                    }
                     "launch" -> {
                         val session = launch
                         launch = null
@@ -206,25 +228,51 @@ object Agents {
         if (since > 0) builder.setWhen(since).setShowWhen(true).setUsesChronometer(true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             // Android 16 Live Update: promoted ongoing pill in the status bar,
-            // lock screen, and top of the notification shade using ProgressStyle
-            // for both active work and waiting-for-approval states.
+            // lock screen, and top of the notification shade using multi-segment
+            // ProgressStyle + tracker icon + milestone checkpoint.
             builder.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) })
+            builder.setColorized(false)
             (content["chip"] as? String)?.let { builder.setShortCriticalText(it) }
             val progress = (content["progress"] as? Number)?.toInt()
             val maxProgress = (content["maxProgress"] as? Number)?.toInt()
             val waiting = content["waiting"] == true
             val style = Notification.ProgressStyle()
+                .setProgressTrackerIcon(Icon.createWithResource(context, R.drawable.ic_stat_baya))
             if (progress != null && maxProgress != null && maxProgress > 0) {
                 val clamped = progress.coerceIn(0, maxProgress)
                 val segColor = if (waiting) WAITING_COLOR else WORKING_COLOR
+                val segments = mutableListOf<Notification.ProgressStyle.Segment>()
+                if (clamped > 0) {
+                    segments.add(Notification.ProgressStyle.Segment(clamped).setColor(segColor))
+                }
+                val rest = maxProgress - clamped
+                if (rest > 0) {
+                    segments.add(Notification.ProgressStyle.Segment(rest).setColor(REMAINING_COLOR))
+                }
+                if (segments.isEmpty()) {
+                    segments.add(Notification.ProgressStyle.Segment(maxProgress).setColor(segColor))
+                }
                 style
                     .setStyledByProgress(true)
-                    .setProgressSegments(listOf(Notification.ProgressStyle.Segment(maxProgress).setColor(segColor)))
+                    .setProgressSegments(segments)
                     .setProgress(clamped)
+                if (waiting) {
+                    style.setProgressPoints(
+                        listOf(Notification.ProgressStyle.Point(clamped).setColor(WAITING_COLOR))
+                    )
+                }
             } else if (waiting) {
                 style
                     .setStyledByProgress(true)
-                    .setProgressSegments(listOf(Notification.ProgressStyle.Segment(100).setColor(WAITING_COLOR)))
+                    .setProgressSegments(
+                        listOf(
+                            Notification.ProgressStyle.Segment(50).setColor(WAITING_COLOR),
+                            Notification.ProgressStyle.Segment(50).setColor(REMAINING_COLOR),
+                        )
+                    )
+                    .setProgressPoints(
+                        listOf(Notification.ProgressStyle.Point(50).setColor(WAITING_COLOR))
+                    )
                     .setProgress(50)
             } else if (content["busy"] == true) {
                 style.setProgressIndeterminate(true)

@@ -67,7 +67,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     return all.where((h) => h.isOnline).firstOrNull ?? all.first;
   }
 
-  Future<void> _refresh({bool silent = false}) async {
+  Future<void> _refresh({bool silent = false, bool force = false}) async {
     if (!mounted) return;
     _again?.cancel();
     final hosts = context.read<Hosts>();
@@ -91,7 +91,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
       await host.measureRtt();
       final data = await host.call(
         '_baya/observability',
-        const {},
+        force ? const {'force': true} : const {},
         const Duration(seconds: 10),
       );
       if (!mounted || _hostKey != targetKey) return;
@@ -146,12 +146,14 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             HeaderAction(
               icon: LucideIcons.refreshCw,
               tooltip: l10n.refreshMetrics,
-              onPressed: _loading ? null : () => unawaited(_refresh()),
+              onPressed: _loading
+                  ? null
+                  : () => unawaited(_refresh(force: true)),
             ),
           ],
         ).asAppBar(context),
         body: RefreshIndicator(
-          onRefresh: _refresh,
+          onRefresh: () => _refresh(force: true),
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560),
@@ -219,7 +221,13 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         for (final q in raw)
           if (q is Map) q.cast<String, dynamic>(),
     ];
-    if (quotas.isEmpty) return const [];
+    final rawStatus = snap['probeStatus'];
+    final failedProbes = [
+      if (rawStatus is List)
+        for (final s in rawStatus)
+          if (s is Map && s['status'] == 'failed') s.cast<String, dynamic>(),
+    ];
+    if (quotas.isEmpty && failedProbes.isEmpty) return const [];
     final locale = Localizations.localeOf(context).toLanguageTag();
     String window(int minutes) => minutes >= 1440 && minutes % 1440 == 0
         ? l10n.quotaWindowDays(minutes ~/ 1440)
@@ -284,6 +292,19 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
                       resets: resets(w),
                     ),
                 ],
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+      ],
+      if (failedProbes.isNotEmpty) ...[
+        BayaGroup(
+          children: [
+            for (final fp in failedProbes)
+              BayaRow(
+                icon: LucideIcons.triangleAlert,
+                label: _agentName(fp['agent'] as String? ?? ''),
+                subtitle: (fp['error'] as String?) ?? 'probe failed',
               ),
           ],
         ),

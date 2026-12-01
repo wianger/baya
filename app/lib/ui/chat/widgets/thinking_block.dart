@@ -137,6 +137,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
                         child: AgentMarkdown(
                           text,
                           selectable: widget.complete,
+                          streaming: !widget.complete,
                           fontSize: BayaType.subhead,
                           color: colors.muted2,
                         ),

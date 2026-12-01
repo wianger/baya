@@ -1,6 +1,8 @@
 /// A line diff of two texts, grouped into hunks with a little context.
 library;
 
+import 'dart:isolate';
+
 enum DiffKind { context, added, removed }
 
 class DiffLine {
@@ -59,7 +61,82 @@ List<DiffHunk> lineDiff(
     }
   }
   hunks.add(lines.sublist(start, end));
-  return hunks;
+  return [for (final h in hunks) _annotateIntraLineSpans(h)];
+}
+
+/// Runs [lineDiff] in a background isolate for large inputs to keep UI frames smooth.
+Future<List<DiffHunk>> lineDiffAsync(
+  String? oldText,
+  String newText, {
+  int context = 3,
+  int firstLine = 1,
+}) => Isolate.run(
+  () => lineDiff(oldText, newText, context: context, firstLine: firstLine),
+);
+
+/// Computes lightweight prefix/suffix intra-line changed spans for adjacent
+/// removed/added line pairs so `HunkLines` highlights the exact edited words.
+DiffHunk _annotateIntraLineSpans(DiffHunk hunk) {
+  final out = List<DiffLine>.from(hunk);
+  var i = 0;
+  while (i < out.length) {
+    if (out[i].kind != DiffKind.removed) {
+      i++;
+      continue;
+    }
+    final remStart = i;
+    while (i < out.length && out[i].kind == DiffKind.removed) {
+      i++;
+    }
+    final addStart = i;
+    while (i < out.length && out[i].kind == DiffKind.added) {
+      i++;
+    }
+    final pairs = (addStart - remStart) < (i - addStart)
+        ? (addStart - remStart)
+        : (i - addStart);
+    for (var p = 0; p < pairs; p++) {
+      final rem = out[remStart + p];
+      final add = out[addStart + p];
+      if (rem.spans != null || add.spans != null) continue;
+      final a = rem.text;
+      final b = add.text;
+      if (a == b || a.length > 1000 || b.length > 1000) continue;
+      var pre = 0;
+      final minLen = a.length < b.length ? a.length : b.length;
+      while (pre < minLen && a.codeUnitAt(pre) == b.codeUnitAt(pre)) {
+        pre++;
+      }
+      var suf = 0;
+      while (suf < minLen - pre &&
+          a.codeUnitAt(a.length - 1 - suf) ==
+              b.codeUnitAt(b.length - 1 - suf)) {
+        suf++;
+      }
+      if (pre == 0 && suf == 0) continue;
+      final remEnd = a.length - suf;
+      final addEnd = b.length - suf;
+      if (remEnd > pre) {
+        out[remStart + p] = DiffLine(
+          rem.kind,
+          rem.text,
+          oldNumber: rem.oldNumber,
+          newNumber: rem.newNumber,
+          spans: [(pre, remEnd)],
+        );
+      }
+      if (addEnd > pre) {
+        out[addStart + p] = DiffLine(
+          add.kind,
+          add.text,
+          oldNumber: add.oldNumber,
+          newNumber: add.newNumber,
+          spans: [(pre, addEnd)],
+        );
+      }
+    }
+  }
+  return out;
 }
 
 List<DiffLine> _diff(List<String> a, List<String> b, int firstLine) {

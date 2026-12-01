@@ -63,6 +63,7 @@ int _align8(double value, int minVal, int maxVal) {
   ScreenQuality quality,
   double refresh, {
   Size? displaySize,
+  bool matchOrientation = false,
 }) {
   final fast = refresh >= 100 ? 120 : 60;
   return switch (quality) {
@@ -75,10 +76,14 @@ int _align8(double value, int minVal, int maxVal) {
           bitrate: fast == 120 ? 80000 : 50000,
         );
       }
-      final longSide = max(displaySize.width, displaySize.height);
-      final shortSide = min(displaySize.width, displaySize.height);
-      final w = _align8(longSide, 640, 3840);
-      final h = _align8(shortSide, 360, 2160);
+      final rawW = matchOrientation
+          ? displaySize.width
+          : max(displaySize.width, displaySize.height);
+      final rawH = matchOrientation
+          ? displaySize.height
+          : min(displaySize.width, displaySize.height);
+      final w = _align8(rawW, 360, 3840);
+      final h = _align8(rawH, 360, 3840);
       return (
         width: w,
         height: h,

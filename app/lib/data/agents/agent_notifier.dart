@@ -207,6 +207,18 @@ class MethodChannelAgentNotifier implements AgentNotifier {
     }
   }
 
+  /// Whether Android 16+ allows this app to promote Live Updates to the status bar.
+  Future<bool> canPostPromoted() async {
+    try {
+      return await _channel.invokeMethod<bool>('canPostPromoted') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Opens Android 16's Promoted Notifications / Live Updates system settings.
+  Future<void> openPromotedSettings() => _call('openPromotedSettings');
+
   @override
   Stream<TappedAction> get actions => _actions.stream;
 

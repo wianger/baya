@@ -14,7 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 /// app's dark/mono look. Links open in the system browser (url_launcher);
 /// code blocks get a copy button. Tolerant of partial markdown so it can also
 /// drive the live streaming bubble.
-class AgentMarkdown extends StatelessWidget {
+class AgentMarkdown extends StatefulWidget {
   const AgentMarkdown(
     this.data, {
     super.key,
@@ -39,15 +39,93 @@ class AgentMarkdown extends StatelessWidget {
   final bool streaming;
 
   @override
+  State<AgentMarkdown> createState() => _AgentMarkdownState();
+
+  static Future<void> _openLink(BuildContext context, String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (ok || !context.mounted) return;
+      await showBayaNotice(
+        context,
+        title: context.l10n.couldNotOpenLink,
+        message: url,
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      await showBayaNotice(
+        context,
+        title: context.l10n.couldNotOpenLink,
+        message: url,
+      );
+    }
+  }
+}
+
+class _AgentMarkdownState extends State<AgentMarkdown> {
+  String _cachedData = '';
+  List<String> _cachedBlocks = const [];
+
+  /// Frozen prefix of completed blocks paired with its raw prefix in
+  /// [_cachedData] so streaming chunks only rescan the trailing active tail.
+  List<String> _frozenBlocks = const [];
+  String _frozenPrefix = '';
+
+  List<String> _resolveBlocks(String data, bool streaming) {
+    if (identical(data, _cachedData) || data == _cachedData) {
+      return _cachedBlocks;
+    }
+    if (streaming &&
+        _frozenPrefix.isNotEmpty &&
+        data.startsWith(_frozenPrefix) &&
+        !data.contains('\n[')) {
+      final tailRaw = data.substring(_frozenPrefix.length);
+      final tailBlocks = splitMarkdownBlocks(separateTables(tailRaw));
+      final merged = <String>[..._frozenBlocks, ...tailBlocks];
+      _cachedData = data;
+      _cachedBlocks = merged;
+      if (tailBlocks.length > 1) {
+        final newlyFrozen = tailBlocks.sublist(0, tailBlocks.length - 1);
+        final lastTail = tailBlocks.last;
+        final cut = data.lastIndexOf(lastTail);
+        if (cut > _frozenPrefix.length) {
+          _frozenBlocks = [..._frozenBlocks, ...newlyFrozen];
+          _frozenPrefix = data.substring(0, cut);
+        }
+      }
+      return merged;
+    }
+    final blocks = splitMarkdownBlocks(separateTables(data));
+    _cachedData = data;
+    _cachedBlocks = blocks;
+    if (streaming && blocks.length > 1 && !data.contains('\n[')) {
+      final lastTail = blocks.last;
+      final cut = data.lastIndexOf(lastTail);
+      if (cut > 0) {
+        _frozenBlocks = blocks.sublist(0, blocks.length - 1);
+        _frozenPrefix = data.substring(0, cut);
+      } else {
+        _frozenBlocks = const [];
+        _frozenPrefix = '';
+      }
+    } else {
+      _frozenBlocks = const [];
+      _frozenPrefix = '';
+    }
+    return blocks;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final typo = context.typo;
     final base = typo.reading.copyWith(
-      fontSize: fontSize,
+      fontSize: widget.fontSize,
       // Room for Chinese, whose lines read best looser than Latin's.
       height: 1.65,
       letterSpacing: -0.11,
-      color: color,
+      color: widget.color,
     );
     // A calm reading rhythm: sans-serif prose, tight display headings and
     // generous line height. Heading scale stays restrained on a phone.
@@ -97,12 +175,17 @@ class AgentMarkdown extends StatelessWidget {
         color: colors.muted2,
       ),
     );
-    final blocks = splitMarkdownBlocks(separateTables(data));
-    final useBlocks = blocks.length > 1 && (streaming || data.length >= 1600);
+    final blocks = _resolveBlocks(widget.data, widget.streaming);
+    final useBlocks =
+        blocks.length > 1 && (widget.streaming || widget.data.length >= 1600);
 
     Widget body;
     if (!useBlocks) {
-      body = _MarkdownPiece(raw: data, streaming: streaming, base: base);
+      body = _MarkdownPiece(
+        raw: widget.data,
+        streaming: widget.streaming,
+        base: base,
+      );
     } else {
       body = Column(
         key: const Key('agent-markdown-blocks'),
@@ -125,7 +208,7 @@ class AgentMarkdown extends StatelessWidget {
                   : _MarkdownPiece(
                       key: ValueKey('md-tail-$i'),
                       raw: blocks[i],
-                      streaming: streaming,
+                      streaming: widget.streaming,
                       base: base,
                     ),
             ),
@@ -134,7 +217,7 @@ class AgentMarkdown extends StatelessWidget {
     }
 
     final themed = GptMarkdownTheme(gptThemeData: mdTheme, child: body);
-    return selectable ? SelectionArea(child: themed) : themed;
+    return widget.selectable ? SelectionArea(child: themed) : themed;
   }
 
   static int _themeSignature(AppColors colors, Brightness brightness) =>
@@ -146,27 +229,6 @@ class AgentMarkdown extends StatelessWidget {
         colors.codeBg.toARGB32(),
         colors.border.toARGB32(),
       );
-
-  static Future<void> _openLink(BuildContext context, String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    try {
-      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-      if (ok || !context.mounted) return;
-      await showBayaNotice(
-        context,
-        title: context.l10n.couldNotOpenLink,
-        message: url,
-      );
-    } catch (_) {
-      if (!context.mounted) return;
-      await showBayaNotice(
-        context,
-        title: context.l10n.couldNotOpenLink,
-        message: url,
-      );
-    }
-  }
 }
 
 /// Renders one Markdown slice (either a completed frozen block or the active
@@ -234,12 +296,13 @@ class _MarkdownPiece extends StatelessWidget {
       // Fenced ``` blocks — dark card + copy button.
       codeBuilder: (context, name, code, closed) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
-        // Highlighted once the fence closes: while it streams it is plain,
-        // so each new token doesn't re-run the highlighter.
+        // Highlight once the block freezes or streaming ends: in the active
+        // streaming tail, remendStreamingMarkdown closes open fences visually,
+        // so suppress highlighting until frozen to avoid per-token re-highlight.
         child: CodeBlock(
           code: code,
-          language: closed ? name : null,
-          title: closed || name.isEmpty ? null : name,
+          language: !streaming && closed ? name : null,
+          title: (!streaming && closed) || name.isEmpty ? null : name,
           foldAfter: 40,
         ),
       ),

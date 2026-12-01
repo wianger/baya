@@ -180,8 +180,9 @@ class _CodeBlockState extends State<CodeBlock> {
 }
 
 /// One file's change: its path and line counts, then the changed lines with
-/// their numbers, highlighted in the file's language.
-class DiffView extends StatelessWidget {
+/// their numbers, highlighted in the file's language. Large diffs compute off
+/// the UI thread via [lineDiffAsync].
+class DiffView extends StatefulWidget {
   const DiffView({
     super.key,
     required this.path,
@@ -196,11 +197,61 @@ class DiffView extends StatelessWidget {
   final int firstLine;
 
   @override
+  State<DiffView> createState() => _DiffViewState();
+}
+
+class _DiffViewState extends State<DiffView> {
+  static const int _inlineDiffChars = 12000;
+
+  List<DiffHunk>? _hunks;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _compute();
+  }
+
+  @override
+  void didUpdateWidget(covariant DiffView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.oldText != widget.oldText ||
+        oldWidget.newText != widget.newText ||
+        oldWidget.firstLine != widget.firstLine) {
+      _compute();
+    }
+  }
+
+  void _compute() {
+    final totalChars = (widget.oldText?.length ?? 0) + widget.newText.length;
+    if (totalChars <= _inlineDiffChars) {
+      _generation++;
+      _hunks = lineDiff(
+        widget.oldText,
+        widget.newText,
+        firstLine: widget.firstLine,
+      );
+      return;
+    }
+    final gen = ++_generation;
+    unawaited(
+      lineDiffAsync(
+        widget.oldText,
+        widget.newText,
+        firstLine: widget.firstLine,
+      ).then((computed) {
+        if (!mounted || gen != _generation) return;
+        setState(() => _hunks = computed);
+      }),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final hunks = lineDiff(oldText, newText, firstLine: firstLine);
-    final stats = diffStats(hunks);
-    final language = CodeHighlighter.languageForPath(path);
+    final hunks = _hunks;
+    final stats = hunks == null ? (added: 0, removed: 0) : diffStats(hunks);
+    final language = CodeHighlighter.languageForPath(widget.path);
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
@@ -221,7 +272,7 @@ class DiffView extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    path,
+                    widget.path,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: context.typo.monoSmall.copyWith(
@@ -244,13 +295,23 @@ class DiffView extends StatelessWidget {
                     color: colors.error,
                   ),
                 ),
-                BayaCopyButton(text: newText),
+                BayaCopyButton(text: widget.newText),
               ],
             ),
           ),
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: HunkLines(hunks: hunks, language: language),
+            child: hunks == null
+                ? const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Center(
+                      child: SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                  )
+                : HunkLines(hunks: hunks, language: language),
           ),
         ],
       ),
@@ -259,12 +320,59 @@ class DiffView extends StatelessWidget {
 }
 
 /// Diff hunks as numbered lines, added and removed ones tinted, highlighted
-/// in [language]; separate hunks are divided by a gap. Scrolls sideways.
-class HunkLines extends StatelessWidget {
+/// in [language]; separate hunks are divided by a gap. Large uncached hunks
+/// highlight asynchronously off the UI thread.
+class HunkLines extends StatefulWidget {
   const HunkLines({super.key, required this.hunks, required this.language});
 
   final List<DiffHunk> hunks;
   final String? language;
+
+  @override
+  State<HunkLines> createState() => _HunkLinesState();
+}
+
+class _HunkLinesState extends State<HunkLines> {
+  final Map<int, List<List<Token>>> _asyncTokens = {};
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _primeHighlights();
+  }
+
+  @override
+  void didUpdateWidget(covariant HunkLines oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.hunks, widget.hunks) ||
+        oldWidget.language != widget.language) {
+      _asyncTokens.clear();
+      _primeHighlights();
+    }
+  }
+
+  void _primeHighlights() {
+    final resolvedLang = CodeHighlighter.resolve(widget.language);
+    if (resolvedLang == null) return;
+    final gen = ++_generation;
+    for (var h = 0; h < widget.hunks.length; h++) {
+      final joined = widget.hunks[h].map((l) => l.text).join('\n');
+      if (joined.length > CodeHighlighter.maxLength) continue;
+      final cached = CodeHighlighter.cachedTokens(joined, resolvedLang);
+      if (cached != null) {
+        _asyncTokens[h] = tokenLines(cached);
+        continue;
+      }
+      final idx = h;
+      unawaited(
+        CodeHighlighter.tokensLater(joined, resolvedLang).then((tokens) {
+          if (!mounted || gen != _generation) return;
+          setState(() => _asyncTokens[idx] = tokenLines(tokens));
+        }),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -274,7 +382,7 @@ class HunkLines extends StatelessWidget {
       color: colors.muted.withValues(alpha: .75),
     );
     var widest = 1;
-    for (final hunk in hunks) {
+    for (final hunk in widget.hunks) {
       for (final line in hunk) {
         final n = line.newNumber ?? line.oldNumber ?? 0;
         if (n > widest) widest = n;
@@ -284,9 +392,9 @@ class HunkLines extends StatelessWidget {
     final width = ('$widest'.length * 7.6 + 4) * scale;
     final signWidth = 18.0 * scale;
     final brightness = Theme.of(context).brightness;
-    final resolvedLang = CodeHighlighter.resolve(language);
+    final resolvedLang = CodeHighlighter.resolve(widget.language);
     final rows = <Widget>[];
-    for (var h = 0; h < hunks.length; h++) {
+    for (var h = 0; h < widget.hunks.length; h++) {
       if (h > 0) {
         rows.add(
           Padding(
@@ -295,14 +403,17 @@ class HunkLines extends StatelessWidget {
           ),
         );
       }
-      final hunk = hunks[h];
-      // Highlight the whole hunk together so multi-line comments and strings
-      // stay accurate, then split the tokens back into per-line runs.
-      List<List<Token>>? hunkTokens;
-      if (resolvedLang != null) {
+      final hunk = widget.hunks[h];
+      // Highlight small or cached hunks synchronously; large uncached hunks
+      // paint plain immediately and fill in when _primeHighlights completes.
+      var hunkTokens = _asyncTokens[h];
+      if (hunkTokens == null && resolvedLang != null) {
         final joined = hunk.map((l) => l.text).join('\n');
         if (joined.length <= CodeHighlighter.maxLength) {
-          hunkTokens = tokenLines(CodeHighlighter.tokens(joined, resolvedLang));
+          final cached = CodeHighlighter.cachedTokens(joined, resolvedLang);
+          if (cached != null) {
+            hunkTokens = tokenLines(cached);
+          }
         }
       }
       for (var i = 0; i < hunk.length; i++) {

@@ -21,6 +21,7 @@ import 'package:app/data/transport/host_socket_base.dart';
 import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
 import 'package:app/data/transport/stun.dart';
+import 'package:app/data/transport/udp_relay.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 
@@ -199,6 +200,7 @@ class QuicHostSocket implements HostSocket {
     this._recvKey,
     this._postQuantum,
     this._endpoint,
+    this._relayRoomId,
   ) {
     _clock.start();
     _lastActivityMs = _nowMs;
@@ -220,6 +222,15 @@ class QuicHostSocket implements HostSocket {
   final SecretKey _recvKey;
   final bool _postQuantum;
   final String _endpoint;
+  final Uint8List? _relayRoomId;
+
+  void _sendUdpPacket(Uint8List packet) {
+    if (_isClosed) return;
+    final wire = _relayRoomId != null
+        ? wrapRelayData(_relayRoomId, packet)
+        : packet;
+    _udp.send(wire, _remoteAddress, _remotePort);
+  }
 
   final _messages = StreamController<Json>.broadcast();
   final _data = StreamController<DataFrame>.broadcast();
@@ -303,12 +314,38 @@ class QuicHostSocket implements HostSocket {
     }
   }
 
+  /// Connects through a zero-trust stateless Baya UDP relay (`baya relay`) when
+  /// both peers sit behind Symmetric NATs and UDP hole punching cannot succeed.
+  /// All traffic remains end-to-end `Noise_IKpq` + ChaCha20-Poly1305 encrypted.
+  static Future<QuicHostSocket> connectViaRelay({
+    required String relayEndpoint,
+    required String hostKey,
+    required SimpleKeyPair identity,
+  }) async {
+    final normalized = relayEndpoint.contains('://')
+        ? relayEndpoint
+        : 'baya-relay://$relayEndpoint';
+    final uri = Uri.parse(normalized);
+    final port = uri.hasPort ? uri.port : 7482;
+    if (uri.host.isEmpty || port <= 0 || port > 65535) {
+      throw ArgumentError('Invalid Baya relay endpoint: $relayEndpoint');
+    }
+    final roomId = await deriveRelayRoomId(base64.decode(hostKey));
+    return connect(
+      endpoint: 'quic://${uri.host}:$port',
+      hostKey: hostKey,
+      identity: identity,
+      relayRoomId: roomId,
+    );
+  }
+
   static Future<QuicHostSocket> connect({
     required String endpoint,
     required String hostKey,
     required SimpleKeyPair identity,
     RawDatagramSocket? boundUdp,
     bool punch = false,
+    Uint8List? relayRoomId,
   }) async {
     final uri = Uri.parse(endpoint);
     if (uri.scheme != 'quic' || uri.host.isEmpty || uri.port <= 0) {
@@ -327,6 +364,9 @@ class QuicHostSocket implements HostSocket {
     final udp =
         boundUdp ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     final rng = Random.secure();
+    if (relayRoomId != null) {
+      udp.send(buildRelayRegister(relayRoomId), remoteAddr, remotePort);
+    }
     if (punch) {
       final pkt = Uint8List(16)..[0] = _pktPunch;
       for (var i = 1; i < pkt.length; i++) {
@@ -388,7 +428,13 @@ class QuicHostSocket implements HostSocket {
         while (true) {
           final dg = udp.receive();
           if (dg == null) break;
-          final msg = dg.data;
+          var msg = dg.data;
+          if (relayRoomId != null) {
+            if (msg.isNotEmpty && msg[0] == pktRelayAck) continue;
+            final unwrapped = unwrapRelayData(msg);
+            if (unwrapped == null) continue;
+            msg = unwrapped.inner;
+          }
           if (readySocket != null) {
             unawaited(readySocket._onDatagram(msg));
             continue;
@@ -430,8 +476,14 @@ class QuicHostSocket implements HostSocket {
     );
 
     void sendInitBurst() {
+      if (relayRoomId != null) {
+        udp.send(buildRelayRegister(relayRoomId), remoteAddr, remotePort);
+      }
       for (final pkt in initPackets) {
-        udp.send(pkt, remoteAddr, remotePort);
+        final wire = relayRoomId != null
+            ? wrapRelayData(relayRoomId, pkt)
+            : pkt;
+        udp.send(wire, remoteAddr, remotePort);
       }
     }
 
@@ -472,7 +524,10 @@ class QuicHostSocket implements HostSocket {
         SecretKey(sendExport.$1),
         SecretKey(recvExport.$1),
         session.postQuantum,
-        endpoint,
+        relayRoomId != null
+            ? endpoint.replaceFirst('quic://', 'baya-relay://')
+            : endpoint,
+        relayRoomId,
       );
       sock._sub = sub;
       readySocket = sock;
@@ -595,7 +650,7 @@ class QuicHostSocket implements HostSocket {
         flags: item.flags,
       );
       final sealed = await sealQuicPacket(_sendKey, header, item.payload);
-      if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+      if (!_isClosed) _sendUdpPacket(sealed);
     }
     if (resent) _congestion.onLoss();
   }
@@ -668,7 +723,7 @@ class QuicHostSocket implements HostSocket {
       );
       final sealed = await sealQuicPacket(_sendKey, header, slice);
       if (_isClosed) return;
-      _udp.send(sealed, _remoteAddress, _remotePort);
+      _sendUdpPacket(sealed);
     } while (offset < body.length);
   }
 
@@ -727,7 +782,7 @@ class QuicHostSocket implements HostSocket {
         flags: 0,
       );
       final sealed = await sealQuicPacket(_sendKey, pongHeader, plaintext);
-      if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+      if (!_isClosed) _sendUdpPacket(sealed);
     } else if (type == _pktPong) {
       if (plaintext.length >= 8) {
         final sentAt = ByteData.sublistView(plaintext).getInt64(0);
@@ -747,7 +802,7 @@ class QuicHostSocket implements HostSocket {
           flags: 0,
         );
         final sealed = await sealQuicPacket(_sendKey, respHeader, plaintext);
-        if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+        if (!_isClosed) _sendUdpPacket(sealed);
       }
     } else if (type == _pktPathResponse) {
       // Peer acknowledged our path challenge (if any).
@@ -805,7 +860,7 @@ class QuicHostSocket implements HostSocket {
         flags: 0,
       );
       final sealed = await sealQuicPacket(_sendKey, header, body);
-      if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+      if (!_isClosed) _sendUdpPacket(sealed);
     }
   }
 
@@ -897,7 +952,7 @@ class QuicHostSocket implements HostSocket {
       );
       unawaited(
         sealQuicPacket(_sendKey, header, payload).then((sealed) {
-          if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+          if (!_isClosed) _sendUdpPacket(sealed);
         }),
       );
     }
@@ -924,7 +979,7 @@ class QuicHostSocket implements HostSocket {
       );
       unawaited(
         sealQuicPacket(_sendKey, header, item.payload).then((sealed) {
-          if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+          if (!_isClosed) _sendUdpPacket(sealed);
         }),
       );
     }
@@ -967,7 +1022,7 @@ class QuicHostSocket implements HostSocket {
           flags: 0,
         );
         final sealed = await sealQuicPacket(_sendKey, header, body);
-        _udp.send(sealed, _remoteAddress, _remotePort);
+        _sendUdpPacket(sealed);
       } catch (_) {}
     }
     _finish(const SocketClosed(null, null));
