@@ -4,7 +4,6 @@ library;
 import 'dart:async';
 
 import 'package:app/l10n/l10n.dart';
-import 'package:app/ui/core/branding/app_brand.dart';
 import 'package:app/ui/core/branding/baya_intro.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_group.dart';
@@ -37,7 +36,7 @@ class SessionWelcome extends StatelessWidget {
         child: Column(
           children: [
             SizedBox(
-              height: 68,
+              height: kHomeHeaderHeight,
               child: Row(
                 children: [
                   const SizedBox(width: 16),
@@ -70,16 +69,7 @@ class SessionWelcome extends StatelessWidget {
                           key: const Key('workspace-overview'),
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const AppMark(size: kHomeMarkSize),
-                            const SizedBox(height: kHomeMarkGap),
-                            Text(
-                              kAppName,
-                              key: const Key('overview-wordmark'),
-                              style: brandDisplayTextStyle(
-                                fontSize: kHomeWordmarkSize,
-                                color: colors.text,
-                              ),
-                            ),
+                            const BayaHomeBrand(),
                             const SizedBox(height: 20),
                             Text(
                               context.l10n.pairToGetStarted,
@@ -125,16 +115,7 @@ class _EmptyHome extends StatelessWidget {
           key: const Key('workspace-overview'),
           mainAxisSize: MainAxisSize.min,
           children: [
-            const AppMark(size: kHomeMarkSize),
-            const SizedBox(height: kHomeMarkGap),
-            Text(
-              kAppName,
-              key: const Key('overview-wordmark'),
-              style: brandDisplayTextStyle(
-                fontSize: kHomeWordmarkSize,
-                color: colors.text,
-              ),
-            ),
+            const BayaHomeBrand(),
             const SizedBox(height: 18),
             Text(
               context.l10n.noSessionsYet,
@@ -168,7 +149,6 @@ class _SessionsHome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
     final waiting = <HomeItem>[];
     final working = <HomeItem>[];
     final recent = <HomeItem>[];
@@ -191,20 +171,10 @@ class _SessionsHome extends StatelessWidget {
     });
     return ListView(
       key: const Key('workspace-overview'),
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+      padding: const EdgeInsets.fromLTRB(20, kHomeSessionsTopPadding, 20, 28),
       children: [
-        Center(
-          child: Column(
-            children: [
-              const AppMark(size: 64),
-              const SizedBox(height: 10),
-              Text(
-                kAppName,
-                key: const Key('overview-wordmark'),
-                style: brandDisplayTextStyle(fontSize: 34, color: colors.text),
-              ),
-            ],
-          ),
+        const Center(
+          child: BayaHomeBrand(wordmarkSize: kHomeSessionsWordmarkSize),
         ),
         const SizedBox(height: 24),
         if (waiting.isNotEmpty) ...[

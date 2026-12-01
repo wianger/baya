@@ -1,8 +1,8 @@
 /// The opening. Android's launch screen leaves the bird alone in the middle,
 /// at this same size; the bird steps aside as the name writes in beside it,
-/// large, as Claude's launch shows them; then the two glide into the home's
-/// arrangement, the bird above and the name below, smaller, and the home
-/// comes up around them.
+/// large, as Claude's launch shows them; then the two glide onto the home's
+/// live brand mark and wordmark (top-aligned above sessions, or centred on an
+/// empty home), and the home rises around them.
 library;
 
 import 'dart:async';
@@ -16,10 +16,152 @@ import 'package:flutter/material.dart';
 /// sizes, and the gap between them.
 const kHomeMarkSize = 64.0;
 const kHomeWordmarkSize = 44.0;
+const kHomeSessionsWordmarkSize = 34.0;
 const kHomeMarkGap = 10.0;
+const kHomeHeaderHeight = 68.0;
+const kHomeSessionsTopPadding = 4.0;
 
 /// The bird Android's launch screen draws (branding/generate.py SPLASH_SCALE).
 const kLaunchMarkSize = 80.0;
+
+class _BayaIntroTarget {
+  const _BayaIntroTarget({
+    required this.markKey,
+    required this.wordmarkKey,
+    required this.markSize,
+    required this.wordmarkSize,
+  });
+
+  final GlobalKey markKey;
+  final GlobalKey wordmarkKey;
+  final double markSize;
+  final double wordmarkSize;
+}
+
+class _BayaIntroRegistry {
+  final List<_BayaIntroTarget> _targets = [];
+
+  _BayaIntroTarget? get active => _targets.isEmpty ? null : _targets.last;
+
+  void register(_BayaIntroTarget target) {
+    if (!_targets.contains(target)) _targets.add(target);
+  }
+
+  void unregister(_BayaIntroTarget target) {
+    _targets.remove(target);
+  }
+}
+
+class _BayaIntroScope extends InheritedWidget {
+  const _BayaIntroScope({required this.registry, required super.child});
+
+  final _BayaIntroRegistry registry;
+
+  static _BayaIntroRegistry? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<_BayaIntroScope>()?.registry;
+
+  @override
+  bool updateShouldNotify(_BayaIntroScope oldWidget) =>
+      !identical(registry, oldWidget.registry);
+}
+
+/// The home screen's stacked bird mark and script wordmark.
+///
+/// Registers its live laid-out bounds with any enclosing [BayaIntro] so the
+/// launch animation glides pixel-for-pixel onto this brand regardless of
+/// whether the home is showing sessions (top-aligned), empty/unpaired
+/// (centred with action button), or a split tablet layout.
+class BayaHomeBrand extends StatefulWidget {
+  const BayaHomeBrand({
+    super.key,
+    this.markSize = kHomeMarkSize,
+    this.wordmarkSize = kHomeWordmarkSize,
+    this.gap = kHomeMarkGap,
+  });
+
+  final double markSize;
+  final double wordmarkSize;
+  final double gap;
+
+  @override
+  State<BayaHomeBrand> createState() => _BayaHomeBrandState();
+}
+
+class _BayaHomeBrandState extends State<BayaHomeBrand> {
+  final GlobalKey _markKey = GlobalKey();
+  final GlobalKey _wordmarkKey = GlobalKey();
+  _BayaIntroRegistry? _registry;
+  _BayaIntroTarget? _target;
+
+  void _syncRegistration() {
+    final nextRegistry = _BayaIntroScope.maybeOf(context);
+    if (_registry != null && _target != null) {
+      _registry!.unregister(_target!);
+    }
+    _registry = nextRegistry;
+    if (nextRegistry == null) {
+      _target = null;
+      return;
+    }
+    final nextTarget = _BayaIntroTarget(
+      markKey: _markKey,
+      wordmarkKey: _wordmarkKey,
+      markSize: widget.markSize,
+      wordmarkSize: widget.wordmarkSize,
+    );
+    _target = nextTarget;
+    nextRegistry.register(nextTarget);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncRegistration();
+  }
+
+  @override
+  void didUpdateWidget(covariant BayaHomeBrand oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.markSize != widget.markSize ||
+        oldWidget.wordmarkSize != widget.wordmarkSize) {
+      _syncRegistration();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_registry != null && _target != null) {
+      _registry!.unregister(_target!);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        KeyedSubtree(
+          key: _markKey,
+          child: AppMark(size: widget.markSize),
+        ),
+        SizedBox(height: widget.gap),
+        KeyedSubtree(
+          key: _wordmarkKey,
+          child: Text(
+            kAppName,
+            key: const Key('overview-wordmark'),
+            style: brandDisplayTextStyle(
+              fontSize: widget.wordmarkSize,
+              color: colors.text,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
 
 class BayaIntro extends StatefulWidget {
   const BayaIntro({super.key, required this.child, this.enabled = true});
@@ -34,6 +176,9 @@ class BayaIntro extends StatefulWidget {
 }
 
 class _BayaIntroState extends State<BayaIntro> with TickerProviderStateMixin {
+  final _BayaIntroRegistry _registry = _BayaIntroRegistry();
+  final GlobalKey _overlayKey = GlobalKey();
+
   /// The bird steps aside and the name writes in.
   late final _enter = AnimationController(
     vsync: this,
@@ -41,7 +186,7 @@ class _BayaIntroState extends State<BayaIntro> with TickerProviderStateMixin {
     duration: const Duration(milliseconds: 520),
   );
 
-  /// Row → column.
+  /// Row → home target position.
   late final _move = AnimationController(
     vsync: this,
     animationBehavior: AnimationBehavior.preserve,
@@ -99,118 +244,169 @@ class _BayaIntroState extends State<BayaIntro> with TickerProviderStateMixin {
     super.dispose();
   }
 
+  ({Offset markCenter, Offset wordCenter, double markSize, double wordSize})
+  _resolveTarget(MediaQueryData media) {
+    final overlayBox =
+        _overlayKey.currentContext?.findRenderObject() as RenderBox?;
+    final target = _registry.active;
+    if (overlayBox != null &&
+        overlayBox.hasSize &&
+        overlayBox.attached &&
+        target != null) {
+      final markBox =
+          target.markKey.currentContext?.findRenderObject() as RenderBox?;
+      final wordBox =
+          target.wordmarkKey.currentContext?.findRenderObject() as RenderBox?;
+      if (markBox != null &&
+          markBox.hasSize &&
+          markBox.attached &&
+          wordBox != null &&
+          wordBox.hasSize &&
+          wordBox.attached) {
+        final markCenter = overlayBox.globalToLocal(
+          markBox.localToGlobal(markBox.size.center(Offset.zero)),
+        );
+        final wordCenter = overlayBox.globalToLocal(
+          wordBox.localToGlobal(wordBox.size.center(Offset.zero)),
+        );
+        return (
+          markCenter: markCenter,
+          wordCenter: wordCenter,
+          markSize: target.markSize,
+          wordSize: target.wordmarkSize,
+        );
+      }
+    }
+
+    // Fallback when the home brand has not mounted yet (e.g. HomeLoading or
+    // isolated tests): match _SessionsHome's top-aligned header layout.
+    final size = media.size;
+    final targetStyle = brandDisplayTextStyle(
+      fontSize: kHomeSessionsWordmarkSize,
+      color: Colors.transparent,
+    );
+    final targetText = TextPainter(
+      text: TextSpan(text: kAppName, style: targetStyle),
+      textDirection: TextDirection.ltr,
+      textScaler: media.textScaler,
+    )..layout();
+    final targetWordHeight = targetText.height;
+    targetText.dispose();
+    final top = media.padding.top + kHomeHeaderHeight + kHomeSessionsTopPadding;
+    return (
+      markCenter: Offset(size.width / 2, top + kHomeMarkSize / 2),
+      wordCenter: Offset(
+        size.width / 2,
+        top + kHomeMarkSize + kHomeMarkGap + targetWordHeight / 2,
+      ),
+      markSize: kHomeMarkSize,
+      wordSize: kHomeSessionsWordmarkSize,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_done) return widget.child;
     final colors = context.colors;
     final media = MediaQuery.of(context);
-    return Stack(
-      children: [
-        widget.child,
-        Positioned.fill(
-          child: IgnorePointer(
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_enter, _move, _lift]),
-              builder: (context, _) {
-                final enter = Curves.easeOutCubic.transform(_enter.value);
-                final move = Curves.easeInOutCubic.transform(_move.value);
-                final lift = Curves.easeOut.transform(_lift.value);
-                // Sizes: large in the row, the home's in the column.
-                final mark = lerpDouble(kLaunchMarkSize, kHomeMarkSize, move)!;
-                final word = lerpDouble(64, kHomeWordmarkSize, move)!;
-                final style = brandDisplayTextStyle(
-                  fontSize: word,
-                  color: colors.text,
-                );
-                final text = TextPainter(
-                  text: TextSpan(text: kAppName, style: style),
-                  textDirection: TextDirection.ltr,
-                )..layout();
-                // Measured, then let go: only the numbers are kept.
-                final wordWidth = text.width;
-                final wordHeight = text.height;
-                text.dispose();
-                final size = media.size;
-                // The row sits mid-screen; the column where the home has it:
-                // centred below its header (68).
-                final rowCenter = Offset(size.width / 2, size.height / 2);
-                final columnCenter = Offset(
-                  size.width / 2,
-                  (media.padding.top +
-                          68 +
-                          size.height -
-                          media.padding.bottom) /
-                      2,
-                );
-                final center = Offset.lerp(rowCenter, columnCenter, move)!;
-                const rowGap = 14.0;
-                final rowWidth = mark + rowGap + wordWidth;
-                final columnHeight = mark + kHomeMarkGap + wordHeight;
-                // Mark: left of the row → top of the column.
-                // Alone at first, where the launch screen drew it; then left,
-                // making room for the name.
-                final markRow = Offset(
-                  lerpDouble(
-                    center.dx,
-                    center.dx - rowWidth / 2 + mark / 2,
-                    enter,
-                  )!,
-                  center.dy,
-                );
-                final markColumn = Offset(
-                  center.dx,
-                  center.dy - columnHeight / 2 + mark / 2,
-                );
-                final markAt = Offset.lerp(markRow, markColumn, move)!;
-                // Name: right of the row → under the mark.
-                final wordRow = Offset(
-                  center.dx + rowWidth / 2 - wordWidth / 2,
-                  center.dy,
-                );
-                final wordColumn = Offset(
-                  center.dx,
-                  center.dy + columnHeight / 2 - wordHeight / 2,
-                );
-                final wordAt = Offset.lerp(wordRow, wordColumn, move)!;
-                // Above the pages, so no Material of theirs: without one the
-                // name would wear Flutter's "missing Material" underline.
-                return Opacity(
-                  opacity: 1 - lift,
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: Stack(
-                      key: const Key('baya-intro'),
-                      children: [
-                        Positioned.fill(child: ColoredBox(color: colors.bg)),
-                        Positioned(
-                          left: markAt.dx - mark / 2,
-                          top: markAt.dy - mark / 2,
-                          child: AppMark(size: mark),
-                        ),
-                        Positioned(
-                          left: wordAt.dx - wordWidth / 2,
-                          top: wordAt.dy - wordHeight / 2,
-                          // Written in from the bird's side.
-                          child: ClipRect(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              widthFactor: Curves.easeOut.transform(enter),
-                              child: Opacity(
-                                opacity: enter,
-                                child: Text(kAppName, style: style),
+    return _BayaIntroScope(
+      registry: _registry,
+      child: Stack(
+        key: _overlayKey,
+        children: [
+          widget.child,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: Listenable.merge([_enter, _move, _lift]),
+                builder: (context, _) {
+                  final enter = Curves.easeOutCubic.transform(_enter.value);
+                  final move = Curves.easeInOutCubic.transform(_move.value);
+                  final lift = Curves.easeOut.transform(_lift.value);
+                  final target = _resolveTarget(media);
+                  // Sizes: large in the row, matching the home's live brand at
+                  // the end of the glide.
+                  final mark = lerpDouble(
+                    kLaunchMarkSize,
+                    target.markSize,
+                    move,
+                  )!;
+                  final word = lerpDouble(64, target.wordSize, move)!;
+                  final style = brandDisplayTextStyle(
+                    fontSize: word,
+                    color: colors.text,
+                  );
+                  final text = TextPainter(
+                    text: TextSpan(text: kAppName, style: style),
+                    textDirection: TextDirection.ltr,
+                    textScaler: media.textScaler,
+                  )..layout();
+                  // Measured, then let go: only the numbers are kept.
+                  final wordWidth = text.width;
+                  final wordHeight = text.height;
+                  text.dispose();
+                  final size = media.size;
+                  final rowCenter = Offset(size.width / 2, size.height / 2);
+                  const rowGap = 14.0;
+                  final rowWidth = mark + rowGap + wordWidth;
+                  // Mark: alone mid-screen → left of the row → live home mark.
+                  final markRow = Offset(
+                    lerpDouble(
+                      rowCenter.dx,
+                      rowCenter.dx - rowWidth / 2 + mark / 2,
+                      enter,
+                    )!,
+                    rowCenter.dy,
+                  );
+                  final markAt = Offset.lerp(markRow, target.markCenter, move)!;
+                  // Name: right of the row → live home wordmark.
+                  final wordRow = Offset(
+                    rowCenter.dx + rowWidth / 2 - wordWidth / 2,
+                    rowCenter.dy,
+                  );
+                  final wordAt = Offset.lerp(wordRow, target.wordCenter, move)!;
+                  // Above the pages, so no Material of theirs: without one the
+                  // name would wear Flutter's "missing Material" underline.
+                  return Opacity(
+                    opacity: 1 - lift,
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Stack(
+                        key: const Key('baya-intro'),
+                        children: [
+                          Positioned.fill(child: ColoredBox(color: colors.bg)),
+                          Positioned(
+                            key: const Key('baya-intro-mark'),
+                            left: markAt.dx - mark / 2,
+                            top: markAt.dy - mark / 2,
+                            child: AppMark(size: mark),
+                          ),
+                          Positioned(
+                            key: const Key('baya-intro-wordmark'),
+                            left: wordAt.dx - wordWidth / 2,
+                            top: wordAt.dy - wordHeight / 2,
+                            // Written in from the bird's side.
+                            child: ClipRect(
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                widthFactor: Curves.easeOut.transform(enter),
+                                child: Opacity(
+                                  opacity: enter,
+                                  child: Text(kAppName, style: style),
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
