@@ -14,7 +14,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -82,8 +81,8 @@ object Agents {
                     )
                     "openPromotedSettings" -> {
                         val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-                            Intent(Settings.ACTION_MANAGE_APP_PROMOTED_NOTIFICATIONS).apply {
-                                data = Uri.fromParts("package", activity.packageName, null)
+                            Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
                             }
                         } else {
                             Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
