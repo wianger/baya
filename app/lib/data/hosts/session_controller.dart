@@ -366,18 +366,33 @@ class SessionController extends ChangeNotifier {
         _transcript.apply(const NoticeUpdate('warning', 'The agent refused.'));
       }
     } catch (error) {
-      _transcript.dropPending(id);
-      // A turn that failed on the computer already left a notice there.
-      final reported =
-          error is RpcError && error.code != RpcError.invalidParams;
-      if (!reported) {
-        _transcript.apply(NoticeUpdate('error', _describe(error)));
+      if (error is RpcError && error.code != RpcError.invalidParams) {
+        // Its turn failed on the computer, which left a notice there.
+        _transcript.dropPending(id);
+      } else {
+        // It never got going: kept, marked failed, to send again.
+        _transcript.failPending(id);
+        _unsent[id] = files;
+        if (error is RpcError) {
+          _transcript.apply(NoticeUpdate('error', _describe(error)));
+        }
       }
     } finally {
       _inFlightPrompts = (_inFlightPrompts - 1).clamp(0, 1 << 20);
       if (!_localWorking) _transcript.settle();
       _changed();
     }
+  }
+
+  /// The files sent with each prompt that failed, for sending it again.
+  final _unsent = <String, List<ResourceLinkContent>>{};
+
+  /// Sends failed prompt [message] again, as it was.
+  Future<void> sendAgain(UserMsg message) {
+    _transcript.dropPending(message.id);
+    final files = _unsent.remove(message.id) ?? const [];
+    _changed();
+    return prompt(message.text, images: message.images, files: files);
   }
 
   void cancel() {

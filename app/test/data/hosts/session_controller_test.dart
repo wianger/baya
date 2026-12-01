@@ -244,22 +244,38 @@ void main() {
     );
   });
 
-  test('a send lost with the connection is not kept to send again', () async {
-    final (host, conn) = await online(FakeHost(sessions: [testSession()]));
-    host.handlers['session/prompt'] = (_) async {
-      host.socket!.drop();
-      return const <String, dynamic>{};
-    };
-    final session = SessionController(conn, 's1');
-    await settle();
-    await session.prompt('Hi');
-    expect(
-      session.messages.whereType<UserMsg>().where((m) => m.text == 'Hi'),
-      isEmpty,
-    );
-    session.dispose();
-    conn.dispose();
-  });
+  test(
+    'a send lost with the connection stays, failed, and goes again',
+    () async {
+      final (host, conn) = await online(FakeHost(sessions: [testSession()]));
+      var sent = 0;
+      host.handlers['session/prompt'] = (_) async {
+        sent++;
+        host.socket!.drop();
+        return const <String, dynamic>{};
+      };
+      final session = SessionController(conn, 's1');
+      await settle();
+      await session.prompt('Hi');
+      final failed = session.messages.whereType<UserMsg>().single;
+      expect(failed.text, 'Hi');
+      expect(failed.status, UserMsgStatus.failed);
+
+      host.handlers['session/prompt'] = (_) async {
+        sent++;
+        return {'stopReason': 'end_turn'};
+      };
+      conn.reconnectNow();
+      await settle();
+      await session.sendAgain(failed);
+      expect(sent, 2);
+      final again = session.messages.whereType<UserMsg>().toList();
+      expect(again, hasLength(1));
+      expect(again.single.status, isNot(UserMsgStatus.failed));
+      session.dispose();
+      conn.dispose();
+    },
+  );
 
   test('cancel is a notification for this session', () async {
     final (host, conn) = await online(FakeHost(sessions: [testSession()]));

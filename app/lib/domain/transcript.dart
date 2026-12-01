@@ -90,6 +90,7 @@ class Transcript {
     _messages = null;
     final now = DateTime.now();
     for (final sent in _pending.toList()) {
+      if (sent.status == UserMsgStatus.failed) continue;
       final waiting = queued.any(
         (q) => q.id == sent.id || _matchesPrompt(q.text, sent.text),
       );
@@ -112,6 +113,16 @@ class Transcript {
         );
       }
     }
+  }
+
+  /// Prompt [id] never reached the computer: it stays, marked failed, for
+  /// the person to send again.
+  void failPending(String id) {
+    final at = _pending.indexWhere((m) => m.id == id);
+    if (at < 0) return;
+    _messages = null;
+    _pending[at] = _pending[at].copyWith(status: UserMsgStatus.failed);
+    _pendingSince.remove(id);
   }
 
   void dropPending(String id) {

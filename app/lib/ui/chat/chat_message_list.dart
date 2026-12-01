@@ -255,6 +255,9 @@ class ChatMessageList extends StatefulWidget {
   /// A queued prompt asked to go now: the turn it waits behind stops.
   final VoidCallback? onSendNow;
 
+  /// Sends a message that failed again; null while offline.
+  final ValueChanged<UserMsg>? onRetry;
+
   /// True when the host holds older pages of history before [messages].
   final bool hasOlder;
 
@@ -272,6 +275,7 @@ class ChatMessageList extends StatefulWidget {
     this.onEdit,
     this.onAsk,
     this.onSendNow,
+    this.onRetry,
     this.hasOlder = false,
     this.loadingOlder = false,
     this.onLoadOlder,
@@ -608,13 +612,17 @@ class _ChatMessageListState extends State<ChatMessageList> {
                       UserMsg() => _once(
                         msg,
                         (widget.onEdit != null ? 1 : 0) |
-                            (widget.working ? 2 : 0),
+                            (widget.working ? 2 : 0) |
+                            (widget.onRetry != null ? 4 : 0),
                         () => UserBubble(
                           msg,
                           onEdit: widget.onEdit == null
                               ? null
                               : () => widget.onEdit?.call(msg),
                           onSendNow: widget.working ? widget.onSendNow : null,
+                          onRetry: widget.onRetry == null
+                              ? null
+                              : () => widget.onRetry?.call(msg),
                         ),
                       ),
                       AssistantMsg() => _once(

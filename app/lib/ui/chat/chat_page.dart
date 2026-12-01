@@ -398,6 +398,9 @@ class ChatPage extends StatelessWidget {
       onAsk: session.askAbout,
       // The agent's TUI takes Esc as "stop", and sends what was queued.
       onSendNow: session.cancel,
+      onRetry: session.online
+          ? (msg) => unawaited(session.sendAgain(msg))
+          : null,
       hasOlder: session.hasOlderHistory,
       loadingOlder: session.loadingOlderHistory,
       onLoadOlder: () => unawaited(session.loadOlderHistory()),
