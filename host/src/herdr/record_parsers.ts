@@ -67,18 +67,23 @@ export function userMessageUpdates(rawText: string, messageId: string): Update[]
   const lines = rawText.split(/\r?\n/u);
   const keptLines: string[] = [];
   const images: { data: string; mimeType: string; path: string }[] = [];
+  let strippedMissingImage = false;
   for (const line of lines) {
     const match = BAYA_IMAGE_PATH_LINE.exec(line);
     if (match) {
       const loaded = readCachedUserImage(match[1]!);
       if (loaded) {
         images.push({ ...loaded, path: match[1]! });
-        continue;
+      } else {
+        // Never leak Baya's own expired temp image path back into the chat text,
+        // which also prevents PaneDiffState from emitting the path as a phantom delta.
+        strippedMissingImage = true;
       }
+      continue;
     }
     keptLines.push(line);
   }
-  if (images.length === 0) {
+  if (images.length === 0 && !strippedMissingImage) {
     return [text("user_message_chunk", rawText, messageId)];
   }
   const updates: Update[] = [];
@@ -234,14 +239,51 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
   }
   // The live branch: from the newest message back through its parents, so
   // a rewound conversation shows as it now stands.
+  const order = new Map(lines.map((line, i) => [line, i]));
+  const nextParent = (node: Json): Json | undefined => {
+    const direct = node["parentUuid"] ?? node["logicalParentUuid"];
+    if (typeof direct === "string") {
+      const found = byId.get(direct);
+      if (found) return found;
+    }
+    // Claude Code's `compact_boundary` can point `logicalParentUuid` to an
+    // ephemeral/unpersisted node; bridge across compaction via compactMetadata
+    // or the nearest preceding uuid-bearing message in the transcript.
+    if (node["type"] === "system" && node["subtype"] === "compact_boundary") {
+      const meta = isObject(node["compactMetadata"]) ? node["compactMetadata"] : null;
+      const seg = meta && isObject(meta["preservedSegment"]) ? meta["preservedSegment"] : null;
+      for (const key of ["tailUuid", "headUuid"] as const) {
+        const candidate = seg?.[key];
+        if (typeof candidate === "string" && byId.has(candidate)) {
+          return byId.get(candidate);
+        }
+      }
+      const preserved =
+        meta && isObject(meta["preservedMessages"]) ? meta["preservedMessages"] : null;
+      const uuids = Array.isArray(preserved?.["uuids"]) ? preserved["uuids"] : [];
+      for (let j = uuids.length - 1; j >= 0; j--) {
+        const u = uuids[j];
+        if (typeof u === "string" && byId.has(u)) return byId.get(u);
+      }
+      const pos = order.get(node) ?? -1;
+      for (let j = pos - 1; j >= 0; j--) {
+        const prev = lines[j]!;
+        if (
+          typeof prev["uuid"] === "string" &&
+          (prev["type"] === "user" || prev["type"] === "assistant" || prev["type"] === "system")
+        ) {
+          return prev;
+        }
+      }
+    }
+    return undefined;
+  };
   const chain: Json[] = [];
   const seen = new Set<Json>();
   for (let at: Json | undefined = last ?? undefined; at && !seen.has(at); ) {
     seen.add(at);
     chain.push(at);
-    // A compacted conversation continues from before the summary.
-    const parent = at["parentUuid"] ?? at["logicalParentUuid"];
-    at = typeof parent === "string" ? byId.get(parent) : undefined;
+    at = nextParent(at);
   }
   chain.reverse();
   // A message sent as the agent was stopped ("Send now") is written beside
@@ -264,7 +306,6 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     const parent = line["parentUuid"];
     if (typeof parent === "string") parents.add(parent);
   }
-  const order = new Map(lines.map((line, i) => [line, i]));
   for (const line of byId.values()) {
     const parent = line["parentUuid"];
     if (
@@ -323,15 +364,22 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     if (line["type"] === "user") {
       if (line["isMeta"] === true) continue;
       // What Claude Code answered itself (a command's output) is not said:
-      // only the command, which names itself.
+      // only the command, which names itself. Check `isCompactSummary` BEFORE
+      // filtering `rowSource === "local"` because modern Claude Code tags the
+      // compaction summary with `rowSource: "local"`.
       const own =
         typeof message["content"] === "string" ? message["content"] : plain(message["content"]);
-      if (line["rowSource"] === "local" && !own.includes("<command-name>")) continue;
-      // The summary a compaction left: a mark, not the person's words.
       if (line["isCompactSummary"] === true) {
-        updates.push({ sessionUpdate: "compaction_update", compactionId: id, status: "completed" });
+        const trimmedSummary = own.trim();
+        updates.push({
+          sessionUpdate: "compaction_update",
+          compactionId: id,
+          status: "completed",
+          ...(trimmedSummary ? { summary: [{ type: "text", text: trimmedSummary }] } : {}),
+        });
         continue;
       }
+      if (line["rowSource"] === "local" && !own.includes("<command-name>")) continue;
       for (const block of blocks(message["content"])) {
         if (block["type"] === "tool_result") {
           const out =

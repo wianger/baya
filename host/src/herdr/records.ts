@@ -601,6 +601,23 @@ export function usageOf(agent: string, lines: Json[]): RecordUsage | null {
   }
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
+    if (
+      agentFamily(agent) === "claude" &&
+      line["type"] === "system" &&
+      line["subtype"] === "compact_boundary" &&
+      isObject(line["compactMetadata"])
+    ) {
+      const meta = line["compactMetadata"];
+      const postTokens = num(meta["postTokens"]);
+      const preTokens = num(meta["preTokens"]);
+      if (postTokens > 0) {
+        return {
+          used: postTokens,
+          size: Math.max(postTokens, preTokens) > 200_000 ? 1_000_000 : 200_000,
+          model: null,
+        };
+      }
+    }
     const message = line["message"] as Json | undefined;
     const usage = message?.["usage"] as Json | undefined;
     if (!usage || !isObject(usage)) continue;

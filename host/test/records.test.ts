@@ -460,3 +460,107 @@ describe("a conversation's id, from its record's path", () => {
     expect(idOf("agy", "/h/.gemini/antigravity-cli/conversations/4760e6ef.db")).toBe("4760e6ef");
   });
 });
+
+describe("Claude /compact history preservation and postTokens usage", () => {
+  it("bridges unpersisted logicalParentUuid, keeps compaction card, and updates usage to postTokens", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { readRecord } = await import("../src/herdr/records.ts");
+    const path = join(mkdtempSync(join(tmpdir(), "claude-compact-")), "s.jsonl");
+    writeFileSync(
+      path,
+      `${[
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          parentUuid: null,
+          message: { role: "user", content: "first question" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a1",
+          parentUuid: "u1",
+          message: {
+            id: "m1",
+            role: "assistant",
+            content: [{ type: "text", text: "first answer" }],
+            usage: { input_tokens: 189816, output_tokens: 0 },
+          },
+        }),
+        JSON.stringify({
+          type: "system",
+          subtype: "turn_duration",
+          uuid: "td1",
+          parentUuid: "a1",
+        }),
+        JSON.stringify({
+          type: "system",
+          subtype: "compact_boundary",
+          uuid: "cb1",
+          parentUuid: null,
+          logicalParentUuid: "missing-ephemeral-uuid",
+          compactMetadata: {
+            trigger: "manual",
+            preTokens: 189816,
+            postTokens: 14603,
+            preservedSegment: { headUuid: "a1", tailUuid: "td1" },
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "sum1",
+          parentUuid: "cb1",
+          rowSource: "local",
+          isCompactSummary: true,
+          message: { role: "user", content: "Summary of previous conversation." },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "cmd1",
+          parentUuid: "sum1",
+          rowSource: "local",
+          message: {
+            role: "user",
+            content:
+              "<command-name>/compact</command-name><command-message>compact</command-message>",
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    const result = readRecord("claude", path);
+    expect(result.usage).toEqual({ used: 14603, size: 200_000, model: null });
+    expect(result.updates.map((u) => u["sessionUpdate"])).toEqual([
+      "user_message_chunk",
+      "agent_message_chunk",
+      "compaction_update",
+      "user_message_chunk",
+    ]);
+    expect(result.updates[2]).toMatchObject({
+      sessionUpdate: "compaction_update",
+      compactionId: "sum1",
+      status: "completed",
+      summary: [{ type: "text", text: "Summary of previous conversation." }],
+    });
+  });
+
+  it("strips expired .baya/tmp/images paths instead of leaking them into chat text", async () => {
+    const { userMessageUpdates } = await import("../src/herdr/record_parsers.ts");
+    const updates = userMessageUpdates(
+      "这是什么问题\n/home/wiang/.baya/tmp/images/nonexistent-expired-image.jpg",
+      "msg-1",
+    );
+    expect(updates).toEqual([
+      {
+        sessionUpdate: "user_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "这是什么问题" },
+      },
+    ]);
+    const photoOnly = userMessageUpdates(
+      "/home/wiang/.baya/tmp/images/nonexistent-expired-image.jpg",
+      "msg-2",
+    );
+    expect(photoOnly).toEqual([]);
+  });
+});
