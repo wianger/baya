@@ -11,6 +11,7 @@ import {
   tailnetSelf,
 } from "../tailnet/pairing_server.ts";
 import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
+import { readRelayUrl } from "../transport/udp_relay.ts";
 import { booleanFlag, type ParsedArgs, stringFlag } from "./args.ts";
 import { bold, dim, duration, green, hint, ok, out, table, warn } from "./ui.ts";
 
@@ -52,7 +53,13 @@ export async function pairingUri(invite: PairInvite): Promise<string> {
   if (!endpoint)
     throw new Error("Phones can't reach this host yet. Run `baya doctor` or `baya tunnel`.");
   const name = `${hostname()} (${LABEL_NAMES[label]})`;
-  return buildQRUri({ token: invite.token, publicKey: identity.publicKey, name, endpoint });
+  return buildQRUri({
+    token: invite.token,
+    publicKey: identity.publicKey,
+    name,
+    endpoint,
+    relayUrl: readRelayUrl(),
+  });
 }
 
 /**

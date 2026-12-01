@@ -48,6 +48,9 @@ export interface TransportStats {
   postQuantumLinks: number;
   compressedLinks: number;
   quicLinks: number;
+  directQuicLinks: number;
+  relayedQuicLinks: number;
+  zeroRttLinks: number;
   lastRttMs: number | null;
   bytesSent: number;
   bytesReceived: number;
@@ -64,6 +67,8 @@ interface ActiveLinkStats {
   postQuantum: boolean;
   compressed: boolean;
   quic: boolean;
+  relayed: boolean;
+  zeroRtt: boolean;
   rttMs: number | null;
 }
 
@@ -74,6 +79,8 @@ export function registerExternalLink(options: {
   postQuantum: boolean;
   compressed: boolean;
   quic?: boolean;
+  relayed?: boolean;
+  zeroRtt?: boolean;
 }): {
   record: (
     rttMs: number | null,
@@ -81,12 +88,15 @@ export function registerExternalLink(options: {
     bytesReceived: number,
     bytesUncompressedSent: number,
   ) => void;
+  setRelayed: (relayed: boolean) => void;
   dispose: () => void;
 } {
   const link: ActiveLinkStats = {
     postQuantum: options.postQuantum,
     compressed: options.compressed,
     quic: options.quic ?? false,
+    relayed: options.relayed ?? false,
+    zeroRtt: options.zeroRtt ?? false,
     rttMs: null,
   };
   activeLinks.add(link);
@@ -96,6 +106,9 @@ export function registerExternalLink(options: {
       globalStats.bytesSent += bytesSent;
       globalStats.bytesReceived += bytesReceived;
       globalStats.bytesUncompressedSent += bytesUncompressedSent;
+    },
+    setRelayed: (relayed) => {
+      link.relayed = relayed;
     },
     dispose: () => {
       activeLinks.delete(link);
@@ -108,12 +121,20 @@ export function transportStats(): TransportStats {
   let postQuantumLinks = 0;
   let compressedLinks = 0;
   let quicLinks = 0;
+  let directQuicLinks = 0;
+  let relayedQuicLinks = 0;
+  let zeroRttLinks = 0;
   let rttSum = 0;
   let rttCount = 0;
   for (const link of activeLinks) {
     if (link.postQuantum) postQuantumLinks++;
     if (link.compressed) compressedLinks++;
-    if (link.quic) quicLinks++;
+    if (link.quic) {
+      quicLinks++;
+      if (link.relayed) relayedQuicLinks++;
+      else directQuicLinks++;
+    }
+    if (link.zeroRtt) zeroRttLinks++;
     if (link.rttMs !== null) {
       rttSum += link.rttMs;
       rttCount++;
@@ -124,6 +145,9 @@ export function transportStats(): TransportStats {
     postQuantumLinks,
     compressedLinks,
     quicLinks,
+    directQuicLinks,
+    relayedQuicLinks,
+    zeroRttLinks,
     lastRttMs: rttCount > 0 ? Math.round(rttSum / rttCount) : null,
     bytesSent: globalStats.bytesSent,
     bytesReceived: globalStats.bytesReceived,
@@ -288,6 +312,8 @@ export class DirectServer {
       postQuantum: session.postQuantum,
       compressed: true,
       quic: false,
+      relayed: false,
+      zeroRtt: false,
       rttMs: null,
     };
     activeLinks.add(linkStat);

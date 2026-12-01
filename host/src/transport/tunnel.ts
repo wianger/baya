@@ -14,6 +14,7 @@ import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 import { type HostLabel, hostLabel } from "../tailnet/pairing_server.ts";
 import { publicQuicEndpoint } from "./quic_server.ts";
+import { readRelayUrl } from "./udp_relay.ts";
 
 const TUNNEL_FILE = (home = BAYA_HOME) => join(home, "tunnel.json");
 
@@ -148,6 +149,7 @@ export function discoverCandidateEndpoints(options: {
     }
     add(publicQuicEndpoint());
   }
+  add(readRelayUrl(options.bayaHome));
   if (options.tailnetEndpoint) add(options.tailnetEndpoint);
   for (const lan of lanDirectEndpoints(options.localPort, label)) {
     add(lan);

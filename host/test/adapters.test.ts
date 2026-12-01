@@ -9,14 +9,16 @@ describe("agent adapters", () => {
     expect(syncLevelFor("something-else", false)).toBe("terminal");
   });
 
-  test("knows which agents carry structured approvals", () => {
+  test("knows which agents carry live sync and structured hooks", () => {
     expect(capabilitiesFor("claude-code")).toMatchObject({
       family: "claude",
       hooks: true,
-      live: false,
+      live: true,
       record: true,
     });
-    expect(capabilitiesFor("agy")).toMatchObject({ family: "agy", hooks: false });
+    expect(capabilitiesFor("agy")).toMatchObject({ family: "agy", live: true, hooks: true });
+    expect(capabilitiesFor("dsh")).toMatchObject({ family: "dsh", live: true, hooks: true });
+    expect(capabilitiesFor("pi")).toMatchObject({ family: "pi", live: true, hooks: true });
     expect(capabilitiesFor("unknown").family).toBeNull();
   });
 });

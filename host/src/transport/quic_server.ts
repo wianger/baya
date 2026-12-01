@@ -1,26 +1,13 @@
 /**
- * BayaQUIC v1: Encrypted multi-stream UDP transport over Noise_IKpq.
- *
- * Eliminates TCP head-of-line blocking across independent logical streams:
- *   - Stream 0: Urgent interactive control & terminal input
- *   - Stream 1: Chat JSON-RPC (deflateRaw compressed when >= 1 KiB)
- *   - Stream 100+: Independent per-terminal & per-file binary DataFrame streams
- *
- * Every post-handshake datagram uses a 16-byte authenticated header as AAD and
- * ChaCha20-Poly1305 with `packetNum` as the AEAD nonce, allowing out-of-order
- * decryption, independent per-stream selective retransmission (ARQ), and
- * seamless QUIC-style connection migration by `connId` across Wi-Fi <-> 5G.
+ * BayaQUIC v2: Encrypted multi-stream UDP transport over Noise_IKpq + 0-RTT tickets.
  */
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SessionHub } from "../acp/hub.ts";
-import { PhoneConnection } from "../acp/phone.ts";
 import { logOnce } from "../log_once.ts";
 import type { Ed25519Keypair } from "../pairing/crypto.ts";
 import { getOrCreateEd25519Keypair } from "../pairing/storage.ts";
-import { CongestionWindow, LossTracker, Pacer, ReplayWindow } from "./congestion.ts";
-import { PROLOGUE, registerExternalLink } from "./direct_server.ts";
+import { PROLOGUE } from "./direct_server.ts";
 import {
   encapsulateMlKem768,
   type KeyPair,
@@ -31,6 +18,25 @@ import {
   x25519FromEd25519Seed,
   x25519PublicFromEd25519,
 } from "./noise.ts";
+import {
+  HANDSHAKE_CHUNK,
+  MAX_SESSIONS,
+  type PendingHandshake,
+  PKT_CLOSE,
+  PKT_HANDSHAKE_INIT,
+  PKT_HANDSHAKE_RESP,
+  PKT_PUNCH,
+  QUIC_MTU,
+} from "./quic_packet.ts";
+import { QuicPeerSession } from "./quic_peer_session.ts";
+import {
+  buildZeroRttResp,
+  deriveZeroRttKeys,
+  encodeTicketPayload,
+  PKT_HANDSHAKE_0RTT,
+  SessionTicketStore,
+  verifyZeroRttInit,
+} from "./quic_tickets.ts";
 import { type PublicUdpEndpoint, StunDiscovery } from "./stun.ts";
 import {
   buildRelayRegister,
@@ -38,665 +44,12 @@ import {
   PKT_RELAY_ACK,
   PKT_RELAY_DATA,
   parseRelayEndpoint,
+  readRelayUrl,
   unwrapRelayData,
   wrapRelayData,
 } from "./udp_relay.ts";
 
-export const QUIC_MTU = 1200;
-const HANDSHAKE_CHUNK = 1150;
-const HEADER_LEN = 16;
-const TAG_LEN = 16;
-const MAX_PAYLOAD = QUIC_MTU - HEADER_LEN - TAG_LEN; // 1168 bytes
-const COMPRESS_THRESHOLD = 512;
-const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
-/** Maximum out-of-order chunks buffered per stream and total bytes across streams. */
-const MAX_RECV_BUFFERED_CHUNKS_PER_STREAM = 512;
-const MAX_RECV_BUFFERED_BYTES_TOTAL = 4 * 1024 * 1024;
-/** Bytes in flight (sent, not yet acknowledged) before a file sender waits. */
-const SEND_WINDOW = 512 * 1024;
-/** A data frame larger than this is split so one call cannot overrun the window. */
-const SEND_PIECE = 64 * 1024;
-const IDLE_TIMEOUT_MS = 65_000;
-const MAX_SESSIONS = 64;
-
-const PKT_HANDSHAKE_INIT = 0x01;
-const PKT_HANDSHAKE_RESP = 0x02;
-const PKT_STREAM = 0x03;
-const PKT_ACK = 0x04;
-const PKT_PING = 0x05;
-const PKT_PONG = 0x06;
-const PKT_CLOSE = 0x07;
-const PKT_PATH_CHALLENGE = 0x08;
-const PKT_PATH_RESPONSE = 0x09;
-export const PKT_PUNCH = 0x0a;
-
-/** Delayed batched ACK parameters: coalesces up to 180 (sid, seq) ACKs per packet. */
-const ACK_DELAY_MS = 3;
-const ACK_BATCH_IMMEDIATE = 16;
-const ACK_MAX_PER_PACKET = 180;
-
-const FLAG_FIN = 0x01;
-const FLAG_COMPRESSED = 0x02;
-const FLAG_DATA_FRAME = 0x04;
-
-function nonceFromPacketNum(packetNum: number): Buffer {
-  const n = Buffer.alloc(12);
-  n.writeBigUInt64LE(BigInt(packetNum >>> 0), 4);
-  return n;
-}
-
-function sealPacket(key: Buffer, header: Buffer, plaintext: Uint8Array): Buffer {
-  const packetNum = header.readUInt32BE(5);
-  const cipher = createCipheriv("chacha20-poly1305", key, nonceFromPacketNum(packetNum), {
-    authTagLength: TAG_LEN,
-  });
-  cipher.setAAD(header);
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  return Buffer.concat([header, encrypted, cipher.getAuthTag()]);
-}
-
-function openPacket(key: Buffer, datagram: Buffer): { header: Buffer; plaintext: Buffer } {
-  if (datagram.length < HEADER_LEN + TAG_LEN) throw new NoiseError("Short QUIC packet.");
-  const header = datagram.subarray(0, HEADER_LEN);
-  const body = datagram.subarray(HEADER_LEN, datagram.length - TAG_LEN);
-  const tag = datagram.subarray(datagram.length - TAG_LEN);
-  const packetNum = header.readUInt32BE(5);
-  const decipher = createDecipheriv("chacha20-poly1305", key, nonceFromPacketNum(packetNum), {
-    authTagLength: TAG_LEN,
-  });
-  decipher.setAAD(header);
-  decipher.setAuthTag(tag);
-  try {
-    const plaintext = Buffer.concat([decipher.update(body), decipher.final()]);
-    return { header, plaintext };
-  } catch {
-    throw new NoiseError("QUIC packet authentication failed.");
-  }
-}
-
-function buildHeader(
-  type: number,
-  connId: number,
-  packetNum: number,
-  streamId: number,
-  streamSeq: number,
-  flags: number,
-): Buffer {
-  const h = Buffer.alloc(HEADER_LEN);
-  h[0] = type;
-  h.writeUInt32BE(connId >>> 0, 1);
-  h.writeUInt32BE(packetNum >>> 0, 5);
-  h.writeUInt16BE(streamId & 0xffff, 9);
-  h.writeUInt32BE(streamSeq >>> 0, 11);
-  h[15] = flags & 0xff;
-  return h;
-}
-
-interface PendingHandshake {
-  chunks: Map<number, Buffer>;
-  total: number;
-  updatedAt: number;
-}
-
-interface UnackedChunk {
-  streamId: number;
-  streamSeq: number;
-  flags: number;
-  payload: Buffer;
-  /** Payload bytes, for the send window. */
-  bytes: number;
-  sentAt: number;
-  retries: number;
-}
-
-interface RecvStreamState {
-  nextSeq: number;
-  buffered: Map<number, { flags: number; payload: Buffer }>;
-  msgPieces: Buffer[];
-  msgSize: number;
-  msgFlags: number;
-}
-
-export class QuicPeerSession {
-  readonly connId: number;
-  address: string;
-  port: number;
-  private readonly socket: Socket;
-  private readonly sendKey: Buffer;
-  private readonly recvKey: Buffer;
-  private readonly phone: PhoneConnection;
-  private readonly onClosed: () => void;
-  private readonly unregisterStats: () => void;
-  private readonly updateStats: (
-    rttMs: number | null,
-    tx: number,
-    rx: number,
-    rawTx: number,
-  ) => void;
-
-  private nextPacketNum = 1;
-  private inFlight = 0;
-  private readonly congestion = new CongestionWindow();
-  private readonly pacer = new Pacer();
-  private readonly loss = new LossTracker();
-  private readonly windowWaiters: { resolve: () => void; timer: NodeJS.Timeout }[] = [];
-  private readonly streamSendSeq = new Map<number, number>();
-  private readonly unacked = new Map<string, UnackedChunk>();
-  private readonly recvStreams = new Map<number, RecvStreamState>();
-  private recvBufferedBytes = 0;
-  private readonly replayWindow = new ReplayWindow();
-  private readonly pendingAcks = new Map<string, { sid: number; seq: number }>();
-  private ackTimer: NodeJS.Timeout | null = null;
-  private pendingMigration: {
-    address: string;
-    port: number;
-    token: Buffer;
-    sentAt: number;
-  } | null = null;
-  private lastActivity = performance.now();
-  private rttMs = 60;
-  private closed = false;
-  private relayRoomId: Buffer | null;
-  private readonly tickTimer: NodeJS.Timeout;
-
-  constructor(options: {
-    connId: number;
-    address: string;
-    port: number;
-    socket: Socket;
-    sendKey: Buffer;
-    recvKey: Buffer;
-    postQuantum: boolean;
-    phoneKeyBase64: string;
-    hub: SessionHub;
-    relayRoomId?: Buffer | null;
-    onClosed: () => void;
-  }) {
-    this.connId = options.connId;
-    this.address = options.address;
-    this.port = options.port;
-    this.socket = options.socket;
-    this.sendKey = options.sendKey;
-    this.recvKey = options.recvKey;
-    this.relayRoomId = options.relayRoomId ?? null;
-    this.onClosed = options.onClosed;
-
-    const reg = registerExternalLink({
-      postQuantum: options.postQuantum,
-      compressed: true,
-      quic: true,
-    });
-    this.unregisterStats = reg.dispose;
-    this.updateStats = reg.record;
-
-    this.phone = new PhoneConnection({
-      key: options.phoneKeyBase64,
-      hub: options.hub,
-      send: (json) => {
-        if (this.closed) return;
-        const raw = Buffer.from(JSON.stringify(json));
-        const streamId = raw.length < 4096 ? 0 : 1;
-        this.sendStreamMessage(streamId, raw, false);
-      },
-      sendData: (stream, offset, bytes) => this.sendData(stream, offset, bytes),
-      close: (code, reason) => this.close(code, reason),
-    });
-
-    this.tickTimer = setInterval(() => this.tick(), 60);
-    this.tickTimer.unref();
-  }
-
-  /** Streams file bytes as data frames, waiting for the window and pacer. */
-  async sendData(stream: number, offset: number, bytes: Buffer): Promise<void> {
-    if (this.closed) throw new Error("QUIC session closed.");
-    const streamId = 100 + (stream % 60000);
-    if (bytes.length === 0) {
-      await this.waitForWindow(12);
-      await this.pace(12);
-      const header = Buffer.alloc(12);
-      header.writeUInt32BE(stream >>> 0, 0);
-      header.writeBigUInt64BE(BigInt(offset), 4);
-      this.sendStreamMessage(streamId, header, true);
-      return;
-    }
-    for (let sent = 0; sent < bytes.length; sent += SEND_PIECE) {
-      const piece = bytes.subarray(sent, Math.min(bytes.length, sent + SEND_PIECE));
-      await this.waitForWindow(piece.length + 12);
-      await this.pace(piece.length + 12);
-      const header = Buffer.alloc(12);
-      header.writeUInt32BE(stream >>> 0, 0);
-      header.writeBigUInt64BE(BigInt(offset + sent), 4);
-      this.sendStreamMessage(streamId, Buffer.concat([header, piece]), true);
-    }
-  }
-
-  private nextSeq(streamId: number): number {
-    const seq = this.streamSendSeq.get(streamId) ?? 0;
-    this.streamSendSeq.set(streamId, (seq + 1) >>> 0);
-    return seq;
-  }
-
-  private sendRaw(packet: Buffer, rawBytes = 0): void {
-    if (this.closed) return;
-    const wire = this.relayRoomId ? wrapRelayData(this.relayRoomId, packet) : packet;
-    this.updateStats(this.rttMs, wire.length, 0, rawBytes);
-    this.socket.send(wire, this.port, this.address);
-  }
-
-  sendStreamMessage(streamId: number, raw: Buffer, isDataFrame: boolean): void {
-    if (this.closed) return;
-    let body = raw;
-    let baseFlags = isDataFrame ? FLAG_DATA_FRAME : 0;
-    if (raw.length >= COMPRESS_THRESHOLD) {
-      const deflated = deflateRawSync(raw, { level: 3 });
-      if (deflated.length + 12 < raw.length) {
-        body = deflated;
-        baseFlags |= FLAG_COMPRESSED;
-      }
-    }
-    let offset = 0;
-    do {
-      const slice = body.subarray(offset, offset + MAX_PAYLOAD);
-      offset += slice.length;
-      const fin = offset >= body.length;
-      const flags = baseFlags | (fin ? FLAG_FIN : 0);
-      const seq = this.nextSeq(streamId);
-      const key = `${streamId}:${seq}`;
-      const chunk: UnackedChunk = {
-        streamId,
-        streamSeq: seq,
-        flags,
-        payload: Buffer.from(slice),
-        bytes: slice.length,
-        sentAt: performance.now(),
-        retries: 0,
-      };
-      this.unacked.set(key, chunk);
-      this.inFlight += slice.length;
-      const header = buildHeader(
-        PKT_STREAM,
-        this.connId,
-        this.nextPacketNum++,
-        streamId,
-        seq,
-        flags,
-      );
-      this.sendRaw(sealPacket(this.sendKey, header, slice), fin ? raw.length : 0);
-    } while (offset < body.length);
-  }
-
-  receiveDatagram(datagram: Buffer, rinfo: RemoteInfo, viaRelay = false): void {
-    if (this.closed) return;
-    let header: Buffer;
-    let plaintext: Buffer;
-    try {
-      ({ header, plaintext } = openPacket(this.recvKey, datagram));
-    } catch {
-      return; // Invalid tag or spoofed packet: silently drop per QUIC RFC 9000.
-    }
-    const packetNum = header.readUInt32BE(5);
-    if (!this.replayWindow.accept(packetNum)) return;
-
-    const now = performance.now();
-    this.lastActivity = now;
-    this.updateStats(this.rttMs, 0, datagram.length, 0);
-
-    const type = header[0]!;
-    const fromNewPath =
-      rinfo.address !== this.address ||
-      rinfo.port !== this.port ||
-      (!viaRelay && this.relayRoomId !== null);
-    if (fromNewPath) {
-      if (type === PKT_PATH_RESPONSE) {
-        if (
-          this.pendingMigration &&
-          this.pendingMigration.address === rinfo.address &&
-          this.pendingMigration.port === rinfo.port &&
-          plaintext.length === 8 &&
-          plaintext.equals(this.pendingMigration.token)
-        ) {
-          this.address = rinfo.address;
-          this.port = rinfo.port;
-          if (!viaRelay) this.relayRoomId = null;
-          this.pendingMigration = null;
-          this.flushAcks();
-          // Immediately re-deliver unacked control/RPC packets that were sent to the
-          // old address while path validation was in flight.
-          for (const item of this.unacked.values()) {
-            if (item.streamId <= 1) {
-              const h = buildHeader(
-                PKT_STREAM,
-                this.connId,
-                this.nextPacketNum++,
-                item.streamId,
-                item.streamSeq,
-                item.flags,
-              );
-              item.sentAt = now;
-              this.sendRaw(sealPacket(this.sendKey, h, item.payload));
-            }
-          }
-        }
-        return;
-      }
-      // RFC 9000 path validation: challenge the new peer address before committing migration.
-      const samePending =
-        this.pendingMigration?.address === rinfo.address &&
-        this.pendingMigration?.port === rinfo.port;
-      if (!samePending || now - (this.pendingMigration?.sentAt ?? 0) >= 150) {
-        const token =
-          samePending && this.pendingMigration ? this.pendingMigration.token : randomBytes(8);
-        this.pendingMigration = {
-          address: rinfo.address,
-          port: rinfo.port,
-          token,
-          sentAt: now,
-        };
-        const chHeader = buildHeader(
-          PKT_PATH_CHALLENGE,
-          this.connId,
-          this.nextPacketNum++,
-          0,
-          0,
-          0,
-        );
-        const sealed = sealPacket(this.sendKey, chHeader, token);
-        this.updateStats(this.rttMs, sealed.length, 0, 0);
-        this.socket.send(sealed, rinfo.port, rinfo.address);
-      }
-    }
-
-    if (type === PKT_STREAM) {
-      const streamId = header.readUInt16BE(9);
-      const streamSeq = header.readUInt32BE(11);
-      const flags = header[15]!;
-      if (this.handleStreamChunk(streamId, streamSeq, flags, plaintext)) {
-        this.queueAck(streamId, streamSeq);
-      }
-    } else if (type === PKT_ACK) {
-      if (plaintext.length >= 2) {
-        const count = plaintext.readUInt16BE(0);
-        for (let i = 0; i < count && 2 + (i + 1) * 6 <= plaintext.length; i++) {
-          const sid = plaintext.readUInt16BE(2 + i * 6);
-          const seq = plaintext.readUInt32BE(4 + i * 6);
-          const key = `${sid}:${seq}`;
-          if (this.loss.onAck(sid, seq)) this.fastRetransmit(sid);
-          const item = this.unacked.get(key);
-          if (item) {
-            if (item.retries === 0) {
-              const sample = Math.max(1, now - item.sentAt);
-              this.rttMs = Math.round(this.rttMs * 0.75 + sample * 0.25);
-            }
-            this.unacked.delete(key);
-            this.inFlight = Math.max(0, this.inFlight - item.bytes);
-            this.congestion.onAck(item.bytes);
-            this.wakeWindow();
-          }
-        }
-      }
-    } else if (type === PKT_PING) {
-      const pongHeader = buildHeader(PKT_PONG, this.connId, this.nextPacketNum++, 0, 0, 0);
-      this.sendRaw(sealPacket(this.sendKey, pongHeader, plaintext));
-    } else if (type === PKT_PATH_CHALLENGE) {
-      if (plaintext.length === 8) {
-        const respHeader = buildHeader(
-          PKT_PATH_RESPONSE,
-          this.connId,
-          this.nextPacketNum++,
-          0,
-          0,
-          0,
-        );
-        this.sendRaw(sealPacket(this.sendKey, respHeader, plaintext));
-      }
-    } else if (type === PKT_CLOSE) {
-      this.destroy();
-    }
-  }
-
-  private queueAck(streamId: number, streamSeq: number): void {
-    this.pendingAcks.set(`${streamId}:${streamSeq}`, { sid: streamId, seq: streamSeq });
-    if (streamId === 0 || this.pendingAcks.size >= ACK_BATCH_IMMEDIATE) {
-      this.flushAcks();
-      return;
-    }
-    if (!this.ackTimer) {
-      this.ackTimer = setTimeout(() => {
-        this.ackTimer = null;
-        this.flushAcks();
-      }, ACK_DELAY_MS);
-      this.ackTimer.unref?.();
-    }
-  }
-
-  /** Flushes queued ACKs as batched multi-entry PKT_ACK datagrams. */
-  flushAcks(): void {
-    if (this.ackTimer) {
-      clearTimeout(this.ackTimer);
-      this.ackTimer = null;
-    }
-    if (this.closed || this.pendingAcks.size === 0) {
-      this.pendingAcks.clear();
-      return;
-    }
-    const entries = [...this.pendingAcks.values()];
-    this.pendingAcks.clear();
-    for (let offset = 0; offset < entries.length; offset += ACK_MAX_PER_PACKET) {
-      const batch = entries.slice(offset, offset + ACK_MAX_PER_PACKET);
-      const body = Buffer.alloc(2 + batch.length * 6);
-      body.writeUInt16BE(batch.length, 0);
-      for (let i = 0; i < batch.length; i++) {
-        body.writeUInt16BE(batch[i]!.sid & 0xffff, 2 + i * 6);
-        body.writeUInt32BE(batch[i]!.seq >>> 0, 4 + i * 6);
-      }
-      const header = buildHeader(PKT_ACK, this.connId, this.nextPacketNum++, 0, 0, 0);
-      this.sendRaw(sealPacket(this.sendKey, header, body));
-    }
-  }
-
-  private handleStreamChunk(
-    streamId: number,
-    seq: number,
-    flags: number,
-    payload: Buffer,
-  ): boolean {
-    let st = this.recvStreams.get(streamId);
-    if (!st) {
-      st = { nextSeq: 0, buffered: new Map(), msgPieces: [], msgSize: 0, msgFlags: 0 };
-      this.recvStreams.set(streamId, st);
-    }
-    if (seq < st.nextSeq) return true; // Duplicate retransmit on this stream: still ACK it.
-    if (st.buffered.has(seq)) return true; // Already buffered: still ACK it.
-    if (
-      seq !== st.nextSeq &&
-      (st.buffered.size >= MAX_RECV_BUFFERED_CHUNKS_PER_STREAM ||
-        this.recvBufferedBytes + payload.length > MAX_RECV_BUFFERED_BYTES_TOTAL)
-    ) {
-      return false; // Reorder buffer full: drop without ACKing so sender retransmits later.
-    }
-    st.buffered.set(seq, { flags, payload });
-    this.recvBufferedBytes += payload.length;
-    while (st.buffered.has(st.nextSeq)) {
-      const entry = st.buffered.get(st.nextSeq)!;
-      st.buffered.delete(st.nextSeq);
-      this.recvBufferedBytes = Math.max(0, this.recvBufferedBytes - entry.payload.length);
-      st.nextSeq = (st.nextSeq + 1) >>> 0;
-      if (st.msgPieces.length === 0) st.msgFlags = entry.flags;
-      st.msgSize += entry.payload.length;
-      if (st.msgSize > MAX_MESSAGE_BYTES) {
-        this.close(4002, "message too large");
-        return true;
-      }
-      st.msgPieces.push(entry.payload);
-      if ((entry.flags & FLAG_FIN) !== 0) {
-        const joined = Buffer.concat(st.msgPieces);
-        const msgFlags = st.msgFlags | entry.flags;
-        st.msgPieces = [];
-        st.msgSize = 0;
-        st.msgFlags = 0;
-        this.deliverMessage(joined, msgFlags);
-      }
-    }
-    return true;
-  }
-
-  private deliverMessage(raw: Buffer, flags: number): void {
-    let body = raw;
-    if ((flags & FLAG_COMPRESSED) !== 0) {
-      try {
-        body = inflateRawSync(raw, { maxOutputLength: MAX_MESSAGE_BYTES });
-      } catch {
-        this.close(4002, "bad deflate");
-        return;
-      }
-    }
-    if ((flags & FLAG_DATA_FRAME) !== 0) {
-      if (body.length < 12) return;
-      const stream = body.readUInt32BE(0);
-      const offset = Number(body.readBigUInt64BE(4));
-      this.phone.receiveData({ stream, offset, bytes: body.subarray(12) });
-      return;
-    }
-    try {
-      this.phone.receive(JSON.parse(body.toString("utf8")));
-    } catch {
-      this.close(4002, "bad json");
-    }
-  }
-
-  private tick(): void {
-    if (this.closed) return;
-    const now = performance.now();
-    if (now - this.lastActivity > IDLE_TIMEOUT_MS) {
-      this.destroy();
-      return;
-    }
-    const rto = Math.max(120, Math.min(1200, this.rttMs * 2 + 40));
-    let lost = false;
-    for (const [key, item] of this.unacked) {
-      if (now - item.sentAt < rto) continue;
-      if (item.retries >= 12) {
-        this.unacked.delete(key);
-        this.destroy();
-        return;
-      }
-      item.retries++;
-      item.sentAt = now;
-      lost = true;
-      const header = buildHeader(
-        PKT_STREAM,
-        this.connId,
-        this.nextPacketNum++,
-        item.streamId,
-        item.streamSeq,
-        item.flags,
-      );
-      this.sendRaw(sealPacket(this.sendKey, header, item.payload));
-    }
-    if (lost) this.congestion.onLoss();
-  }
-
-  /**
-   * Releases [bytes] at roughly the congestion window per RTT, so a file
-   * does not leave as one UDP burst when an ACK opens the window.
-   */
-  private async pace(bytes: number): Promise<void> {
-    while (!this.closed) {
-      const rate =
-        Math.max(64 * 1024, Math.min(SEND_WINDOW, this.congestion.bytes)) /
-        Math.max(0.002, this.rttMs / 1000);
-      const wait = this.pacer.delay(bytes, rate);
-      if (wait === 0) {
-        this.pacer.spend(bytes, rate);
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(20, Math.max(1, wait))));
-    }
-    throw new Error("QUIC session closed.");
-  }
-
-  /** Resends the missing chunks on [streamId] detected by fast retransmit. */
-  private fastRetransmit(streamId: number): void {
-    const high = this.loss.acked(streamId);
-    const now = performance.now();
-    let resent = false;
-    for (const [key, item] of this.unacked) {
-      if (item.streamId !== streamId || item.streamSeq >= high) continue;
-      if (item.retries >= 12) {
-        this.unacked.delete(key);
-        this.destroy();
-        return;
-      }
-      item.retries++;
-      item.sentAt = now;
-      resent = true;
-      const header = buildHeader(
-        PKT_STREAM,
-        this.connId,
-        this.nextPacketNum++,
-        item.streamId,
-        item.streamSeq,
-        item.flags,
-      );
-      this.sendRaw(sealPacket(this.sendKey, header, item.payload));
-    }
-    if (resent) this.congestion.onLoss();
-  }
-
-  /** Waits until this many more payload bytes fit in the window. */
-  private async waitForWindow(bytes: number): Promise<void> {
-    while (!this.closed && this.inFlight + bytes > Math.min(SEND_WINDOW, this.congestion.bytes)) {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const index = this.windowWaiters.findIndex((item) => item.timer === timer);
-          if (index >= 0) this.windowWaiters.splice(index, 1);
-          this.congestion.onTimeout();
-          reject(new Error("The phone stopped acknowledging file data."));
-        }, 30_000);
-        timer.unref?.();
-        this.windowWaiters.push({ resolve, timer });
-      });
-    }
-    if (this.closed) throw new Error("QUIC session closed.");
-  }
-
-  private wakeWindow(): void {
-    for (const item of this.windowWaiters.splice(0)) {
-      clearTimeout(item.timer);
-      item.resolve();
-    }
-  }
-
-  close(code: number, reason: string): void {
-    if (this.closed) return;
-    const reasonBytes = Buffer.from(reason, "utf8").subarray(0, 200);
-    const body = Buffer.alloc(2 + reasonBytes.length);
-    body.writeUInt16BE(code & 0xffff, 0);
-    reasonBytes.copy(body, 2);
-    const header = buildHeader(PKT_CLOSE, this.connId, this.nextPacketNum++, 0, 0, 0);
-    this.sendRaw(sealPacket(this.sendKey, header, body));
-    this.destroy();
-  }
-
-  destroy(): void {
-    if (this.closed) return;
-    this.closed = true;
-    clearInterval(this.tickTimer);
-    if (this.ackTimer) {
-      clearTimeout(this.ackTimer);
-      this.ackTimer = null;
-    }
-    this.pendingAcks.clear();
-    this.pendingMigration = null;
-    this.wakeWindow();
-    this.unacked.clear();
-    this.recvStreams.clear();
-    this.recvBufferedBytes = 0;
-    this.unregisterStats();
-    this.phone.closed();
-    this.onClosed();
-  }
-}
+export { PKT_PUNCH, QUIC_MTU, QuicPeerSession };
 
 let activeQuicPort = 0;
 let activeQuicServer: QuicDirectServer | null = null;
@@ -733,6 +86,7 @@ export class QuicDirectServer {
   private identity: Promise<{ ed25519: Ed25519Keypair; noise: KeyPair }> | null = null;
   private readonly sessions = new Map<number, QuicPeerSession>();
   private readonly handshakes = new Map<string, PendingHandshake>();
+  private readonly tickets = new SessionTicketStore();
   private readonly stun = new StunDiscovery();
   private stunTimer: NodeJS.Timeout | null = null;
   private relayRoomId: Buffer | null = null;
@@ -775,9 +129,9 @@ export class QuicDirectServer {
       void this.refreshStun();
       this.stunTimer = setInterval(() => void this.refreshStun(), 25_000);
       this.stunTimer.unref();
-      const envRelay = parseRelayEndpoint(process.env["BAYA_RELAY_URL"]);
-      if (envRelay) {
-        void this.configureRelay(envRelay.host, envRelay.port);
+      const configuredRelay = parseRelayEndpoint(readRelayUrl() ?? undefined);
+      if (configuredRelay) {
+        void this.configureRelay(configuredRelay.host, configuredRelay.port);
       }
     }
     return this.boundPort;
@@ -861,6 +215,11 @@ export class QuicDirectServer {
       return;
     }
     const connId = msg.readUInt32BE(1);
+
+    if (type === PKT_HANDSHAKE_0RTT) {
+      this.completeZeroRttHandshake(msg, rinfo, viaRelay);
+      return;
+    }
 
     if (type === PKT_HANDSHAKE_INIT) {
       const chunkIdx = msg[5]!;
@@ -946,6 +305,7 @@ export class QuicDirectServer {
         phoneKeyBase64: phoneKey.toString("base64"),
         hub: this.hub,
         relayRoomId: viaRelay ? this.relayRoomId : null,
+        configuredRelayRoomId: this.relayRoomId,
         onClosed: () => {
           if (this.sessions.get(connId) === peerSession) this.sessions.delete(connId);
         },
@@ -965,9 +325,64 @@ export class QuicDirectServer {
         const wire = viaRelay && this.relayRoomId ? wrapRelayData(this.relayRoomId, pkt) : pkt;
         this.socket.send(wire, rinfo.port, rinfo.address);
       }
+      // Issue a single-use 0-RTT session ticket for instant future reconnects / migrations.
+      const ticket = this.tickets.issue(phoneKey.toString("base64"));
+      peerSession.sendSessionTicket(encodeTicketPayload(ticket));
     } catch {
       logOnce("quic-handshake", "A phone UDP/QUIC handshake failed.");
     }
+  }
+
+  private completeZeroRttHandshake(msg: Buffer, rinfo: RemoteInfo, viaRelay: boolean): void {
+    if (!this.socket) return;
+    const verified = verifyZeroRttInit(this.tickets, msg);
+    if (!verified) {
+      // Ticket missing/expired/replayed: tell peer cleanly so it falls back to 1-RTT Noise_IKpq.
+      const connId = msg.readUInt32BE(1);
+      const reject = Buffer.alloc(7);
+      reject[0] = PKT_CLOSE;
+      reject.writeUInt32BE(connId >>> 0, 1);
+      reject[5] = 0x04;
+      const wire = viaRelay && this.relayRoomId ? wrapRelayData(this.relayRoomId, reject) : reject;
+      this.socket.send(wire, rinfo.port, rinfo.address);
+      return;
+    }
+    const { connId, ticket, clientNonce } = verified;
+    if (this.sessions.size >= MAX_SESSIONS && !this.sessions.has(connId)) return;
+    const serverNonce = randomBytes(16);
+    const { serverSendKey, serverRecvKey } = deriveZeroRttKeys(
+      ticket.psk,
+      clientNonce,
+      serverNonce,
+    );
+
+    this.sessions.get(connId)?.destroy();
+    const peerSession = new QuicPeerSession({
+      connId,
+      address: rinfo.address,
+      port: rinfo.port,
+      socket: this.socket,
+      sendKey: serverSendKey,
+      recvKey: serverRecvKey,
+      postQuantum: true,
+      zeroRtt: true,
+      phoneKeyBase64: ticket.phoneKeyBase64,
+      hub: this.hub,
+      relayRoomId: viaRelay ? this.relayRoomId : null,
+      configuredRelayRoomId: this.relayRoomId,
+      onClosed: () => {
+        if (this.sessions.get(connId) === peerSession) this.sessions.delete(connId);
+      },
+    });
+    this.sessions.set(connId, peerSession);
+
+    const resp = buildZeroRttResp(connId, ticket.psk, serverNonce);
+    const wire = viaRelay && this.relayRoomId ? wrapRelayData(this.relayRoomId, resp) : resp;
+    this.socket.send(wire, rinfo.port, rinfo.address);
+
+    // Rotate immediately with a fresh single-use 0-RTT ticket.
+    const nextTicket = this.tickets.issue(ticket.phoneKeyBase64);
+    peerSession.sendSessionTicket(encodeTicketPayload(nextTicket));
   }
 
   close(): void {

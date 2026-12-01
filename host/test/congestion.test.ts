@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { CongestionWindow, LossTracker, Pacer, ReplayWindow } from "../src/transport/congestion.ts";
 
 describe("CongestionWindow", () => {
-  test("grows in slow start, then halves on loss and on timeout", () => {
+  test("grows in slow start, backs off smoothly on loss and resets on timeout", () => {
     const cwnd = new CongestionWindow();
     const start = cwnd.bytes;
     expect(start).toBe(128 * 1024);
@@ -12,7 +12,7 @@ describe("CongestionWindow", () => {
 
     const beforeLoss = cwnd.bytes;
     cwnd.onLoss();
-    expect(cwnd.bytes).toBe(Math.floor(beforeLoss / 2));
+    expect(cwnd.bytes).toBe(Math.max(cwnd.floor, Math.floor(beforeLoss * 0.85)));
 
     cwnd.onTimeout();
     expect(cwnd.bytes).toBe(cwnd.floor);

@@ -26,6 +26,9 @@ const HISTORY_LIMIT = 8_000;
 export interface HeadlessSessionOptions {
   id?: string;
   title?: string;
+  agentSessionId?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
   onChange: (session: HeadlessAcpSession) => void;
   onApproval?: (session: HeadlessAcpSession, params: Json) => Promise<Json | null>;
 }
@@ -88,8 +91,9 @@ export class HeadlessAcpSession {
 
   private remoteSessionId: string | null = null;
   private customTitle: string | null;
-  private readonly createdAt = Date.now();
-  private updatedAt = Date.now();
+  private readonly createdAt: number;
+  private updatedAt: number;
+  private starting: Promise<void> | null = null;
   private _working = false;
   private question: Json | null = null;
   private configOptions: Json[] = [];
@@ -112,6 +116,9 @@ export class HeadlessAcpSession {
     this.onChange = options.onChange;
     this.onApproval = options.onApproval;
     this.customTitle = options.title?.trim() || null;
+    this.remoteSessionId = options.agentSessionId ?? null;
+    this.createdAt = options.createdAt ?? Date.now();
+    this.updatedAt = options.updatedAt ?? this.createdAt;
   }
 
   get epoch(): string {
@@ -185,6 +192,17 @@ export class HeadlessAcpSession {
     };
   }
 
+  /** Lazily starts or resumes the underlying ACP process if restored from disk. */
+  async ensureStarted(): Promise<void> {
+    if (this.closed) throw new RpcError(-32000, "This ACP session is closed.");
+    if (this.process.running && this.remoteSessionId) return;
+    if (this.starting) return this.starting;
+    this.starting = this.start(this.remoteSessionId ?? undefined).finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
   /** Starts the underlying ACP agent process and creates or loads its session. */
   async start(adoptedSessionId?: string): Promise<void> {
     await this.process.start(this.cwd, {
@@ -201,7 +219,17 @@ export class HeadlessAcpSession {
     const reqParams: Json = adoptedSessionId
       ? { sessionId: adoptedSessionId, cwd: this.cwd, mcpServers: [] }
       : { cwd: this.cwd, mcpServers: [] };
-    const result = await this.process.request<Json>(method, reqParams);
+    let result: Json;
+    try {
+      result = await this.process.request<Json>(method, reqParams);
+    } catch (error) {
+      if (!adoptedSessionId) throw error;
+      // Agent couldn't reload the old session ID: start fresh seamlessly.
+      result = await this.process.request<Json>("session/new", {
+        cwd: this.cwd,
+        mcpServers: [],
+      });
+    }
     this.remoteSessionId =
       (typeof result["sessionId"] === "string" ? result["sessionId"] : null) ??
       adoptedSessionId ??
@@ -231,16 +259,20 @@ export class HeadlessAcpSession {
           : [],
       }).catch(() => null);
       if (!answer) return { outcome: { outcome: "cancelled" } };
-      if (answer["allow"] === true) {
+      const decision = typeof answer["decision"] === "string" ? answer["decision"] : null;
+      const isAllow = answer["allow"] === true || decision === "allow" || decision === "always";
+      const isAlways = answer["always"] === true || decision === "always";
+      const isDeny = answer["allow"] === false || decision === "deny";
+      if (isAllow) {
         const chosen =
-          answer["always"] === true && parsed.allowAlwaysId
+          isAlways && parsed.allowAlwaysId
             ? parsed.allowAlwaysId
             : (parsed.allowOnceId ?? parsed.allowAlwaysId);
         return chosen
           ? { outcome: { outcome: "selected", optionId: chosen } }
           : { outcome: { outcome: "cancelled" } };
       }
-      if (answer["allow"] === false && parsed.rejectOnceId) {
+      if (isDeny && parsed.rejectOnceId) {
         return { outcome: { outcome: "selected", optionId: parsed.rejectOnceId } };
       }
       return { outcome: { outcome: "cancelled" } };
@@ -303,7 +335,32 @@ export class HeadlessAcpSession {
     });
   }
 
+  historyPage(
+    before?: number,
+    limit = 200,
+  ): {
+    updates: Update[];
+    earliestIndex: number;
+    hasMore: boolean;
+    totalUpdates: number;
+  } {
+    const total = this.history.length;
+    const end =
+      typeof before === "number" && Number.isFinite(before)
+        ? Math.max(0, Math.min(total, Math.floor(before)))
+        : total;
+    const clampedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const start = Math.max(0, end - clampedLimit);
+    return {
+      updates: this.history.slice(start, end),
+      earliestIndex: start,
+      hasMore: start > 0,
+      totalUpdates: total,
+    };
+  }
+
   async attach(phone: PhoneLink, replay = true, resume?: unknown): Promise<Json> {
+    await this.ensureStarted();
     this.attached.add(phone);
     let caughtUp = false;
     if (replay && isObject(resume)) {
@@ -337,6 +394,8 @@ export class HeadlessAcpSession {
           epoch: this._epoch,
           seq: this.seq,
           caughtUp,
+          resumed: caughtUp,
+          cursor: { epoch: this._epoch, seq: this.seq },
           syncLevel: "live",
           mode: "acp",
         },
@@ -349,6 +408,7 @@ export class HeadlessAcpSession {
   }
 
   async prompt(_phone: PhoneLink, params: Json): Promise<PromptResponse> {
+    await this.ensureStarted();
     if (this.closed || !this.remoteSessionId) {
       throw new RpcError(-32000, "This ACP session is closed.");
     }

@@ -26,15 +26,14 @@ export interface AgentCapabilities {
 }
 
 const CAPABILITIES: Record<AgentFamily, Omit<AgentCapabilities, "family">> = {
-  // Claude has no live transcript channel, but its hook protocol carries
-  // approvals and questions without scraping the TUI.
-  claude: { live: false, record: true, hooks: true },
-  // Codex's app-server is the one live channel today; the record is the
-  // fallback when it is unavailable.
-  codex: { live: true, record: true, hooks: false },
-  pi: { live: false, record: true, hooks: false },
-  dsh: { live: false, record: true, hooks: false },
-  agy: { live: false, record: true, hooks: false },
+  // All 5 first-class agent families support live streaming (via native ACP,
+  // Codex app-server, or event-driven WAL/JSONL + multi-agent HTTP hooks)
+  // and structured approvals via `/hooks/:agent` or native ACP permissions.
+  claude: { live: true, record: true, hooks: true },
+  codex: { live: true, record: true, hooks: true },
+  pi: { live: true, record: true, hooks: true },
+  dsh: { live: true, record: true, hooks: true },
+  agy: { live: true, record: true, hooks: true },
 };
 
 export function capabilitiesFor(agent: string): AgentCapabilities {

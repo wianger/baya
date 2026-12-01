@@ -3,10 +3,18 @@
  * RTT & compression ratio, and per-session Token usage + estimated USD cost.
  */
 import { arch, cpus, freemem, hostname, loadavg, platform, totalmem, uptime } from "node:os";
+import { HeadlessAcpSession } from "../acp/headless_session.ts";
 import type { SessionHub } from "../acp/hub.ts";
 import { PaneSession } from "../herdr/pane_session.ts";
 import { transportStats } from "../transport/direct_server.ts";
 import { type AgentQuota, agentQuotas } from "./quotas.ts";
+import {
+  type DiskMetrics,
+  type GpuMetrics,
+  hostMetrics,
+  readDiskMetrics,
+  type TelemetryPoint,
+} from "./system_metrics.ts";
 import { type ProbeStatus, probeStatuses, probing } from "./usage_probes.ts";
 import { packageVersion } from "./version.ts";
 
@@ -35,13 +43,17 @@ export interface HostObservabilitySnapshot {
     processUptimeSec: number;
     systemUptimeSec: number;
     cpuCount: number;
-    loadAvg1m: number;
+    loadAvg1m: number | null;
     cpuUsagePct: number;
+    processCpuPct: number;
     memoryTotalBytes: number;
     memoryUsedBytes: number;
     memoryUsedPct: number;
     processRssBytes: number;
+    disk: DiskMetrics | null;
+    gpu: GpuMetrics | null;
   };
+  history: TelemetryPoint[];
   transport: {
     connectedPhones: number;
     postQuantumLinks: number;
@@ -95,14 +107,18 @@ export function collectObservability(
   hub: SessionHub,
   options: { forceQuotas?: boolean } = {},
 ): HostObservabilitySnapshot {
+  hostMetrics.ensureStarted(() => transportStats().lastRttMs);
   const cpuCount = Math.max(1, cpus().length);
-  const load1m = loadavg()[0] ?? 0;
-  const cpuUsagePct =
-    platform() === "win32" ? 0 : Math.min(100, Math.max(0, Math.round((load1m / cpuCount) * 100)));
+  const isWin = platform() === "win32";
+  const loadAvg1m = isWin ? null : Math.round((loadavg()[0] ?? 0) * 100) / 100;
+  const cpuUsagePct = hostMetrics.cpuUsagePct();
+  const processCpuPct = hostMetrics.processCpuPct();
   const memTotal = totalmem();
   const memFree = freemem();
   const memUsed = Math.max(0, memTotal - memFree);
   const memUsedPct = memTotal > 0 ? Math.round((memUsed / memTotal) * 100) : 0;
+  const disk = readDiskMetrics();
+  const gpu = hostMetrics.gpu();
 
   const net = transportStats();
   const savedPct =
@@ -118,7 +134,7 @@ export function collectObservability(
   let highContextCount = 0;
 
   for (const conv of hub.list()) {
-    if (!(conv instanceof PaneSession)) continue;
+    if (!(conv instanceof PaneSession) && !(conv instanceof HeadlessAcpSession)) continue;
     const metrics = conv.tokenMetrics();
     const contextPct =
       metrics.contextWindow > 0
@@ -126,8 +142,11 @@ export function collectObservability(
         : 0;
     const highContextWarning = contextPct >= 80;
     const cost = estimateTokenCostUsd(metrics.contextUsed, conv.agent, metrics.model);
-    if (conv.working) workingSessions++;
-    if (conv.blocked || conv.hasQuestion) blockedSessions++;
+    const isBlocked =
+      conv instanceof PaneSession ? conv.blocked || conv.hasQuestion : conv.hasQuestion;
+    const isWorking = conv.working;
+    if (isWorking) workingSessions++;
+    if (isBlocked) blockedSessions++;
     totalContextTokens += metrics.contextUsed;
     totalEstimatedCostUsd += cost;
     if (highContextWarning) highContextCount++;
@@ -135,9 +154,9 @@ export function collectObservability(
       sessionId: conv.id,
       title: conv.record.title || conv.id,
       agent: conv.agent,
-      workspace: conv.workspace,
+      workspace: conv instanceof PaneSession ? conv.workspace : conv.cwd,
       model: metrics.model,
-      status: conv.blocked || conv.hasQuestion ? "blocked" : conv.working ? "working" : "idle",
+      status: isBlocked ? "blocked" : isWorking ? "working" : "idle",
       contextUsed: metrics.contextUsed,
       contextWindow: metrics.contextWindow,
       contextPct,
@@ -159,13 +178,17 @@ export function collectObservability(
       processUptimeSec: Math.round(process.uptime()),
       systemUptimeSec: Math.round(uptime()),
       cpuCount,
-      loadAvg1m: Math.round(load1m * 100) / 100,
+      loadAvg1m,
       cpuUsagePct,
+      processCpuPct,
       memoryTotalBytes: memTotal,
       memoryUsedBytes: memUsed,
       memoryUsedPct: memUsedPct,
       processRssBytes: process.memoryUsage().rss,
+      disk,
+      gpu,
     },
+    history: hostMetrics.history(),
     transport: {
       ...net,
       compressionSavedPct: savedPct,

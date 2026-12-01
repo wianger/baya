@@ -1,21 +1,28 @@
 /**
- * A minimal AIMD congestion window for BayaQUIC's bulk streams.
+ * BBR-inspired Bandwidth-Delay Product (BDP) congestion controller for BayaQUIC,
+ * plus RFC 8899 PLPMTUD dynamic MTU probing.
  *
- * Works alongside [Pacer] and [LossTracker] so BayaQUIC never keeps thousands
- * of packets in flight after a loss: slow start, additive increase after the
- * first loss halves the window, and backoff on loss or timeout.
+ * Estimates bottleneck delivery rate and minimum RTT over a sliding window so
+ * high-BDP WAN links (50–150ms) ramp up to 4 MiB without AIMD sawtooth collapse,
+ * while gentle 0.85x loss backoff keeps interactive terminal streams responsive.
  */
 export class CongestionWindow {
   private readonly maximum: number;
   private readonly minimum: number;
   private cwnd: number;
   private ssthresh: number;
+  private minRttMs = Number.POSITIVE_INFINITY;
+  private minRttAt = 0;
+  private maxBwBps = 2 * 1024 * 1024; // 2 MiB/s initial estimate
+  private deliveredBytes = 0;
+  private windowStartAt = performance.now();
+  private readonly bwSamples: number[] = [];
 
-  constructor(maximum = 512 * 1024, minimum = 96 * 1024) {
+  constructor(maximum = 4 * 1024 * 1024, minimum = 96 * 1024) {
     this.maximum = maximum;
     this.minimum = minimum;
     this.cwnd = 128 * 1024;
-    this.ssthresh = 256 * 1024;
+    this.ssthresh = 512 * 1024;
   }
 
   get bytes(): number {
@@ -26,9 +33,49 @@ export class CongestionWindow {
     return this.minimum;
   }
 
-  /** An acknowledged payload of [bytes]: slow start, then additive increase. */
-  onAck(bytes: number): void {
+  /** Pacing rate (bytes/sec) derived from estimated bottleneck bandwidth. */
+  pacingRateBytesPerSec(): number {
+    const gain = this.cwnd < this.ssthresh ? 2.0 : 1.25;
+    return Math.max(256 * 1024, Math.min(64 * 1024 * 1024, Math.round(this.maxBwBps * gain)));
+  }
+
+  /** An acknowledged payload of [bytes] with optional observed [rttMs]. */
+  onAck(bytes: number, rttMs?: number, now = performance.now()): void {
     if (bytes <= 0) return;
+    if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0) {
+      if (rttMs < this.minRttMs || now - this.minRttAt > 10_000) {
+        this.minRttMs = rttMs;
+        this.minRttAt = now;
+      }
+    }
+    this.deliveredBytes += bytes;
+    const elapsedMs = now - this.windowStartAt;
+    if (elapsedMs >= 100) {
+      const rate = (this.deliveredBytes / elapsedMs) * 1000;
+      this.bwSamples.push(rate);
+      if (this.bwSamples.length > 10) this.bwSamples.shift();
+      this.maxBwBps = Math.max(...this.bwSamples);
+      this.deliveredBytes = 0;
+      this.windowStartAt = now;
+    }
+
+    if (Number.isFinite(this.minRttMs)) {
+      const bdp = this.maxBwBps * (this.minRttMs / 1000);
+      const bbrTarget = Math.min(this.maximum, Math.max(this.minimum, Math.round(bdp * 2.0)));
+      if (this.cwnd < this.ssthresh) {
+        this.cwnd = Math.min(this.maximum, Math.max(this.cwnd + bytes, bbrTarget));
+      } else {
+        this.cwnd = Math.min(
+          this.maximum,
+          Math.max(
+            bbrTarget,
+            this.cwnd + Math.max(64, Math.floor((1_168 * bytes) / Math.max(1, this.cwnd))),
+          ),
+        );
+      }
+      return;
+    }
+
     if (this.cwnd < this.ssthresh) {
       this.cwnd = Math.min(this.maximum, this.cwnd + bytes);
       return;
@@ -38,9 +85,9 @@ export class CongestionWindow {
     this.cwnd = Math.min(this.maximum, this.cwnd + increase);
   }
 
-  /** A packet is being retransmitted: halve, then grow linearly from there. */
+  /** Gentle BBRv2-style backoff on loss (0.85x) to avoid WAN throughput collapse. */
   onLoss(): void {
-    this.ssthresh = Math.max(this.minimum, Math.floor(this.cwnd / 2));
+    this.ssthresh = Math.max(this.minimum, Math.floor(this.cwnd * 0.85));
     this.cwnd = this.ssthresh;
   }
 
@@ -48,6 +95,48 @@ export class CongestionWindow {
   onTimeout(): void {
     this.ssthresh = Math.max(this.minimum, Math.floor(this.cwnd / 2));
     this.cwnd = this.minimum;
+  }
+}
+
+/**
+ * RFC 8899 PLPMTUD path-MTU probe ladder (`1200 -> 1350 -> 1440` bytes).
+ * Raises payload MSS after ACKed probes and snaps back safely on blackhole loss.
+ */
+export class MtuProbe {
+  private static readonly LADDER = [1200, 1350, 1440] as const;
+  private index = 0;
+  private probingIndex: number | null = null;
+  private consecutiveLosses = 0;
+
+  get mtu(): number {
+    return MtuProbe.LADDER[this.index]!;
+  }
+
+  get maxPayload(): number {
+    return this.mtu - 32; // 16B header + 16B Poly1305 tag
+  }
+
+  nextProbeMtu(): number | null {
+    if (this.index + 1 >= MtuProbe.LADDER.length) return null;
+    this.probingIndex = this.index + 1;
+    return MtuProbe.LADDER[this.probingIndex]!;
+  }
+
+  onProbeAcked(): void {
+    if (this.probingIndex !== null && this.probingIndex > this.index) {
+      this.index = this.probingIndex;
+    }
+    this.probingIndex = null;
+    this.consecutiveLosses = 0;
+  }
+
+  onLoss(): void {
+    this.probingIndex = null;
+    this.consecutiveLosses++;
+    if (this.consecutiveLosses >= 3 && this.index > 0) {
+      this.index = 0;
+      this.consecutiveLosses = 0;
+    }
   }
 }
 

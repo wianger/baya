@@ -10,6 +10,7 @@ import { hookOutput, hookQuestion } from "../integrations/claude_hooks.ts";
 const DEFAULT_HOOK_PORT = 41937;
 const MAX_BODY_BYTES = 1024 * 1024;
 export const CLAUDE_HOOK_PATH = "/hooks/claude";
+const AGENT_HOOK_RE = /^\/hooks\/([a-z0-9_-]+)$/iu;
 
 export interface HookEndpoint {
   port: number;
@@ -18,7 +19,8 @@ export interface HookEndpoint {
 }
 
 export interface HookAsker {
-  ask(question: Json, signal: AbortSignal): Promise<Json | null>;
+  ask(question: Json, signal: AbortSignal, agentHint?: string): Promise<Json | null>;
+  receiveHookEvent?(agent: string, payload: Json): boolean;
 }
 
 interface PersistedHookConfig {
@@ -143,10 +145,13 @@ export class HookHttpServer {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.url !== CLAUDE_HOOK_PATH) {
+    const pathOnly = (req.url ?? "").split("?")[0] ?? "";
+    const routeMatch = AGENT_HOOK_RE.exec(pathOnly);
+    if (!routeMatch) {
       sendJson(res, 404, { error: "Not found." });
       return;
     }
+    const agent = routeMatch[1]!.toLowerCase();
     if (req.method !== "POST") {
       sendJson(res, 405, { error: "Method not allowed." });
       return;
@@ -183,7 +188,22 @@ export class HookHttpServer {
       return;
     }
 
-    const question = hookQuestion(input);
+    // Fire-and-forget live event hooks (`turn_start`, `delta`, `tool_call`, `turn_end`)
+    // emitted by non-Codex agents (dsh, agy, pi, claude) for instant streaming.
+    const liveEvent = typeof input["event"] === "string" ? input["event"] : null;
+    if (
+      liveEvent &&
+      (liveEvent === "turn_start" ||
+        liveEvent === "delta" ||
+        liveEvent === "tool_call" ||
+        liveEvent === "turn_end")
+    ) {
+      const delivered = this.asker.receiveHookEvent?.(agent, input) ?? false;
+      sendJson(res, 200, { ok: true, delivered });
+      return;
+    }
+
+    const question = agent === "claude" ? hookQuestion(input) : genericHookQuestion(input);
     if (!question) {
       sendJson(res, 200, {});
       return;
@@ -197,10 +217,14 @@ export class HookHttpServer {
     res.once("close", onDisconnect);
 
     try {
-      const answer = await this.asker.ask(question, gone.signal);
+      const answer = await this.asker.ask(question, gone.signal, agent);
       if (res.writableEnded || gone.signal.aborted) return;
-      const output = hookOutput(input, answer);
-      sendJson(res, 200, output ?? {});
+      if (agent === "claude") {
+        const output = hookOutput(input, answer);
+        sendJson(res, 200, output ?? {});
+      } else {
+        sendJson(res, 200, genericHookOutput(answer));
+      }
     } catch {
       if (!res.writableEnded) sendJson(res, 200, {});
     } finally {
@@ -208,6 +232,33 @@ export class HookHttpServer {
       res.off("close", onDisconnect);
     }
   }
+}
+
+function genericHookQuestion(input: Json): Json | null {
+  const claudeStyle = hookQuestion(input);
+  if (claudeStyle) return claudeStyle;
+  if (input["event"] !== "PermissionRequest" && input["event"] !== "approval") return null;
+  return {
+    event: "PermissionRequest",
+    tool_name: typeof input["tool_name"] === "string" ? input["tool_name"] : "Tool",
+    tool_input:
+      input["tool_input"] && typeof input["tool_input"] === "object"
+        ? (input["tool_input"] as Json)
+        : {},
+    ...(typeof input["session_id"] === "string" ? { session_id: input["session_id"] } : {}),
+    ...(typeof input["cwd"] === "string" ? { cwd: input["cwd"] } : {}),
+    ...(typeof input["transcript_path"] === "string"
+      ? { transcript_path: input["transcript_path"] }
+      : {}),
+  };
+}
+
+function genericHookOutput(answer: Json | null): Json {
+  if (!answer) return { decision: "defer" };
+  const decision = typeof answer["decision"] === "string" ? answer["decision"] : null;
+  if (decision) return { decision, allow: decision === "allow" || decision === "always" };
+  const allow = answer["allow"] === true;
+  return { decision: allow ? (answer["always"] === true ? "always" : "allow") : "deny", allow };
 }
 
 class BodyTooLargeError extends Error {}

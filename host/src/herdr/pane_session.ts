@@ -5,20 +5,16 @@
  * So the chat and the terminal are two views of one conversation.
  */
 import { randomUUID } from "node:crypto";
-import { unwatchFile, watchFile } from "node:fs";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
 import {
-  type CodexApprovalDecision,
-  type CodexApprovalRequest,
   type CodexAppServerClient,
   sharedCodexAppServer,
 } from "../integrations/codex_app_server.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
 import { syncLevelFor } from "./adapters.ts";
-import { agyHasUserSteps, agyIsSubagent } from "./agy.ts";
 import { setTitleForSession, titleForSession } from "./aliases.ts";
 import type { PaneAgent, PaneHost } from "./app.ts";
 import {
@@ -38,31 +34,19 @@ import {
   paneSessionId,
   screenUsage,
   typedPrompt,
-  words,
 } from "./pane_helpers.ts";
+import { CodexLiveBridge, hookEventToUpdate, RecordLiveWatcher } from "./pane_live_bridge.ts";
+import { buildQueueUpdate, PaneDiffState, resolvePaneRecordPath } from "./pane_record_diff.ts";
 import {
-  extractTextKey,
   filterRemainingQueued,
   parseResume,
   RECEIPT_LIMIT,
   REPLAY_LIMIT,
   recordStamp,
-  SENT_TEXT_LIMIT,
   SHOWN_LIMIT,
-  trimOldest,
-  updateDigest,
   usageUpdateOf,
 } from "./pane_replay.ts";
-import {
-  agentFamily,
-  forgetRecord,
-  idOf,
-  lastSaid,
-  locateRecord,
-  readRecord,
-  recordsIn,
-  type Update,
-} from "./records.ts";
+import { agentFamily, forgetRecord, idOf, lastSaid, readRecord, type Update } from "./records.ts";
 
 export { imageFile, isPanelCommand, panelText, paneSessionId, screenUsage, typedPrompt };
 
@@ -86,11 +70,8 @@ export class PaneSession {
    * can be their echo.
    */
   private queued: { id: string; text: string; after: number; images: string[] }[] = [];
-  /** Every non-text update phones were sent, by content. */
-  private readonly shown = new Set<string>();
-  /** Cumulative text already sent per `(sessionUpdate:messageId)` so growing SQLite/JSONL rows only stream deltas. */
-  private readonly sentTextById = new Map<string, string>();
-  private readonly codexLiveText = new Map<string, string>();
+  /** Incremental record diff & dedupe state (shown digests + sentTextById). */
+  private readonly diffState = new PaneDiffState();
   /** The agent's own queue as its record says (Claude Code keeps one). */
   private agentQueue: string[] = [];
   /** The queue as phones were last told it. */
@@ -129,21 +110,12 @@ export class PaneSession {
   private readonly excludedRecords: ReadonlySet<string>;
   /** Records currently claimed by other live PaneSessions in the hub. */
   private readonly claimedRecords: (() => ReadonlySet<string>) | undefined;
-  /** Active Codex app-server live thread subscription (L3 real-time sync). */
-  private codexThreadId: string | null = null;
-  private codexTurnId: string | null = null;
-  private codexUnsubscribe: (() => void) | null = null;
-  private readonly codexClient: CodexAppServerClient | null;
-  /**
-   * Direct `turn/start` writes via `codex app-server` are opt-in because an
-   * interactive Codex TUI running in Herdr owns its own thread state; keeping
-   * prompt submission on the Herdr PTY prevents desktop/phone split-brain while
-   * app-server still supplies low-latency deltas and structured approvals.
-   */
-  private readonly codexDirectWrite: boolean;
-  private readonly onApproval:
-    | ((session: PaneSession, params: Json) => Promise<Json | null>)
-    | undefined;
+  /** Active Codex app-server live bridge (L3 real-time sync). */
+  private readonly codexLive: CodexLiveBridge;
+  /** Event-driven transcript watcher (fs.watch + fallback). */
+  private readonly recordWatcher = new RecordLiveWatcher();
+  /** True once this session has received a structured HTTP hook event. */
+  private hookLiveActive = false;
   /** A retry can use these receipts only for this instance of the pane. */
   private readonly promptEpoch = randomUUID();
   /** Names this pane instance's live update stream; a restart or record switch gets a new one. */
@@ -178,13 +150,28 @@ export class PaneSession {
     this.knownRecord = known.record;
     this.excludedRecords = known.excludedRecords ?? new Set<string>();
     this.claimedRecords = known.claimedRecords;
-    this.codexClient = known.codex === undefined ? sharedCodexAppServer() : known.codex;
-    this.codexDirectWrite =
+    const codexClient = known.codex === undefined ? sharedCodexAppServer() : known.codex;
+    const codexDirectWrite =
       known.codexDirectWrite ?? process.env["BAYA_CODEX_APP_SERVER_WRITE"] === "1";
-    this.onApproval = known.onApproval;
     this.pane = pane;
     this.app = app;
     this.onChange = onChange;
+    this.codexLive = new CodexLiveBridge(codexClient, codexDirectWrite, {
+      getAgentFamily: () => agentFamily(this.pane.agent),
+      getThreadId: () => this.agentSessionId,
+      getCwd: () => this.pane.cwd,
+      hasAttachedPhones: () => this.attached.size > 0,
+      sentTextById: this.diffState.sentTextById,
+      onActivity: () => {
+        this.updatedAt = Date.now();
+      },
+      onUpdate: (update) => this.publish(update),
+      onTurnCompleted: () => this.endTurn(),
+      onStateChanged: () => this.onChange(this),
+      ...(known.onApproval
+        ? { onApproval: (params: Json) => known.onApproval!(this, params) }
+        : {}),
+    });
     const initialTitle = known.title?.trim();
     if (initialTitle) {
       setTitleForSession(this.id, initialTitle);
@@ -198,7 +185,9 @@ export class PaneSession {
 
   /** Sync fidelity tier exposed to mobile UI (`live` | `mirror` | `terminal`). */
   get syncLevel(): "live" | "mirror" | "terminal" {
-    return syncLevelFor(this.pane.agent, this.codexThreadId !== null, this.recordPath !== null);
+    const liveAttached =
+      this.codexLive.attached || this.hookLiveActive || this.recordWatcher.eventDriven;
+    return syncLevelFor(this.pane.agent, liveAttached, this.recordPath !== null);
   }
 
   get id(): string {
@@ -407,7 +396,7 @@ export class PaneSession {
       this.sent = updates.length;
       const seenCounts = new Map<string, number>();
       const cacheFloor = Math.max(SHOWN_LIMIT, updates.length + 512);
-      for (const update of updates) this.markSent(update, seenCounts, cacheFloor);
+      for (const update of updates) this.diffState.markSent(update, seenCounts, cacheFloor);
       if (start > 0) {
         historyCursor = {
           earliestIndex: start,
@@ -420,7 +409,7 @@ export class PaneSession {
     if (this.usage) this.send(phone, this.usage);
     void this.readScreenUsage();
     // On catch-up the published queue already went to this phone.
-    if (!caughtUp) this.send(phone, this.queueUpdate());
+    if (!caughtUp) this.send(phone, buildQueueUpdate(this.queued, this.agentQueue));
     this.watch();
     void this.attachCodexLive();
     // The agent's own slash commands, for the phone's `/` list.
@@ -619,19 +608,11 @@ export class PaneSession {
     blocks: Json[],
     localImages: string[],
   ): Promise<PromptResponse> {
-    // L3 Codex live sync: only submit directly to Codex app-server when
-    // explicitly opted in (prevents split-brain with a live Herdr Codex TUI).
-    if (this.codexDirectWrite && this.codexThreadId && this.codexClient) {
-      try {
-        const { turnId } = await this.codexClient.sendTurn(this.codexThreadId, text, localImages);
-        if (turnId) this.codexTurnId = turnId;
-        const wait = this.waitForTurn();
-        this.watch();
-        this.startTurn();
-        return wait;
-      } catch {
-        this.detachCodexLive();
-      }
+    if (await this.codexLive.trySendTurn(text, localImages)) {
+      const wait = this.waitForTurn();
+      this.watch();
+      this.startTurn();
+      return wait;
     }
     await this.app.prompt(this.pane.paneId, typedPrompt(text));
     // A photo or file named in it is read in by the TUI (a path becomes
@@ -735,9 +716,7 @@ export class PaneSession {
 
   /** Esc, as its TUI stops a turn, plus direct Codex app-server interrupt when live. */
   cancel(): void {
-    if (this.codexThreadId && this.codexTurnId && this.codexClient) {
-      void this.codexClient.interrupt(this.codexThreadId, this.codexTurnId);
-    }
+    this.codexLive.interrupt();
     void this.app.sendKeys(this.pane.paneId, ["esc"]).catch(() => {});
   }
 
@@ -800,140 +779,67 @@ export class PaneSession {
       job.cancel(new RpcError(-32000, "The session closed before this message was sent."));
     }
     this.unwatch();
-    this.detachCodexLive();
+    this.codexLive.detach();
   }
 
   private async attachCodexLive(): Promise<void> {
-    if (agentFamily(this.pane.agent) !== "codex" || !this.codexClient) return;
-    const threadId = this.agentSessionId;
-    if (!threadId || this.codexThreadId === threadId) return;
-    const ok = await this.codexClient.resumeThread(threadId, this.pane.cwd);
-    if (!ok || this.attached.size === 0) return;
-    this.codexThreadId = threadId;
-    this.codexUnsubscribe?.();
-    this.codexUnsubscribe = this.codexClient.subscribe(threadId, (event) => {
-      if (event.turnStarted) {
-        this.codexTurnId = event.turnStarted;
-        this.updatedAt = Date.now();
-      }
-      if (event.update) {
-        this.updatedAt = Date.now();
-        const update = this.mergeCodexLiveText(event.update);
-        if (update) this.publish(update);
-      }
-      if (event.approvalRequest) {
-        void this.handleCodexApproval(event.approvalRequest);
-      }
-      if (event.turnCompleted) {
-        this.codexTurnId = null;
-        this.endTurn();
-      }
-    });
-    this.onChange(this);
-  }
-
-  private async handleCodexApproval(req: CodexApprovalRequest): Promise<void> {
-    if (!this.codexClient) return;
-    if (!this.onApproval) {
-      this.codexClient.respondApproval(req.requestId, "cancel");
-      return;
-    }
-    const answer = await this.onApproval(this, {
-      event: "PermissionRequest",
-      tool_name: req.tool,
-      tool_input: req.input,
-      permission_suggestions: [{ type: "session", label: "Allow for this Codex session" }],
-    }).catch(() => null);
-    let decision: CodexApprovalDecision = "cancel";
-    if (answer) {
-      if (answer["allow"] === true) {
-        decision = answer["always"] === true ? "acceptForSession" : "accept";
-      } else if (answer["defer"] === true) {
-        decision = "cancel";
-      } else if (answer["allow"] === false) {
-        decision = "decline";
-      }
-    }
-    this.codexClient?.respondApproval(req.requestId, decision);
-  }
-
-  private mergeCodexLiveText(update: Update): Update | null {
-    const key = extractTextKey(update, new Map());
-    if (!key) return update;
-    const live = (this.codexLiveText.get(key.key) ?? "") + key.text;
-    this.codexLiveText.set(key.key, live);
-    trimOldest(this.codexLiveText, 256);
-    const sent = this.sentTextById.get(key.key) ?? "";
-    if (!live.startsWith(sent) || live === sent) return null;
-    this.sentTextById.set(key.key, live);
-    return { ...update, content: { ...key.content, text: live.slice(sent.length) } };
+    await this.codexLive.attach();
   }
 
   private detachCodexLive(): void {
-    this.codexUnsubscribe?.();
-    this.codexUnsubscribe = null;
-    if (this.codexThreadId && this.codexClient) {
-      void this.codexClient.unsubscribe(this.codexThreadId);
+    this.codexLive.detach();
+  }
+
+  /** Merges a live Codex text delta against already-emitted record text. */
+  mergeCodexLiveText(update: Update): Update | null {
+    return this.codexLive.mergeLiveText(update);
+  }
+
+  /** Handles structured live events posted by non-Codex agent hooks (`/hooks/:agent`). */
+  handleStructuredHookEvent(payload: Json): void {
+    if (!this.hookLiveActive) {
+      this.hookLiveActive = true;
+      this.onChange(this);
     }
-    this.codexThreadId = null;
-    this.codexTurnId = null;
+    this.updatedAt = Date.now();
+    const event = typeof payload["event"] === "string" ? payload["event"] : "";
+    if (event === "turn_end") {
+      this.endTurn();
+      this.read();
+      return;
+    }
+    const update = hookEventToUpdate(payload);
+    if (update) {
+      this.publish(update);
+    }
   }
 
   destroy(): void {
     this.stop();
     if (this.recordPath) forgetRecord(this.recordPath);
-    this.shown.clear();
+    this.diffState.clear();
   }
 
   // ── the record ──────────────────────────────────────────────────────────
 
   /** Finds the agent's record: where its integration said, else an unclaimed fresh record in its folder. */
   private locate(): void {
-    const claimed = this.claimedRecords?.() ?? new Set<string>();
-    const isClaimedByOther = (candidate: string) =>
-      candidate !== this.recordPath && claimed.has(candidate);
-    const isAvailable = (candidate: string, at: number) =>
-      at >= this.since && !this.excludedRecords.has(candidate) && !isClaimedByOther(candidate);
-
-    const session = this.pane.session;
-    let path: string | null = null;
-    if (session?.kind === "path") path = session.value;
-    else if (session?.kind === "id")
-      path = locateRecord(this.pane.agent, session.value, this.pane.cwd);
-    else if (this.knownRecord)
-      path = locateRecord(this.pane.agent, this.knownRecord, this.pane.cwd);
-    else if (this.pane.turn === 0 && this.pane.status !== "working") {
-      // A brand-new untouched terminal (turn 0, not yet prompted) owns no
-      // conversation record yet — never hijack an earlier session in this cwd.
-      path = null;
-    } else if (agentFamily(this.pane.agent)) {
-      // A pane Baya just started must never latch onto an older record or a
-      // record already owned by another live session in the same folder.
-      const candidate = recordsIn(this.pane.agent, this.pane.cwd).find((r) =>
-        isAvailable(r.path, r.at),
-      );
-      path = candidate?.path ?? null;
-    }
-    // If an agy pane resolved specifically to a subagent DB (has steps yet zero
-    // user steps — distinct from a brand-new empty DB!), re-bind only to an
-    // unclaimed, non-excluded user conversation.
-    if (path && agentFamily(this.pane.agent) === "agy" && agyIsSubagent(path)) {
-      const mainRecord = recordsIn(this.pane.agent, this.pane.cwd).find(
-        (r) => isAvailable(r.path, r.at) && agyHasUserSteps(r.path),
-      );
-      if (mainRecord) {
-        path = mainRecord.path;
-      }
-    }
+    const path = resolvePaneRecordPath({
+      pane: this.pane,
+      currentPath: this.recordPath,
+      knownRecord: this.knownRecord,
+      since: this.since,
+      excludedRecords: this.excludedRecords,
+      claimedRecords: this.claimedRecords,
+    });
     if (path && path !== this.recordPath) {
       const switched = this.recordPath !== null;
       this.unwatch();
       this.recordPath = path;
       this.lastRecordStamp = null;
       this.sent = 0;
-      this.shown.clear();
-      this.sentTextById.clear();
-      this.codexLiveText.clear();
+      this.diffState.clear();
+      this.codexLive.clearLiveText();
       if (switched) {
         // Switching to a different backing record invalidates prior live cursors
         // so returning phones perform a clean full replay instead of appending.
@@ -986,24 +892,9 @@ export class PaneSession {
     this.publish(update);
   }
 
-  /**
-   * What waits to be taken, as phones show it: the phone's prompts not yet
-   * in the record, and the agent's own queue (typed at the computer too).
-   */
-  private queueUpdate(): Update {
-    const mine = new Set(this.queued.map((q) => words(q.text)));
-    const queued = [
-      ...this.queued.map(({ id, text }) => ({ id, text })),
-      ...this.agentQueue
-        .filter((text) => !mine.has(words(text)))
-        .map((text) => ({ id: `queue:${words(text)}`, text })),
-    ];
-    return { sessionUpdate: "queue_update", queued } as Update;
-  }
-
   /** Phones are told the queue when it changed. */
   private tellQueue(): void {
-    const update = this.queueUpdate();
+    const update = buildQueueUpdate(this.queued, this.agentQueue);
     const told = JSON.stringify(update);
     if (told === this.toldQueue) return;
     this.toldQueue = told;
@@ -1011,20 +902,13 @@ export class PaneSession {
   }
 
   private unwatch(): void {
-    const path = this.recordPath;
-    if (!path) return;
-    unwatchFile(path);
-    unwatchFile(`${path}-wal`);
+    this.recordWatcher.stop();
   }
 
   private watch(): void {
     const path = this.recordPath;
     if (!path || this.attached.size === 0) return;
-    // A database in WAL mode (agy's) writes its log first.
-    for (const file of [path, `${path}-wal`]) {
-      unwatchFile(file);
-      watchFile(file, { interval: 500 }, () => this.read());
-    }
+    this.recordWatcher.start(path, () => this.read());
   }
 
   private lastRecordStamp: string | null = null;
@@ -1046,61 +930,19 @@ export class PaneSession {
     if (this.usage && JSON.stringify(this.usage) !== before) {
       this.publish(this.usage);
     }
-    // Diff text updates by messageId+occurrence so growing records (e.g. Agy SQLite
-    // steps updated every 500ms) emit ONLY incremental deltas, while multi-block
-    // JSONL messages sharing a messageId never collide across ticks.
     const fresh: Update[] = [];
     const seenCounts = new Map<string, number>();
     const cacheFloor = Math.max(SHOWN_LIMIT, updates.length + 512);
     for (const update of updates) {
-      const diffed = this.diffUpdate(update, seenCounts, cacheFloor);
+      const diffed = this.diffState.diffUpdate(update, seenCounts, cacheFloor);
       if (diffed) fresh.push(diffed);
     }
     this.sent = updates.length;
-    // Emit confirmed record updates BEFORE queue_update so phones match the
-    // real user_message_chunk directly against pending prompts instead of
-    // promoting an optimistic duplicate row first.
     if (fresh.length > 0) {
       this.recordWritten();
       for (const update of fresh) this.publish(update);
     }
     this.tellQueue();
-  }
-
-  private markSent(update: Update, counts: Map<string, number>, cap = SHOWN_LIMIT): void {
-    const t = extractTextKey(update, counts);
-    if (t) {
-      this.sentTextById.set(t.key, t.text);
-      trimOldest(this.sentTextById, Math.max(SENT_TEXT_LIMIT, cap));
-      return;
-    }
-    this.shown.add(updateDigest(update));
-    trimOldest(this.shown, Math.max(SHOWN_LIMIT, cap));
-  }
-
-  private diffUpdate(
-    update: Update,
-    counts: Map<string, number>,
-    cap = SHOWN_LIMIT,
-  ): Update | null {
-    const t = extractTextKey(update, counts);
-    if (t) {
-      const prev = this.sentTextById.get(t.key);
-      if (prev === t.text) return null;
-      this.sentTextById.set(t.key, t.text);
-      trimOldest(this.sentTextById, Math.max(SENT_TEXT_LIMIT, cap));
-      if (prev !== undefined && t.text.startsWith(prev)) {
-        const delta = t.text.slice(prev.length);
-        if (!delta) return null;
-        return { ...update, content: { ...t.content, text: delta } };
-      }
-      return update;
-    }
-    const key = updateDigest(update);
-    if (this.shown.has(key)) return null;
-    this.shown.add(key);
-    trimOldest(this.shown, Math.max(SHOWN_LIMIT, cap));
-    return update;
   }
 
   /** A live update: numbered once, buffered, and sent to every phone. */

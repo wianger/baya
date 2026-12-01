@@ -16,6 +16,10 @@
  */
 import { createHash } from "node:crypto";
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { writeFileAtomicSync } from "../atomic_file.ts";
+import { BAYA_HOME } from "../config.ts";
 
 export const PKT_RELAY_REGISTER = 0x0b;
 export const PKT_RELAY_ACK = 0x0c;
@@ -209,4 +213,44 @@ export class UdpRelayServer {
     this.socket = null;
     this.boundPort = 0;
   }
+}
+
+/** Formats a parsed relay endpoint as `baya-relay://<host>:<port>`. */
+export function formatRelayUrl(host: string, port: number): string {
+  return `baya-relay://${host}:${port}`;
+}
+
+/** Reads the configured UDP relay URL from `BAYA_RELAY_URL` or `~/.baya/relay.json`. */
+export function readRelayUrl(bayaHome = BAYA_HOME): string | null {
+  const fromEnv = parseRelayEndpoint(process.env["BAYA_RELAY_URL"]);
+  if (fromEnv) return formatRelayUrl(fromEnv.host, fromEnv.port);
+  const path = join(bayaHome, "relay.json");
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { url?: unknown };
+    const ep = parseRelayEndpoint(typeof parsed.url === "string" ? parsed.url : undefined);
+    return ep ? formatRelayUrl(ep.host, ep.port) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persists or clears the Host's configured UDP relay URL (`~/.baya/relay.json`). */
+export function saveRelayUrl(url: string | null, bayaHome = BAYA_HOME): void {
+  const path = join(bayaHome, "relay.json");
+  if (!url) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // Already absent.
+    }
+    return;
+  }
+  const parsed = parseRelayEndpoint(url);
+  if (!parsed) throw new Error(`Invalid relay URL: ${url}`);
+  writeFileAtomicSync(
+    path,
+    `${JSON.stringify({ url: formatRelayUrl(parsed.host, parsed.port) }, null, 2)}\n`,
+    0o600,
+  );
 }

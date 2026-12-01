@@ -50,6 +50,7 @@ import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/cla
 import { getOrCreateEd25519Keypair, listPeers } from "./pairing/storage.ts";
 import { issuePendingPairToken } from "./pairing/token_store.ts";
 import { packaged, selfCommand } from "./runtime/self.ts";
+import { hostMetrics } from "./runtime/system_metrics.ts";
 import { stopProbes } from "./runtime/usage_probes.ts";
 import { packageVersion } from "./runtime/version.ts";
 import { installStartup, uninstallStartup } from "./service.ts";
@@ -62,7 +63,7 @@ import {
   tailnetPairPort,
   tailnetSelf,
 } from "./tailnet/pairing_server.ts";
-import { DirectServer } from "./transport/direct_server.ts";
+import { DirectServer, transportStats } from "./transport/direct_server.ts";
 import { QuicDirectServer } from "./transport/quic_server.ts";
 import {
   discoverCandidateEndpoints,
@@ -415,6 +416,7 @@ async function runForeground(): Promise<void> {
   process.on("SIGTERM", () => void shutdown());
 
   await hub.start();
+  hostMetrics.ensureStarted(() => transportStats().lastRttMs);
   control = new ControlServer(hub, () => void shutdown());
   // Start the loopback HTTP hook endpoint before installing Claude hooks so
   // approvals arrive directly over localhost without spawning a child process.

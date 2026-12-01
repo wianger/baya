@@ -15,6 +15,11 @@ import { findExecutable } from "../workspace/directories.ts";
 import { previewProxies } from "../workspace/preview_proxy.ts";
 import { AgentProcess } from "./agent_process.ts";
 import { HeadlessAcpSession } from "./headless_session.ts";
+import {
+  loadHeadlessSessions,
+  type PersistedHeadlessSession,
+  saveHeadlessSessions,
+} from "./headless_store.ts";
 import { type Json, RpcError } from "./jsonrpc.ts";
 import type { PhoneLink } from "./phone_link.ts";
 import type { InitializeResponse } from "./schema.ts";
@@ -108,9 +113,45 @@ export class SessionHub {
 
   async start(): Promise<void> {
     this.peers = await listPeers();
+    this.restoreHeadless();
     if (this.followPanes) {
       void this.watchPanes(true);
       void this.watchCoreEvents();
+    }
+  }
+
+  private restoreHeadless(): void {
+    for (const saved of loadHeadlessSessions()) {
+      if (this.headless.has(saved.id)) continue;
+      const definition = this.definition(saved.agent);
+      if (!definition) continue;
+      const session = new HeadlessAcpSession(definition, saved.cwd, {
+        id: saved.id,
+        ...(saved.title ? { title: saved.title } : {}),
+        agentSessionId: saved.agentSessionId,
+        createdAt: saved.createdAt,
+        updatedAt: saved.updatedAt,
+        onChange: (changed) => this.headlessChanged(changed),
+        onApproval: (s, params) => this.askForSession(s, params),
+      });
+      this.headless.set(session.id, session);
+    }
+  }
+
+  private persistHeadless(): void {
+    const records: PersistedHeadlessSession[] = [...this.headless.values()].map((s) => ({
+      id: s.id,
+      cwd: s.cwd,
+      agent: s.agent,
+      title: s.record.titleSource === "user" ? s.record.title : null,
+      agentSessionId: s.agentSessionId,
+      createdAt: s.record.createdAt,
+      updatedAt: s.record.updatedAt,
+    }));
+    try {
+      saveHeadlessSessions(records);
+    } catch {
+      // Non-fatal: e.g. read-only test sandbox.
     }
   }
 
@@ -349,6 +390,7 @@ export class SessionHub {
 
   private headlessChanged(session: HeadlessAcpSession): void {
     if (this.headless.get(session.id) !== session) return;
+    this.persistHeadless();
     this.push("_baya/session_changed", { session: session.info() });
   }
 
@@ -517,6 +559,7 @@ export class SessionHub {
       this.clearAsksFor(id);
       await acp.close();
       this.headless.delete(id);
+      this.persistHeadless();
       this.push("_baya/session_removed", { sessionId: id });
       return true;
     }
@@ -695,7 +738,11 @@ export class SessionHub {
   agentSessions(id: unknown, cwd: string): Promise<Json> {
     return this.withAgent(id, cwd, async (agent, info) => {
       if (!info.agentCapabilities?.sessionCapabilities?.list) return { sessions: [] };
-      const adopted = new Set([...this.panes.values()].map((session) => session.agentSessionId));
+      const adopted = new Set(
+        [...this.panes.values(), ...this.headless.values()].map(
+          (session) => session.agentSessionId,
+        ),
+      );
       const listed = await agent.request<{ sessions?: Json[] }>("session/list", { cwd });
       return {
         sessions: (listed.sessions ?? []).filter(
@@ -714,7 +761,7 @@ export class SessionHub {
    */
   async computerSessions(): Promise<Json> {
     const adopted = new Set(
-      [...this.panes.values()].map(
+      [...this.panes.values(), ...this.headless.values()].map(
         (session) => `${session.record.agent}\n${session.agentSessionId}`,
       ),
     );
@@ -828,11 +875,11 @@ export class SessionHub {
     for (const item of [...queue]) this.asks.get(item.id)?.(null);
   }
 
-  private findHookSession(params: Json): PaneSession | undefined {
+  private findHookSession(params: Json, agentHint?: string): PaneSession | undefined {
     const all = [...this.panes.values()];
     const conversation = typeof params["session_id"] === "string" ? params["session_id"] : "";
     if (conversation) {
-      const exact = all.find((s) => s.agentSessionId === conversation);
+      const exact = all.find((s) => s.agentSessionId === conversation || s.id === conversation);
       if (exact) return exact;
     }
     const transcript =
@@ -844,13 +891,25 @@ export class SessionHub {
     const cwd = typeof params["cwd"] === "string" ? params["cwd"] : "";
     if (cwd) {
       const norm = cwd.replace(/[\\/]+$/u, "").toLowerCase();
-      const claudeMatches = all.filter(
+      const targetFamily = agentHint ? agentFamily(agentHint) : "claude";
+      const familyMatches = all.filter(
         (s) =>
-          agentFamily(s.agent) === "claude" && s.cwd.replace(/[\\/]+$/u, "").toLowerCase() === norm,
+          (!targetFamily || agentFamily(s.agent) === targetFamily) &&
+          s.cwd.replace(/[\\/]+$/u, "").toLowerCase() === norm,
       );
-      if (claudeMatches.length === 1) return claudeMatches[0];
+      if (familyMatches.length === 1) return familyMatches[0];
+      const cwdMatches = all.filter((s) => s.cwd.replace(/[\\/]+$/u, "").toLowerCase() === norm);
+      if (cwdMatches.length === 1) return cwdMatches[0];
     }
     return undefined;
+  }
+
+  /** Receives a structured live hook event from any agent (dsh/agy/pi/claude/codex). */
+  receiveHookEvent(agent: string, payload: Json): boolean {
+    const session = this.findHookSession(payload, agent);
+    if (!session) return false;
+    session.handleStructuredHookEvent(payload);
+    return true;
   }
 
   private publishQueueHead(session: Conversation): void {
@@ -870,8 +929,8 @@ export class SessionHub {
    * here to ask, none answered in time (its TUI then asks), or the hook
    * went away.
    */
-  ask(params: Json, gone?: AbortSignal): Promise<Json | null> {
-    const session = this.findHookSession(params);
+  ask(params: Json, gone?: AbortSignal, agentHint?: string): Promise<Json | null> {
+    const session = this.findHookSession(params, agentHint);
     if (!session) return Promise.resolve(null);
     return this.askForSession(session, params, gone);
   }
