@@ -17,6 +17,7 @@ void main() {
     void Function(String id, String raw)? onSlashCommand,
     List<AgentCommand> agentCommands = const [],
     VoidCallback? onStartAudio,
+    void Function(String text)? onSend,
   }) {
     return tester.pumpWidget(
       MaterialApp(
@@ -24,7 +25,7 @@ void main() {
           body: InputBar(
             disabled: disabled,
             streaming: streaming,
-            onSend: (_) {},
+            onSend: onSend ?? (_) {},
             onCancel: () {},
             onOpenQuickActions: onOpenQuickActions,
             onSlashCommand: onSlashCommand,
@@ -217,6 +218,19 @@ void main() {
     );
     await tester.pumpAndSettle();
     expectCollapsed(tester);
+  });
+
+  testWidgets('offline composer allows draft editing without sending', (
+    tester,
+  ) async {
+    final sent = <String>[];
+    await pumpBar(tester, disabled: true, streaming: false, onSend: sent.add);
+    await tester.enterText(find.byType(TextField), 'finish this thought');
+    await tester.pumpAndSettle();
+    expect(find.text('finish this thought'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('message-action')));
+    await tester.pumpAndSettle();
+    expect(sent, isEmpty);
   });
 
   testWidgets('quick actions button stays visible while streaming', (

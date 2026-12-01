@@ -30,6 +30,8 @@ const int _tagLen = 16;
 const int _maxPayload = _quicMtu - _headerLen - _tagLen; // 1168
 const int _compressThreshold = 512;
 const int _maxMessageBytes = 32 * 1024 * 1024;
+const int _maxRecvBufferedChunksPerStream = 512;
+const int _maxRecvBufferedBytesTotal = 4 * 1024 * 1024;
 
 /// Bytes sent but not yet acknowledged before file data waits (backpressure).
 const int _sendWindow = 512 * 1024;
@@ -190,13 +192,17 @@ class QuicHostSocket implements HostSocket {
     this._postQuantum,
     this._endpoint,
   ) {
-    _lastActivityMs = DateTime.now().millisecondsSinceEpoch;
+    _clock.start();
+    _lastActivityMs = _nowMs;
     _lastPingMs = _lastActivityMs;
     _tickTimer = Timer.periodic(
       const Duration(milliseconds: 60),
       (_) => _tick(),
     );
   }
+
+  final Stopwatch _clock = Stopwatch();
+  int get _nowMs => _clock.elapsedMilliseconds;
 
   final RawDatagramSocket _udp;
   final InternetAddress _remoteAddress;
@@ -214,7 +220,8 @@ class QuicHostSocket implements HostSocket {
   final _streamSendSeq = <int, int>{};
   final _unacked = <String, _UnackedChunk>{};
   final _recvStreams = <int, _RecvStream>{};
-  final _seenPackets = <int>{};
+  int _recvBufferedBytes = 0;
+  final _replayWindow = ReplayWindow();
   final _windowWaiters = <Completer<void>>[];
   final _congestion = CongestionWindow();
   final _pacer = Pacer();
@@ -492,7 +499,7 @@ class QuicHostSocket implements HostSocket {
           (min(_sendWindow, _congestion.bytes) < 64 * 1024
               ? 64 * 1024
               : min(_sendWindow, _congestion.bytes)) /
-          (max(50, _rttMs) / 1000);
+          (max(2, _rttMs) / 1000);
       final wait = _pacer.delay(bytes, rate.round());
       if (wait == 0) {
         _pacer.spend(bytes, rate.round());
@@ -518,7 +525,7 @@ class QuicHostSocket implements HostSocket {
         return;
       }
       item.retries++;
-      item.sentAtMs = DateTime.now().millisecondsSinceEpoch;
+      item.sentAtMs = _nowMs;
       resent = true;
       final header = buildQuicHeader(
         type: _pktStream,
@@ -583,7 +590,7 @@ class QuicHostSocket implements HostSocket {
       final flags = baseFlags | (fin ? _flagFin : 0);
       final seq = _nextSeq(streamId);
       final key = '$streamId:$seq';
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final now = _nowMs;
       _unacked[key] = _UnackedChunk(
         streamId: streamId,
         streamSeq: seq,
@@ -619,12 +626,8 @@ class QuicHostSocket implements HostSocket {
     }
     final view = ByteData.sublistView(header);
     final packetNum = view.getUint32(5);
-    if (_seenPackets.contains(packetNum)) return;
-    _seenPackets.add(packetNum);
-    if (_seenPackets.length > 8192) {
-      _seenPackets.remove(_seenPackets.first);
-    }
-    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!_replayWindow.accept(packetNum)) return;
+    final now = _nowMs;
     _lastActivityMs = now;
 
     final type = header[0];
@@ -632,8 +635,9 @@ class QuicHostSocket implements HostSocket {
       final streamId = view.getUint16(9);
       final streamSeq = view.getUint32(11);
       final flags = header[15];
-      unawaited(_sendAck(streamId, streamSeq));
-      _handleStreamChunk(streamId, streamSeq, flags, plaintext);
+      if (_handleStreamChunk(streamId, streamSeq, flags, plaintext)) {
+        unawaited(_sendAck(streamId, streamSeq));
+      }
     } else if (type == _pktAck) {
       if (plaintext.length >= 2) {
         final pv = ByteData.sublistView(plaintext);
@@ -705,18 +709,26 @@ class QuicHostSocket implements HostSocket {
     if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
   }
 
-  void _handleStreamChunk(int streamId, int seq, int flags, Uint8List payload) {
+  bool _handleStreamChunk(int streamId, int seq, int flags, Uint8List payload) {
     final st = _recvStreams.putIfAbsent(streamId, _RecvStream.new);
-    if (seq < st.nextSeq) return;
+    if (seq < st.nextSeq) return true;
+    if (st.buffered.containsKey(seq)) return true;
+    if (seq != st.nextSeq &&
+        (st.buffered.length >= _maxRecvBufferedChunksPerStream ||
+            _recvBufferedBytes + payload.length > _maxRecvBufferedBytesTotal)) {
+      return false;
+    }
     st.buffered[seq] = (flags: flags, payload: payload);
+    _recvBufferedBytes += payload.length;
     while (st.buffered.containsKey(st.nextSeq)) {
       final entry = st.buffered.remove(st.nextSeq)!;
+      _recvBufferedBytes = max(0, _recvBufferedBytes - entry.payload.length);
       st.nextSeq = (st.nextSeq + 1) & 0xffffffff;
       if (st.pieces.isEmpty) st.msgFlags = entry.flags;
       st.pieces.add(entry.payload);
       if (st.pieces.length > _maxMessageBytes) {
         unawaited(close());
-        return;
+        return true;
       }
       if ((entry.flags & _flagFin) != 0) {
         final joined = st.pieces.takeBytes();
@@ -725,6 +737,7 @@ class QuicHostSocket implements HostSocket {
         _deliverMessage(joined, msgFlags);
       }
     }
+    return true;
   }
 
   void _deliverMessage(Uint8List raw, int flags) {
@@ -765,7 +778,7 @@ class QuicHostSocket implements HostSocket {
 
   void _tick() {
     if (_isClosed) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nowMs;
     if (now - _lastActivityMs > _idleTimeout.inMilliseconds) {
       _finish(const SocketClosed(null, 'quic idle timeout'));
       return;
@@ -824,6 +837,9 @@ class QuicHostSocket implements HostSocket {
     _wakeWindow();
     _tickTimer?.cancel();
     _unacked.clear();
+    _recvStreams.clear();
+    _recvBufferedBytes = 0;
+    _clock.stop();
     unawaited(_sub?.cancel());
     try {
       _udp.close();

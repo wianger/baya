@@ -237,7 +237,9 @@ class _InputBarState extends State<InputBar>
 
   void _onTextChange() {
     final text = _controller.text;
-    if (widget.onMention != null && _typedMention(_controller.value)) {
+    if (!widget.disabled &&
+        widget.onMention != null &&
+        _typedMention(_controller.value)) {
       unawaited(_mention(_controller.selection.baseOffset - 1));
     }
     final next = text.trim().isEmpty;
@@ -251,7 +253,7 @@ class _InputBarState extends State<InputBar>
       _empty = next;
       _slashQuery = slash;
     });
-    if (enteredSlash) widget.onSlashOpen?.call();
+    if (enteredSlash && !widget.disabled) widget.onSlashOpen?.call();
   }
 
   @override
@@ -460,7 +462,9 @@ class _InputBarState extends State<InputBar>
       key: _fieldKey,
       focusNode: _focusNode,
       controller: _controller,
-      enabled: canInteract,
+      // Keep draft editing responsive across brief offline/reconnect blips
+      // while Send, Attach, Voice, and Quick Actions remain disabled.
+      enabled: true,
       minLines: 1,
       maxLines: 6,
       keyboardType: TextInputType.multiline,

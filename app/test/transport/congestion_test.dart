@@ -52,4 +52,25 @@ void main() {
     expect(pacer.delay(8_000, 100_000, 0), greaterThan(0));
     expect(pacer.delay(8_000, 100_000, 100), 0);
   });
+
+  test(
+    'replay window rejects duplicates and packets older than the window',
+    () {
+      final win = ReplayWindow(windowSize: 64);
+      expect(win.accept(1), isTrue);
+      expect(win.accept(1), isFalse);
+      expect(win.accept(10), isTrue);
+      expect(win.accept(5), isTrue);
+      expect(win.accept(5), isFalse);
+      expect(win.accept(100), isTrue);
+      expect(win.accept(1), isFalse);
+      expect(win.accept(36), isFalse); // 100 - 36 == 64 (outside window)
+      expect(win.accept(37), isTrue); // 100 - 37 == 63 (inside window)
+      expect(win.accept(37), isFalse);
+      expect(win.accept(5000), isTrue);
+      expect(win.accept(100), isFalse);
+      expect(win.accept(4999), isTrue);
+      expect(win.accept(4999), isFalse);
+    },
+  );
 }
