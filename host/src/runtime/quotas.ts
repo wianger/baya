@@ -156,7 +156,7 @@ export function codexQuota(home = codexHome(), now = Date.now()): AgentQuota | n
  * Claude Code's and Antigravity's as their `/usage` last showed (read
  * again in the background when stale).
  */
-export function agentQuotas(): AgentQuota[] {
-  refreshProbes();
+export function agentQuotas(options: { force?: boolean } = {}): AgentQuota[] {
+  refreshProbes(undefined, options);
   return [codexQuota(), ...probedQuotas()].filter((q): q is AgentQuota => q !== null);
 }

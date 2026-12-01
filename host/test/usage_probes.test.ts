@@ -5,6 +5,8 @@ import {
   dshBalance,
   durationMs,
   PROBES,
+  parseDshAccountSummary,
+  parseDshApiBalance,
 } from "../src/runtime/usage_probes.ts";
 
 const NOW = Date.parse("2026-12-01T05:30:00Z");
@@ -110,12 +112,75 @@ describe("dsh's /balance report", () => {
   });
 });
 
-describe("probe isolation", () => {
-  it("runs Claude /usage probe without MCP servers, project hooks, or session persistence", () => {
+describe("probe isolation & direct DeepSeek API parsers", () => {
+  it("runs Claude /usage probe without MCP servers or project hooks (and without --no-session-persistence)", () => {
     const claude = PROBES.find((p) => p.agent === "claude");
     expect(claude?.binary).toBe("claude");
     expect(claude?.command).toContain("--strict-mcp-config");
-    expect(claude?.command).toContain("--no-session-persistence");
     expect(claude?.command).toContain("--setting-sources user");
+    // Claude Code rejects --no-session-persistence in interactive TUI mode.
+    expect(claude?.command).not.toContain("--no-session-persistence");
+  });
+
+  it("configures dsh probe with startup readiness check, enter confirm, and direct API fast-path", () => {
+    const dsh = PROBES.find((p) => p.agent === "dsh");
+    expect(dsh?.confirmKeys).toEqual(["enter"]);
+    expect(dsh?.ready?.("● Starting DSH…")).toBe(false);
+    expect(dsh?.ready?.("Claude · Checking…")).toBe(false);
+    expect(dsh?.ready?.("deepseek-flash · Max")).toBe(true);
+    expect(typeof dsh?.direct).toBe("function");
+  });
+
+  it("parses DeepSeek Platform OAuth get_user_summary wallets", () => {
+    const payload = {
+      code: 0,
+      data: {
+        biz_code: 0,
+        biz_data: {
+          normal_wallets: [{ currency: "CNY", balance: "61.7223997400000000" }],
+          bonus_wallets: [{ currency: "CNY", balance: "5.00" }],
+        },
+      },
+    };
+    expect(parseDshAccountSummary(payload, NOW)).toEqual({
+      agent: "dsh",
+      plan: "DeepSeek Account",
+      windows: [],
+      balance: {
+        currency: "CNY",
+        total: "66.72",
+        granted: "5.00",
+        toppedUp: "61.72",
+        available: true,
+      },
+      seenAt: NOW,
+    });
+  });
+
+  it("parses DeepSeek official API /user/balance response", () => {
+    const payload = {
+      is_available: true,
+      balance_infos: [
+        {
+          currency: "CNY",
+          total_balance: "18.50",
+          granted_balance: "3.50",
+          topped_up_balance: "15.00",
+        },
+      ],
+    };
+    expect(parseDshApiBalance(payload, NOW)).toEqual({
+      agent: "dsh",
+      plan: "DeepSeek API",
+      windows: [],
+      balance: {
+        currency: "CNY",
+        total: "18.50",
+        granted: "3.50",
+        toppedUp: "15.00",
+        available: true,
+      },
+      seenAt: NOW,
+    });
   });
 });

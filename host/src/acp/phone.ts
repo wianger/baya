@@ -392,7 +392,9 @@ export class PhoneConnection implements HubPhone {
         return (await punchQuicPeer(address, port)) as unknown as Json;
       }
       case "_baya/observability":
-        return collectObservability(this.hub) as unknown as Json;
+        return collectObservability(this.hub, {
+          forceQuotas: params["force"] === true,
+        }) as unknown as Json;
       case "_baya/agent_tools": {
         const sid = optionalString(params, "sessionId");
         const sess = sid ? this.hub.get(sid) : undefined;

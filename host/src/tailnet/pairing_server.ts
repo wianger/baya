@@ -154,11 +154,6 @@ export class TailnetPairingServer {
         });
         response.end(JSON.stringify(body));
       };
-      const remote = request.socket.remoteAddress ?? "";
-      if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
-        log(`refused non-loopback caller ${remote || "unknown"}`);
-        return reply(403, { error: "Loopback only." });
-      }
       const url = request.url ?? "";
       const path = url.split("?")[0] ?? "";
       const previewMatch = new RegExp(`^(${base}/preview/(\\d+))(/.*)?$`).exec(path);
@@ -173,6 +168,11 @@ export class TailnetPairingServer {
           return;
         }
         return reply(404, { error: "Preview proxy is not open for this port." });
+      }
+      const remote = request.socket.remoteAddress ?? "";
+      if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+        log(`refused non-loopback caller ${remote || "unknown"}`);
+        return reply(403, { error: "Loopback only." });
       }
       const action =
         request.method === "GET" && path === `${base}/info`

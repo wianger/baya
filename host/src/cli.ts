@@ -70,6 +70,7 @@ import {
   saveTunnelUrl,
   startQuickTunnel,
 } from "./transport/tunnel.ts";
+import { UdpRelayServer } from "./transport/udp_relay.ts";
 import {
   cleanUpAfterUpdate,
   clearPendingUpdate,
@@ -115,6 +116,7 @@ ${bold("Phones")}
 ${bold("Host")}
   baya start | stop | restart
   baya tunnel [set <url>|clear]   Expose host without VPN (Cloudflare Quick Tunnel or custom HTTPS)
+  baya relay [--port 7482]        Run a zero-trust stateless UDP relay for Symmetric NAT fallback
   baya logs [-f]          Show the host log  ${dim("-f follows it")}
   baya doctor             Check Tailscale, identity, agents and pairing
   baya autostart on|off   Start Baya when you log in  ${dim("(no admin rights)")}
@@ -140,6 +142,7 @@ const COMMANDS = [
   "agents",
   "remote",
   "tunnel",
+  "relay",
   "autostart",
   "update",
   "help",
@@ -767,6 +770,25 @@ async function main(): Promise<void> {
       return remoteCommand(args);
     case "tunnel":
       return tunnelCommand(args);
+    case "relay": {
+      const port = Number(stringFlag(args, "port") ?? "7482");
+      const host = stringFlag(args, "host") ?? "0.0.0.0";
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        throw new Error(`Invalid relay port: ${port}`);
+      }
+      const relay = new UdpRelayServer();
+      const bound = await relay.start(port, host);
+      out(ok(`Baya zero-trust UDP relay listening on udp://${host}:${bound}`));
+      await new Promise<void>((resolve) => {
+        const shutdown = () => {
+          relay.close();
+          resolve();
+        };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
+      });
+      return;
+    }
     case "autostart":
       return autostart(args);
     case "update":

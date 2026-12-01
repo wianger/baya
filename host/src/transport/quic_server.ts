@@ -32,6 +32,15 @@ import {
   x25519PublicFromEd25519,
 } from "./noise.ts";
 import { type PublicUdpEndpoint, StunDiscovery } from "./stun.ts";
+import {
+  buildRelayRegister,
+  deriveRelayRoomId,
+  PKT_RELAY_ACK,
+  PKT_RELAY_DATA,
+  parseRelayEndpoint,
+  unwrapRelayData,
+  wrapRelayData,
+} from "./udp_relay.ts";
 
 export const QUIC_MTU = 1200;
 const HANDSHAKE_CHUNK = 1150;
@@ -187,6 +196,7 @@ export class QuicPeerSession {
   private lastActivity = performance.now();
   private rttMs = 60;
   private closed = false;
+  private relayRoomId: Buffer | null;
   private readonly tickTimer: NodeJS.Timeout;
 
   constructor(options: {
@@ -199,6 +209,7 @@ export class QuicPeerSession {
     postQuantum: boolean;
     phoneKeyBase64: string;
     hub: SessionHub;
+    relayRoomId?: Buffer | null;
     onClosed: () => void;
   }) {
     this.connId = options.connId;
@@ -207,6 +218,7 @@ export class QuicPeerSession {
     this.socket = options.socket;
     this.sendKey = options.sendKey;
     this.recvKey = options.recvKey;
+    this.relayRoomId = options.relayRoomId ?? null;
     this.onClosed = options.onClosed;
 
     const reg = registerExternalLink({
@@ -266,8 +278,9 @@ export class QuicPeerSession {
 
   private sendRaw(packet: Buffer, rawBytes = 0): void {
     if (this.closed) return;
-    this.updateStats(this.rttMs, packet.length, 0, rawBytes);
-    this.socket.send(packet, this.port, this.address);
+    const wire = this.relayRoomId ? wrapRelayData(this.relayRoomId, packet) : packet;
+    this.updateStats(this.rttMs, wire.length, 0, rawBytes);
+    this.socket.send(wire, this.port, this.address);
   }
 
   sendStreamMessage(streamId: number, raw: Buffer, isDataFrame: boolean): void {
@@ -312,7 +325,7 @@ export class QuicPeerSession {
     } while (offset < body.length);
   }
 
-  receiveDatagram(datagram: Buffer, rinfo: RemoteInfo): void {
+  receiveDatagram(datagram: Buffer, rinfo: RemoteInfo, viaRelay = false): void {
     if (this.closed) return;
     let header: Buffer;
     let plaintext: Buffer;
@@ -329,7 +342,10 @@ export class QuicPeerSession {
     this.updateStats(this.rttMs, 0, datagram.length, 0);
 
     const type = header[0]!;
-    const fromNewPath = rinfo.address !== this.address || rinfo.port !== this.port;
+    const fromNewPath =
+      rinfo.address !== this.address ||
+      rinfo.port !== this.port ||
+      (!viaRelay && this.relayRoomId !== null);
     if (fromNewPath) {
       if (type === PKT_PATH_RESPONSE) {
         if (
@@ -341,6 +357,7 @@ export class QuicPeerSession {
         ) {
           this.address = rinfo.address;
           this.port = rinfo.port;
+          if (!viaRelay) this.relayRoomId = null;
           this.pendingMigration = null;
           this.flushAcks();
           // Immediately re-deliver unacked control/RPC packets that were sent to the
@@ -718,6 +735,8 @@ export class QuicDirectServer {
   private readonly handshakes = new Map<string, PendingHandshake>();
   private readonly stun = new StunDiscovery();
   private stunTimer: NodeJS.Timeout | null = null;
+  private relayRoomId: Buffer | null = null;
+  private relayTimer: NodeJS.Timeout | null = null;
   private boundPort = 0;
 
   constructor(hub: SessionHub, keypair?: Ed25519Keypair) {
@@ -756,8 +775,32 @@ export class QuicDirectServer {
       void this.refreshStun();
       this.stunTimer = setInterval(() => void this.refreshStun(), 25_000);
       this.stunTimer.unref();
+      const envRelay = parseRelayEndpoint(process.env["BAYA_RELAY_URL"]);
+      if (envRelay) {
+        void this.configureRelay(envRelay.host, envRelay.port);
+      }
     }
     return this.boundPort;
+  }
+
+  /** Registers this host with a zero-trust stateless UDP relay for Symmetric NAT fallback. */
+  async configureRelay(host: string, port: number): Promise<Buffer> {
+    const { ed25519 } = await this.keys();
+    const roomId = deriveRelayRoomId(ed25519.publicKey);
+    this.relayRoomId = roomId;
+    const regPkt = buildRelayRegister(roomId);
+    const sendReg = () => {
+      try {
+        this.socket?.send(regPkt, port, host);
+      } catch {
+        // Best-effort keepalive.
+      }
+    };
+    sendReg();
+    if (this.relayTimer) clearInterval(this.relayTimer);
+    this.relayTimer = setInterval(sendReg, 20_000);
+    this.relayTimer.unref();
+    return roomId;
   }
 
   /** Refreshes our public reflexive IPv4:port via STUN on the live QUIC socket. */
@@ -805,18 +848,25 @@ export class QuicDirectServer {
     return this.identity;
   }
 
-  private onDatagram(msg: Buffer, rinfo: RemoteInfo): void {
-    if (this.stun.handleDatagram(msg)) return;
+  private onDatagram(msg: Buffer, rinfo: RemoteInfo, viaRelay = false): void {
+    if (!viaRelay && this.stun.handleDatagram(msg)) return;
     if (msg.length < 7) return;
     const type = msg[0]!;
-    if (type === PKT_PUNCH) return; // NAT pinhole packet: ignore silently.
+    if (type === PKT_PUNCH || type === PKT_RELAY_ACK) return;
+    if (type === PKT_RELAY_DATA && !viaRelay) {
+      const unwrapped = unwrapRelayData(msg);
+      if (unwrapped && this.relayRoomId && unwrapped.roomId.equals(this.relayRoomId)) {
+        this.onDatagram(unwrapped.inner, rinfo, true);
+      }
+      return;
+    }
     const connId = msg.readUInt32BE(1);
 
     if (type === PKT_HANDSHAKE_INIT) {
       const chunkIdx = msg[5]!;
       const chunkCount = msg[6]!;
       if (chunkCount === 0 || chunkCount > 8 || chunkIdx >= chunkCount) return;
-      const key = `${rinfo.address}:${rinfo.port}:${connId}`;
+      const key = `${rinfo.address}:${rinfo.port}:${connId}:${viaRelay ? "r" : "d"}`;
       let pending = this.handshakes.get(key);
       if (!pending || pending.total !== chunkCount) {
         pending = { chunks: new Map(), total: chunkCount, updatedAt: Date.now() };
@@ -828,7 +878,7 @@ export class QuicDirectServer {
         const parts: Buffer[] = [];
         for (let i = 0; i < pending.total; i++) parts.push(pending.chunks.get(i)!);
         this.handshakes.delete(key);
-        void this.completeHandshake(connId, Buffer.concat(parts), rinfo);
+        void this.completeHandshake(connId, Buffer.concat(parts), rinfo, viaRelay);
       }
       // Prune stale incomplete handshakes.
       const cutoff = Date.now() - 10_000;
@@ -839,10 +889,15 @@ export class QuicDirectServer {
     }
 
     const session = this.sessions.get(connId);
-    if (session) session.receiveDatagram(msg, rinfo);
+    if (session) session.receiveDatagram(msg, rinfo, viaRelay);
   }
 
-  private async completeHandshake(connId: number, hello: Buffer, rinfo: RemoteInfo): Promise<void> {
+  private async completeHandshake(
+    connId: number,
+    hello: Buffer,
+    rinfo: RemoteInfo,
+    viaRelay = false,
+  ): Promise<void> {
     if (!this.socket) return;
     if (this.sessions.size >= MAX_SESSIONS && !this.sessions.has(connId)) return;
     try {
@@ -890,13 +945,14 @@ export class QuicDirectServer {
         postQuantum: session.postQuantum,
         phoneKeyBase64: phoneKey.toString("base64"),
         hub: this.hub,
+        relayRoomId: viaRelay ? this.relayRoomId : null,
         onClosed: () => {
           if (this.sessions.get(connId) === peerSession) this.sessions.delete(connId);
         },
       });
       this.sessions.set(connId, peerSession);
 
-      // Send chunked handshake reply over UDP.
+      // Send chunked handshake reply over UDP (wrapped if arrived via zero-trust relay).
       const total = Math.max(1, Math.ceil(reply.length / HANDSHAKE_CHUNK));
       for (let i = 0; i < total; i++) {
         const slice = reply.subarray(i * HANDSHAKE_CHUNK, (i + 1) * HANDSHAKE_CHUNK);
@@ -906,7 +962,8 @@ export class QuicDirectServer {
         pkt[5] = i;
         pkt[6] = total;
         slice.copy(pkt, 7);
-        this.socket.send(pkt, rinfo.port, rinfo.address);
+        const wire = viaRelay && this.relayRoomId ? wrapRelayData(this.relayRoomId, pkt) : pkt;
+        this.socket.send(wire, rinfo.port, rinfo.address);
       }
     } catch {
       logOnce("quic-handshake", "A phone UDP/QUIC handshake failed.");
@@ -918,6 +975,11 @@ export class QuicDirectServer {
       clearInterval(this.stunTimer);
       this.stunTimer = null;
     }
+    if (this.relayTimer) {
+      clearInterval(this.relayTimer);
+      this.relayTimer = null;
+    }
+    this.relayRoomId = null;
     this.stun.dispose();
     for (const session of [...this.sessions.values()]) session.destroy();
     this.sessions.clear();

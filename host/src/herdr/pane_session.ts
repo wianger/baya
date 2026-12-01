@@ -4,8 +4,8 @@
  * record, read as it grows; what the phone sends is typed into the pane.
  * So the chat and the terminal are two views of one conversation.
  */
-import { createHash, randomUUID } from "node:crypto";
-import { statSync, unwatchFile, watchFile } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { unwatchFile, watchFile } from "node:fs";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
@@ -28,7 +28,6 @@ import {
   paneCommandsLater,
   paneOptions,
   paneOptionsLater,
-  piContext,
   withCurrent,
 } from "./models.ts";
 import {
@@ -42,12 +41,24 @@ import {
   words,
 } from "./pane_helpers.ts";
 import {
+  extractTextKey,
+  filterRemainingQueued,
+  parseResume,
+  RECEIPT_LIMIT,
+  REPLAY_LIMIT,
+  recordStamp,
+  SENT_TEXT_LIMIT,
+  SHOWN_LIMIT,
+  trimOldest,
+  updateDigest,
+  usageUpdateOf,
+} from "./pane_replay.ts";
+import {
   agentFamily,
   forgetRecord,
   idOf,
   lastSaid,
   locateRecord,
-  type RecordUsage,
   readRecord,
   recordsIn,
   type Update,
@@ -847,7 +858,7 @@ export class PaneSession {
   }
 
   private mergeCodexLiveText(update: Update): Update | null {
-    const key = this.textKey(update, new Map());
+    const key = extractTextKey(update, new Map());
     if (!key) return update;
     const live = (this.codexLiveText.get(key.key) ?? "") + key.text;
     this.codexLiveText.set(key.key, live);
@@ -948,57 +959,9 @@ export class PaneSession {
   private load(): { updates: Update[]; title: string | null } {
     if (!this.recordPath) return { updates: [], title: null };
     const result = readRecord(this.pane.agent, this.recordPath);
-    this.usage = this.usageUpdate(result.usage ?? null) ?? this.usage;
+    this.usage = usageUpdateOf(result.usage ?? null) ?? this.usage;
     if (result.queue) this.agentQueue = result.queue;
-    // Taken by the agent: its words appear in a subsequent user turn (exact,
-    // merged with other queued messages, or stripped of local Baya image paths).
-    const stripPaths = (raw: string) =>
-      raw
-        .split(/\r?\n/u)
-        .filter(
-          (line) =>
-            !/^\s*@?(?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic))\s*$/iu.test(
-              line,
-            ),
-        )
-        .join("\n");
-    const said = (u: Update) => {
-      const content = u["content"] as Json | undefined;
-      return u["sessionUpdate"] === "user_message_chunk" && typeof content?.["text"] === "string"
-        ? content["text"]
-        : null;
-    };
-    this.queued = this.queued.filter((q) => {
-      const target = words(q.text);
-      const targetStripped = words(stripPaths(q.text));
-      if (!target && !targetStripped) return false;
-      const from = Math.max(0, Math.min(q.after, result.updates.length) - 2);
-      const tail = result.updates.slice(from);
-      const typedLines = q.text.split(/\r?\n/u).map((line) => line.trim().replace(/^@/u, ""));
-      return !tail.some((u, index) => {
-        const content = u["content"] as Json | undefined;
-        if (u["sessionUpdate"] === "user_message_chunk" && content?.["type"] === "image") {
-          const meta = (u["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
-          const path = meta?.["attachmentPath"];
-          if (typeof path === "string") return typedLines.includes(path);
-          return (
-            from + index >= q.after &&
-            typeof content["data"] === "string" &&
-            q.images.includes(content["data"])
-          );
-        }
-        const raw = said(u);
-        if (raw === null) return false;
-        const text = words(raw);
-        const stripped = words(stripPaths(raw));
-        return (
-          (targetStripped === "" && typedLines.includes(raw.trim().replace(/^@/u, ""))) ||
-          (target !== "" && (text === target || text.includes(target))) ||
-          (targetStripped !== "" &&
-            (stripped === targetStripped || stripped.includes(targetStripped)))
-        );
-      });
-    });
+    this.queued = filterRemainingQueued(this.queued, result.updates);
     if (result.usage?.model) this.recordModel = result.usage.model;
     return result;
   }
@@ -1021,13 +984,6 @@ export class PaneSession {
     if (JSON.stringify(update) === JSON.stringify(this.usage)) return;
     this.usage = update;
     this.publish(update);
-  }
-
-  private usageUpdate(usage: RecordUsage | null): Update | null {
-    if (!usage || usage.used <= 0) return null;
-    const size = usage.size || piContext(usage.model);
-    if (!size) return null;
-    return { sessionUpdate: "usage_update", used: usage.used, size } as Update;
   }
 
   /**
@@ -1073,24 +1029,12 @@ export class PaneSession {
 
   private lastRecordStamp: string | null = null;
 
-  private recordStamp(path: string): string {
-    const part = (file: string) => {
-      try {
-        const info = statSync(file);
-        return `${info.size}:${info.mtimeMs}`;
-      } catch {
-        return "-";
-      }
-    };
-    return `${part(path)}|${part(`${path}-wal`)}`;
-  }
-
   /** What the agent wrote since: sent to every phone watching. */
   private read(): void {
     void this.readScreenUsage();
     const path = this.recordPath;
     if (path) {
-      const stamp = this.recordStamp(path);
+      const stamp = recordStamp(path);
       if (stamp === this.lastRecordStamp) {
         this.tellQueue();
         return;
@@ -1123,31 +1067,8 @@ export class PaneSession {
     this.tellQueue();
   }
 
-  private textKey(
-    update: Update,
-    counts: Map<string, number>,
-  ): { key: string; text: string; content: Json } | null {
-    const kind = update["sessionUpdate"];
-    if (
-      kind !== "user_message_chunk" &&
-      kind !== "agent_message_chunk" &&
-      kind !== "agent_thought_chunk"
-    ) {
-      return null;
-    }
-    const id = update["messageId"];
-    const content = update["content"] as Json | undefined;
-    if (typeof id !== "string" || !id || !content || typeof content["text"] !== "string") {
-      return null;
-    }
-    const base = `${kind}:${id}`;
-    const idx = counts.get(base) ?? 0;
-    counts.set(base, idx + 1);
-    return { key: `${base}#${idx}`, text: content["text"], content };
-  }
-
   private markSent(update: Update, counts: Map<string, number>, cap = SHOWN_LIMIT): void {
-    const t = this.textKey(update, counts);
+    const t = extractTextKey(update, counts);
     if (t) {
       this.sentTextById.set(t.key, t.text);
       trimOldest(this.sentTextById, Math.max(SENT_TEXT_LIMIT, cap));
@@ -1162,7 +1083,7 @@ export class PaneSession {
     counts: Map<string, number>,
     cap = SHOWN_LIMIT,
   ): Update | null {
-    const t = this.textKey(update, counts);
+    const t = extractTextKey(update, counts);
     if (t) {
       const prev = this.sentTextById.get(t.key);
       if (prev === t.text) return null;
@@ -1215,41 +1136,4 @@ export class PaneSession {
   private send(phone: PhoneLink, update: Update): void {
     phone.notify("session/update", { sessionId: this.id, update });
   }
-}
-
-/** Updates kept per session for a phone that comes back (PROTOCOL: 4,000). */
-const REPLAY_LIMIT = 4_000;
-
-/** Confirmed prompt receipts kept for retries, per session. */
-const RECEIPT_LIMIT = 512;
-
-/** Compact SHA-256 digest for non-text update deduplication (avoids retaining huge tool/image JSON). */
-function updateDigest(update: Update): string {
-  return createHash("sha256").update(JSON.stringify(update)).digest("base64url");
-}
-
-/** Dedupe caches kept per session; dynamically sized above active record length so scanning from 0 never thrashes. */
-const SHOWN_LIMIT = 4_000;
-const SENT_TEXT_LIMIT = 4_000;
-
-/** Drops the oldest entries of a Map/Set once it grows past [limit]. */
-function trimOldest(container: Map<unknown, unknown> | Set<unknown>, limit: number): void {
-  while (container.size > limit) {
-    const oldest = container.keys().next().value;
-    if (oldest === undefined) return;
-    container.delete(oldest);
-  }
-}
-
-function parseResume(value: unknown): { epoch: string; seq: number } | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const point = value as Json;
-  const epoch = point["epoch"];
-  const seq = point["seq"];
-  return typeof epoch === "string" &&
-    typeof seq === "number" &&
-    Number.isSafeInteger(seq) &&
-    seq >= 0
-    ? { epoch, seq }
-    : null;
 }

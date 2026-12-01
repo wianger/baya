@@ -355,6 +355,23 @@ download's `stream_end` follows its last data frame; `sent` short of `size`
 (or an `error`) means it stopped early, and the phone reopens from what it
 has.
 
+## Zero-trust UDP relay fallback (Symmetric NAT)
+
+When both host and phone sit behind Symmetric NATs or strict firewalls where
+RFC 5389 STUN + `_baya/p2p_punch` cannot establish a direct UDP path, either
+side may route opaque BayaQUIC datagrams through a stateless `baya relay`
+server (`BAYA_RELAY_URL=udp://host:7482`):
+
+- Room ID: `roomId = SHA-256("baya-relay-v1:" || hostEd25519PubKey)[0..16]` (16 bytes).
+- `PKT_RELAY_REGISTER (0x0b)`: `[0x0b][16-byte roomId]` — keeps the NAT pinhole open (20s interval).
+- `PKT_RELAY_ACK (0x0c)`: `[0x0c][16-byte roomId]` — server acknowledgement.
+- `PKT_RELAY_DATA (0x0d)`: `[0x0d][16-byte roomId][opaque Noise_IKpq BayaQUIC packet]`.
+
+The relay server never holds identity keys, never decrypts payloads, and never
+persists state. If a direct UDP packet subsequently arrives and passes RFC 9000
+`PATH_CHALLENGE` / `PATH_RESPONSE`, the host migrates the session off the relay
+onto direct UDP seamlessly.
+
 ## State
 
 The host keeps `$BAYA_HOME` (default `~/.baya`):

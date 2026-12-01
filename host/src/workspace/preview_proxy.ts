@@ -268,7 +268,10 @@ export class PreviewProxyManager {
         next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/";
       const cookiePath = mountPrefix ? `${mountPrefix}/` : "/";
       const location = mountPrefix ? `${mountPrefix}${safeNext}` : safeNext;
-      const secureFlag = mountPrefix ? "; Secure" : "";
+      const isHttps =
+        req.headers["x-forwarded-proto"] === "https" ||
+        typeof req.headers["tailscale-user-login"] === "string";
+      const secureFlag = isHttps ? "; Secure" : "";
       res.writeHead(302, {
         "Set-Cookie": `${COOKIE_NAME}=${secret}; Path=${cookiePath}; HttpOnly; SameSite=Lax${secureFlag}`,
         Location: location,
@@ -286,11 +289,29 @@ export class PreviewProxyManager {
     }
     this.touch(entry);
 
+    const strippedCookie = stripBayaCookie(req.headers.cookie);
+    const origHost = typeof req.headers.host === "string" ? req.headers.host : "";
+    const origProto =
+      typeof req.headers["x-forwarded-proto"] === "string"
+        ? req.headers["x-forwarded-proto"]
+        : typeof req.headers["tailscale-user-login"] === "string"
+          ? "https"
+          : "http";
     const headers: Record<string, string | string[] | undefined> = {
       ...req.headers,
       host: `127.0.0.1:${entry.targetPort}`,
+      ...(origHost ? { "x-forwarded-host": origHost } : {}),
+      "x-forwarded-proto": origProto,
+      ...(mountPrefix ? { "x-forwarded-prefix": mountPrefix } : {}),
     };
-    delete headers["cookie"];
+    if (strippedCookie) {
+      headers["cookie"] = strippedCookie;
+    } else {
+      delete headers["cookie"];
+    }
+    if (typeof headers["origin"] === "string") {
+      headers["origin"] = `http://127.0.0.1:${entry.targetPort}`;
+    }
     for (const key of Object.keys(headers)) {
       if (key.toLowerCase().startsWith("tailscale-")) delete headers[key];
     }
@@ -303,7 +324,26 @@ export class PreviewProxyManager {
         headers,
       },
       (upRes) => {
-        res.writeHead(upRes.statusCode ?? 502, { ...upRes.headers, "cache-control": "no-store" });
+        const outHeaders: Record<string, string | string[] | undefined> = {
+          ...upRes.headers,
+          "cache-control": "no-store",
+        };
+        if (mountPrefix) {
+          if (typeof outHeaders["location"] === "string") {
+            outHeaders["location"] = rewriteLocationHeader(
+              outHeaders["location"],
+              entry.targetPort,
+              mountPrefix,
+            );
+          }
+          if (outHeaders["set-cookie"]) {
+            const list = Array.isArray(outHeaders["set-cookie"])
+              ? outHeaders["set-cookie"]
+              : [outHeaders["set-cookie"]];
+            outHeaders["set-cookie"] = list.map((c) => rewriteSetCookiePath(c, mountPrefix));
+          }
+        }
+        res.writeHead(upRes.statusCode ?? 502, outHeaders);
         upRes.pipe(res);
       },
     );
@@ -341,17 +381,35 @@ export class PreviewProxyManager {
     this.touch(entry);
     const effectiveUrl = overrideUrl ?? req.url ?? "/";
     const upstream = netConnect(entry.targetPort, "127.0.0.1", () => {
-      // Reconstruct the HTTP upgrade request line & headers cleanly.
+      // Reconstruct the HTTP upgrade request line & headers cleanly, rewriting
+      // Host and Origin to loopback so Vite / Next.js / Webpack HMR servers
+      // accept proxied WebSocket upgrades, while stripping only baya_preview.
       const lines = [`${req.method ?? "GET"} ${effectiveUrl} HTTP/1.1`];
+      let sawOrigin = false;
       for (const [key, value] of Object.entries(req.headers)) {
-        if (value === undefined || key.toLowerCase() === "cookie") continue;
+        if (value === undefined) continue;
+        const lower = key.toLowerCase();
+        if (lower.startsWith("tailscale-")) continue;
+        if (lower === "cookie") {
+          const stripped = stripBayaCookie(Array.isArray(value) ? value.join("; ") : value);
+          if (stripped) lines.push(`cookie: ${stripped}`);
+          continue;
+        }
+        if (lower === "origin") {
+          sawOrigin = true;
+          lines.push(`origin: http://127.0.0.1:${entry.targetPort}`);
+          continue;
+        }
         const headerVal =
-          key.toLowerCase() === "host"
+          lower === "host"
             ? `127.0.0.1:${entry.targetPort}`
             : Array.isArray(value)
               ? value.join(", ")
               : value;
         lines.push(`${key}: ${headerVal}`);
+      }
+      if (!sawOrigin) {
+        lines.push(`origin: http://127.0.0.1:${entry.targetPort}`);
       }
       upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
       if (head.length > 0) upstream.write(head);
@@ -371,6 +429,63 @@ export class PreviewProxyManager {
     });
     upstream.once("close", () => clientSocket.destroy());
   }
+}
+
+/** Strips only Baya's proxy auth cookie so upstream dev-app cookies pass through. */
+export function stripBayaCookie(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !part.startsWith(`${COOKIE_NAME}=`))
+    .join("; ");
+}
+
+/** Keeps upstream redirects scoped inside the mounted reverse-proxy prefix. */
+export function rewriteLocationHeader(
+  location: string,
+  targetPort: number,
+  mountPrefix: string,
+): string {
+  if (location.startsWith("/") && !location.startsWith("//")) {
+    return location.startsWith(`${mountPrefix}/`) || location === mountPrefix
+      ? location
+      : `${mountPrefix}${location}`;
+  }
+  try {
+    const u = new URL(location);
+    if (
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost") &&
+      Number(u.port || (u.protocol === "https:" ? 443 : 80)) === targetPort
+    ) {
+      return `${mountPrefix}${u.pathname}${u.search}${u.hash}`;
+    }
+  } catch {
+    // Non-URL location: leave untouched.
+  }
+  return location;
+}
+
+/** Rewrites upstream Set-Cookie Path=/ to scope within mountPrefix and strips loopback Domain. */
+export function rewriteSetCookiePath(cookie: string, mountPrefix: string): string {
+  const parts = cookie.split(";").map((p) => p.trim());
+  const out: string[] = [];
+  let hasPath = false;
+  for (const part of parts) {
+    if (/^domain=/iu.test(part)) continue;
+    if (/^path=/iu.test(part)) {
+      hasPath = true;
+      const val = part.slice(5).trim();
+      const scoped = val.startsWith(mountPrefix)
+        ? val
+        : `${mountPrefix}${val.startsWith("/") ? val : `/${val}`}`;
+      out.push(`Path=${scoped}`);
+      continue;
+    }
+    out.push(part);
+  }
+  if (!hasPath) out.push(`Path=${mountPrefix}/`);
+  return out.join("; ");
 }
 
 export const previewProxies = new PreviewProxyManager();
