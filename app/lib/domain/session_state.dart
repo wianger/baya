@@ -10,7 +10,13 @@ sealed class ChatMessage {
 
 /// `pending` = sent, not yet started by the agent (it may be queued behind a
 /// running turn); `confirmed` = the computer recorded it.
-enum UserMsgStatus { pending, confirmed }
+enum UserMsgStatus {
+  pending,
+  confirmed,
+
+  /// It never reached the computer: the person may send it again.
+  failed,
+}
 
 /// An image attached to a user message, base64 without a data-URI prefix.
 class MessageImage {

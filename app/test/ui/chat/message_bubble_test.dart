@@ -131,6 +131,24 @@ void main() {
     expect(find.text('queued…'), findsOneWidget);
   });
 
+  testWidgets('a failed prompt offers to send it again', (tester) async {
+    var again = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: UserBubble(
+            const UserMsg(id: 'u1', text: 'lost', status: UserMsgStatus.failed),
+            onRetry: () => again++,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Not sent'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('retry-u1')));
+    expect(again, 1);
+  });
+
   testWidgets('a confirmed prompt has no status line', (tester) async {
     await tester.pumpWidget(
       const MaterialApp(

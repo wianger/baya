@@ -264,6 +264,8 @@
   "toolSwitchMode": "切换模式",
   "toolOther": "工具",
   "queued": "排队中…",
+  "sendFailed": "发送失败",
+  "retrySend": "重新发送",
   "compacting": "正在压缩上下文…",
   "plan": "计划",
   "settingChangeFailed": "无法修改此设置",

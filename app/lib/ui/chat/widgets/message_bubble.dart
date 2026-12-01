@@ -26,12 +26,22 @@ class UserBubble extends StatelessWidget {
 
   /// Queued behind a turn: stop that turn so this goes now.
   final VoidCallback? onSendNow;
-  const UserBubble(this.message, {super.key, this.onEdit, this.onSendNow});
+
+  /// It failed to send: send it again (null while that can't be done).
+  final VoidCallback? onRetry;
+  const UserBubble(
+    this.message, {
+    super.key,
+    this.onEdit,
+    this.onSendNow,
+    this.onRetry,
+  });
 
   @override
   Widget build(BuildContext context) {
     // Pending = sent, not started yet (in transit or queued behind a turn).
     final isPending = message.status == UserMsgStatus.pending;
+    final failed = message.status == UserMsgStatus.failed;
     // When an image is attached the bubble becomes an ImageBubble
     // (thumbnail + caption); otherwise the existing text card.
     final images = message.images;
@@ -49,53 +59,86 @@ class UserBubble extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              AnimatedOpacity(
-                opacity: isPending ? 0.64 : 1,
-                duration: BayaMotion.fast,
-                curve: BayaMotion.enter,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (images.isNotEmpty)
-                      Padding(
-                        padding: EdgeInsets.only(
-                          bottom: message.text.trim().isNotEmpty ? 6 : 0,
-                        ),
-                        child: UserImageThumbStrip(
-                          images: images,
-                          caption: message.text,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (failed)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: IconButton(
+                        key: ValueKey('retry-${message.id}'),
+                        tooltip: context.l10n.retrySend,
+                        onPressed: onRetry,
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          LucideIcons.rotateCw,
+                          size: 18,
+                          color: onRetry == null ? colors.muted : colors.error,
                         ),
                       ),
-                    if (message.text.trim().isNotEmpty || images.isEmpty)
-                      BayaSurface(
-                        role: BayaSurfaceRole.user,
-                        // DeepSeek's bubble: round, its last corner tucked.
-                        borderRadius: const BorderRadius.only(
-                          topLeft: Radius.circular(22),
-                          topRight: Radius.circular(22),
-                          bottomLeft: Radius.circular(22),
-                          bottomRight: Radius.circular(6),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          // Selectable so the user can copy their own message.
-                          child: SelectableText(
-                            message.text,
-                            style: typo.sansBody.copyWith(
-                              color: colors.onUserBubble,
-                              height: 1.45,
+                    ),
+                  Flexible(
+                    child: AnimatedOpacity(
+                      opacity: isPending ? 0.64 : 1,
+                      duration: BayaMotion.fast,
+                      curve: BayaMotion.enter,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (images.isNotEmpty)
+                            Padding(
+                              padding: EdgeInsets.only(
+                                bottom: message.text.trim().isNotEmpty ? 6 : 0,
+                              ),
+                              child: UserImageThumbStrip(
+                                images: images,
+                                caption: message.text,
+                              ),
                             ),
-                          ),
-                        ),
+                          if (message.text.trim().isNotEmpty || images.isEmpty)
+                            BayaSurface(
+                              role: BayaSurfaceRole.user,
+                              // DeepSeek's bubble: round, its last corner tucked.
+                              borderRadius: const BorderRadius.only(
+                                topLeft: Radius.circular(22),
+                                topRight: Radius.circular(22),
+                                bottomLeft: Radius.circular(22),
+                                bottomRight: Radius.circular(6),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
+                                // Selectable so the user can copy their own message.
+                                child: SelectableText(
+                                  message.text,
+                                  style: typo.sansBody.copyWith(
+                                    color: colors.onUserBubble,
+                                    height: 1.45,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                  ],
-                ),
+                    ),
+                  ),
+                ],
               ),
-              if (!isPending && onEdit != null)
+              if (failed)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5, right: 5),
+                  child: Text(
+                    context.l10n.sendFailed,
+                    style: typo.sansBody.copyWith(
+                      color: colors.error,
+                      fontSize: BayaType.caption,
+                    ),
+                  ),
+                ),
+              if (!isPending && !failed && onEdit != null)
                 _UserActions(text: message.text, onEdit: onEdit!),
               if (isPending)
                 Padding(
