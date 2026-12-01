@@ -50,6 +50,7 @@ class _Repository implements IWorkspaceRepository {
     String? agentSessionId,
     String? title,
     String? space,
+    bool headlessAcp = false,
   }) async {
     opened.add((path, agent.id, agentSessionId!, title));
     return OpenedWorkspace(

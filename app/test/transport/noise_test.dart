@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:app/data/transport/host_socket.dart';
+import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -138,4 +140,72 @@ void main() {
       throwsA(isA<NoiseException>()),
     );
   });
+
+  test(
+    'matches cross-language Node 26 Noise_IKpq + FIPS 203 ML-KEM-768 vector',
+    () async {
+      final v = _contract('noise_ikpq_vector.json');
+      final d = Uint8List.fromList(
+        base64.decode(v['ml_kem_768_seed_d'] as String),
+      );
+      final z = Uint8List.fromList(
+        base64.decode(v['ml_kem_768_seed_z'] as String),
+      );
+      final kp = mlKem768KeyGen(d: d, z: z);
+      expect(base64.encode(kp.encapsulationKey), v['ml_kem_768_ek']);
+
+      final ct = Uint8List.fromList(
+        base64.decode(v['ml_kem_768_ct'] as String),
+      );
+      final ss = mlKem768Decapsulate(kp.decapsulationKey, ct);
+      expect(base64.encode(ss), v['ml_kem_768_ss']);
+
+      // FIPS 203 implicit rejection: a tampered ciphertext produces a different
+      // deterministic 32-byte key without throwing.
+      final badCt = Uint8List.fromList(ct)..[0] ^= 0xff;
+      final rejected = mlKem768Decapsulate(kp.decapsulationKey, badCt);
+      expect(rejected, hasLength(32));
+      expect(base64.encode(rejected), isNot(v['ml_kem_768_ss']));
+      expect(
+        mlKem768Decapsulate(kp.decapsulationKey, badCt),
+        orderedEquals(rejected),
+      );
+
+      // Full Noise_IKpq handshake matches Node 26 transcript and ciphertext.
+      final initiator = await NoiseInitiator.create(
+        prologue: ascii.encode(v['prologue'] as String),
+        staticKey: await x25519KeyPair(
+          await x25519FromEd25519Seed(
+            base64.decode(v['phone_ed25519_seed'] as String),
+          ),
+        ),
+        remoteStatic: base64.decode(v['host_x25519_public'] as String),
+        ephemeral: await x25519KeyPair(
+          base64.decode(v['phone_ephemeral'] as String),
+        ),
+      );
+      final msg1 = await initiator.writeMessage(
+        utf8.encode(jsonEncode({'pqEk': v['ml_kem_768_ek']})),
+      );
+      expect(base64.encode(msg1), v['message1']);
+      final (_, session) = await initiator.readMessage(
+        base64.decode(v['message2'] as String),
+        decapsulatePq: (replyBytes) {
+          final parsed =
+              jsonDecode(utf8.decode(replyBytes)) as Map<String, dynamic>;
+          return mlKem768Decapsulate(
+            kp.decapsulationKey,
+            Uint8List.fromList(base64.decode(parsed['pqCt'] as String)),
+          );
+        },
+      );
+      expect(session.postQuantum, isTrue);
+      expect(base64.encode(session.handshakeHash), v['handshake_hash']);
+      final sealed = await session.send.encrypt(
+        const [],
+        base64.decode(v['sample_plaintext'] as String),
+      );
+      expect(base64.encode(sealed), v['sample_ciphertext_i2r']);
+    },
+  );
 }

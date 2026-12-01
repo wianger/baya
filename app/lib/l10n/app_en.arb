@@ -1175,5 +1175,9 @@
   "statusEnabled": "Enabled",
   "statusDisabled": "Disabled",
   "sessionNameLabel": "Session name",
-  "sessionNameHint": "Optional — defaults to folder name"
+  "sessionNameHint": "Optional — defaults to folder name",
+  "headlessAcpLabel": "Native ACP (headless)",
+  "headlessAcpHint": "Direct ACP process without a desktop Herdr terminal",
+  "openWorktreeSession": "Open session",
+  "startWorktreeSession": "Start session"
 }

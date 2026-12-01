@@ -603,5 +603,9 @@
   "statusEnabled": "已启用",
   "statusDisabled": "已停用",
   "sessionNameLabel": "会话名称",
-  "sessionNameHint": "可选，默认使用文件夹名称"
+  "sessionNameHint": "可选，默认使用文件夹名称",
+  "headlessAcpLabel": "原生 ACP（无头）",
+  "headlessAcpHint": "直连 ACP 子进程，不依赖桌面 Herdr 终端",
+  "openWorktreeSession": "打开会话",
+  "startWorktreeSession": "启动会话"
 }

@@ -62,6 +62,7 @@ class FakeWorkspaces extends IWorkspaceRepository {
   final opened = <WorkspaceAgent>[];
   final continued = <String?>[];
   final spaces = <String?>[];
+  final headlessFlags = <bool>[];
   @override
   Future<WorkspaceDirectory> browse(
     String hostId, {
@@ -112,6 +113,7 @@ class FakeWorkspaces extends IWorkspaceRepository {
     String? agentSessionId,
     String? title,
     String? space,
+    bool headlessAcp = false,
   }) async {
     if (failing.contains(agent.id)) {
       throw const WorkspaceFailure('npx failed');
@@ -120,6 +122,7 @@ class FakeWorkspaces extends IWorkspaceRepository {
     openedPaths.add(path);
     continued.add(agentSessionId);
     spaces.add(space);
+    headlessFlags.add(headlessAcp);
     return OpenedWorkspace(
       hostId: hostId,
       hostLabel: host.label,

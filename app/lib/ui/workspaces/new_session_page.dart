@@ -28,6 +28,7 @@ class _NewSessionPageState extends State<NewSessionPage> {
   final _path = TextEditingController();
   final _title = TextEditingController();
   String? _lastPath;
+  bool _titleSeeded = false;
   bool _leaving = false;
 
   @override
@@ -76,6 +77,12 @@ class _NewSessionPageState extends State<NewSessionPage> {
       _lastPath = ready?.directory?.path;
       _path.text = _lastPath ?? '';
     }
+    if (!_titleSeeded &&
+        vm.initialTitle != null &&
+        vm.initialTitle!.isNotEmpty) {
+      _titleSeeded = true;
+      _title.text = vm.initialTitle!;
+    }
     final colors = context.colors;
     return PopScope(
       canPop: _leaving,
@@ -89,6 +96,18 @@ class _NewSessionPageState extends State<NewSessionPage> {
           leading: HeaderLeading.close,
           onLeading: ready?.opening == true ? () {} : _cancel,
           actions: [
+            if (ready != null)
+              HeaderAction(
+                key: const Key('new-session-headless-acp'),
+                icon: ready.headlessAcp
+                    ? LucideIcons.zap
+                    : LucideIcons.terminal,
+                tooltip:
+                    '${context.l10n.headlessAcpLabel} (${ready.headlessAcp ? 'ON' : 'OFF'}) · ${context.l10n.headlessAcpHint}',
+                onPressed: ready.opening
+                    ? null
+                    : () => vm.setHeadlessAcp(!ready.headlessAcp),
+              ),
             HeaderAction(
               icon: LucideIcons.refreshCw,
               tooltip: context.l10n.refreshComputers,
@@ -214,6 +233,26 @@ class _NewSessionPageState extends State<NewSessionPage> {
             ),
             onSubmitted: (path) => vm.browse(path: path),
           ),
+          if (state.headlessAcp) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Icon(LucideIcons.zap, size: 14, color: colors.accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${context.l10n.headlessAcpLabel} · ${context.l10n.headlessAcpHint}',
+                    style: TextStyle(
+                      color: colors.accent,
+                      fontSize: BayaType.caption,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ],
           Row(
             children: [
               IconButton(

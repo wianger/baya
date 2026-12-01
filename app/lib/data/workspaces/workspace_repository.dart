@@ -136,6 +136,7 @@ class WorkspaceRepository extends IWorkspaceRepository {
     String? agentSessionId,
     String? title,
     String? space,
+    bool headlessAcp = false,
   }) async {
     final host = _host(hostId);
     final Map<String, dynamic> result;
@@ -150,6 +151,7 @@ class WorkspaceRepository extends IWorkspaceRepository {
             'agentSessionId': ?agentSessionId,
             'title': ?title,
             'space': ?space,
+            if (headlessAcp) 'mode': 'acp',
           },
         },
       }, const Duration(minutes: 3));

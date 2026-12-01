@@ -42,7 +42,9 @@ import 'package:lucide_icons_flutter/lucide_icons_300.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+part 'terminal_compose.dart';
 part 'terminal_controls.dart';
+part 'terminal_overlays.dart';
 
 class TerminalPage extends StatefulWidget {
   const TerminalPage({

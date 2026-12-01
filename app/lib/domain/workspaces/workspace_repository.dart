@@ -161,5 +161,8 @@ abstract class IWorkspaceRepository extends Repository {
     /// The phone's workspace it goes in: on the computer, a workspace's
     /// sessions share one herdr space.
     String? space,
+
+    /// Runs the agent directly over stdio ACP instead of inside a Herdr TUI pane.
+    bool headlessAcp = false,
   });
 }

@@ -14,6 +14,8 @@ import 'package:provider/provider.dart';
 Future<OpenedWorkspace?> openNewSession(
   BuildContext context, {
   String? workspaceKey,
+  String? initialPath,
+  String? initialTitle,
 }) async {
   final home = context.read<HomeViewModel>();
   final initialWorkspace = workspaceKey ?? home.selectedWorkspace;
@@ -24,6 +26,8 @@ Future<OpenedWorkspace?> openNewSession(
       selectedWorkspace: initialWorkspace,
       // The computer and workspace in view: a session starts there.
       device: home.selectedDevice,
+      initialPath: initialPath,
+      initialTitle: initialTitle,
     ),
   );
   if (!context.mounted) return null;

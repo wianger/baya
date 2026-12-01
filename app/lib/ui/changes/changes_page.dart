@@ -740,7 +740,37 @@ class _WorktreesSheetState extends State<_WorktreesSheet> {
     }
   }
 
+  String? _existingSessionFor(String path) {
+    final norm = path.replaceAll(RegExp(r'[/\\]+$'), '');
+    for (final s in widget.session.host.sessions) {
+      if (s.cwd.replaceAll(RegExp(r'[/\\]+$'), '') == norm) {
+        return s.sessionId;
+      }
+    }
+    return null;
+  }
+
+  void _openExisting(String sessionId, String title) {
+    try {
+      context.read<SessionSelection>().select(
+        widget.session.host.key,
+        sessionId,
+        title,
+        widget.session.host.host.label,
+        widget.session.host.isOnline,
+      );
+    } catch (_) {
+      // Tests without SessionSelection provider still receive the popped id.
+    }
+    Navigator.of(context).pop(sessionId);
+  }
+
   Future<void> _startSession(String path, String title) async {
+    final existing = _existingSessionFor(path);
+    if (existing != null && existing != widget.session.sessionId) {
+      _openExisting(existing, title);
+      return;
+    }
     if (_busy) return;
     setState(() {
       _busy = true;
@@ -820,6 +850,8 @@ class _WorktreesSheetState extends State<_WorktreesSheet> {
                         index: i,
                         item: items[i],
                         busy: _busy,
+                        hasExistingSession:
+                            _existingSessionFor('${items[i]['path']}') != null,
                         onStartSession: (title) =>
                             _startSession('${items[i]['path']}', title),
                         onRemove: () => _remove('${items[i]['path']}'),
@@ -873,6 +905,7 @@ class _WorktreeRow extends StatelessWidget {
     required this.index,
     required this.item,
     required this.busy,
+    this.hasExistingSession = false,
     required this.onStartSession,
     required this.onRemove,
   });
@@ -880,6 +913,7 @@ class _WorktreeRow extends StatelessWidget {
   final int index;
   final Map<String, dynamic> item;
   final bool busy;
+  final bool hasExistingSession;
   final ValueChanged<String> onStartSession;
   final VoidCallback onRemove;
 
@@ -912,10 +946,14 @@ class _WorktreeRow extends StatelessWidget {
             _WorktreeBadge(text: l10n.worktreeManaged, color: colors.muted2),
           IconButton(
             key: ValueKey('worktree-new-session-$index'),
-            tooltip: l10n.worktreeStartAgent,
+            tooltip: hasExistingSession
+                ? l10n.openWorktreeSession
+                : l10n.startWorktreeSession,
             onPressed: busy ? null : () => onStartSession(title),
             icon: Icon(
-              LucideIcons.messageSquarePlus,
+              hasExistingSession
+                  ? LucideIcons.messageSquare
+                  : LucideIcons.messageSquarePlus,
               size: 17,
               color: colors.accent,
             ),

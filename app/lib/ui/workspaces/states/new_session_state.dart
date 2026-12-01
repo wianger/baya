@@ -9,6 +9,8 @@ class NewSessionLaunch {
     this.workspaces = const [],
     this.selectedWorkspace,
     this.device,
+    this.initialPath,
+    this.initialTitle,
   });
 
   final List<WorkspaceGroup> workspaces;
@@ -16,6 +18,12 @@ class NewSessionLaunch {
 
   /// The computer it starts on: the one the sidebar shows.
   final String? device;
+
+  /// Optional folder pre-selected when launched from e.g. a Git worktree card.
+  final String? initialPath;
+
+  /// Optional initial session title pre-filled in the form.
+  final String? initialTitle;
 }
 
 sealed class NewSessionState {
@@ -46,6 +54,7 @@ class NewSessionReady extends NewSessionState {
     this.error,
     this.alsoAgents = const [],
     this.separateWorktrees = true,
+    this.headlessAcp = false,
   });
   final List<WorkspaceHost> hosts;
   final WorkspaceHost host;
@@ -64,6 +73,9 @@ class NewSessionReady extends NewSessionState {
 
   /// In a parallel run, each agent works in its own worktree.
   final bool separateWorktrees;
+
+  /// Starts the agent in pure headless native ACP mode instead of a Herdr TUI pane.
+  final bool headlessAcp;
 
   /// Every agent this start opens: [agent] first.
   List<WorkspaceAgent> get runAgents => [agent, ...alsoAgents];
@@ -107,6 +119,7 @@ class NewSessionReady extends NewSessionState {
     String? error,
     List<WorkspaceAgent>? alsoAgents,
     bool? separateWorktrees,
+    bool? headlessAcp,
     bool clearDirectory = false,
     bool clearSelectedWorkspace = false,
     bool clearError = false,
@@ -126,6 +139,7 @@ class NewSessionReady extends NewSessionState {
     error: clearError ? null : error ?? this.error,
     alsoAgents: alsoAgents ?? this.alsoAgents,
     separateWorktrees: separateWorktrees ?? this.separateWorktrees,
+    headlessAcp: headlessAcp ?? this.headlessAcp,
   );
 
   @override
@@ -143,7 +157,8 @@ class NewSessionReady extends NewSessionState {
       query == other.query &&
       error == other.error &&
       listEquals(alsoAgents, other.alsoAgents) &&
-      separateWorktrees == other.separateWorktrees;
+      separateWorktrees == other.separateWorktrees &&
+      headlessAcp == other.headlessAcp;
   @override
   int get hashCode => Object.hash(
     hosts,
@@ -159,5 +174,6 @@ class NewSessionReady extends NewSessionState {
     error,
     Object.hashAll(alsoAgents),
     separateWorktrees,
+    headlessAcp,
   );
 }

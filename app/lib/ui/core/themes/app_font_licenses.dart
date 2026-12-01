@@ -37,6 +37,15 @@ void registerAppFontLicenses() {
       'Copyright (c) 2008-2024 JCodecProject. Licensed under the FreeBSD '
       '(2-Clause BSD) License.',
     );
+    yield const LicenseEntryWithLineBreaks(
+      ['libghostty (Ghostty VT terminal engine)'],
+      'Copyright (c) 2024-2026 Mitchell Hashimoto and Ghostty Contributors. '
+      'Licensed under the MIT License.',
+    );
+    yield const LicenseEntryWithLineBreaks(
+      ['cryptography_flutter'],
+      'Copyright 2020-2026 Gohilla Ltd. Licensed under the Apache License 2.0.',
+    );
 
     for (final family in [
       'Inter',

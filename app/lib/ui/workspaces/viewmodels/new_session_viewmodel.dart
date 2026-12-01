@@ -20,6 +20,8 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
   }) : super(const NewSessionLoading()) {
     _workspaces = launch.workspaces;
     _device = launch.device;
+    _initialPath = launch.initialPath;
+    initialTitle = launch.initialTitle;
     if (launch.selectedWorkspace case final selected?) {
       final workspace = _workspaces
           .where((entry) => entry.workspaceKey == selected)
@@ -34,6 +36,8 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
   final Duration browseTimeout;
   late final List<WorkspaceGroup> _workspaces;
   String? _device;
+  String? _initialPath;
+  String? initialTitle;
   final _rememberedWorkspaceByDevice = <String, String>{};
   bool _disposed = false;
   int _generation = 0;
@@ -62,7 +66,8 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
           selectedWorkspace: workspace?.workspaceKey,
         ),
       );
-      await browse();
+      await browse(path: _initialPath);
+      _initialPath = null;
     } catch (error) {
       if (!_disposed && generation == _generation) {
         emit(
@@ -211,6 +216,13 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
     }
   }
 
+  void setHeadlessAcp(bool value) {
+    final current = state;
+    if (current is NewSessionReady && !current.opening) {
+      emit(current.copyWith(headlessAcp: value));
+    }
+  }
+
   void setWorkspace(String workspaceKey) {
     final current = state;
     if (current is! NewSessionReady || current.opening) return;
@@ -264,6 +276,7 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
             ? cleanTitle
             : null,
         space: _spaceName(current),
+        headlessAcp: current.headlessAcp,
       );
       if (_disposed) return null;
       // No workspace chosen: it lands in its folder's.

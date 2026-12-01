@@ -20,6 +20,7 @@ import 'package:app/data/transport/congestion.dart';
 import 'package:app/data/transport/host_socket_base.dart';
 import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
+import 'package:app/data/transport/stun.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 
@@ -50,6 +51,13 @@ const int _pktAck = 0x04;
 const int _pktPing = 0x05;
 const int _pktPong = 0x06;
 const int _pktClose = 0x07;
+const int _pktPathChallenge = 0x08;
+const int _pktPathResponse = 0x09;
+const int _pktPunch = 0x0a;
+
+const Duration _ackDelay = Duration(milliseconds: 3);
+const int _ackBatchImmediate = 16;
+const int _ackMaxPerPacket = 180;
 
 const int _flagFin = 0x01;
 const int _flagCompressed = 0x02;
@@ -222,6 +230,8 @@ class QuicHostSocket implements HostSocket {
   final _recvStreams = <int, _RecvStream>{};
   int _recvBufferedBytes = 0;
   final _replayWindow = ReplayWindow();
+  final _pendingAcks = <String, ({int sid, int seq})>{};
+  Timer? _ackTimer;
   final _windowWaiters = <Completer<void>>[];
   final _congestion = CongestionWindow();
   final _pacer = Pacer();
@@ -256,10 +266,49 @@ class QuicHostSocket implements HostSocket {
   @override
   Future<SocketClosed> get closed => _closed.future;
 
+  /// Discovers our public reflexive IPv4:port via STUN, invokes [signalPunch]
+  /// over any active signaling channel (e.g. `_baya/p2p_punch`) so the host
+  /// simultaneously punches its NAT toward us, and completes BayaQUIC directly
+  /// on that exact bound UDP socket.
+  static Future<QuicHostSocket?> connectWithPunch({
+    required Future<String?> Function(PublicUdpEndpoint localPublic)
+    signalPunch,
+    required String hostKey,
+    required SimpleKeyPair identity,
+  }) async {
+    final udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    try {
+      final localPublic = await discoverPublicUdpEndpoint(udp);
+      if (localPublic == null) {
+        udp.close();
+        return null;
+      }
+      final remoteEndpoint = await signalPunch(localPublic);
+      if (remoteEndpoint == null || !remoteEndpoint.startsWith('quic://')) {
+        udp.close();
+        return null;
+      }
+      return await connect(
+        endpoint: remoteEndpoint,
+        hostKey: hostKey,
+        identity: identity,
+        boundUdp: udp,
+        punch: true,
+      );
+    } catch (_) {
+      try {
+        udp.close();
+      } catch (_) {}
+      return null;
+    }
+  }
+
   static Future<QuicHostSocket> connect({
     required String endpoint,
     required String hostKey,
     required SimpleKeyPair identity,
+    RawDatagramSocket? boundUdp,
+    bool punch = false,
   }) async {
     final uri = Uri.parse(endpoint);
     if (uri.scheme != 'quic' || uri.host.isEmpty || uri.port <= 0) {
@@ -275,8 +324,18 @@ class QuicHostSocket implements HostSocket {
     final remoteAddr = addresses.first;
     final remotePort = uri.port;
 
-    final udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    final udp =
+        boundUdp ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     final rng = Random.secure();
+    if (punch) {
+      final pkt = Uint8List(16)..[0] = _pktPunch;
+      for (var i = 1; i < pkt.length; i++) {
+        pkt[i] = rng.nextInt(256);
+      }
+      for (var i = 0; i < 3; i++) {
+        udp.send(pkt, remoteAddr, remotePort);
+      }
+    }
     final connId = (rng.nextInt(0x7fffffff) << 1) | 1;
 
     final edPublic = (await identity.extractPublicKey()).bytes;
@@ -636,7 +695,7 @@ class QuicHostSocket implements HostSocket {
       final streamSeq = view.getUint32(11);
       final flags = header[15];
       if (_handleStreamChunk(streamId, streamSeq, flags, plaintext)) {
-        unawaited(_sendAck(streamId, streamSeq));
+        _queueAck(streamId, streamSeq);
       }
     } else if (type == _pktAck) {
       if (plaintext.length >= 2) {
@@ -677,6 +736,21 @@ class QuicHostSocket implements HostSocket {
           _rttMs = ((_rttMs * 3 + sample) / 4).round();
         }
       }
+    } else if (type == _pktPathChallenge) {
+      if (plaintext.length == 8) {
+        final respHeader = buildQuicHeader(
+          type: _pktPathResponse,
+          connId: _connId,
+          packetNum: _nextPacketNum++,
+          streamId: 0,
+          streamSeq: 0,
+          flags: 0,
+        );
+        final sealed = await sealQuicPacket(_sendKey, respHeader, plaintext);
+        if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+      }
+    } else if (type == _pktPathResponse) {
+      // Peer acknowledged our path challenge (if any).
     } else if (type == _pktClose) {
       int? code;
       String? reason;
@@ -690,23 +764,49 @@ class QuicHostSocket implements HostSocket {
     }
   }
 
-  Future<void> _sendAck(int streamId, int streamSeq) async {
-    if (_isClosed) return;
-    final body = Uint8List(8);
-    final view = ByteData.sublistView(body);
-    view.setUint16(0, 1);
-    view.setUint16(2, streamId & 0xffff);
-    view.setUint32(4, streamSeq & 0xffffffff);
-    final header = buildQuicHeader(
-      type: _pktAck,
-      connId: _connId,
-      packetNum: _nextPacketNum++,
-      streamId: 0,
-      streamSeq: 0,
-      flags: 0,
-    );
-    final sealed = await sealQuicPacket(_sendKey, header, body);
-    if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+  void _queueAck(int streamId, int streamSeq) {
+    _pendingAcks['$streamId:$streamSeq'] = (sid: streamId, seq: streamSeq);
+    if (streamId == 0 || _pendingAcks.length >= _ackBatchImmediate) {
+      unawaited(_flushAcks());
+      return;
+    }
+    _ackTimer ??= Timer(_ackDelay, () {
+      _ackTimer = null;
+      unawaited(_flushAcks());
+    });
+  }
+
+  Future<void> _flushAcks() async {
+    _ackTimer?.cancel();
+    _ackTimer = null;
+    if (_isClosed || _pendingAcks.isEmpty) {
+      _pendingAcks.clear();
+      return;
+    }
+    final entries = _pendingAcks.values.toList(growable: false);
+    _pendingAcks.clear();
+    for (var offset = 0; offset < entries.length; offset += _ackMaxPerPacket) {
+      final end = min(entries.length, offset + _ackMaxPerPacket);
+      final count = end - offset;
+      final body = Uint8List(2 + count * 6);
+      final view = ByteData.sublistView(body);
+      view.setUint16(0, count);
+      for (var i = 0; i < count; i++) {
+        final item = entries[offset + i];
+        view.setUint16(2 + i * 6, item.sid & 0xffff);
+        view.setUint32(4 + i * 6, item.seq & 0xffffffff);
+      }
+      final header = buildQuicHeader(
+        type: _pktAck,
+        connId: _connId,
+        packetNum: _nextPacketNum++,
+        streamId: 0,
+        streamSeq: 0,
+        flags: 0,
+      );
+      final sealed = await sealQuicPacket(_sendKey, header, body);
+      if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+    }
   }
 
   bool _handleStreamChunk(int streamId, int seq, int flags, Uint8List payload) {
@@ -836,6 +936,9 @@ class QuicHostSocket implements HostSocket {
     _isClosed = true;
     _wakeWindow();
     _tickTimer?.cancel();
+    _ackTimer?.cancel();
+    _ackTimer = null;
+    _pendingAcks.clear();
     _unacked.clear();
     _recvStreams.clear();
     _recvBufferedBytes = 0;
