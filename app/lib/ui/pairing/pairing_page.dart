@@ -96,7 +96,7 @@ class _PairingPageState extends State<PairingPage> {
     final colors = context.colors;
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: BayaHeader(title: context.l10n.pairDevice),
+      appBar: BayaHeader(title: context.l10n.pairDevice).asAppBar(context),
       body: _buildBody(state, vm),
     );
   }

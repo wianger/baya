@@ -10,6 +10,7 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/device/device_name.dart';
+import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
@@ -64,12 +65,14 @@ class HostConnection extends ChangeNotifier {
     required this._connect,
     required this._identity,
     this._cache,
+    this.onRevoked,
   });
 
   PeerRecord _host;
   final HostSocketFactory _connect;
   final IdentityLoader _identity;
   final PairingStorage? _cache;
+  final VoidCallback? onRevoked;
 
   HostSocket? _socket;
   JsonRpcPeer? _peer;
@@ -87,6 +90,7 @@ class HostConnection extends ChangeNotifier {
   String? _error;
   HostIntro? _intro;
   List<SessionSummary> _sessions = const [];
+  List<String> _workspaces = const [];
 
   /// Open questions (PermissionRequest or ElicitationRequest) by request id.
 
@@ -185,6 +189,7 @@ class HostConnection extends ChangeNotifier {
   HostIntro? get intro => _intro;
   List<AgentInfo> get agents => _intro?.agents ?? const [];
   List<SessionSummary> get sessions => _sessions;
+  List<String> get workspaces => _workspaces;
 
   /// [sessions] is the computer's current list: listed since it last
   /// connected, and kept up to date since. Cached or stale otherwise.
@@ -378,11 +383,25 @@ class HostConnection extends ChangeNotifier {
 
   Future<List<SessionSummary>> refreshSessions() async {
     final result = await call('session/list');
+    if (_status == HostStatus.unpaired) return _sessions;
+    final workspacesChanged = _replaceWorkspaces(
+      bayaMeta(result)['workspaces'],
+    );
     _setSessions([
       for (final item in (result['sessions'] as List? ?? const []))
         if (item is Map) SessionSummary.fromJson(item.cast<String, dynamic>()),
     ]);
+    if (workspacesChanged) _notify();
     return _sessions;
+  }
+
+  bool _replaceWorkspaces(Object? raw) {
+    final next = raw is List
+        ? raw.whereType<String>().where((name) => name.isNotEmpty).toList()
+        : const <String>[];
+    if (listEquals(next, _workspaces)) return false;
+    _workspaces = List.unmodifiable(next);
+    return true;
   }
 
   // ── connection ──────────────────────────────────────────────────────────
@@ -518,7 +537,7 @@ class HostConnection extends ChangeNotifier {
       unawaited(measureRtt());
     } on RpcError catch (error) {
       if (error.code == RpcError.notPaired) {
-        _becomeUnpaired();
+        revoke();
       } else {
         _error = error.message;
       }
@@ -539,15 +558,23 @@ class HostConnection extends ChangeNotifier {
         s.copyWith(working: false, clearQuestion: true, clearBlocked: true),
     ], save: false);
     if (closed.code == HostClose.unpaired) {
-      _becomeUnpaired();
+      revoke();
       return;
     }
     if (_status != HostStatus.unpaired) _scheduleRetry();
   }
 
-  void _becomeUnpaired() {
+  /// Clears locally held state when either side forgets this pairing.
+  void revoke() {
+    if (_status == HostStatus.unpaired) return;
     _retry?.cancel();
     _error = appL10n.pairingRevoked;
+    _sessionsLive = false;
+    _sessions = const [];
+    _workspaces = const [];
+    onRevoked?.call();
+    unawaited(TranscriptCache.clearHost(key).catchError((Object _) {}));
+    unawaited(_cache?.deleteSessions(key).catchError((Object _) {}));
     _setStatus(HostStatus.unpaired);
   }
 
@@ -591,6 +618,7 @@ class HostConnection extends ChangeNotifier {
       );
 
   void _onNotification(String method, Json params) {
+    if (_status == HostStatus.unpaired) return;
     switch (method) {
       case '_baya/stream_end' || '_baya/upload_progress':
         if (!_transfers.isClosed) {
@@ -631,6 +659,8 @@ class HostConnection extends ChangeNotifier {
           for (final s in _sessions)
             if (s.sessionId != id) s,
         ]);
+      case '_baya/workspaces_changed':
+        if (_replaceWorkspaces(params['workspaces'])) _notify();
       case '_baya/terminal':
         final sessionId = params['sessionId'];
         if (sessionId is String && !_terminals.isClosed) {

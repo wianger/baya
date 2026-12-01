@@ -42,6 +42,7 @@ class UserBubble extends StatelessWidget {
     // Pending = sent, not started yet (in transit or queued behind a turn).
     final isPending = message.status == UserMsgStatus.pending;
     final failed = message.status == UserMsgStatus.failed;
+    final unconfirmed = message.status == UserMsgStatus.unconfirmed;
     // When an image is attached the bubble becomes an ImageBubble
     // (thumbnail + caption); otherwise the existing text card.
     final images = message.images;
@@ -62,7 +63,7 @@ class UserBubble extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (failed)
+                  if (failed || (unconfirmed && onRetry != null))
                     Padding(
                       padding: const EdgeInsets.only(right: 4),
                       child: IconButton(
@@ -127,18 +128,20 @@ class UserBubble extends StatelessWidget {
                   ),
                 ],
               ),
-              if (failed)
+              if (failed || unconfirmed)
                 Padding(
                   padding: const EdgeInsets.only(top: 5, right: 5),
                   child: Text(
-                    context.l10n.sendFailed,
+                    unconfirmed
+                        ? context.l10n.sendUnconfirmed
+                        : context.l10n.sendFailed,
                     style: typo.sansBody.copyWith(
                       color: colors.error,
                       fontSize: BayaType.caption,
                     ),
                   ),
                 ),
-              if (!isPending && !failed && onEdit != null)
+              if (message.status == UserMsgStatus.confirmed && onEdit != null)
                 _UserActions(text: message.text, onEdit: onEdit!),
               if (isPending)
                 Padding(
@@ -321,6 +324,8 @@ class CompactionBubble extends StatelessWidget {
                   const SizedBox(height: 7),
                   Text(
                     summary,
+                    maxLines: 8,
+                    overflow: TextOverflow.ellipsis,
                     style: context.typo.sansBody.copyWith(
                       fontSize: BayaType.footnote,
                       height: 1.45,

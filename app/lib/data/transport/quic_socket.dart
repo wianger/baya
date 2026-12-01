@@ -16,7 +16,8 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:app/acp/json_rpc.dart';
-import 'package:app/data/transport/host_socket.dart';
+import 'package:app/data/transport/congestion.dart';
+import 'package:app/data/transport/host_socket_base.dart';
 import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
 import 'package:cryptography/cryptography.dart';
@@ -29,6 +30,12 @@ const int _tagLen = 16;
 const int _maxPayload = _quicMtu - _headerLen - _tagLen; // 1168
 const int _compressThreshold = 512;
 const int _maxMessageBytes = 32 * 1024 * 1024;
+
+/// Bytes sent but not yet acknowledged before file data waits (backpressure).
+const int _sendWindow = 512 * 1024;
+
+/// A data frame larger than this is split so one call cannot overrun the window.
+const int _sendPiece = 64 * 1024;
 const Duration _handshakeTimeout = Duration(seconds: 4);
 const Duration _handshakeRetransmit = Duration(milliseconds: 350);
 const Duration _idleTimeout = Duration(seconds: 60);
@@ -159,6 +166,7 @@ class _UnackedChunk {
   final int streamSeq;
   final int flags;
   final Uint8List payload;
+  int get bytes => payload.length;
   int sentAtMs;
   int retries = 0;
 }
@@ -207,6 +215,11 @@ class QuicHostSocket implements HostSocket {
   final _unacked = <String, _UnackedChunk>{};
   final _recvStreams = <int, _RecvStream>{};
   final _seenPackets = <int>{};
+  final _windowWaiters = <Completer<void>>[];
+  final _congestion = CongestionWindow();
+  final _pacer = Pacer();
+  final _loss = LossTracker();
+  int _inFlight = 0;
   int _nextPacketNum = 1;
   int _rttMs = 60;
   late int _lastActivityMs;
@@ -415,6 +428,24 @@ class QuicHostSocket implements HostSocket {
     return seq;
   }
 
+  final _streamSendTail = <int, Future<void>>{};
+
+  /// Serializes multi-packet message encryption & transmission per stream so
+  /// concurrent `send()` calls never interleave `streamSeq` or `FLAG_FIN`.
+  Future<void> _enqueueStreamSend(
+    int streamId,
+    Uint8List raw,
+    bool isDataFrame,
+  ) {
+    final prev = _streamSendTail[streamId] ?? Future<void>.value();
+    final next = prev.then(
+      (_) => _sendStreamMessage(streamId, raw, isDataFrame),
+      onError: (_) => _sendStreamMessage(streamId, raw, isDataFrame),
+    );
+    _streamSendTail[streamId] = next;
+    return next;
+  }
+
   @override
   void send(Json message) {
     if (_isClosed) return;
@@ -423,19 +454,109 @@ class QuicHostSocket implements HostSocket {
     final urgent =
         (method is String && _urgentQuicMethods.contains(method)) ||
         raw.length < 4096;
-    unawaited(_sendStreamMessage(urgent ? 0 : 1, raw, false));
+    unawaited(_enqueueStreamSend(urgent ? 0 : 1, raw, false));
   }
 
   @override
   Future<void> sendData(int stream, int offset, List<int> bytes) async {
     if (_isClosed) throw StateError('The QUIC socket closed.');
-    final combined = Uint8List(12 + bytes.length);
-    final view = ByteData.sublistView(combined);
-    view.setUint32(0, stream & 0xffffffff);
-    view.setUint64(4, offset);
-    combined.setRange(12, combined.length, bytes);
     final streamId = 100 + (stream % 60000);
-    await _sendStreamMessage(streamId, combined, true);
+    if (bytes.isEmpty) {
+      await _waitForWindow(12);
+      await _pace(12);
+      final combined = Uint8List(12);
+      final view = ByteData.sublistView(combined);
+      view.setUint32(0, stream & 0xffffffff);
+      view.setUint64(4, offset);
+      await _enqueueStreamSend(streamId, combined, true);
+      return;
+    }
+    for (var sent = 0; sent < bytes.length; sent += _sendPiece) {
+      final end = min(bytes.length, sent + _sendPiece);
+      final piece = bytes.sublist(sent, end);
+      await _waitForWindow(piece.length + 12);
+      await _pace(piece.length + 12);
+      final combined = Uint8List(12 + piece.length);
+      final view = ByteData.sublistView(combined);
+      view.setUint32(0, stream & 0xffffffff);
+      view.setUint64(4, offset + sent);
+      combined.setRange(12, combined.length, piece);
+      await _enqueueStreamSend(streamId, combined, true);
+    }
+  }
+
+  /// Releases [bytes] at roughly the congestion window per RTT.
+  Future<void> _pace(int bytes) async {
+    while (!_isClosed) {
+      final rate =
+          (min(_sendWindow, _congestion.bytes) < 64 * 1024
+              ? 64 * 1024
+              : min(_sendWindow, _congestion.bytes)) /
+          (max(50, _rttMs) / 1000);
+      final wait = _pacer.delay(bytes, rate.round());
+      if (wait == 0) {
+        _pacer.spend(bytes, rate.round());
+        return;
+      }
+      await Future<void>.delayed(
+        Duration(milliseconds: wait < 1 ? 1 : (wait > 20 ? 20 : wait)),
+      );
+    }
+    throw StateError('The QUIC socket closed.');
+  }
+
+  /// Resends the missing chunks on [streamId] detected by fast retransmit.
+  Future<void> _fastRetransmit(int streamId) async {
+    final high = _loss.acked(streamId);
+    var resent = false;
+    for (final entry in _unacked.entries.toList()) {
+      final item = entry.value;
+      if (item.streamId != streamId || item.streamSeq >= high) continue;
+      if (item.retries >= 12) {
+        _unacked.remove(entry.key);
+        unawaited(close());
+        return;
+      }
+      item.retries++;
+      item.sentAtMs = DateTime.now().millisecondsSinceEpoch;
+      resent = true;
+      final header = buildQuicHeader(
+        type: _pktStream,
+        connId: _connId,
+        packetNum: _nextPacketNum++,
+        streamId: item.streamId,
+        streamSeq: item.streamSeq,
+        flags: item.flags,
+      );
+      final sealed = await sealQuicPacket(_sendKey, header, item.payload);
+      if (!_isClosed) _udp.send(sealed, _remoteAddress, _remotePort);
+    }
+    if (resent) _congestion.onLoss();
+  }
+
+  /// Waits until this many more payload bytes fit in the window; ACKs wake it.
+  Future<void> _waitForWindow(int bytes) async {
+    while (!_isClosed &&
+        _inFlight + bytes > min(_sendWindow, _congestion.bytes)) {
+      final waiter = Completer<void>();
+      _windowWaiters.add(waiter);
+      try {
+        await waiter.future.timeout(const Duration(seconds: 30));
+      } on TimeoutException {
+        _windowWaiters.remove(waiter);
+        _congestion.onTimeout();
+        throw StateError('The host stopped acknowledging file data.');
+      }
+    }
+    if (_isClosed) throw StateError('The QUIC socket closed.');
+  }
+
+  void _wakeWindow() {
+    final waiters = List<Completer<void>>.of(_windowWaiters);
+    _windowWaiters.clear();
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete();
+    }
   }
 
   Future<void> _sendStreamMessage(
@@ -470,6 +591,7 @@ class QuicHostSocket implements HostSocket {
         payload: slice,
         sentAtMs: now,
       );
+      _inFlight += slice.length;
       final header = buildQuicHeader(
         type: _pktStream,
         connId: _connId,
@@ -519,10 +641,16 @@ class QuicHostSocket implements HostSocket {
         for (var i = 0; i < count && 2 + (i + 1) * 6 <= plaintext.length; i++) {
           final sid = pv.getUint16(2 + i * 6);
           final seq = pv.getUint32(4 + i * 6);
+          if (_loss.onAck(sid, seq)) unawaited(_fastRetransmit(sid));
           final item = _unacked.remove('$sid:$seq');
-          if (item != null && item.retries == 0) {
-            final sample = max(1, now - item.sentAtMs);
-            _rttMs = ((_rttMs * 3 + sample) / 4).round();
+          if (item != null) {
+            _inFlight = max(0, _inFlight - item.bytes);
+            _congestion.onAck(item.bytes);
+            _wakeWindow();
+            if (item.retries == 0) {
+              final sample = max(1, now - item.sentAtMs);
+              _rttMs = ((_rttMs * 3 + sample) / 4).round();
+            }
           }
         }
       }
@@ -661,6 +789,7 @@ class QuicHostSocket implements HostSocket {
       );
     }
     final rto = (_rttMs * 2 + 40).clamp(120, 1200);
+    var lost = false;
     for (final entry in _unacked.entries.toList()) {
       final item = entry.value;
       if (now - item.sentAtMs < rto) continue;
@@ -671,6 +800,7 @@ class QuicHostSocket implements HostSocket {
       }
       item.retries++;
       item.sentAtMs = now;
+      lost = true;
       final header = buildQuicHeader(
         type: _pktStream,
         connId: _connId,
@@ -685,11 +815,13 @@ class QuicHostSocket implements HostSocket {
         }),
       );
     }
+    if (lost) _congestion.onLoss();
   }
 
   void _finish(SocketClosed closed) {
     if (_isClosed) return;
     _isClosed = true;
+    _wakeWindow();
     _tickTimer?.cancel();
     _unacked.clear();
     unawaited(_sub?.cancel());

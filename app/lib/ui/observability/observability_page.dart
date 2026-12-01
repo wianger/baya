@@ -67,14 +67,16 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     return all.where((h) => h.isOnline).firstOrNull ?? all.first;
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool silent = false}) async {
     if (!mounted) return;
+    _again?.cancel();
     final hosts = context.read<Hosts>();
     final host = _resolveHost(hosts);
     if (host == null) return;
+    final targetKey = host.key;
     setState(() {
-      _hostKey = host.key;
-      _loading = true;
+      _hostKey = targetKey;
+      if (!silent) _loading = true;
       _error = null;
     });
     if (!host.isOnline) {
@@ -92,7 +94,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         const {},
         const Duration(seconds: 10),
       );
-      if (!mounted) return;
+      if (!mounted || _hostKey != targetKey) return;
       setState(() {
         _snapshot = data;
         _loading = false;
@@ -102,11 +104,11 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
       if (data['quotasPending'] == true) {
         _again = Timer(
           const Duration(seconds: 15),
-          () => unawaited(_refresh()),
+          () => unawaited(_refresh(silent: true)),
         );
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _hostKey != targetKey) return;
       setState(() {
         _loading = false;
         _error = '$e';
@@ -147,7 +149,7 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
               onPressed: _loading ? null : () => unawaited(_refresh()),
             ),
           ],
-        ),
+        ).asAppBar(context),
         body: RefreshIndicator(
           onRefresh: _refresh,
           child: Center(
@@ -252,6 +254,9 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
         ),
         BayaGroup(
           children: [
+            // A wallet balance (DeepSeek) instead of, or beside, windows.
+            if (q['balance'] case final Map<Object?, Object?> balance)
+              _BalanceRow(balance: balance.cast<String, dynamic>()),
             // One row per agent, or per model group: its 5-hour limit
             // beside its weekly one.
             for (final group in _byGroup([
@@ -616,6 +621,93 @@ Map<String?, List<Map<String, dynamic>>> _byGroup(
   return groups;
 }
 
+/// A wallet balance (DeepSeek): the amount left, whether it can be spent,
+/// and the granted/topped-up halves when the agent reports them.
+class _BalanceRow extends StatelessWidget {
+  const _BalanceRow({required this.balance});
+
+  final Map<String, dynamic> balance;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final l10n = context.l10n;
+    final currency = balance['currency'] as String? ?? 'CNY';
+    final total = balance['total'] as String? ?? '';
+    final granted = balance['granted'] as String?;
+    final toppedUp = balance['toppedUp'] as String?;
+    final available = balance['available'] == true;
+    final symbol = switch (currency) {
+      'USD' => r'$',
+      'CNY' => '¥',
+      _ => '$currency ',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(LucideIcons.wallet, size: 18, color: colors.muted),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n.quotaBalance,
+                  style: context.typo.sansBody.copyWith(
+                    fontSize: BayaType.callout,
+                    color: colors.text,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '$symbol$total',
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: BayaType.title,
+                        color: colors.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      available
+                          ? l10n.quotaBalanceAvailable
+                          : l10n.quotaBalanceUnavailable,
+                      style: context.typo.sansBody.copyWith(
+                        fontSize: BayaType.footnote,
+                        color: available ? colors.success : colors.error,
+                      ),
+                    ),
+                  ],
+                ),
+                if (granted != null || toppedUp != null) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    l10n.quotaBalanceDetail(
+                      currency,
+                      granted ?? '—',
+                      toppedUp ?? '—',
+                    ),
+                    style: context.typo.sansBody.copyWith(
+                      fontSize: BayaType.caption,
+                      color: colors.muted,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// One agent's (or model group's) limits side by side: each window's share
 /// left, a bar of what's used, and when it resets.
 class _QuotaRow extends StatelessWidget {
@@ -701,6 +793,7 @@ String _agentName(String agent) => switch (agent) {
   'claude' => 'Claude Code',
   'codex' => 'Codex',
   'agy' => 'Antigravity',
+  'dsh' => 'DeepSeek',
   _ => agent,
 };
 

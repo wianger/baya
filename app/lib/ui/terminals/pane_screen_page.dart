@@ -382,7 +382,7 @@ class _PaneScreenPageState extends State<PaneScreenPage>
             onPressed: _newTerminal,
           ),
         ],
-      ),
+      ).asAppBar(context),
       body: SafeArea(
         top: false,
         child: Column(

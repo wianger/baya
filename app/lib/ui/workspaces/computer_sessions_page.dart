@@ -146,7 +146,7 @@ class _ComputerSessionsPageState extends State<ComputerSessionsPage> {
                 : () => setState(() => _sessions = _load()),
           ),
         ],
-      ),
+      ).asAppBar(context),
       body: FutureBuilder(
         future: _sessions,
         builder: (context, snapshot) {

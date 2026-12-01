@@ -106,7 +106,7 @@ class _AdbPageState extends State<AdbPage> {
     if (host != null) _status ??= host.call('_baya/adb_status');
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: BayaHeader(title: context.l10n.phoneForAgents),
+      appBar: BayaHeader(title: context.l10n.phoneForAgents).asAppBar(context),
       body: SafeArea(
         child: host == null
             ? Center(

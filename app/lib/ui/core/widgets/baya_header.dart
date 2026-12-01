@@ -3,6 +3,8 @@
 /// colour showing through.
 library;
 
+import 'dart:math' as math;
+
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
@@ -77,7 +79,7 @@ enum HeaderLeading {
   none,
 }
 
-class BayaHeader extends StatelessWidget implements PreferredSizeWidget {
+class BayaHeader extends StatelessWidget {
   const BayaHeader({
     super.key,
     this.title,
@@ -107,8 +109,48 @@ class BayaHeader extends StatelessWidget implements PreferredSizeWidget {
 
   static const height = 72.0;
 
-  @override
-  Size get preferredSize => const Size.fromHeight(height);
+  PreferredSizeWidget asAppBar(BuildContext context) => PreferredSize(
+    preferredSize: Size.fromHeight(_height(context)),
+    child: this,
+  );
+
+  TextStyle _titleStyle(BuildContext context) => context.typo.sansBody.copyWith(
+    fontSize: BayaType.title,
+    fontWeight: FontWeight.w600,
+    color: context.colors.text,
+  );
+
+  TextStyle _subtitleStyle(BuildContext context) =>
+      (monoSubtitle ? context.typo.monoSmall : context.typo.sansBody).copyWith(
+        fontSize: BayaType.caption,
+        color: context.colors.muted,
+      );
+
+  double _height(BuildContext context) {
+    if (titleWidget != null || (title == null && (subtitle?.isEmpty ?? true))) {
+      return height;
+    }
+    double lineHeight(String text, TextStyle style) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        locale: Localizations.maybeLocaleOf(context),
+        maxLines: 1,
+      )..layout();
+      final measured = painter.height;
+      painter.dispose();
+      return measured;
+    }
+
+    final titleHeight = title == null
+        ? 0
+        : lineHeight(title!, _titleStyle(context));
+    final subtitleHeight = subtitle?.isNotEmpty == true
+        ? lineHeight(subtitle!, _subtitleStyle(context))
+        : 0;
+    return math.max(height, titleHeight + subtitleHeight + 16);
+  }
 
   void _leave(BuildContext context) {
     final navigator = Navigator.of(context);
@@ -184,11 +226,7 @@ class BayaHeader extends StatelessWidget implements PreferredSizeWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: context.typo.sansBody.copyWith(
-                  fontSize: BayaType.title,
-                  fontWeight: FontWeight.w600,
-                  color: colors.text,
-                ),
+                style: _titleStyle(context),
               ),
             if (subtitle case final text? when text.isNotEmpty)
               Text(
@@ -196,21 +234,14 @@ class BayaHeader extends StatelessWidget implements PreferredSizeWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style:
-                    (monoSubtitle
-                            ? context.typo.monoSmall
-                            : context.typo.sansBody)
-                        .copyWith(
-                          fontSize: BayaType.caption,
-                          color: colors.muted,
-                        ),
+                style: _subtitleStyle(context),
               ),
           ],
         );
     return SafeArea(
       bottom: false,
       child: SizedBox(
-        height: height,
+        height: _height(context),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           // The title stays centred on the page whatever sits at its sides.

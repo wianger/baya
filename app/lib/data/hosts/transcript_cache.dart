@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:app/acp/json_rpc.dart';
+import 'package:app/data/transport/epk_encoding.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// Persisted snapshot of one session's recent `session/update` payloads so
@@ -27,6 +28,14 @@ class TranscriptCache {
 
   static const int _maxFiles = 12;
   static const int _maxUpdates = 1000;
+  static Future<void> _pending = Future.value();
+
+  // A revoked computer's deletion must run after any writes already queued.
+  static Future<T> _serialize<T>(Future<T> Function() operation) {
+    final next = _pending.then((_) => operation());
+    _pending = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return next;
+  }
 
   static Future<Directory?> _dir() async {
     try {
@@ -48,39 +57,37 @@ class TranscriptCache {
     return '$safe.json';
   }
 
-  static Future<CachedTranscript?> load(
-    String hostKey,
-    String sessionId,
-  ) async {
-    final dir = await _dir();
-    if (dir == null) return null;
-    try {
-      final file = File('${dir.path}/${_fileName(hostKey, sessionId)}');
-      if (!file.existsSync()) return null;
-      final decoded = jsonDecode(await file.readAsString());
-      if (decoded is! Map) return null;
-      final rawUpdates = decoded['updates'];
-      if (rawUpdates is! List) return null;
-      final updates = <Json>[
-        for (final item in rawUpdates)
-          if (item is Map) item.cast<String, dynamic>(),
-      ];
-      return CachedTranscript(
-        epoch: decoded['epoch'] as String?,
-        seq: (decoded['seq'] as num?)?.toInt() ?? 0,
-        earliestIndex: (decoded['earliestIndex'] as num?)?.toInt() ?? 0,
-        updates: updates,
-      );
-    } catch (_) {
-      return null;
-    }
-  }
+  static Future<CachedTranscript?> load(String hostKey, String sessionId) =>
+      _serialize(() async {
+        final dir = await _dir();
+        if (dir == null) return null;
+        try {
+          final file = File('${dir.path}/${_fileName(hostKey, sessionId)}');
+          if (!file.existsSync()) return null;
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is! Map) return null;
+          final rawUpdates = decoded['updates'];
+          if (rawUpdates is! List) return null;
+          final updates = <Json>[
+            for (final item in rawUpdates)
+              if (item is Map) item.cast<String, dynamic>(),
+          ];
+          return CachedTranscript(
+            epoch: decoded['epoch'] as String?,
+            seq: (decoded['seq'] as num?)?.toInt() ?? 0,
+            earliestIndex: (decoded['earliestIndex'] as num?)?.toInt() ?? 0,
+            updates: updates,
+          );
+        } catch (_) {
+          return null;
+        }
+      });
 
   static Future<void> save(
     String hostKey,
     String sessionId,
     CachedTranscript snapshot,
-  ) async {
+  ) => _serialize(() async {
     if (snapshot.updates.isEmpty) return;
     final dir = await _dir();
     if (dir == null) return;
@@ -105,9 +112,56 @@ class TranscriptCache {
     } catch (_) {
       // Best-effort cache write.
     }
+  });
+
+  static String _normKey(String key) {
+    try {
+      return toStandardB64(key);
+    } catch (_) {
+      return key;
+    }
   }
 
-  static Future<void> clearAll() async {
+  static Future<void> clearHost(String hostKey) {
+    final target = _normKey(hostKey);
+    return _removeHostsWhere((key) => _normKey(key) == target);
+  }
+
+  /// Also removes orphaned files written by older app versions.
+  static Future<void> retainHosts(Set<String> pairedHosts) {
+    final normalized = {for (final k in pairedHosts) _normKey(k)};
+    return _removeHostsWhere((key) => !normalized.contains(_normKey(key)));
+  }
+
+  static Future<void> _removeHostsWhere(
+    bool Function(String) remove,
+  ) => _serialize(() async {
+    final dir = await _dir();
+    if (dir == null) return;
+    await for (final entry in dir.list()) {
+      if (entry is! File) continue;
+      final name = entry.uri.pathSegments.last;
+      if (!name.endsWith('.json') && !name.endsWith('.json.tmp')) continue;
+      final stem = name.substring(0, name.indexOf('.'));
+      // Older long filenames kept the first 64 base64 characters and a hash.
+      // The prefix still contains the 32-byte host's full encoded public key.
+      final head = stem.length > 64 ? stem.substring(0, 64) : stem;
+      try {
+        final decoded = utf8.decode(
+          base64Url.decode(base64Url.normalize(head)),
+          allowMalformed: true,
+        );
+        final separator = decoded.indexOf('|');
+        if (separator > 0 && remove(decoded.substring(0, separator))) {
+          await entry.delete();
+        }
+      } catch (_) {
+        // A file may already have been removed, or belong to an older format.
+      }
+    }
+  });
+
+  static Future<void> clearAll() => _serialize(() async {
     final dir = await _dir();
     if (dir == null) return;
     try {
@@ -115,7 +169,7 @@ class TranscriptCache {
     } catch (_) {
       // Best-effort cleanup.
     }
-  }
+  });
 
   static Future<void> _prune(Directory dir) async {
     final files = dir

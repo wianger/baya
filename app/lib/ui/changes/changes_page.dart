@@ -146,7 +146,7 @@ class _ChangesPageState extends State<ChangesPage> {
             onPressed: _busy == null ? _reload : null,
           ),
         ],
-      ),
+      ).asAppBar(context),
       body: FutureBuilder(
         future: _status,
         builder: (context, snapshot) {
@@ -533,7 +533,7 @@ class _FileChangesState extends State<_FileChanges> {
             onPressed: _busy ? null : _revertFile,
           ),
         ],
-      ),
+      ).asAppBar(context),
       body: FutureBuilder(
         future: _diff,
         builder: (context, snapshot) {

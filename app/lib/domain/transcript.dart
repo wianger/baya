@@ -3,6 +3,47 @@
 import 'package:app/acp/acp.dart';
 import 'package:app/domain/session_state.dart';
 
+/// Harness notes (a background task's result, the reminder Claude Code adds
+/// to a continuation) are bookkeeping, not conversation. Remove whole
+/// blocks; an unclosed fragment is left for the chunk that completes it.
+final RegExp _harnessBlock = RegExp(
+  r'<(system-reminder|task-notification)\b[^>]*>[\s\S]*?</\1>',
+);
+
+String _cleanText(String text, {bool trim = true}) {
+  final hadHarness = _harnessBlock.hasMatch(text);
+  final without = hadHarness ? text.replaceAll(_harnessBlock, '') : text;
+  if (trim) return without.trim();
+  if (!hadHarness) return without;
+  // Only trim boundary newlines/tabs left behind by a removed harness block;
+  // preserve every newline, space, and indentation tab of normal streamed text.
+  return without
+      .replaceFirst(RegExp(r'^[\r\n\t]+'), '')
+      .replaceFirst(RegExp(r'[\r\n\t]+$'), '');
+}
+
+/// How a streamed piece joins what is shown: a cumulative snapshot replaces
+/// it, an ordinary delta appends (even a one-character repeat, which is real
+/// content), and a full re-send is dropped. Short repeats are never dropped:
+/// a chunk that is one "x" may be the next "x", not a duplicate.
+String? _mergeStreamed(
+  String shown,
+  String incoming, {
+  bool allowSnapshot = true,
+}) {
+  // An exact repeat of a whole sentence is a re-sent snapshot; an exact
+  // repeat of one or two characters is the next streamed character.
+  if (incoming == shown && incoming.length >= 8) return null;
+  if (shown.endsWith(incoming) && incoming.length >= 24) return null;
+  if (allowSnapshot &&
+      shown.length >= 8 &&
+      incoming.startsWith(shown) &&
+      incoming.length > shown.length) {
+    return incoming;
+  }
+  return shown + incoming;
+}
+
 class Transcript {
   final _rows = <ChatMessage>[];
 
@@ -12,6 +53,7 @@ class Transcript {
   /// Terminal output by terminal id, attached to the tool calls showing it.
   final _terminals = <String, TerminalSnapshot>{};
   int _sequence = 0;
+  String? _lastThoughtMessageId;
 
   /// Confirmed rows, then this phone's pending prompts.
   /// The same list until the transcript changes, so widgets can tell an
@@ -22,13 +64,17 @@ class Transcript {
 
   bool get isEmpty => _rows.isEmpty && _pending.isEmpty;
 
-  void clear() {
+  void clear({bool keepPending = true}) {
     _messages = null;
     _rows.clear();
     _terminals.clear();
     _confirmedHere.clear();
     _pendingSince.clear();
+    _reportedQueue.clear();
+    _takenFromQueue.clear();
+    if (!keepPending) _pending.clear();
     _sequence = 0;
+    _lastThoughtMessageId = null;
   }
 
   /// Folds an older page of `session/update`s and prepends them before the
@@ -83,6 +129,8 @@ class Transcript {
   /// When each pending prompt was added here, so a queue list sent before
   /// the computer heard of it doesn't count it as taken.
   final _pendingSince = <String, DateTime>{};
+  final _reportedQueue = <String, String>{};
+  final _takenFromQueue = <String>{};
 
   /// The computer's queue: what waits to be taken, from this phone or typed
   /// at the computer. A prompt that left it was taken: shown as sent.
@@ -90,16 +138,20 @@ class Transcript {
     _messages = null;
     final now = DateTime.now();
     for (final sent in _pending.toList()) {
-      if (sent.status == UserMsgStatus.failed) continue;
+      if (sent.status != UserMsgStatus.pending) continue;
       final waiting = queued.any(
         (q) => q.id == sent.id || _matchesPrompt(q.text, sent.text),
       );
       final since = _pendingSince[sent.id];
       final fresh =
           since != null && now.difference(since) < const Duration(seconds: 3);
-      if (!waiting && !fresh) confirmPending(sent.id);
+      if (!waiting && (!fresh || _reportedQueue.containsKey(sent.id))) {
+        confirmPending(sent.id);
+      }
     }
     for (final q in queued) {
+      if (_takenFromQueue.contains(q.id)) continue;
+      _reportedQueue[q.id] = q.text;
       final shown = _pending.any(
         (p) => p.id == q.id || _matchesPrompt(q.text, p.text),
       );
@@ -115,20 +167,23 @@ class Transcript {
     }
   }
 
-  /// Prompt [id] never reached the computer: it stays, marked failed, for
-  /// the person to send again.
-  void failPending(String id) {
+  /// Keeps a prompt whose delivery failed or became uncertain.
+  bool failPending(String id, {bool unconfirmed = false}) {
     final at = _pending.indexWhere((m) => m.id == id);
-    if (at < 0) return;
+    if (at < 0) return false;
     _messages = null;
-    _pending[at] = _pending[at].copyWith(status: UserMsgStatus.failed);
+    _pending[at] = _pending[at].copyWith(
+      status: unconfirmed ? UserMsgStatus.unconfirmed : UserMsgStatus.failed,
+    );
     _pendingSince.remove(id);
+    return true;
   }
 
   void dropPending(String id) {
     _messages = null;
     _pending.removeWhere((m) => m.id == id);
     _pendingSince.remove(id);
+    _reportedQueue.remove(id);
   }
 
   /// The computer took prompt [id]: no longer queued. Its echo may already
@@ -139,10 +194,17 @@ class Transcript {
     _messages = null;
     _pending.remove(sent);
     _pendingSince.remove(id);
+    final queuedText = _reportedQueue.remove(id);
+    if (queuedText != null) _takenFromQueue.add(id);
     final echoed = _rows.reversed
         .take(40)
         .whereType<UserMsg>()
-        .any((m) => _matchesPrompt(m.text, sent.text));
+        .any(
+          (m) =>
+              m.id == id ||
+              _matchesPrompt(m.text, sent.text) ||
+              (queuedText != null && _matchesPrompt(m.text, queuedText)),
+        );
     if (!echoed) {
       _rows.add(sent.copyWith(status: UserMsgStatus.confirmed));
       _confirmedHere.add(sent.id);
@@ -194,6 +256,7 @@ class Transcript {
   /// Ends a turn: nothing is still being written.
   void settle() {
     _messages = null;
+    _normalizeThoughts();
     for (var i = 0; i < _rows.length; i++) {
       final row = _rows[i];
       if (row is ThinkingMsg && !row.complete) {
@@ -292,7 +355,7 @@ class Transcript {
         final previous = index >= 0 ? _rows[index] as CompactionMsg : null;
         final row = CompactionMsg(
           id: 'compaction-$id',
-          summary: summary ?? previous?.summary ?? '',
+          summary: _cleanText(summary ?? previous?.summary ?? ''),
           done: status != 'in_progress',
         );
         if (index >= 0) {
@@ -310,7 +373,9 @@ class Transcript {
             done: previous.done,
           );
         } else {
-          _rows.add(CompactionMsg(id: 'compaction-$id', summary: text));
+          _rows.add(
+            CompactionMsg(id: 'compaction-$id', summary: _cleanText(text)),
+          );
         }
       case CommandsUpdate() ||
           ModeUpdate() ||
@@ -327,7 +392,29 @@ class Transcript {
     final image = content is ImageContent
         ? MessageImage(data: content.data, mime: content.mimeType)
         : null;
-    final text = content.displayText;
+    final rawText = content.displayText;
+    final text = _cleanText(rawText);
+    // A harness compaction summary isn't something the person said: show it
+    // as the compaction it is, without its `<system-reminder>` scaffolding.
+    if (rawText.trimLeft().startsWith(
+      'This session is being continued from a previous conversation',
+    )) {
+      final rawId = messageId ?? _nextId('compaction');
+      final existingIdx = _compaction(rawId);
+      final row = CompactionMsg(
+        id: 'compaction-$rawId',
+        summary: text,
+        done: true,
+      );
+      if (existingIdx >= 0) {
+        _rows[existingIdx] = row;
+      } else {
+        _rows.add(row);
+      }
+      return;
+    }
+    if (text.isEmpty && image == null) return;
+    _lastThoughtMessageId = null;
     if (messageId != null) {
       final existingIdx = _rows.lastIndexWhere(
         (r) => r is UserMsg && r.id == messageId,
@@ -348,13 +435,20 @@ class Transcript {
         return;
       }
     }
-    // An agent's own record names no phone id: its echo of a queued
-    // prompt is known by its words (including merged turns or image paths).
+    // An agent's own record names no phone id: its echo of a queued or
+    // delivery-unconfirmed prompt is known by its words (or attached photos).
     final matchedPending = <UserMsg>[
       for (final m in _pending)
-        if ((messageId != null && m.id == messageId) ||
-            (text.isNotEmpty && _matchesPrompt(text, m.text)) ||
-            (image != null && m.images.contains(image)))
+        if (m.id == messageId ||
+            ((m.status == UserMsgStatus.pending ||
+                    m.status == UserMsgStatus.unconfirmed) &&
+                ((text.isNotEmpty &&
+                        (_matchesPrompt(text, m.text) ||
+                            _matchesPrompt(
+                              text,
+                              _reportedQueue[m.id] ?? '',
+                            ))) ||
+                    (image != null && m.images.contains(image)))))
           m,
     ];
     final byText = matchedPending.firstOrNull;
@@ -410,20 +504,21 @@ class Transcript {
     }
     // Clear matched pending prompts (id, text, merged text, or image match).
     final matchedIds = {for (final m in matchedPending) m.id};
-    _pending.removeWhere(
-      (m) =>
-          m.id == id ||
-          matchedIds.contains(m.id) ||
-          (text.isNotEmpty && _matchesPrompt(text, m.text)),
-    );
+    _pending.removeWhere((m) => m.id == id || matchedIds.contains(m.id));
     for (final removedId in matchedIds) {
       _pendingSince.remove(removedId);
+      if (_reportedQueue.remove(removedId) != null) {
+        _takenFromQueue.add(removedId);
+      }
     }
     _pendingSince.remove(id);
+    final caption = byText != null && byText.images.isNotEmpty
+        ? _stripImagePaths(text)
+        : text;
     _rows.add(
       UserMsg(
         id: id,
-        text: text,
+        text: caption.isEmpty ? byText?.text ?? '' : caption,
         // Its photos as sent here, when the echo leaves them out (a pane
         // agent's record names their files) or brings them after the words.
         images: carriedImages,
@@ -432,20 +527,16 @@ class Transcript {
   }
 
   void _agentChunk(String text, String? messageId, {bool startup = false}) {
+    final clean = _cleanText(text, trim: false);
+    if (clean.isEmpty) return;
     if (messageId != null) {
       final existingIdx = _rows.lastIndexWhere(
         (r) => r is AssistantMsg && r.id == messageId && r.startup == startup,
       );
       if (existingIdx >= 0) {
-        if (text.isEmpty) return;
         final existing = _rows[existingIdx] as AssistantMsg;
-        if (text == existing.text ||
-            (text.length >= 24 && existing.text.endsWith(text))) {
-          return;
-        }
-        final nextText = text.startsWith(existing.text)
-            ? text
-            : existing.text + text;
+        final nextText = _mergeStreamed(existing.text, clean);
+        if (nextText == null) return;
         _rows[existingIdx] = AssistantMsg(
           id: existing.id,
           text: nextText,
@@ -456,39 +547,47 @@ class Transcript {
     } else {
       final last = _rows.lastOrNull;
       if (last is AssistantMsg && last.startup == startup) {
+        final nextText = _mergeStreamed(last.text, clean, allowSnapshot: false);
+        if (nextText == null) return;
         _rows[_rows.length - 1] = AssistantMsg(
           id: last.id,
-          text: last.text + text,
+          text: nextText,
           startup: startup,
         );
         return;
       }
     }
-    if (text.isEmpty) return;
+    if (clean.trim().isEmpty) return;
+    // A full answer re-sent under a new id is still the same answer.
+    final previous = _rows.lastOrNull;
+    if (previous is AssistantMsg &&
+        previous.startup == startup &&
+        previous.text == clean &&
+        clean.length >= 24) {
+      return;
+    }
     _rows.add(
       AssistantMsg(
         id: messageId ?? _nextId('agent'),
-        text: text,
+        text: clean,
         startup: startup,
       ),
     );
   }
 
   void _thoughtChunk(String text, String? messageId) {
+    final clean = _cleanText(text, trim: false);
+    if (clean.isEmpty) return;
+    // Same block growing: merge at its own row.
     if (messageId != null) {
       final existingIdx = _rows.lastIndexWhere(
         (r) => r is ThinkingMsg && r.id == messageId,
       );
       if (existingIdx >= 0) {
-        if (text.isEmpty) return;
         final existing = _rows[existingIdx] as ThinkingMsg;
-        if (text == existing.text ||
-            (text.length >= 24 && existing.text.endsWith(text))) {
-          return;
-        }
-        final nextText = text.startsWith(existing.text)
-            ? text
-            : existing.text + text;
+        final nextText = _mergeStreamed(existing.text, clean);
+        if (nextText == null) return;
+        _lastThoughtMessageId = messageId;
         _rows[existingIdx] = ThinkingMsg(
           id: existing.id,
           text: nextText,
@@ -496,31 +595,130 @@ class Transcript {
         );
         return;
       }
-    } else {
-      final last = _rows.lastOrNull;
-      if (last is ThinkingMsg) {
-        _rows[_rows.length - 1] = ThinkingMsg(
-          id: last.id,
-          text: last.text + text,
-          complete: false,
-        );
-        return;
-      }
     }
-    if (text.isEmpty) return;
-    _rows.add(
+    // One thinking disclosure per turn: a later step's reasoning joins the
+    // turn's first thought instead of becoming a second row after the reply.
+    final turnIdx = _indexInTurn((row) => row is ThinkingMsg);
+    if (turnIdx >= 0) {
+      final existing = _rows[turnIdx] as ThinkingMsg;
+      final sameStream =
+          messageId == null ||
+          existing.id == messageId ||
+          _lastThoughtMessageId == messageId;
+      if (!sameStream && clean.trim().isEmpty) return;
+      final nextText = sameStream
+          ? _mergeStreamed(
+              existing.text,
+              clean,
+              allowSnapshot: messageId != null,
+            )
+          : _joinThought(existing.text, clean);
+      if (nextText == null) return;
+      if (messageId != null) _lastThoughtMessageId = messageId;
+      _rows[turnIdx] = ThinkingMsg(
+        id: existing.id,
+        text: nextText,
+        complete: existing.complete,
+      );
+      return;
+    }
+    if (clean.trim().isEmpty) return;
+    _lastThoughtMessageId = messageId;
+    // Thinking always sits above the turn's reply, even when the record
+    // delivers it after the text (the bug where it showed after the chat).
+    _rows.insert(
+      _thoughtInsertIndex(),
       ThinkingMsg(
         id: messageId ?? _nextId('thought'),
-        text: text,
+        text: clean,
         complete: false,
       ),
     );
   }
 
+  /// Index just before the turn's first assistant message, else the end.
+  int _thoughtInsertIndex() {
+    var start = -1;
+    for (var i = _rows.length - 1; i >= 0; i--) {
+      if (_rows[i] is UserMsg) {
+        start = i;
+        break;
+      }
+    }
+    if (start < 0) {
+      // A page loaded without its user message still knows its reply.
+      final firstReply = _rows.indexWhere((row) => row is AssistantMsg);
+      return firstReply >= 0 ? firstReply : _rows.length;
+    }
+    for (var i = start + 1; i < _rows.length; i++) {
+      if (_rows[i] is AssistantMsg) return i;
+    }
+    return _rows.length;
+  }
+
+  /// Joins another reasoning block into the turn's thought; null when it is
+  /// the same text again.
+  static String? _joinThought(String shown, String incoming) {
+    if (incoming == shown) return null;
+    if (shown.length >= 8 &&
+        incoming.startsWith(shown) &&
+        incoming.length > shown.length) {
+      return incoming;
+    }
+    if (incoming.length >= 16 && shown.endsWith(incoming)) return null;
+    final head = shown.trimRight();
+    final tail = incoming.trimLeft();
+    if (tail.isEmpty) return null;
+    return head.isEmpty ? tail : '$head\n\n$tail';
+  }
+
+  /// Moves and coalesces any thinking blocks within each turn so there is at
+  /// most one thinking disclosure per turn, sitting above its reply.
+  void _normalizeThoughts() {
+    var start = 0;
+    while (start < _rows.length) {
+      var end = start;
+      while (end < _rows.length && _rows[end] is! UserMsg) {
+        end++;
+      }
+      final thoughts = <ThinkingMsg>[];
+      for (var i = end - 1; i >= start; i--) {
+        final row = _rows[i];
+        if (row is ThinkingMsg) {
+          thoughts.insert(0, row);
+          _rows.removeAt(i);
+          end--;
+        }
+      }
+      if (thoughts.isNotEmpty) {
+        var mergedText = thoughts.first.text;
+        for (final extra in thoughts.skip(1)) {
+          mergedText = _joinThought(mergedText, extra.text) ?? mergedText;
+        }
+        final merged = ThinkingMsg(
+          id: thoughts.first.id,
+          text: mergedText,
+          complete: thoughts.every((t) => t.complete),
+        );
+        final firstReply = _rows.indexWhere(
+          (row) => row is AssistantMsg,
+          start,
+        );
+        final insertAt = (firstReply >= start && firstReply < end)
+            ? firstReply
+            : end;
+        _rows.insert(insertAt, merged);
+        end++;
+      }
+      start = end + 1;
+    }
+  }
+
   void _completeThinking() {
-    final last = _rows.lastOrNull;
-    if (last is ThinkingMsg && !last.complete) {
-      _rows[_rows.length - 1] = ThinkingMsg(id: last.id, text: last.text);
+    final idx = _indexInTurn((row) => row is ThinkingMsg && !row.complete);
+    if (idx >= 0) {
+      final row = _rows[idx] as ThinkingMsg;
+      _rows[idx] = ThinkingMsg(id: row.id, text: row.text);
     }
   }
 

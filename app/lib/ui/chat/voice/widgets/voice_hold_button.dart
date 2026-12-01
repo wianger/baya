@@ -79,6 +79,15 @@ class _VoiceHoldButtonState extends State<VoiceHoldButton> {
     unawaited(armed ? voice.cancel() : voice.stopAndTranscribe());
   }
 
+  void _cancel() {
+    _holding = false;
+    _arm(false);
+    final voice = widget.voice;
+    if (voice.state is VoiceRecording) {
+      unawaited(voice.cancel());
+    }
+  }
+
   void _tap() {
     _tooltipTimer?.cancel();
     _tooltip.currentState?.ensureTooltipVisible();
@@ -113,6 +122,7 @@ class _VoiceHoldButtonState extends State<VoiceHoldButton> {
                 )
               : null,
           onLongPressEnd: enabled ? (_) => _end() : null,
+          onLongPressCancel: enabled ? _cancel : null,
           child: SizedBox.square(
             dimension: 48,
             child: Center(

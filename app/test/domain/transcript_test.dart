@@ -79,6 +79,30 @@ void main() {
     expect(row.images, [image]);
   });
 
+  test('an image-only prompt leaves the queue on its path echo', () {
+    const image = MessageImage(data: 'AAAA', mime: 'image/jpeg');
+    const path = '/home/host/.baya/tmp/images/queued-photo.jpg';
+    const queue = [(id: 'photo', text: path)];
+    final transcript = Transcript()
+      ..addPending(
+        const UserMsg(
+          id: 'photo',
+          text: '',
+          status: UserMsgStatus.pending,
+          images: [image],
+        ),
+      )
+      ..setQueue(queue)
+      ..apply(u(chunk('user_message_chunk', path, 'actual-user-turn')))
+      ..setQueue(queue)
+      ..setQueue([]);
+
+    final message = transcript.messages.single as UserMsg;
+    expect(message.status, UserMsgStatus.confirmed);
+    expect(message.text, isEmpty);
+    expect(message.images, [image]);
+  });
+
   test('a prompt is shown once, however its sending and echo interleave', () {
     final t = Transcript()
       ..addPending(
@@ -261,4 +285,117 @@ void main() {
     expect(compaction.summary, 'Summary');
     expect(compaction.done, isTrue);
   });
+
+  test(
+    'harness notes, blank thoughts and repeated blocks do not reach the chat',
+    () {
+      final t = Transcript()
+        ..apply(
+          u(
+            chunk('agent_message_chunk', 'A reply long enough to repeat', 'a1'),
+          ),
+        )
+        ..apply(
+          u(
+            chunk('agent_message_chunk', 'A reply long enough to repeat', 'a1'),
+          ),
+        )
+        ..apply(
+          u(
+            chunk(
+              'agent_message_chunk',
+              'Hi\n<system-reminder><tools-used>Bash</tools-used></system-reminder>',
+              'a2',
+            ),
+          ),
+        )
+        ..apply(u(chunk('agent_thought_chunk', '   ')));
+      expect(t.messages.whereType<AssistantMsg>().map((m) => m.text).toList(), [
+        'A reply long enough to repeat',
+        'Hi',
+      ]);
+      expect(t.messages.whereType<ThinkingMsg>(), isEmpty);
+    },
+  );
+
+  test('thinking that arrives after the reply still sits above it', () {
+    final t = Transcript()
+      ..apply(u(chunk('user_message_chunk', 'Question', 'u1')))
+      ..apply(u(chunk('agent_message_chunk', 'Answer', 'a1')))
+      ..apply(u(chunk('agent_thought_chunk', 'First thought', 't1')))
+      ..apply(u(chunk('agent_thought_chunk', 'Second thought', 't2')));
+    final rows = t.messages;
+    expect(rows, hasLength(3));
+    expect(rows[0], isA<UserMsg>());
+    expect(
+      rows[1],
+      isA<ThinkingMsg>().having(
+        (m) => m.text,
+        'text',
+        'First thought\n\nSecond thought',
+      ),
+    );
+    expect((rows[2] as AssistantMsg).text, 'Answer');
+  });
+
+  test('streamed newlines, indentation, and punctuation survive untouched', () {
+    final t = Transcript()
+      ..apply(u(chunk('agent_message_chunk', 'Hello\n')))
+      ..apply(u(chunk('agent_message_chunk', '\t')))
+      ..apply(u(chunk('agent_message_chunk', 'world')))
+      ..apply(u(chunk('agent_message_chunk', '\n\n')))
+      ..apply(u(chunk('agent_message_chunk', '`')))
+      ..apply(u(chunk('agent_message_chunk', '``')));
+    expect((t.messages.single as AssistantMsg).text, 'Hello\n\tworld\n\n```');
+  });
+
+  test(
+    'multi-step streamed thinking joins steps cleanly without mangling deltas',
+    () {
+      final t = Transcript()
+        ..apply(u(chunk('user_message_chunk', 'Question', 'u1')))
+        ..apply(u(chunk('agent_thought_chunk', 'Step 1', 't1')))
+        ..apply(u(chunk('agent_thought_chunk', 'Step 2: ', 't2')))
+        ..apply(u(chunk('agent_thought_chunk', 'o', 't2')))
+        ..apply(u(chunk('agent_thought_chunk', 'ok', 't2')))
+        ..apply(u(chunk('agent_message_chunk', 'Done', 'a1')));
+      final thought = t.messages.whereType<ThinkingMsg>().single;
+      expect(thought.text, 'Step 1\n\nStep 2: ook');
+      expect(thought.complete, isTrue);
+    },
+  );
+
+  test('an unconfirmed prompt is cleared when the host replay echoes it', () {
+    final t = Transcript()
+      ..addPending(
+        const UserMsg(
+          id: 'p1',
+          text: 'run migration',
+          status: UserMsgStatus.unconfirmed,
+        ),
+      )
+      ..apply(u(chunk('user_message_chunk', 'run migration', 'record-id-1')));
+    final users = t.messages.whereType<UserMsg>().toList();
+    expect(users, hasLength(1));
+    expect(users.single.status, UserMsgStatus.confirmed);
+  });
+
+  test(
+    'settle coalesces and completes thoughts positioned before the reply',
+    () {
+      final t = Transcript()
+        ..apply(u(chunk('user_message_chunk', 'Question', 'u1')))
+        ..apply(u(chunk('agent_message_chunk', 'Answer', 'a1')))
+        ..apply(u(chunk('agent_thought_chunk', 'Late thought', 't1')));
+      // Next non-thought event completes the late thought even though it was
+      // inserted above the AssistantMsg (not at _rows.last).
+      t.apply(u(chunk('agent_message_chunk', ' more', 'a1')));
+      final thought = t.messages.whereType<ThinkingMsg>().single;
+      expect(thought.complete, isTrue);
+      expect(t.messages[1], isA<ThinkingMsg>());
+      expect(t.messages[2], isA<AssistantMsg>());
+      t.settle();
+      expect(t.messages.whereType<ThinkingMsg>(), hasLength(1));
+    },
+  );
 }

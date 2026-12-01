@@ -49,6 +49,7 @@ class _AgentWorkingIndicatorState extends State<AgentWorkingIndicator>
     return Semantics(
       label: context.l10n.agentIsWorking,
       container: true,
+      liveRegion: true,
       child: ExcludeSemantics(
         child: Align(
           alignment: Alignment.centerLeft,

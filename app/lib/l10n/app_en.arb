@@ -360,7 +360,7 @@
   "useTailscale": "Use Tailscale",
   "pasteCode": "Paste code",
   "tailnetNotYourAccount": "That computer is signed in to a different Tailscale account.",
-  "tailnetNotReady": "Baya on that computer is not ready yet. Try again in a moment.",
+  "tailnetNotReady": "Baya on that computer is not ready. Run `baya pair` there, then try again.",
   "tailnetUnreachable": "Can't reach {name}. Check that Tailscale is on here and that Baya is running on that computer.",
   "@tailnetUnreachable": {
     "placeholders": {
@@ -391,6 +391,7 @@
   "queued": "queued…",
   "sendFailed": "Not sent",
   "@sendFailed": {"description": "Under a message that never reached the computer."},
+  "sendUnconfirmed": "Delivery unconfirmed",
   "retrySend": "Send again",
   "@retrySend": {"description": "Tooltip of the button beside a failed message."},
   "compacting": "Compacting the context…",
@@ -1093,6 +1094,15 @@
   "quotaResets": "Resets {time}",
   "@quotaResets": {
     "placeholders": {"time": {"type": "String"}}
+  },
+  "quotaBalance": "Balance",
+  "@quotaBalance": {"description": "A wallet balance shown among an agent's usage limits."},
+  "quotaBalanceAvailable": "available",
+  "quotaBalanceUnavailable": "unavailable",
+  "quotaBalanceDetail": "{currency} · granted {granted} · topped up {toppedUp}",
+  "@quotaBalanceDetail": {
+    "description": "A DeepSeek wallet's granted and topped-up amounts.",
+    "placeholders": {"currency": {"type": "String"}, "granted": {"type": "String"}, "toppedUp": {"type": "String"}}
   },
   "tokenAndCostTitle": "Tokens & estimated cost",
   "highContextSessions": "{count} ≥80% context",

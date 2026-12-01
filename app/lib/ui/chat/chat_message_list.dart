@@ -257,6 +257,7 @@ class ChatMessageList extends StatefulWidget {
 
   /// Sends a message that failed again; null while offline.
   final ValueChanged<UserMsg>? onRetry;
+  final bool Function(UserMsg)? canRetry;
 
   /// True when the host holds older pages of history before [messages].
   final bool hasOlder;
@@ -276,6 +277,7 @@ class ChatMessageList extends StatefulWidget {
     this.onAsk,
     this.onSendNow,
     this.onRetry,
+    this.canRetry,
     this.hasOlder = false,
     this.loadingOlder = false,
     this.onLoadOlder,
@@ -427,6 +429,25 @@ class _ChatMessageListState extends State<ChatMessageList> {
       _wasLive = true;
       _shown.addAll(_items.map(_rowKey));
     }
+  }
+
+  Widget _userBubble(UserMsg message) {
+    final canRetry =
+        widget.onRetry != null && (widget.canRetry?.call(message) ?? true);
+    return _once(
+      message,
+      (widget.onEdit != null ? 1 : 0) |
+          (widget.working ? 2 : 0) |
+          (canRetry ? 4 : 0),
+      () => UserBubble(
+        message,
+        onEdit: widget.onEdit == null
+            ? null
+            : () => widget.onEdit?.call(message),
+        onSendNow: widget.working ? widget.onSendNow : null,
+        onRetry: canRetry ? () => widget.onRetry?.call(message) : null,
+      ),
+    );
   }
 
   Widget _once(ChatMessage message, int flags, Widget Function() build) {
@@ -609,22 +630,7 @@ class _ChatMessageListState extends State<ChatMessageList> {
                   KeyedSubtree(
                     key: ValueKey(msg.id),
                     child: switch (msg) {
-                      UserMsg() => _once(
-                        msg,
-                        (widget.onEdit != null ? 1 : 0) |
-                            (widget.working ? 2 : 0) |
-                            (widget.onRetry != null ? 4 : 0),
-                        () => UserBubble(
-                          msg,
-                          onEdit: widget.onEdit == null
-                              ? null
-                              : () => widget.onEdit?.call(msg),
-                          onSendNow: widget.working ? widget.onSendNow : null,
-                          onRetry: widget.onRetry == null
-                              ? null
-                              : () => widget.onRetry?.call(msg),
-                        ),
-                      ),
+                      UserMsg() => _userBubble(msg),
                       AssistantMsg() => _once(
                         msg,
                         (copyOwners.contains(msg) ? 1 : 0) |

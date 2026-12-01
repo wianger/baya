@@ -6,6 +6,7 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/session_controller.dart';
+import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/pairing/storage.dart';
@@ -98,12 +99,18 @@ class Hosts extends ChangeNotifier {
     final peers = await _storage.listPeers();
     if (_disposed) return;
     final wanted = {for (final p in peers) toStandardB64(p.remoteEpk): p};
+    if (!_loaded) {
+      unawaited(
+        TranscriptCache.retainHosts(peers.map((peer) => peer.remoteEpk).toSet())
+            .catchError((Object _) {}),
+      );
+    }
     var changed = !_loaded;
     for (final key in _connections.keys.toList()) {
       if (wanted.containsKey(key)) continue;
       final gone = _connections.remove(key)!;
-      SessionController.clearCacheForHost(gone.key);
       gone.removeListener(notifyListeners);
+      gone.revoke();
       gone.dispose();
       changed = true;
     }
@@ -118,6 +125,7 @@ class Hosts extends ChangeNotifier {
         connect: _connect,
         identity: _identity,
         cache: _storage,
+        onRevoked: () => SessionController.clearCacheForHost(peer.remoteEpk),
       )..addListener(notifyListeners);
       _connections[key] = connection;
       unawaited(connection.start());

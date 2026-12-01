@@ -20,6 +20,7 @@ Future<(FakeHost, HostConnection)> online(FakeHost host) async {
 }
 
 void main() {
+  setUp(SessionController.forgetKept);
   test('opening replays the history and applies the setup', () async {
     final host = FakeHost(sessions: [testSession()])
       ..history['s1'] = [
@@ -245,37 +246,80 @@ void main() {
   });
 
   test(
-    'a send lost with the connection stays, failed, and goes again',
+    'an uncertain send retries with its original ID and attachments',
     () async {
       final (host, conn) = await online(FakeHost(sessions: [testSession()]));
-      var sent = 0;
-      host.handlers['session/prompt'] = (_) async {
-        sent++;
+      host.setup = {
+        '_meta': {
+          'baya': {'promptEpoch': 'live-pane'},
+        },
+      };
+      final requests = <Json>[];
+      host.handlers['session/prompt'] = (params) async {
+        requests.add(params);
         host.socket!.drop();
         return const <String, dynamic>{};
       };
       final session = SessionController(conn, 's1');
       await settle();
+      session.attachFile('/repo/first.png', 'first.png');
       await session.prompt('Hi');
       final failed = session.messages.whereType<UserMsg>().single;
       expect(failed.text, 'Hi');
-      expect(failed.status, UserMsgStatus.failed);
+      expect(failed.status, UserMsgStatus.unconfirmed);
 
-      host.handlers['session/prompt'] = (_) async {
-        sent++;
+      host.handlers['session/prompt'] = (params) async {
+        requests.add(params);
         return {'stopReason': 'end_turn'};
       };
       conn.reconnectNow();
       await settle();
+      session.attachFile('/repo/draft.png', 'draft.png');
       await session.sendAgain(failed);
-      expect(sent, 2);
+      expect(requests, hasLength(2));
+      expect(requests.last, requests.first);
+      expect(bayaMeta(requests.last)['messageId'], failed.id);
+      expect(session.attachedFiles.single.name, 'draft.png');
       final again = session.messages.whereType<UserMsg>().toList();
       expect(again, hasLength(1));
-      expect(again.single.status, isNot(UserMsgStatus.failed));
+      expect(again.single.status, UserMsgStatus.confirmed);
       session.dispose();
       conn.dispose();
     },
   );
+
+  for (final replacementEpoch in ['new-pane', null]) {
+    test('an uncertain send cannot retry on $replacementEpoch', () async {
+      final (host, conn) = await online(FakeHost(sessions: [testSession()]));
+      host.setup = {
+        '_meta': {
+          'baya': {'promptEpoch': 'old-pane'},
+        },
+      };
+      var calls = 0;
+      host.handlers['session/prompt'] = (_) async {
+        calls++;
+        host.socket!.drop();
+        return {};
+      };
+      final session = SessionController(conn, 's1');
+      await settle();
+      await session.prompt('Hi');
+      final message = session.messages.whereType<UserMsg>().single;
+      host.setup = {
+        '_meta': {
+          'baya': {'promptEpoch': ?replacementEpoch},
+        },
+      };
+      conn.reconnectNow();
+      await settle();
+      expect(session.canSendAgain(message), isFalse);
+      await session.sendAgain(message);
+      expect(calls, 1);
+      session.dispose();
+      conn.dispose();
+    });
+  }
 
   test('cancel is a notification for this session', () async {
     final (host, conn) = await online(FakeHost(sessions: [testSession()]));

@@ -43,11 +43,13 @@ class HomeList extends HomeState {
 
   /// Standard-base64 key → sessions on that computer.
   final Map<String, List<SessionSummary>> sessionsByPeer;
+  final Map<String, List<String>> workspacesByPeer;
 
   const HomeList({
     required this.peers,
     this.onlineByEpk = const {},
     this.sessionsByPeer = const {},
+    this.workspacesByPeer = const {},
   });
 
   /// One row per (computer, session): computers by label, sessions newest
@@ -69,12 +71,10 @@ class HomeList extends HomeState {
       other is HomeList &&
       listEquals(other.peers, peers) &&
       mapEquals(other.onlineByEpk, onlineByEpk) &&
-      _sameSessions(other.sessionsByPeer, sessionsByPeer);
+      _sameLists(other.sessionsByPeer, sessionsByPeer) &&
+      _sameLists(other.workspacesByPeer, workspacesByPeer);
 
-  static bool _sameSessions(
-    Map<String, List<SessionSummary>> a,
-    Map<String, List<SessionSummary>> b,
-  ) {
+  static bool _sameLists<T>(Map<String, List<T>> a, Map<String, List<T>> b) {
     if (a.length != b.length) return false;
     for (final entry in a.entries) {
       if (!listEquals(entry.value, b[entry.key])) return false;
@@ -90,6 +90,11 @@ class HomeList extends HomeState {
     ),
     Object.hashAllUnordered(
       sessionsByPeer.entries.map(
+        (e) => Object.hash(e.key, Object.hashAll(e.value)),
+      ),
+    ),
+    Object.hashAllUnordered(
+      workspacesByPeer.entries.map(
         (e) => Object.hash(e.key, Object.hashAll(e.value)),
       ),
     ),

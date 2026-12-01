@@ -165,8 +165,7 @@ class HomeViewModel extends ViewModel<HomeState> {
   Map<String, String> workspacesForDevice(String deviceEpk) {
     final device = toStandardB64(deviceEpk);
     final result = <String, String>{};
-    // As herdr-app's spaces: a workspace is there while it has sessions;
-    // one just made stays while it is the one shown.
+    // A phone-created empty workspace stays while it is the one shown.
     final shown = _prefs.workspaceForDevice(device);
     if (shown != null && _prefs.isCustomWorkspace(shown)) result[shown] = '';
     for (final item in allItems.where(
@@ -174,6 +173,13 @@ class HomeViewModel extends ViewModel<HomeState> {
     )) {
       final key = workspaceKeyFor(item);
       result.putIfAbsent(key, () => item.session.cwd);
+    }
+    final desktop = switch (state) {
+      HomeList(:final workspacesByPeer) => workspacesByPeer[device],
+      _ => null,
+    };
+    for (final name in desktop ?? const <String>[]) {
+      result.putIfAbsent(_prefs.workspaceForName(device, name), () => '');
     }
     for (final key in result.keys.toList()) {
       final items = _itemsInWorkspace(key);
@@ -303,6 +309,9 @@ class HomeViewModel extends ViewModel<HomeState> {
         },
         sessionsByPeer: {
           for (final host in hosts) toStandardB64(host.key): host.sessions,
+        },
+        workspacesByPeer: {
+          for (final host in hosts) toStandardB64(host.key): host.workspaces,
         },
       ),
     );

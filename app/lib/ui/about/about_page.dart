@@ -95,7 +95,7 @@ class AboutPage extends StatelessWidget {
     return BayaTintedPage(
       child: Scaffold(
         backgroundColor: BayaTintedPage.ground(context),
-        appBar: BayaHeader(title: context.l10n.about),
+        appBar: BayaHeader(title: context.l10n.about).asAppBar(context),
         body: BayaBackdrop(
           translucent: true,
           child: SafeArea(

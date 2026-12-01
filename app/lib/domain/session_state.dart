@@ -16,6 +16,9 @@ enum UserMsgStatus {
 
   /// It never reached the computer: the person may send it again.
   failed,
+
+  /// The connection closed before this phone could confirm delivery.
+  unconfirmed,
 }
 
 /// An image attached to a user message, base64 without a data-URI prefix.

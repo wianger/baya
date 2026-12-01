@@ -90,34 +90,44 @@ class ChatPage extends StatelessWidget {
                 children: [
                   // Its agent asks through its hook: answered as it asks.
                   if (session.online && session.summary?.question != null)
-                    AgentQuestionCard(
-                      key: ValueKey(
-                        'agent-question-${session.summary!.question!.id}',
-                      ),
-                      host: session.host,
-                      question: session.summary!.question!,
-                      agentName: session.summary?.agentName ?? '',
-                      onOpenTerminal: () => openSessionTerminal(
-                        context,
+                    // An approval card appearing is news even when the
+                    // phone is in the user's hand, not only when it buzzes.
+                    Semantics(
+                      liveRegion: true,
+                      container: true,
+                      child: AgentQuestionCard(
+                        key: ValueKey(
+                          'agent-question-${session.summary!.question!.id}',
+                        ),
                         host: session.host,
-                        sessionId: session.sessionId,
-                        title: session.title,
+                        question: session.summary!.question!,
+                        agentName: session.summary?.agentName ?? '',
+                        onOpenTerminal: () => openSessionTerminal(
+                          context,
+                          host: session.host,
+                          sessionId: session.sessionId,
+                          title: session.title,
+                        ),
                       ),
                     )
                   // Its agent waits in its herdr pane for an answer.
                   else if (session.online &&
                       session.summary?.waitingForAnswer == true)
-                    PaneQuestionCard(
-                      key: ValueKey('pane-question-${session.sessionId}'),
-                      host: session.host,
-                      sessionId: session.sessionId,
-                      blockedKind: session.summary?.blockedKind,
-                      blockedMessage: session.summary?.blockedMessage,
-                      onOpenTerminal: () => openSessionTerminal(
-                        context,
+                    Semantics(
+                      liveRegion: true,
+                      container: true,
+                      child: PaneQuestionCard(
+                        key: ValueKey('pane-question-${session.sessionId}'),
                         host: session.host,
                         sessionId: session.sessionId,
-                        title: session.title,
+                        blockedKind: session.summary?.blockedKind,
+                        blockedMessage: session.summary?.blockedMessage,
+                        onOpenTerminal: () => openSessionTerminal(
+                          context,
+                          host: session.host,
+                          sessionId: session.sessionId,
+                          title: session.title,
+                        ),
                       ),
                     ),
                   if (session.attachedFiles.isNotEmpty)
@@ -398,9 +408,8 @@ class ChatPage extends StatelessWidget {
       onAsk: session.askAbout,
       // The agent's TUI takes Esc as "stop", and sends what was queued.
       onSendNow: session.cancel,
-      onRetry: session.online
-          ? (msg) => unawaited(session.sendAgain(msg))
-          : null,
+      onRetry: (msg) => unawaited(session.sendAgain(msg)),
+      canRetry: session.canSendAgain,
       hasOlder: session.hasOlderHistory,
       loadingOlder: session.loadingOlderHistory,
       onLoadOlder: () => unawaited(session.loadOlderHistory()),

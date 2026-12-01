@@ -95,7 +95,7 @@ class _NewSessionPageState extends State<NewSessionPage> {
               onPressed: ready?.opening == true ? null : vm.load,
             ),
           ],
-        ),
+        ).asAppBar(context),
         body: BayaBackdrop(
           child: SafeArea(
             child: Center(

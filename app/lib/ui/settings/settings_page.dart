@@ -60,7 +60,7 @@ class SettingsPage extends StatelessWidget {
                   context.canPop() ? context.pop() : context.go('/home'),
             ),
           ],
-        ),
+        ).asAppBar(context),
         body: BayaBackdrop(
           translucent: true,
           child: SafeArea(
@@ -180,7 +180,7 @@ class _SettingsDetailScaffold extends StatelessWidget {
     return BayaTintedPage(
       child: Scaffold(
         backgroundColor: BayaTintedPage.ground(context),
-        appBar: BayaHeader(title: title),
+        appBar: BayaHeader(title: title).asAppBar(context),
         body: BayaBackdrop(
           translucent: true,
           child: SafeArea(

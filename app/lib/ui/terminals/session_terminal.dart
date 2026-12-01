@@ -86,7 +86,7 @@ class _Opening extends StatelessWidget {
     final colors = context.colors;
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: const BayaHeader(),
+      appBar: const BayaHeader().asAppBar(context),
       body: Center(
         child: Padding(
           padding: const EdgeInsets.all(32),

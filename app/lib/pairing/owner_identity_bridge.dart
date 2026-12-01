@@ -119,8 +119,8 @@ class OwnerIdentityBridge extends ChangeNotifier {
       if (_store case final BackedUpOwnerIdentityStore backedUp) {
         await backedUp.adoptFromBackup(incoming);
       }
-      SessionController.clearAllCache();
       await _pairing.wipeAll();
+      await SessionController.clearAllCache();
       await onReset();
     }, onError: (Object e) {});
   }

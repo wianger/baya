@@ -332,7 +332,11 @@ class Preferences extends ChangeNotifier {
         ? workspaceForSession(device, session.sessionId)
         : null;
     if (filed != null) return filed;
-    final label = pane ?? folderName(session.cwd);
+    return workspaceForName(device, pane ?? folderName(session.cwd));
+  }
+
+  String workspaceForName(String epk, String label) {
+    final device = toStandardB64(epk);
     for (final key in customWorkspaceKeysForDevice(device)) {
       if (_workspaceNames[key] == label) return key;
     }

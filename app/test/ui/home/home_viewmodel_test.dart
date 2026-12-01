@@ -15,6 +15,36 @@ Future<Preferences> _prefs() async {
 
 void main() {
   group('HomeViewModel', () {
+    test('lists and updates empty desktop workspaces', () async {
+      final peer = testPeer();
+      final host = FakeHost()
+        ..handlers['session/list'] = (_) => {
+          'sessions': <Object>[],
+          '_meta': {
+            'baya': {
+              'workspaces': ['inkflow'],
+            },
+          },
+        };
+      final storage = MemoryStorage([peer]);
+      final hosts = testHosts(storage, host);
+      final vm = HomeViewModel(hosts, storage, await _prefs());
+      await hosts.start();
+      await settle();
+      expect(vm.workspaceGroups.single.label, 'inkflow');
+      expect(vm.workspaceItems, isEmpty);
+
+      var notified = false;
+      vm.addListener(() => notified = true);
+      host.push('_baya/workspaces_changed', {
+        'workspaces': ['renamed'],
+      });
+      await settle();
+      expect(notified, isTrue);
+      expect(vm.workspaceGroups.single.label, 'renamed');
+      vm.dispose();
+      hosts.dispose();
+    });
     test('no paired computer → HomeNoPeer', () async {
       final storage = MemoryStorage();
       final hosts = testHosts(storage, FakeHost());

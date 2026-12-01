@@ -371,19 +371,28 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
         child: InkWell(
           key: id,
           onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
-            child: icon != null
-                ? Icon(icon, size: 17, color: fg)
-                : Text(
-                    label,
-                    style: context.typo.monoSmall.copyWith(
-                      fontSize: BayaType.footnote,
-                      fontWeight: FontWeight.w500,
-                      color: fg,
-                      height: 1,
-                    ),
-                  ),
+          child: SizedBox(
+            height: 44,
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: icon != null
+                    ? Icon(icon, size: 17, color: fg)
+                    : FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          style: context.typo.monoSmall.copyWith(
+                            fontSize: BayaType.footnote,
+                            fontWeight: FontWeight.w500,
+                            color: fg,
+                            height: 1,
+                          ),
+                        ),
+                      ),
+              ),
+            ),
           ),
         ),
       ),
@@ -391,10 +400,9 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
   }
 
   Widget _pageRow(List<Widget> children) => Padding(
-    padding: const EdgeInsets.fromLTRB(10, 0, 10, 5),
+    padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
     child: Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: children,
+      children: [for (final child in children) Expanded(child: child)],
     ),
   );
 
@@ -412,7 +420,7 @@ class _TerminalFloatingDockState extends State<_TerminalFloatingDock> {
           // Left Pill: 3-page swipeable key bar + 3-dot page indicator.
           Expanded(
             child: Container(
-              height: 50,
+              height: 54,
               decoration: _pillDecoration(context),
               clipBehavior: Clip.antiAlias,
               child: Stack(

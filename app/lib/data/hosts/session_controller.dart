@@ -22,7 +22,9 @@ class SessionController extends ChangeNotifier {
     host.retainSession(sessionId);
     _updates = host.updates.listen(_onUpdate);
     _terminals = host.terminals.listen((event) {
-      if (event.sessionId != sessionId) return;
+      if (event.sessionId != sessionId || host.status == HostStatus.unpaired) {
+        return;
+      }
       if (_held case final held?) return held.add(event);
       if (_duplicate(event.seq)) return;
       _seen(event.seq);
@@ -58,6 +60,7 @@ class SessionController extends ChangeNotifier {
   /// Where this phone is in the session's live notifications, so coming
   /// back (screen on, new network) fetches only what it missed.
   String? _epoch;
+  String? _promptEpoch;
   int _seq = 0;
   int _earliestIndex = 0;
   bool _hasOlderHistory = false;
@@ -206,15 +209,21 @@ class SessionController extends ChangeNotifier {
   }
 
   /// Clears every cached transcript (e.g. after owner identity rotation).
-  static void clearAllCache() {
+  static Future<void> clearAllCache() {
     _kept.clear();
-    unawaited(TranscriptCache.clearAll());
+    return TranscriptCache.clearAll();
   }
 
   Future<void> _hydrateDiskCache() async {
-    if (_loaded || _disposed) return;
+    if (_loaded || _disposed || host.status == HostStatus.unpaired) return;
     final cached = await TranscriptCache.load(host.key, sessionId);
-    if (cached == null || _loaded || _disposed || !_transcript.isEmpty) return;
+    if (cached == null ||
+        _loaded ||
+        _disposed ||
+        host.status == HostStatus.unpaired ||
+        !_transcript.isEmpty) {
+      return;
+    }
     for (final raw in cached.updates) {
       _transcript.apply(SessionUpdate.fromJson(raw));
     }
@@ -245,7 +254,7 @@ class SessionController extends ChangeNotifier {
         'beforeIndex': _earliestIndex,
         'limit': limit,
       });
-      if (_disposed) return;
+      if (_disposed || host.status == HostStatus.unpaired) return;
       final rawList = result['updates'];
       final olderRaw = <Json>[
         if (rawList is List)
@@ -269,7 +278,7 @@ class SessionController extends ChangeNotifier {
 
   void _restore() {
     final kept = _kept.remove('${host.key}/$sessionId');
-    if (kept == null) {
+    if (kept == null || host.status == HostStatus.unpaired) {
       _transcript = Transcript();
       return;
     }
@@ -286,17 +295,20 @@ class SessionController extends ChangeNotifier {
     _modes = kept.modes;
     _commands = kept.commands;
     _usage = kept.usage;
+    _failedPrompts = kept.failedPrompts;
     _loaded = true;
   }
 
   void _keepForLater() {
-    final epoch = _epoch;
-    if (!_loaded || epoch == null || _error != null) return;
+    if (host.status == HostStatus.unpaired || !_loaded || _error != null) {
+      return;
+    }
+    if (_epoch == null && _failedPrompts.isEmpty && !_localWorking) return;
     final key = '${host.key}/$sessionId';
     _kept.remove(key);
     _kept[key] = _Kept(
       transcript: _transcript,
-      epoch: epoch,
+      epoch: _epoch,
       seq: _seq,
       earliestIndex: _earliestIndex,
       hasOlderHistory: _hasOlderHistory,
@@ -306,6 +318,7 @@ class SessionController extends ChangeNotifier {
       modes: _modes,
       commands: _commands,
       usage: _usage,
+      failedPrompts: _failedPrompts,
     );
     while (_kept.length > _keep) {
       _kept.remove(_kept.keys.first);
@@ -331,49 +344,66 @@ class SessionController extends ChangeNotifier {
     String text, {
     List<MessageImage> images = const [],
     List<ResourceLinkContent> files = const [],
-  }) async {
-    final id = uuid7();
+  }) {
     if (files.isEmpty && _files.isNotEmpty) {
       files = _files;
       _files = const [];
     }
-    _transcript.addPending(
-      UserMsg(
-        id: id,
-        text: text,
-        status: UserMsgStatus.pending,
-        images: images,
-      ),
+    return _sendPrompt(
+      UserMsg(id: uuid7(), text: text, images: List.unmodifiable(images)),
+      List.unmodifiable(files),
+      _promptEpoch,
     );
+  }
+
+  Future<void> _sendPrompt(
+    UserMsg message,
+    List<ResourceLinkContent> files,
+    String? promptEpoch,
+  ) async {
+    if (host.status == HostStatus.unpaired) return;
+    final id = message.id;
+    final attempted = host.isOnline;
+    _transcript.addPending(message.copyWith(status: UserMsgStatus.pending));
     _inFlightPrompts++;
     _changed();
     try {
       final result = await host.call('session/prompt', {
         'sessionId': sessionId,
         'prompt': [
-          if (text.isNotEmpty) TextContent(text).toJson(),
-          for (final image in images)
+          if (message.text.isNotEmpty) TextContent(message.text).toJson(),
+          for (final image in message.images)
             ImageContent(data: image.data, mimeType: image.mime).toJson(),
           for (final file in files) file.toJson(),
         ],
         '_meta': {
-          'baya': {'messageId': id},
+          'baya': {'messageId': id, 'promptEpoch': ?promptEpoch},
         },
       }, Duration.zero);
+      if (host.status == HostStatus.unpaired) return;
       // Taken: shown as sent even when its echo reads differently.
       _transcript.confirmPending(id);
       if (result['stopReason'] == 'refusal') {
         _transcript.apply(const NoticeUpdate('warning', 'The agent refused.'));
       }
     } catch (error) {
-      if (error is RpcError && error.code != RpcError.invalidParams) {
+      if (host.status == HostStatus.unpaired) return;
+      final epochChanged =
+          error is RpcError && error.reason == 'prompt_epoch_changed';
+      if (error is RpcError &&
+          error.code != RpcError.invalidParams &&
+          !epochChanged) {
         // Its turn failed on the computer, which left a notice there.
         _transcript.dropPending(id);
       } else {
-        // It never got going: kept, marked failed, to send again.
-        _transcript.failPending(id);
-        _unsent[id] = files;
-        if (error is RpcError) {
+        final unconfirmed = attempted && (error is! RpcError || epochChanged);
+        if (_transcript.failPending(id, unconfirmed: unconfirmed)) {
+          _failedPrompts[id] = (
+            files: files,
+            epoch: epochChanged ? null : promptEpoch,
+          );
+        }
+        if (error is RpcError && !epochChanged) {
           _transcript.apply(NoticeUpdate('error', _describe(error)));
         }
       }
@@ -384,15 +414,28 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  /// The files sent with each prompt that failed, for sending it again.
-  final _unsent = <String, List<ResourceLinkContent>>{};
+  var _failedPrompts = <String, _FailedPrompt>{};
+
+  bool canSendAgain(UserMsg message) {
+    if (!host.isOnline || _loading) return false;
+    final failed = _failedPrompts[message.id];
+    if (failed == null) return false;
+    return message.status == UserMsgStatus.failed ||
+        (message.status == UserMsgStatus.unconfirmed &&
+            failed.epoch != null &&
+            failed.epoch == _promptEpoch);
+  }
 
   /// Sends failed prompt [message] again, as it was.
   Future<void> sendAgain(UserMsg message) {
+    if (!canSendAgain(message)) return Future.value();
+    final failed = _failedPrompts.remove(message.id)!;
     _transcript.dropPending(message.id);
-    final files = _unsent.remove(message.id) ?? const [];
-    _changed();
-    return prompt(message.text, images: message.images, files: files);
+    return _sendPrompt(
+      message,
+      failed.files,
+      message.status == UserMsgStatus.unconfirmed ? failed.epoch : _promptEpoch,
+    );
   }
 
   void cancel() {
@@ -561,7 +604,11 @@ class SessionController extends ChangeNotifier {
             'baya': {'resume': resume},
           },
       }, const Duration(minutes: 3));
+      if (host.status == HostStatus.unpaired) return;
       final meta = bayaMeta(result);
+      _promptEpoch = meta['promptEpoch'] is String
+          ? meta['promptEpoch'] as String
+          : null;
       replaced = resume == null || meta['resumed'] != true;
       final cursor = meta['cursor'];
       if (cursor is Map && cursor['epoch'] is String && cursor['seq'] is int) {
@@ -624,7 +671,9 @@ class SessionController extends ChangeNotifier {
   }
 
   void _onUpdate(SessionEvent event) {
-    if (event.sessionId != sessionId) return;
+    if (event.sessionId != sessionId || host.status == HostStatus.unpaired) {
+      return;
+    }
     if (_held case final held?) return held.add(event);
     if (_duplicate(event.seq)) return;
     _apply(event);
@@ -658,6 +707,14 @@ class SessionController extends ChangeNotifier {
   }
 
   void _onHostChanged() {
+    if (host.status == HostStatus.unpaired) {
+      clearCacheForHost(host.key);
+      _transcript.clear(keepPending: false);
+      _rawUpdates.clear();
+      _held?.clear();
+      _failedPrompts.clear();
+      _files = const [];
+    }
     // Offline, nothing is known to have finished: a catch-up may continue it.
     if (host.isOnline && summary?.working == false && !_localWorking) {
       _transcript.settle();
@@ -696,7 +753,10 @@ class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _keepForLater();
-    if (_loaded && _error == null && _rawUpdates.isNotEmpty) {
+    if (host.status != HostStatus.unpaired &&
+        _loaded &&
+        _error == null &&
+        _rawUpdates.isNotEmpty) {
       unawaited(
         TranscriptCache.save(
           host.key,
@@ -724,6 +784,8 @@ class SessionController extends ChangeNotifier {
   }
 }
 
+typedef _FailedPrompt = ({List<ResourceLinkContent> files, String? epoch});
+
 class _Kept {
   _Kept({
     required this.transcript,
@@ -737,10 +799,11 @@ class _Kept {
     required this.modes,
     required this.commands,
     required this.usage,
+    required this.failedPrompts,
   });
 
   final Transcript transcript;
-  final String epoch;
+  final String? epoch;
   final int seq;
   final int earliestIndex;
   final bool hasOlderHistory;
@@ -750,4 +813,5 @@ class _Kept {
   final SessionModes? modes;
   final List<AgentCommandInfo> commands;
   final Usage? usage;
+  final Map<String, _FailedPrompt> failedPrompts;
 }

@@ -13,7 +13,9 @@ import 'package:provider/provider.dart';
 import '../../support/acp_harness.dart';
 
 void main() {
-  testWidgets('home shows only the mark and the wordmark', (tester) async {
+  testWidgets('home lists the recent sessions and a way to start one', (
+    tester,
+  ) async {
     FlutterSecureStorage.setMockInitialValues({});
     final prefs = Preferences();
     await prefs.load();
@@ -53,12 +55,46 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // DeepSeek's home: the greeting and the composer, no session lists.
+    // The phone's home: the mark, then the sessions that exist, newest first.
     expect(find.byKey(const Key('workspace-overview')), findsOneWidget);
     expect(find.byKey(const Key('overview-wordmark')), findsOneWidget);
-    expect(find.byKey(const Key('overview-new-session')), findsNothing);
-    expect(find.text('Beta task'), findsNothing);
-    expect(find.text('Alpha task'), findsNothing);
+    expect(find.byKey(const Key('overview-new-session')), findsOneWidget);
+    expect(find.text('Beta task'), findsOneWidget);
+    expect(find.text('Alpha task'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    vm.dispose();
+    hosts.dispose();
+    prefs.dispose();
+  });
+
+  testWidgets('no paired computer offers pairing instead of a dead end', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    final prefs = Preferences();
+    await prefs.load();
+    final storage = MemoryStorage([]);
+    final hosts = testHosts(storage, FakeHost(sessions: const []));
+    await hosts.start();
+    final vm = HomeViewModel(hosts, storage, prefs);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: vm),
+          ChangeNotifierProvider<Preferences>.value(value: prefs),
+        ],
+        child: MaterialApp(
+          theme: buildLightTheme(),
+          home: const SessionWelcome(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('overview-pair')), findsOneWidget);
+    expect(find.text('Pair a computer to get started.'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     vm.dispose();
