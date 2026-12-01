@@ -121,7 +121,7 @@ dependencies {
     // Moonlight's pairing (certificates, AES) and its HTTP to Sunshine.
     implementation("org.bouncycastle:bcprov-jdk18on:1.85.2")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.85")
-    implementation("com.squareup.okhttp3:okhttp:5.5.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     // Rewrites H.264 SPS for Android decoders, as Moonlight does.
     implementation("org.jcodec:jcodec:0.2.5")
     testImplementation("junit:junit:4.13.2")
