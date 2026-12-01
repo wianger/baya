@@ -10,7 +10,6 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/device/device_name.dart';
-import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
@@ -166,9 +165,6 @@ class HostConnection extends ChangeNotifier {
     return '${quicPrefix}Direct';
   }
 
-  /// Pending offline outbox entries waiting to flush for this host.
-  int get pendingOutboxCount => OfflineOutbox.instance.countForHost(key);
-
   /// Measures round-trip latency via `_baya/ping` (Priority 0).
   Future<int?> measureRtt() async {
     if (!isOnline) return null;
@@ -182,21 +178,6 @@ class HostConnection extends ChangeNotifier {
     } catch (_) {
       return _rttMs;
     }
-  }
-
-  /// Flushes any queued offline prompts for this host in FIFO order.
-  Future<void> flushOutbox() async {
-    if (!isOnline) return;
-    await OfflineOutbox.instance.flushHost(key, (entry) async {
-      await call('session/prompt', {
-        'sessionId': entry.sessionId,
-        'prompt': [TextContent(entry.text).toJson()],
-        '_meta': {
-          'baya': {'messageId': entry.messageId},
-        },
-      }, Duration.zero);
-    });
-    _notify();
   }
 
   /// Why the last attempt failed, in words for the user.
@@ -535,7 +516,6 @@ class HostConnection extends ChangeNotifier {
       _notify();
       if (!_online.isClosed) _online.add(null);
       unawaited(measureRtt());
-      unawaited(flushOutbox());
     } on RpcError catch (error) {
       if (error.code == RpcError.notPaired) {
         _becomeUnpaired();

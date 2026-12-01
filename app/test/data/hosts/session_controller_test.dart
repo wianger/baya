@@ -1,7 +1,6 @@
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/hosts/host_connection.dart';
-import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/domain/session_state.dart';
 import 'package:cryptography/cryptography.dart';
@@ -245,8 +244,7 @@ void main() {
     );
   });
 
-  test('a send lost with the connection is queued in OfflineOutbox', () async {
-    addTearDown(OfflineOutbox.instance.resetForTesting);
+  test('a send lost with the connection is not kept to send again', () async {
     final (host, conn) = await online(FakeHost(sessions: [testSession()]));
     host.handlers['session/prompt'] = (_) async {
       host.socket!.drop();
@@ -255,8 +253,10 @@ void main() {
     final session = SessionController(conn, 's1');
     await settle();
     await session.prompt('Hi');
-    expect(session.offlineQueue, hasLength(1));
-    expect(session.offlineQueue.single.text, 'Hi');
+    expect(
+      session.messages.whereType<UserMsg>().where((m) => m.text == 'Hi'),
+      isEmpty,
+    );
     session.dispose();
     conn.dispose();
   });

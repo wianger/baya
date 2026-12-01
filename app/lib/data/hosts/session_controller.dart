@@ -7,7 +7,6 @@ import 'dart:async';
 import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/hosts/host_connection.dart';
-import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/launcher/launcher.dart';
 import 'package:app/data/transfer/file_transfer.dart';
@@ -35,9 +34,7 @@ class SessionController extends ChangeNotifier {
       unawaited(refreshAgentTools());
     });
     host.addListener(_onHostChanged);
-    OfflineOutbox.instance.addListener(_onOutboxChanged);
     _restore();
-    unawaited(OfflineOutbox.instance.ensureLoaded());
     unawaited(_hydrateDiskCache());
     unawaited(_load());
     unawaited(refreshAgentTools());
@@ -79,10 +76,6 @@ class SessionController extends ChangeNotifier {
   List<Map<String, dynamic>> _mcpServers = const [];
   Usage? _usage;
   List<ResourceLinkContent> _files = const [];
-
-  void _onOutboxChanged() {
-    if (!_disposed) _changed();
-  }
 
   // ── state ───────────────────────────────────────────────────────────────
 
@@ -129,10 +122,6 @@ class SessionController extends ChangeNotifier {
 
   List<AgentCommandInfo> get discoveredSkills => _discoveredSkills;
   List<Map<String, dynamic>> get mcpServers => _mcpServers;
-
-  /// Offline messages queued for this session awaiting reconnect flush.
-  List<OutboxEntry> get offlineQueue =>
-      OfflineOutbox.instance.forSession(host.key, sessionId);
 
   Future<void> refreshAgentTools() async {
     if (_disposed || !host.isOnline) return;
@@ -356,24 +345,6 @@ class SessionController extends ChangeNotifier {
         images: images,
       ),
     );
-    // Offline text prompt: persist in Outbox for automatic FIFO idempotent flush
-    // on reconnect instead of failing immediately.
-    if (!host.isOnline &&
-        images.isEmpty &&
-        files.isEmpty &&
-        text.trim().isNotEmpty) {
-      await OfflineOutbox.instance.enqueue(
-        OutboxEntry(
-          messageId: id,
-          hostKey: host.key,
-          sessionId: sessionId,
-          text: text,
-          createdAtMs: DateTime.now().millisecondsSinceEpoch,
-        ),
-      );
-      _changed();
-      return;
-    }
     _inFlightPrompts++;
     _changed();
     try {
@@ -395,29 +366,12 @@ class SessionController extends ChangeNotifier {
         _transcript.apply(const NoticeUpdate('warning', 'The agent refused.'));
       }
     } catch (error) {
-      if (error is RpcClosed &&
-          images.isEmpty &&
-          files.isEmpty &&
-          text.trim().isNotEmpty) {
-        // Connection dropped mid-send: queue with identical `messageId` so host
-        // deduplicates if it already received it.
-        await OfflineOutbox.instance.enqueue(
-          OutboxEntry(
-            messageId: id,
-            hostKey: host.key,
-            sessionId: sessionId,
-            text: text,
-            createdAtMs: DateTime.now().millisecondsSinceEpoch,
-          ),
-        );
-      } else {
-        _transcript.dropPending(id);
-        // A turn that failed on the computer already left a notice there.
-        final reported =
-            error is RpcError && error.code != RpcError.invalidParams;
-        if (!reported) {
-          _transcript.apply(NoticeUpdate('error', _describe(error)));
-        }
+      _transcript.dropPending(id);
+      // A turn that failed on the computer already left a notice there.
+      final reported =
+          error is RpcError && error.code != RpcError.invalidParams;
+      if (!reported) {
+        _transcript.apply(NoticeUpdate('error', _describe(error)));
       }
     } finally {
       _inFlightPrompts = (_inFlightPrompts - 1).clamp(0, 1 << 20);
@@ -748,7 +702,6 @@ class SessionController extends ChangeNotifier {
     unawaited(_terminals.cancel());
     unawaited(_online.cancel());
     host.removeListener(_onHostChanged);
-    OfflineOutbox.instance.removeListener(_onOutboxChanged);
     // Stop receiving this session's updates only once no other controller
     // (e.g. a newly pushed route during an exit transition) still holds it.
     host.releaseSession(sessionId);

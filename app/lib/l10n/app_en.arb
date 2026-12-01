@@ -1143,11 +1143,6 @@
   },
   "noActiveHostSessions": "No active sessions on this host",
   "suggestCompact": "Run /compact",
-  "offlineOutboxBanner": "Offline queue · {count} pending auto-send",
-  "@offlineOutboxBanner": {
-    "placeholders": {"count": {"type": "int"}}
-  },
-  "clearAction": "Clear",
   "agentToolsTitle": "Commands · Skills · MCP",
   "mcpServersSection": "MCP Servers ({count})",
   "@mcpServersSection": {

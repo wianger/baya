@@ -587,8 +587,6 @@
   "sessionContextTitle": "会话上下文水位与费用 ({count})",
   "noActiveHostSessions": "当前主机没有活跃会话",
   "suggestCompact": "建议 /compact",
-  "offlineOutboxBanner": "离线队列 · {count} 条待重连自动发送",
-  "clearAction": "清空",
   "agentToolsTitle": "命令 · Skills · MCP",
   "mcpServersSection": "MCP 服务 ({count})",
   "noMcpServersFound": "当前主机未检测到已配置的 MCP Server",

@@ -1,8 +1,6 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:app/data/hosts/offline_outbox.dart';
 import 'package:app/data/transport/noise.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -50,68 +48,4 @@ void main() {
     );
   });
 
-  group('OfflineOutbox', () {
-    test(
-      'persists, deduplicates, and flushes FIFO across reconnects',
-      () async {
-        final dir = await Directory.systemTemp.createTemp('baya-outbox-test-');
-        addTearDown(() => dir.delete(recursive: true));
-        final file = File('${dir.path}/outbox.json');
-
-        final outbox = OfflineOutbox(storageFile: file);
-        await outbox.enqueue(
-          const OutboxEntry(
-            messageId: 'm1',
-            hostKey: 'hostA',
-            sessionId: 's1',
-            text: 'first prompt',
-            createdAtMs: 1000,
-          ),
-        );
-        // Duplicate messageId is ignored.
-        await outbox.enqueue(
-          const OutboxEntry(
-            messageId: 'm1',
-            hostKey: 'hostA',
-            sessionId: 's1',
-            text: 'first prompt',
-            createdAtMs: 1000,
-          ),
-        );
-        await outbox.enqueue(
-          const OutboxEntry(
-            messageId: 'm2',
-            hostKey: 'hostA',
-            sessionId: 's1',
-            text: 'second prompt',
-            createdAtMs: 2000,
-          ),
-        );
-        expect(outbox.countForHost('hostA'), 2);
-
-        // Reload from disk to verify persistence.
-        final reloaded = OfflineOutbox(storageFile: file);
-        await reloaded.ensureLoaded();
-        expect(reloaded.countForHost('hostA'), 2);
-
-        // Simulate transient failure on second entry: first succeeds, second stays.
-        final sent = <String>[];
-        final count1 = await reloaded.flushHost('hostA', (entry) async {
-          if (entry.messageId == 'm2') throw StateError('dropped');
-          sent.add(entry.messageId);
-        });
-        expect(count1, 1);
-        expect(sent, ['m1']);
-        expect(reloaded.countForHost('hostA'), 1);
-
-        // Next reconnect flushes remaining entry.
-        final count2 = await reloaded.flushHost('hostA', (entry) async {
-          sent.add(entry.messageId);
-        });
-        expect(count2, 1);
-        expect(sent, ['m1', 'm2']);
-        expect(reloaded.countForHost('hostA'), 0);
-      },
-    );
-  });
 }
