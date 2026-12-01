@@ -19,6 +19,7 @@ import { PhoneConnection } from "../acp/phone.ts";
 import { logOnce } from "../log_once.ts";
 import type { Ed25519Keypair } from "../pairing/crypto.ts";
 import { getOrCreateEd25519Keypair } from "../pairing/storage.ts";
+import { CongestionWindow, LossTracker, Pacer } from "./congestion.ts";
 import { PROLOGUE, registerExternalLink } from "./direct_server.ts";
 import {
   encapsulateMlKem768,
@@ -38,6 +39,10 @@ const TAG_LEN = 16;
 const MAX_PAYLOAD = QUIC_MTU - HEADER_LEN - TAG_LEN; // 1168 bytes
 const COMPRESS_THRESHOLD = 512;
 const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+/** Bytes in flight (sent, not yet acknowledged) before a file sender waits. */
+const SEND_WINDOW = 512 * 1024;
+/** A data frame larger than this is split so one call cannot overrun the window. */
+const SEND_PIECE = 64 * 1024;
 const IDLE_TIMEOUT_MS = 65_000;
 const MAX_SESSIONS = 64;
 
@@ -117,6 +122,8 @@ interface UnackedChunk {
   streamSeq: number;
   flags: number;
   payload: Buffer;
+  /** Payload bytes, for the send window. */
+  bytes: number;
   sentAt: number;
   retries: number;
 }
@@ -129,7 +136,7 @@ interface RecvStreamState {
   msgFlags: number;
 }
 
-class QuicPeerSession {
+export class QuicPeerSession {
   readonly connId: number;
   address: string;
   port: number;
@@ -147,6 +154,11 @@ class QuicPeerSession {
   ) => void;
 
   private nextPacketNum = 1;
+  private inFlight = 0;
+  private readonly congestion = new CongestionWindow();
+  private readonly pacer = new Pacer();
+  private readonly loss = new LossTracker();
+  private readonly windowWaiters: { resolve: () => void; timer: NodeJS.Timeout }[] = [];
   private readonly streamSendSeq = new Map<number, number>();
   private readonly unacked = new Map<string, UnackedChunk>();
   private readonly recvStreams = new Map<number, RecvStreamState>();
@@ -193,20 +205,36 @@ class QuicPeerSession {
         const streamId = raw.length < 4096 ? 0 : 1;
         this.sendStreamMessage(streamId, raw, false);
       },
-      sendData: async (stream, offset, bytes) => {
-        if (this.closed) throw new Error("QUIC session closed.");
-        const header = Buffer.alloc(12);
-        header.writeUInt32BE(stream >>> 0, 0);
-        header.writeBigUInt64BE(BigInt(offset), 4);
-        const combined = Buffer.concat([header, bytes]);
-        const streamId = 100 + (stream % 60000);
-        this.sendStreamMessage(streamId, combined, true);
-      },
+      sendData: (stream, offset, bytes) => this.sendData(stream, offset, bytes),
       close: (code, reason) => this.close(code, reason),
     });
 
     this.tickTimer = setInterval(() => this.tick(), 60);
     this.tickTimer.unref();
+  }
+
+  /** Streams file bytes as data frames, waiting for the window and pacer. */
+  async sendData(stream: number, offset: number, bytes: Buffer): Promise<void> {
+    if (this.closed) throw new Error("QUIC session closed.");
+    const streamId = 100 + (stream % 60000);
+    if (bytes.length === 0) {
+      await this.waitForWindow(12);
+      await this.pace(12);
+      const header = Buffer.alloc(12);
+      header.writeUInt32BE(stream >>> 0, 0);
+      header.writeBigUInt64BE(BigInt(offset), 4);
+      this.sendStreamMessage(streamId, header, true);
+      return;
+    }
+    for (let sent = 0; sent < bytes.length; sent += SEND_PIECE) {
+      const piece = bytes.subarray(sent, Math.min(bytes.length, sent + SEND_PIECE));
+      await this.waitForWindow(piece.length + 12);
+      await this.pace(piece.length + 12);
+      const header = Buffer.alloc(12);
+      header.writeUInt32BE(stream >>> 0, 0);
+      header.writeBigUInt64BE(BigInt(offset + sent), 4);
+      this.sendStreamMessage(streamId, Buffer.concat([header, piece]), true);
+    }
   }
 
   private nextSeq(streamId: number): number {
@@ -245,10 +273,12 @@ class QuicPeerSession {
         streamSeq: seq,
         flags,
         payload: Buffer.from(slice),
+        bytes: slice.length,
         sentAt: Date.now(),
         retries: 0,
       };
       this.unacked.set(key, chunk);
+      this.inFlight += slice.length;
       const header = buildHeader(
         PKT_STREAM,
         this.connId,
@@ -299,6 +329,7 @@ class QuicPeerSession {
           const sid = plaintext.readUInt16BE(2 + i * 6);
           const seq = plaintext.readUInt32BE(4 + i * 6);
           const key = `${sid}:${seq}`;
+          if (this.loss.onAck(sid, seq)) this.fastRetransmit(sid);
           const item = this.unacked.get(key);
           if (item) {
             if (item.retries === 0) {
@@ -306,6 +337,9 @@ class QuicPeerSession {
               this.rttMs = Math.round(this.rttMs * 0.75 + sample * 0.25);
             }
             this.unacked.delete(key);
+            this.inFlight = Math.max(0, this.inFlight - item.bytes);
+            this.congestion.onAck(item.bytes);
+            this.wakeWindow();
           }
         }
       }
@@ -388,6 +422,7 @@ class QuicPeerSession {
       return;
     }
     const rto = Math.max(120, Math.min(1200, this.rttMs * 2 + 40));
+    let lost = false;
     for (const [key, item] of this.unacked) {
       if (now - item.sentAt < rto) continue;
       if (item.retries >= 12) {
@@ -397,6 +432,7 @@ class QuicPeerSession {
       }
       item.retries++;
       item.sentAt = now;
+      lost = true;
       const header = buildHeader(
         PKT_STREAM,
         this.connId,
@@ -406,6 +442,77 @@ class QuicPeerSession {
         item.flags,
       );
       this.sendRaw(sealPacket(this.sendKey, header, item.payload));
+    }
+    if (lost) this.congestion.onLoss();
+  }
+
+  /**
+   * Releases [bytes] at roughly the congestion window per RTT, so a file
+   * does not leave as one UDP burst when an ACK opens the window.
+   */
+  private async pace(bytes: number): Promise<void> {
+    while (!this.closed) {
+      const rate =
+        Math.max(64 * 1024, Math.min(SEND_WINDOW, this.congestion.bytes)) /
+        Math.max(0.05, this.rttMs / 1000);
+      const wait = this.pacer.delay(bytes, rate);
+      if (wait === 0) {
+        this.pacer.spend(bytes, rate);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(20, Math.max(1, wait))));
+    }
+    throw new Error("QUIC session closed.");
+  }
+
+  /** Resends the missing chunks on [streamId] detected by fast retransmit. */
+  private fastRetransmit(streamId: number): void {
+    const high = this.loss.acked(streamId);
+    let resent = false;
+    for (const [key, item] of this.unacked) {
+      if (item.streamId !== streamId || item.streamSeq >= high) continue;
+      if (item.retries >= 12) {
+        this.unacked.delete(key);
+        this.destroy();
+        return;
+      }
+      item.retries++;
+      item.sentAt = Date.now();
+      resent = true;
+      const header = buildHeader(
+        PKT_STREAM,
+        this.connId,
+        this.nextPacketNum++,
+        item.streamId,
+        item.streamSeq,
+        item.flags,
+      );
+      this.sendRaw(sealPacket(this.sendKey, header, item.payload));
+    }
+    if (resent) this.congestion.onLoss();
+  }
+
+  /** Waits until this many more payload bytes fit in the window. */
+  private async waitForWindow(bytes: number): Promise<void> {
+    while (!this.closed && this.inFlight + bytes > Math.min(SEND_WINDOW, this.congestion.bytes)) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const index = this.windowWaiters.findIndex((item) => item.timer === timer);
+          if (index >= 0) this.windowWaiters.splice(index, 1);
+          this.congestion.onTimeout();
+          reject(new Error("The phone stopped acknowledging file data."));
+        }, 30_000);
+        timer.unref?.();
+        this.windowWaiters.push({ resolve, timer });
+      });
+    }
+    if (this.closed) throw new Error("QUIC session closed.");
+  }
+
+  private wakeWindow(): void {
+    for (const item of this.windowWaiters.splice(0)) {
+      clearTimeout(item.timer);
+      item.resolve();
     }
   }
 
@@ -424,6 +531,7 @@ class QuicPeerSession {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.tickTimer);
+    this.wakeWindow();
     this.unacked.clear();
     this.unregisterStats();
     this.phone.closed();

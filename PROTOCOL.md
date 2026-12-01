@@ -1,15 +1,14 @@
 # Baya Wire Protocol
 
-Baya speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP
-v1) end to end:
+Baya uses [Agent Client Protocol](https://agentclientprotocol.com) (ACP v1)
+between the phone and the Host:
 
 ```text
-phone (ACP client) ⇄ Baya host (ACP agent to the phone, ACP client to agents) ⇄ agent processes
+phone (ACP client) ⇄ Baya host (ACP agent to the phone) ⇄ herdr terminals and records
 ```
 
-To the phone, a computer is one ACP agent whose sessions run on whichever
-agent each was created with. The host starts an agent process when a session
-is used, keeps the transcript, and fans updates and permission questions out
+To the phone, a computer is one ACP agent whose sessions represent the
+supported desktop agents in herdr. The host reads their transcript and fans updates and permission questions out
 to every phone that has the session open. Baya's own features (pairing,
 folders, files, live session list) are `_baya/*` extension methods and
 `_meta.baya` fields, as ACP prescribes for extensions.
@@ -22,6 +21,13 @@ the computer: each agent runs in its own TUI (`claude`, `codex`, `pi`, `dsh`,
 it to phones as ACP `session/update` notifications. What the phone sends is
 typed into the pane so the phone chat and desktop terminal stay two views of
 the same conversation.
+
+The sources are layered, best first: a structured live channel (Codex's
+app-server today) over the agent's ACP or hook protocol over its on-disk
+record over its screen. `_meta.baya.syncLevel` says which one is carrying a
+session (`live`, `mirror` or `terminal`); record parsing is the fallback that
+makes agents without an API work, not the design centre. Each agent's
+capabilities live in `host/src/herdr/adapters.ts`.
 
 Agents are configured per computer (`config.json`):
 
@@ -38,15 +44,51 @@ discovery).
 
 ## Reaching the host
 
-The host listens on loopback; `tailscale serve` publishes it at
+The host listens on loopback for `tailscale serve`, which publishes it at
 `https://<computer>.<tailnet>.ts.net/baya-pair/<label>`, where the label is
 `windows`, `wsl`, `linux` or `macos`, so two hosts can share one computer.
-Under that path:
+The same listener binds all interfaces for the LAN/tunnel direct endpoint and
+the preview proxy; `/info` and `/pair` themselves answer only loopback
+callers. Under that path:
 
-- `GET …/info` → `{"label","name","key"}` and `POST …/pair` → a pairing code,
-  only for callers whose `Tailscale-User-Login` is the computer's own account
-  (403 otherwise; responses carry `Cache-Control: no-store`);
+- `GET …/info` → `{"label","name","key"}`, the host's public key, to a
+  caller whose `Tailscale-User-Login` is the computer's own account;
+- `POST …/pair` → a pairing URI, to the same caller **and only while a local
+  pairing window is open**: `baya pair` on the computer opens one for ten
+  minutes. Without a window the answer is `503` and no token is minted, so a
+  local process cannot talk its way in by spoofing the loopback header;
 - `…/direct` is the phone's WebSocket.
+
+Responses carry `Cache-Control: no-store`.
+
+## Transport
+
+Two transports carry the same Noise session:
+
+- **WebSocket**, through `tailscale serve`, a LAN address or the tunnel: one
+  Noise message per binary frame, with the three-lane priority queue
+  (`urgent` control before `normal` RPC before `bulk` file data).
+- **BayaQUIC v1** (UDP, on the pairing port + 1): a 16-byte authenticated
+  header as AEAD associated data, one ChaCha20-Poly1305 packet per datagram,
+  per-stream sequence numbers and selective ACKs, independent 100+ streams
+  for terminals/files, a 512 KiB send window, and connection migration: a
+  packet that authenticates from a new address moves the session there. It
+  is Baya's own reliable-UDP protocol, not IETF QUIC: no TLS layer (Noise
+  already provides the keys), with an AIMD congestion window, token-bucket
+  pacer, and 3-ACK fast retransmit, and no path-challenge before migration.
+
+Inside the WebSocket transport the first plaintext byte of a frame is a flag:
+
+| Flag | Meaning |
+|---|---|
+| `0` / `1` | uncompressed JSON piece, more / last |
+| `3` / `4` | deflateRaw JSON piece, more / last |
+| `2` / `5` | data frame, uncompressed / deflateRaw: `[flag][stream u32 BE][offset u64 BE][bytes]` |
+
+Compression is offered by the phone (`"compress":"deflate"`) and accepted in
+the handshake reply; JSON is compressed from 1 KiB and data from 512 B. The
+phone picks the stream ids. Each side sends a message's pieces back to back,
+so a data frame falls between messages, never inside one.
 
 ## Security
 
@@ -57,28 +99,34 @@ private scalar per RFC 8032 §5.1.5, the public key by the birational map).
 
 ### Noise
 
-Every WebSocket frame is binary. The connection opens with a
-[Noise](https://noiseprotocol.org/noise.html) handshake:
+The handshake is [Noise](https://noiseprotocol.org/noise.html) IK with a
+hybrid post-quantum key exchange appended before the keys are split:
 
 ```text
 Noise_IK_25519_ChaChaPoly_SHA256, prologue "baya/1"
-  <- s                      the phone knows the computer's key from pairing
-  -> e, es, s, ss           payload {"ed25519":"<phone identity, base64>"}
-  <- e, ee, se              payload {}
+  <- s                          the phone knows the computer's key from pairing
+  -> e, es, s, ss               payload {"ed25519", "pqEk"}
+  <- e, ee, se                  payload {"compress","priorityMux","pqSuite","pqCt"}
+  mixKey(ML-KEM-768(pqEk, pqCt)) before split()
 ```
 
-One round trip authenticates both sides, and the ephemeral keys give
-forward secrecy: a stolen identity key cannot decrypt recorded traffic. The
-computer checks that the phone's claimed Ed25519 key maps to the static key
-the handshake proved, and uses it as the phone's identity.
+`pqEk` is a fresh ML-KEM-768 encapsulation key generated per connection (so
+the post-quantum half also has forward secrecy); the computer encapsulates to
+it and returns the ciphertext as `pqCt` inside the authenticated second
+payload. Both sides mix the resulting 32-byte secret into the chaining key
+before `split()`, so a future quantum attacker needs both X25519 and
+ML-KEM-768. A phone that sends no `pqEk` gets plain IK; the handshake is
+authenticated, so a network attacker cannot force that downgrade.
 
-After the handshake every frame is one Noise transport message whose
-plaintext is a flag byte (`1` for the last piece) and a piece of a JSON-RPC
-message, so messages larger than Noise's 64 KiB limit span several frames.
-Flag `2` is a data frame instead, file bytes outside JSON:
-`[2][stream u32 BE][offset u64 BE][bytes]`, up to 64 000 bytes. Each side
-sends a message's pieces back to back, so a data frame falls between
-messages, never inside one. The phone picks the stream ids.
+This hybrid combiner is Baya's own construction, not a published Noise
+pattern: it is documented here, pinned by Baya's cross-language handshake
+vector, and has no NIST ACVP ML-KEM known-answer test yet.
+
+One round trip authenticates both sides, and the ephemeral keys give forward
+secrecy: a stolen identity key cannot decrypt recorded traffic. The computer
+checks that the phone's claimed Ed25519 key maps to the static key the
+handshake proved, and uses it as the phone's identity.
+
 The nonce counters reject any replayed, reordered, dropped or forged frame;
 the computer then closes the connection (`4002`). Nothing in between,
 `tailscale serve` included, can read or change a byte.
@@ -92,8 +140,9 @@ revoked (`baya unpair`), at once.
 
 ## Pairing
 
-`baya pair` (or `GET …/pair`) issues a random single-use token, valid for up
-to ten minutes:
+`baya pair` issues a random single-use token, valid for up to ten minutes;
+while that window is open, `POST …/pair` returns the same URI, so a phone
+that can only type the computer's name can pair without scanning:
 
 ```text
 baya://pair?t=<token>&epk=<computer key>&n=<computer name>&e=<…/direct address>
@@ -121,14 +170,14 @@ describes the computer and its agents:
 ```json
 {
   "protocolVersion": 1,
-  "agentInfo": {"name": "baya", "title": "Baya", "version": "4.0.0"},
+  "agentInfo": {"name": "baya", "title": "Baya", "version": "<host version>"},
   "agentCapabilities": {
     "loadSession": true,
     "promptCapabilities": {"image": true, "audio": false, "embeddedContext": false},
     "sessionCapabilities": {"list": {}, "close": {}, "delete": {}}
   },
   "authMethods": [],
-  "_meta": {"baya": {"hostname": "studio", "screen": true, "agents": [{"id": "claude", "name": "Claude Code", "available": true}]}}
+  "_meta": {"baya": {"hostname": "studio", "screen": true, "endpoints": ["quic://100.64.0.2:7481", "https://studio.tail1234.ts.net/baya-pair/windows/direct"], "agents": [{"id": "claude", "name": "Claude Code", "available": true}]}}
 }
 ```
 
@@ -136,10 +185,10 @@ Standard ACP methods, with Baya's meaning:
 
 | Method | |
 |---|---|
-| `session/list` | Every active pane session on the computer, newest first by `updatedAt`. `SessionInfo._meta.baya` carries `agent`, `agentName`, `working`, `running`, `workspace`, `inWindow`, `question`, and `terminal`. |
+| `session/list` | Every active pane session on the computer, newest first by `updatedAt`. `_meta.baya.workspaces` lists herdr workspace names, including empty workspaces. |
 | `session/new` | `{cwd, _meta.baya.agent, _meta.baya.space?, _meta.baya.agentSessionId?}`; starts an agent in a herdr pane (or adopts an existing conversation by validated `agentSessionId`) and attaches this phone. |
-| `session/load` | Replays up to the last 800 transcript updates as `session/update` notifications, sends current `usage_update`, `queue_update`, `available_commands_update`, and answers with `configOptions`, `modes` and `_meta.baya`. |
-| `session/prompt` | Sends text, image file paths (stored under `$BAYA_HOME/tmp/images`), or `resource_link` paths into the pane. |
+| `session/load` | With `_meta.baya.resume: {epoch, seq}` from an earlier `cursor`, sends only the updates the phone missed and answers `_meta.baya.resumed: true`; otherwise replays up to the last 800 transcript updates. Either way it sends current `usage_update`, `queue_update`, `available_commands_update`, and answers with `configOptions`, `modes`, `cursor: {epoch, seq}` and `_meta.baya`. |
+| `session/prompt` | Sends text, image file paths (stored under `$BAYA_HOME/tmp/images`), or `resource_link` paths into the pane. A retry uses the original `_meta.baya.messageId` and `promptEpoch` from the session setup. Receipts are scoped to the phone and live pane instance. |
 | `session/cancel` | Sends Escape / interrupt to the pane and cancels the active turn. |
 | `session/set_config_option`, `session/set_mode` | Sends the corresponding slash command to the agent's pane and broadcasts updated config options. |
 | `session/close` | Detaches this phone from the session's live updates. |
@@ -167,14 +216,14 @@ Baya methods:
 | `_baya/adb_disconnect` | `{address}` | `{output}` |
 | `_baya/agent_sessions` | `{agent, cwd}` | `{sessions}`: the agent's `session/list` in that folder, without those Baya already has |
 | `_baya/computer_sessions` | `{}` | `{sessions, failed}`: recent conversations across all available ACP agents on the computer |
-| `_baya/session_to_window` | `{sessionId}` | `{session}`: moves a herdr TUI session into the herdr-app window (herdr-core) |
+| `_baya/session_to_window` | `{sessionId}` | `{sessionId}`: moves a herdr TUI session into the herdr-app window (herdr-core) |
 | `_baya/pane_screen` | `{sessionId}` | `{text, rows}`: visible screen snapshot of the session's pane |
 | `_baya/pane_input` | `{sessionId, keys?, text?}` | `{}`: sends keys or text straight to the session's pane |
 | `_baya/question_answer` | `{id, answer}` | `{}`: answers a queued Claude Code hook question (permission / AskUserQuestion) |
 | `_baya/terminal_list` | `{}` | `{available, terminals}`: live herdr-core terminals on the computer |
 | `_baya/terminal_run` | `{cwd?, command?, args?, cols?, rows?, agent?}` | `{address}`: starts a new herdr-core terminal |
-| `_baya/terminal_session` | `{sessionId}` | `{address}`: returns the herdr-core terminal address backing a session |
-| `_baya/terminal_attach` | `{terminal, stream, cols?, rows?}` | `{cols, rows}`: attaches live binary output of `terminal` onto data frame `stream` |
+| `_baya/terminal_session` | `{sessionId}` | `{available, terminal?, observe?}` or `{available, pane: true}`: the herdr-core terminal backing a session, if it has one |
+| `_baya/terminal_attach` | `{terminal, stream, cols?, rows?}` | `{terminal}`: attaches live binary output of `terminal` onto data frame `stream`; its size arrives as `_baya/terminal_size` |
 | `_baya/terminal_detach` | `{stream}` | `{}`: stops streaming terminal output |
 | `_baya/terminal_read` | `{terminal, lines?}` | `{text}`: reads scrollback history from `terminal` |
 | `_baya/terminal_close` | `{terminal}` | `{}`: kills and removes a herdr-core terminal |
@@ -189,6 +238,29 @@ Baya methods:
 | `_baya/git_push` | `{sessionId}` | `{}`; sets the upstream on the first push |
 | `_baya/pr_create` | `{sessionId, title, body?}` | `{url}`, through the GitHub CLI on the computer |
 | `_baya/worktree_create` | `{cwd, name}` | `{root, path, branch}`: a worktree of `cwd`'s repository on a new branch `baya/<name>-<time>` from `HEAD`, under `$BAYA_HOME/worktrees`; `path` is `cwd`'s folder inside it. Error reason `not_git` outside a repository |
+| `_baya/rename` | `{sessionId, title}` | `{session}`: a name that outranks the agent's own title |
+| `_baya/history_page` | `{sessionId, beforeIndex, limit?}` | `{updates, earliestIndex, totalUpdates, hasMore}`: an older page of a long transcript |
+| `_baya/ping` | `{}` | `{ts, transport}`: a round-trip probe and the live transport counters |
+| `_baya/observability` | `{}` | host, agent, terminal and transport telemetry for the observability screen |
+| `_baya/agent_tools` | `{sessionId?, cwd?}` | tools the agent has in that folder, discovered from its config |
+| `_baya/write_file` | `{sessionId, path, content, expectedModifiedAt?}` | the saved file `{name,path,size,modifiedAt}`; a stale `expectedModifiedAt` is refused |
+| `_baya/file_search` | `{sessionId, query?, limit?}` | `{root, query, files:[…]}`: fuzzy file names under the session |
+| `_baya/file_grep` | `{sessionId, query, limit?}` | `{root, query, matches:[{path,line,text}], truncated}` |
+| `_baya/clipboard_get` | `{includeImage?}` | `{text, image?, mimeType?}`: the computer's clipboard |
+| `_baya/clipboard_set` | `{text}` or `{imageBase64}` | `{}` |
+| `_baya/git_branches` | `{sessionId}` | `{current, branches:[{name,current,upstream}]}` |
+| `_baya/git_checkout` | `{sessionId, branch, create?}` | `{branch}` |
+| `_baya/git_stash` | `{sessionId, action: "list"|"push"|"pop", message?}` | `{ok, stashes?}` |
+| `_baya/git_log` | `{sessionId, limit?}` | `{commits:[{hash,subject,author,relative}]}` |
+| `_baya/git_commit_diff` | `{sessionId, hash}` | `{hash,subject,author,relative,stat,diff,truncated}` |
+| `_baya/git_stage` / `_baya/git_unstage` | `{sessionId, paths?}` | refreshed `_baya/git_status` result |
+| `_baya/git_fetch` / `_baya/git_pull` | `{sessionId}` | refreshed status / `{}` |
+| `_baya/worktree_list` | `{cwd?}` | `{worktrees:[…]}` |
+| `_baya/preview_open` | `{port, path?}` | `{targetPort, proxyPort, authPath, token}`: a cookie-authenticated proxy for a localhost dev server |
+| `_baya/preview_list` | `{}` | `{previews:[{targetPort,proxyPort}]}` |
+| `_baya/preview_close` | `{port}` | `{closed}` |
+| `_baya/terminal_theme` | `{}` | `{theme}`: the desktop terminal's palette |
+| `_baya/screen_virtual_display` | `{enabled, width?, height?, fps?}` | virtual-display configuration result from Sunshine/Apollo |
 | `_baya/worktree_remove` | `{path}` | `{}`; removes a worktree Baya made, and its branch |
 
 Files the phone attaches to a prompt go as ACP `resource_link` blocks with
@@ -210,6 +282,9 @@ phone, trusted as the computer's own user, and joins sessions with
 
 ## Host → phone
 
+`_baya/workspaces_changed` carries `{workspaces}` when the computer's list of
+herdr workspace names changes.
+
 `session/update` notifications reach every phone attached to the session,
 with the session's Baya id. Conversation updates (`user_message_chunk`,
 `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
@@ -220,24 +295,27 @@ and each tool call is stored once in its final state. State updates
 `current_mode_update`, `session_info_update`) are applied to the session and
 the latest commands and usage follow every replay.
 
-Live `session/update` and `_baya/terminal` notifications carry
-`_meta.baya.seq`, numbered per session from 1; replays carry none. The host
-keeps the last 4,000 (a terminal only its newest snapshot), so a phone that
-drops off (screen off, network change) loads again with
-`resume: {epoch, seq}` and catches up with what it missed instead of
-replaying the conversation. The `epoch` is new each time the host starts the
-session, so a cursor from before a restart gets the full replay.
+Live `session/update` notifications carry `_meta.baya.seq`, numbered per
+session from 1; a full replay carries none. The host keeps the last 4,000,
+so a phone that drops off (screen off, network change) loads again with
+`resume: {epoch, seq}` and is sent only what it missed, instead of replaying
+the conversation. The `epoch` is new each time the host starts the session,
+so a cursor from before a restart gets the full replay (and no `resumed`).
 
 `session/request_permission` and `elicitation/create` go to every attached
 phone, and to phones that attach while they are open. The first answer is
 passed to the agent; the host withdraws the question from the other phones
 with `$/cancel_request`. `elicitation/complete` is passed on as is.
 
-Terminals an agent runs stream to attached phones, at most every 150 ms, and
-are kept with the transcript and replayed on attach:
+Terminals live in herdr-core; a phone attaches to one with
+`_baya/terminal_attach`, which streams its output as data frames on the
+phone's stream id (at most every 150 ms). Its grid and lifetime arrive as
+notifications:
 
 ```json
-{"jsonrpc":"2.0","method":"_baya/terminal","params":{"sessionId":"…","terminalId":"term-…","output":"…","truncated":false,"exitStatus":{"exitCode":0,"signal":null}}}
+{"jsonrpc":"2.0","method":"_baya/terminal_size","params":{"stream":7,"cols":120,"rows":40}}
+{"jsonrpc":"2.0","method":"_baya/terminal_closed","params":{"stream":7,"reason":"exit"}}
+{"jsonrpc":"2.0","method":"_baya/terminals_changed","params":{}}
 ```
 
 The phone shows each terminal inside the tool call that embeds it.
@@ -281,10 +359,12 @@ pane-aliases.json  stable Baya session ids for moved herdr panes
 pane-mirrors.json  herdr-core terminal ↔ herdr TUI mirror tabs
 sunshine.json      local Sunshine web account (Windows remote control)
 phone.json         the phone adb is connected to, when it is
+tunnel.json        a VPN-free HTTPS tunnel URL, when one is configured
 cache/             verified native addon copy for single-executable builds (0700)
 tmp/images/        phone photos forwarded to pane agents (pruned after 24 h)
 worktrees/         parallel-run git worktrees
 tools/             mobile-mcp for the phone tools
+update-key.pem     release public key pinned by the first signed update (0600)
 runtime/           control socket info, pending pairing token
 logs/host.log
 ```

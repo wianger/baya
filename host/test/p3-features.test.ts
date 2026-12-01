@@ -165,7 +165,7 @@ describe("P3 Host features", () => {
     }
   });
 
-  it("PaneSession.prompt deduplicates retried outbox messages with the same messageId", async () => {
+  it("reconnects to the original prompt receipt and rejects a different pane epoch", async () => {
     const promptSpy = vi.fn().mockResolvedValue({});
     const fakeHost: PaneHost = {
       available: async () => true,
@@ -180,37 +180,45 @@ describe("P3 Host features", () => {
       prepare: async () => {},
       close: async () => {},
     };
-    const sess = new PaneSession(
-      {
-        paneId: "t99",
-        tabId: "tab1",
-        workspaceId: "ws1",
-        agent: "claude",
-        status: "idle",
-        cwd: tmpdir(),
-        title: "Dedup test",
-        workspace: "demo",
-        session: null,
-      },
-      fakeHost,
-      () => {},
-      0,
-      { codex: null },
-    );
+    const pane = {
+      paneId: "t99",
+      tabId: "tab1",
+      workspaceId: "ws1",
+      agent: "claude",
+      status: "idle" as const,
+      cwd: tmpdir(),
+      title: "Dedup test",
+      workspace: "demo",
+      session: null,
+    };
+    const sess = new PaneSession(pane, fakeHost, () => {}, 0, { codex: null });
     const phone = {
       key: "phone-test",
       notify: () => {},
       ask: () => ({ id: 1, result: Promise.resolve({}) }),
     };
+    const setup = await sess.attach(phone, false);
+    const promptEpoch = (setup["_meta"] as { baya: { promptEpoch: string } }).baya.promptEpoch;
     const params = {
       prompt: [{ type: "text", text: "run tests" }],
-      _meta: { baya: { messageId: "msg-outbox-123" } },
+      _meta: { baya: { messageId: "msg-outbox-123", promptEpoch } },
     };
     const first = sess.prompt(phone, params);
-    const second = await sess.prompt(phone, params);
-    expect(second.stopReason).toBe("end_turn");
+    sess.detach(phone);
+    const second = sess.prompt({ ...phone }, params);
+    await expect(
+      sess.prompt(phone, {
+        ...params,
+        _meta: { baya: { ...params._meta.baya, promptEpoch: "another-pane" } },
+      }),
+    ).rejects.toMatchObject({ data: { reason: "prompt_epoch_changed" } });
     expect(promptSpy).toHaveBeenCalledTimes(1);
-    void first;
+    sess.update({ ...pane, status: "working" });
+    sess.update({ ...pane, status: "done" });
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { stopReason: "end_turn" },
+      { stopReason: "end_turn" },
+    ]);
     sess.destroy();
   });
 

@@ -36,6 +36,17 @@ describe("Ed25519 helpers", () => {
   });
 });
 
+describe("tailnet pairing window", () => {
+  test("refuses to mint a token unless the computer opened a window", async () => {
+    const home = mkdtempSync(join(tmpdir(), "baya-window-"));
+    homes.push(home);
+    process.env["BAYA_HOME"] = home;
+    vi.resetModules();
+    const { pairingUriFromWindow } = await import("../src/cli/pairing.ts");
+    await expect(pairingUriFromWindow()).rejects.toThrow(/baya pair/);
+  });
+});
+
 describe("host identity", () => {
   test("a forced file identity is created once and reused", async () => {
     const home = isolatedHome();

@@ -81,7 +81,11 @@ describe("PreviewProxyManager (cookie-auth HTTP + WebSocket HMR)", () => {
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     try {
-      const opened = await manager.open(upstreamPort);
+      const [opened, other] = await Promise.all([
+        manager.open(upstreamPort, "phone-a"),
+        manager.open(upstreamPort, "phone-b"),
+      ]);
+      expect(other.proxyPort).toBe(opened.proxyPort);
       const base = `http://127.0.0.1:${opened.proxyPort}`;
 
       // Unauthenticated HTTP request is rejected.
@@ -114,8 +118,19 @@ describe("PreviewProxyManager (cookie-auth HTTP + WebSocket HMR)", () => {
         ws.once("message", (msg) => resolve(msg.toString()));
         ws.once("error", reject);
       });
-      ws.close();
       expect(reply).toBe("hmr:ping");
+      const secondAuth = await fetch(`${base}${other.authPath}`, { redirect: "manual" });
+      const otherCookie = secondAuth.headers.get("set-cookie")!.split(";")[0]!;
+      expect(otherCookie).not.toBe(cookieHeader);
+      const unused = await manager.open(upstreamPort, "phone-a");
+      const ended = new Promise<void>((resolve) => ws.once("close", () => resolve()));
+      manager.revokeUnpaired((device) => device !== "phone-a");
+      await ended;
+      expect((await fetch(`${base}${unused.authPath}`, { redirect: "manual" })).status).toBe(403);
+      expect((await fetch(`${base}/hello`, { headers: { Cookie: cookieHeader } })).status).toBe(
+        401,
+      );
+      expect((await fetch(`${base}/hello`, { headers: { Cookie: otherCookie } })).status).toBe(200);
     } finally {
       wss.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

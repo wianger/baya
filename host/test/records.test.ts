@@ -1,8 +1,15 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { agentFamily, claudeFolder, readRecord } from "../src/herdr/records.ts";
+import {
+  agentFamily,
+  claudeFolder,
+  forgetRecord,
+  readRecord,
+  recordLines,
+} from "../src/herdr/records.ts";
 
 function record(lines: object[]): string {
   const path = join(mkdtempSync(join(tmpdir(), "baya-records-")), "r.jsonl");
@@ -13,6 +20,23 @@ function record(lines: object[]): string {
 const kinds = (updates: Record<string, unknown>[]) => updates.map((u) => u["sessionUpdate"]);
 
 describe("an agent's own record, read as the chat", () => {
+  it.each(["jsonl", "zstd"])("preserves split UTF-8 bytes in %s records", (ext) => {
+    const dir = mkdtempSync(join(tmpdir(), "baya-utf8-"));
+    const path = join(dir, `record.${ext}`);
+    const encode = ext === "zstd" ? zstdCompressSync : (bytes: Buffer) => bytes;
+    try {
+      writeFileSync(path, encode(Buffer.from('{"text":"')));
+      const data = Buffer.from('中文🙂"}\n');
+      for (const byte of data) {
+        expect(recordLines(path)).toEqual([]);
+        appendFileSync(path, encode(Buffer.from([byte])));
+      }
+      expect(recordLines(path)).toEqual([{ text: "中文🙂" }]);
+    } finally {
+      forgetRecord(path);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("Claude Code: the live branch, its title, tools with their results", () => {
     const path = record([
       { type: "ai-title", aiTitle: "Fix the login" },
@@ -311,6 +335,33 @@ describe("what Claude Code's record says, as the phone shows it", () => {
       .filter((u) => u["sessionUpdate"] === "user_message_chunk")
       .map((u) => (u["content"] as Record<string, unknown>)["text"]);
     expect(said).toEqual(["/deep-research EU AI Act", "! ls", "my paste"]);
+  });
+
+  it("reads dsh's context from its request/context and assistant usage", async () => {
+    const { usageOf } = await import("../src/herdr/records.ts");
+    expect(
+      usageOf("dsh-tui", [
+        { type: "request/context", data: { contextWindow: 1_048_576 } },
+        {
+          type: "assistant/message",
+          data: {
+            message: { role: "assistant", content: [] },
+            source: { kind: "model", provider: "deepseek-account", model: "deepseek-flash" },
+            usage: {
+              inputTokens: 1865,
+              outputTokens: 356,
+              cacheReadTokens: 7168,
+              cacheWriteTokens: 0,
+              totalTokens: 9389,
+            },
+          },
+        },
+      ]),
+    ).toEqual({
+      used: 9389,
+      size: 1_048_576,
+      model: "deepseek-account/deepseek-flash",
+    });
   });
 
   it("reads Codex's context from its token counts", async () => {

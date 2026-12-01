@@ -1,5 +1,7 @@
 # Secrets and local pairing state
 .env
+# Host release signing key (never commit)
+host-signing*.pem
 .env.*
 *.jks
 *.keystore

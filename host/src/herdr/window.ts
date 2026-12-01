@@ -131,10 +131,12 @@ export class HerdrWindow implements PaneHost {
   readonly inWindow = true;
 
   private readonly core: HerdrCore;
+  private readonly readSpaces: () => Promise<SpaceInfo[]>;
   private spaces: { at: number; list: SpaceInfo[] } = { at: 0, list: [] };
 
-  constructor(core: HerdrCore = herdr) {
+  constructor(core: HerdrCore = herdr, readSpaces = windowLs) {
     this.core = core;
+    this.readSpaces = readSpaces;
   }
 
   async available(): Promise<boolean> {
@@ -144,11 +146,15 @@ export class HerdrWindow implements PaneHost {
   async prepare(): Promise<void> {}
 
   async agents(): Promise<PaneAgent[]> {
+    return (await this.list()).agents;
+  }
+
+  async list(): Promise<{ agents: PaneAgent[]; workspaces: string[] }> {
     const listed = await this.core.call("terminal.list", {});
     const terminals = (listed["terminals"] as Json[] | undefined) ?? [];
     const spaces = await this.spaceList();
     const spaceNamed = namedSpaces(terminals, spaces);
-    return terminals.flatMap((terminal) => {
+    const agents = terminals.flatMap((terminal): PaneAgent[] => {
       const labels = (terminal["labels"] as Record<string, string> | undefined) ?? {};
       const foreground = terminal["foreground"] as Json | undefined;
       const status = terminal["status"] as Json | null | undefined;
@@ -211,6 +217,7 @@ export class HerdrWindow implements PaneHost {
         },
       ];
     });
+    return { agents, workspaces: spaces.map((space) => space.name) };
   }
 
   prompt(paneId: string, text: string): Promise<Json> {
@@ -361,7 +368,7 @@ export class HerdrWindow implements PaneHost {
   /** The window's spaces, read at most every 10 s; none when it is closed. */
   private async spaceList(fresh = false): Promise<SpaceInfo[]> {
     if (!fresh && Date.now() - this.spaces.at < 10_000) return this.spaces.list;
-    const list = await windowLs().catch(() => null);
+    const list = await this.readSpaces().catch(() => null);
     if (list) this.spaces = { at: Date.now(), list };
     return this.spaces.list;
   }

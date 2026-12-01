@@ -17,6 +17,7 @@ import {
 import { join } from "node:path";
 import { writeFileAtomicSync } from "./atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "./config.ts";
+import { UPDATE_PUBLIC_KEY_PEM } from "./update_key.ts";
 
 const RELEASES_BASE = "https://api.github.com/repos/wianger/baya/releases?per_page=100";
 const OWNED_DOWNLOAD_PREFIX = "https://github.com/wianger/baya/releases/download/";
@@ -142,29 +143,86 @@ export async function latestHostRelease(): Promise<HostRelease | null> {
   return null;
 }
 
+/** Where a release public key is pinned after the first signed update. */
+const updateKeyPath = (bayaHome = BAYA_HOME): string => join(bayaHome, "update-key.pem");
+
+/**
+ * The key a release must be signed with: an explicit one, the environment's,
+ * the one compiled in, or the one pinned by an earlier signed update.
+ */
+export function configuredUpdateKey(bayaHome = BAYA_HOME): string | null {
+  const explicit = process.env["BAYA_UPDATE_PUBLIC_KEY"]?.trim();
+  if (explicit) return explicit;
+  const embedded = UPDATE_PUBLIC_KEY_PEM.trim();
+  if (embedded) return embedded;
+  try {
+    const pinned = readFileSync(updateKeyPath(bayaHome), "utf8").trim();
+    return pinned || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers the key a signed release verified against, for the next update. */
+export function pinUpdateKey(pem: string, bayaHome = BAYA_HOME): void {
+  if (bayaHome === BAYA_HOME) ensureBayaHome();
+  writeFileAtomicSync(updateKeyPath(bayaHome), pem.endsWith("\n") ? pem : `${pem}\n`, 0o600);
+}
+
+export interface InstalledRelease {
+  /** True when SHA256SUMS.sig was verified against a release key. */
+  signed: boolean;
+}
+
 /** Downloads [release]'s executable for this computer, checks and installs it. */
 export async function installRelease(
   release: HostRelease,
   executable: string,
   options: InstallReleaseOptions = {},
-): Promise<void> {
+): Promise<InstalledRelease> {
   const name = assetName();
   const url = release.assets.get(name);
   const sumsUrl = release.assets.get("SHA256SUMS");
   if (!url || !sumsUrl) throw new Error(`Release ${release.version} has no ${name}.`);
 
-  const publicKey = options.publicKeyPem ?? process.env["BAYA_UPDATE_PUBLIC_KEY"]?.trim();
   const sigUrl = release.assets.get("SHA256SUMS.sig");
-  if (publicKey && options.requireSignature && !sigUrl) {
+  const requireSignature =
+    options.requireSignature ?? process.env["BAYA_REQUIRE_SIGNATURE"] === "1";
+  let publicKey = options.publicKeyPem ?? configuredUpdateKey();
+  if ((publicKey || requireSignature) && !sigUrl) {
     throw new Error(`Release ${release.version} is missing SHA256SUMS.sig; nothing was changed.`);
   }
 
   const [binary, sums, sig] = await Promise.all([
     download(url),
     download(sumsUrl),
-    publicKey && sigUrl ? download(sigUrl) : Promise.resolve<Buffer | null>(null),
+    sigUrl ? download(sigUrl) : Promise.resolve<Buffer | null>(null),
   ]);
 
+  // A release signed with no key configured yet: trust this release's
+  // own published key once (first use), then pin it. Later releases must
+  // verify against the pinned key even if the release page changes.
+  let fetchedKey: string | null = null;
+  if (sig && !publicKey) {
+    const pubUrl = release.assets.get("SHA256SUMS.pub");
+    if (pubUrl) {
+      fetchedKey = (await download(pubUrl)).toString("utf8").trim();
+      publicKey = fetchedKey;
+    }
+    if (!publicKey) {
+      throw new Error(
+        `Release ${release.version} is signed but no release key is configured; nothing was changed.`,
+      );
+    }
+  }
+  if (publicKey && !sig) {
+    throw new Error(
+      `Release ${release.version} has no SHA256SUMS.sig; refusing an unsigned update.`,
+    );
+  }
+  if (requireSignature && !sig) {
+    throw new Error(`Release ${release.version} is not signed; refusing an unsigned update.`);
+  }
   if (publicKey && sig) {
     if (!verifySumsSignature(sums, sig.toString("utf8"), publicKey)) {
       throw new Error("SHA256SUMS signature check failed; nothing was changed.");
@@ -177,7 +235,7 @@ export async function installRelease(
     throw new Error(`${name} does not match its checksum; nothing was changed.`);
   }
 
-  // Stage and validate the new executable before touching the live binary.
+  // Stage and validate the new executable before touching the live binary or pinning TOFU key.
   const staged = `${executable}.new`;
   const backup = `${executable}.old`;
   writeFileSync(staged, binary);
@@ -187,6 +245,15 @@ export async function installRelease(
   } catch (error) {
     rmSync(staged, { force: true });
     throw error;
+  }
+
+  if (fetchedKey) {
+    try {
+      pinUpdateKey(fetchedKey);
+    } catch {
+      // The release is verified; failing to remember the key only means
+      // the next signed release is trusted on first use again.
+    }
   }
 
   if (process.platform === "win32") {
@@ -219,6 +286,7 @@ export async function installRelease(
       throw error;
     }
   }
+  return { signed: Boolean(publicKey && sig) };
 }
 
 /** Removes the copy a Windows update moved aside, once it is no longer running. */

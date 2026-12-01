@@ -12,6 +12,7 @@ import { herdrWindow } from "../herdr/window.ts";
 import { summarizeSuggestions } from "../integrations/claude_hooks.ts";
 import { isPairedKey, listPeers, markSeen, type PeerRecord } from "../pairing/storage.ts";
 import { findExecutable } from "../workspace/directories.ts";
+import { previewProxies } from "../workspace/preview_proxy.ts";
 import { AgentProcess } from "./agent_process.ts";
 import { type Json, RpcError } from "./jsonrpc.ts";
 import type { PhoneLink } from "./phone_link.ts";
@@ -74,6 +75,7 @@ export class SessionHub {
   >();
   private noPhoneAskTimer: NodeJS.Timeout | undefined;
   private peers: PeerRecord[] = [];
+  private desktopWorkspaces: string[] = [];
 
   /** Follows herdr's panes (the host does; tests don't). */
   private readonly followPanes: boolean;
@@ -164,10 +166,20 @@ export class SessionHub {
       // Agents run in two places: the herdr-app window (over herdr-core) and
       // herdr's server (its TUI). A tab that only mirrors a window agent in
       // the TUI is not a conversation of its own.
-      const [inWindow, server] = await Promise.all([
-        herdrWindow.agents().catch(() => null),
+      const [window, server] = await Promise.all([
+        herdrWindow.list().catch(() => null),
         herdrApp.list().catch(() => null),
       ]);
+      if (this.stopped) return;
+      if (window || server) {
+        const names = [...(window?.workspaces ?? []), ...(server?.workspaces ?? [])];
+        const workspaces = [...new Set(names.map((name) => name.trim()).filter(Boolean))].sort();
+        if (JSON.stringify(workspaces) !== JSON.stringify(this.desktopWorkspaces)) {
+          this.desktopWorkspaces = workspaces;
+          this.push("_baya/workspaces_changed", { workspaces });
+        }
+      }
+      const inWindow = window?.agents;
       if (!inWindow && !server) throw new Error("no herdr");
       if (inWindow && server && first) {
         await this.repairMirrors(inWindow, server.ids, server.titles);
@@ -209,8 +221,15 @@ export class SessionHub {
       }
       const panes = new Set(agents.map(([pane]) => pane.paneId));
       for (const paneId of this.closing.keys()) if (!panes.has(paneId)) this.closing.delete(paneId);
+      // A source that could not be read this round is not an empty source: a
+      // 20 s herdr timeout must not close every conversation that lives in it
+      // (and erase their stable pane aliases on the way out).
+      const windowKnown = window !== null;
+      const serverKnown = server !== null;
       for (const [id, session] of this.panes) {
         if (live.has(id)) continue;
+        const sourceKnown = session.origin === herdrWindow ? windowKnown : serverKnown;
+        if (!sourceKnown) continue;
         this.panes.delete(id);
         this.clearAsksFor(id);
         session.destroy();
@@ -437,6 +456,10 @@ export class SessionHub {
     return [...this.panes.values()]
       .filter((session) => !cwd || session.record.cwd === cwd)
       .toSorted((a, b) => b.record.updatedAt - a.record.updatedAt);
+  }
+
+  get workspaces(): readonly string[] {
+    return this.desktopWorkspaces;
   }
 
   get(id: string): Conversation | undefined {
@@ -855,6 +878,7 @@ export class SessionHub {
   /** Re-reads pairings after one was added or revoked; revoked phones are cut off. */
   async refreshPeers(): Promise<void> {
     this.peers = await listPeers();
+    previewProxies.revokeUnpaired((device) => this.isPaired(device));
     for (const phone of [...this.phones]) {
       if (phone.ready && !this.isPaired(phone.key)) {
         this.disconnect(phone);

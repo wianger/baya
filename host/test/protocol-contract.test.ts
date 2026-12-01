@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionHub } from "../src/acp/hub.ts";
 import type { Json } from "../src/acp/jsonrpc.ts";
 import { PhoneConnection } from "../src/acp/phone.ts";
+import type { PhoneLink } from "../src/acp/phone_link.ts";
 import { BAYA_META, PROTOCOL_VERSION } from "../src/acp/schema.ts";
 import { setTitleForSession } from "../src/herdr/aliases.ts";
 import type { PaneHost } from "../src/herdr/app.ts";
@@ -32,6 +33,14 @@ describe("shared Host↔App ACP protocol contract", () => {
       }
     }
     expect([...routed].sort()).toEqual([...contract.rpcMethods].sort());
+  });
+
+  it("documents every contract method in PROTOCOL.md", () => {
+    const doc = readFileSync(resolve(root, "PROTOCOL.md"), "utf8");
+    const missing = (contract.rpcMethods as string[]).filter(
+      (method) => !doc.includes(`\`${method}\``),
+    );
+    expect(missing).toEqual([]);
   });
 
   it("answers initialize, session/list, and _baya/rename in exact contract shape", async () => {
@@ -120,6 +129,71 @@ describe("shared Host↔App ACP protocol contract", () => {
       expect((renamed["session"] as Json)["title"]).toBe("Contract Renamed");
     } finally {
       conn.closed();
+      session.destroy();
+      setTitleForSession(session.id, null);
+    }
+  });
+
+  it("resumes from a cursor instead of replaying, and replays on another epoch", async () => {
+    const fakeApp = {
+      available: async () => true,
+      agents: async () => [],
+      prompt: async () => {},
+      sendText: async () => {},
+      sendKeys: async () => {},
+      screen: async () => "",
+      size: async () => null,
+      terminal: async () => null,
+      start: async () => null,
+      close: async () => {},
+    } as unknown as PaneHost;
+    const session = new PaneSession(
+      {
+        paneId: "contract:resume",
+        tabId: "t1",
+        workspaceId: "w1",
+        agent: "claude",
+        cwd: "/tmp/contract-resume",
+        title: "Resume",
+        status: "idle",
+        workspace: "main",
+        session: null,
+      },
+      fakeApp,
+      () => {},
+    );
+    const notes: { method: string; params: Json }[] = [];
+    const phone = {
+      key: "phone-resume",
+      notify: (method: string, params: Json) => notes.push({ method, params }),
+      ask: () => ({ id: 1, result: Promise.resolve(null) }),
+    } as unknown as PhoneLink;
+    try {
+      const first = await session.attach(phone, true);
+      const firstMeta = (first["_meta"] as Json)[BAYA_META] as Json;
+      const cursor = firstMeta["cursor"] as Json;
+      expect(typeof cursor["epoch"]).toBe("string");
+      expect(cursor["seq"]).toBe(0);
+
+      session.rename("Resume after a drop");
+      notes.length = 0;
+      const second = await session.attach(phone, true, {
+        epoch: cursor["epoch"],
+        seq: cursor["seq"],
+      });
+      const secondMeta = (second["_meta"] as Json)[BAYA_META] as Json;
+      expect(secondMeta["resumed"]).toBe(true);
+      expect((secondMeta["cursor"] as Json)["seq"]).toBe(2);
+      const caught = notes
+        .filter((note) => note.method === "session/update")
+        .map((note) => note.params["update"] as Json);
+      const info = caught.find((update) => update["sessionUpdate"] === "session_info_update");
+      expect(info?.["title"]).toBe("Resume after a drop");
+      expect(caught.map((update) => update["sessionUpdate"])).toContain("queue_update");
+
+      const other = await session.attach(phone, true, { epoch: "another-run", seq: 1 });
+      expect(((other["_meta"] as Json)[BAYA_META] as Json)["resumed"]).toBeUndefined();
+    } finally {
       session.destroy();
       setTitleForSession(session.id, null);
     }

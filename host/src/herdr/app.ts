@@ -187,6 +187,7 @@ class HerdrApp implements PaneHost {
     ids: Set<string>;
     titles: Map<string, string>;
     agents: PaneAgent[];
+    workspaces: string[];
   }> {
     const result = await this.call("pane.list", {});
     const panes = (result["panes"] as Json[] | undefined) ?? [];
@@ -226,7 +227,7 @@ class HerdrApp implements PaneHost {
         },
       ];
     });
-    return { ids, titles, agents };
+    return { ids, titles, agents, workspaces: [...label.values()] };
   }
 
   /** Types [text] into the agent in [paneId] and presses Enter. */

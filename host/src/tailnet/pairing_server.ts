@@ -121,11 +121,13 @@ export function serveCommand(label: HostLabel = hostLabel()): string {
  * This host's Tailscale endpoint, published by `tailscale serve` at
  * `https://<name>/baya-pair/<label>` and listening on loopback only:
  *
- * - `GET …/info` describes this host and `GET …/pair` issues a pairing code,
- *   both only to devices of this Tailscale account (403 otherwise). Serve
- *   names the caller in `Tailscale-User-Login`, trusted on loopback where
- *   nothing else can set it. Tailscale authenticates and encrypts the
- *   request, so the host key arrives as safely as through a QR code.
+ * - `GET …/info` describes this host, and `POST …/pair` returns the pending
+ *   pairing code, to devices of this Tailscale account (403 otherwise).
+ *   Serve names the caller in `Tailscale-User-Login`; since another local
+ *   process could set that header too, `/pair` also requires a pairing
+ *   window the computer's user opened with `baya pair` (otherwise 503).
+ *   Tailscale authenticates and encrypts the request, so the host key
+ *   arrives as safely as through a QR code.
  * - a WebSocket upgrade on `…/direct` is a phone connecting with nothing
  *   but `tailscale serve` in between (see [DirectServer]).
  */

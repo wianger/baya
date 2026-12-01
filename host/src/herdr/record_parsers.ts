@@ -10,7 +10,7 @@ import { agySteps } from "./agy.ts";
 export type Update = Json;
 
 const BAYA_IMAGE_PATH_LINE =
-  /^\s*((?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif)))\s*$/iu;
+  /^\s*@?((?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif)))\s*$/iu;
 
 const MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -21,7 +21,10 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
-const IMAGE_CACHE_LIMIT = 96;
+const IMAGE_CACHE_LIMIT = 48;
+/** Base64 text kept for user photos, across all cached entries. */
+const IMAGE_CACHE_BYTES = 32 * 1024 * 1024;
+let imageCacheBytes = 0;
 const imageCache = new Map<string, { mtimeMs: number; data: string; mimeType: string }>();
 
 function readCachedUserImage(path: string): { data: string; mimeType: string } | null {
@@ -33,13 +36,21 @@ function readCachedUserImage(path: string): { data: string; mimeType: string } |
     if (cached && cached.mtimeMs === stat.mtimeMs) {
       return { data: cached.data, mimeType: cached.mimeType };
     }
+    if (cached) {
+      imageCache.delete(path);
+      imageCacheBytes -= cached.data.length;
+    }
     const mimeType = MIME_BY_EXT[extname(path).toLowerCase()];
     if (!mimeType) return null;
     const data = readFileSync(path).toString("base64");
     imageCache.set(path, { mtimeMs: stat.mtimeMs, data, mimeType });
-    if (imageCache.size > IMAGE_CACHE_LIMIT) {
+    imageCacheBytes += data.length;
+    while (imageCache.size > IMAGE_CACHE_LIMIT || imageCacheBytes > IMAGE_CACHE_BYTES) {
       const oldest = imageCache.keys().next().value;
-      if (oldest !== undefined) imageCache.delete(oldest);
+      if (oldest === undefined) break;
+      const dropped = imageCache.get(oldest);
+      imageCache.delete(oldest);
+      if (dropped) imageCacheBytes -= dropped.data.length;
     }
     return { data, mimeType };
   } catch {
@@ -55,13 +66,13 @@ function readCachedUserImage(path: string): { data: string; mimeType: string } |
 export function userMessageUpdates(rawText: string, messageId: string): Update[] {
   const lines = rawText.split(/\r?\n/u);
   const keptLines: string[] = [];
-  const images: { data: string; mimeType: string }[] = [];
+  const images: { data: string; mimeType: string; path: string }[] = [];
   for (const line of lines) {
     const match = BAYA_IMAGE_PATH_LINE.exec(line);
     if (match) {
       const loaded = readCachedUserImage(match[1]!);
       if (loaded) {
-        images.push(loaded);
+        images.push({ ...loaded, path: match[1]! });
         continue;
       }
     }
@@ -80,6 +91,7 @@ export function userMessageUpdates(rawText: string, messageId: string): Update[]
       sessionUpdate: "user_message_chunk",
       messageId,
       content: { type: "image", data: img.data, mimeType: img.mimeType },
+      _meta: { baya: { attachmentPath: img.path } },
     });
   }
   return updates;
@@ -258,8 +270,8 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
     if (
       line["type"] === "user" &&
       line["isMeta"] !== true &&
-      typeof line["message"] === "object" &&
-      typeof (line["message"] as Json)["content"] === "string" &&
+      isObject(line["message"]) &&
+      typeof line["message"]["content"] === "string" &&
       typeof parent === "string" &&
       stoppedAt.has(parent) &&
       !seen.has(line) &&
@@ -273,13 +285,36 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
   const updates: Update[] = [];
   for (const line of chain) {
     // A message sent while the agent worked, taken in mid-turn: its words
-    // alone, or (with photos) its blocks' words.
+    // alone, or (with photos) its blocks' words and inline images.
     const queued = line["attachment"];
     if (line["type"] === "attachment" && isObject(queued) && queued["type"] === "queued_command") {
       const prompt = queued["prompt"];
       const said = personText(typeof prompt === "string" ? prompt : plain(prompt));
       const id = typeof line["uuid"] === "string" ? line["uuid"] : String(updates.length);
-      if (said) updates.push(...userMessageUpdates(said, id));
+      if (said) {
+        updates.push(...userMessageUpdates(said, id));
+      } else {
+        // Photo-only queued command: emit inline image blocks so the prompt
+        // still clears the queue and displays its photo on replay.
+        for (const block of blocks(prompt)) {
+          if (block["type"] !== "image") continue;
+          const source = isObject(block["source"]) ? block["source"] : block;
+          const data = typeof source["data"] === "string" ? source["data"] : "";
+          const mimeType =
+            typeof source["media_type"] === "string"
+              ? source["media_type"]
+              : typeof source["mimeType"] === "string"
+                ? source["mimeType"]
+                : "image/png";
+          if (data) {
+            updates.push({
+              sessionUpdate: "user_message_chunk",
+              messageId: id,
+              content: { type: "image", data, mimeType },
+            });
+          }
+        }
+      }
       continue;
     }
     if (line["type"] !== "user" && line["type"] !== "assistant") continue;
@@ -326,7 +361,7 @@ export function fromClaude(lines: Json[]): { updates: Update[]; title: string | 
       }
     }
   }
-  return { updates, title };
+  return { updates: coalesceAdjacentThoughts(updates), title };
 }
 
 // ── Antigravity (agy) ───────────────────────────────────────────────
@@ -370,7 +405,7 @@ export function fromAgy(path: string): { updates: Update[]; title: string | null
         break;
     }
   }
-  return { updates, title };
+  return { updates: coalesceAdjacentThoughts(updates), title };
 }
 
 // ── Pi ──────────────────────────────────────────────────────────────────
@@ -428,7 +463,7 @@ export function fromPi(lines: Json[]): { updates: Update[]; title: string | null
       );
     }
   }
-  return { updates, title };
+  return { updates: coalesceAdjacentThoughts(updates), title };
 }
 
 // ── Codex ───────────────────────────────────────────────────────────────
@@ -482,7 +517,7 @@ export function fromCodex(lines: Json[]): { updates: Update[]; title: string | n
       default:
     }
   }
-  return { updates, title: null };
+  return { updates: coalesceAdjacentThoughts(updates), title: null };
 }
 
 /**
@@ -551,5 +586,37 @@ export function fromDsh(lines: Json[]): { updates: Update[]; title: string | nul
       }
     }
   }
-  return { updates, title };
+  return { updates: coalesceAdjacentThoughts(updates), title };
+}
+
+/**
+ * Merges back-to-back `agent_thought_chunk` updates (with no intervening tool,
+ * reply, or user update) into one thought block so multi-step reasoning never
+ * displays stacked duplicate "Thought process >" rows.
+ */
+function coalesceAdjacentThoughts(updates: Update[]): Update[] {
+  const out: Update[] = [];
+  for (const update of updates) {
+    const prev = out.at(-1);
+    if (
+      update["sessionUpdate"] === "agent_thought_chunk" &&
+      prev?.["sessionUpdate"] === "agent_thought_chunk"
+    ) {
+      const prevContent = prev["content"] as Json | undefined;
+      const nextContent = update["content"] as Json | undefined;
+      if (typeof prevContent?.["text"] === "string" && typeof nextContent?.["text"] === "string") {
+        const left = prevContent["text"].trimEnd();
+        const right = nextContent["text"].trimStart();
+        if (right && left !== right && !left.endsWith(right)) {
+          out[out.length - 1] = {
+            ...prev,
+            content: { ...prevContent, text: left ? `${left}\n\n${right}` : right },
+          };
+        }
+        continue;
+      }
+    }
+    out.push(update);
+  }
+  return out;
 }

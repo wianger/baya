@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -26,6 +26,84 @@ function fakeCore(terminals: Json[]) {
 }
 
 describe("HerdrWindow", () => {
+  it("discovers a named workspace without any running Agent", async () => {
+    const { core, calls } = fakeCore([]);
+    const window = new HerdrWindow(core, async () => [
+      { id: "space-inkflow", name: "inkflow", folder: "/code/inkflow" },
+    ]);
+    expect(await window.list()).toEqual({ agents: [], workspaces: ["inkflow"] });
+    await window.start("pi", "/code/inkflow", [], "inkflow");
+    expect(calls.find((call) => call.method === "terminal.run")?.params).toMatchObject({
+      labels: { "herdr.space": "space-inkflow" },
+    });
+  });
+
+  it("merges a live Codex reply with its record and replays it in history order", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "baya-codex-display-"));
+    const record = join(dir, "rollout.jsonl");
+    const line = (id: string, role: string, text: string) =>
+      `${JSON.stringify({ type: "response_item", payload: { id, type: "message", role, content: [{ text }] } })}\n`;
+    const { core } = fakeCore([]);
+    const session = new PaneSession(
+      {
+        paneId: "t3",
+        tabId: "tab",
+        workspaceId: "ws",
+        agent: "codex",
+        cwd: dir,
+        title: "Codex",
+        workspace: "demo",
+        status: "idle",
+        session: { kind: "path", value: record },
+      },
+      new HerdrWindow(core),
+      () => {},
+      0,
+      { codex: null },
+    );
+    const received: string[] = [];
+    const phone = {
+      key: "phone",
+      ask: () => ({ id: 1, result: Promise.resolve({}) }),
+      notify: (_method: string, params: Json) => {
+        const update = params["update"] as Json;
+        if (
+          ["agent_message_chunk", "user_message_chunk"].includes(String(update["sessionUpdate"]))
+        ) {
+          received.push(String((update["content"] as Json)["text"]));
+        }
+      },
+    };
+    const live = session as unknown as {
+      mergeCodexLiveText: (update: Json) => Json | null;
+      read: () => void;
+    };
+    const delta = (text: string) => ({
+      sessionUpdate: "agent_message_chunk",
+      messageId: "live",
+      content: { type: "text", text },
+    });
+    try {
+      writeFileSync(record, line("old", "assistant", "Old answer"));
+      await session.attach(phone, true);
+      expect(received).toEqual(["Old answer"]);
+      received.length = 0;
+      expect(live.mergeCodexLiveText(delta("New answer"))).toEqual(delta("New answer"));
+      appendFileSync(
+        record,
+        line("u", "user", "Follow up") + line("live", "assistant", "New answer"),
+      );
+      live.read();
+      expect(received).toEqual(["Follow up"]);
+      received.length = 0;
+      appendFileSync(record, line("third", "assistant", "Third answer"));
+      await session.attach(phone, true);
+      expect(received).toEqual(["Old answer", "Follow up", "New answer", "Third answer"]);
+    } finally {
+      session.destroy();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("names a renamed session's terminal for the phone, and clears it", async () => {
     const { core, calls } = fakeCore([]);
     const window = new HerdrWindow(core);
@@ -146,6 +224,7 @@ describe("HerdrWindow", () => {
             data: pngBytes.toString("base64"),
             mimeType: "image/png",
           },
+          _meta: { baya: { attachmentPath: imgPath } },
         },
       ]);
     } finally {

@@ -7,10 +7,12 @@ import {
   assetName,
   cleanUpAfterUpdate,
   compareVersions,
+  configuredUpdateKey,
   expectedDigest,
   installRelease,
   latestHostRelease,
   newestRelease,
+  pinUpdateKey,
   verifySumsSignature,
 } from "../src/update.ts";
 
@@ -46,6 +48,16 @@ describe("self update", () => {
     const sums = `${"b".repeat(64)}  baya-darwin-arm64\n${digest}  baya-linux-x64\n`;
     expect(expectedDigest(sums, "baya-linux-x64")).toBe(digest);
     expect(expectedDigest(sums, "baya-win32-x64.exe")).toBeNull();
+  });
+
+  test("pins the release key it verified against", () => {
+    const dir = mkdtempSync(join(tmpdir(), "baya-upd-key-"));
+    dirs.push(dir);
+    const { publicKey } = generateKeyPairSync("ed25519");
+    const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    expect(configuredUpdateKey(dir)).toBeNull();
+    pinUpdateKey(pubPem, dir);
+    expect(configuredUpdateKey(dir)).toBe(pubPem.trim());
   });
 
   test("installRelease refuses untrusted URLs and mismatched checksums", async () => {
@@ -198,6 +210,21 @@ describe("self update", () => {
         },
         exe,
         { publicKeyPem: pubPem, requireSignature: true },
+      ),
+    ).rejects.toThrow(/missing SHA256SUMS\.sig/);
+
+    // A configured key also refuses an unsigned release without being asked.
+    await expect(
+      installRelease(
+        {
+          version: "9.9.9",
+          assets: new Map([
+            [name, `${base}/${name}`],
+            ["SHA256SUMS", `${base}/SHA256SUMS`],
+          ]),
+        },
+        exe,
+        { publicKeyPem: pubPem },
       ),
     ).rejects.toThrow(/missing SHA256SUMS\.sig/);
 

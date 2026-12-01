@@ -226,6 +226,7 @@ export class PhoneConnection implements HubPhone {
           sessions: this.hub
             .list(typeof params["cwd"] === "string" ? params["cwd"] : undefined)
             .map((session) => session.info()),
+          _meta: { [BAYA_META]: { workspaces: this.hub.workspaces } },
         };
       case "session/new": {
         const cwd = await resolveDirectory(stringParam(params, "cwd"));
@@ -266,7 +267,7 @@ export class PhoneConnection implements HubPhone {
         return { sessionId: inPane.id, ...setup };
       }
       case "session/load":
-        return this.session(params).attach(this, true);
+        return this.session(params).attach(this, true, bayaMeta(params)["resume"]);
       case "_baya/history_page": {
         const sess = this.session(params);
         if ("historyPage" in sess && typeof sess.historyPage === "function") {
@@ -426,6 +427,7 @@ export class PhoneConnection implements HubPhone {
           method,
           params,
           () => this.session(params).record.cwd,
+          { key: this.key, isPaired: () => this.hub.isPaired(this.key) },
         );
         if (delegated !== UNHANDLED) return delegated;
         throw RpcError.methodNotFound(method);

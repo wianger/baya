@@ -12,7 +12,7 @@
  *    HMR upgrades (`upgrade` events) carry that cookie and tunnel straight to
  *    `127.0.0.1:<targetPort>`.
  */
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   createServer,
   request as httpRequest,
@@ -32,16 +32,14 @@ interface PreviewEntry {
   targetPort: number;
   listenPort: number;
   server: Server;
-  sessionSecret: string;
-  tokens: Map<string, number>;
-  lastActive: number;
+  tokens: Map<string, { device: string; expires: number }>;
+  access: Map<string, PreviewAccess>;
   idleTimer: NodeJS.Timeout;
 }
 
-function sameSecret(a: string, b: string): boolean {
-  const left = Buffer.from(a, "utf8");
-  const right = Buffer.from(b, "utf8");
-  return left.length === right.length && timingSafeEqual(left, right);
+interface PreviewAccess {
+  device: string;
+  active: Set<() => void>;
 }
 
 function parseCookie(header: string | undefined, name: string): string | null {
@@ -50,7 +48,7 @@ function parseCookie(header: string | undefined, name: string): string | null {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     if (part.slice(0, eq).trim() === name) {
-      return decodeURIComponent(part.slice(eq + 1).trim());
+      return part.slice(eq + 1).trim();
     }
   }
   return null;
@@ -58,6 +56,7 @@ function parseCookie(header: string | undefined, name: string): string | null {
 
 export class PreviewProxyManager {
   private readonly proxies = new Map<number, PreviewEntry>();
+  private readonly opening = new Map<number, Promise<PreviewEntry>>();
   private readonly bindHost: string;
 
   constructor(bindHost = "127.0.0.1") {
@@ -67,7 +66,9 @@ export class PreviewProxyManager {
   /** Opens (or reuses) an authenticated HTTP+WebSocket proxy for `127.0.0.1:<targetPort>`. */
   async open(
     targetPort: number,
+    device: string,
     initialPath?: string,
+    stillPaired: () => boolean = () => true,
   ): Promise<{
     targetPort: number;
     proxyPort: number;
@@ -77,16 +78,35 @@ export class PreviewProxyManager {
     if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
       throw RpcError.invalidParams("port must be an integer between 1 and 65535.");
     }
+    if (targetPort === 7480 || targetPort === 7481) {
+      throw RpcError.invalidParams("Refusing to proxy Baya's internal service port.");
+    }
+    if (!stillPaired()) throw new RpcError(-32000, "This phone is no longer paired.");
     let entry = this.proxies.get(targetPort);
     if (!entry) {
-      entry = await this.createEntry(targetPort);
-      this.proxies.set(targetPort, entry);
+      let opening = this.opening.get(targetPort);
+      if (!opening) {
+        opening = this.createEntry(targetPort)
+          .then((created) => {
+            this.proxies.set(targetPort, created);
+            this.touch(created);
+            return created;
+          })
+          .finally(() => this.opening.delete(targetPort));
+        this.opening.set(targetPort, opening);
+      }
+      entry = await opening;
     }
+    if (!stillPaired()) throw new RpcError(-32000, "This phone is no longer paired.");
     this.touch(entry);
     const token = randomBytes(24).toString("base64url");
-    entry.tokens.set(token, Date.now() + EXCHANGE_TTL_MS);
+    const now = Date.now();
+    for (const [key, invite] of entry.tokens) {
+      if (invite.expires <= now) entry.tokens.delete(key);
+    }
+    entry.tokens.set(token, { device, expires: now + EXCHANGE_TTL_MS });
     const safeNext =
-      initialPath?.startsWith("/") && !initialPath.startsWith("//")
+      initialPath?.startsWith("/") && !initialPath.startsWith("//") && !initialPath.includes("\\")
         ? `&next=${encodeURIComponent(initialPath)}`
         : "";
     return {
@@ -130,12 +150,30 @@ export class PreviewProxyManager {
     if (!entry) return false;
     this.proxies.delete(targetPort);
     clearTimeout(entry.idleTimer);
+    for (const access of entry.access.values()) {
+      for (const close of access.active) close();
+    }
+    entry.access.clear();
+    entry.tokens.clear();
     await new Promise<void>((resolve) => entry.server.close(() => resolve()));
     return true;
   }
 
   async closeAll(): Promise<void> {
     await Promise.all([...this.proxies.keys()].map((port) => this.close(port)));
+  }
+
+  revokeUnpaired(isPaired: (device: string) => boolean): void {
+    for (const entry of this.proxies.values()) {
+      for (const [token, invite] of entry.tokens) {
+        if (!isPaired(invite.device)) entry.tokens.delete(token);
+      }
+      for (const [secret, access] of entry.access) {
+        if (isPaired(access.device)) continue;
+        entry.access.delete(secret);
+        for (const close of access.active) close();
+      }
+    }
   }
 
   list(): { targetPort: number; proxyPort: number }[] {
@@ -146,7 +184,6 @@ export class PreviewProxyManager {
   }
 
   private touch(entry: PreviewEntry): void {
-    entry.lastActive = Date.now();
     clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => {
       void this.close(entry.targetPort);
@@ -154,22 +191,18 @@ export class PreviewProxyManager {
     entry.idleTimer.unref?.();
   }
 
-  private isAuthorized(entry: PreviewEntry, req: IncomingMessage): boolean {
+  private authorizedAccess(entry: PreviewEntry, req: IncomingMessage): PreviewAccess | undefined {
     const cookie = parseCookie(req.headers.cookie, COOKIE_NAME);
-    return cookie !== null && sameSecret(cookie, entry.sessionSecret);
+    return cookie === null ? undefined : entry.access.get(cookie);
   }
 
   private async createEntry(targetPort: number): Promise<PreviewEntry> {
-    const sessionSecret = randomBytes(32).toString("base64url");
-    const tokens = new Map<string, number>();
-
     const entry: PreviewEntry = {
       targetPort,
       listenPort: 0,
       server: null as unknown as Server,
-      sessionSecret,
-      tokens,
-      lastActive: Date.now(),
+      tokens: new Map(),
+      access: new Map(),
       idleTimer: setTimeout(() => {}, IDLE_TTL_MS),
     };
     clearTimeout(entry.idleTimer);
@@ -204,30 +237,40 @@ export class PreviewProxyManager {
     overrideUrl?: string,
     mountPrefix = "",
   ): void {
-    this.touch(entry);
     const effectiveUrl = overrideUrl ?? req.url ?? "/";
-    const parsed = new URL(effectiveUrl, "http://127.0.0.1");
+    let parsed: URL;
+    try {
+      parsed = new URL(effectiveUrl, "http://127.0.0.1");
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Invalid preview URL.");
+      return;
+    }
 
     // One-time token -> HttpOnly cookie exchange.
     if (parsed.pathname === AUTH_PATH) {
       const token = parsed.searchParams.get("token") ?? "";
-      const expires = entry.tokens.get(token);
-      const now = Date.now();
-      for (const [k, exp] of entry.tokens) {
-        if (exp <= now) entry.tokens.delete(k);
-      }
-      if (!expires || expires <= now) {
+      const invite = entry.tokens.get(token);
+      entry.tokens.delete(token);
+      if (!invite || invite.expires <= Date.now()) {
         res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Invalid or expired preview token.");
         return;
       }
-      entry.tokens.delete(token);
+      this.touch(entry);
+      let secret = [...entry.access].find(([, access]) => access.device === invite.device)?.[0];
+      if (!secret) {
+        secret = randomBytes(32).toString("base64url");
+        entry.access.set(secret, { device: invite.device, active: new Set() });
+      }
       const next = parsed.searchParams.get("next") ?? "/";
-      const safeNext = next.startsWith("/") && !next.startsWith("//") ? next : "/";
+      const safeNext =
+        next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/";
       const cookiePath = mountPrefix ? `${mountPrefix}/` : "/";
       const location = mountPrefix ? `${mountPrefix}${safeNext}` : safeNext;
+      const secureFlag = mountPrefix ? "; Secure" : "";
       res.writeHead(302, {
-        "Set-Cookie": `${COOKIE_NAME}=${encodeURIComponent(entry.sessionSecret)}; Path=${cookiePath}; HttpOnly; SameSite=Lax`,
+        "Set-Cookie": `${COOKIE_NAME}=${secret}; Path=${cookiePath}; HttpOnly; SameSite=Lax${secureFlag}`,
         Location: location,
         "Cache-Control": "no-store",
       });
@@ -235,14 +278,22 @@ export class PreviewProxyManager {
       return;
     }
 
-    if (!this.isAuthorized(entry, req)) {
+    const access = this.authorizedAccess(entry, req);
+    if (!access) {
       res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Unauthorized preview session.");
       return;
     }
+    this.touch(entry);
 
-    const headers = { ...req.headers, host: `127.0.0.1:${entry.targetPort}` };
+    const headers: Record<string, string | string[] | undefined> = {
+      ...req.headers,
+      host: `127.0.0.1:${entry.targetPort}`,
+    };
     delete headers["cookie"];
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase().startsWith("tailscale-")) delete headers[key];
+    }
     const upstream = httpRequest(
       {
         host: "127.0.0.1",
@@ -252,7 +303,7 @@ export class PreviewProxyManager {
         headers,
       },
       (upRes) => {
-        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        res.writeHead(upRes.statusCode ?? 502, { ...upRes.headers, "cache-control": "no-store" });
         upRes.pipe(res);
       },
     );
@@ -261,6 +312,15 @@ export class PreviewProxyManager {
         res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
       }
       res.end(`Preview target 127.0.0.1:${entry.targetPort} is unavailable.`);
+    });
+    const close = () => {
+      res.destroy();
+      upstream.destroy();
+    };
+    access.active.add(close);
+    res.once("close", () => {
+      access.active.delete(close);
+      upstream.destroy();
     });
     req.pipe(upstream);
   }
@@ -272,12 +332,13 @@ export class PreviewProxyManager {
     head: Buffer,
     overrideUrl?: string,
   ): void {
-    this.touch(entry);
-    if (!this.isAuthorized(entry, req)) {
+    const access = this.authorizedAccess(entry, req);
+    if (!access) {
       clientSocket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       clientSocket.destroy();
       return;
     }
+    this.touch(entry);
     const effectiveUrl = overrideUrl ?? req.url ?? "/";
     const upstream = netConnect(entry.targetPort, "127.0.0.1", () => {
       // Reconstruct the HTTP upgrade request line & headers cleanly.
@@ -299,6 +360,16 @@ export class PreviewProxyManager {
     });
     upstream.on("error", () => clientSocket.destroy());
     clientSocket.on("error", () => upstream.destroy());
+    const close = () => {
+      clientSocket.destroy();
+      upstream.destroy();
+    };
+    access.active.add(close);
+    clientSocket.once("close", () => {
+      access.active.delete(close);
+      upstream.destroy();
+    });
+    upstream.once("close", () => clientSocket.destroy());
   }
 }
 

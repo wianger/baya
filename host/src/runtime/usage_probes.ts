@@ -10,7 +10,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "../acp/jsonrpc.ts";
-import { agySteps } from "../herdr/agy.ts";
+import { agyFolder as agyRecordFolder, agySteps } from "../herdr/agy.ts";
 import { type HerdrCore, herdr } from "../herdr/core.ts";
 import { findExecutable } from "../workspace/directories.ts";
 import type { AgentQuota, QuotaWindow } from "./quotas.ts";
@@ -91,6 +91,40 @@ export function agyUsage(screen: string, now = Date.now()): AgentQuota | null {
   return { agent: "agy", plan, windows, seenAt: now };
 }
 
+/**
+ * dsh's `/balance` report: the DeepSeek wallet's total, its granted and
+ * topped-up halves, and whether the account can still spend. Amounts stay
+ * strings exactly as the platform sent them.
+ */
+export function dshBalance(screen: string, now = Date.now()): AgentQuota | null {
+  const lines = screen.split("\n").map((line) => line.trim());
+  // Scan from the end so an earlier "loading…" or error line never shadows the latest result.
+  const summary = [...lines].reverse().find((line) => /DeepSeek\s*(?:余额|balance)/iu.test(line));
+  if (!summary) return null;
+  if (/(?:查询失败|query failed)/iu.test(summary)) return null;
+  const totalMatch = /([$¥￥])\s*([\d.,]+)/u.exec(summary);
+  const total = totalMatch?.[2] ?? null;
+  const detail =
+    /(CNY|USD)[^\n]*?(?:总额|total)\s*[$¥￥]?\s*([\d.,]+)[^\n]*?(?:赠送|granted)\s*[$¥￥]?\s*([\d.,]+)[^\n]*?(?:充值|topped up)\s*[$¥￥]?\s*([\d.,]+)/iu.exec(
+      lines.join("\n"),
+    );
+  if (!total && !detail) return null;
+  const available = !/(?:不可用|unavailable)/iu.test(summary);
+  return {
+    agent: "dsh",
+    plan: null,
+    windows: [],
+    balance: {
+      currency: detail?.[1]?.toUpperCase() ?? (totalMatch?.[1] === "$" ? "USD" : "CNY"),
+      total: total ?? detail?.[2] ?? "0",
+      granted: detail?.[3] ?? null,
+      toppedUp: detail?.[4] ?? null,
+      available,
+    },
+    seenAt: now,
+  };
+}
+
 /** A folder Claude Code already trusts, so it opens without asking. */
 function claudeFolder(): string | null {
   try {
@@ -134,13 +168,20 @@ function agyIds(): Set<string> {
   }
 }
 
-/** Antigravity's conversations the probe started, if nobody spoke in them. */
-function dropProbeConversations(before: Set<string>): void {
+/**
+ * Antigravity's empty conversation created specifically by this probe in [cwd].
+ * Never touches conversations in other workspaces or any DB with recorded steps
+ * so a live session opened by the user during the probe window is never deleted.
+ */
+function dropProbeConversations(before: Set<string>, cwd: string): void {
+  const targetFolder = cwd.replace(/[\\/]+$/u, "");
   for (const name of agyIds()) {
     if (before.has(name)) continue;
     const path = join(agyConversations(), name);
     try {
-      if (agySteps(path).some((s) => s.kind === "user")) continue;
+      const folder = agyRecordFolder(path)?.replace(/[\\/]+$/u, "") ?? null;
+      if (folder !== targetFolder) continue;
+      if (agySteps(path).length > 0) continue;
     } catch {
       continue;
     }
@@ -149,8 +190,10 @@ function dropProbeConversations(before: Set<string>): void {
 }
 
 interface Probe {
-  agent: "claude" | "agy";
+  agent: "claude" | "agy" | "dsh";
   command: string;
+  /** The command whose panel shows the limits (`/usage`, `/balance`). */
+  panel: string;
   /** A folder the agent opens in without asking to trust it. */
   folder: () => string | null;
   /** Keys that clear what the agent shows first (a promotion). */
@@ -158,9 +201,36 @@ interface Probe {
   read: (screen: string) => AgentQuota | null;
 }
 
+/** A folder dsh already uses; its TUI has no trust dialog. */
+function dshFolder(): string | null {
+  return existsSync(join(homedir(), ".dsh")) ? homedir() : null;
+}
+
 export const PROBES: Probe[] = [
-  { agent: "claude", command: "claude", folder: claudeFolder, clear: [], read: claudeUsage },
-  { agent: "agy", command: "agy", folder: agyFolder, clear: ["esc"], read: agyUsage },
+  {
+    agent: "claude",
+    command: "claude",
+    panel: "/usage",
+    folder: claudeFolder,
+    clear: [],
+    read: claudeUsage,
+  },
+  {
+    agent: "agy",
+    command: "agy",
+    panel: "/usage",
+    folder: agyFolder,
+    clear: ["esc"],
+    read: agyUsage,
+  },
+  {
+    agent: "dsh",
+    command: "dsh-tui",
+    panel: "/balance",
+    folder: dshFolder,
+    clear: [],
+    read: dshBalance,
+  },
 ];
 
 /** Runs one probe: the agent's `/usage`, read off its screen. */
@@ -198,7 +268,7 @@ export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<
       await sleep(500);
     }
     for (let attempt = 0; attempt < 2; attempt++) {
-      await core.call("terminal.send", { terminal, text: "/usage" });
+      await core.call("terminal.send", { terminal, text: spec.panel });
       for (let i = 0; i < 8; i++) {
         await sleep(1000);
         // The plan is on the banner, which the panel may cover.
@@ -213,7 +283,7 @@ export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<
     await core.call("terminal.kill", { terminal }).catch(() => {});
     await sleep(500);
     await core.call("terminal.rm", { terminal }).catch(() => {});
-    if (before) dropProbeConversations(before);
+    if (before) dropProbeConversations(before, cwd);
   }
 }
 
@@ -222,9 +292,14 @@ const known = new Map<string, AgentQuota>();
 let lastRun = 0;
 let running: Promise<void> | null = null;
 
-/** What the probes last read. */
-export function probedQuotas(): AgentQuota[] {
-  return [...known.values()];
+/** What the probes last read, with any expired reset windows zeroed out. */
+export function probedQuotas(now = Date.now()): AgentQuota[] {
+  return [...known.values()].map((quota) => ({
+    ...quota,
+    windows: quota.windows.map((w) =>
+      w.resetsAt !== null && w.resetsAt <= now ? { ...w, usedPct: 0, resetsAt: null } : w,
+    ),
+  }));
 }
 
 /** True while a probe runs (the phone asks again shortly). */
@@ -238,9 +313,20 @@ export function probing(): boolean {
  */
 export function refreshProbes(core: HerdrCore = herdr): void {
   if (running || Date.now() - lastRun < TTL_MS) return;
-  lastRun = Date.now();
   running = (async () => {
     if (!(await core.available())) return;
+    lastRun = Date.now();
+    // Clean up any orphaned probe terminals left behind by a prior host crash.
+    const listed = await core.call("terminal.list", {}).catch(() => null);
+    const terminals = (listed?.["terminals"] as Json[] | undefined) ?? [];
+    for (const t of terminals) {
+      const labels = t["labels"] as Record<string, string> | undefined;
+      const address = typeof t["address"] === "string" ? t["address"] : "";
+      if (address && labels?.["baya.probe"]) {
+        await core.call("terminal.kill", { terminal: address }).catch(() => {});
+        await core.call("terminal.rm", { terminal: address }).catch(() => {});
+      }
+    }
     for (const spec of PROBES) {
       const cwd = spec.folder();
       if (!cwd || !(await findExecutable(spec.command))) continue;

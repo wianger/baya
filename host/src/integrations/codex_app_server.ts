@@ -58,10 +58,12 @@ export function mapCodexNotification(method: string, params: Json): CodexThreadE
     case "item/reasoning/textDelta": {
       const delta = typeof params["delta"] === "string" ? params["delta"] : "";
       if (!delta) return null;
+      const itemId = typeof params["itemId"] === "string" ? params["itemId"] : undefined;
       return {
         threadId,
         update: {
           sessionUpdate: "agent_thought_chunk",
+          ...(itemId ? { messageId: itemId } : {}),
           content: { type: "text", text: delta },
         } as Update,
       };

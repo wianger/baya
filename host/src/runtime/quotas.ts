@@ -21,10 +21,21 @@ export interface QuotaWindow {
   resetsText?: string | null;
 }
 
+export interface AgentBalance {
+  currency: string;
+  /** Decimal strings, as the provider sends them (never floats). */
+  total: string;
+  granted: string | null;
+  toppedUp: string | null;
+  available: boolean;
+}
+
 export interface AgentQuota {
   agent: string;
   plan: string | null;
   windows: QuotaWindow[];
+  /** A wallet balance instead of time windows (DeepSeek). */
+  balance?: AgentBalance;
   /** When the agent last reported it (Unix ms). */
   seenAt: number;
 }
@@ -45,7 +56,13 @@ function newestSessions(dir: string, limit: number): string[] {
       if (found.length >= limit * 4) return;
       const path = join(at, name);
       if (depth < 3) walk(path, depth + 1);
-      else if (name.endsWith(".jsonl")) found.push({ path, at: statSync(path).mtimeMs });
+      else if (name.endsWith(".jsonl")) {
+        try {
+          found.push({ path, at: statSync(path).mtimeMs });
+        } catch {
+          // File rotated or deleted mid-scan.
+        }
+      }
     }
   };
   walk(dir, 0);
@@ -57,18 +74,23 @@ function newestSessions(dir: string, limit: number): string[] {
 
 /** The last [bytes] of [path], whole lines only. */
 function tailLines(path: string, bytes: number): string[] {
-  const size = statSync(path).size;
-  const start = Math.max(0, size - bytes);
-  const buffer = Buffer.alloc(size - start);
-  const fd = openSync(path, "r");
   try {
-    readSync(fd, buffer, 0, buffer.length, start);
-  } finally {
-    closeSync(fd);
+    const size = statSync(path).size;
+    const start = Math.max(0, size - bytes);
+    const buffer = Buffer.alloc(size - start);
+    const fd = openSync(path, "r");
+    let got = 0;
+    try {
+      got = readSync(fd, buffer, 0, buffer.length, start);
+    } finally {
+      closeSync(fd);
+    }
+    const lines = buffer.subarray(0, got).toString("utf8").split("\n");
+    if (start > 0) lines.shift();
+    return lines;
+  } catch {
+    return [];
   }
-  const lines = buffer.toString("utf8").split("\n");
-  if (start > 0) lines.shift();
-  return lines;
 }
 
 /**
@@ -110,11 +132,19 @@ export function codexQuota(home = codexHome(), now = Date.now()): AgentQuota | n
       ].filter((w): w is QuotaWindow => w !== null);
       if (windows.length === 0) continue;
       const stamp = Date.parse(String(parsed["timestamp"] ?? ""));
+      let fallbackMtime = now;
+      if (!Number.isFinite(stamp)) {
+        try {
+          fallbackMtime = statSync(path).mtimeMs;
+        } catch {
+          fallbackMtime = now;
+        }
+      }
       return {
         agent: "codex",
         plan: typeof limits["plan_type"] === "string" ? limits["plan_type"] : null,
         windows,
-        seenAt: Number.isFinite(stamp) ? stamp : statSync(path).mtimeMs,
+        seenAt: Number.isFinite(stamp) ? stamp : fallbackMtime,
       };
     }
   }

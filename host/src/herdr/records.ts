@@ -10,6 +10,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { zstdDecompressSync } from "node:zlib";
 import { isObject, type Json } from "../acp/jsonrpc.ts";
 import { agyRecord, agyRecordsIn, agyUsage, lastWrite } from "./agy.ts";
@@ -182,12 +183,13 @@ function codexFolder(file: string): string | null {
     try {
       // Its first line carries the instructions too: read up to its end.
       let first = "";
+      const decoder = new StringDecoder("utf8");
       const buffer = Buffer.alloc(65_536);
       for (let at = 0; at < 4_000_000; at += buffer.length) {
         const got = readSync(fd, buffer, 0, buffer.length, at);
-        const chunk = buffer.subarray(0, got).toString("utf8");
-        const end = chunk.indexOf("\n");
-        first += end < 0 ? chunk : chunk.slice(0, end);
+        const chunk = buffer.subarray(0, got);
+        const end = chunk.indexOf(0x0a);
+        first += decoder.write(end < 0 ? chunk : chunk.subarray(0, end));
         if (end >= 0 || got < buffer.length) break;
       }
       const meta = JSON.parse(first) as Json;
@@ -229,6 +231,7 @@ interface Read {
   bytes: number;
   partial: string;
   lines: Json[];
+  decoder: StringDecoder;
   /** A zstd record's last frame, still being written. */
   frame?: Buffer;
 }
@@ -237,14 +240,15 @@ interface Read {
 const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
 /** [bytes] of whole zstd frames as text; an unfinished last one is kept back. */
-function unzstd(bytes: Buffer): { text: string; rest: Buffer } {
+function unzstd(bytes: Buffer, decoder: StringDecoder): { text: string; rest: Buffer } {
   const starts: number[] = [];
   for (let at = bytes.indexOf(ZSTD); at >= 0; at = bytes.indexOf(ZSTD, at + 4)) starts.push(at);
+  if (!starts.length) return { text: "", rest: Buffer.from(bytes.subarray(-3)) };
   let text = "";
   for (let i = 0; i < starts.length; i++) {
     const frame = bytes.subarray(starts[i], starts[i + 1] ?? bytes.length);
     try {
-      text += zstdDecompressSync(frame).toString("utf8");
+      text += decoder.write(zstdDecompressSync(frame));
     } catch {
       // The newest frame, half written: read again with what follows.
       if (i === starts.length - 1) return { text, rest: Buffer.from(frame) };
@@ -309,20 +313,26 @@ export function recordLines(path: string): Json[] {
   }
   let read = reads.get(path);
   // Rewritten, not appended to: start over.
-  if (!read || size < read.bytes) read = { bytes: 0, partial: "", lines: [] };
+  if (!read || size < read.bytes) {
+    read = { bytes: 0, partial: "", lines: [], decoder: new StringDecoder("utf8") };
+  }
   if (size > read.bytes) {
     const fd = openSync(path, "r");
     try {
       const buffer = Buffer.alloc(size - read.bytes);
       const got = readSync(fd, buffer, 0, buffer.length, read.bytes);
       read.bytes += got;
-      let added = buffer.subarray(0, got).toString("utf8");
+      const chunk = buffer.subarray(0, got);
+      let added: string;
       if (path.endsWith(".zstd")) {
         const { text, rest } = unzstd(
-          Buffer.concat([read.frame ?? Buffer.alloc(0), buffer.subarray(0, got)]),
+          read.frame?.length ? Buffer.concat([read.frame, chunk]) : chunk,
+          read.decoder,
         );
         read.frame = rest;
         added = text;
+      } else {
+        added = read.decoder.write(chunk);
       }
       const text = read.partial + added;
       const cut = text.lastIndexOf("\n");
@@ -404,8 +414,9 @@ export function readRecord(
 /** The same prompt sent again and again (an agent's automatic retries) reads once. */
 function unrepeated(updates: Update[]): Update[] {
   const said = (u: Update) =>
-    u["sessionUpdate"] === "user_message_chunk"
-      ? String((u["content"] as Json | undefined)?.["text"] ?? "")
+    u["sessionUpdate"] === "user_message_chunk" &&
+    typeof (u["content"] as Json)?.["text"] === "string"
+      ? ((u["content"] as Json)["text"] as string)
       : null;
   return updates.filter((u, i) => {
     const text = said(u);
@@ -485,6 +496,34 @@ export interface RecordUsage {
 const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
 export function usageOf(agent: string, lines: Json[]): RecordUsage | null {
+  if (agentFamily(agent) === "dsh") {
+    let contextWindow = 0;
+    for (const line of lines) {
+      const data = isObject(line["data"]) ? line["data"] : {};
+      if (line["type"] === "request/context" && typeof data["contextWindow"] === "number") {
+        contextWindow = data["contextWindow"];
+      }
+    }
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!;
+      const data = isObject(line["data"]) ? line["data"] : {};
+      if (line["type"] !== "assistant/message" || !isObject(data["usage"])) continue;
+      const usage = data["usage"];
+      const source = isObject(data["source"]) ? data["source"] : {};
+      const provider = typeof source["provider"] === "string" ? source["provider"] : "";
+      const model = typeof source["model"] === "string" ? source["model"] : "";
+      return {
+        used:
+          num(usage["inputTokens"]) +
+          num(usage["cacheReadTokens"]) +
+          num(usage["cacheWriteTokens"]) +
+          num(usage["outputTokens"]),
+        size: contextWindow,
+        model: provider && model ? `${provider}/${model}` : model || null,
+      };
+    }
+    return null;
+  }
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
     const message = line["message"] as Json | undefined;

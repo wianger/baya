@@ -82,5 +82,54 @@ ad-hoc signature and Windows none):
 - Windows, Authenticode: `WINDOWS_CERTIFICATE` (the .pfx, base64),
   `WINDOWS_CERTIFICATE_PASSWORD`.
 
+### Signing the update manifest
+
+`baya update` must be able to tell a Baya release from something else
+published on GitHub. One Ed25519 key signs `SHA256SUMS`:
+
+1. Generate it once and keep the private key out of the repository:
+   `node host/scripts/new-signing-key.mjs` (writes `host-signing.pem`, mode
+   0600, and prints the public key), or
+   `openssl genpkey -algorithm ED25519 -out host-signing.pem`. Back the
+   private key up: it cannot be recovered, and losing it means existing hosts
+   will refuse a replacement key until they drop `$BAYA_HOME/update-key.pem`.
+2. Store the private key as the `HOST_SIGNING_PRIVATE_KEY` repository secret:
+   `gh secret set HOST_SIGNING_PRIVATE_KEY < host-signing.pem`.
+3. Print the public key:
+   `HOST_SIGNING_PRIVATE_KEY="$(cat host-signing.pem)" node host/scripts/sign-release.mjs --public-key`
+   and paste it into `UPDATE_PUBLIC_KEY_PEM` in `host/src/update_key.ts`;
+   commit and release. From then on `baya update` requires and verifies
+   `SHA256SUMS.sig`, and an unsigned release is refused.
+4. The workflow publishes `SHA256SUMS.pub` next to the signature. Until the
+   key is compiled in, the first signed update pins that key
+   (`$BAYA_HOME/update-key.pem`) after verifying the release, so a later
+   release cannot swap it.
+
+### Signing offline (key never in Actions)
+
+A repository secret is usable by any workflow that can run on the repository,
+so a repo takeover can sign a malicious release. To keep the private key off
+GitHub entirely:
+
+1. Set the repository **variable** `HOST_SIGNING_MODE=offline` (Settings →
+   Secrets and variables → Actions → Variables).
+2. Tag and push as usual. The `Host binaries` workflow builds, attests, and
+   publishes a **draft** with `baya-*` and `SHA256SUMS` — no `.sig`.
+3. On a trusted machine holding the private key:
+
+   ```sh
+   node host/scripts/publish-release.mjs host-vX.Y.Z --key ~/keys/host-signing.pem
+   ```
+
+   The script downloads the draft, checks `SHA256SUMS` against every binary,
+   verifies each binary's build provenance with `gh attestation verify` (so a
+   tampered draft is not signed), signs the manifest, uploads
+   `SHA256SUMS.sig` / `SHA256SUMS.pub`, and publishes the release. Add
+   `--dry-run` to stop before uploading, or `--no-attestation` for an old
+   release without provenance.
+
+The compiled-in public key (`host/src/update_key.ts`) is the same in both
+modes. Verify the key fingerprint matches the one you expect before signing.
+
 Anyone can check that a download was built here:
 `gh attestation verify <file> --repo wianger/baya`.

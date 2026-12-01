@@ -1,8 +1,8 @@
 # Baya Host
 
-`@wianger/baya` is the CLI and resident host. To phones it is an ACP agent; to
-the agents it runs (any command that speaks ACP) it is an ACP client. See
-[PROTOCOL.md](../PROTOCOL.md).
+`@wianger/baya` is the CLI and resident host. It exposes ACP to the phone and
+mirrors the records of supported agents running in herdr. It also uses ACP to
+query compatible agent adapters for metadata. See [PROTOCOL.md](../PROTOCOL.md).
 
 ## How phones reach the host
 
@@ -19,13 +19,15 @@ tailscale serve --bg --set-path /baya-pair/<label> http://127.0.0.1:<port>/baya-
 The port is 7481 for Windows and 7480 otherwise (`BAYA_TAILNET_PORT`
 overrides it); `baya doctor` prints the exact command. Under that path:
 
-- `GET …/info` and `GET …/pair` describe the host and issue a pairing code,
-  only to devices signed in to the same Tailscale account;
+- `GET …/info` describes the host; `POST …/pair` returns a pairing code to a
+  device signed in to the same Tailscale account, and only while a local
+  pairing window is open (`baya pair` on the computer);
 - `…/direct` is the phone's WebSocket: JSON-RPC inside a Noise session,
   end-to-end encrypted between the phone and the host.
 
-Pairing codes (scanned or fetched by typing the computer's name in the app)
-carry the `…/direct` address, and the phone connects there afterwards.
+Pairing codes (scanned, or fetched by typing the computer's name in the app
+while that window is open) carry the `…/direct` address, and the phone
+connects there afterwards.
 
 ## Commands
 
@@ -53,8 +55,9 @@ baya autostart on|off    start at login
 
 `baya autostart on` starts the host at login without administrator rights:
 
-- Windows: the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry
-  `BayaHost`, launched through a hidden PowerShell process.
+- Windows: the per-user Scheduled Task `BayaHost` (auto-restart enabled), or
+  the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value of the same
+  name when Task Scheduler is blocked by policy.
 - Linux: the systemd user unit `~/.config/systemd/user/baya.service`
   (restarted on failure; `loginctl enable-linger` keeps it running while
   logged out).
@@ -64,13 +67,9 @@ baya autostart on|off    start at login
 The service captures the current `PATH`, so run it from the shell where your
 agents' commands resolve.
 
-Agent processes start when a session is used and stop after twenty idle
-minutes. If one exits, the session stays; the next prompt starts it again and
-the host reopens the agent's own session (`session/load` or `session/resume`)
-when the agent supports it.
-DeepSeek Harness sessions also appear in DeepSeek's desktop app: the host
-records each one in the desktop workspace for its folder, while the app is
-closed (it would overwrite the file otherwise).
+Each live session follows an agent's terminal in herdr. The terminal and agent
+can stay running when the phone disconnects. Use the computer's conversation
+list to reopen an earlier record where the Agent supports resuming it.
 
 The background host writes `$BAYA_HOME/logs/host.log` (`baya logs`). On
 Windows it runs with a hidden console of its own, which agents and their tools
@@ -85,10 +84,12 @@ The state directory defaults to `~/.baya` and may be overridden with
 
 ```text
 config.json        agents and the default agent
+identity.json      computer identity (headless fallback)
 peers.json         paired phones
-sessions.json      sessions
-sessions/<id>.json transcripts, replayed to phones on session/load
-runtime/           control socket, pairing token, DeepSeek desktop queue
+pane-aliases.json  stable session ids for moved herdr panes
+pane-mirrors.json  herdr-core terminal ↔ herdr TUI mirror tabs
+update-key.pem     release key pinned by the first signed update
+runtime/           control socket, pending pairing token
 logs/
 ```
 

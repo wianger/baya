@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agyUsage, claudeUsage, durationMs } from "../src/runtime/usage_probes.ts";
+import { agyUsage, claudeUsage, dshBalance, durationMs } from "../src/runtime/usage_probes.ts";
 
 const NOW = Date.parse("2026-12-01T05:30:00Z");
 
@@ -74,5 +74,32 @@ describe("Antigravity's /usage panel", () => {
       { label: "Gemini", usedPct: 19, windowMinutes: 300, resetsAt: NOW + durationMs("2h 30m")! },
       { label: "Claude & GPT", usedPct: 0, windowMinutes: 10080, resetsAt: null },
     ]);
+  });
+});
+
+describe("dsh's /balance report", () => {
+  it("reads the DeepSeek wallet, its halves and availability", () => {
+    const screen = [
+      "DeepSeek 余额 ¥12.34 · 可用",
+      "CNY 总额 ¥12.34 · 赠送 ¥2.00 · 充值 ¥10.34",
+    ].join("\n");
+    expect(dshBalance(screen, NOW)).toEqual({
+      agent: "dsh",
+      plan: null,
+      windows: [],
+      balance: {
+        currency: "CNY",
+        total: "12.34",
+        granted: "2.00",
+        toppedUp: "10.34",
+        available: true,
+      },
+      seenAt: NOW,
+    });
+  });
+
+  it("is nothing while the balance is still loading or failed", () => {
+    expect(dshBalance("DeepSeek 余额 · 查询中…", NOW)).toBeNull();
+    expect(dshBalance("DeepSeek 余额 · 查询失败", NOW)).toBeNull();
   });
 });

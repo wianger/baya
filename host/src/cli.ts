@@ -22,7 +22,7 @@ import {
   LABEL_NAMES,
   type PairInvite,
   pairCommand,
-  pairingUri,
+  pairingUriFromWindow,
   printPairingCode,
   unpairCommand,
 } from "./cli/pairing.ts";
@@ -465,7 +465,7 @@ async function startTailnet(hub: SessionHub, control: ControlServer): Promise<()
       name: `${hostname()} (${LABEL_NAMES[label]})`,
       key: Buffer.from(identity.publicKey).toString("base64"),
     },
-    () => pairingUri(issuePendingPairToken()),
+    () => pairingUriFromWindow(),
     new DirectServer(hub),
   );
   try {
@@ -662,10 +662,14 @@ async function update(args: ParsedArgs): Promise<void> {
     );
   }
   out(dim(`Downloading Baya ${release.version}…`));
-  await installRelease(release, process.execPath, {
+  const installed = await installRelease(release, process.execPath, {
     verifyBinary: (staged) => smokeVerifyBinary(staged, release.version),
   });
-  out(ok(`Installed ${release.version}; verifying host health…`));
+  out(
+    ok(
+      `Installed ${release.version} (${installed.signed ? "signature verified" : "unsigned, checksum only"}); verifying host health…`,
+    ),
+  );
   const wasRunning = Boolean(await hostStatus());
   if (wasRunning) {
     writePendingUpdate({

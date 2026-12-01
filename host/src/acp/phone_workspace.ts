@@ -82,6 +82,7 @@ export async function handleWorkspaceMethod(
   method: string,
   params: Json,
   sessionCwd: () => string,
+  device: { key: string; isPaired: () => boolean },
 ): Promise<unknown> {
   switch (method) {
     case "_baya/browse":
@@ -219,7 +220,12 @@ export async function handleWorkspaceMethod(
       return { theme: readDesktopTerminalTheme() };
     case "_baya/preview_open": {
       const port = numberParam(params, "port");
-      const opened = await previewProxies.open(port, optionalString(params, "path"));
+      const opened = await previewProxies.open(
+        port,
+        device.key,
+        optionalString(params, "path"),
+        device.isPaired,
+      );
       const self = await tailnetSelf().catch(() => null);
       const endpoint = self ? await directEndpoint(self).catch(() => null) : null;
       const url = endpoint

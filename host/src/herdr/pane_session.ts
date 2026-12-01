@@ -4,7 +4,7 @@
  * record, read as it grows; what the phone sends is typed into the pane.
  * So the chat and the terminal are two views of one conversation.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statSync, unwatchFile, watchFile } from "node:fs";
 import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
@@ -15,6 +15,7 @@ import {
 } from "../integrations/codex_app_server.ts";
 import type { SessionRecord } from "../session/registry.ts";
 import { folderName } from "../session/registry.ts";
+import { syncLevelFor } from "./adapters.ts";
 import { agyHasUserSteps, agyIsSubagent } from "./agy.ts";
 import { setTitleForSession, titleForSession } from "./aliases.ts";
 import type { PaneAgent, PaneHost } from "./app.ts";
@@ -71,11 +72,12 @@ export class PaneSession {
    * with how many updates the record held then: only what comes after
    * can be their echo.
    */
-  private queued: { id: string; text: string; after: number }[] = [];
+  private queued: { id: string; text: string; after: number; images: string[] }[] = [];
   /** Every non-text update phones were sent, by content. */
   private readonly shown = new Set<string>();
   /** Cumulative text already sent per `(sessionUpdate:messageId)` so growing SQLite/JSONL rows only stream deltas. */
   private readonly sentTextById = new Map<string, string>();
+  private readonly codexLiveText = new Map<string, string>();
   /** The agent's own queue as its record says (Claude Code keeps one). */
   private agentQueue: string[] = [];
   /** The queue as phones were last told it. */
@@ -86,8 +88,19 @@ export class PaneSession {
   private usage: Update | null = null;
   /** The model its record says last replied (Pi names it as its picker does). */
   private recordModel: string | null = null;
-  /** Prompts waiting for the agent to finish the turn they started. */
-  private readonly waiting: ((response: PromptResponse) => void)[] = [];
+  /** The prompt whose turn is running; its promise settles in `endTurn`. */
+  private turnWaiter: ((response: PromptResponse) => void) | null = null;
+  /**
+   * Prompts wait their turn: two phones (or a retry) type into one pane, and
+   * a pane takes one prompt at a time. Running them at once interleaves the
+   * text and lets one phone's `end_turn` answer the other's request.
+   */
+  private readonly promptJobs: {
+    run: () => void;
+    cancel: (error: unknown) => void;
+  }[] = [];
+  private prompting = false;
+  private stopped = false;
   /** The turn the phone started: when, what the record held, whether it was seen working. */
   private turn: { at: number; sent: number; sawWorking: boolean; timer: NodeJS.Timeout } | null =
     null;
@@ -108,8 +121,18 @@ export class PaneSession {
   private codexTurnId: string | null = null;
   private codexUnsubscribe: (() => void) | null = null;
   private readonly codexClient: CodexAppServerClient | null;
-  /** Client messageIds already submitted (10 min TTL) so outbox retries stay idempotent. */
-  private readonly seenMessageIds = new Map<string, number>();
+  /** A retry can use these receipts only for this instance of the pane. */
+  private readonly promptEpoch = randomUUID();
+  /** Names this pane instance's live update stream; a restart or record switch gets a new one. */
+  private _epoch = randomUUID();
+  get epoch(): string {
+    return this._epoch;
+  }
+  /** Number of the last live update published to phones. */
+  private seq = 0;
+  /** The last updates, so a returning phone can catch up instead of replaying. */
+  private readonly replay: { seq: number; update: Update }[] = [];
+  private readonly prompts = new Map<string, Promise<PromptResponse>>();
 
   constructor(
     pane: PaneAgent,
@@ -135,20 +158,19 @@ export class PaneSession {
     this.app = app;
     this.onChange = onChange;
     const initialTitle = known.title?.trim();
-    if (initialTitle) setTitleForSession(this.id, initialTitle);
-    this.customTitle = initialTitle || (titleForSession(this.id) ?? null);
-    // Its terminal and tab carry the name it was given, here or before.
-    if (this.customTitle) {
-      void this.app.rename?.(this.pane.paneId, this.customTitle, this.pane.tabId).catch(() => {});
+    if (initialTitle) {
+      setTitleForSession(this.id, initialTitle);
+      // Only push a newly user-chosen creation title to Herdr; never overwrite
+      // desktop tab renames from an older cached alias on host restart.
+      void this.app.rename?.(this.pane.paneId, initialTitle, this.pane.tabId).catch(() => {});
     }
+    this.customTitle = initialTitle || (titleForSession(this.id) ?? null);
     this.locate();
   }
 
   /** Sync fidelity tier exposed to mobile UI (`live` | `mirror` | `terminal`). */
   get syncLevel(): "live" | "mirror" | "terminal" {
-    if (this.codexThreadId) return "live";
-    if (this.recordPath) return "mirror";
-    return "terminal";
+    return syncLevelFor(this.pane.agent, this.codexThreadId !== null, this.recordPath !== null);
   }
 
   get id(): string {
@@ -173,6 +195,11 @@ export class PaneSession {
 
   get hasQuestion(): boolean {
     return this.question !== null;
+  }
+
+  /** Which herdr surface this pane came from (window vs server). */
+  get origin(): PaneHost {
+    return this.app;
   }
 
   /** Context usage & active model snapshot for `_baya/observability`. */
@@ -324,16 +351,26 @@ export class PaneSession {
 
   // ── phone-facing ACP ────────────────────────────────────────────────────
 
-  async attach(phone: PhoneLink, replay: boolean, _resume?: unknown): Promise<Json> {
+  async attach(phone: PhoneLink, replay: boolean, resume?: unknown): Promise<Json> {
     this.locate();
     // Flush any unread updates to already-attached phones before adding this
     // phone so populating `this.shown` for a replay never hides new messages
     // from existing watchers.
+    if (replay) this.attached.delete(phone);
     if (this.attached.size > 0) this.read();
+    const caughtUp = replay ? this.resumePoint(resume) : null;
     this.attached.add(phone);
     let historyCursor: { earliestIndex: number; totalUpdates: number; hasMore: boolean } | null =
       null;
-    if (replay) {
+    if (replay && caughtUp) {
+      // The phone says where it is: send only what it missed. Its cursor is
+      // ahead of the replay window, or its epoch predates this pane, so a
+      // full replay is used instead.
+      for (const item of this.replay) {
+        if (item.seq > caughtUp.seq) this.sendSeq(phone, item.seq, item.update);
+      }
+      this.read();
+    } else if (replay) {
       const { updates } = this.load();
       const pageSize = 800;
       const start = updates.length > pageSize ? updates.length - pageSize : 0;
@@ -341,7 +378,8 @@ export class PaneSession {
       for (const update of slice) this.send(phone, update);
       this.sent = updates.length;
       const seenCounts = new Map<string, number>();
-      for (const update of updates) this.markSent(update, seenCounts);
+      const cacheFloor = Math.max(SHOWN_LIMIT, updates.length + 512);
+      for (const update of updates) this.markSent(update, seenCounts, cacheFloor);
       if (start > 0) {
         historyCursor = {
           earliestIndex: start,
@@ -353,7 +391,8 @@ export class PaneSession {
     if (!replay) this.load();
     if (this.usage) this.send(phone, this.usage);
     void this.readScreenUsage();
-    this.send(phone, this.queueUpdate());
+    // On catch-up the published queue already went to this phone.
+    if (!caughtUp) this.send(phone, this.queueUpdate());
     this.watch();
     void this.attachCodexLive();
     // The agent's own slash commands, for the phone's `/` list.
@@ -397,6 +436,9 @@ export class PaneSession {
           },
           ...(this.question ? { question: this.question } : {}),
           ...(historyCursor ? { historyCursor } : {}),
+          cursor: { epoch: this.epoch, seq: this.seq },
+          ...(caughtUp ? { resumed: true } : {}),
+          promptEpoch: this.promptEpoch,
           // Photos go in as files the agent opens.
           promptCapabilities: { image: true },
           canFork: false,
@@ -436,21 +478,21 @@ export class PaneSession {
 
   /** Typed into the agent in its pane; answered when its turn ends. */
   async prompt(phone: PhoneLink, params: Json): Promise<PromptResponse> {
-    const blocks = Array.isArray(params["prompt"]) ? (params["prompt"] as Json[]) : [];
-    const text = blocks
-      .map((block) =>
-        block["type"] === "text" && typeof block["text"] === "string"
-          ? block["text"]
-          : block["type"] === "resource_link" && typeof block["uri"] === "string"
-            ? `@${String(block["uri"]).replace(/^file:\/\//u, "")}`
-            : block["type"] === "image" && typeof block["data"] === "string"
-              ? imageFile(block["data"], String(block["mimeType"] ?? "image/png"))
-              : "",
-      )
-      .filter(Boolean)
-      .join("\n");
-    if (!text.trim()) throw RpcError.invalidParams("The prompt is empty.");
-    this.attached.add(phone);
+    if (this.stopped) throw RpcError.invalidParams("This session has closed.");
+    const meta = (params["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
+    const expectedEpoch = meta?.["promptEpoch"];
+    if (expectedEpoch !== undefined && expectedEpoch !== this.promptEpoch) {
+      throw new RpcError(-32003, "The previous message delivery cannot be confirmed.", {
+        reason: "prompt_epoch_changed",
+      });
+    }
+    const messageId = typeof meta?.["messageId"] === "string" ? meta["messageId"] : null;
+    if (messageId && messageId.length > 128) throw RpcError.invalidParams("Invalid messageId.");
+    const receiptKey = messageId ? `${phone.key}:${messageId}` : null;
+    if (receiptKey) {
+      const existing = this.prompts.get(receiptKey);
+      if (existing) return existing;
+    }
     if (this.blocked || this.question !== null) {
       throw RpcError.invalidParams(
         this.question !== null
@@ -458,40 +500,107 @@ export class PaneSession {
           : "The agent is waiting for an answer in its terminal. Open the terminal to answer it.",
       );
     }
+    const blocks = Array.isArray(params["prompt"]) ? (params["prompt"] as Json[]) : [];
+    const localImages: string[] = [];
+    const text = blocks
+      .map((block) => {
+        if (block["type"] === "text" && typeof block["text"] === "string") return block["text"];
+        if (block["type"] === "resource_link" && typeof block["uri"] === "string") {
+          return `@${block["uri"].replace(/^file:\/\//u, "")}`;
+        }
+        if (block["type"] === "image" && typeof block["data"] === "string") {
+          const path = imageFile(block["data"], String(block["mimeType"] ?? "image/png"));
+          localImages.push(path);
+          return path;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+    if (!text.trim()) throw RpcError.invalidParams("The prompt is empty.");
+    this.attached.add(phone);
     // A panel its TUI shows (Claude Code's /usage, /status): never in its
     // record, so read off the screen, sent as its reply, then closed, or it
     // would hold what is typed next.
-    if (isPanelCommand(this.pane.agent, text)) return this.panel(text);
-    const meta = (params["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
-    const messageId = typeof meta?.["messageId"] === "string" ? meta["messageId"] : null;
-    if (messageId) {
-      const now = Date.now();
-      for (const [key, seenAt] of this.seenMessageIds) {
-        if (now - seenAt > 10 * 60_000) this.seenMessageIds.delete(key);
-      }
-      if (this.seenMessageIds.has(messageId)) {
-        return { stopReason: "end_turn" };
-      }
-      this.seenMessageIds.set(messageId, now);
-      if (this.seenMessageIds.size > 500) {
-        const oldest = this.seenMessageIds.keys().next().value;
-        if (oldest !== undefined) this.seenMessageIds.delete(oldest);
-      }
-      this.queued.push({ id: messageId, text, after: this.sent });
+    const panel = isPanelCommand(this.pane.agent, text);
+    if (messageId && !panel) {
+      this.read();
+      const images = blocks.flatMap((block) =>
+        block["type"] === "image" && typeof block["data"] === "string" ? [block["data"]] : [],
+      );
+      this.queued.push({ id: messageId, text, after: this.sent, images });
       this.tellQueue();
     }
+    const sent = this.enqueuePrompt(() =>
+      panel ? this.panel(text) : this.submitPrompt(text, blocks, localImages),
+    );
+    if (receiptKey) {
+      this.prompts.set(receiptKey, sent);
+      // A failed delivery must be retryable with the same messageId; only a
+      // confirmed one is kept (and the map stays bounded). Also drop any
+      // speculative queue entry if submitting to the pane failed.
+      void sent.catch(() => {
+        if (this.prompts.get(receiptKey) === sent) this.prompts.delete(receiptKey);
+        if (messageId) {
+          const beforeLen = this.queued.length;
+          this.queued = this.queued.filter((q) => q.id !== messageId);
+          if (this.queued.length !== beforeLen) this.tellQueue();
+        }
+      });
+      if (this.prompts.size > RECEIPT_LIMIT) {
+        const oldest = this.prompts.keys().next().value;
+        if (oldest !== undefined) this.prompts.delete(oldest);
+      }
+    }
+    return sent;
+  }
+
+  /** Runs one prompt after the previous turn finished. */
+  private enqueuePrompt<T>(job: () => Promise<T>): Promise<T> {
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const run = () => {
+      let pending: Promise<T>;
+      try {
+        pending = job();
+      } catch (error) {
+        reject(error);
+        this.prompting = false;
+        this.pumpPrompts();
+        return;
+      }
+      void pending.then(resolve, reject).finally(() => {
+        this.prompting = false;
+        this.pumpPrompts();
+      });
+    };
+    this.promptJobs.push({ run, cancel: reject });
+    this.pumpPrompts();
+    return promise;
+  }
+
+  private pumpPrompts(): void {
+    if (this.prompting || this.stopped) return;
+    const next = this.promptJobs.shift();
+    if (!next) return;
+    this.prompting = true;
+    next.run();
+  }
+
+  private async submitPrompt(
+    text: string,
+    blocks: Json[],
+    localImages: string[],
+  ): Promise<PromptResponse> {
     // L3 Codex live sync: submit directly to Codex app-server when attached,
     // falling back to PTY typing if unavailable or rejected.
     if (this.codexThreadId && this.codexClient) {
       try {
-        const localImages = blocks
-          .filter((b) => b["type"] === "image" && typeof b["data"] === "string")
-          .map((b) => imageFile(String(b["data"]), String(b["mimeType"] ?? "image/png")));
         const { turnId } = await this.codexClient.sendTurn(this.codexThreadId, text, localImages);
         if (turnId) this.codexTurnId = turnId;
+        const wait = this.waitForTurn();
         this.watch();
         this.startTurn();
-        return new Promise((resolve) => this.waiting.push(resolve));
+        return wait;
       } catch {
         this.detachCodexLive();
       }
@@ -510,9 +619,10 @@ export class PaneSession {
         }, after).unref();
       }
     }
+    const wait = this.waitForTurn();
     this.watch();
     this.startTurn();
-    return new Promise((resolve) => this.waiting.push(resolve));
+    return wait;
   }
 
   private async panel(command: string): Promise<PromptResponse> {
@@ -527,7 +637,7 @@ export class PaneSession {
       messageId: `panel-${randomUUID()}`,
       content: { type: "text", text: shown ? `\`\`\`\n${shown}\n\`\`\`` : command },
     } as Update;
-    for (const phone of this.attached) this.send(phone, update);
+    this.publish(update);
     return { stopReason: "end_turn" };
   }
 
@@ -561,7 +671,16 @@ export class PaneSession {
     if (this.turn) clearInterval(this.turn.timer);
     this.turn = null;
     this.read();
-    for (const resolve of this.waiting.splice(0)) resolve({ stopReason: "end_turn" });
+    const waiter = this.turnWaiter;
+    this.turnWaiter = null;
+    waiter?.({ stopReason: "end_turn" });
+  }
+
+  /** The promise a prompt returns; `endTurn` settles exactly this one. */
+  private waitForTurn(): Promise<PromptResponse> {
+    return new Promise((resolve) => {
+      this.turnWaiter = resolve;
+    });
   }
 
   /** What its pane shows now. */
@@ -624,8 +743,7 @@ export class PaneSession {
     await this.app.prompt(this.pane.paneId, command);
     this.chosen[String(id)] = value;
     const configOptions = this.current(options);
-    for (const phone of this.attached)
-      this.send(phone, { sessionUpdate: "config_option_update", configOptions } as Update);
+    this.publish({ sessionUpdate: "config_option_update", configOptions } as Update);
     return { configOptions };
   }
 
@@ -638,13 +756,21 @@ export class PaneSession {
     this.customTitle = clean || null;
     setTitleForSession(this.id, this.customTitle);
     const update: Update = { sessionUpdate: "session_info_update", title: this.title };
-    for (const phone of this.attached) this.send(phone, update);
+    this.publish(update);
     void this.app.rename?.(this.pane.paneId, clean, this.pane.tabId).catch(() => {});
     this.onChange(this);
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.turn) clearInterval(this.turn.timer);
+    this.turn = null;
+    const waiter = this.turnWaiter;
+    this.turnWaiter = null;
+    waiter?.({ stopReason: "end_turn" });
+    for (const job of this.promptJobs.splice(0)) {
+      job.cancel(new RpcError(-32000, "The session closed before this message was sent."));
+    }
     this.unwatch();
     this.detachCodexLive();
   }
@@ -664,7 +790,8 @@ export class PaneSession {
       }
       if (event.update) {
         this.updatedAt = Date.now();
-        for (const phone of this.attached) this.send(phone, event.update);
+        const update = this.mergeCodexLiveText(event.update);
+        if (update) this.publish(update);
       }
       if (event.turnCompleted) {
         this.codexTurnId = null;
@@ -672,6 +799,18 @@ export class PaneSession {
       }
     });
     this.onChange(this);
+  }
+
+  private mergeCodexLiveText(update: Update): Update | null {
+    const key = this.textKey(update, new Map());
+    if (!key) return update;
+    const live = (this.codexLiveText.get(key.key) ?? "") + key.text;
+    this.codexLiveText.set(key.key, live);
+    trimOldest(this.codexLiveText, 256);
+    const sent = this.sentTextById.get(key.key) ?? "";
+    if (!live.startsWith(sent) || live === sent) return null;
+    this.sentTextById.set(key.key, live);
+    return { ...update, content: { ...key.content, text: live.slice(sent.length) } };
   }
 
   private detachCodexLive(): void {
@@ -731,12 +870,21 @@ export class PaneSession {
       }
     }
     if (path && path !== this.recordPath) {
+      const switched = this.recordPath !== null;
       this.unwatch();
       this.recordPath = path;
       this.lastRecordStamp = null;
       this.sent = 0;
       this.shown.clear();
       this.sentTextById.clear();
+      this.codexLiveText.clear();
+      if (switched) {
+        // Switching to a different backing record invalidates prior live cursors
+        // so returning phones perform a clean full replay instead of appending.
+        this._epoch = randomUUID();
+        this.seq = 0;
+        this.replay.length = 0;
+      }
     }
     this.recordWritten();
   }
@@ -764,7 +912,7 @@ export class PaneSession {
         .split(/\r?\n/u)
         .filter(
           (line) =>
-            !/^\s*(?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic))\s*$/iu.test(
+            !/^\s*@?(?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic))\s*$/iu.test(
               line,
             ),
         )
@@ -781,19 +929,25 @@ export class PaneSession {
       if (!target && !targetStripped) return false;
       const from = Math.max(0, Math.min(q.after, result.updates.length) - 2);
       const tail = result.updates.slice(from);
-      if (targetStripped === "" && target !== "") {
-        // Image-only prompt: cleared once a subsequent user image chunk appears.
-        return !tail.some((u) => {
-          const content = u["content"] as Json | undefined;
-          return u["sessionUpdate"] === "user_message_chunk" && content?.["type"] === "image";
-        });
-      }
-      return !tail.some((u) => {
+      const typedLines = q.text.split(/\r?\n/u).map((line) => line.trim().replace(/^@/u, ""));
+      return !tail.some((u, index) => {
+        const content = u["content"] as Json | undefined;
+        if (u["sessionUpdate"] === "user_message_chunk" && content?.["type"] === "image") {
+          const meta = (u["_meta"] as Json | undefined)?.[BAYA_META] as Json | undefined;
+          const path = meta?.["attachmentPath"];
+          if (typeof path === "string") return typedLines.includes(path);
+          return (
+            from + index >= q.after &&
+            typeof content["data"] === "string" &&
+            q.images.includes(content["data"])
+          );
+        }
         const raw = said(u);
         if (raw === null) return false;
         const text = words(raw);
         const stripped = words(stripPaths(raw));
         return (
+          (targetStripped === "" && typedLines.includes(raw.trim().replace(/^@/u, ""))) ||
           (target !== "" && (text === target || text.includes(target))) ||
           (targetStripped !== "" &&
             (stripped === targetStripped || stripped.includes(targetStripped)))
@@ -821,7 +975,7 @@ export class PaneSession {
     const update = { sessionUpdate: "usage_update", ...found } as Update;
     if (JSON.stringify(update) === JSON.stringify(this.usage)) return;
     this.usage = update;
-    for (const phone of this.attached) this.send(phone, update);
+    this.publish(update);
   }
 
   private usageUpdate(usage: RecordUsage | null): Update | null {
@@ -852,7 +1006,7 @@ export class PaneSession {
     const told = JSON.stringify(update);
     if (told === this.toldQueue) return;
     this.toldQueue = told;
-    for (const phone of this.attached) this.send(phone, update);
+    this.publish(update);
   }
 
   private unwatch(): void {
@@ -901,15 +1055,16 @@ export class PaneSession {
     const before = JSON.stringify(this.usage);
     const { updates } = this.load();
     if (this.usage && JSON.stringify(this.usage) !== before) {
-      for (const phone of this.attached) this.send(phone, this.usage);
+      this.publish(this.usage);
     }
     // Diff text updates by messageId+occurrence so growing records (e.g. Agy SQLite
     // steps updated every 500ms) emit ONLY incremental deltas, while multi-block
     // JSONL messages sharing a messageId never collide across ticks.
     const fresh: Update[] = [];
     const seenCounts = new Map<string, number>();
+    const cacheFloor = Math.max(SHOWN_LIMIT, updates.length + 512);
     for (const update of updates) {
-      const diffed = this.diffUpdate(update, seenCounts);
+      const diffed = this.diffUpdate(update, seenCounts, cacheFloor);
       if (diffed) fresh.push(diffed);
     }
     this.sent = updates.length;
@@ -918,9 +1073,7 @@ export class PaneSession {
     // promoting an optimistic duplicate row first.
     if (fresh.length > 0) {
       this.recordWritten();
-      for (const phone of this.attached) {
-        for (const update of fresh) this.send(phone, update);
-      }
+      for (const update of fresh) this.publish(update);
     }
     this.tellQueue();
   }
@@ -948,21 +1101,28 @@ export class PaneSession {
     return { key: `${base}#${idx}`, text: content["text"], content };
   }
 
-  private markSent(update: Update, counts: Map<string, number>): void {
+  private markSent(update: Update, counts: Map<string, number>, cap = SHOWN_LIMIT): void {
     const t = this.textKey(update, counts);
     if (t) {
       this.sentTextById.set(t.key, t.text);
+      trimOldest(this.sentTextById, Math.max(SENT_TEXT_LIMIT, cap));
       return;
     }
-    this.shown.add(JSON.stringify(update));
+    this.shown.add(updateDigest(update));
+    trimOldest(this.shown, Math.max(SHOWN_LIMIT, cap));
   }
 
-  private diffUpdate(update: Update, counts: Map<string, number>): Update | null {
+  private diffUpdate(
+    update: Update,
+    counts: Map<string, number>,
+    cap = SHOWN_LIMIT,
+  ): Update | null {
     const t = this.textKey(update, counts);
     if (t) {
       const prev = this.sentTextById.get(t.key);
       if (prev === t.text) return null;
       this.sentTextById.set(t.key, t.text);
+      trimOldest(this.sentTextById, Math.max(SENT_TEXT_LIMIT, cap));
       if (prev !== undefined && t.text.startsWith(prev)) {
         const delta = t.text.slice(prev.length);
         if (!delta) return null;
@@ -970,13 +1130,81 @@ export class PaneSession {
       }
       return update;
     }
-    const key = JSON.stringify(update);
+    const key = updateDigest(update);
     if (this.shown.has(key)) return null;
     this.shown.add(key);
+    trimOldest(this.shown, Math.max(SHOWN_LIMIT, cap));
     return update;
+  }
+
+  /** A live update: numbered once, buffered, and sent to every phone. */
+  private publish(update: Update): void {
+    const seq = ++this.seq;
+    this.replay.push({ seq, update });
+    if (this.replay.length > REPLAY_LIMIT) {
+      this.replay.splice(0, this.replay.length - REPLAY_LIMIT);
+    }
+    for (const phone of this.attached) this.sendSeq(phone, seq, update);
+  }
+
+  /** Sends a live update to one phone with the seq a resuming phone uses. */
+  private sendSeq(phone: PhoneLink, seq: number, update: Update): void {
+    phone.notify("session/update", {
+      sessionId: this.id,
+      update,
+      _meta: { [BAYA_META]: { seq } },
+    });
+  }
+
+  /**
+   * Where a phone can continue from, or null when the replay buffer no longer
+   * reaches back that far (or the epoch is older than this pane).
+   */
+  private resumePoint(value: unknown): { epoch: string; seq: number } | null {
+    const point = parseResume(value);
+    if (!point || point.epoch !== this.epoch || point.seq > this.seq) return null;
+    const oldest = this.replay[0]?.seq ?? this.seq + 1;
+    return point.seq + 1 >= oldest ? point : null;
   }
 
   private send(phone: PhoneLink, update: Update): void {
     phone.notify("session/update", { sessionId: this.id, update });
   }
+}
+
+/** Updates kept per session for a phone that comes back (PROTOCOL: 4,000). */
+const REPLAY_LIMIT = 4_000;
+
+/** Confirmed prompt receipts kept for retries, per session. */
+const RECEIPT_LIMIT = 512;
+
+/** Compact SHA-256 digest for non-text update deduplication (avoids retaining huge tool/image JSON). */
+function updateDigest(update: Update): string {
+  return createHash("sha256").update(JSON.stringify(update)).digest("base64url");
+}
+
+/** Dedupe caches kept per session; dynamically sized above active record length so scanning from 0 never thrashes. */
+const SHOWN_LIMIT = 4_000;
+const SENT_TEXT_LIMIT = 4_000;
+
+/** Drops the oldest entries of a Map/Set once it grows past [limit]. */
+function trimOldest(container: Map<unknown, unknown> | Set<unknown>, limit: number): void {
+  while (container.size > limit) {
+    const oldest = container.keys().next().value;
+    if (oldest === undefined) return;
+    container.delete(oldest);
+  }
+}
+
+function parseResume(value: unknown): { epoch: string; seq: number } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const point = value as Json;
+  const epoch = point["epoch"];
+  const seq = point["seq"];
+  return typeof epoch === "string" &&
+    typeof seq === "number" &&
+    Number.isSafeInteger(seq) &&
+    seq >= 0
+    ? { epoch, seq }
+    : null;
 }

@@ -3,7 +3,7 @@ import { controlCall } from "../control/client.ts";
 import type { HostStatus } from "../control/protocol.ts";
 import { buildQRUri, displayQR } from "../pairing/qr.ts";
 import { getOrCreateEd25519Keypair, listPeers, removePeers } from "../pairing/storage.ts";
-import type { PendingPairToken } from "../pairing/token_store.ts";
+import { type PendingPairToken, readPendingPairToken } from "../pairing/token_store.ts";
 import {
   directEndpoint,
   hostLabel,
@@ -53,6 +53,20 @@ export async function pairingUri(invite: PairInvite): Promise<string> {
     throw new Error("Phones can't reach this host yet. Run `baya doctor` or `baya tunnel`.");
   const name = `${hostname()} (${LABEL_NAMES[label]})`;
   return buildQRUri({ token: invite.token, publicKey: identity.publicKey, name, endpoint });
+}
+
+/**
+ * The URI a phone pairing by tailnet name gets: only while the computer's
+ * user has an open pairing window (`baya pair`, or a fresh first run). The
+ * HTTP route used to mint tokens on demand, which made a spoofable loopback
+ * header the only thing between another local account and a paired phone.
+ */
+export async function pairingUriFromWindow(): Promise<string> {
+  const pending = readPendingPairToken();
+  if (!pending || pending.consumed_at !== null || Date.now() > pending.expires_at) {
+    throw new Error("Run `baya pair` on the computer, then try again.");
+  }
+  return pairingUri(pending);
 }
 
 export async function printPairingCode(invite: PairInvite): Promise<void> {

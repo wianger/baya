@@ -6,7 +6,7 @@
 
 ### Your coding agents, from your phone.
 
-**Claude Code, Codex, Pi, DeepSeek Harness — any agent that speaks ACP.**<br>
+**Claude Code, Codex, Pi, DeepSeek Harness and Antigravity.**<br>
 Start sessions on your computers, follow them live, answer their questions,
 review and commit their changes, give one task to several agents side by
 side, and open the site they are building on your phone.
@@ -21,19 +21,19 @@ side, and open the site they are building on your phone.
 
 </div>
 
-Baya drives coding agents on your computers from your phone. It speaks the
-[Agent Client Protocol](https://agentclientprotocol.com) (ACP) end to end: any
-agent with an ACP command (Claude Code, Codex, Pi, DeepSeek Harness, …)
-runs on the computer, and the phone is an ACP client to it, over Tailscale and
-end-to-end encrypted.
+Baya drives coding agents on your computers from your phone. The Android app
+speaks [Agent Client Protocol](https://agentclientprotocol.com) (ACP) to the
+Host over an encrypted connection. On the computer, the agent runs in its
+own herdr terminal, and Baya mirrors its conversation record into the chat.
 
 ## What it does
 
 - **Sessions on any of your computers**: pick a folder and an agent; follow
   its thinking, tool calls, diffs and terminals as they stream; answer its
   permission questions and forms. Back from a locked screen or a new
-  network, the phone catches up with only what it missed, and a dot marks
-  each session the agent has done more in since you last looked.
+  network, the phone catches up with only what it missed and follows the
+  live session again. Older history loads as you scroll up. A dot marks
+  sessions that have new activity.
 - **In your pocket**: while an agent works, it stays in the status bar
   (a Live Update on Android 16, counting up the turn); when one finishes
   or asks for approval with the app closed, you are told, and can allow or
@@ -41,9 +41,8 @@ end-to-end encrypted.
 - **From anywhere on the phone**: share an error, a link or any text to
   Baya from another app and it waits on the overview for the session you
   pick; long-press the app icon to jump back into a recent session.
-- **Edit and branch**: put a sent message back in the composer to change
-  and resend; with Claude Code and Codex, branch from it instead, into a new
-  session that holds only the conversation before it.
+- **Edit and resend**: put a sent message back in the composer to change
+  and resend it.
 - **The computer's terminals**: every terminal that
   [herdr-core](https://github.com/herdrdev/herdr-core) keeps on the
   computer (an agent's own TUI, a shell, a dev server) opens on the phone,
@@ -66,8 +65,8 @@ end-to-end encrypted.
   here with its history (one still open somewhere is flagged first).
 - **Pin sessions**: hold any session (or use its ⋯) to pin it; pinned
   ones lead the overview and the session list, on this phone only.
-- **Find in a chat**: search a long session from the ⋯ menu; step through
-  the hits and each one is scrolled to and marked.
+- **Desktop workspaces**: the phone's workspace picker lists workspaces
+  from herdr and herdr-app, including ones without a running agent.
 - **Mention files**: type `@` in the composer to pick files of the
   session; they go with the message as links the agent opens.
 - **Parallel runs**: give the same task to Claude Code, Codex and Pi at
@@ -102,11 +101,11 @@ end-to-end encrypted.
 
 Requirements:
 
-- An agent that speaks ACP (see [Agents](#agents))
+- One of the [supported agents](#agents), with its desktop CLI installed
 - [Tailscale](https://tailscale.com/download) on the computer and the phone,
   signed in to the same account
-- For terminals on the phone: [herdr-core](https://github.com/herdrdev/herdr-core)
-  (`hc`) on the computer
+- herdr or herdr-app on the computer to start and follow agent sessions.
+  The phone terminal uses [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`).
 
 Download `baya` for your computer from the latest `host-v…`
 [release](https://github.com/wianger/baya/releases) (one file, Node
@@ -119,7 +118,7 @@ keeps it current later.
 baya doctor
 ```
 
-To build the single-file binary yourself instead (Node.js 26 and pnpm 11 or newer; Node.js 24+ to run from source):
+To build the single-file binary yourself instead (Node.js 26 and pnpm 11 or newer; Node.js 24.7+ to run from source — earlier 24.x lacks ML-KEM):
 
 ```powershell
 cd host
@@ -150,10 +149,11 @@ computer with `baya open <folder>`.
 Three ways to pair, all equally secure:
 
 - **Scan** the QR code it prints.
-- **Tailscale name**: tap *Use Tailscale* in the app and type the computer's
-  name. The host issues pairing codes only to devices of the same Tailscale
-  account (serve names the caller in `Tailscale-User-Login`). A Windows and a
-  WSL Baya on one computer both appear, and the app stays connected to both.
+- **Tailscale name**: run `baya pair` on the computer (it opens a ten-minute
+  pairing window), tap *Use Tailscale* in the app and type the computer's
+  name. The host answers only devices of the same Tailscale account, and only
+  while that window is open. A Windows and a WSL Baya on one computer both
+  appear, and the app stays connected to both.
 - **Link**: tap the `baya://pair?…` link on the phone, or paste it.
 
 Manage paired phones. Unpairing takes effect immediately, including for a
@@ -164,8 +164,8 @@ baya devices
 baya unpair Pixel
 ```
 
-Start Baya at login (a Windows Run entry, a systemd user unit, or a macOS
-LaunchAgent; no administrator rights):
+Start Baya at login (a Windows scheduled task, a systemd user unit, or a
+macOS LaunchAgent; no administrator rights):
 
 ```powershell
 baya autostart on     # baya autostart off to remove it
@@ -175,9 +175,18 @@ The host stores its state in `%USERPROFILE%\.baya` (or `$BAYA_HOME` when set).
 
 ## Agents
 
-An agent is any command that speaks ACP on stdin/stdout. Baya starts it in the
-session's folder when the session is used and stops it after twenty idle
-minutes; the conversation stays on the computer either way.
+The Host starts these desktop CLIs in the session's folder. Configure the
+matching Baya ID and an ACP command so Baya can discover settings and earlier
+conversations where the adapter supports them. Other ACP commands can be
+configured for discovery. Starting a Baya chat requires a supported herdr agent.
+
+| Baya ID | Desktop CLI | ACP command for discovery |
+|---|---|---|
+| `claude` | `claude` | `claude-agent-acp` |
+| `codex` | `codex` | `codex-acp` |
+| `pi` | `pi` | `pi-acp` |
+| `deepseek` | `dsh-tui` | `dsh --profile acp` |
+| `agy` | `agy` | `agy acp` |
 
 ```sh
 # Adapters that drive the CLIs you already have:
@@ -196,9 +205,9 @@ translates. `dsh` and Antigravity's `agy` speak it natively. `NAME=value` words 
 environment: here they make the adapters run your installed CLIs, with your
 sign-in and settings, instead of the copies they bundle.
 
-Each agent signs in the way it normally does on that computer. Model,
-reasoning effort and modes in the app are the agent's own ACP settings, and
-its permission questions appear on every phone that has the session open.
+Each agent signs in the way it normally does on that computer. Settings,
+permission cards and conversation history depend on what Baya can read or
+control for that agent. Its terminal remains available for the agent's own UI.
 
 ## Android
 
@@ -235,10 +244,17 @@ Moonlight's code (see `app/NOTICE`).
 ## Security
 
 Every frame between the phone and the computer is end-to-end encrypted with
-the Noise protocol (`Noise_IK_25519_ChaChaPoly_SHA256`): mutual
-authentication with the paired identities and forward secrecy, on top of
-Tailscale's own encryption, so not even `tailscale serve` can read or forge
-it. See [PROTOCOL.md](PROTOCOL.md#noise).
+Noise IK (`Noise_IK_25519_ChaChaPoly_SHA256`, prologue `baya/1`), extended
+with a hybrid ML-KEM-768 exchange: mutual authentication with the paired
+identities and forward secrecy on both halves, on top of Tailscale's own
+encryption, so not even `tailscale serve` can read or forge it. The same
+Noise session runs over WebSocket or over BayaQUIC, Baya's own reliable-UDP
+transport (no TLS; Noise supplies the keys). See
+[PROTOCOL.md](PROTOCOL.md#noise).
+
+`baya update` verifies the release's `SHA256SUMS`; once the release signing
+key is provisioned it also verifies `SHA256SUMS.sig` and pins that key, and
+an unsigned release is then refused. See [docs/releasing.md](docs/releasing.md).
 
 ## Development
 
