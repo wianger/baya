@@ -18,11 +18,80 @@ import type { Update } from "../herdr/records.ts";
 import { packageVersion } from "../runtime/version.ts";
 import { findExecutable } from "../workspace/directories.ts";
 
+export type CodexApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
+
+export interface CodexApprovalRequest {
+  requestId: number | string;
+  threadId: string;
+  kind: "command" | "file_change";
+  tool: string;
+  input: Json;
+}
+
 export interface CodexThreadEvent {
   threadId: string;
   update?: Update;
   turnStarted?: string;
   turnCompleted?: { turnId: string; status: string };
+  approvalRequest?: CodexApprovalRequest;
+}
+
+/**
+ * Translates an incoming `codex app-server` v2 server approval request into a
+ * structured approval payload compatible with Baya's `AgentQuestionCard`.
+ */
+export function mapCodexApprovalRequest(
+  requestId: number | string,
+  method: string,
+  params: Json,
+): CodexThreadEvent | null {
+  const threadId = typeof params["threadId"] === "string" ? params["threadId"] : "";
+  if (!threadId) return null;
+
+  if (method === "item/commandExecution/requestApproval") {
+    const command =
+      typeof params["command"] === "string"
+        ? params["command"]
+        : Array.isArray(params["command"])
+          ? params["command"].map(String).join(" ")
+          : "";
+    const cwd = typeof params["cwd"] === "string" ? params["cwd"] : undefined;
+    const reason = typeof params["reason"] === "string" ? params["reason"] : undefined;
+    return {
+      threadId,
+      approvalRequest: {
+        requestId,
+        threadId,
+        kind: "command",
+        tool: "Bash",
+        input: {
+          command,
+          ...(cwd ? { cwd } : {}),
+          ...(reason ? { description: reason } : {}),
+        },
+      },
+    };
+  }
+
+  if (method === "item/fileChange/requestApproval") {
+    const reason = typeof params["reason"] === "string" ? params["reason"] : undefined;
+    const grantRoot = typeof params["grantRoot"] === "string" ? params["grantRoot"] : undefined;
+    return {
+      threadId,
+      approvalRequest: {
+        requestId,
+        threadId,
+        kind: "file_change",
+        tool: "Edit",
+        input: {
+          ...(grantRoot ? { file_path: grantRoot } : {}),
+          ...(reason ? { description: reason } : {}),
+        },
+      },
+    };
+  }
+
+  return null;
 }
 
 export interface CodexTransport {
@@ -222,6 +291,11 @@ export class CodexAppServerClient {
     await this.request("thread/unsubscribe", { threadId }).catch(() => {});
   }
 
+  /** Sends a JSON-RPC response settling a Codex server-initiated approval request. */
+  respondApproval(requestId: number | string, decision: CodexApprovalDecision): void {
+    this.transport?.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { decision } }));
+  }
+
   subscribe(threadId: string, listener: (event: CodexThreadEvent) => void): () => void {
     let set = this.listeners.get(threadId);
     if (!set) {
@@ -292,7 +366,11 @@ export class CodexAppServerClient {
       return;
     }
     if (typeof msg["method"] === "string") {
-      const event = mapCodexNotification(msg["method"], (msg["params"] as Json | undefined) ?? {});
+      const params = (msg["params"] as Json | undefined) ?? {};
+      const hasRequestId = typeof msg["id"] === "number" || typeof msg["id"] === "string";
+      const event = hasRequestId
+        ? mapCodexApprovalRequest(msg["id"] as number | string, msg["method"], params)
+        : mapCodexNotification(msg["method"], params);
       if (!event) return;
       const set = this.listeners.get(event.threadId);
       if (!set) return;

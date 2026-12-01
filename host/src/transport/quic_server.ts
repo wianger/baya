@@ -19,7 +19,7 @@ import { PhoneConnection } from "../acp/phone.ts";
 import { logOnce } from "../log_once.ts";
 import type { Ed25519Keypair } from "../pairing/crypto.ts";
 import { getOrCreateEd25519Keypair } from "../pairing/storage.ts";
-import { CongestionWindow, LossTracker, Pacer } from "./congestion.ts";
+import { CongestionWindow, LossTracker, Pacer, ReplayWindow } from "./congestion.ts";
 import { PROLOGUE, registerExternalLink } from "./direct_server.ts";
 import {
   encapsulateMlKem768,
@@ -39,6 +39,9 @@ const TAG_LEN = 16;
 const MAX_PAYLOAD = QUIC_MTU - HEADER_LEN - TAG_LEN; // 1168 bytes
 const COMPRESS_THRESHOLD = 512;
 const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
+/** Maximum out-of-order chunks buffered per stream and total bytes across streams. */
+const MAX_RECV_BUFFERED_CHUNKS_PER_STREAM = 512;
+const MAX_RECV_BUFFERED_BYTES_TOTAL = 4 * 1024 * 1024;
 /** Bytes in flight (sent, not yet acknowledged) before a file sender waits. */
 const SEND_WINDOW = 512 * 1024;
 /** A data frame larger than this is split so one call cannot overrun the window. */
@@ -162,8 +165,9 @@ export class QuicPeerSession {
   private readonly streamSendSeq = new Map<number, number>();
   private readonly unacked = new Map<string, UnackedChunk>();
   private readonly recvStreams = new Map<number, RecvStreamState>();
-  private readonly seenPackets = new Set<number>();
-  private lastActivity = Date.now();
+  private recvBufferedBytes = 0;
+  private readonly replayWindow = new ReplayWindow();
+  private lastActivity = performance.now();
   private rttMs = 60;
   private closed = false;
   private readonly tickTimer: NodeJS.Timeout;
@@ -274,7 +278,7 @@ export class QuicPeerSession {
         flags,
         payload: Buffer.from(slice),
         bytes: slice.length,
-        sentAt: Date.now(),
+        sentAt: performance.now(),
         retries: 0,
       };
       this.unacked.set(key, chunk);
@@ -301,17 +305,12 @@ export class QuicPeerSession {
       return; // Invalid tag or spoofed packet: silently drop per QUIC RFC 9000.
     }
     const packetNum = header.readUInt32BE(5);
-    if (this.seenPackets.has(packetNum)) return;
-    this.seenPackets.add(packetNum);
-    if (this.seenPackets.size > 8192) {
-      const first = this.seenPackets.values().next().value;
-      if (first !== undefined) this.seenPackets.delete(first);
-    }
+    if (!this.replayWindow.accept(packetNum)) return;
 
     // Authenticated QUIC connection migration: seamlessly follow Wi-Fi <-> 5G IP/port changes.
     this.address = rinfo.address;
     this.port = rinfo.port;
-    this.lastActivity = Date.now();
+    this.lastActivity = performance.now();
     this.updateStats(this.rttMs, 0, datagram.length, 0);
 
     const type = header[0]!;
@@ -319,12 +318,13 @@ export class QuicPeerSession {
       const streamId = header.readUInt16BE(9);
       const streamSeq = header.readUInt32BE(11);
       const flags = header[15]!;
-      this.sendAck(streamId, streamSeq);
-      this.handleStreamChunk(streamId, streamSeq, flags, plaintext);
+      if (this.handleStreamChunk(streamId, streamSeq, flags, plaintext)) {
+        this.sendAck(streamId, streamSeq);
+      }
     } else if (type === PKT_ACK) {
       if (plaintext.length >= 2) {
         const count = plaintext.readUInt16BE(0);
-        const now = Date.now();
+        const now = performance.now();
         for (let i = 0; i < count && 2 + (i + 1) * 6 <= plaintext.length; i++) {
           const sid = plaintext.readUInt16BE(2 + i * 6);
           const seq = plaintext.readUInt32BE(4 + i * 6);
@@ -360,23 +360,38 @@ export class QuicPeerSession {
     this.sendRaw(sealPacket(this.sendKey, header, body));
   }
 
-  private handleStreamChunk(streamId: number, seq: number, flags: number, payload: Buffer): void {
+  private handleStreamChunk(
+    streamId: number,
+    seq: number,
+    flags: number,
+    payload: Buffer,
+  ): boolean {
     let st = this.recvStreams.get(streamId);
     if (!st) {
       st = { nextSeq: 0, buffered: new Map(), msgPieces: [], msgSize: 0, msgFlags: 0 };
       this.recvStreams.set(streamId, st);
     }
-    if (seq < st.nextSeq) return; // Duplicate retransmit on this stream.
+    if (seq < st.nextSeq) return true; // Duplicate retransmit on this stream: still ACK it.
+    if (st.buffered.has(seq)) return true; // Already buffered: still ACK it.
+    if (
+      seq !== st.nextSeq &&
+      (st.buffered.size >= MAX_RECV_BUFFERED_CHUNKS_PER_STREAM ||
+        this.recvBufferedBytes + payload.length > MAX_RECV_BUFFERED_BYTES_TOTAL)
+    ) {
+      return false; // Reorder buffer full: drop without ACKing so sender retransmits later.
+    }
     st.buffered.set(seq, { flags, payload });
+    this.recvBufferedBytes += payload.length;
     while (st.buffered.has(st.nextSeq)) {
       const entry = st.buffered.get(st.nextSeq)!;
       st.buffered.delete(st.nextSeq);
+      this.recvBufferedBytes = Math.max(0, this.recvBufferedBytes - entry.payload.length);
       st.nextSeq = (st.nextSeq + 1) >>> 0;
       if (st.msgPieces.length === 0) st.msgFlags = entry.flags;
       st.msgSize += entry.payload.length;
       if (st.msgSize > MAX_MESSAGE_BYTES) {
         this.close(4002, "message too large");
-        return;
+        return true;
       }
       st.msgPieces.push(entry.payload);
       if ((entry.flags & FLAG_FIN) !== 0) {
@@ -388,6 +403,7 @@ export class QuicPeerSession {
         this.deliverMessage(joined, msgFlags);
       }
     }
+    return true;
   }
 
   private deliverMessage(raw: Buffer, flags: number): void {
@@ -416,7 +432,7 @@ export class QuicPeerSession {
 
   private tick(): void {
     if (this.closed) return;
-    const now = Date.now();
+    const now = performance.now();
     if (now - this.lastActivity > IDLE_TIMEOUT_MS) {
       this.destroy();
       return;
@@ -454,7 +470,7 @@ export class QuicPeerSession {
     while (!this.closed) {
       const rate =
         Math.max(64 * 1024, Math.min(SEND_WINDOW, this.congestion.bytes)) /
-        Math.max(0.05, this.rttMs / 1000);
+        Math.max(0.002, this.rttMs / 1000);
       const wait = this.pacer.delay(bytes, rate);
       if (wait === 0) {
         this.pacer.spend(bytes, rate);
@@ -468,6 +484,7 @@ export class QuicPeerSession {
   /** Resends the missing chunks on [streamId] detected by fast retransmit. */
   private fastRetransmit(streamId: number): void {
     const high = this.loss.acked(streamId);
+    const now = performance.now();
     let resent = false;
     for (const [key, item] of this.unacked) {
       if (item.streamId !== streamId || item.streamSeq >= high) continue;
@@ -477,7 +494,7 @@ export class QuicPeerSession {
         return;
       }
       item.retries++;
-      item.sentAt = Date.now();
+      item.sentAt = now;
       resent = true;
       const header = buildHeader(
         PKT_STREAM,
@@ -533,6 +550,8 @@ export class QuicPeerSession {
     clearInterval(this.tickTimer);
     this.wakeWindow();
     this.unacked.clear();
+    this.recvStreams.clear();
+    this.recvBufferedBytes = 0;
     this.unregisterStats();
     this.phone.closed();
     this.onClosed();

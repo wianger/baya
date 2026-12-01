@@ -236,22 +236,89 @@ interface Read {
   frame?: Buffer;
 }
 
-/** A zstd frame begins with these bytes. */
+/** A zstd standard frame begins with these bytes (0xFD2FB528 little-endian). */
+const ZSTD_MAGIC = 0xfd2fb528;
+const ZSTD_SKIPPABLE_MASK = 0xfffffff0;
+const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50;
 const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
+/**
+ * Parses an RFC 8878 Zstandard (or skippable) frame header and block headers at
+ * [offset] to find the frame's exact byte length without being fooled by magic
+ * bytes appearing inside compressed payloads.
+ *
+ * Returns:
+ * - `> 0`: exact byte length of the complete frame at [offset]
+ * - `null`: frame header or blocks are truncated (still being written)
+ * - `-1`: [offset] does not start with a valid frame or has a reserved block type
+ */
+export function zstdFrameLength(bytes: Buffer, offset: number): number | null {
+  if (offset + 4 > bytes.length) return null;
+  const magic = bytes.readUInt32LE(offset);
+  if ((magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC) {
+    if (offset + 8 > bytes.length) return null;
+    const total = 8 + bytes.readUInt32LE(offset + 4);
+    return offset + total <= bytes.length ? total : null;
+  }
+  if (magic !== ZSTD_MAGIC) return -1;
+  if (offset + 5 > bytes.length) return null;
+  const fhd = bytes[offset + 4]!;
+  const fcsFlag = (fhd >>> 6) & 3;
+  const singleSegment = (fhd & 0x20) !== 0;
+  const contentChecksum = (fhd & 0x04) !== 0;
+  const dictIdFlag = fhd & 3;
+  const dictIdSize = [0, 1, 2, 4][dictIdFlag]!;
+  const fcsSize = fcsFlag === 0 ? (singleSegment ? 1 : 0) : [0, 2, 4, 8][fcsFlag]!;
+  let pos = offset + 5 + (singleSegment ? 0 : 1) + dictIdSize + fcsSize;
+  if (pos > bytes.length) return null;
+
+  for (;;) {
+    if (pos + 3 > bytes.length) return null;
+    const blockHeader = bytes[pos]! | (bytes[pos + 1]! << 8) | (bytes[pos + 2]! << 16);
+    pos += 3;
+    const lastBlock = blockHeader & 1;
+    const blockType = (blockHeader >>> 1) & 3;
+    const blockSize = blockHeader >>> 3;
+    if (blockType === 3) return -1; // Reserved block type.
+    pos += blockType === 1 ? 1 : blockSize; // RLE block payload is always 1 byte.
+    if (pos > bytes.length) return null;
+    if (lastBlock === 1) break;
+  }
+  if (contentChecksum) {
+    pos += 4;
+    if (pos > bytes.length) return null;
+  }
+  return pos - offset;
+}
+
 /** [bytes] of whole zstd frames as text; an unfinished last one is kept back. */
-function unzstd(bytes: Buffer, decoder: StringDecoder): { text: string; rest: Buffer } {
-  const starts: number[] = [];
-  for (let at = bytes.indexOf(ZSTD); at >= 0; at = bytes.indexOf(ZSTD, at + 4)) starts.push(at);
-  if (!starts.length) return { text: "", rest: Buffer.from(bytes.subarray(-3)) };
+export function unzstd(bytes: Buffer, decoder: StringDecoder): { text: string; rest: Buffer } {
   let text = "";
-  for (let i = 0; i < starts.length; i++) {
-    const frame = bytes.subarray(starts[i], starts[i + 1] ?? bytes.length);
-    try {
-      text += decoder.write(zstdDecompressSync(frame));
-    } catch {
-      // The newest frame, half written: read again with what follows.
-      if (i === starts.length - 1) return { text, rest: Buffer.from(frame) };
+  let pos = 0;
+  while (pos < bytes.length) {
+    if (bytes.length - pos < 4) {
+      return { text, rest: Buffer.from(bytes.subarray(pos)) };
+    }
+    const len = zstdFrameLength(bytes, pos);
+    if (len === null) {
+      return { text, rest: Buffer.from(bytes.subarray(pos)) };
+    }
+    if (len < 0) {
+      const next = bytes.indexOf(ZSTD, pos + 1);
+      if (next < 0) {
+        return { text, rest: Buffer.from(bytes.subarray(Math.max(pos, bytes.length - 3))) };
+      }
+      pos = next;
+      continue;
+    }
+    const frame = bytes.subarray(pos, pos + len);
+    pos += len;
+    if (frame.readUInt32LE(0) === ZSTD_MAGIC) {
+      try {
+        text += decoder.write(zstdDecompressSync(frame));
+      } catch {
+        // Skip corrupt frame cleanly without poisoning subsequent appended frames.
+      }
     }
   }
   return { text, rest: Buffer.alloc(0) };
@@ -298,6 +365,9 @@ function slim(line: Json): Json {
   return { ...line, message: { ...message, content: message["content"].map(shrink) } };
 }
 
+/** Bounded chunk size per read so opening huge JSONL files avoids multi-hundred-MB spikes. */
+const READ_CHUNK = 4 * 1024 * 1024;
+
 /**
  * A record's lines, parsed once each: an agent only appends to its record,
  * so each read takes in what was added since the last (a long Claude
@@ -319,31 +389,36 @@ export function recordLines(path: string): Json[] {
   if (size > read.bytes) {
     const fd = openSync(path, "r");
     try {
-      const buffer = Buffer.alloc(size - read.bytes);
-      const got = readSync(fd, buffer, 0, buffer.length, read.bytes);
-      read.bytes += got;
-      const chunk = buffer.subarray(0, got);
-      let added: string;
-      if (path.endsWith(".zstd")) {
-        const { text, rest } = unzstd(
-          read.frame?.length ? Buffer.concat([read.frame, chunk]) : chunk,
-          read.decoder,
-        );
-        read.frame = rest;
-        added = text;
-      } else {
-        added = read.decoder.write(chunk);
-      }
-      const text = read.partial + added;
-      const cut = text.lastIndexOf("\n");
-      read.partial = cut < 0 ? text : text.slice(cut + 1);
-      for (const line of cut < 0 ? [] : text.slice(0, cut).split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const value: unknown = JSON.parse(line);
-          if (isObject(value)) read.lines.push(slim(value));
-        } catch {
-          // A line still being written is skipped; whole ones always parse.
+      const isZstd = path.endsWith(".zstd");
+      const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK, size - read.bytes));
+      while (read.bytes < size) {
+        const want = Math.min(buffer.length, size - read.bytes);
+        const got = readSync(fd, buffer, 0, want, read.bytes);
+        if (got <= 0) break;
+        read.bytes += got;
+        const chunk = buffer.subarray(0, got);
+        let added: string;
+        if (isZstd) {
+          const { text, rest } = unzstd(
+            read.frame?.length ? Buffer.concat([read.frame, chunk]) : chunk,
+            read.decoder,
+          );
+          read.frame = rest;
+          added = text;
+        } else {
+          added = read.decoder.write(chunk);
+        }
+        const text = read.partial + added;
+        const cut = text.lastIndexOf("\n");
+        read.partial = cut < 0 ? text : text.slice(cut + 1);
+        for (const line of cut < 0 ? [] : text.slice(0, cut).split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const value: unknown = JSON.parse(line);
+            if (isObject(value)) read.lines.push(slim(value));
+          } catch {
+            // A line still being written is skipped; whole ones always parse.
+          }
         }
       }
     } finally {

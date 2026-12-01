@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { CongestionWindow, LossTracker } from "../src/transport/congestion.ts";
+import { CongestionWindow, LossTracker, Pacer, ReplayWindow } from "../src/transport/congestion.ts";
 
 describe("CongestionWindow", () => {
   test("grows in slow start, then halves on loss and on timeout", () => {
@@ -47,5 +47,37 @@ describe("LossTracker", () => {
     // Filling seq 2 advances next to 6 while {7, 8, 9} remain buffered -> triggers fast retransmit for seq 6!
     expect(loss.onAck(1, 2)).toBe(true);
     expect(loss.onAck(1, 6)).toBe(false);
+  });
+});
+
+describe("ReplayWindow", () => {
+  test("accepts in-order and out-of-order packets once, rejects duplicates and stale packets", () => {
+    const win = new ReplayWindow(64);
+    expect(win.accept(1)).toBe(true);
+    expect(win.accept(1)).toBe(false);
+    expect(win.accept(10)).toBe(true);
+    expect(win.accept(5)).toBe(true);
+    expect(win.accept(5)).toBe(false);
+    // Advance past the 64-packet window: packet 1 is now stale and must be rejected.
+    expect(win.accept(100)).toBe(true);
+    expect(win.accept(1)).toBe(false);
+    expect(win.accept(36)).toBe(false); // 100 - 36 === 64 (outside window)
+    expect(win.accept(37)).toBe(true); // 100 - 37 === 63 (inside window)
+    expect(win.accept(37)).toBe(false);
+    // Large jump clears old bitmap cleanly.
+    expect(win.accept(5000)).toBe(true);
+    expect(win.accept(100)).toBe(false);
+    expect(win.accept(4999)).toBe(true);
+    expect(win.accept(4999)).toBe(false);
+  });
+});
+
+describe("Pacer", () => {
+  test("paces bursts cleanly using explicit monotonic timestamps", () => {
+    const pacer = new Pacer(10_000, 0);
+    expect(pacer.delay(8_000, 100_000, 0)).toBe(0);
+    pacer.spend(8_000, 100_000, 0);
+    expect(pacer.delay(8_000, 100_000, 0)).toBeGreaterThan(0);
+    expect(pacer.delay(8_000, 100_000, 100)).toBe(0);
   });
 });

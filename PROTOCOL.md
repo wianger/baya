@@ -70,12 +70,15 @@ Two transports carry the same Noise session:
   (`urgent` control before `normal` RPC before `bulk` file data).
 - **BayaQUIC v1** (UDP, on the pairing port + 1): a 16-byte authenticated
   header as AEAD associated data, one ChaCha20-Poly1305 packet per datagram,
-  per-stream sequence numbers and selective ACKs, independent 100+ streams
-  for terminals/files, a 512 KiB send window, and connection migration: a
-  packet that authenticates from a new address moves the session there. It
-  is Baya's own reliable-UDP protocol, not IETF QUIC: no TLS layer (Noise
-  already provides the keys), with an AIMD congestion window, token-bucket
-  pacer, and 3-ACK fast retransmit, and no path-challenge before migration.
+  an RFC 6479 2048-packet sliding-window anti-replay filter, per-stream
+  sequence numbers with bounded out-of-order buffers (512 chunks/stream,
+  4 MiB total) and selective ACKs, independent 100+ streams for
+  terminals/files, a 512 KiB send window, and connection migration: a packet
+  that authenticates from a new address moves the session there. It is Baya's
+  own reliable-UDP protocol, not IETF QUIC: no TLS layer (Noise already
+  provides the keys), with an AIMD congestion window, monotonic token-bucket
+  pacer (2 ms LAN RTT floor), and 3-ACK fast retransmit, and no
+  path-challenge before migration.
 
 Inside the WebSocket transport the first plaintext byte of a frame is a flag:
 

@@ -213,6 +213,7 @@ export class SessionHub {
             {
               ...(alias ? { id: alias } : {}),
               claimedRecords: () => this.claimedRecords(),
+              onApproval: (s, params) => this.askForSession(s, params),
             },
           );
           this.panes.set(id, session);
@@ -303,6 +304,7 @@ export class SessionHub {
       ...(title ? { title } : {}),
       ...(excludedRecords ? { excludedRecords } : {}),
       claimedRecords: () => this.claimedRecords(),
+      onApproval: (s, params) => this.askForSession(s, params),
     });
     const existing = this.panes.get(session.id);
     if (existing && existing !== session) existing.destroy();
@@ -542,7 +544,12 @@ export class SessionHub {
       started.host,
       (changed) => this.paneChanged(changed),
       0,
-      { id, record: conversation },
+      {
+        id,
+        record: conversation,
+        claimedRecords: () => this.claimedRecords(),
+        onApproval: (s, params) => this.askForSession(s, params),
+      },
     );
     const existing = this.panes.get(id);
     if (existing && existing !== moved) existing.destroy();
@@ -815,7 +822,13 @@ export class SessionHub {
    */
   ask(params: Json, gone?: AbortSignal): Promise<Json | null> {
     const session = this.findHookSession(params);
-    if (!session || this.connectedPhones === 0) return Promise.resolve(null);
+    if (!session) return Promise.resolve(null);
+    return this.askForSession(session, params, gone);
+  }
+
+  /** Presents a structured approval or question for a known [session] on connected phones. */
+  askForSession(session: PaneSession, params: Json, gone?: AbortSignal): Promise<Json | null> {
+    if (this.connectedPhones === 0) return Promise.resolve(null);
     const id = randomUUID();
     const suggestions = params["permission_suggestions"];
     const alwaysSummary = summarizeSuggestions(suggestions);

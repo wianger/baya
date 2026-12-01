@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { agyUsage, claudeUsage, dshBalance, durationMs } from "../src/runtime/usage_probes.ts";
+import {
+  agyUsage,
+  claudeUsage,
+  dshBalance,
+  durationMs,
+  PROBES,
+} from "../src/runtime/usage_probes.ts";
 
 const NOW = Date.parse("2026-12-01T05:30:00Z");
 
@@ -101,5 +107,15 @@ describe("dsh's /balance report", () => {
   it("is nothing while the balance is still loading or failed", () => {
     expect(dshBalance("DeepSeek 余额 · 查询中…", NOW)).toBeNull();
     expect(dshBalance("DeepSeek 余额 · 查询失败", NOW)).toBeNull();
+  });
+});
+
+describe("probe isolation", () => {
+  it("runs Claude /usage probe without MCP servers, project hooks, or session persistence", () => {
+    const claude = PROBES.find((p) => p.agent === "claude");
+    expect(claude?.binary).toBe("claude");
+    expect(claude?.command).toContain("--strict-mcp-config");
+    expect(claude?.command).toContain("--no-session-persistence");
+    expect(claude?.command).toContain("--setting-sources user");
   });
 });

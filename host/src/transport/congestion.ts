@@ -54,16 +54,17 @@ export class CongestionWindow {
 /**
  * A token bucket for pacing: bytes are released at [rate] (bytes/second) with
  * a small burst, so a file does not leave as one UDP burst after an ACK.
+ * Uses a monotonic clock by default so NTP/wall-clock jumps never stall pacing.
  */
 export class Pacer {
   private readonly burst: number;
   private tokens: number;
   private at: number;
 
-  constructor(burst = 128 * 1024) {
+  constructor(burst = 128 * 1024, now = performance.now()) {
     this.burst = burst;
     this.tokens = burst;
-    this.at = Date.now();
+    this.at = now;
   }
 
   private refill(rate: number, now: number): void {
@@ -73,16 +74,73 @@ export class Pacer {
   }
 
   /** 0 when [bytes] may go now; otherwise the milliseconds to wait first. */
-  delay(bytes: number, rate: number, now = Date.now()): number {
+  delay(bytes: number, rate: number, now = performance.now()): number {
     this.refill(rate, now);
     if (this.tokens >= bytes) return 0;
     return Math.ceil(((bytes - this.tokens) / Math.max(1, rate)) * 1000);
   }
 
   /** Takes [bytes] from the bucket after a zero [delay]. */
-  spend(bytes: number, rate: number, now = Date.now()): void {
+  spend(bytes: number, rate: number, now = performance.now()): void {
     this.refill(rate, now);
     this.tokens = Math.max(0, this.tokens - bytes);
+  }
+}
+
+/**
+ * RFC 6479 sliding-window anti-replay filter for authenticated QUIC packet
+ * numbers. Fixed O(1) memory and O(1) checks: rejects duplicates inside the
+ * window and rejects any packet older than `highest - windowSize`.
+ */
+export class ReplayWindow {
+  private readonly windowSize: number;
+  private readonly ringWords: number;
+  private readonly words: Uint32Array;
+  private highest = -1;
+
+  constructor(windowSize = 2048) {
+    if (windowSize < 64 || windowSize % 32 !== 0) {
+      throw new RangeError("ReplayWindow size must be a multiple of 32 and >= 64.");
+    }
+    this.windowSize = windowSize;
+    this.ringWords = (windowSize >>> 5) + 1;
+    this.words = new Uint32Array(this.ringWords);
+  }
+
+  /** Returns true and records [packetNum] if unseen and within the sliding window. */
+  accept(packetNum: number): boolean {
+    if (!Number.isInteger(packetNum) || packetNum < 0 || packetNum > 0xffffffff) {
+      return false;
+    }
+    if (this.highest < 0) {
+      this.highest = packetNum;
+      const wordIdx = (packetNum >>> 5) % this.ringWords;
+      this.words[wordIdx] = (this.words[wordIdx]! | (1 << (packetNum & 31))) >>> 0;
+      return true;
+    }
+    if (packetNum > this.highest) {
+      const diff = packetNum - this.highest;
+      if (diff >= this.windowSize) {
+        this.words.fill(0);
+      } else {
+        const oldWord = this.highest >>> 5;
+        const newWord = packetNum >>> 5;
+        for (let w = oldWord + 1; w <= newWord; w++) {
+          this.words[w % this.ringWords] = 0;
+        }
+      }
+      this.highest = packetNum;
+      const wordIdx = (packetNum >>> 5) % this.ringWords;
+      this.words[wordIdx] = (this.words[wordIdx]! | (1 << (packetNum & 31))) >>> 0;
+      return true;
+    }
+    const diff = this.highest - packetNum;
+    if (diff >= this.windowSize) return false;
+    const wordIdx = (packetNum >>> 5) % this.ringWords;
+    const bit = (1 << (packetNum & 31)) >>> 0;
+    if ((this.words[wordIdx]! & bit) !== 0) return false;
+    this.words[wordIdx] = (this.words[wordIdx]! | bit) >>> 0;
+    return true;
   }
 }
 

@@ -4,7 +4,9 @@ import { WebSocket, WebSocketServer } from "ws";
 import { parseGhosttyTheme } from "../src/herdr/theme.ts";
 import {
   CodexAppServerClient,
+  type CodexThreadEvent,
   type CodexTransport,
+  mapCodexApprovalRequest,
   mapCodexNotification,
 } from "../src/integrations/codex_app_server.ts";
 import { parseHunks } from "../src/workspace/git.ts";
@@ -216,5 +218,73 @@ describe("CodexAppServerClient", () => {
       "turn/interrupt",
       "thread/unsubscribe",
     ]);
+  });
+
+  test("maps server approval requests and responds with structured decisions", async () => {
+    const sent: Record<string, unknown>[] = [];
+    let emitLine: (line: string) => void = () => {};
+    const fakeTransport: CodexTransport = {
+      send(line) {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        sent.push(msg);
+        if (msg["method"] === "initialize" || msg["method"] === "thread/resume") {
+          emitLine(JSON.stringify({ jsonrpc: "2.0", id: msg["id"], result: {} }));
+        }
+      },
+      onLine(handler) {
+        emitLine = handler;
+      },
+      onClose() {},
+      close() {},
+    };
+
+    const client = new CodexAppServerClient(() => fakeTransport);
+    const events: CodexThreadEvent[] = [];
+    const unsub = client.subscribe("th_2", (e) => events.push(e));
+    expect(await client.resumeThread("th_2", "/repo")).toBe(true);
+
+    emitLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "th_2", command: "rm -rf build", cwd: "/repo", reason: "clean build" },
+      }),
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]?.approvalRequest).toEqual({
+      requestId: 77,
+      threadId: "th_2",
+      kind: "command",
+      tool: "Bash",
+      input: { command: "rm -rf build", cwd: "/repo", description: "clean build" },
+    });
+
+    client.respondApproval(77, "acceptForSession");
+    expect(sent.at(-1)).toEqual({
+      jsonrpc: "2.0",
+      id: 77,
+      result: { decision: "acceptForSession" },
+    });
+
+    expect(
+      mapCodexApprovalRequest("req_2", "item/fileChange/requestApproval", {
+        threadId: "th_2",
+        grantRoot: "/repo/src",
+        reason: "patch file",
+      }),
+    ).toEqual({
+      threadId: "th_2",
+      approvalRequest: {
+        requestId: "req_2",
+        threadId: "th_2",
+        kind: "file_change",
+        tool: "Edit",
+        input: { file_path: "/repo/src", description: "patch file" },
+      },
+    });
+
+    unsub();
+    client.close();
   });
 });

@@ -50,6 +50,7 @@ import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/cla
 import { getOrCreateEd25519Keypair, listPeers } from "./pairing/storage.ts";
 import { issuePendingPairToken } from "./pairing/token_store.ts";
 import { packaged, selfCommand } from "./runtime/self.ts";
+import { stopProbes } from "./runtime/usage_probes.ts";
 import { packageVersion } from "./runtime/version.ts";
 import { installStartup, uninstallStartup } from "./service.ts";
 import { folderName } from "./session/registry.ts";
@@ -400,11 +401,11 @@ async function runForeground(): Promise<void> {
     stopTailnet?.();
     quicServer?.close();
     hub.stop();
-    herdr.dispose();
     await Promise.race([
-      Promise.allSettled([hookServer?.close(), control?.close()]),
+      Promise.allSettled([stopProbes(herdr), hookServer?.close(), control?.close()]),
       new Promise((resolve) => setTimeout(resolve, 600)),
     ]);
+    herdr.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());

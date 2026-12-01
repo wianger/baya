@@ -10,6 +10,8 @@ import { type Json, RpcError } from "../acp/jsonrpc.ts";
 import type { PhoneLink } from "../acp/phone_link.ts";
 import { BAYA_META, type PromptResponse } from "../acp/schema.ts";
 import {
+  type CodexApprovalDecision,
+  type CodexApprovalRequest,
   type CodexAppServerClient,
   sharedCodexAppServer,
 } from "../integrations/codex_app_server.ts";
@@ -121,6 +123,16 @@ export class PaneSession {
   private codexTurnId: string | null = null;
   private codexUnsubscribe: (() => void) | null = null;
   private readonly codexClient: CodexAppServerClient | null;
+  /**
+   * Direct `turn/start` writes via `codex app-server` are opt-in because an
+   * interactive Codex TUI running in Herdr owns its own thread state; keeping
+   * prompt submission on the Herdr PTY prevents desktop/phone split-brain while
+   * app-server still supplies low-latency deltas and structured approvals.
+   */
+  private readonly codexDirectWrite: boolean;
+  private readonly onApproval:
+    | ((session: PaneSession, params: Json) => Promise<Json | null>)
+    | undefined;
   /** A retry can use these receipts only for this instance of the pane. */
   private readonly promptEpoch = randomUUID();
   /** Names this pane instance's live update stream; a restart or record switch gets a new one. */
@@ -146,6 +158,8 @@ export class PaneSession {
       excludedRecords?: ReadonlySet<string>;
       claimedRecords?: () => ReadonlySet<string>;
       codex?: CodexAppServerClient | null;
+      codexDirectWrite?: boolean;
+      onApproval?: (session: PaneSession, params: Json) => Promise<Json | null>;
     } = {},
   ) {
     this.since = since;
@@ -154,6 +168,9 @@ export class PaneSession {
     this.excludedRecords = known.excludedRecords ?? new Set<string>();
     this.claimedRecords = known.claimedRecords;
     this.codexClient = known.codex === undefined ? sharedCodexAppServer() : known.codex;
+    this.codexDirectWrite =
+      known.codexDirectWrite ?? process.env["BAYA_CODEX_APP_SERVER_WRITE"] === "1";
+    this.onApproval = known.onApproval;
     this.pane = pane;
     this.app = app;
     this.onChange = onChange;
@@ -591,9 +608,9 @@ export class PaneSession {
     blocks: Json[],
     localImages: string[],
   ): Promise<PromptResponse> {
-    // L3 Codex live sync: submit directly to Codex app-server when attached,
-    // falling back to PTY typing if unavailable or rejected.
-    if (this.codexThreadId && this.codexClient) {
+    // L3 Codex live sync: only submit directly to Codex app-server when
+    // explicitly opted in (prevents split-brain with a live Herdr Codex TUI).
+    if (this.codexDirectWrite && this.codexThreadId && this.codexClient) {
       try {
         const { turnId } = await this.codexClient.sendTurn(this.codexThreadId, text, localImages);
         if (turnId) this.codexTurnId = turnId;
@@ -793,12 +810,40 @@ export class PaneSession {
         const update = this.mergeCodexLiveText(event.update);
         if (update) this.publish(update);
       }
+      if (event.approvalRequest) {
+        void this.handleCodexApproval(event.approvalRequest);
+      }
       if (event.turnCompleted) {
         this.codexTurnId = null;
         this.endTurn();
       }
     });
     this.onChange(this);
+  }
+
+  private async handleCodexApproval(req: CodexApprovalRequest): Promise<void> {
+    if (!this.codexClient) return;
+    if (!this.onApproval) {
+      this.codexClient.respondApproval(req.requestId, "cancel");
+      return;
+    }
+    const answer = await this.onApproval(this, {
+      event: "PermissionRequest",
+      tool_name: req.tool,
+      tool_input: req.input,
+      permission_suggestions: [{ type: "session", label: "Allow for this Codex session" }],
+    }).catch(() => null);
+    let decision: CodexApprovalDecision = "cancel";
+    if (answer) {
+      if (answer["allow"] === true) {
+        decision = answer["always"] === true ? "acceptForSession" : "accept";
+      } else if (answer["defer"] === true) {
+        decision = "cancel";
+      } else if (answer["allow"] === false) {
+        decision = "decline";
+      }
+    }
+    this.codexClient?.respondApproval(req.requestId, decision);
   }
 
   private mergeCodexLiveText(update: Update): Update | null {

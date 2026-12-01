@@ -191,6 +191,9 @@ function dropProbeConversations(before: Set<string>, cwd: string): void {
 
 interface Probe {
   agent: "claude" | "agy" | "dsh";
+  /** Executable name checked via PATH before spawning. */
+  binary: string;
+  /** Command line run inside the hidden probe terminal. */
   command: string;
   /** The command whose panel shows the limits (`/usage`, `/balance`). */
   panel: string;
@@ -209,7 +212,9 @@ function dshFolder(): string | null {
 export const PROBES: Probe[] = [
   {
     agent: "claude",
-    command: "claude",
+    binary: "claude",
+    // Isolate probe from project MCP servers, project hooks, and session JSONL persistence.
+    command: "claude --strict-mcp-config --no-session-persistence --setting-sources user",
     panel: "/usage",
     folder: claudeFolder,
     clear: [],
@@ -217,6 +222,7 @@ export const PROBES: Probe[] = [
   },
   {
     agent: "agy",
+    binary: "agy",
     command: "agy",
     panel: "/usage",
     folder: agyFolder,
@@ -225,6 +231,7 @@ export const PROBES: Probe[] = [
   },
   {
     agent: "dsh",
+    binary: "dsh-tui",
     command: "dsh-tui",
     panel: "/balance",
     folder: dshFolder,
@@ -232,6 +239,17 @@ export const PROBES: Probe[] = [
     read: dshBalance,
   },
 ];
+
+let activeProbeTerminal: string | null = null;
+
+/** Kills and removes any in-flight probe terminal during host shutdown. */
+export async function stopProbes(core: HerdrCore = herdr): Promise<void> {
+  const terminal = activeProbeTerminal;
+  activeProbeTerminal = null;
+  if (!terminal) return;
+  await core.call("terminal.kill", { terminal }).catch(() => {});
+  await core.call("terminal.rm", { terminal }).catch(() => {});
+}
 
 /** Runs one probe: the agent's `/usage`, read off its screen. */
 export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<AgentQuota | null> {
@@ -245,6 +263,7 @@ export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<
   });
   const terminal = String(run["address"] ?? "");
   if (!terminal) return null;
+  activeProbeTerminal = terminal;
   try {
     const screen = async () =>
       String(
@@ -279,6 +298,7 @@ export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<
     }
     return null;
   } finally {
+    if (activeProbeTerminal === terminal) activeProbeTerminal = null;
     await core.call("terminal.keys", { terminal, keys: ["esc"] }).catch(() => {});
     await core.call("terminal.kill", { terminal }).catch(() => {});
     await sleep(500);
@@ -329,7 +349,7 @@ export function refreshProbes(core: HerdrCore = herdr): void {
     }
     for (const spec of PROBES) {
       const cwd = spec.folder();
-      if (!cwd || !(await findExecutable(spec.command))) continue;
+      if (!cwd || !(await findExecutable(spec.binary))) continue;
       const quota = await probe(core, spec, cwd).catch(() => null);
       if (quota) known.set(spec.agent, quota);
     }
