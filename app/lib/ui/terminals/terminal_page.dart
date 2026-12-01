@@ -197,6 +197,16 @@ class _TerminalPageState extends State<TerminalPage>
     super.dispose();
   }
 
+  /// The keyboard came up or went: the dock's keyboard key follows. The
+  /// phone's own measure, since a page this one sits in may take the
+  /// keyboard's room out of [MediaQuery].
+  @override
+  void didChangeMetrics() {
+    final was = keyboardUp;
+    super.didChangeMetrics();
+    if (mounted && keyboardUp != was) setState(() {});
+  }
+
   void _onFocusChanged() {
     if (_keyboardFocused != _keysFocus.hasFocus && mounted) {
       setState(() => _keyboardFocused = _keysFocus.hasFocus);
@@ -504,7 +514,7 @@ class _TerminalPageState extends State<TerminalPage>
         _composeOpen = false;
       });
     }
-    if (_keysFocus.hasFocus && MediaQuery.viewInsetsOf(context).bottom > 0) {
+    if (_keysFocus.hasFocus && keyboardUp) {
       _keysFocus.unfocus();
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
     } else {
@@ -1141,9 +1151,7 @@ class _TerminalPageState extends State<TerminalPage>
                 dpadOpen: _dpadOpen,
                 composeOpen: _composeOpen,
                 // Up on screen, not only focused.
-                keyboardActive:
-                    _keyboardFocused &&
-                    MediaQuery.viewInsetsOf(context).bottom > 0,
+                keyboardActive: _keyboardFocused && keyboardUp,
                 onCtrl: () {
                   unawaited(HapticFeedback.selectionClick());
                   setState(() => _ctrl = !_ctrl);

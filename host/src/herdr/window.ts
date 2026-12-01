@@ -19,6 +19,8 @@ import { mirrorFor } from "./mirrors.ts";
 const AGENT = "baya.agent";
 const AGENT_SESSION = "baya.agent_session";
 const SPACE = "herdr.space";
+/** The session's name on its terminal, for the phone's terminal list. */
+const TITLE_LABEL = "baya.title";
 /** The phone workspace it was started in: its group, whatever the window calls it. */
 const WORKSPACE = "baya.space";
 
@@ -259,6 +261,10 @@ export class HerdrWindow implements PaneHost {
   /** Syncs a session rename from Baya into Herdr App's tab/pane and any Herdr TUI mirror tab. */
   async rename(paneId: string, title: string): Promise<void> {
     const clean = title.trim();
+    // The phone names the terminal as its session (none: its own title).
+    await this.core
+      .call("terminal.label", { terminal: paneId, labels: { [TITLE_LABEL]: clean } })
+      .catch(() => {});
     const located = await windowFindTerminal(paneId).catch(() => null);
     if (located) {
       await windowDo("tab.rename", { id: located.tabId, name: clean }).catch(() => {});

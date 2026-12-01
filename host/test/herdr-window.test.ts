@@ -26,6 +26,17 @@ function fakeCore(terminals: Json[]) {
 }
 
 describe("HerdrWindow", () => {
+  it("names a renamed session's terminal for the phone, and clears it", async () => {
+    const { core, calls } = fakeCore([]);
+    const window = new HerdrWindow(core);
+    await window.rename("t3", "  修复登录  ");
+    await window.rename("t3", "");
+    expect(calls.filter((c) => c.method === "terminal.label").map((c) => c.params)).toEqual([
+      { terminal: "t3", labels: { "baya.title": "修复登录" } },
+      { terminal: "t3", labels: { "baya.title": "" } },
+    ]);
+  });
+
   it("lists the agents in the window's spaces, not other terminals", async () => {
     const { core } = fakeCore([
       {

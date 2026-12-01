@@ -135,12 +135,11 @@ export class PaneSession {
     this.app = app;
     this.onChange = onChange;
     const initialTitle = known.title?.trim();
-    if (initialTitle) {
-      this.customTitle = initialTitle;
-      setTitleForSession(this.id, initialTitle);
-      void this.app.rename?.(this.pane.paneId, initialTitle, this.pane.tabId).catch(() => {});
-    } else {
-      this.customTitle = titleForSession(this.id) ?? null;
+    if (initialTitle) setTitleForSession(this.id, initialTitle);
+    this.customTitle = initialTitle || (titleForSession(this.id) ?? null);
+    // Its terminal and tab carry the name it was given, here or before.
+    if (this.customTitle) {
+      void this.app.rename?.(this.pane.paneId, this.customTitle, this.pane.tabId).catch(() => {});
     }
     this.locate();
   }

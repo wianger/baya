@@ -163,7 +163,10 @@ class HerdrTerminal {
   /// Its folder now, else where it started.
   String get folder => programCwd ?? cwd;
 
-  String get label => name ?? (title.isNotEmpty ? title : app);
+  /// The session's name when it runs one (as renamed in the chat), else its
+  /// own name or title.
+  String get label =>
+      _text(labels['baya.title']) ?? name ?? (title.isNotEmpty ? title : app);
 }
 
 class TerminalList {
