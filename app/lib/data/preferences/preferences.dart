@@ -61,6 +61,8 @@ class Preferences extends ChangeNotifier {
   static const _kTerminalFontKey = 'prefs.terminal_font_size';
   static const _kLanguageKey = 'prefs.language';
   static const _kRunsKey = 'prefs.parallel_runs';
+  static const _kConnectionModeKey = 'prefs.connection_mode';
+  static const _kRelayUrlKey = 'prefs.relay_url';
 
   /// True → chat hides `ToolEvent` rows (only user/assistant text remain).
   bool get hideToolCalls => _hideToolCalls;
@@ -94,6 +96,35 @@ class Preferences extends ChangeNotifier {
   /// The terminal's text size, as the last pinch left it.
   double get terminalFontSize => _terminalFontSize;
   double _terminalFontSize = 13;
+
+  /// Transport routing policy: `'auto'` (Happy Eyeballs), `'direct'` (no relay),
+  /// or `'relay'` (prefer zero-trust UDP relay first).
+  String get connectionMode => _connectionMode;
+  String _connectionMode = 'auto';
+
+  /// Optional global zero-trust UDP relay server (`host:port` or `baya-relay://host:port`).
+  String get relayUrl => _relayUrl;
+  String _relayUrl = '';
+
+  Future<void> setConnectionMode(String mode) async {
+    final normalized = (mode == 'direct' || mode == 'relay') ? mode : 'auto';
+    if (normalized == _connectionMode) return;
+    _connectionMode = normalized;
+    notifyListeners();
+    await _store.write(_kConnectionModeKey, normalized);
+  }
+
+  Future<void> setRelayUrl(String url) async {
+    final trimmed = url.trim();
+    if (trimmed == _relayUrl) return;
+    _relayUrl = trimmed;
+    notifyListeners();
+    if (trimmed.isEmpty) {
+      await _store.delete(_kRelayUrlKey);
+    } else {
+      await _store.write(_kRelayUrlKey, trimmed);
+    }
+  }
 
   /// Hydrate from secure storage. Safe to call multiple times.
   Future<void> load() async {
@@ -268,6 +299,19 @@ class Preferences extends ChangeNotifier {
       }
     } on Object {
       /* Invalid preference. */
+    }
+    final modeRaw = await _store.read(_kConnectionModeKey);
+    final nextMode = (modeRaw == 'direct' || modeRaw == 'relay')
+        ? modeRaw!
+        : 'auto';
+    if (nextMode != _connectionMode) {
+      _connectionMode = nextMode;
+      changed = true;
+    }
+    final relayRaw = (await _store.read(_kRelayUrlKey))?.trim() ?? '';
+    if (relayRaw != _relayUrl) {
+      _relayUrl = relayRaw;
+      changed = true;
     }
     if (changed) notifyListeners();
   }

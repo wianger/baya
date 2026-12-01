@@ -11,6 +11,7 @@ import 'package:app/ui/core/widgets/baya_motion.dart';
 import 'package:app/ui/core/widgets/baya_surface.dart';
 import 'package:app/ui/core/widgets/liquid_morph.dart';
 import 'package:app/ui/settings/adb_page.dart';
+import 'package:app/ui/settings/network_relay_page.dart';
 import 'package:app/ui/settings/viewmodels/settings_viewmodel.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -134,6 +135,21 @@ class SettingsPage extends StatelessWidget {
                       BayaGroup(
                         children: [
                           const _NotificationsRow(),
+                          BayaRow(
+                            key: const Key('settings-network-relay'),
+                            icon: LucideIcons.radio,
+                            label: 'Network & Relay',
+                            value: switch (prefs.connectionMode) {
+                              'direct' => 'Direct',
+                              'relay' => 'Relay',
+                              _ => 'Auto',
+                            },
+                            chevron: true,
+                            onTap: () => _openDetail(
+                              context,
+                              () => const NetworkRelayPage(),
+                            ),
+                          ),
                           BayaRow(
                             key: const Key('settings-adb'),
                             icon: LucideIcons.smartphone,

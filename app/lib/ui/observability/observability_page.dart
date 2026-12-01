@@ -13,6 +13,7 @@ import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_group.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
 import 'package:app/ui/home/viewmodels/home_viewmodel.dart';
+import 'package:app/ui/observability/telemetry_sparklines.dart';
 import 'package:app/ui/workspaces/session_actions.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -391,19 +392,30 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
     ];
   }
 
-  /// The computer's CPU, memory and its Baya.
+  /// The computer's CPU, memory, disk, GPU, 10m sparkline, and Baya runtime.
   List<Widget> _health(BuildContext context, Map<String, dynamic> snap) {
     final l10n = context.l10n;
     final h = _asMap(snap['host']);
+    final loadRaw = h['loadAvg1m'];
+    final loadVal = loadRaw is num ? loadRaw.toDouble() : null;
+    final cpuLabel = loadVal == null
+        ? 'CPU (${_asInt(h['cpuCount'])} cores)'
+        : 'CPU (${_asInt(h['cpuCount'])} cores · load ${loadVal.toStringAsFixed(2)})';
+    final disk = _asMap(h['disk']);
+    final gpu = _asMap(h['gpu']);
+    final rawHistory = snap['history'];
+    final history = [
+      if (rawHistory is List)
+        for (final item in rawHistory)
+          if (item is Map) item.cast<String, dynamic>(),
+    ];
     return [
       BayaSectionLabel(l10n.hostHealthTitle('${h['hostname'] ?? ''}')),
       BayaGroup(
         children: [
           _GaugeBar(
             icon: LucideIcons.cpu,
-            label:
-                'CPU (${_asInt(h['cpuCount'])} cores · '
-                'load ${_asDouble(h['loadAvg1m']).toStringAsFixed(2)})',
+            label: cpuLabel,
             pct: _asInt(h['cpuUsagePct']),
           ),
           _GaugeBar(
@@ -414,6 +426,21 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
             ),
             pct: _asInt(h['memoryUsedPct']),
           ),
+          if (disk.isNotEmpty)
+            _GaugeBar(
+              icon: LucideIcons.hardDrive,
+              label:
+                  'Disk (${_formatBytes(_asInt(disk['usedBytes']))} / '
+                  '${_formatBytes(_asInt(disk['totalBytes']))})',
+              pct: _asInt(disk['usedPct']),
+            ),
+          if (gpu.isNotEmpty)
+            _GaugeBar(
+              icon: LucideIcons.monitor,
+              label: _gpuLabel(gpu),
+              pct: _asInt(gpu['utilPct']),
+            ),
+          if (history.length >= 2) TelemetrySparklines(points: history),
           BayaRow(
             icon: LucideIcons.server,
             label: 'Baya v${h['version'] as String? ?? ''}',
@@ -429,6 +456,23 @@ class _ObservabilityPageState extends State<ObservabilityPage> {
       ),
       const SizedBox(height: 20),
     ];
+  }
+
+  static String _gpuLabel(Map<String, dynamic> gpu) {
+    final name = (gpu['name'] as String? ?? 'GPU')
+        .replaceFirst(RegExp(r'^NVIDIA\s+GeForce\s+', caseSensitive: false), '')
+        .replaceFirst(RegExp(r'^NVIDIA\s+', caseSensitive: false), '');
+    final usedMb = _asInt(gpu['memoryUsedMb']);
+    final totalMb = _asInt(gpu['memoryTotalMb']);
+    final temp = gpu['temperatureC'] is num
+        ? ' · ${(gpu['temperatureC'] as num).round()}°C'
+        : '';
+    if (totalMb > 0) {
+      final usedGb = (usedMb / 1024).toStringAsFixed(1);
+      final totalGb = (totalMb / 1024).toStringAsFixed(1);
+      return '$name · $usedGb/$totalGb GB$temp';
+    }
+    return '$name$temp';
   }
 
   /// Each session's context use; a tap opens it.

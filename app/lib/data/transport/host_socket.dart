@@ -56,6 +56,12 @@ class WsHostSocket implements HostSocket {
   bool get isQuic => false;
 
   @override
+  bool get isZeroRtt => false;
+
+  @override
+  bool get isRelayed => false;
+
+  @override
   String get activeEndpoint => _endpoint;
 
   /// Decrypts and parses what arrives, off the UI isolate.
@@ -75,6 +81,24 @@ class WsHostSocket implements HostSocket {
     required String hostKey,
     required SimpleKeyPair identity,
   }) async {
+    if (endpoint.startsWith('baya-relay://')) {
+      final HostSocket relayed = await QuicHostSocket.connectViaRelay(
+        relayEndpoint: endpoint,
+        hostKey: hostKey,
+        identity: identity,
+      );
+      return relayed;
+    }
+    if (endpoint.startsWith('quic-punch://')) {
+      final normalized = endpoint.replaceFirst('quic-punch://', 'quic://');
+      final HostSocket punched = await QuicHostSocket.connect(
+        endpoint: normalized,
+        hostKey: hostKey,
+        identity: identity,
+        punch: true,
+      );
+      return punched;
+    }
     if (endpoint.startsWith('quic://')) {
       // Await first: a direct `Future<QuicHostSocket>` return trips the
       // analyzer's subtype check against `Future<HostSocket>` in this

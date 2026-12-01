@@ -11,6 +11,7 @@ import 'package:app/acp/acp.dart';
 import 'package:app/acp/json_rpc.dart';
 import 'package:app/data/device/device_name.dart';
 import 'package:app/data/hosts/transcript_cache.dart';
+import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
@@ -65,6 +66,7 @@ class HostConnection extends ChangeNotifier {
     required this._connect,
     required this._identity,
     this._cache,
+    this._prefs,
     this.onRevoked,
   });
 
@@ -72,6 +74,7 @@ class HostConnection extends ChangeNotifier {
   final HostSocketFactory _connect;
   final IdentityLoader _identity;
   final PairingStorage? _cache;
+  final Preferences? _prefs;
   final VoidCallback? onRevoked;
 
   HostSocket? _socket;
@@ -142,6 +145,12 @@ class HostConnection extends ChangeNotifier {
   /// True when the active transport is using multi-stream BayaQUIC UDP.
   bool get isQuic => _socket?.isQuic ?? false;
 
+  /// True when the current connection resumed in 0-RTT.
+  bool get isZeroRtt => _socket?.isZeroRtt ?? false;
+
+  /// True when UDP traffic is flowing through a zero-trust stateless relay.
+  bool get isRelayed => _socket?.isRelayed ?? false;
+
   /// Active reachability URL currently carrying traffic, if connected.
   String? get activeEndpoint => _socket?.activeEndpoint ?? _host.endpoint;
 
@@ -152,9 +161,13 @@ class HostConnection extends ChangeNotifier {
   /// Human-readable route class inferred from [activeEndpoint].
   String get routeKind {
     final raw = (activeEndpoint ?? '').toLowerCase();
+    final zeroRttSuffix = isZeroRtt ? ' · 0-RTT' : '';
+    if (isRelayed || raw.startsWith('baya-relay://')) {
+      return 'QUIC · Relay$zeroRttSuffix';
+    }
     final quicPrefix = isQuic || raw.startsWith('quic://') ? 'QUIC · ' : '';
     if (raw.contains('.ts.net') || raw.contains('100.')) {
-      return '${quicPrefix}Tailnet';
+      return '${quicPrefix}Tailnet$zeroRttSuffix';
     }
     if (raw.contains('trycloudflare.com') || raw.contains('ngrok')) {
       return 'Tunnel';
@@ -164,9 +177,9 @@ class HostConnection extends ChangeNotifier {
         raw.contains('172.') ||
         raw.contains('127.0.0.1') ||
         raw.contains('localhost')) {
-      return '${quicPrefix}LAN';
+      return '${quicPrefix}LAN$zeroRttSuffix';
     }
-    return '${quicPrefix}Direct';
+    return '${quicPrefix}Direct$zeroRttSuffix';
   }
 
   /// Measures round-trip latency via `_baya/ping` (Priority 0).
@@ -410,49 +423,98 @@ class HostConnection extends ChangeNotifier {
       ? appL10n.pairingRevoked
       : appL10n.hostOffline(_host.label);
 
-  /// Happy-Eyeballs parallel racing across all candidate endpoints (Tailnet,
-  /// LAN direct, and optional VPN-free tunnel): first authenticated socket wins,
-  /// all slower candidates are closed immediately.
-  Future<HostSocket> _connectBest(List<String> candidates) async {
+  /// Tiered Happy-Eyeballs racing across all candidate endpoints:
+  ///   Tier 0 (0ms): LAN / Tailnet BayaQUIC UDP direct
+  ///   Tier 1 (150ms): Public STUN BayaQUIC UDP / hole-punch
+  ///   Tier 2 (350ms): Zero-trust stateless UDP relay (`baya-relay://`)
+  ///   Tier 3 (450ms): Tailnet HTTPS / LAN WebSocket / Tunnel fallback
+  /// Respects `Preferences.connectionMode` (`auto` | `direct` | `relay`).
+  Future<HostSocket> _connectBest(List<String> rawCandidates) async {
     final identity = await _identity();
-    if (candidates.length <= 1) {
+    final mode = _prefs?.connectionMode ?? 'auto';
+    final globalRelay = _normalizeRelay(_prefs?.relayUrl);
+    final seen = <String>{};
+    final pool = <String>[];
+    for (final ep in [...rawCandidates, ?globalRelay]) {
+      final clean = ep.trim();
+      if (clean.isEmpty) continue;
+      if (mode == 'direct' && clean.startsWith('baya-relay://')) continue;
+      if (seen.add(clean)) pool.add(clean);
+    }
+    if (pool.isEmpty) pool.add(_host.endpoint);
+
+    int tierDelayMs(String url) {
+      final lower = url.toLowerCase();
+      final isRelay = lower.startsWith('baya-relay://');
+      if (mode == 'relay') return isRelay ? 0 : 350;
+      if (isRelay) return 350;
+      if (lower.startsWith('quic://') || lower.startsWith('quic-punch://')) {
+        final isLocalOrTailnet =
+            lower.contains('192.168.') ||
+            lower.contains('10.') ||
+            lower.contains('172.') ||
+            lower.contains('100.') ||
+            lower.contains('127.0.0.1') ||
+            lower.contains('localhost');
+        return isLocalOrTailnet ? 0 : 150;
+      }
+      return 450;
+    }
+
+    final scheduled = [
+      for (final url in pool) (url: url, delayMs: tierDelayMs(url)),
+    ]..sort((a, b) => a.delayMs.compareTo(b.delayMs));
+    final baseDelay = scheduled.first.delayMs;
+
+    if (scheduled.length == 1) {
       return _connect(
-        endpoint: candidates.isEmpty ? _host.endpoint : candidates.first,
+        endpoint: scheduled.first.url,
         hostKey: _host.remoteEpk,
         identity: identity,
       ).timeout(const Duration(seconds: 12));
     }
     final winner = Completer<HostSocket>();
-    var remaining = candidates.length;
+    var remaining = scheduled.length;
     Object? lastError;
-    for (var i = 0; i < candidates.length; i++) {
-      final url = candidates[i];
+    for (var i = 0; i < scheduled.length; i++) {
+      final item = scheduled[i];
+      final waitMs =
+          (item.delayMs - baseDelay).clamp(0, 600) + (i > 0 ? 15 : 0);
       unawaited(
-        Future<void>.delayed(Duration(milliseconds: i == 0 ? 0 : 120))
-            .then((_) async {
-              if (winner.isCompleted) return;
-              try {
-                final sock = await _connect(
-                  endpoint: url,
-                  hostKey: _host.remoteEpk,
-                  identity: identity,
-                ).timeout(const Duration(seconds: 12));
-                if (!winner.isCompleted) {
-                  winner.complete(sock);
-                } else {
-                  unawaited(sock.close());
-                }
-              } catch (error) {
-                lastError = error;
-                remaining--;
-                if (remaining == 0 && !winner.isCompleted) {
-                  winner.completeError(lastError!);
-                }
-              }
-            }),
+        Future<void>.delayed(Duration(milliseconds: waitMs)).then((_) async {
+          if (winner.isCompleted) return;
+          try {
+            final sock = await _connect(
+              endpoint: item.url,
+              hostKey: _host.remoteEpk,
+              identity: identity,
+            ).timeout(const Duration(seconds: 12));
+            if (!winner.isCompleted) {
+              winner.complete(sock);
+            } else {
+              unawaited(sock.close());
+            }
+          } catch (error) {
+            lastError = error;
+            remaining--;
+            if (remaining == 0 && !winner.isCompleted) {
+              winner.completeError(lastError!);
+            }
+          }
+        }),
       );
     }
     return winner.future.timeout(const Duration(seconds: 13));
+  }
+
+  static String? _normalizeRelay(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('baya-relay://')) return trimmed;
+    if (trimmed.startsWith('udp://')) {
+      return trimmed.replaceFirst('udp://', 'baya-relay://');
+    }
+    return 'baya-relay://$trimmed';
   }
 
   void _absorbEndpoints(Json intro) {

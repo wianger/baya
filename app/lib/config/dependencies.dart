@@ -78,6 +78,7 @@ final class AppServices {
     storage: storage,
     connect: WsHostSocket.connect,
     identity: ownerBridge.requireKeyPair,
+    prefs: prefs,
   );
 
   /// Notifications about agents at work, from what [hosts] report.

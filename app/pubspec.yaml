@@ -1,7 +1,7 @@
 name: app
 description: "Baya mobile client for computers running the standalone Baya host."
 publish_to: "none"
-version: 2.85.1+190
+version: 2.86.0+191
 
 environment:
   sdk: ^3.13.0
@@ -62,6 +62,9 @@ dependencies:
   flutter_svg: ^2.3.2
   # The terminal engine: Ghostty's libghostty-vt (MIT), prebuilt per ABI.
   libghostty: ^0.0.13
+  # Local SQLite + FTS5 full-text transcript storage (WAL mode).
+  sqlite3: ^2.9.0
+  sqlite3_flutter_libs: ^0.5.34
 dev_dependencies:
   flutter_test:
     sdk: flutter

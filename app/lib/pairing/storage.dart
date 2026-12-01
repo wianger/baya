@@ -37,6 +37,9 @@ class PeerRecord {
   /// migration.
   final List<String> endpoints;
 
+  /// Optional zero-trust UDP relay URL (`baya-relay://host:port`) for Symmetric NAT.
+  final String? relayUrl;
+
   const PeerRecord({
     required this.remoteEpk,
     required this.name,
@@ -44,6 +47,7 @@ class PeerRecord {
     required this.pairedAt,
     this.nickname,
     this.endpoints = const [],
+    this.relayUrl,
   });
 
   String get label => nickname?.isNotEmpty == true ? nickname! : name;
@@ -52,7 +56,7 @@ class PeerRecord {
   List<String> get allEndpoints {
     final seen = <String>{};
     final out = <String>[];
-    for (final raw in [endpoint, ...endpoints]) {
+    for (final raw in [endpoint, ...endpoints, ?relayUrl]) {
       final clean = raw.trim();
       if (clean.isNotEmpty && seen.add(clean)) out.add(clean);
     }
@@ -66,6 +70,7 @@ class PeerRecord {
     'paired_at': pairedAt,
     'nickname': nickname,
     if (endpoints.isNotEmpty) 'endpoints': endpoints,
+    if (relayUrl != null && relayUrl!.isNotEmpty) 'relay_url': relayUrl,
   };
 
   factory PeerRecord.fromJson(Map<String, dynamic> j) => PeerRecord(
@@ -78,6 +83,9 @@ class PeerRecord {
       for (final item in (j['endpoints'] as List? ?? const []))
         if (item is String && item.isNotEmpty) item,
     ],
+    relayUrl: (j['relay_url'] as String?)?.trim().isNotEmpty == true
+        ? (j['relay_url'] as String).trim()
+        : null,
   );
 
   PeerRecord copyWith({
@@ -85,6 +93,7 @@ class PeerRecord {
     // Sentinel-typed so the caller can pass `nickname: null` to clear.
     Object? nickname = _unset,
     List<String>? endpoints,
+    Object? relayUrl = _unset,
   }) => PeerRecord(
     remoteEpk: remoteEpk,
     name: name ?? this.name,
@@ -92,6 +101,7 @@ class PeerRecord {
     pairedAt: pairedAt,
     nickname: identical(nickname, _unset) ? this.nickname : nickname as String?,
     endpoints: endpoints ?? this.endpoints,
+    relayUrl: identical(relayUrl, _unset) ? this.relayUrl : relayUrl as String?,
   );
 
   @override
@@ -102,6 +112,7 @@ class PeerRecord {
       other.endpoint == endpoint &&
       other.pairedAt == pairedAt &&
       other.nickname == nickname &&
+      other.relayUrl == relayUrl &&
       listEquals(other.endpoints, endpoints);
 
   @override
@@ -111,6 +122,7 @@ class PeerRecord {
     endpoint,
     pairedAt,
     nickname,
+    relayUrl,
     Object.hashAll(endpoints),
   );
 }

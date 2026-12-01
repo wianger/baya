@@ -7,6 +7,7 @@ import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/hosts/session_controller.dart';
 import 'package:app/data/hosts/transcript_cache.dart';
+import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/pairing/storage.dart';
@@ -28,11 +29,13 @@ class Hosts extends ChangeNotifier {
     required this._storage,
     required this._connect,
     required this._identity,
+    this._prefs,
   });
 
   final PairingStorage _storage;
   final HostSocketFactory _connect;
   final IdentityLoader _identity;
+  final Preferences? _prefs;
   final _connections = <String, HostConnection>{};
   bool _started = false;
   bool _loaded = false;
@@ -125,6 +128,7 @@ class Hosts extends ChangeNotifier {
         connect: _connect,
         identity: _identity,
         cache: _storage,
+        prefs: _prefs,
         onRevoked: () => SessionController.clearCacheForHost(peer.remoteEpk),
       )..addListener(notifyListeners);
       _connections[key] = connection;

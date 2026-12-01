@@ -54,6 +54,12 @@ abstract class HostSocket {
   /// True when the transport runs over multi-stream BayaQUIC UDP.
   bool get isQuic => false;
 
+  /// True when the connection resumed in 0-RTT via a single-use session ticket.
+  bool get isZeroRtt => false;
+
+  /// True when UDP packets are forwarded through a zero-trust stateless relay.
+  bool get isRelayed => false;
+
   /// The endpoint URL currently carrying this connection, if known.
   String? get activeEndpoint => null;
 

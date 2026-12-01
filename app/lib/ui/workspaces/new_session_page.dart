@@ -233,30 +233,11 @@ class _NewSessionPageState extends State<NewSessionPage> {
             ),
             onSubmitted: (path) => vm.browse(path: path),
           ),
-          if (state.headlessAcp) ...[
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Icon(LucideIcons.zap, size: 14, color: colors.accent),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '${context.l10n.headlessAcpLabel} · ${context.l10n.headlessAcpHint}',
-                    style: TextStyle(
-                      color: colors.accent,
-                      fontSize: BayaType.caption,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-          ],
           Row(
             children: [
               IconButton(
                 tooltip: context.l10n.homeFolder,
+                visualDensity: VisualDensity.compact,
                 onPressed: locked
                     ? null
                     : () => vm.browse(path: directory?.home),
@@ -264,17 +245,75 @@ class _NewSessionPageState extends State<NewSessionPage> {
               ),
               IconButton(
                 tooltip: context.l10n.parentFolder,
+                visualDensity: VisualDensity.compact,
                 onPressed: locked || directory?.parent == null
                     ? null
                     : () => vm.browse(path: directory!.parent),
                 icon: const Icon(LucideIcons.arrowUp, size: 18),
               ),
-              const Spacer(),
-              Text(
-                context.l10n.hiddenFolders,
-                style: TextStyle(
-                  color: colors.muted2,
-                  fontSize: BayaType.caption,
+              Tooltip(
+                message: context.l10n.headlessAcpHint,
+                child: InkWell(
+                  key: const Key('new-session-headless-switch'),
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: locked
+                      ? null
+                      : () => vm.setHeadlessAcp(!state.headlessAcp),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: state.headlessAcp
+                          ? colors.accent.withValues(alpha: 0.14)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: state.headlessAcp
+                            ? colors.accent
+                            : colors.border,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          LucideIcons.zap,
+                          size: 13,
+                          color: state.headlessAcp
+                              ? colors.accent
+                              : colors.muted2,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          'ACP',
+                          style: TextStyle(
+                            color: state.headlessAcp
+                                ? colors.accent
+                                : colors.muted2,
+                            fontSize: BayaType.caption,
+                            fontWeight: state.headlessAcp
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  context.l10n.hiddenFolders,
+                  textAlign: TextAlign.end,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.muted2,
+                    fontSize: BayaType.caption,
+                  ),
                 ),
               ),
               Switch(

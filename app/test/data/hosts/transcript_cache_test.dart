@@ -20,6 +20,7 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (_) async => directory.path);
       addTearDown(() async {
+        await TranscriptCache.close();
         messenger.setMockMethodCallHandler(channel, null);
         await directory.delete(recursive: true);
       });
@@ -46,4 +47,43 @@ void main() {
       expect(await TranscriptCache.load(kept, longId), isNotNull);
     },
   );
+
+  test('FTS5 full-text search indexes and returns ranked snippets', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'baya-transcript-fts-',
+    );
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => directory.path);
+    addTearDown(() async {
+      await TranscriptCache.close();
+      messenger.setMockMethodCallHandler(channel, null);
+      await directory.delete(recursive: true);
+    });
+
+    final host = testPeer(seed: 7).remoteEpk;
+    await TranscriptCache.save(
+      host,
+      'sess-quic',
+      const CachedTranscript(
+        epoch: 'e1',
+        seq: 10,
+        earliestIndex: 0,
+        updates: [
+          {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {
+              'type': 'text',
+              'text': 'Implemented BBR congestion control and zero-trust UDP relay.',
+            },
+          },
+        ],
+      ),
+    );
+    final hits = await TranscriptCache.search('congestion relay');
+    expect(hits, hasLength(1));
+    expect(hits.first.sessionId, 'sess-quic');
+    expect(hits.first.snippet.toLowerCase(), contains('congestion'));
+  });
 }

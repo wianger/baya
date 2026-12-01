@@ -322,6 +322,7 @@ class NewSessionViewModel extends ViewModel<NewSessionState> {
           worktree?.path ?? folder,
           agent,
           space: _spaceName(current),
+          headlessAcp: current.headlessAcp,
         );
         return RunMember(
           sessionId: opened.sessionId,

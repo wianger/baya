@@ -57,6 +57,7 @@ Future<PairingResult> performPairing({
       name: qr.name,
       endpoint: qr.endpoint,
       pairedAt: DateTime.now().toUtc().toIso8601String(),
+      relayUrl: qr.relayUrl,
     );
     await storage.savePeer(record);
     return PairingResult(

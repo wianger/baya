@@ -3,7 +3,11 @@
 /// below, narrowed as you type.
 library;
 
+import 'dart:async';
+
+import 'package:app/data/hosts/transcript_cache.dart';
 import 'package:app/data/preferences/preferences.dart';
+import 'package:app/data/transport/epk_encoding.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/ui/core/themes/themes.dart';
 import 'package:app/ui/core/widgets/baya_header.dart';
@@ -53,6 +57,38 @@ class _SearchSheet extends StatefulWidget {
 
 class _SearchSheetState extends State<_SearchSheet> {
   String _query = '';
+  Timer? _debounce;
+  Map<String, String> _ftsSnippets = const {};
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
+  }
+
+  void _onQueryChanged(String value) {
+    setState(() => _query = value);
+    _debounce?.cancel();
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      if (_ftsSnippets.isNotEmpty) setState(() => _ftsSnippets = const {});
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 120), () async {
+      final hits = await TranscriptCache.search(trimmed);
+      if (!mounted || _query.trim() != trimmed) return;
+      setState(() {
+        _ftsSnippets = {
+          for (final h in hits) '${h.hostKey}|${h.sessionId}': h.snippet,
+        };
+      });
+    });
+  }
+
+  String _itemKey(HomeItem item) {
+    final host = toStandardB64(item.peer.remoteEpk);
+    return '$host|${item.sessionId}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -61,7 +97,11 @@ class _SearchSheetState extends State<_SearchSheet> {
     final vm = context.watch<HomeViewModel>();
     final query = _query.trim().toLowerCase();
     final items = vm.workspaceItems
-        .where((item) => vm.displayNameOf(item).toLowerCase().contains(query))
+        .where(
+          (item) =>
+              vm.displayNameOf(item).toLowerCase().contains(query) ||
+              _ftsSnippets.containsKey(_itemKey(item)),
+        )
         .toList(growable: false);
     final (working, idle) = splitByActivity(
       vm,
@@ -90,7 +130,7 @@ class _SearchSheetState extends State<_SearchSheet> {
                         child: TextField(
                           key: const Key('sidebar-search-field'),
                           autofocus: true,
-                          onChanged: (value) => setState(() => _query = value),
+                          onChanged: _onQueryChanged,
                           style: context.typo.sansBody.copyWith(
                             fontSize: BayaType.callout,
                           ),
@@ -162,7 +202,7 @@ class _SearchSheetState extends State<_SearchSheet> {
                               ),
                             ),
                           ),
-                          for (final item in section)
+                          for (final item in section) ...[
                             SessionListRow(
                               key: ValueKey(
                                 'search-row-${item.peer.remoteEpk}-${item.sessionId}',
@@ -171,6 +211,26 @@ class _SearchSheetState extends State<_SearchSheet> {
                               item: item,
                               onOpen: () => Navigator.of(context).pop(item),
                             ),
+                            if (_ftsSnippets[_itemKey(item)] case final snip?
+                                when snip.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  20,
+                                  0,
+                                  20,
+                                  8,
+                                ),
+                                child: Text(
+                                  snip,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: context.typo.mono.copyWith(
+                                    fontSize: BayaType.caption,
+                                    color: colors.muted,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ],
                   ],
                 ),

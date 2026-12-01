@@ -1,13 +1,10 @@
-// BayaQUIC v1: Encrypted multi-stream UDP transport over Noise_IKpq.
+// BayaQUIC v2: Encrypted multi-stream UDP transport over Noise_IKpq + 0-RTT tickets.
 //
 // Mirror of host/src/transport/quic_server.ts:
-//   - Eliminates TCP head-of-line blocking across independent logical streams:
-//       Stream 0: Urgent interactive control & terminal input
-//       Stream 1: Chat JSON-RPC (deflateRaw compressed when >= 512 B)
-//       Stream 100+: Independent per-terminal / per-file binary DataFrame streams
-//   - 16-byte authenticated header as AEAD AAD + ChaCha20-Poly1305 with
-//     `packetNum` as nonce -> independent out-of-order decryption, per-stream
-//     selective ARQ retransmission, and QUIC-style connId migration.
+//   - Stream 0: Urgent interactive control & terminal input
+//   - Stream 1: Chat JSON-RPC (deflateRaw compressed when >= 512 B)
+//   - Stream 100+: Independent per-terminal / per-file binary DataFrame streams
+//   - BBR-style BDP congestion control + PLPMTUD + 0-RTT ticket resumption
 
 import 'dart:async';
 import 'dart:convert';
@@ -20,176 +17,16 @@ import 'package:app/data/transport/congestion.dart';
 import 'package:app/data/transport/host_socket_base.dart';
 import 'package:app/data/transport/ml_kem_768.dart';
 import 'package:app/data/transport/noise.dart';
+import 'package:app/data/transport/quic_tickets.dart';
 import 'package:app/data/transport/stun.dart';
 import 'package:app/data/transport/udp_relay.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 
-const int _quicMtu = 1200;
-const int _handshakeChunk = 1150;
-const int _headerLen = 16;
-const int _tagLen = 16;
-const int _maxPayload = _quicMtu - _headerLen - _tagLen; // 1168
-const int _compressThreshold = 512;
-const int _maxMessageBytes = 32 * 1024 * 1024;
-const int _maxRecvBufferedChunksPerStream = 512;
-const int _maxRecvBufferedBytesTotal = 4 * 1024 * 1024;
+part 'quic_handshake.dart';
+part 'quic_packet.dart';
 
-/// Bytes sent but not yet acknowledged before file data waits (backpressure).
-const int _sendWindow = 512 * 1024;
-
-/// A data frame larger than this is split so one call cannot overrun the window.
-const int _sendPiece = 64 * 1024;
-const Duration _handshakeTimeout = Duration(seconds: 4);
-const Duration _handshakeRetransmit = Duration(milliseconds: 350);
-const Duration _idleTimeout = Duration(seconds: 60);
-const Duration _pingInterval = Duration(seconds: 18);
-
-const int _pktHandshakeInit = 0x01;
-const int _pktHandshakeResp = 0x02;
-const int _pktStream = 0x03;
-const int _pktAck = 0x04;
-const int _pktPing = 0x05;
-const int _pktPong = 0x06;
-const int _pktClose = 0x07;
-const int _pktPathChallenge = 0x08;
-const int _pktPathResponse = 0x09;
-const int _pktPunch = 0x0a;
-
-const Duration _ackDelay = Duration(milliseconds: 3);
-const int _ackBatchImmediate = 16;
-const int _ackMaxPerPacket = 180;
-
-const int _flagFin = 0x01;
-const int _flagCompressed = 0x02;
-const int _flagDataFrame = 0x04;
-
-const _urgentQuicMethods = <String>{
-  '_baya/terminal_input',
-  '_baya/terminal_resize',
-  '_baya/ping',
-  'session/cancel',
-  '_baya/answer',
-};
-
-final _quicAead = Chacha20.poly1305Aead();
-final _quicDeflate = ZLibEncoder(raw: true, level: 3);
-final _quicInflate = ZLibDecoder(raw: true);
-
-/// Builds the 12-byte ChaCha20-Poly1305 nonce from a 32-bit [packetNum].
-@visibleForTesting
-Uint8List quicNonceFromPacketNum(int packetNum) {
-  final n = Uint8List(12);
-  ByteData.sublistView(n).setUint64(4, packetNum & 0xffffffff, Endian.little);
-  return n;
-}
-
-/// Builds the 16-byte authenticated BayaQUIC packet header (used as AEAD AAD).
-@visibleForTesting
-Uint8List buildQuicHeader({
-  required int type,
-  required int connId,
-  required int packetNum,
-  required int streamId,
-  required int streamSeq,
-  required int flags,
-}) {
-  final h = Uint8List(_headerLen);
-  final view = ByteData.sublistView(h);
-  view.setUint8(0, type & 0xff);
-  view.setUint32(1, connId & 0xffffffff);
-  view.setUint32(5, packetNum & 0xffffffff);
-  view.setUint16(9, streamId & 0xffff);
-  view.setUint32(11, streamSeq & 0xffffffff);
-  view.setUint8(15, flags & 0xff);
-  return h;
-}
-
-/// Seals a single BayaQUIC datagram (`[16B header][ciphertext][16B Poly1305 tag]`).
-@visibleForTesting
-Future<Uint8List> sealQuicPacket(
-  SecretKey key,
-  Uint8List header,
-  List<int> plaintext,
-) async {
-  final packetNum = ByteData.sublistView(header).getUint32(5);
-  final box = await _quicAead.encrypt(
-    plaintext,
-    secretKey: key,
-    nonce: quicNonceFromPacketNum(packetNum),
-    aad: header,
-  );
-  final out = Uint8List(header.length + box.cipherText.length + _tagLen);
-  out.setRange(0, header.length, header);
-  out.setRange(
-    header.length,
-    header.length + box.cipherText.length,
-    box.cipherText,
-  );
-  out.setRange(
-    header.length + box.cipherText.length,
-    out.length,
-    box.mac.bytes,
-  );
-  return out;
-}
-
-/// Opens and authenticates a BayaQUIC datagram.
-@visibleForTesting
-Future<({Uint8List header, Uint8List plaintext})> openQuicPacket(
-  SecretKey key,
-  Uint8List datagram,
-) async {
-  if (datagram.length < _headerLen + _tagLen) {
-    throw const NoiseException('Short QUIC packet.');
-  }
-  final header = Uint8List.sublistView(datagram, 0, _headerLen);
-  final body = Uint8List.sublistView(
-    datagram,
-    _headerLen,
-    datagram.length - _tagLen,
-  );
-  final tag = Uint8List.sublistView(datagram, datagram.length - _tagLen);
-  final packetNum = ByteData.sublistView(header).getUint32(5);
-  final box = SecretBox(
-    body,
-    nonce: quicNonceFromPacketNum(packetNum),
-    mac: Mac(tag),
-  );
-  try {
-    final pt = await _quicAead.decrypt(box, secretKey: key, aad: header);
-    return (header: header, plaintext: Uint8List.fromList(pt));
-  } on SecretBoxAuthenticationError {
-    throw const NoiseException('QUIC packet authentication failed.');
-  }
-}
-
-class _UnackedChunk {
-  _UnackedChunk({
-    required this.streamId,
-    required this.streamSeq,
-    required this.flags,
-    required this.payload,
-    required this.sentAtMs,
-  });
-
-  final int streamId;
-  final int streamSeq;
-  final int flags;
-  final Uint8List payload;
-  int get bytes => payload.length;
-  int sentAtMs;
-  int retries = 0;
-}
-
-class _RecvStream {
-  int nextSeq = 0;
-  final Map<int, ({int flags, Uint8List payload})> buffered = {};
-  final BytesBuilder pieces = BytesBuilder(copy: false);
-  int msgFlags = 0;
-}
-
-/// Multi-stream UDP/QUIC [HostSocket] encrypted with `Noise_IKpq`.
+/// Multi-stream UDP/QUIC [HostSocket] encrypted with `Noise_IKpq` / 0-RTT tickets.
 class QuicHostSocket implements HostSocket {
   QuicHostSocket._(
     this._udp,
@@ -201,6 +38,8 @@ class QuicHostSocket implements HostSocket {
     this._postQuantum,
     this._endpoint,
     this._relayRoomId,
+    this._hostKey,
+    this._zeroRtt,
   ) {
     _clock.start();
     _lastActivityMs = _nowMs;
@@ -223,6 +62,8 @@ class QuicHostSocket implements HostSocket {
   final bool _postQuantum;
   final String _endpoint;
   final Uint8List? _relayRoomId;
+  final String _hostKey;
+  final bool _zeroRtt;
 
   void _sendUdpPacket(Uint8List packet) {
     if (_isClosed) return;
@@ -245,6 +86,7 @@ class QuicHostSocket implements HostSocket {
   Timer? _ackTimer;
   final _windowWaiters = <Completer<void>>[];
   final _congestion = CongestionWindow();
+  final _mtuProbe = MtuProbe();
   final _pacer = Pacer();
   final _loss = LossTracker();
   int _inFlight = 0;
@@ -266,6 +108,12 @@ class QuicHostSocket implements HostSocket {
   bool get isQuic => true;
 
   @override
+  bool get isZeroRtt => _zeroRtt;
+
+  @override
+  bool get isRelayed => _relayRoomId != null;
+
+  @override
   String get activeEndpoint => _endpoint;
 
   @override
@@ -278,9 +126,8 @@ class QuicHostSocket implements HostSocket {
   Future<SocketClosed> get closed => _closed.future;
 
   /// Discovers our public reflexive IPv4:port via STUN, invokes [signalPunch]
-  /// over any active signaling channel (e.g. `_baya/p2p_punch`) so the host
-  /// simultaneously punches its NAT toward us, and completes BayaQUIC directly
-  /// on that exact bound UDP socket.
+  /// over any active signaling channel so the host simultaneously punches its
+  /// NAT toward us, and completes BayaQUIC directly on that bound UDP socket.
   static Future<QuicHostSocket?> connectWithPunch({
     required Future<String?> Function(PublicUdpEndpoint localPublic)
     signalPunch,
@@ -316,7 +163,6 @@ class QuicHostSocket implements HostSocket {
 
   /// Connects through a zero-trust stateless Baya UDP relay (`baya relay`) when
   /// both peers sit behind Symmetric NATs and UDP hole punching cannot succeed.
-  /// All traffic remains end-to-end `Noise_IKpq` + ChaCha20-Poly1305 encrypted.
   static Future<QuicHostSocket> connectViaRelay({
     required String relayEndpoint,
     required String hostKey,
@@ -330,7 +176,7 @@ class QuicHostSocket implements HostSocket {
     if (uri.host.isEmpty || port <= 0 || port > 65535) {
       throw ArgumentError('Invalid Baya relay endpoint: $relayEndpoint');
     }
-    final roomId = await deriveRelayRoomId(base64.decode(hostKey));
+    final roomId = await deriveRelayRoomId(decodeKey(hostKey));
     return connect(
       endpoint: 'quic://${uri.host}:$port',
       hostKey: hostKey,
@@ -346,202 +192,14 @@ class QuicHostSocket implements HostSocket {
     RawDatagramSocket? boundUdp,
     bool punch = false,
     Uint8List? relayRoomId,
-  }) async {
-    final uri = Uri.parse(endpoint);
-    if (uri.scheme != 'quic' || uri.host.isEmpty || uri.port <= 0) {
-      throw ArgumentError('Invalid BayaQUIC endpoint: $endpoint');
-    }
-    final addresses = await InternetAddress.lookup(
-      uri.host,
-      type: InternetAddressType.IPv4,
-    );
-    if (addresses.isEmpty) {
-      throw SocketException('Could not resolve ${uri.host}');
-    }
-    final remoteAddr = addresses.first;
-    final remotePort = uri.port;
-
-    final udp =
-        boundUdp ?? await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-    final rng = Random.secure();
-    if (relayRoomId != null) {
-      udp.send(buildRelayRegister(relayRoomId), remoteAddr, remotePort);
-    }
-    if (punch) {
-      final pkt = Uint8List(16)..[0] = _pktPunch;
-      for (var i = 1; i < pkt.length; i++) {
-        pkt[i] = rng.nextInt(256);
-      }
-      for (var i = 0; i < 3; i++) {
-        udp.send(pkt, remoteAddr, remotePort);
-      }
-    }
-    final connId = (rng.nextInt(0x7fffffff) << 1) | 1;
-
-    final edPublic = (await identity.extractPublicKey()).bytes;
-    final pqKeys = mlKem768KeyGen();
-    final initiator = await NoiseInitiator.create(
-      prologue: noisePrologue,
-      staticKey: await x25519KeyPair(
-        await x25519FromEd25519Seed(await identity.extractPrivateKeyBytes()),
-      ),
-      remoteStatic: x25519PublicFromEd25519(decodeKey(hostKey)),
-    );
-    final hello = await initiator.writeMessage(
-      utf8.encode(
-        jsonEncode({
-          'ed25519': base64.encode(edPublic),
-          'pqEk': base64.encode(pqKeys.encapsulationKey),
-          'compress': 'deflate',
-          'transport': 'quic',
-        }),
-      ),
-    );
-
-    final totalChunks = max(
-      1,
-      (hello.length + _handshakeChunk - 1) ~/ _handshakeChunk,
-    );
-    final initPackets = <Uint8List>[];
-    for (var i = 0; i < totalChunks; i++) {
-      final start = i * _handshakeChunk;
-      final end = min(hello.length, start + _handshakeChunk);
-      final pkt = Uint8List(7 + (end - start));
-      final view = ByteData.sublistView(pkt);
-      view.setUint8(0, _pktHandshakeInit);
-      view.setUint32(1, connId);
-      view.setUint8(5, i);
-      view.setUint8(6, totalChunks);
-      pkt.setRange(7, pkt.length, hello, start);
-      initPackets.add(pkt);
-    }
-
-    final respCompleter = Completer<Uint8List>();
-    final respChunks = <int, Uint8List>{};
-    int? respTotal;
-    final earlyDatagrams = <Uint8List>[];
-    QuicHostSocket? readySocket;
-
-    final sub = udp.listen(
-      (event) {
-        if (event != RawSocketEvent.read) return;
-        while (true) {
-          final dg = udp.receive();
-          if (dg == null) break;
-          var msg = dg.data;
-          if (relayRoomId != null) {
-            if (msg.isNotEmpty && msg[0] == pktRelayAck) continue;
-            final unwrapped = unwrapRelayData(msg);
-            if (unwrapped == null) continue;
-            msg = unwrapped.inner;
-          }
-          if (readySocket != null) {
-            unawaited(readySocket._onDatagram(msg));
-            continue;
-          }
-          if (!respCompleter.isCompleted &&
-              msg.length >= 7 &&
-              msg[0] == _pktHandshakeResp &&
-              ByteData.sublistView(msg).getUint32(1) == connId) {
-            final idx = msg[5];
-            final total = msg[6];
-            if (total > 0 && total <= 8 && idx < total) {
-              respTotal = total;
-              respChunks[idx] = Uint8List.fromList(msg.sublist(7));
-              if (respChunks.length == respTotal) {
-                final joined = BytesBuilder(copy: false);
-                for (var i = 0; i < respTotal!; i++) {
-                  joined.add(respChunks[i]!);
-                }
-                respCompleter.complete(joined.takeBytes());
-              }
-            }
-          } else if (respCompleter.isCompleted) {
-            earlyDatagrams.add(Uint8List.fromList(msg));
-          }
-        }
-      },
-      onError: (Object error) {
-        if (!respCompleter.isCompleted) respCompleter.completeError(error);
-        readySocket?._finish(const SocketClosed(null, 'udp error'));
-      },
-      onDone: () {
-        if (!respCompleter.isCompleted) {
-          respCompleter.completeError(
-            const RpcClosed('UDP socket closed during handshake.'),
-          );
-        }
-        readySocket?._finish(const SocketClosed(null, 'udp closed'));
-      },
-    );
-
-    void sendInitBurst() {
-      if (relayRoomId != null) {
-        udp.send(buildRelayRegister(relayRoomId), remoteAddr, remotePort);
-      }
-      for (final pkt in initPackets) {
-        final wire = relayRoomId != null
-            ? wrapRelayData(relayRoomId, pkt)
-            : pkt;
-        udp.send(wire, remoteAddr, remotePort);
-      }
-    }
-
-    sendInitBurst();
-    final retryTimer = Timer.periodic(_handshakeRetransmit, (_) {
-      if (!respCompleter.isCompleted) sendInitBurst();
-    });
-
-    try {
-      final respBytes = await respCompleter.future.timeout(_handshakeTimeout);
-      retryTimer.cancel();
-      final (_, session) = await initiator.readMessage(
-        respBytes,
-        decapsulatePq: (replyPayload) {
-          final parsed = jsonDecode(utf8.decode(replyPayload));
-          if (parsed is Map && parsed['pqCt'] is String) {
-            final ct = base64.decode(parsed['pqCt'] as String);
-            if (ct.length == mlKem768CiphertextLength) {
-              return mlKem768Decapsulate(
-                pqKeys.decapsulationKey,
-                Uint8List.fromList(ct),
-              );
-            }
-          }
-          return null;
-        },
-      );
-      final sendExport = await session.send.export();
-      final recvExport = await session.receive.export();
-      if (sendExport == null || recvExport == null) {
-        throw const NoiseException('Missing exported QUIC cipher keys.');
-      }
-      final sock = QuicHostSocket._(
-        udp,
-        remoteAddr,
-        remotePort,
-        connId,
-        SecretKey(sendExport.$1),
-        SecretKey(recvExport.$1),
-        session.postQuantum,
-        relayRoomId != null
-            ? endpoint.replaceFirst('quic://', 'baya-relay://')
-            : endpoint,
-        relayRoomId,
-      );
-      sock._sub = sub;
-      readySocket = sock;
-      for (final dg in earlyDatagrams) {
-        unawaited(sock._onDatagram(dg));
-      }
-      return sock;
-    } catch (_) {
-      retryTimer.cancel();
-      await sub.cancel();
-      udp.close();
-      rethrow;
-    }
-  }
+  }) => _connectQuic(
+    endpoint: endpoint,
+    hostKey: hostKey,
+    identity: identity,
+    boundUdp: boundUdp,
+    punch: punch,
+    relayRoomId: relayRoomId,
+  );
 
   int _nextSeq(int streamId) {
     final seq = _streamSendSeq[streamId] ?? 0;
@@ -551,8 +209,6 @@ class QuicHostSocket implements HostSocket {
 
   final _streamSendTail = <int, Future<void>>{};
 
-  /// Serializes multi-packet message encryption & transmission per stream so
-  /// concurrent `send()` calls never interleave `streamSeq` or `FLAG_FIN`.
   Future<void> _enqueueStreamSend(
     int streamId,
     Uint8List raw,
@@ -606,17 +262,17 @@ class QuicHostSocket implements HostSocket {
     }
   }
 
-  /// Releases [bytes] at roughly the congestion window per RTT.
   Future<void> _pace(int bytes) async {
     while (!_isClosed) {
-      final rate =
+      final windowRate =
           (min(_sendWindow, _congestion.bytes) < 64 * 1024
               ? 64 * 1024
               : min(_sendWindow, _congestion.bytes)) /
           (max(2, _rttMs) / 1000);
-      final wait = _pacer.delay(bytes, rate.round());
+      final rate = max(_congestion.pacingRateBytesPerSec(), windowRate.round());
+      final wait = _pacer.delay(bytes, rate);
       if (wait == 0) {
-        _pacer.spend(bytes, rate.round());
+        _pacer.spend(bytes, rate);
         return;
       }
       await Future<void>.delayed(
@@ -626,7 +282,6 @@ class QuicHostSocket implements HostSocket {
     throw StateError('The QUIC socket closed.');
   }
 
-  /// Resends the missing chunks on [streamId] detected by fast retransmit.
   Future<void> _fastRetransmit(int streamId) async {
     final high = _loss.acked(streamId);
     var resent = false;
@@ -652,10 +307,12 @@ class QuicHostSocket implements HostSocket {
       final sealed = await sealQuicPacket(_sendKey, header, item.payload);
       if (!_isClosed) _sendUdpPacket(sealed);
     }
-    if (resent) _congestion.onLoss();
+    if (resent) {
+      _congestion.onLoss();
+      _mtuProbe.onLoss();
+    }
   }
 
-  /// Waits until this many more payload bytes fit in the window; ACKs wake it.
   Future<void> _waitForWindow(int bytes) async {
     while (!_isClosed &&
         _inFlight + bytes > min(_sendWindow, _congestion.bytes)) {
@@ -695,9 +352,10 @@ class QuicHostSocket implements HostSocket {
         baseFlags |= _flagCompressed;
       }
     }
+    final maxPayload = _mtuProbe.maxPayload;
     var offset = 0;
     do {
-      final end = min(body.length, offset + _maxPayload);
+      final end = min(body.length, offset + maxPayload);
       final slice = Uint8List.fromList(body.sublist(offset, end));
       offset = end;
       final fin = offset >= body.length;
@@ -736,7 +394,7 @@ class QuicHostSocket implements HostSocket {
       header = opened.header;
       plaintext = opened.plaintext;
     } catch (_) {
-      return; // Invalid tag / stray packet: drop silently per QUIC RFC 9000.
+      return;
     }
     final view = ByteData.sublistView(header);
     final packetNum = view.getUint32(5);
@@ -762,15 +420,21 @@ class QuicHostSocket implements HostSocket {
           if (_loss.onAck(sid, seq)) unawaited(_fastRetransmit(sid));
           final item = _unacked.remove('$sid:$seq');
           if (item != null) {
-            _inFlight = max(0, _inFlight - item.bytes);
-            _congestion.onAck(item.bytes);
-            _wakeWindow();
+            int? sampleRtt;
             if (item.retries == 0) {
-              final sample = max(1, now - item.sentAtMs);
-              _rttMs = ((_rttMs * 3 + sample) / 4).round();
+              sampleRtt = max(1, now - item.sentAtMs);
+              _rttMs = ((_rttMs * 3 + sampleRtt) / 4).round();
             }
+            _inFlight = max(0, _inFlight - item.bytes);
+            _congestion.onAck(item.bytes, rttMs: sampleRtt, nowMs: now);
+            _wakeWindow();
           }
         }
+      }
+    } else if (type == pktSessionTicket) {
+      final ticket = decodeTicketPayload(plaintext);
+      if (ticket != null) {
+        QuicTicketCache.put(_hostKey, ticket);
       }
     } else if (type == _pktPing) {
       final pongHeader = buildQuicHeader(
@@ -804,8 +468,6 @@ class QuicHostSocket implements HostSocket {
         final sealed = await sealQuicPacket(_sendKey, respHeader, plaintext);
         if (!_isClosed) _sendUdpPacket(sealed);
       }
-    } else if (type == _pktPathResponse) {
-      // Peer acknowledged our path challenge (if any).
     } else if (type == _pktClose) {
       int? code;
       String? reason;
@@ -983,7 +645,10 @@ class QuicHostSocket implements HostSocket {
         }),
       );
     }
-    if (lost) _congestion.onLoss();
+    if (lost) {
+      _congestion.onLoss();
+      _mtuProbe.onLoss();
+    }
   }
 
   void _finish(SocketClosed closed) {

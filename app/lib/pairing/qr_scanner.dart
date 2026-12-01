@@ -14,11 +14,15 @@ class QrPairPayload {
   final String name;
   final String endpoint;
 
+  /// Optional zero-trust UDP relay endpoint (`baya-relay://host:port`).
+  final String? relayUrl;
+
   const QrPairPayload({
     required this.token,
     required this.epk,
     required this.name,
     required this.endpoint,
+    this.relayUrl,
   });
 
   static QrPairPayload? tryParse(String raw) {
@@ -30,12 +34,19 @@ class QrPairPayload {
       final epk = q['epk'];
       final n = q['n'];
       final e = q['e'];
+      final r = q['r']?.trim();
       if (t == null || epk == null || n == null) return null;
       if (e == null || e.isEmpty) return null;
       final tokenBytes = base64Url.decode(_pad(t)).length;
       if (tokenBytes < 16 || tokenBytes > 64) return null;
       if (base64Url.decode(_pad(epk)).length != 32) return null;
-      return QrPairPayload(token: t, epk: epk, name: n, endpoint: e);
+      return QrPairPayload(
+        token: t,
+        epk: epk,
+        name: n,
+        endpoint: e,
+        relayUrl: (r != null && r.isNotEmpty) ? r : null,
+      );
     } catch (_) {
       return null;
     }
