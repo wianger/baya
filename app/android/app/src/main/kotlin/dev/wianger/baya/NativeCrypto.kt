@@ -27,10 +27,10 @@ object NativeCrypto {
 
     private var channel: MethodChannel? = null
     private var worker: ExecutorService? = null
-    private val main = Handler(Looper.getMainLooper())
 
     fun attach(messenger: BinaryMessenger) {
         detach()
+        val main = Handler(Looper.getMainLooper())
         val exec = Executors.newSingleThreadExecutor { r ->
             Thread(r, "baya-native-crypto").apply { isDaemon = true }
         }
