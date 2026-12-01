@@ -118,6 +118,18 @@ Widget _app(Widget home) => MaterialApp(
 );
 
 void main() {
+  test('a terminal goes by the name its session was given', () {
+    final base = {'address': 't1', 'state': 'live', 'title': 'Claude Code'};
+    expect(HerdrTerminal.fromJson(base).label, 'Claude Code');
+    expect(
+      HerdrTerminal.fromJson({
+        ...base,
+        'labels': {'baya.title': '修复登录'},
+      }).label,
+      '修复登录',
+    );
+  });
+
   testWidgets('the screen streams; keys, ctrl and reconnects reach it', (
     tester,
   ) async {

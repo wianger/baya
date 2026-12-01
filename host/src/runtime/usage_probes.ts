@@ -10,7 +10,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "../acp/jsonrpc.ts";
-import { agyFolder, agySteps, lastWrite } from "../herdr/agy.ts";
+import { agySteps } from "../herdr/agy.ts";
 import { type HerdrCore, herdr } from "../herdr/core.ts";
 import { findExecutable } from "../workspace/directories.ts";
 import type { AgentQuota, QuotaWindow } from "./quotas.ts";
@@ -107,24 +107,23 @@ function claudeFolder(): string | null {
 
 const agyConversations = () => join(homedir(), ".gemini", "antigravity-cli", "conversations");
 
-/** Where Antigravity last worked: a folder it trusts, so it opens without asking. */
-function agyLastFolder(): string | null {
-  const dir = agyConversations();
+/** A folder Antigravity already trusts, so it opens without asking. */
+function agyFolder(): string | null {
   try {
-    const newest = readdirSync(dir)
-      .filter((n) => n.endsWith(".db"))
-      .map((n) => join(dir, n))
-      .sort((a, b) => lastWrite(b) - lastWrite(a));
-    for (const path of newest.slice(0, 10)) {
-      const folder = agyFolder(path);
-      if (folder && existsSync(folder) && agySteps(path).some((s) => s.kind === "user")) {
-        return folder;
-      }
-    }
+    const settings = JSON.parse(
+      readFileSync(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+    ) as Json;
+    const trusted = settings["trustedWorkspaces"];
+    if (!Array.isArray(trusted)) return null;
+    return (
+      trusted.find(
+        (folder): folder is string => typeof folder === "string" && existsSync(folder),
+      ) ?? null
+    );
   } catch {
-    // None yet.
+    // No settings yet.
+    return null;
   }
-  return null;
 }
 
 function agyIds(): Set<string> {
@@ -161,7 +160,7 @@ interface Probe {
 
 export const PROBES: Probe[] = [
   { agent: "claude", command: "claude", folder: claudeFolder, clear: [], read: claudeUsage },
-  { agent: "agy", command: "agy", folder: agyLastFolder, clear: ["esc"], read: agyUsage },
+  { agent: "agy", command: "agy", folder: agyFolder, clear: ["esc"], read: agyUsage },
 ];
 
 /** Runs one probe: the agent's `/usage`, read off its screen. */
