@@ -38,20 +38,23 @@ function packet(
 function opened(
   key: Buffer,
   datagram: Buffer,
-): { type: number; streamId: number; streamSeq: number; flags: number } {
+): { type: number; streamId: number; streamSeq: number; flags: number; plaintext: Buffer } {
   const header = datagram.subarray(0, 16);
   const decipher = createDecipheriv("chacha20-poly1305", key, nonce(header.readUInt32BE(5)), {
     authTagLength: 16,
   });
   decipher.setAAD(header);
   decipher.setAuthTag(datagram.subarray(datagram.length - 16));
-  decipher.update(datagram.subarray(16, datagram.length - 16));
-  decipher.final();
+  const plaintext = Buffer.concat([
+    decipher.update(datagram.subarray(16, datagram.length - 16)),
+    decipher.final(),
+  ]);
   return {
     type: header[0]!,
     streamId: header.readUInt16BE(9),
     streamSeq: header.readUInt32BE(11),
     flags: header[15]!,
+    plaintext,
   };
 }
 
@@ -162,6 +165,59 @@ describe("BayaQUIC ARQ", () => {
         } as never);
       }
       expect(dataPackets(sent, sendKey, streamId)).toHaveLength(0);
+    } finally {
+      session.destroy();
+    }
+  });
+
+  it("coalesces bulk stream ACKs into a single batched PKT_ACK datagram", async () => {
+    const { session, sent, sendKey, recvKey } = harness();
+    try {
+      sent.length = 0;
+      const rinfo = { address: "127.0.0.1", port: 5000, family: "IPv4", size: 0 } as never;
+      // Deliver 10 data chunks on bulk stream 101: must be coalesced, not 10 separate ACKs.
+      for (let i = 0; i < 10; i++) {
+        session.receiveDatagram(
+          packet(recvKey, 0x03, 100 + i, 101, i, 0x04, Buffer.alloc(16, i)),
+          rinfo,
+        );
+      }
+      expect(sent).toHaveLength(0);
+      session.flushAcks();
+      expect(sent).toHaveLength(1);
+      const ackPkt = opened(sendKey, sent[0]!);
+      expect(ackPkt.type).toBe(0x04);
+      expect(ackPkt.plaintext.readUInt16BE(0)).toBe(10);
+      expect(ackPkt.plaintext.readUInt16BE(2)).toBe(101);
+      expect(ackPkt.plaintext.readUInt32BE(4)).toBe(0);
+      expect(ackPkt.plaintext.readUInt32BE(4 + 9 * 6)).toBe(9);
+    } finally {
+      session.destroy();
+    }
+  });
+
+  it("requires RFC 9000 PATH_CHALLENGE/PATH_RESPONSE before migrating peer address", () => {
+    const { session, sent, sendKey, recvKey } = harness();
+    try {
+      sent.length = 0;
+      const newRinfo = { address: "10.0.0.99", port: 6123, family: "IPv4", size: 0 } as never;
+      // First authenticated packet from a new address triggers PATH_CHALLENGE without migrating yet.
+      session.receiveDatagram(packet(recvKey, 0x05, 50, 0, 0, 0, Buffer.alloc(8, 1)), newRinfo);
+      expect(session.address).toBe("127.0.0.1");
+      expect(session.port).toBe(5000);
+      const challenge = sent.map((d) => opened(sendKey, d)).find((p) => p.type === 0x08);
+      expect(challenge).toBeDefined();
+      expect(challenge!.plaintext.length).toBe(8);
+
+      // Wrong token does not migrate.
+      const wrong = Buffer.alloc(8, 0xff);
+      session.receiveDatagram(packet(recvKey, 0x09, 51, 0, 0, 0, wrong), newRinfo);
+      expect(session.address).toBe("127.0.0.1");
+
+      // Matching PATH_RESPONSE commits the migration.
+      session.receiveDatagram(packet(recvKey, 0x09, 52, 0, 0, 0, challenge!.plaintext), newRinfo);
+      expect(session.address).toBe("10.0.0.99");
+      expect(session.port).toBe(6123);
     } finally {
       session.destroy();
     }

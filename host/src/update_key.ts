@@ -1,10 +1,9 @@
 /**
  * The Ed25519 public key that signs host releases (`SHA256SUMS.sig`).
  *
- * Empty until the release signing key is provisioned: `baya update` then
- * falls back to the checksum plus a first-use pin of `SHA256SUMS.pub`.
- * Paste the key printed by `node host/scripts/sign-release.mjs --public-key`
- * here and ship it in the next release; from then on a release without a
- * valid signature is refused.
+ * Provisioned via `HOST_SIGNING_PRIVATE_KEY` in GitHub Actions; `baya update`
+ * refuses any release whose `SHA256SUMS.sig` does not verify against this key.
  */
-export const UPDATE_PUBLIC_KEY_PEM = "";
+export const UPDATE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAXWNA4YRzCJrm+FsHD2gfRHRUHp8WSHw2DdLxd8NNXgk=
+-----END PUBLIC KEY-----`;

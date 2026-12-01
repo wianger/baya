@@ -15,6 +15,7 @@ import {
   pinUpdateKey,
   verifySumsSignature,
 } from "../src/update.ts";
+import { UPDATE_PUBLIC_KEY_PEM } from "../src/update_key.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -50,14 +51,17 @@ describe("self update", () => {
     expect(expectedDigest(sums, "baya-win32-x64.exe")).toBeNull();
   });
 
-  test("pins the release key it verified against", () => {
+  test("embeds the production release key and allows pinning a key file", () => {
     const dir = mkdtempSync(join(tmpdir(), "baya-upd-key-"));
     dirs.push(dir);
+    expect(UPDATE_PUBLIC_KEY_PEM.trim()).toContain("BEGIN PUBLIC KEY");
+    expect(configuredUpdateKey(dir)).toBe(UPDATE_PUBLIC_KEY_PEM.trim());
     const { publicKey } = generateKeyPairSync("ed25519");
     const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-    expect(configuredUpdateKey(dir)).toBeNull();
     pinUpdateKey(pubPem, dir);
-    expect(configuredUpdateKey(dir)).toBe(pubPem.trim());
+    // Embedded key takes precedence when present.
+    expect(configuredUpdateKey(dir)).toBe(UPDATE_PUBLIC_KEY_PEM.trim());
+    expect(readFileSync(join(dir, "update-key.pem"), "utf8").trim()).toBe(pubPem.trim());
   });
 
   test("installRelease refuses untrusted URLs and mismatched checksums", async () => {
@@ -80,6 +84,7 @@ describe("self update", () => {
           ]),
         },
         exe,
+        { publicKeyPem: "" },
       ),
     ).rejects.toThrow(/unexpected release URL/);
 
@@ -104,6 +109,7 @@ describe("self update", () => {
           ]),
         },
         exe,
+        { publicKeyPem: "" },
       ),
     ).rejects.toThrow(/checksum/);
     expect(readFileSync(exe, "utf8")).toBe("old-binary");
@@ -125,6 +131,7 @@ describe("self update", () => {
         ]),
       },
       exe,
+      { publicKeyPem: "" },
     );
     expect(readFileSync(exe, "utf8")).toBe("new-binary");
   });

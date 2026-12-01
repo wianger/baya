@@ -14,6 +14,7 @@ import { isPairedKey, listPeers, markSeen, type PeerRecord } from "../pairing/st
 import { findExecutable } from "../workspace/directories.ts";
 import { previewProxies } from "../workspace/preview_proxy.ts";
 import { AgentProcess } from "./agent_process.ts";
+import { HeadlessAcpSession } from "./headless_session.ts";
 import { type Json, RpcError } from "./jsonrpc.ts";
 import type { PhoneLink } from "./phone_link.ts";
 import type { InitializeResponse } from "./schema.ts";
@@ -55,6 +56,8 @@ const errorMessage = (error: unknown): string =>
 export class SessionHub {
   /** Agents running in herdr panes, each a conversation of its own. */
   private readonly panes = new Map<string, PaneSession>();
+  /** Native headless ACP conversations running directly over stdio JSON-RPC. */
+  private readonly headless = new Map<string, HeadlessAcpSession>();
   private paneTimer: NodeJS.Timeout | undefined;
   /**
    * Panes whose conversation was closed here, until gone (or 30 s): its
@@ -314,6 +317,42 @@ export class SessionHub {
   }
 
   /**
+   * Starts a native headless ACP conversation directly via `AgentProcess`
+   * (zero desktop Herdr TUI dependency; native streaming & structured approvals).
+   */
+  async startHeadless(
+    cwd: string,
+    agent?: string,
+    resume?: string,
+    title?: string,
+  ): Promise<HeadlessAcpSession> {
+    const id = agent ?? defaultAgentId();
+    const definition = id ? this.definition(id) : null;
+    if (!definition) {
+      throw RpcError.invalidParams(`No ACP agent named "${String(id)}" is configured.`);
+    }
+    const session = new HeadlessAcpSession(definition, cwd, {
+      ...(title ? { title } : {}),
+      onChange: (changed) => this.headlessChanged(changed),
+      onApproval: (s, params) => this.askForSession(s, params),
+    });
+    try {
+      await session.start(resume);
+    } catch (error) {
+      session.destroy();
+      throw error;
+    }
+    this.headless.set(session.id, session);
+    this.headlessChanged(session);
+    return session;
+  }
+
+  private headlessChanged(session: HeadlessAcpSession): void {
+    if (this.headless.get(session.id) !== session) return;
+    this.push("_baya/session_changed", { session: session.info() });
+  }
+
+  /**
    * Starts [kind] in [cwd]: in herdr-core, shown in the herdr-app window,
    * with a tab in herdr's TUI showing the same terminal; in herdr's server
    * alone where herdr-core isn't here. Null when neither is.
@@ -455,7 +494,7 @@ export class SessionHub {
   // ── sessions ────────────────────────────────────────────────────────────
 
   list(cwd?: string): Conversation[] {
-    return [...this.panes.values()]
+    return [...this.panes.values(), ...this.headless.values()]
       .filter((session) => !cwd || session.record.cwd === cwd)
       .toSorted((a, b) => b.record.updatedAt - a.record.updatedAt);
   }
@@ -465,7 +504,7 @@ export class SessionHub {
   }
 
   get(id: string): Conversation | undefined {
-    return this.panes.get(id);
+    return this.panes.get(id) ?? this.headless.get(id);
   }
 
   /**
@@ -473,6 +512,14 @@ export class SessionHub {
    * closes on the computer; the agent's own history stays.
    */
   async close(id: string): Promise<boolean> {
+    const acp = this.headless.get(id);
+    if (acp) {
+      this.clearAsksFor(id);
+      await acp.close();
+      this.headless.delete(id);
+      this.push("_baya/session_removed", { sessionId: id });
+      return true;
+    }
     const pane = this.panes.get(id);
     if (!pane) return false;
     this.closing.set(pane.paneId, Date.now() + 30_000);
@@ -570,6 +617,8 @@ export class SessionHub {
     this.noPhoneAskTimer = undefined;
     for (const settle of [...this.asks.values()]) settle(null);
     for (const session of this.panes.values()) session.stop();
+    for (const session of this.headless.values()) session.destroy();
+    this.headless.clear();
   }
 
   // ── an agent outside any session: sign-in and its own sessions ──────────
@@ -741,6 +790,7 @@ export class SessionHub {
   disconnect(phone: HubPhone): void {
     this.phones.delete(phone);
     for (const session of this.panes.values()) session.detach(phone);
+    for (const session of this.headless.values()) session.detach(phone);
     this.seen(phone.key);
     if (this.connectedPhones === 0 && this.asks.size > 0 && !this.noPhoneAskTimer) {
       // Give a phone a short window to reconnect (e.g. Wi-Fi -> 5G switch) before
@@ -803,7 +853,7 @@ export class SessionHub {
     return undefined;
   }
 
-  private publishQueueHead(session: PaneSession): void {
+  private publishQueueHead(session: Conversation): void {
     const queue = this.questionQueues.get(session.id);
     if (!queue || queue.length === 0) {
       this.questionQueues.delete(session.id);
@@ -827,7 +877,7 @@ export class SessionHub {
   }
 
   /** Presents a structured approval or question for a known [session] on connected phones. */
-  askForSession(session: PaneSession, params: Json, gone?: AbortSignal): Promise<Json | null> {
+  askForSession(session: Conversation, params: Json, gone?: AbortSignal): Promise<Json | null> {
     if (this.connectedPhones === 0) return Promise.resolve(null);
     const id = randomUUID();
     const suggestions = params["permission_suggestions"];
@@ -920,5 +970,5 @@ const HERDR_KINDS: Record<string, string> = {
   deepseek: "dsh-tui",
 };
 
-/** A conversation the phone can open: an agent in a herdr pane. */
-export type Conversation = PaneSession;
+/** A conversation the phone can open: a herdr pane or a native headless ACP process. */
+export type Conversation = PaneSession | HeadlessAcpSession;

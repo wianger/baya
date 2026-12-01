@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { writeFileAtomicSync } from "../atomic_file.ts";
 import { BAYA_HOME, ensureBayaHome } from "../config.ts";
 import { type HostLabel, hostLabel } from "../tailnet/pairing_server.ts";
+import { publicQuicEndpoint } from "./quic_server.ts";
 
 const TUNNEL_FILE = (home = BAYA_HOME) => join(home, "tunnel.json");
 
@@ -145,6 +146,7 @@ export function discoverCandidateEndpoints(options: {
     for (const q of quicDirectEndpoints(options.quicPort)) {
       add(q);
     }
+    add(publicQuicEndpoint());
   }
   if (options.tailnetEndpoint) add(options.tailnetEndpoint);
   for (const lan of lanDirectEndpoints(options.localPort, label)) {

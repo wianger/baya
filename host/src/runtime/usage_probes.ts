@@ -6,10 +6,12 @@
  * Baya. Nothing the person uses is touched; Antigravity's empty
  * conversation from the probe is removed.
  */
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Json } from "../acp/jsonrpc.ts";
+import { writeFileAtomicSync } from "../atomic_file.ts";
+import { BAYA_HOME } from "../config.ts";
 import { agyFolder as agyRecordFolder, agySteps } from "../herdr/agy.ts";
 import { type HerdrCore, herdr } from "../herdr/core.ts";
 import { findExecutable } from "../workspace/directories.ts";
@@ -204,9 +206,16 @@ interface Probe {
   read: (screen: string) => AgentQuota | null;
 }
 
-/** A folder dsh already uses; its TUI has no trust dialog. */
+/** Dedicated isolated sandbox directory so dsh probes never scan the user's home folder. */
 function dshFolder(): string | null {
-  return existsSync(join(homedir(), ".dsh")) ? homedir() : null;
+  if (!existsSync(join(homedir(), ".dsh"))) return null;
+  const sandbox = join(BAYA_HOME, "probe-sandbox");
+  try {
+    mkdirSync(sandbox, { recursive: true, mode: 0o700 });
+    return sandbox;
+  } catch {
+    return homedir();
+  }
 }
 
 export const PROBES: Probe[] = [
@@ -307,13 +316,61 @@ export async function probe(core: HerdrCore, spec: Probe, cwd: string): Promise<
   }
 }
 
-const TTL_MS = 10 * 60_000;
+const DEFAULT_TTL_MS = 20 * 60_000;
+const probeTtlMs = (): number => {
+  const raw = Number(process.env["BAYA_PROBE_TTL_MS"]);
+  return Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_TTL_MS;
+};
+const probeCacheFile = (bayaHome = BAYA_HOME): string => join(bayaHome, "cache", "quotas.json");
+
 const known = new Map<string, AgentQuota>();
 let lastRun = 0;
+let cacheLoaded = false;
 let running: Promise<void> | null = null;
+
+/** Hydrates cached probe readings from disk so host restarts avoid immediate re-probing. */
+export function loadProbeCache(bayaHome = BAYA_HOME): void {
+  try {
+    const raw = JSON.parse(readFileSync(probeCacheFile(bayaHome), "utf8")) as {
+      lastRun?: unknown;
+      quotas?: unknown;
+    };
+    if (typeof raw.lastRun === "number" && Number.isFinite(raw.lastRun)) {
+      lastRun = Math.max(lastRun, raw.lastRun);
+    }
+    if (Array.isArray(raw.quotas)) {
+      for (const item of raw.quotas) {
+        if (item && typeof item === "object" && typeof (item as AgentQuota).agent === "string") {
+          known.set((item as AgentQuota).agent, item as AgentQuota);
+        }
+      }
+    }
+  } catch {
+    // No cache yet or corrupt cache: ignore.
+  }
+}
+
+/** Atomically persists current probe readings to disk. */
+export function saveProbeCache(bayaHome = BAYA_HOME): void {
+  try {
+    const file = probeCacheFile(bayaHome);
+    mkdirSync(join(bayaHome, "cache"), { recursive: true, mode: 0o700 });
+    writeFileAtomicSync(
+      file,
+      `${JSON.stringify({ lastRun, quotas: [...known.values()] }, null, 2)}\n`,
+      0o600,
+    );
+  } catch {
+    // Best-effort cache write.
+  }
+}
 
 /** What the probes last read, with any expired reset windows zeroed out. */
 export function probedQuotas(now = Date.now()): AgentQuota[] {
+  if (!cacheLoaded) {
+    cacheLoaded = true;
+    loadProbeCache();
+  }
   return [...known.values()].map((quota) => ({
     ...quota,
     windows: quota.windows.map((w) =>
@@ -329,10 +386,14 @@ export function probing(): boolean {
 
 /**
  * Reads each installed agent's limits again when the last read is older
- * than ten minutes; one round at a time.
+ * than the probe TTL (default 20 minutes); one round at a time.
  */
 export function refreshProbes(core: HerdrCore = herdr): void {
-  if (running || Date.now() - lastRun < TTL_MS) return;
+  if (!cacheLoaded) {
+    cacheLoaded = true;
+    loadProbeCache();
+  }
+  if (running || Date.now() - lastRun < probeTtlMs()) return;
   running = (async () => {
     if (!(await core.available())) return;
     lastRun = Date.now();
@@ -347,12 +408,17 @@ export function refreshProbes(core: HerdrCore = herdr): void {
         await core.call("terminal.rm", { terminal: address }).catch(() => {});
       }
     }
+    let updated = false;
     for (const spec of PROBES) {
       const cwd = spec.folder();
       if (!cwd || !(await findExecutable(spec.binary))) continue;
       const quota = await probe(core, spec, cwd).catch(() => null);
-      if (quota) known.set(spec.agent, quota);
+      if (quota) {
+        known.set(spec.agent, quota);
+        updated = true;
+      }
     }
+    if (updated) saveProbeCache();
   })().finally(() => {
     running = null;
   });

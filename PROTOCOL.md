@@ -68,17 +68,19 @@ Two transports carry the same Noise session:
 - **WebSocket**, through `tailscale serve`, a LAN address or the tunnel: one
   Noise message per binary frame, with the three-lane priority queue
   (`urgent` control before `normal` RPC before `bulk` file data).
-- **BayaQUIC v1** (UDP, on the pairing port + 1): a 16-byte authenticated
+- **BayaQUIC v2** (UDP, on the pairing port + 1): a 16-byte authenticated
   header as AEAD associated data, one ChaCha20-Poly1305 packet per datagram,
   an RFC 6479 2048-packet sliding-window anti-replay filter, per-stream
   sequence numbers with bounded out-of-order buffers (512 chunks/stream,
-  4 MiB total) and selective ACKs, independent 100+ streams for
-  terminals/files, a 512 KiB send window, and connection migration: a packet
-  that authenticates from a new address moves the session there. It is Baya's
-  own reliable-UDP protocol, not IETF QUIC: no TLS layer (Noise already
-  provides the keys), with an AIMD congestion window, monotonic token-bucket
-  pacer (2 ms LAN RTT floor), and 3-ACK fast retransmit, and no
-  path-challenge before migration.
+  4 MiB total), 3 ms delayed batched ACKs (up to 180 entries/packet, instant
+  flush on Stream 0 or >= 16 entries), independent 100+ streams for
+  terminals/files, a 512 KiB send window, RFC 9000 `PATH_CHALLENGE` (`0x08`) /
+  `PATH_RESPONSE` (`0x09`) path validation before committing connection
+  migration, and RFC 5389 STUN + `_baya/p2p_punch` (`0x0A`) simultaneous UDP
+  NAT hole punching for VPN-free cross-network P2P. It is Baya's own
+  reliable-UDP protocol, not IETF QUIC: no TLS layer (Noise already provides
+  the keys), with an AIMD congestion window, monotonic token-bucket pacer
+  (2 ms LAN RTT floor), and 3-ACK fast retransmit.
 
 Inside the WebSocket transport the first plaintext byte of a frame is a flag:
 
@@ -122,8 +124,11 @@ ML-KEM-768. A phone that sends no `pqEk` gets plain IK; the handshake is
 authenticated, so a network attacker cannot force that downgrade.
 
 This hybrid combiner is Baya's own construction, not a published Noise
-pattern: it is documented here, pinned by Baya's cross-language handshake
-vector, and has no NIST ACVP ML-KEM known-answer test yet.
+pattern: it is documented here and pinned by Baya's cross-language handshake
+vectors (`.orchestration/contracts/noise_baya_vector.json` and
+`.orchestration/contracts/noise_ikpq_vector.json`, verifying byte-for-byte
+Node 26 OpenSSL `node:crypto` ↔ pure-Dart FIPS 203 ML-KEM-768 interop and
+implicit rejection).
 
 One round trip authenticates both sides, and the ephemeral keys give forward
 secrecy: a stolen identity key cannot decrypt recorded traffic. The computer

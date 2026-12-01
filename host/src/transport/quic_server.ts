@@ -11,7 +11,7 @@
  * decryption, independent per-stream selective retransmission (ARQ), and
  * seamless QUIC-style connection migration by `connId` across Wi-Fi <-> 5G.
  */
-import { createCipheriv, createDecipheriv } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { SessionHub } from "../acp/hub.ts";
@@ -31,6 +31,7 @@ import {
   x25519FromEd25519Seed,
   x25519PublicFromEd25519,
 } from "./noise.ts";
+import { type PublicUdpEndpoint, StunDiscovery } from "./stun.ts";
 
 export const QUIC_MTU = 1200;
 const HANDSHAKE_CHUNK = 1150;
@@ -56,6 +57,14 @@ const PKT_ACK = 0x04;
 const PKT_PING = 0x05;
 const PKT_PONG = 0x06;
 const PKT_CLOSE = 0x07;
+const PKT_PATH_CHALLENGE = 0x08;
+const PKT_PATH_RESPONSE = 0x09;
+export const PKT_PUNCH = 0x0a;
+
+/** Delayed batched ACK parameters: coalesces up to 180 (sid, seq) ACKs per packet. */
+const ACK_DELAY_MS = 3;
+const ACK_BATCH_IMMEDIATE = 16;
+const ACK_MAX_PER_PACKET = 180;
 
 const FLAG_FIN = 0x01;
 const FLAG_COMPRESSED = 0x02;
@@ -167,6 +176,14 @@ export class QuicPeerSession {
   private readonly recvStreams = new Map<number, RecvStreamState>();
   private recvBufferedBytes = 0;
   private readonly replayWindow = new ReplayWindow();
+  private readonly pendingAcks = new Map<string, { sid: number; seq: number }>();
+  private ackTimer: NodeJS.Timeout | null = null;
+  private pendingMigration: {
+    address: string;
+    port: number;
+    token: Buffer;
+    sentAt: number;
+  } | null = null;
   private lastActivity = performance.now();
   private rttMs = 60;
   private closed = false;
@@ -307,24 +324,81 @@ export class QuicPeerSession {
     const packetNum = header.readUInt32BE(5);
     if (!this.replayWindow.accept(packetNum)) return;
 
-    // Authenticated QUIC connection migration: seamlessly follow Wi-Fi <-> 5G IP/port changes.
-    this.address = rinfo.address;
-    this.port = rinfo.port;
-    this.lastActivity = performance.now();
+    const now = performance.now();
+    this.lastActivity = now;
     this.updateStats(this.rttMs, 0, datagram.length, 0);
 
     const type = header[0]!;
+    const fromNewPath = rinfo.address !== this.address || rinfo.port !== this.port;
+    if (fromNewPath) {
+      if (type === PKT_PATH_RESPONSE) {
+        if (
+          this.pendingMigration &&
+          this.pendingMigration.address === rinfo.address &&
+          this.pendingMigration.port === rinfo.port &&
+          plaintext.length === 8 &&
+          plaintext.equals(this.pendingMigration.token)
+        ) {
+          this.address = rinfo.address;
+          this.port = rinfo.port;
+          this.pendingMigration = null;
+          this.flushAcks();
+          // Immediately re-deliver unacked control/RPC packets that were sent to the
+          // old address while path validation was in flight.
+          for (const item of this.unacked.values()) {
+            if (item.streamId <= 1) {
+              const h = buildHeader(
+                PKT_STREAM,
+                this.connId,
+                this.nextPacketNum++,
+                item.streamId,
+                item.streamSeq,
+                item.flags,
+              );
+              item.sentAt = now;
+              this.sendRaw(sealPacket(this.sendKey, h, item.payload));
+            }
+          }
+        }
+        return;
+      }
+      // RFC 9000 path validation: challenge the new peer address before committing migration.
+      const samePending =
+        this.pendingMigration?.address === rinfo.address &&
+        this.pendingMigration?.port === rinfo.port;
+      if (!samePending || now - (this.pendingMigration?.sentAt ?? 0) >= 150) {
+        const token =
+          samePending && this.pendingMigration ? this.pendingMigration.token : randomBytes(8);
+        this.pendingMigration = {
+          address: rinfo.address,
+          port: rinfo.port,
+          token,
+          sentAt: now,
+        };
+        const chHeader = buildHeader(
+          PKT_PATH_CHALLENGE,
+          this.connId,
+          this.nextPacketNum++,
+          0,
+          0,
+          0,
+        );
+        const sealed = sealPacket(this.sendKey, chHeader, token);
+        this.updateStats(this.rttMs, sealed.length, 0, 0);
+        this.socket.send(sealed, rinfo.port, rinfo.address);
+      }
+    }
+
     if (type === PKT_STREAM) {
       const streamId = header.readUInt16BE(9);
       const streamSeq = header.readUInt32BE(11);
       const flags = header[15]!;
       if (this.handleStreamChunk(streamId, streamSeq, flags, plaintext)) {
-        this.sendAck(streamId, streamSeq);
+        this.queueAck(streamId, streamSeq);
       }
     } else if (type === PKT_ACK) {
       if (plaintext.length >= 2) {
         const count = plaintext.readUInt16BE(0);
-        const now = performance.now();
         for (let i = 0; i < count && 2 + (i + 1) * 6 <= plaintext.length; i++) {
           const sid = plaintext.readUInt16BE(2 + i * 6);
           const seq = plaintext.readUInt32BE(4 + i * 6);
@@ -346,18 +420,61 @@ export class QuicPeerSession {
     } else if (type === PKT_PING) {
       const pongHeader = buildHeader(PKT_PONG, this.connId, this.nextPacketNum++, 0, 0, 0);
       this.sendRaw(sealPacket(this.sendKey, pongHeader, plaintext));
+    } else if (type === PKT_PATH_CHALLENGE) {
+      if (plaintext.length === 8) {
+        const respHeader = buildHeader(
+          PKT_PATH_RESPONSE,
+          this.connId,
+          this.nextPacketNum++,
+          0,
+          0,
+          0,
+        );
+        this.sendRaw(sealPacket(this.sendKey, respHeader, plaintext));
+      }
     } else if (type === PKT_CLOSE) {
       this.destroy();
     }
   }
 
-  private sendAck(streamId: number, streamSeq: number): void {
-    const body = Buffer.alloc(8);
-    body.writeUInt16BE(1, 0);
-    body.writeUInt16BE(streamId & 0xffff, 2);
-    body.writeUInt32BE(streamSeq >>> 0, 4);
-    const header = buildHeader(PKT_ACK, this.connId, this.nextPacketNum++, 0, 0, 0);
-    this.sendRaw(sealPacket(this.sendKey, header, body));
+  private queueAck(streamId: number, streamSeq: number): void {
+    this.pendingAcks.set(`${streamId}:${streamSeq}`, { sid: streamId, seq: streamSeq });
+    if (streamId === 0 || this.pendingAcks.size >= ACK_BATCH_IMMEDIATE) {
+      this.flushAcks();
+      return;
+    }
+    if (!this.ackTimer) {
+      this.ackTimer = setTimeout(() => {
+        this.ackTimer = null;
+        this.flushAcks();
+      }, ACK_DELAY_MS);
+      this.ackTimer.unref?.();
+    }
+  }
+
+  /** Flushes queued ACKs as batched multi-entry PKT_ACK datagrams. */
+  flushAcks(): void {
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
+    if (this.closed || this.pendingAcks.size === 0) {
+      this.pendingAcks.clear();
+      return;
+    }
+    const entries = [...this.pendingAcks.values()];
+    this.pendingAcks.clear();
+    for (let offset = 0; offset < entries.length; offset += ACK_MAX_PER_PACKET) {
+      const batch = entries.slice(offset, offset + ACK_MAX_PER_PACKET);
+      const body = Buffer.alloc(2 + batch.length * 6);
+      body.writeUInt16BE(batch.length, 0);
+      for (let i = 0; i < batch.length; i++) {
+        body.writeUInt16BE(batch[i]!.sid & 0xffff, 2 + i * 6);
+        body.writeUInt32BE(batch[i]!.seq >>> 0, 4 + i * 6);
+      }
+      const header = buildHeader(PKT_ACK, this.connId, this.nextPacketNum++, 0, 0, 0);
+      this.sendRaw(sealPacket(this.sendKey, header, body));
+    }
   }
 
   private handleStreamChunk(
@@ -548,6 +665,12 @@ export class QuicPeerSession {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.tickTimer);
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = null;
+    }
+    this.pendingAcks.clear();
+    this.pendingMigration = null;
     this.wakeWindow();
     this.unacked.clear();
     this.recvStreams.clear();
@@ -559,10 +682,31 @@ export class QuicPeerSession {
 }
 
 let activeQuicPort = 0;
+let activeQuicServer: QuicDirectServer | null = null;
 
 /** Returns the active BayaQUIC UDP listening port, or 0 if not listening. */
 export function quicListenPort(): number {
   return activeQuicPort;
+}
+
+/** Returns our STUN-discovered public `quic://<ip>:<port>` endpoint, or null. */
+export function publicQuicEndpoint(): string | null {
+  const ep = activeQuicServer?.publicEndpoint;
+  return ep ? `quic://${ep.address}:${ep.port}` : null;
+}
+
+/**
+ * Triggers a NAT UDP hole-punch burst from the active BayaQUIC socket toward
+ * [address]:[port] and returns our public reflexive endpoint (if discovered).
+ */
+export async function punchQuicPeer(
+  address: string,
+  port: number,
+): Promise<{ endpoint: string | null }> {
+  if (!activeQuicServer) return { endpoint: null };
+  await activeQuicServer.refreshStun();
+  activeQuicServer.punchPeer(address, port);
+  return { endpoint: publicQuicEndpoint() };
 }
 
 export class QuicDirectServer {
@@ -572,6 +716,8 @@ export class QuicDirectServer {
   private identity: Promise<{ ed25519: Ed25519Keypair; noise: KeyPair }> | null = null;
   private readonly sessions = new Map<number, QuicPeerSession>();
   private readonly handshakes = new Map<string, PendingHandshake>();
+  private readonly stun = new StunDiscovery();
+  private stunTimer: NodeJS.Timeout | null = null;
   private boundPort = 0;
 
   constructor(hub: SessionHub, keypair?: Ed25519Keypair) {
@@ -581,6 +727,10 @@ export class QuicDirectServer {
 
   get port(): number {
     return this.boundPort;
+  }
+
+  get publicEndpoint(): PublicUdpEndpoint | null {
+    return this.stun.endpoint;
   }
 
   async start(port: number, host = "0.0.0.0"): Promise<number> {
@@ -598,8 +748,41 @@ export class QuicDirectServer {
       });
     });
     this.boundPort = sock.address().port;
-    if (!this.fixedKeypair) activeQuicPort = this.boundPort;
+    if (!this.fixedKeypair) {
+      activeQuicPort = this.boundPort;
+      activeQuicServer = this;
+    }
+    if (!process.env["VITEST"] && !this.fixedKeypair) {
+      void this.refreshStun();
+      this.stunTimer = setInterval(() => void this.refreshStun(), 25_000);
+      this.stunTimer.unref();
+    }
     return this.boundPort;
+  }
+
+  /** Refreshes our public reflexive IPv4:port via STUN on the live QUIC socket. */
+  async refreshStun(): Promise<PublicUdpEndpoint | null> {
+    if (!this.socket) return null;
+    return this.stun.probe(this.socket).catch(() => null);
+  }
+
+  /** Sends a small burst of UDP hole-punch datagrams to open our NAT pinhole to a peer. */
+  punchPeer(address: string, port: number): void {
+    if (!this.socket || !Number.isInteger(port) || port <= 0 || port > 65535) return;
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(address)) return;
+    const punch = Buffer.alloc(16);
+    punch[0] = PKT_PUNCH;
+    randomBytes(15).copy(punch, 1);
+    for (let i = 0; i < 4; i++) {
+      const timer = setTimeout(() => {
+        try {
+          this.socket?.send(punch, port, address);
+        } catch {
+          // Best-effort hole punch.
+        }
+      }, i * 40);
+      timer.unref?.();
+    }
   }
 
   private keys(): Promise<{ ed25519: Ed25519Keypair; noise: KeyPair }> {
@@ -623,8 +806,10 @@ export class QuicDirectServer {
   }
 
   private onDatagram(msg: Buffer, rinfo: RemoteInfo): void {
+    if (this.stun.handleDatagram(msg)) return;
     if (msg.length < 7) return;
     const type = msg[0]!;
+    if (type === PKT_PUNCH) return; // NAT pinhole packet: ignore silently.
     const connId = msg.readUInt32BE(1);
 
     if (type === PKT_HANDSHAKE_INIT) {
@@ -729,6 +914,11 @@ export class QuicDirectServer {
   }
 
   close(): void {
+    if (this.stunTimer) {
+      clearInterval(this.stunTimer);
+      this.stunTimer = null;
+    }
+    this.stun.dispose();
     for (const session of [...this.sessions.values()]) session.destroy();
     this.sessions.clear();
     this.handshakes.clear();
@@ -738,7 +928,10 @@ export class QuicDirectServer {
       // Already closed.
     }
     this.socket = null;
-    if (!this.fixedKeypair && activeQuicPort === this.boundPort) activeQuicPort = 0;
+    if (!this.fixedKeypair && activeQuicPort === this.boundPort) {
+      activeQuicPort = 0;
+      if (activeQuicServer === this) activeQuicServer = null;
+    }
     this.boundPort = 0;
   }
 }

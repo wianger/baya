@@ -78,7 +78,11 @@ function openQuicPacket(
   };
 }
 
-function waitForStreamJson(socket: Socket, recvKey: Buffer): Promise<Record<string, unknown>> {
+function waitForStreamJson(
+  socket: Socket,
+  recvKey: Buffer,
+  wantId?: number,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const pieces = new Map<number, Buffer[]>();
     const timer = setTimeout(() => {
@@ -89,16 +93,19 @@ function waitForStreamJson(socket: Socket, recvKey: Buffer): Promise<Record<stri
       if (msg.length < 32) return;
       try {
         const pkt = openQuicPacket(recvKey, msg);
-        if (pkt.type !== 0x03) return; // Ignore ACK/PONG
+        if (pkt.type !== 0x03) return; // Ignore ACK/PONG/PATH_CHALLENGE
         const list = pieces.get(pkt.streamId) ?? [];
         list.push(pkt.plaintext);
         pieces.set(pkt.streamId, list);
         if ((pkt.flags & 0x01) !== 0) {
+          pieces.delete(pkt.streamId);
           let joined: Buffer = Buffer.concat(list);
           if ((pkt.flags & 0x02) !== 0) joined = inflateRawSync(joined);
+          const parsed = JSON.parse(joined.toString("utf8")) as Record<string, unknown>;
+          if (wantId !== undefined && parsed["id"] !== wantId) return;
           clearTimeout(timer);
           socket.off("message", onMsg);
-          resolve(JSON.parse(joined.toString("utf8")) as Record<string, unknown>);
+          resolve(parsed);
         }
       } catch {
         // Ignore unrelated datagrams.
@@ -215,8 +222,24 @@ describe("P4 Host features: BayaQUIC multi-stream UDP & Chat delta dedup", () =>
       expect(initReply["id"]).toBe(1);
       expect(initReply["result"]).toBeTruthy();
 
-      // Connection migration: send `session/list` on Stream 1 from a DIFFERENT UDP socket (new port)!
-      const listReplyPromise = waitForStreamJson(client2, recvKey);
+      // Connection migration: send `session/list` on Stream 1 from a DIFFERENT UDP socket (new port),
+      // and respond to the host's RFC 9000 PATH_CHALLENGE so migration commits cleanly.
+      client2.on("message", (msg) => {
+        if (msg.length < 32) return;
+        try {
+          const pkt = openQuicPacket(recvKey, msg);
+          if (pkt.type === 0x08 && pkt.plaintext.length === 8) {
+            client2.send(
+              buildQuicPacket(sendKey, 0x09, connId, 3, 0, 0, 0, pkt.plaintext),
+              port,
+              "127.0.0.1",
+            );
+          }
+        } catch {
+          // Ignore non-QUIC datagrams.
+        }
+      });
+      const listReplyPromise = waitForStreamJson(client2, recvKey, 2);
       const listReq = Buffer.from(
         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/list", params: {} }),
       );

@@ -57,6 +57,7 @@
     "_baya/git_unstage",
     "_baya/history_page",
     "_baya/observability",
+    "_baya/p2p_punch",
     "_baya/pane_input",
     "_baya/pane_screen",
     "_baya/ping",

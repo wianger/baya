@@ -10,7 +10,7 @@ import { sunshineState } from "../screen/sunshine.ts";
 import { directEndpoint, tailnetPairPort, tailnetSelf } from "../tailnet/pairing_server.ts";
 import { transportStats } from "../transport/direct_server.ts";
 import type { DataFrame } from "../transport/noise.ts";
-import { quicListenPort } from "../transport/quic_server.ts";
+import { punchQuicPeer, quicListenPort } from "../transport/quic_server.ts";
 import { discoverCandidateEndpoints } from "../transport/tunnel.ts";
 import { discoverAgentTools } from "../workspace/agent_tools.ts";
 import { resolveDirectory } from "../workspace/directories.ts";
@@ -251,20 +251,33 @@ export class PhoneConnection implements HubPhone {
         // workspace: its sessions share one space on the computer.
         const space = typeof meta["space"] === "string" ? meta["space"].trim() : "";
         const title = typeof meta["title"] === "string" ? meta["title"].trim() : "";
-        const inPane = await this.hub.startInPane(
-          cwd,
-          agent,
-          space || undefined,
-          adopted,
-          title || undefined,
-        );
-        if (!inPane) {
+        const mode = typeof meta["mode"] === "string" ? meta["mode"].trim() : "";
+        let conversation: Conversation | null = null;
+        if (mode === "acp") {
+          conversation = await this.hub.startHeadless(cwd, agent, adopted, title || undefined);
+        } else {
+          conversation = await this.hub.startInPane(
+            cwd,
+            agent,
+            space || undefined,
+            adopted,
+            title || undefined,
+          );
+          // Automatic fallback to native headless ACP when Herdr is unavailable
+          // (e.g. headless Linux servers or custom ACP-only agents).
+          if (!conversation && (!agent || this.hub.definition(agent))) {
+            conversation = await this.hub
+              .startHeadless(cwd, agent, adopted, title || undefined)
+              .catch(() => null);
+          }
+        }
+        if (!conversation) {
           throw RpcError.invalidParams(
-            "This agent can't run in herdr on this computer: start herdr, or pick Claude Code, Codex or Pi.",
+            "This agent can't start on this computer: start herdr, or pick an installed ACP agent.",
           );
         }
-        const setup = await inPane.attach(this, Boolean(adopted));
-        return { sessionId: inPane.id, ...setup };
+        const setup = await conversation.attach(this, Boolean(adopted));
+        return { sessionId: conversation.id, ...setup };
       }
       case "session/load":
         return this.session(params).attach(this, true, bayaMeta(params)["resume"]);
@@ -350,15 +363,17 @@ export class PhoneConnection implements HubPhone {
         // Opened from a session: in its folder, in its herdr-app space.
         const from = optionalString(params, "sessionId");
         const session = from ? this.hub.get(from) : undefined;
-        const space = session
-          ? ((await session.terminal().catch(() => null))?.["labels"] as Json | undefined)?.[
+        const paneSession = session instanceof PaneSession ? session : undefined;
+        const space = paneSession
+          ? ((await paneSession.terminal().catch(() => null))?.["labels"] as Json | undefined)?.[
               "herdr.space"
             ]
           : undefined;
         const cwd = optionalString(params, "cwd") ?? session?.record.cwd;
         // At the computer's size, as the agent beside it: shown there at
         // that size, and on the phone the same.
-        const size = params["cols"] && params["rows"] ? null : ((await session?.size()) ?? null);
+        const size =
+          params["cols"] && params["rows"] ? null : ((await paneSession?.size()) ?? null);
         return this.terminals.run({
           ...params,
           ...(cwd ? { cwd: await resolveDirectory(cwd) } : {}),
@@ -371,6 +386,11 @@ export class PhoneConnection implements HubPhone {
           ts: Date.now(),
           transport: transportStats(),
         };
+      case "_baya/p2p_punch": {
+        const address = stringParam(params, "address");
+        const port = numberParam(params, "port");
+        return (await punchQuicPeer(address, port)) as unknown as Json;
+      }
       case "_baya/observability":
         return collectObservability(this.hub) as unknown as Json;
       case "_baya/agent_tools": {
@@ -405,9 +425,12 @@ export class PhoneConnection implements HubPhone {
       case "_baya/terminal_session": {
         // Its terminal is its pane: a herdr-core terminal streams to the
         // phone (colours, live); a pane of herdr's own shows its screen.
-        const terminal = await this.session(params)
-          .terminal()
-          .catch(() => null);
+        const sess = this.session(params);
+        if (!(sess instanceof PaneSession)) {
+          const shell = await this.terminals.run({ cwd: sess.record.cwd }).catch(() => null);
+          return shell ? { available: true, terminal: shell } : { available: false };
+        }
+        const terminal = await sess.terminal().catch(() => null);
         // Watched as it is: the computer's window keeps its size.
         return terminal
           ? { available: true, terminal, observe: true }

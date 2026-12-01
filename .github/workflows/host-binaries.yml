@@ -151,13 +151,13 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [ -n "$(printf '%s' "$HOST_SIGNING_PRIVATE_KEY" | tr -d '[:space:]')" ]; then
-            node ../host/scripts/sign-release.mjs SHA256SUMS
-            node ../host/scripts/sign-release.mjs --public-key > SHA256SUMS.pub
-            assets+=(SHA256SUMS.sig SHA256SUMS.pub)
-          else
-            echo "::warning::HOST_SIGNING_PRIVATE_KEY is not set; publishing an unsigned release."
+          if [ -z "$(printf '%s' "$HOST_SIGNING_PRIVATE_KEY" | tr -d '[:space:]')" ]; then
+            echo "::error::HOST_SIGNING_PRIVATE_KEY is required in ci signing mode; refusing to publish an unsigned release."
+            exit 1
           fi
+          node ../host/scripts/sign-release.mjs SHA256SUMS
+          node ../host/scripts/sign-release.mjs --public-key > SHA256SUMS.pub
+          assets+=(SHA256SUMS.sig SHA256SUMS.pub)
           gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Baya host ${GITHUB_REF_NAME#host-v}" \
             --notes "$notes"

@@ -229,4 +229,68 @@ describe("message framing", () => {
     fresh.host.receive.decrypt(Buffer.alloc(0), x!);
     expect(() => fresh.host.receive.decrypt(Buffer.alloc(0), x!)).toThrow(NoiseError);
   });
+
+  test("matches the cross-language Noise_IKpq + FIPS 203 ML-KEM-768 vector", () => {
+    const pq = JSON.parse(
+      readFileSync(
+        new URL("../../.orchestration/contracts/noise_ikpq_vector.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      prologue: string;
+      phone_ed25519_seed: string;
+      host_ed25519_seed: string;
+      host_x25519_public: string;
+      phone_ephemeral: string;
+      host_ephemeral: string;
+      ml_kem_768_ek: string;
+      ml_kem_768_ct: string;
+      ml_kem_768_ss: string;
+      message1: string;
+      message2: string;
+      handshake_hash: string;
+      sample_plaintext: string;
+      sample_ciphertext_i2r: string;
+    };
+    const b64 = (v: string) => Buffer.from(v, "base64");
+    const phoneKey = keyPairFromPrivate(x25519FromEd25519Seed(b64(pq.phone_ed25519_seed)));
+    const hostKey = keyPairFromPrivate(x25519FromEd25519Seed(b64(pq.host_ed25519_seed)));
+    expect(hostKey.publicKey.toString("base64")).toBe(pq.host_x25519_public);
+
+    const initiator = new Initiator({
+      prologue: Buffer.from(pq.prologue, "ascii"),
+      staticKey: phoneKey,
+      remoteStatic: hostKey.publicKey,
+      ephemeral: keyPairFromPrivate(b64(pq.phone_ephemeral)),
+    });
+    const responder = new Responder({
+      prologue: Buffer.from(pq.prologue, "ascii"),
+      staticKey: hostKey,
+      ephemeral: keyPairFromPrivate(b64(pq.host_ephemeral)),
+    });
+
+    const msg1 = initiator.writeMessage(
+      Buffer.from(JSON.stringify({ pqEk: pq.ml_kem_768_ek }), "utf8"),
+    );
+    expect(msg1.toString("base64")).toBe(pq.message1);
+    responder.readMessage(msg1);
+
+    const r2 = responder.writeMessage(
+      Buffer.from(JSON.stringify({ pqSuite: "ML-KEM-768", pqCt: pq.ml_kem_768_ct }), "utf8"),
+      b64(pq.ml_kem_768_ss),
+    );
+    expect(r2.message.toString("base64")).toBe(pq.message2);
+    expect(r2.session.postQuantum).toBe(true);
+    expect(r2.session.handshakeHash.toString("base64")).toBe(pq.handshake_hash);
+
+    const i2 = initiator.readMessage(r2.message, () => b64(pq.ml_kem_768_ss));
+    expect(i2.session.postQuantum).toBe(true);
+    expect(i2.session.handshakeHash.toString("base64")).toBe(pq.handshake_hash);
+    expect(
+      i2.session.send.encrypt(Buffer.alloc(0), b64(pq.sample_plaintext)).toString("base64"),
+    ).toBe(pq.sample_ciphertext_i2r);
+    expect(r2.session.receive.decrypt(Buffer.alloc(0), b64(pq.sample_ciphertext_i2r))).toEqual(
+      b64(pq.sample_plaintext),
+    );
+  });
 });
