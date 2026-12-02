@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use core_ports::{
     BlobStore, Clock as _, EventStore, IndexStore, PortError, PortResult, SearchHit, SessionEntry,
-    SessionMeta,
+    SessionMeta, SessionOrigin,
 };
 use core_schema::event::{BlobRef, EventKey, Persisted};
 use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, UnixMillis};
@@ -16,30 +17,88 @@ struct Log {
     meta: Option<SessionMeta>,
 }
 
-/// One session's log with the same contract the SQLite store must meet.
-#[derive(Clone, Debug, Default)]
-pub struct MemEventStore(Arc<Mutex<Log>>);
+/// One session's log with the same contract the SQLite store must meet
+/// (checked by [`contract::event_store`](crate::contract::event_store)).
+#[derive(Clone, Debug)]
+pub struct MemEventStore {
+    origin: SessionOrigin,
+    log: Arc<Mutex<Log>>,
+}
+
+impl MemEventStore {
+    #[must_use]
+    pub fn new(origin: SessionOrigin) -> Self {
+        Self {
+            origin,
+            log: Arc::default(),
+        }
+    }
+}
+
+fn refused(reason: String) -> PortError {
+    PortError::Refused(reason)
+}
+
+/// Checks that `next` may follow `previous` (design: no field goes back).
+pub(crate) fn check_meta(previous: Option<&SessionMeta>, next: &SessionMeta) -> PortResult<()> {
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    if next.fence_epoch < previous.fence_epoch
+        || next.next_seq < previous.next_seq
+        || next.turn < previous.turn
+        || next.updated_at < previous.updated_at
+    {
+        return Err(refused(format!(
+            "meta goes backwards: {previous:?} -> {next:?}"
+        )));
+    }
+    Ok(())
+}
 
 impl EventStore for MemEventStore {
+    fn origin(&self) -> &SessionOrigin {
+        &self.origin
+    }
+
     async fn write(&self, events: Vec<Persisted>, meta: SessionMeta) -> PortResult<()> {
-        let mut guard = self.0.lock().unwrap();
-        // Validate the whole batch first: a write is all or nothing.
-        let mut staged = guard.events.clone();
+        let mut log = self.log.lock().unwrap();
+        check_meta(log.meta.as_ref(), &meta)?;
+        // Stage the whole batch: a write is all or nothing.
+        let mut staged = log.events.clone();
+        let mut used: BTreeSet<Seq> = staged.values().map(|p| p.updated_seq).collect();
         for event in events {
             let key = event.event.key();
+            if event.created_seq.0 == 0 || event.created_seq > event.updated_seq {
+                return Err(refused(format!(
+                    "{key:?}: needs 0 < created_seq <= updated_seq, got {:?} and {:?}",
+                    event.created_seq, event.updated_seq
+                )));
+            }
+            if event.updated_seq >= meta.next_seq {
+                return Err(refused(format!(
+                    "{key:?}: updated_seq {:?} is not below next_seq",
+                    event.updated_seq
+                )));
+            }
             if let Some(existing) = staged.get(&key) {
                 if event.updated_seq <= existing.updated_seq {
-                    return Err(PortError::Refused(format!(
-                        "{key:?}: updated_seq does not advance"
-                    )));
+                    return Err(refused(format!("{key:?}: updated_seq does not advance")));
                 }
                 if event.created_seq != existing.created_seq {
-                    return Err(PortError::Refused(format!("{key:?}: created_seq changed")));
+                    return Err(refused(format!("{key:?}: created_seq changed")));
                 }
+                used.remove(&existing.updated_seq);
+            }
+            if !used.insert(event.updated_seq) {
+                return Err(refused(format!(
+                    "{key:?}: updated_seq {:?} is already used",
+                    event.updated_seq
+                )));
             }
             staged.insert(key, event);
         }
-        *guard = Log {
+        *log = Log {
             events: staged,
             meta: Some(meta),
         };
@@ -47,8 +106,8 @@ impl EventStore for MemEventStore {
     }
 
     async fn read_since(&self, after: Seq, limit: u32) -> PortResult<Vec<Persisted>> {
-        let guard = self.0.lock().unwrap();
-        let mut out: Vec<Persisted> = guard
+        let log = self.log.lock().unwrap();
+        let mut out: Vec<Persisted> = log
             .events
             .values()
             .filter(|p| p.updated_seq > after)
@@ -60,12 +119,12 @@ impl EventStore for MemEventStore {
     }
 
     async fn meta(&self) -> PortResult<Option<SessionMeta>> {
-        Ok(self.0.lock().unwrap().meta)
+        Ok(self.log.lock().unwrap().meta)
     }
 
     async fn max_updated_seq(&self) -> PortResult<Option<Seq>> {
         Ok(self
-            .0
+            .log
             .lock()
             .unwrap()
             .events
@@ -81,7 +140,8 @@ struct Index {
     text: BTreeMap<(SessionId, MessageId), String>,
 }
 
-/// Index with case-insensitive substring search instead of FTS5.
+/// Index with ASCII-case-insensitive substring search, like the trigram
+/// FTS5 index.
 #[derive(Clone, Debug, Default)]
 pub struct MemIndexStore(Arc<Mutex<Index>>);
 
@@ -99,7 +159,10 @@ impl IndexStore for MemIndexStore {
     }
 
     async fn sessions(&self) -> PortResult<Vec<SessionEntry>> {
-        Ok(self.0.lock().unwrap().sessions.values().cloned().collect())
+        let mut out: Vec<SessionEntry> =
+            self.0.lock().unwrap().sessions.values().cloned().collect();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        Ok(out)
     }
 
     async fn index_text(
@@ -108,6 +171,9 @@ impl IndexStore for MemIndexStore {
         messages: Vec<(MessageId, String)>,
     ) -> PortResult<()> {
         let mut index = self.0.lock().unwrap();
+        if !index.sessions.contains_key(&session) {
+            return Err(PortError::NotFound);
+        }
         for (message, text) in messages {
             index.text.insert((session, message), text);
         }
@@ -115,27 +181,32 @@ impl IndexStore for MemIndexStore {
     }
 
     async fn search(&self, query: &str, limit: u32) -> PortResult<Vec<SearchHit>> {
-        let needle = query.to_lowercase();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = query.to_ascii_lowercase();
         Ok(self
             .0
             .lock()
             .unwrap()
             .text
             .iter()
-            .filter(|(_, text)| text.to_lowercase().contains(&needle))
-            .take(limit as usize)
-            .map(|((session, message), text)| SearchHit {
-                session: *session,
-                message: message.clone(),
-                snippet: text.chars().take(80).collect(),
+            .filter_map(|((session, message), text)| {
+                let at = text.to_ascii_lowercase().find(&needle)?;
+                Some(SearchHit {
+                    session: *session,
+                    message: message.clone(),
+                    snippet: text[at..at + needle.len()].to_owned(),
+                })
             })
+            .take(limit as usize)
             .collect())
     }
 }
 
 type StoredBlob = (Vec<u8>, UnixMillis);
 
-/// Content-addressed blobs keyed by BLAKE3, stamped with a [`ManualClock`].
+/// Content-addressed blobs keyed by BLAKE3, aged by a [`ManualClock`].
 #[derive(Clone, Debug)]
 pub struct MemBlobStore {
     blobs: Arc<Mutex<BTreeMap<BlobHash, StoredBlob>>>,
@@ -179,9 +250,10 @@ impl BlobStore for MemBlobStore {
             .get(&hash)
             .map(|(b, _)| b.clone())
             .ok_or(PortError::NotFound)?;
-        if bytes.len() as u64 > size {
+        if bytes.len() as u64 != size {
             return Err(PortError::Corrupt(format!(
-                "blob is larger than the announced {size} bytes"
+                "blob has {} bytes, {size} announced",
+                bytes.len()
             )));
         }
         if blake3::hash(&bytes).as_bytes() != &hash.0 {
@@ -192,123 +264,54 @@ impl BlobStore for MemBlobStore {
         Ok(bytes)
     }
 
-    async fn list(&self) -> PortResult<Vec<(BlobHash, UnixMillis)>> {
-        Ok(self
-            .blobs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(h, (_, t))| (*h, *t))
-            .collect())
-    }
-
-    async fn remove(&self, hash: BlobHash) -> PortResult<()> {
-        self.blobs
-            .lock()
-            .unwrap()
-            .remove(&hash)
-            .map(|_| ())
-            .ok_or(PortError::NotFound)
+    async fn sweep(&self, marked: BTreeSet<BlobHash>, grace: Duration) -> PortResult<u32> {
+        let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        let now = self.clock.now().0;
+        let mut blobs = self.blobs.lock().unwrap();
+        let before = blobs.len();
+        blobs.retain(|hash, (_, stored)| {
+            marked.contains(hash) || now.saturating_sub(stored.0) < grace
+        });
+        Ok(u32::try_from(before - blobs.len()).unwrap_or(u32::MAX))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_schema::event::{Event, StateField};
-    use core_schema::ids::{FenceEpoch, TurnId};
+    use core_schema::ids::SessionId;
     use futures::executor::block_on;
 
-    fn mode(created: u64, updated: u64, name: &str) -> Persisted {
-        Persisted {
-            created_seq: Seq(created),
-            updated_seq: Seq(updated),
-            event: Event::StateUpdate(StateField::Mode(name.to_owned())),
-        }
-    }
-
-    fn meta() -> SessionMeta {
-        SessionMeta {
-            fence_epoch: FenceEpoch(1),
-            next_seq: Seq(10),
-            turn: TurnId(0),
-        }
-    }
-
     #[test]
-    fn event_store_upserts_and_refuses_regressions_atomically() {
+    fn mem_stores_meet_the_contracts() {
         block_on(async {
-            let store = MemEventStore::default();
-            store
-                .write(vec![mode(1, 1, "a"), mode(1, 2, "b")], meta())
-                .await
-                .unwrap();
-            assert_eq!(
-                store.read_since(Seq(0), 10).await.unwrap(),
-                vec![mode(1, 2, "b")]
-            );
-            assert!(
-                store.write(vec![mode(1, 2, "c")], meta()).await.is_err(),
-                "seq must advance"
-            );
-            assert!(
-                store.write(vec![mode(5, 6, "c")], meta()).await.is_err(),
-                "created_seq is immutable"
-            );
-            assert_eq!(store.max_updated_seq().await.unwrap(), Some(Seq(2)));
-            assert_eq!(store.meta().await.unwrap(), Some(meta()));
+            let origin = crate::contract::origin(SessionId([1; 16]));
+            crate::contract::event_store(&MemEventStore::new(origin)).await;
+            crate::contract::index_store(&MemIndexStore::default()).await;
+            crate::contract::blob_store(&MemBlobStore::new(ManualClock::new(UnixMillis(5)))).await;
         });
     }
 
     #[test]
-    fn blob_store_enforces_size_and_hash() {
+    fn put_refreshes_the_age_sweep_sees() {
         block_on(async {
-            let store = MemBlobStore::new(ManualClock::new(UnixMillis(5)));
+            let clock = ManualClock::new(UnixMillis(0));
+            let store = MemBlobStore::new(clock.clone());
             let blob = store
-                .put(b"hello".to_vec(), "text/plain".to_owned())
+                .put(b"x".to_vec(), "text/plain".to_owned())
                 .await
                 .unwrap();
-            assert_eq!(blob.size, 5);
-            assert_eq!(store.get(blob.hash, 5).await.unwrap(), b"hello");
-            assert!(matches!(
-                store.get(blob.hash, 4).await,
-                Err(PortError::Corrupt(_))
-            ));
-            assert_eq!(
-                store.list().await.unwrap(),
-                vec![(blob.hash, UnixMillis(5))]
-            );
-            store.remove(blob.hash).await.unwrap();
-            assert_eq!(store.get(blob.hash, 5).await, Err(PortError::NotFound));
-        });
-    }
-
-    #[test]
-    fn index_search_and_removal() {
-        block_on(async {
-            let index = MemIndexStore::default();
-            let id = SessionId([1; 16]);
-            index
-                .upsert_session(SessionEntry {
-                    id,
-                    title: "t".to_owned(),
-                    agent: "claude".to_owned(),
-                    worktree: "/w".to_owned(),
-                    max_updated_seq: Seq(3),
-                    updated_at: UnixMillis(0),
-                })
+            clock.advance(Duration::from_secs(60));
+            store
+                .put(b"x".to_vec(), "text/plain".to_owned())
                 .await
                 .unwrap();
-            index
-                .index_text(
-                    id,
-                    vec![(MessageId("m".to_owned()), "Refactor the Reducer".to_owned())],
-                )
-                .await
-                .unwrap();
-            assert_eq!(index.search("reducer", 10).await.unwrap().len(), 1);
-            index.remove_session(id).await.unwrap();
-            assert_eq!(index.search("reducer", 10).await.unwrap(), Vec::new());
+            clock.advance(Duration::from_secs(30));
+            let grace = Duration::from_secs(45);
+            assert_eq!(store.sweep(BTreeSet::new(), grace).await.unwrap(), 0);
+            clock.advance(Duration::from_secs(15));
+            assert_eq!(store.sweep(BTreeSet::new(), grace).await.unwrap(), 1);
+            assert_eq!(store.get(blob.hash, 1).await, Err(PortError::NotFound));
         });
     }
 }

@@ -5,6 +5,7 @@
 //! implementation in `testkit`. Ports exchange core-schema types or raw
 //! frames. Nothing here knows about SQLite, iroh, herdr or ghostty.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -122,18 +123,36 @@ pub trait Transport: Send + Sync {
 
 // ---------------------------------------------------------------- storage
 
+/// What a session was started as. Written once when its log is created, so
+/// the log alone is enough to rebuild the host's index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOrigin {
+    pub session: SessionId,
+    pub agent: String,
+    pub worktree: String,
+    pub created_at: UnixMillis,
+}
+
 /// Per-session bookkeeping persisted next to the events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionMeta {
     pub fence_epoch: FenceEpoch,
+    /// Every stored `updated_seq` is below it.
     pub next_seq: Seq,
     pub turn: TurnId,
+    pub updated_at: UnixMillis,
 }
 
 /// One session's event log. Exactly one writer: the session's acp-worker.
 pub trait EventStore: Send + Sync {
-    /// Atomically upserts `events` (by [`Event::key`](core_schema::event::Event::key);
-    /// `created_seq` never changes once written) and stores `meta`.
+    fn origin(&self) -> &SessionOrigin;
+    /// Atomically upserts `events` by
+    /// [`Event::key`](core_schema::event::Event::key) and stores `meta`, or
+    /// changes nothing. Refused unless `0 < created_seq <= updated_seq` for
+    /// every event, every `updated_seq` is unused in the
+    /// log, above the stored version of its entity and below
+    /// `meta.next_seq`; a stored `created_seq` never changes; no field of
+    /// `meta` goes backwards.
     fn write(
         &self,
         events: Vec<Persisted>,
@@ -194,9 +213,15 @@ pub trait BlobStore: Send + Sync {
     /// Reads a blob, failing with [`PortError::Corrupt`] when it would exceed
     /// `size` bytes or does not hash to `hash`.
     fn get(&self, hash: BlobHash, size: u64) -> impl Future<Output = PortResult<Vec<u8>>> + Send;
-    /// Every stored blob with its last modification time, for GC.
-    fn list(&self) -> impl Future<Output = PortResult<Vec<(BlobHash, UnixMillis)>>> + Send;
-    fn remove(&self, hash: BlobHash) -> impl Future<Output = PortResult<()>> + Send;
+    /// Deletes every blob that is not in `marked` and was last stored more
+    /// than `grace` ago, and returns how many it deleted. A `put` racing the
+    /// sweep is never lost: storing refreshes a blob's age, and `grace`
+    /// covers the time between storing a blob and persisting its reference.
+    fn sweep(
+        &self,
+        marked: BTreeSet<BlobHash>,
+        grace: Duration,
+    ) -> impl Future<Output = PortResult<u32>> + Send;
 }
 
 // ---------------------------------------------------------------- terminals

@@ -11,6 +11,7 @@
 )]
 
 mod clock;
+pub mod contract;
 mod duplex;
 mod ipc;
 mod push;

@@ -72,6 +72,39 @@ impl Event {
             Self::BlobRef(b) => EventKey::Blob(b.hash),
         }
     }
+
+    /// Every blob the event references; what blob GC must keep.
+    #[must_use]
+    pub fn blob_hashes(&self) -> Vec<BlobHash> {
+        match self {
+            Self::MessageUpsert(MessageUpsert { blocks, .. })
+            | Self::PromptQueued(PromptQueued {
+                content: blocks, ..
+            }) => blocks
+                .iter()
+                .filter_map(|b| match &b.content {
+                    BlockContent::Image(image) => Some(image.blob),
+                    _ => None,
+                })
+                .collect(),
+            Self::ToolCallUpsert(t) => t
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    ToolContent::Image(image) => Some(image.blob),
+                    _ => None,
+                })
+                .collect(),
+            Self::BlobRef(b) => vec![b.hash],
+            Self::PlanUpsert(_)
+            | Self::StateUpdate(_)
+            | Self::TurnStarted { .. }
+            | Self::TurnEnded { .. }
+            | Self::ApprovalRequested(_)
+            | Self::ApprovalResolved(_)
+            | Self::SubagentUpdate(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -350,4 +383,71 @@ pub struct BlobRef {
     pub size: u64,
     pub mime: String,
     pub preview: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(byte: u8) -> ImageRef {
+        ImageRef {
+            blob: BlobHash([byte; 32]),
+            mime: "image/png".to_owned(),
+            width: 1,
+            height: 1,
+        }
+    }
+
+    fn blocks(byte: u8) -> Vec<Block> {
+        vec![
+            Block {
+                id: BlockId(0),
+                content: BlockContent::Text("caption".to_owned()),
+            },
+            Block {
+                id: BlockId(1),
+                content: BlockContent::Image(image(byte)),
+            },
+        ]
+    }
+
+    #[test]
+    fn blob_hashes_cover_every_image_and_blob_reference() {
+        let message = Event::MessageUpsert(MessageUpsert {
+            id: MessageId("m".to_owned()),
+            role: Role::User,
+            blocks: blocks(1),
+        });
+        let prompt = Event::PromptQueued(PromptQueued {
+            id: PromptId([0; 16]),
+            turn_target: TurnId(1),
+            content: blocks(2),
+        });
+        let tool = Event::ToolCallUpsert(ToolCallUpsert {
+            id: ToolCallId("t".to_owned()),
+            title: "screenshot".to_owned(),
+            kind: ToolKind::Read,
+            status: ToolStatus::Completed,
+            locations: Vec::new(),
+            content: vec![
+                ToolContent::Text("x".to_owned()),
+                ToolContent::Image(image(3)),
+            ],
+            raw_input: None,
+            raw_output: None,
+        });
+        let blob = Event::BlobRef(BlobRef {
+            hash: BlobHash([4; 32]),
+            size: 1,
+            mime: "text/plain".to_owned(),
+            preview: None,
+        });
+        for (event, byte) in [(message, 1), (prompt, 2), (tool, 3), (blob, 4)] {
+            assert_eq!(event.blob_hashes(), vec![BlobHash([byte; 32])], "{event:?}");
+        }
+        assert_eq!(
+            Event::TurnStarted { turn: TurnId(1) }.blob_hashes(),
+            Vec::new()
+        );
+    }
 }

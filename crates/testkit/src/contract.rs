@@ -1,0 +1,398 @@
+//! Behaviour every implementation of a storage port must share. Run against
+//! the in-memory stores here and against the SQLite and file stores in
+//! `store-sqlite`; each function expects a fresh, empty store and panics on
+//! the first violation.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use core_ports::{
+    BlobStore, EventStore, IndexStore, PortError, SessionEntry, SessionMeta, SessionOrigin,
+};
+use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
+use core_schema::ids::{
+    BlobHash, BlockId, FenceEpoch, MessageId, Seq, SessionId, TurnId, UnixMillis,
+};
+
+#[must_use]
+pub fn origin(session: SessionId) -> SessionOrigin {
+    SessionOrigin {
+        session,
+        agent: "claude".to_owned(),
+        worktree: "/work/tree".to_owned(),
+        created_at: UnixMillis(1_000),
+    }
+}
+
+fn mode(created: u64, updated: u64, name: &str) -> Persisted {
+    Persisted {
+        created_seq: Seq(created),
+        updated_seq: Seq(updated),
+        event: Event::StateUpdate(StateField::Mode(name.to_owned())),
+    }
+}
+
+fn message(id: &str, created: u64, updated: u64, text: &str) -> Persisted {
+    Persisted {
+        created_seq: Seq(created),
+        updated_seq: Seq(updated),
+        event: Event::MessageUpsert(MessageUpsert {
+            id: MessageId(id.to_owned()),
+            role: Role::Agent,
+            blocks: vec![Block {
+                id: BlockId(0),
+                content: BlockContent::Text(text.to_owned()),
+            }],
+        }),
+    }
+}
+
+fn meta(next_seq: u64) -> SessionMeta {
+    SessionMeta {
+        fence_epoch: FenceEpoch(1),
+        next_seq: Seq(next_seq),
+        turn: TurnId(1),
+        updated_at: UnixMillis(2_000),
+    }
+}
+
+async fn all<S: EventStore>(store: &S) -> Vec<Persisted> {
+    store.read_since(Seq(0), u32::MAX).await.unwrap()
+}
+
+async fn refused<S: EventStore>(store: &S, events: Vec<Persisted>, meta: SessionMeta, why: &str) {
+    let before = (all(store).await, store.meta().await.unwrap());
+    let result = store.write(events, meta).await;
+    assert!(
+        matches!(result, Err(PortError::Refused(_))),
+        "{why}: {result:?}"
+    );
+    assert_eq!(
+        (all(store).await, store.meta().await.unwrap()),
+        before,
+        "{why}: store changed"
+    );
+}
+
+/// After the first writes of [`event_store`]: entities `m` (2, 2) and the
+/// mode (1, 4), `next_seq` 5.
+async fn refusals<S: EventStore>(store: &S) {
+    refused(
+        store,
+        vec![mode(0, 5, "d")],
+        meta(6),
+        "sequence numbers start at 1",
+    )
+    .await;
+    refused(
+        store,
+        vec![message("n", 5, 3, "x")],
+        meta(6),
+        "created_seq <= updated_seq",
+    )
+    .await;
+    refused(
+        store,
+        vec![mode(1, 4, "d")],
+        meta(6),
+        "updated_seq must advance",
+    )
+    .await;
+    refused(
+        store,
+        vec![mode(9, 5, "d")],
+        meta(6),
+        "created_seq is immutable",
+    )
+    .await;
+    refused(
+        store,
+        vec![message("n", 5, 2, "x")],
+        meta(6),
+        "updated_seq is unique",
+    )
+    .await;
+    refused(
+        store,
+        vec![message("n", 5, 6, "x")],
+        meta(6),
+        "updated_seq below next_seq",
+    )
+    .await;
+    refused(
+        store,
+        vec![message("n", 5, 5, "x"), mode(1, 4, "d")],
+        meta(6),
+        "a batch is atomic",
+    )
+    .await;
+    for (backwards, why) in [
+        (
+            SessionMeta {
+                next_seq: Seq(4),
+                ..meta(5)
+            },
+            "next_seq",
+        ),
+        (
+            SessionMeta {
+                fence_epoch: FenceEpoch(0),
+                ..meta(5)
+            },
+            "fence_epoch",
+        ),
+        (
+            SessionMeta {
+                turn: TurnId(0),
+                ..meta(5)
+            },
+            "turn",
+        ),
+        (
+            SessionMeta {
+                updated_at: UnixMillis(1),
+                ..meta(5)
+            },
+            "updated_at",
+        ),
+    ] {
+        refused(store, Vec::new(), backwards, why).await;
+    }
+}
+
+/// # Panics
+/// On the first deviation from the [`EventStore`] contract.
+pub async fn event_store<S: EventStore>(store: &S) {
+    assert_eq!(store.meta().await.unwrap(), None);
+    assert_eq!(store.max_updated_seq().await.unwrap(), None);
+    assert_eq!(all(store).await, Vec::new());
+
+    store
+        .write(vec![mode(1, 1, "a"), message("m", 2, 2, "hi")], meta(3))
+        .await
+        .unwrap();
+    assert_eq!(store.meta().await.unwrap(), Some(meta(3)));
+    // An upsert replaces the entity, keeps created_seq and moves it to the
+    // end of the sync order; one batch may advance the same entity twice.
+    store
+        .write(vec![mode(1, 3, "b"), mode(1, 4, "c")], meta(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        all(store).await,
+        vec![message("m", 2, 2, "hi"), mode(1, 4, "c")]
+    );
+    assert_eq!(store.max_updated_seq().await.unwrap(), Some(Seq(4)));
+    assert_eq!(
+        store.read_since(Seq(2), 10).await.unwrap(),
+        vec![mode(1, 4, "c")]
+    );
+    assert_eq!(
+        store.read_since(Seq(0), 1).await.unwrap(),
+        vec![message("m", 2, 2, "hi")]
+    );
+    assert_eq!(store.read_since(Seq(4), 10).await.unwrap(), Vec::new());
+
+    refusals(store).await;
+
+    // A metadata-only write is allowed; the reused seq of a replaced
+    // version is free again only for the entity that held it.
+    store.write(Vec::new(), meta(5)).await.unwrap();
+    store
+        .write(vec![message("n", 5, 5, "中文 text")], meta(6))
+        .await
+        .unwrap();
+    assert_eq!(
+        all(store).await.last(),
+        Some(&message("n", 5, 5, "中文 text"))
+    );
+}
+
+fn entry(id: u8, updated_at: u64) -> SessionEntry {
+    SessionEntry {
+        id: SessionId([id; 16]),
+        title: format!("session {id}"),
+        agent: "codex".to_owned(),
+        worktree: "/w".to_owned(),
+        max_updated_seq: Seq(u64::from(id)),
+        updated_at: UnixMillis(updated_at),
+    }
+}
+
+async fn hits<S: IndexStore>(store: &S, query: &str) -> BTreeSet<(SessionId, String)> {
+    let hits = store.search(query, 50).await.unwrap();
+    for hit in &hits {
+        assert!(
+            hit.snippet
+                .to_ascii_lowercase()
+                .contains(&query.to_ascii_lowercase()),
+            "snippet {:?} lacks {query:?}",
+            hit.snippet
+        );
+    }
+    hits.into_iter().map(|h| (h.session, h.message.0)).collect()
+}
+
+fn set(items: &[(u8, &str)]) -> BTreeSet<(SessionId, String)> {
+    items
+        .iter()
+        .map(|(s, m)| (SessionId([*s; 16]), (*m).to_owned()))
+        .collect()
+}
+
+/// # Panics
+/// On the first deviation from the [`IndexStore`] contract.
+pub async fn index_store<S: IndexStore>(store: &S) {
+    assert_eq!(store.sessions().await.unwrap(), Vec::new());
+    assert_eq!(
+        store.index_text(SessionId([1; 16]), Vec::new()).await,
+        Err(PortError::NotFound),
+        "text needs a session"
+    );
+    for e in [entry(1, 10), entry(2, 30), entry(3, 20)] {
+        store.upsert_session(e).await.unwrap();
+    }
+    let mut renamed = entry(1, 40);
+    "renamed".clone_into(&mut renamed.title);
+    store.upsert_session(renamed.clone()).await.unwrap();
+    assert_eq!(
+        store.sessions().await.unwrap(),
+        vec![renamed, entry(2, 30), entry(3, 20)],
+        "most recently updated first"
+    );
+
+    let text = |m: &str, t: &str| (MessageId(m.to_owned()), t.to_owned());
+    store
+        .index_text(
+            SessionId([1; 16]),
+            vec![
+                text("a", "Refactor the Reducer into pure functions"),
+                text("b", "修复终端里的中文输入法问题"),
+                text("c", "100% done_with literal \"quotes\""),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .index_text(SessionId([2; 16]), vec![text("a", "the reducer again")])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        hits(store, "REDUCER").await,
+        set(&[(1, "a"), (2, "a")]),
+        "ASCII case folding"
+    );
+    assert_eq!(
+        hits(store, "中文输入").await,
+        set(&[(1, "b")]),
+        "CJK substring"
+    );
+    assert_eq!(
+        hits(store, "终端").await,
+        set(&[(1, "b")]),
+        "two-character query"
+    );
+    assert_eq!(hits(store, "x").await, BTreeSet::new());
+    assert_eq!(hits(store, "%").await, set(&[(1, "c")]), "% is literal");
+    assert_eq!(hits(store, "e_w").await, set(&[(1, "c")]), "_ is literal");
+    assert_eq!(hits(store, "0% d").await, set(&[(1, "c")]));
+    assert_eq!(
+        hits(store, "\"quotes\"").await,
+        set(&[(1, "c")]),
+        "quotes are literal"
+    );
+    assert_eq!(
+        hits(store, "reducer into").await,
+        set(&[(1, "a")]),
+        "phrase, not words"
+    );
+    assert_eq!(hits(store, "").await, BTreeSet::new());
+    assert_eq!(store.search("reducer", 1).await.unwrap().len(), 1, "limit");
+
+    // Re-indexing a message replaces its text.
+    store
+        .index_text(SessionId([2; 16]), vec![text("a", "nothing to see")])
+        .await
+        .unwrap();
+    assert_eq!(hits(store, "reducer").await, set(&[(1, "a")]));
+
+    store.remove_session(SessionId([1; 16])).await.unwrap();
+    assert_eq!(
+        hits(store, "reducer").await,
+        BTreeSet::new(),
+        "text leaves with the session"
+    );
+    assert_eq!(
+        store.sessions().await.unwrap(),
+        vec![entry(2, 30), entry(3, 20)]
+    );
+    assert_eq!(
+        store.remove_session(SessionId([1; 16])).await,
+        Err(PortError::NotFound)
+    );
+}
+
+/// # Panics
+/// On the first deviation from the [`BlobStore`] contract.
+pub async fn blob_store<S: BlobStore>(store: &S) {
+    let big: Vec<u8> = (0..300_000u32)
+        .flat_map(|i| (i % 251).to_le_bytes())
+        .collect();
+    let a = store
+        .put(big.clone(), "application/octet-stream".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(a.hash, BlobHash(*blake3::hash(&big).as_bytes()));
+    assert_eq!(a.size, big.len() as u64);
+    assert_eq!(a.mime, "application/octet-stream");
+    assert_eq!(
+        store
+            .put(big.clone(), "application/octet-stream".to_owned())
+            .await
+            .unwrap(),
+        a
+    );
+    assert_eq!(store.get(a.hash, a.size).await.unwrap(), big);
+    for wrong in [a.size - 1, a.size + 1] {
+        assert!(
+            matches!(store.get(a.hash, wrong).await, Err(PortError::Corrupt(_))),
+            "announced size {wrong} must match exactly"
+        );
+    }
+    assert_eq!(
+        store.get(BlobHash([7; 32]), 1).await,
+        Err(PortError::NotFound)
+    );
+
+    let empty = store
+        .put(Vec::new(), "text/plain".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(store.get(empty.hash, 0).await.unwrap(), Vec::<u8>::new());
+
+    let marked: BTreeSet<BlobHash> = [a.hash].into();
+    assert_eq!(
+        store
+            .sweep(BTreeSet::new(), Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.sweep(marked.clone(), Duration::ZERO).await.unwrap(),
+        1
+    );
+    assert_eq!(store.get(empty.hash, 0).await, Err(PortError::NotFound));
+    assert_eq!(store.get(a.hash, a.size).await.unwrap(), big);
+    assert_eq!(store.sweep(marked, Duration::ZERO).await.unwrap(), 0);
+    // A swept blob can be stored again.
+    assert_eq!(
+        store
+            .put(Vec::new(), "text/plain".to_owned())
+            .await
+            .unwrap(),
+        empty
+    );
+    assert_eq!(store.get(empty.hash, 0).await.unwrap(), Vec::<u8>::new());
+}
