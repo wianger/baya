@@ -15,7 +15,7 @@
 现状：host 为 Node/TS（~19k 行，Noise-over-WebSocket + Tailscale serve、JSON 文件持久化、靠 JSONL/hooks/屏幕抓取镜像原生 TUI 的 Agent），app 为 Flutter（~60k 行，ACP v1 + ~75 个 `_baya/*` 扩展、sqlite3+FTS5、libghostty FFI 终端、内嵌 moonlight）。早期自研 BayaQUIC/中继已被证明是弱点（`reports/baya-review-2026-12-01.md`），工作区里正有一个未提交改动在删除它。
 
 目标：重写为 **单一 Rust 核心 + 原生 Android Compose（UniFFI）+ 后期 ratatui 桌面外壳**，零兼容旧版本、只追求细节打磨。已确认的决策：
-- Agent 仅走 ACP，`acp-worker` 为独立无头进程；records/hooks/Codex app-server/屏幕镜像全部删除；外部会话经 ACP `session/list` + `session/load` 导入。
+- Agent 仅走 ACP，`acp-worker` 为独立无头进程；records/hooks/Codex app-server/屏幕镜像全部删除；外部会话经 ACP `session/list` + `session/resume`（v2）或 `session/load`（v1 Agent）导入。
 - desktop-tui 后期做，与 cockpitd 平级；此前用 `cockpit attach <id>` 连 worker IPC 看摘要。
 - 推送：FCM data-only E2EE，经无状态 Push Relay 发送（§6）。
 - 终端：**路线 A——VT 权威只在主机侧**（§5）。
@@ -29,7 +29,7 @@
 - **SCHEMA_HASH 生成**：所有线类型 `#[derive(postcard_schema::Schema)]`，得到 `const SCHEMA: &'static NamedType`；在 `core-schema` 内实现一个流式 const fn SHA-256 状态机（`const fn update(state, bytes) -> state`），遍历 schema 树时边走边 update 规范编码（类型名、字段名、类型标签、顺序），不拼定长缓冲 → `pub const SCHEMA_HASH: [u8; 32]`。遍历带深度计数，编译期断言 `depth <= 32`；递归（自引用）线类型被禁止，出现即编译失败。无 build.rs、无重复定义；`contracts/schema_hash.txt` 黄金测试锁定，任何字段名/类型/顺序变化都会让测试失败并要求显式更新。
 - **独立冻结的格式**（不进入 SCHEMA_HASH，各带自己的 magic + 固定布局，改动只能新建格式）：`DeviceCert`、`Crl`、Root 离线备份文件。改一个 UI 字段不会废掉冷备份与证书。
 - 本地库 `PRAGMA user_version = SCHEMA_DB_VERSION`：手机 `mirror.db` 不匹配即删库重拉；主机不匹配拒绝启动并提示 `cockpit reset-store`。不写迁移。`trust.db` / `push_dedup.db` 用各自独立版本号。
-- ACP 边界：外部协议，acp-worker 只实现一种版本——当前适配器（claude-agent-acp / codex-acp / pi / dsh）只说稳定的 v1，因此使用 `agent-client-protocol = "2"` crate 的 v1 线协议；v2 定稿且适配器跟进后整体切换，不并存。
+- ACP 边界（2026-12-03 用户决定，取代原“只实现 v1”）：外部协议，全部封装在 acp-worker。使用 `agent-client-protocol = "=5.6.1"`（精确锁定，开启 `unstable_protocol_v2`；v2 仍是 Draft，SDK 声明该特性会在 minor 版本中变化，所以只能有意识地手动升级）。连接时经 `Client::protocol_connector()` **优先协商 v2**，对端只支持 v1 时由 SDK 回退到 v1，再由 acp-worker 的 **v1→v2 无损升维适配层**补齐差异。内部模型 `CanonicalEvent` 完全按 v2 思维定义（§6）。这是全系统唯一允许的“版本分支”，且只存在于 acp-worker 的两个适配器里：Cockpit 自己的线协议、存储、归约和 UI 都看不到 ACP 版本。等所有目标 Agent 都支持 v2 之后，直接删除 v1 适配器。
 
 ### P2 分层与依赖门禁（P0 起 CI 强制）
 
@@ -41,7 +41,7 @@
 | L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
 - `core-ports` traits：`Transport`（`control()`/`live()`/`terminal()` 长流、`open_sync()`/`open_blob()` 短流、`datagrams()`、`max_datagram_size()`、`path() -> PathInfo{kind: Direct|Relay, rtt, local_scope}`）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`HardwareSigner`、`Clock`、`Rng`。
-- 每个 trait 有内存实现（`testkit`，仅 dev-dependency）；`tests/e2e` 用内存 Transport/Store + 假 TerminalRuntime + 假 ACP Agent 跑满“手机 ↔ cockpitd ↔ acp-worker”全链路。
+- 每个 trait 有内存实现（`testkit`，仅 dev-dependency）；`tests/e2e` 用内存 Transport/Store + 假 TerminalRuntime + 假 ACP Agent（v1 与 v2 两种）跑满“手机 ↔ cockpitd ↔ acp-worker”全链路。
 - `xtask check-layers` 读 `cargo metadata`，按上表校验 workspace 依赖边与受限外部 crate 出现位置；`cargo deny` 管许可证与重复依赖。
 - Android Gradle 模块：`:ffi`（UniFFI 生成）→ `:core`（StateFlow 包装）→ `:feature-inbox` `:feature-session` `:feature-terminal` `:feature-screen` `:feature-trust` → `:app`；Moonlight Java/JNI 隔离在 `:moonlight-bridge`（仅 `:feature-screen` 可依赖）。Konsist 断言 `:feature-*` 不 import `android.database.*`、`java.net.*`、`okhttp3.*`、`com.limelight.*`。
 
@@ -49,7 +49,7 @@
 
 | 蓝图说法 | 实际情况 | 调整 |
 |---|---|---|
-| `agent-client-protocol` v5.x / v2 优先 | crate 最新 2.0.0（2026-07-23）；ACP v2 为 Draft，适配器只说 v1 | 单一 v1 实现，封装在 acp-worker |
+| `agent-client-protocol` v5.x / v2 优先 | crate 最新 5.6.1（2026-11-25），含 `v1`/`v2` 两套 API 与 `protocol_connector` 自动回退；v2 在 `unstable_protocol_v2` 后；现有适配器多数只说 v1 | 精确锁定 5.6.1，优先 v2，v1 经升维适配层（§6） |
 | iroh Kotlin 绑定 | iroh 1.0（2026-06-15）稳定；官方 Maven 产物为 UniFFI-over-JNA，有 Android async 挂起报告 | 不用 iroh-ffi；mobile-ffi 自带 tokio runtime，只暴露同步调用 + callback interface |
 | Apollo 虚拟屏 | 仅 Windows、维护缓慢；Linux 无等价物 | Windows Apollo（无则 Sunshine 物理屏）；Linux Sunshine，仅在 wlroots/KWin headless output 可用时建虚拟屏 |
 | 手机端 libghostty-vt | 与主机脏行 diff 冲突（见 §5） | VT 只在主机，手机纯光栅化，去掉 Android Zig 交叉编译 |
@@ -128,9 +128,24 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - **acp-worker**：独立无头进程（Linux `systemd-run --user --scope` 或 `setsid` 脱离；Windows `DETACHED_PROCESS` + Job Object 限制资源、cockpitd 不持有其生命周期），不进入任何 PTY，无 OSC。
   - 生命周期、状态、审批、实时流全部经 `WorkerIpc`（postcard 帧，与 Ch1 同构）；`cockpit attach <id>` 订阅同一 IPC 打印纯文本摘要。
   - **存活发现**：worker 启动即打开 `run/workers/<session_id>.lock` 并持有 OS 独占文件锁（Linux `flock(LOCK_EX)` / Windows `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)`），内容 `{endpoint: sock 路径 | pipe 名, pid, started_at}`。cockpitd / desktop-tui 启动时扫描目录：试锁失败 = worker 存活，读 endpoint 直连 IPC；试锁成功 = worker 已死（OS 在进程退出瞬间释放锁），清理残留并把会话标记为可恢复。两平台行为一致，不依赖 PID，也不需要枚举 Named Pipe。
-  - 作为 ACP client 拉起适配器，翻译为 CanonicalEvent（agent-client-protocol 唯一出现处）。
+  - 作为 ACP client 拉起适配器（agent-client-protocol 唯一出现处）。`protocol_connector().with_v2(..).with_v1(..)` 优先 v2；协商结果写入 `meta.acp_version` 并上报 UI 诊断页。
+  - **CanonicalEvent（acp-worker 内部类型，按 ACP v2 思维定义）**：
+    - **按 ID 的 Upsert 增量补丁**：`MessagePatch{id, blocks: [BlockPatch{block_id, kind?, append | replace}]}`、`ToolCallPatch{id, 字段: Option<…>}`、`PlanPatch{id, entries}`。`None` 表示“不变”，从不用整对象覆盖。
+    - **非阻塞 Prompt**：`Prompt` 立即返回 `PromptAccepted{turn}`，turn 的结束只由 `TurnEnded{turn, stop}` 表达，不依赖任何请求的返回。
+    - **中途 Steering**：`Steer{turn, content}` 在 Running 期间随时可发，结果是 `SteerAccepted` 或 `SteerQueued{turn_target}`。
+    - **独立 `StateUpdate{field, value}`**：模式、模型、配置、标题、用量等各自成字段，不夹带在消息或工具事件里。
+    - **审批上下文解耦**：`ApprovalRequested{request_id, context: ApprovalContext}` 中，`context` 是独立实体（tool_call_id 引用 + 选项 + 摘要），不嵌入 ToolCall，也不阻塞事件流。
+    - **独立 `SubagentUpdate{subagent_id, parent_tool_call_id?, state}`**。
+  - **持久化边界**：worker 是会话的唯一写者，按到达顺序把补丁折叠成实体的物化状态，再以 §1 的 `*Upsert`（整实体 + `updated_seq`）写入分库并发往 Ch1。线上与库内永远是物化状态，因此 §2 “取 updated_seq 最大”的格不变量在重复、乱序、截断重放下依然成立；补丁只存在于 worker 进程内。文本增量仍走 `LiveDelta`。
+  - **v2 适配器**：v2 线消息一一映射到 CanonicalEvent，不做语义变换。
+  - **v1→v2 无损升维适配层**：
+    - `session/update` 的每个 v1 变体都显式映射：`agent_message_chunk`/`agent_thought_chunk` → `MessagePatch` 追加；`tool_call`/`tool_call_update` → `ToolCallPatch`；`plan` → `PlanPatch`（v1 的 plan 是整表，转成按条目 ID 的补丁）；`current_mode_update` 等 → `StateUpdate`。
+    - 阻塞的 `session/request_permission` → `ApprovalRequested`，适配层持有 JSON-RPC 请求句柄，直到收到决议。
+    - 阻塞的 `session/prompt` 由适配层放进后台任务，对上表现为非阻塞 Prompt；它的返回值转成 `TurnEnded`。
+    - v1 没有原生 steering，由适配层的 **Steering 状态机**模拟（见下条）。v1 没有 subagent 概念，因此不产生 `SubagentUpdate`。
+    - “无损”的判定：v1 schema 中带 `#[non_exhaustive]` 的枚举，通配分支一律产生 `AdapterGap{raw}` 事件（记入诊断、UI 可见），**不静默丢弃**。v1 录制流量金样本经适配后不得出现任何 `AdapterGap`，且与等价 v2 流折叠出的物化状态逐字段相等。
   - 只声明真正实现的客户端能力：`fs.readTextFile/writeTextFile`（路径 `realpath` 后必须位于会话 worktree 根内，拒绝符号链接逃逸）、`terminal`（由 TerminalRuntime 提供）；未实现的一律不声明。
-  - **Steering 状态机（v1）**：`Idle → Running(turn) → Cancelling{pending} → Draining(超时 5 s) → Idle → Running(turn+1)`；任何时刻最多一个在途 `session/prompt`；Running 中的新 prompt 进 pending 队列（可配“排队”或“取消并合并”），Cancelling 未得到 `session/prompt` 返回前绝不发下一条；Draining 超时则杀适配器并以 `session/load` 恢复。
+  - **Steering 状态机（仅 v1 适配层；v2 Agent 原生处理 steering，不经过它）**：`Idle → Running(turn) → Cancelling{pending} → Draining(超时 5 s) → Idle → Running(turn+1)`；任何时刻最多一个在途 `session/prompt`；Running 中的新 prompt 进 pending 队列（可配“排队”或“取消并合并”），Cancelling 未得到 `session/prompt` 返回前绝不发下一条；Draining 超时则杀适配器并以 `session/load` 恢复。
   - `fence_epoch` 持久化于 `meta`，worker 启动及每次 turn 切换 +1；决议必须匹配当前 epoch，否则 `Stale`。
   - Worktree：`git -c core.hooksPath=<cockpit 空目录> worktree add --no-checkout`，再以同样 hooksPath 并对 `.gitattributes` 中每个 filter driver 覆盖 `filter.<name>.process=` / `smudge=cat`、设 `GIT_LFS_SKIP_SMUDGE=1` 执行 checkout；检测到 `.jj` 用 `jj workspace add`。
 - **Coordination MCP**：acp-worker 向 Agent 暴露 stdio MCP 入口（claim/release/wait/notify），请求经 IPC 转发给 cockpitd；全局锁表与等待图在 cockpitd，成环的 wait 立即拒绝。cockpitd 不可用时返回可重试错误。
@@ -186,7 +201,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 | P2 | store-sqlite（分库、created/updated_seq、微批、FTS、reconcile、GC、炸弹防护） | 10 万 token 流后每消息 1 行且顺序正确；两 worker 并发写零 `SQLITE_BUSY`；GC 与写入竞争测试零误删 |
 | P3 | net-iroh + Trust Ring（证书链验证）+ ipc-local + **真机 spike**（Android bind/打洞/relay/Wi-Fi↔5G 迁移、UniFFI callback、HardwareSigner 用 P0 选定算法签发） | 切网不断流；冒用证书、链长非法、Admin 已吊销均被拒；吊销 1 s 内踢线；版本失配显示升级提示 |
 | P4 | term-herdr、term-vt | 快照/diff 黄金向量；积压丢帧后画面与权威屏幕逐格一致 |
-| P5 | acp-worker（steering 状态机、fence 持久化、沙箱、worktree、锁文件存活发现）、Coordination MCP | claude/codex/pi/dsh 各跑完整 turn + 审批 + steering；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
+| P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、沙箱、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
 | P6 | cockpitd + push-client + push-relay，内存全链路 e2e | 双客户端同时审批仅一生效，另一收到 NORMAL Cancel |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
 | P8 | Ch3 三路径 | LAN 旁路 60 fps；iroh 直连无黑屏；relay 下人为限速制造视频积压时键鼠输入延迟不升高 |
@@ -216,7 +231,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 ### 2026-12-03 · P0（骨架与门禁完成；KeyMint 真机结果待用户）
 
 偏离与补充：
-- **ACP crate 版本**：crates.io 上 `agent-client-protocol` 最新为 5.6.1（2026-11-25），“事实校正”表里的 2.0.0 已过时。P5 开工时选最新且仍说 v1 线协议的版本，结论回填此处；P0 未引入该 crate。
+- **ACP 策略变更（用户 2026-12-03 决定）**：改用 `agent-client-protocol` 5.6.1；CanonicalEvent 按 v2 思维定义；优先协商 v2，v1 Agent 经无损升维适配层接入。已改写 §P1 ACP 边界、事实校正表、§6 acp-worker、P5 验收与 e2e 描述。补充的约束：补丁只存在于 worker 进程内，持久化和线上仍是物化 Upsert，以保住 §2 的归约不变量；“无损”由 `AdapterGap` 与金样本判定。P0 未引入该 crate。
 - **Android 版本**：AGP 9.5.3（内置 Kotlin）、Gradle 9.9.3、Kotlin 2.5.0、Compose BOM 2026.12.00。该 BOM 要求 compileSdk ≥ 37.1，因此 compileSdk = 37.2、targetSdk = 37、minSdk = 33；所有模块 Kotlin 警告即错误。
 - **NDK 锁定**：新增 `.ndk-version`（28.2.13676358），与 `rust-toolchain.toml`、`.zig-version` 同级。`cargo xtask android-build` 只接受 `$ANDROID_HOME/ndk/<该版本>`，缺失即报错，不回退到已安装的其他 NDK。WSL 的 `~/Android/Sdk` 已装 NDK 28.2 与 android-37.2，Android 构建直接在 WSL 进行，不再需要 Windows 镜像。
 - **Gradle 不调用 cargo**：`cargo xtask android-build` 用 cargo-ndk 产出 `apps/android/ffi/generated/{jniLibs,kotlin}`（UniFFI 库模式，包名 `dev.wianger.cockpit.ffi`）；`:ffi` 的 `preBuild` 在产物缺失时失败并提示命令。mobile-ffi 目前只导出 `core_version()`，用于在 P0 打通 UniFFI → JNA → Compose 全链路。
