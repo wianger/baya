@@ -7,7 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
+[dev-dependencies]
+# Becomes a normal dependency in P4; until then only the link test uses it.
 libghostty-vt = "0.2.2"
 
 [lints]
