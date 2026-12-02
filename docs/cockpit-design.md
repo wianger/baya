@@ -275,3 +275,38 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 
 遗留：
 - 无。GitHub CI 全绿（run 46958516169：rust Linux / rust windows-2022 / deny / android）。
+
+### 2026-12-03 · P2（完成）
+
+偏离与补充：
+- **职责落点**：微批（`WriteBatcher`）、reconcile、GC 都放在 store-sqlite。`WriteBatcher` 是纯逻辑：时间由调用方传入，写库也由调用方执行。同一消息的待写版本只保留最新一份；其他事件（工具调用、审批、turn 结束等）连同积压一起立即写入，保证日志不会把实体顺序打乱。字节阈值按流式增长量计算，不按消息总长。
+- **会话库表结构**：三张表，均为 STRICT。
+  - `info`：一行，含 schema_hash、session、agent、worktree、created_at。
+  - `meta`：一行，含 fence_epoch、next_seq、turn、updated_at。
+  - `events`：主键 `key` = postcard(EventKey)，`updated_seq` UNIQUE；另有 `kind` 列便于诊断；WITHOUT ROWID。
+  - 文档中的 `approvals` 表取消：审批本身就是事件，单独建表是冗余状态。
+  - 版本：`PRAGMA user_version` 只表示表结构版本，另在 `info` 记录完整的 `SCHEMA_HASH`（事件体是 postcard 编码）。任一不符即拒绝打开，并提示 `cockpit reset-store`。
+  - `index.db` 是派生数据，版本不符时直接删除重建，再由 reconcile 填充。
+- **建库原子化**：新会话先建在私有草稿名下，关闭连接（WAL 随之并入主文件）后用 hard link 发布。hard link 在目标已存在时失败，因此 Linux 和 Windows 上都是排他创建。GC 竞争测试抓到了旧做法的问题：先用 `create_new` 占住最终文件名，再在原地建表。其他进程会看到 user_version = 0 的半成品，误判为“其他版本的库”，导致 GC 中止、启动被拒。
+- **并发与持久性**：每个连接由一个专用线程持有，异步端口方法把任务交给它，不依赖任何 async runtime；store 被 drop 时会等线程关库后才返回（Windows 不允许移动或删除已打开的文件）。写事务一律 `BEGIN IMMEDIATE`（deferred 事务中途升级为写锁时可能直接报 BUSY，不会等待）；所有连接 `busy_timeout` 3 s；因为有微批，采用 `synchronous = FULL`。读端按设计用 READWRITE 加 `query_only`。
+- **EventStore 契约收紧**（core-ports）：
+  - 序号：`0 < created_seq ≤ updated_seq`；`updated_seq` 全库唯一，且必须小于 `meta.next_seq`；同一实体的 `updated_seq` 只能前进，`created_seq` 不可改。
+  - meta：任何字段都不得回退；一次写入要么全部成功、要么全部不变。
+  - 新增 `SessionOrigin`（建库时写入一次，用于从日志重建索引）和 `SessionMeta.updated_at`。
+  - 契约测试 `testkit::contract::{event_store, index_store, blob_store}` 由内存实现与 SQLite/文件实现共同执行。
+- **FTS**：FTS5 trigram 分词，中文无需分词，任意 ≥ 3 字符的子串都可检索。查询用 FTS 缩小候选，再用 `LIKE … ESCAPE` 落实统一语义：字面子串、仅 ASCII 大小写不敏感、`%` `_` `"` 按字面处理。1～2 字符的查询退化为扫描 `message_text`。会话文本按“每个文本块一行”拼接。
+- **Blob**：
+  - 存储：一律 zstd(3) 存储。4 KiB 阈值是调用方决定内联还是转为 blob 的界线，存储层不区分。`get` 要求解压后长度与 `BlobRef.size` 完全相等，不只是不超过。`decode_verified` 供拉取端复用，用于防御解压炸弹并校验 BLAKE3。
+  - 端口：`BlobStore` 的 `list`/`remove` 改为单个 `sweep(marked, grace)`，安全性由实现自己保证。
+  - 防误删：`blobs/.lock` 跨进程咨询锁（`std::fs::File::lock`）。`put` 在刷新 mtime 或写入期间持共享锁；sweep 删除单个文件前取排他锁，并重新检查文件年龄。另一种做法是先把文件改名到 trash、再检查 mtime，被否决：改名期间被保留的 blob 会短暂读不到。已实测去掉共享锁或去掉复查，竞争测试都会失败。
+  - `tmp/` 的残留在排他锁下清理：此时没有进行中的 `put`，残留必然来自崩溃。
+- **GC 标记**：`Event::blob_hashes`（core-schema）覆盖 `BlobRef`、消息与排队提示中的图片块、工具调用中的图片。任何一个会话库读取失败都会中止整轮 GC，绝不用不完整的标记执行 sweep；已删除的会话直接跳过。`grace` 覆盖“已 put、尚未写入引用”的窗口，因此 worker 每次引用 blob 前都必须先 `put`，即使它已经存在。
+- **验收测试**：
+  - `streaming`：10 万 token 混合中文、emoji 与多字节字符，跨 4 个 turn 与 40 条工具调用。结果为每条消息 1 行，展示顺序与生成顺序一致，事务数受时间与字节上界约束。
+  - `concurrency`：2 个 worker 写入，同时 cockpitd 反复 reconcile 加 GC，客户端连续开库读取；零错误。把 busy_timeout 改为 0 时，5 次中有 4 次报 BUSY，说明测试能触发竞争。
+  - `gc_race`：2 万轮“标记为旧 → 再次 put → 立即读取”，同时 GC 空转 sweep；零误删，且未被再次存储的垃圾确实被删除。
+  - 并发测试是同一进程内的多连接，SQLite 在进程内模拟按连接的锁语义，与多进程等价；多进程实测留到 P5（真实 worker 进程）。
+
+遗留：
+- 无。
+
