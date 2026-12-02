@@ -306,7 +306,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
   - `concurrency`：2 个 worker 写入，同时 cockpitd 反复 reconcile 加 GC，客户端连续开库读取；零错误。把 busy_timeout 改为 0 时，5 次中有 4 次报 BUSY，说明测试能触发竞争。
   - `gc_race`：2 万轮“标记为旧 → 再次 put → 立即读取”，同时 GC 空转 sweep；零误删，且未被再次存储的垃圾确实被删除。
   - 并发测试是同一进程内的多连接，SQLite 在进程内模拟按连接的锁语义，与多进程等价；多进程实测留到 P5（真实 worker 进程）。
+- **Windows**：`sync_dir` 合并为一个函数，用 `cfg!(unix)` 区分平台（Windows 无法打开目录来 flush；原先的 Windows 专用桩函数无条件返回 Ok，被 clippy 拒绝）。
 
 遗留：
-- 无。
-
+- 无。GitHub CI 全绿（run 46968810175：rust Linux / rust windows-2022 / deny / android），存储层全部测试在 Windows 上通过。
