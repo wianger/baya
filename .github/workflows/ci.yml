@@ -24,7 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # windows-2022 = VS 2022 / MSVC 14.4x, matching local Windows builds.
+        # windows-latest ships MSVC 14.52, whose STL rejects Clang < 22, and
+        # Zig 0.15.2 (pinned by Ghostty) bundles Clang 20.
+        os: [ubuntu-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

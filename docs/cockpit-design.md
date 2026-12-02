@@ -248,6 +248,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
   - `p256-tee`：TRUSTED_ENVIRONMENT；`p256-strongbox`：STRONGBOX。
   - 按 §4 规则定为 **Ed25519（TEE）**。代价是放弃 StrongBox（它只支持 P-256），这正是设计规则本身的取舍，不再讨论。
 - 探针最初有两个误判，均已修复：Ed25519 私钥的算法名是 OID `1.3.101.112`，导致 KeyInfo 查询失败、被错判为 P-256；两种密钥都只在软件层时也会报 P-256，现在报 `NO_HARDWARE_KEYSTORE`。
+- **Windows 工具链锁定**：CI 用 `windows-2022` runner（VS 2022 / MSVC 14.4x，与本机 Build Tools 14.44 一致），不用 `windows-latest`。原因：后者的 VS 18 / MSVC 14.52 STL 要求 Clang ≥ 22，而 Ghostty 锁定的 Zig 0.15.2 自带 Clang 20，simdutf 编译直接失败（STL1000）。等 Ghostty 升级到自带 Clang ≥ 22 的 Zig 后再一并升级。
 
 遗留：
 - 新 CI 只在本地等价执行过，尚未在 GitHub 上跑（未 push）。
