@@ -1,0 +1,3 @@
+[bindings.kotlin]
+package_name = "dev.wianger.cockpit.ffi"
+cdylib_name = "mobile_ffi"

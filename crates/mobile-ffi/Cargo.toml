@@ -1,0 +1,17 @@
+[package]
+name = "mobile-ffi"
+description = "UniFFI surface for the Android client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+uniffi.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,41 @@
+# cargo deny check — licenses, duplicate crates, sources, advisories.
+# Every exception below must carry a reason.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "BSL-1.0",
+    # UniFFI (mobile-ffi, xtask); file-level copyleft, compatible with distribution.
+    "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+    # syn 2 only reaches us through uniffi_parse_rs inside uniffi_bindgen,
+    # a build-time binding generator that never ships in a binary.
+    { crate = "syn@2", reason = "uniffi_bindgen (tooling only) via uniffi_parse_rs; everything else is on syn 3" },
+]
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

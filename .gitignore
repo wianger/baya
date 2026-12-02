@@ -42,3 +42,6 @@ research_notes/
 *.tmp
 Thumbs.db
 .DS_Store
+
+# Rust workspace
+/target/

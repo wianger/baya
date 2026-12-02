@@ -1,0 +1,11 @@
+[package]
+name = "cockpit-cli"
+description = "cockpit command-line tool: enroll, attach, reset-store, service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

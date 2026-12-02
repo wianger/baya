@@ -1,0 +1,11 @@
+[package]
+name = "core-ports"
+description = "Port traits between the pure core and its adapters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

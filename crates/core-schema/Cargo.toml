@@ -1,0 +1,11 @@
+[package]
+name = "core-schema"
+description = "Wire and event types, frozen handshake and certificate formats, compile-time SCHEMA_HASH."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

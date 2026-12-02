@@ -1,0 +1,14 @@
+[package]
+name = "term-vt"
+description = "VtEngine over libghostty-vt: the only terminal state machine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libghostty-vt = "0.2.2"
+
+[lints]
+workspace = true
