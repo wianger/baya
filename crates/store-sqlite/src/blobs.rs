@@ -120,14 +120,12 @@ fn touch(path: &Path) -> io::Result<()> {
         .set_modified(SystemTime::now())
 }
 
-#[cfg(unix)]
+/// Makes a rename into `dir` durable. Windows cannot open a directory for
+/// flushing; it persists the rename with the file's own flush.
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    // Windows makes the rename durable with the file's own flush.
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
