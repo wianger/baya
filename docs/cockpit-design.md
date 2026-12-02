@@ -228,7 +228,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 
 （每个阶段完成后由实现 agent 追加：日期 · 阶段 · 偏离设计之处及原因 · 遗留问题）
 
-### 2026-12-03 · P0（骨架与门禁完成；KeyMint 真机结果待用户）
+### 2026-12-03 · P0（完成）
 
 偏离与补充：
 - **ACP 策略变更（用户 2026-12-03 决定）**：改用 `agent-client-protocol` 5.6.1；CanonicalEvent 按 v2 思维定义；优先协商 v2，v1 Agent 经无损升维适配层接入。已改写 §P1 ACP 边界、事实校正表、§6 acp-worker、P5 验收与 e2e 描述。补充的约束：补丁只存在于 worker 进程内，持久化和线上仍是物化 Upsert，以保住 §2 的归约不变量；“无损”由 `AdapterGap` 与金样本判定。P0 未引入该 crate。
@@ -251,4 +251,5 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - **Windows 工具链锁定**：CI 用 `windows-2022` runner（VS 2022 / MSVC 14.4x，与本机 Build Tools 14.44 一致），不用 `windows-latest`。原因：后者的 VS 18 / MSVC 14.52 STL 要求 Clang ≥ 22，而 Ghostty 锁定的 Zig 0.15.2 自带 Clang 20，simdutf 编译直接失败（STL1000）。等 Ghostty 升级到自带 Clang ≥ 22 的 Zig 后再一并升级。
 
 遗留：
-- 新 CI 只在本地等价执行过，尚未在 GitHub 上跑（未 push）。
+- GitHub CI 已全绿（run 46950774149：rust Linux / rust windows-2022 / deny / android）。`mlugg/setup-zig` 仍基于 Node 20，GitHub 只给出弃用提示，等上游发布新版本后更新 SHA。
+- `:keymint-probe` 在 P1 删除。
