@@ -212,3 +212,21 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 ## 实现记录
 
 （每个阶段完成后由实现 agent 追加：日期 · 阶段 · 偏离设计之处及原因 · 遗留问题）
+
+### 2026-12-03 · P0（骨架与门禁完成；KeyMint 真机结果待用户）
+
+偏离与补充：
+- **ACP crate 版本**：crates.io 上 `agent-client-protocol` 最新为 5.6.1（2026-11-25），“事实校正”表里的 2.0.0 已过时。P5 开工时选最新且仍说 v1 线协议的版本，结论回填此处；P0 未引入该 crate。
+- **Android 版本**：AGP 9.5.3（内置 Kotlin）、Gradle 9.9.3、Kotlin 2.5.0、Compose BOM 2026.12.00。该 BOM 要求 compileSdk ≥ 37.1，因此 compileSdk = 37.2、targetSdk = 37、minSdk = 33；所有模块 Kotlin 警告即错误。
+- **NDK 锁定**：新增 `.ndk-version`（28.2.13676358），与 `rust-toolchain.toml`、`.zig-version` 同级。`cargo xtask android-build` 只接受 `$ANDROID_HOME/ndk/<该版本>`，缺失即报错，不回退到已安装的其他 NDK。WSL 的 `~/Android/Sdk` 已装 NDK 28.2 与 android-37.2，Android 构建直接在 WSL 进行，不再需要 Windows 镜像。
+- **Gradle 不调用 cargo**：`cargo xtask android-build` 用 cargo-ndk 产出 `apps/android/ffi/generated/{jniLibs,kotlin}`（UniFFI 库模式，包名 `dev.wianger.cockpit.ffi`）；`:ffi` 的 `preBuild` 在产物缺失时失败并提示命令。mobile-ffi 目前只导出 `core_version()`，用于在 P0 打通 UniFFI → JNA → Compose 全链路。
+- **Android 模块图门禁**：除 Konsist 的 import 规则外，根 `build.gradle.kts` 声明允许的 project 依赖边（`ffi → core → feature-* → app`，`:moonlight-bridge` 仅 `:feature-screen` 可用），越界在配置阶段即失败。Konsist 规则另有一个针对违规样例文件的自测，证明规则确实会报错。
+- **check-layers 细则**（文档未写到，按更严格一方实现）：L0 内只允许 `core-reducer → core-schema`；L0/L1 的直接外部依赖按白名单校验，且其 normal/build 传递闭包中不得出现 tokio、mio、socket2、rusqlite、libsqlite3-sys、getrandom、iroh、quinn；testkit 的 normal 依赖只能是 L0/L1，它只能作为 dev-dependency 被引用，自身的 dev-dependency 不受限（e2e 需要 L3）；`agent-client-protocol` 只能出现在 acp-worker，`libghostty-vt`/`libghostty-vt-sys` 只能出现在 term-vt（dev 依赖同样受限）；未登记层级的 workspace crate 直接报错。规则有单元测试，并已实测在 core-schema 加入 core-ports 依赖时失败。
+- **libghostty-vt**：采用 `libghostty-vt` 0.2.2（内部用 Zig 从固定的 Ghostty 提交 a887df4 构建静态库，要求 Zig 0.15.2），`term-vt/tests/link.rs` 证明可构建、可链接、宽字符占两列。本机经代理时 Zig 自带 HTTP 客户端拉依赖会失败（400 / HttpConnectionClosing），做法是用 curl/git 下载后 `zig fetch <本地路径>` 预热 Zig 全局缓存；CI 不受影响。
+- **cargo deny**：`multiple-versions = "deny"`，每条例外必须写理由；目前只有 `syn@2`（仅经 uniffi_bindgen 这一构建期工具引入）。许可证白名单含 MPL-2.0（UniFFI）。
+- **CI**：旧 `ci.yml` 整体替换为 rust（Linux + Windows：fmt/clippy/test/check-layers，按 `.zig-version` 装 Zig）、deny、android（按 `.ndk-version` 装 NDK → `cargo xtask android-build` → `assembleDebug ktlintCheck test`）。仅由 tag 或手动触发的旧发布 workflow 保留到 P10。
+- **临时模块 `:keymint-probe`**：在 AndroidKeyStore 中分别以 TEE 和 StrongBox 生成 Ed25519 与 P-256 密钥，执行签名和验签，并报告 KeyInfo 安全级别，最后给出 VERDICT。结论记入本文档后，在 P1 删除该模块。
+
+遗留：
+- KeyMint 真机测试尚未运行（无设备连接），证书算法未定，P1 冻结证书格式前必须拿到结果。
+- 新 CI 只在本地等价执行过，尚未在 GitHub 上跑（未 push）。
