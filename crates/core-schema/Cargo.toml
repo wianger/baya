@@ -7,5 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+postcard = { workspace = true }
+postcard-schema = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+argon2 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+
 [lints]
 workspace = true

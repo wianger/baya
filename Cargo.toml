@@ -9,6 +9,17 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+blake3 = "1.8"
+chacha20poly1305 = "0.11"
+ed25519-dalek = "3.0"
+futures = "0.3"
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+postcard-schema = { version = "0.2.6", features = ["derive", "alloc"] }
+proptest = "1.12"
+serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
+sha2 = "0.11"
+thiserror = { version = "2.0.21", default-features = false }
 uniffi = "0.33"
 
 [workspace.lints.rust]
@@ -25,6 +36,13 @@ unimplemented = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 allow_attributes_without_reason = "warn"
+
+# Argon2id with 256 MiB runs in the contract tests; keep it fast in debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

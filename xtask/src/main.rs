@@ -11,6 +11,7 @@ usage: cargo xtask <command>
 
 commands:
   check-layers             enforce the crate layering rules (design §P2)
+  gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
 
 fn main() -> ExitCode {
@@ -22,6 +23,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
+        ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
         ["android-build", "--release"] => android::build(true),
         _ => Err(USAGE.to_owned()),
@@ -54,6 +56,22 @@ fn check_layers() -> Result<(), String> {
         violations.len(),
         lines.join("\n")
     ))
+}
+
+/// Crates whose `contracts` integration test owns files in `contracts/`.
+const CONTRACT_CRATES: &[&str] = &["core-schema"];
+
+/// Reruns the contract tests in bless mode, which rewrites the vectors.
+fn gen_contracts() -> Result<(), String> {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(workspace_root())
+        .env("COCKPIT_BLESS", "1")
+        .args(["test", "--locked"]);
+    for package in CONTRACT_CRATES {
+        command.args(["--package", package]);
+    }
+    run(command.args(["--test", "contracts"]))
 }
 
 pub(crate) fn workspace_root() -> PathBuf {
