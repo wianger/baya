@@ -1,0 +1,176 @@
+//! Terminal reducer (design §2, §5). A snapshot always applies; a diff applies
+//! only on top of exactly its base frame. Frames that are internally
+//! inconsistent are rejected outright instead of being drawn half-way.
+
+use std::collections::BTreeMap;
+
+use core_schema::ids::{StyleId, TermId};
+use core_schema::term::{
+    Cursor, ImagePlacement, Row, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermSnapshot,
+};
+
+/// The authoritative screen as last received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub term_id: TermId,
+    pub frame_no: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor: Cursor,
+    pub modes: TermModes,
+    pub styles: BTreeMap<StyleId, Style>,
+    pub lines: Vec<Row>,
+    pub images: Vec<ImagePlacement>,
+}
+
+/// Terminal state on the receiving side: nothing until the first snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Terminal {
+    screen: Option<Screen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermOutcome {
+    Applied,
+    /// The diff does not start at the local frame; it was dropped. Ask for a
+    /// snapshot.
+    NeedSnapshot,
+    /// The frame contradicts itself or the terminal it targets; it was
+    /// dropped. Ask for a snapshot and report the reason.
+    Rejected(&'static str),
+}
+
+impl Terminal {
+    #[must_use]
+    pub fn screen(&self) -> Option<&Screen> {
+        self.screen.as_ref()
+    }
+
+    #[must_use]
+    pub fn apply(self, frame: TermFrame) -> (Self, TermOutcome) {
+        match frame {
+            TermFrame::Snapshot(snapshot) => match validate_snapshot(snapshot) {
+                Ok(screen) => (
+                    Self {
+                        screen: Some(screen),
+                    },
+                    TermOutcome::Applied,
+                ),
+                Err(why) => (self, TermOutcome::Rejected(why)),
+            },
+            TermFrame::Diff(diff) => self.apply_diff(diff),
+        }
+    }
+
+    fn apply_diff(self, diff: TermDiff) -> (Self, TermOutcome) {
+        let Some(screen) = &self.screen else {
+            return (self, TermOutcome::NeedSnapshot);
+        };
+        if diff.term_id != screen.term_id {
+            return (self, TermOutcome::Rejected("diff for another terminal"));
+        }
+        if diff.base_frame != screen.frame_no {
+            return (self, TermOutcome::NeedSnapshot);
+        }
+        if diff.frame_no <= diff.base_frame {
+            return (
+                self,
+                TermOutcome::Rejected("diff does not advance the frame"),
+            );
+        }
+        let mut next = screen.clone();
+        if let Err(why) = add_styles(&mut next.styles, diff.styles) {
+            return (self, TermOutcome::Rejected(why));
+        }
+        for changed in diff.changed {
+            if changed.index >= next.rows {
+                return (
+                    self,
+                    TermOutcome::Rejected("changed row outside the screen"),
+                );
+            }
+            if let Err(why) = check_row(&changed.row, next.cols, &next.styles) {
+                return (self, TermOutcome::Rejected(why));
+            }
+            next.lines[usize::from(changed.index)] = changed.row;
+        }
+        if let Err(why) = check_cursor(diff.cursor, next.cols, next.rows) {
+            return (self, TermOutcome::Rejected(why));
+        }
+        next.frame_no = diff.frame_no;
+        next.cursor = diff.cursor;
+        next.modes = diff.modes;
+        if let Some(images) = diff.images {
+            next.images = images;
+        }
+        (Self { screen: Some(next) }, TermOutcome::Applied)
+    }
+}
+
+fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
+    if s.cols == 0 || s.rows == 0 {
+        return Err("empty screen");
+    }
+    if s.lines.len() != usize::from(s.rows) {
+        return Err("line count differs from rows");
+    }
+    let mut styles = BTreeMap::new();
+    add_styles(&mut styles, s.styles)?;
+    for row in &s.lines {
+        check_row(row, s.cols, &styles)?;
+    }
+    check_cursor(s.cursor, s.cols, s.rows)?;
+    Ok(Screen {
+        term_id: s.term_id,
+        frame_no: s.frame_no,
+        cols: s.cols,
+        rows: s.rows,
+        cursor: s.cursor,
+        modes: s.modes,
+        styles,
+        lines: s.lines,
+        images: s.images,
+    })
+}
+
+/// Style IDs are immutable once defined: redefining one differently would
+/// silently restyle cells drawn earlier.
+fn add_styles(
+    table: &mut BTreeMap<StyleId, Style>,
+    entries: Vec<StyleEntry>,
+) -> Result<(), &'static str> {
+    for StyleEntry { id, style } in entries {
+        match table.get(&id) {
+            Some(existing) if *existing != style => return Err("style redefined"),
+            _ => {
+                table.insert(id, style);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_row(row: &Row, cols: u16, styles: &BTreeMap<StyleId, Style>) -> Result<(), &'static str> {
+    if row.columns() != usize::from(cols) {
+        return Err("row width differs from cols");
+    }
+    if row.runs.iter().any(|run| run.count == 0) {
+        return Err("empty run");
+    }
+    if row
+        .runs
+        .iter()
+        .any(|run| !styles.contains_key(&run.cell.style))
+    {
+        return Err("unknown style");
+    }
+    Ok(())
+}
+
+fn check_cursor(cursor: Cursor, cols: u16, rows: u16) -> Result<(), &'static str> {
+    if cursor.col >= cols || cursor.row >= rows {
+        Err("cursor outside the screen")
+    } else {
+        Ok(())
+    }
+}

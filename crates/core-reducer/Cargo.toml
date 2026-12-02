@@ -7,5 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+core-schema = { path = "../core-schema" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
 [lints]
 workspace = true
