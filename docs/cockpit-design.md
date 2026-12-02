@@ -252,4 +252,24 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 
 遗留：
 - GitHub CI 已全绿（run 46950774149：rust Linux / rust windows-2022 / deny / android）。`mlugg/setup-zig` 仍基于 Node 20，GitHub 只给出弃用提示，等上游发布新版本后更新 SHA。
-- `:keymint-probe` 在 P1 删除。
+- `:keymint-probe` 已在 P1 删除。
+
+### 2026-12-03 · P1（完成）
+
+偏离与补充：
+- **证书分两种格式**：§P1 只列了 `DeviceCert`。实际定为 `AdminCert`（magic `CKA1`，188 字节，带 node_key（传输层密钥）与 signing_key（TEE 中的 Ed25519）两把公钥，由 Root 签）和 `DeviceCert`（`CKD1`，173 字节，role 为 Host/Client，由 Admin 的 signing_key 签）。两者都不过期，只由 CRL 撤销。cert ID 全零保留给 Root；label 最长 32 字节，零填充且填充必须规范。
+- **CRL 改为只增并集**：原写法 `Crl{version, entries, sigs}`、“取最高版本”需要全局单调版本号，多个 Admin 并发撤销时会互相覆盖。现为 `CKR1` + 条目表，每条 `(cert_id, issuer, revoked_at, sig)` 由签发者单独签名（签名内容 `CKRE‖cert_id‖issuer‖revoked_at`），按 `(cert_id, issuer)` 严格排序，合并即取并集，没有版本号。签名由调用方验证（L0 不做密码学）。
+- **Hello 中证书保持不透明**：外层帧只把证书当作长度前缀的字节串（单张 ≤ 1024）。schema_hash 一致后才用 `Hello::chain()` 解析，因此即使对端换了证书格式，版本校验仍然可用（测试 `hello_from_another_schema_still_decodes`）。`decode_partial` 区分“还不够”和“已无效”，用于流式读取。
+- **Root 备份**：`CKB1`，133 字节，Argon2id 参数固定为 m=256 MiB、t=3、p=1，解码时只接受这一组参数；XChaCha20-Poly1305 的 AAD 覆盖密文之前的所有字节。
+- **黄金向量由测试生成**：`contracts/` 下的文件由 `core-schema/tests/contracts.rs` 用真实密码学从固定输入（`SHA256("cockpit/test-vector/"‖label)`）重建并逐字节比对。`cargo xtask gen-contracts`（即 `COCKPIT_BLESS=1`）是改写它们的唯一途径。已实测：把字段 `as_of_seq` 改名后，schema_hash 与 hello.bin 的金样本测试同时失败。
+- **SCHEMA_HASH 细节**：根类型为 `LiveFrame` 与 `TermFrame`。持久事件通过 `LiveBody::Event` 被覆盖，存储格式因此与线格式同源。深度上限 32 用 const panic 实现（compile_fail doctest：33 层失败、32 层通过）；自引用类型在 rustc 求 const 时即报循环错误 E0391（compile_fail doctest）。
+- **fence epoch 是状态字段**：用 `StateField::FenceEpoch` 表示，按字段 LWW，归约器据此判定请求是否过期，不再单独设事件。
+- **`LiveDelta` 带 `kind`**（Thinking/Text/Code{language}）：块尚不存在且 offset = 0 时，凭它可以新建块；已存在的块 kind 不符时要求快照。
+- **PromptQueued 的消耗是视图层规则**：`TurnEnded(t)` 之后，`turn_target ≤ t` 的提示不再出现在队列中，但其条目保留为墓碑，不从状态里删除。若删除，同一提示的旧版本迟到时会重新出现。proptest 在初版实现里抓到了这个问题，已写成回归。
+- **终端字段名**：`cols`/`rows`/`lines`，与文档中 `rows: Vec<Row>` 的同名冲突。`TermDiff` 另带 cursor、modes、新增样式与可选 images。样式 ID 一经定义不可改；diff 严格校验（行宽、未知或重定义的样式、光标越界、帧号必须前进），不合法即 `Rejected`，与“基帧不符 → `NeedSnapshot`”区分开。
+- **core-ports**：异步方法统一写 `impl Future + Send`（静态分发，无 async-trait）。`Transport` 用 `open(Channel)`/`accept()` 加 `Channel::{Control, Live, Terminal(id), Sync, Blob}`，取代文档中的 `control()/live()/...` 多个方法，优先级在 `Channel` 上注明。另新增 `Duplex`（帧化的双向流）、`SessionMeta`、`WorkerListener`。L1 依赖为 core-schema + thiserror（`PortError`），没有用到 futures。
+- **testkit**：只依赖 `futures`，与运行时无关；时间只经 `ManualClock::advance` 推进，随机数用固定种子的 `SeqRng`，`SoftSigner` 用软件 Ed25519 代替 Keystore。`MemEventStore` 与将来的 SQLite 实现遵守同一契约：整批原子写入，`updated_seq` 必须前进，`created_seq` 不可变。`FakeVtEngine` 是只支持纯文本的屏幕，保留 64 帧历史，用于 diff 测试。假 ACP Agent 留到 P5。
+- proptest 覆盖 §2 的全部不变量：任意重复、乱序、截断重放后状态收敛；展示顺序只看 `created_seq`；Turn 与队列的偏序格；审批的吸收与过期；实时文本无重影且收敛（含多字节字符）；diff 只作用于自己的基帧。
+
+遗留：
+- 无。
