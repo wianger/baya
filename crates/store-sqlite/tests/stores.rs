@@ -1,0 +1,156 @@
+//! The SQLite and file stores against the shared port contracts, plus
+//! creation, versioning and access rules.
+
+use core_ports::{EventStore, IndexStore, PortError, SessionMeta};
+use core_schema::event::{Event, Persisted, StateField};
+use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
+use futures::executor::block_on;
+use rusqlite::Connection;
+use store_sqlite::{
+    Access, FileBlobStore, INDEX_DB_VERSION, OpenError, SqliteEventStore, SqliteIndexStore,
+    StoreRoot,
+};
+use testkit::contract;
+
+const ID: SessionId = SessionId([0x5e; 16]);
+
+fn root() -> (tempfile::TempDir, StoreRoot) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path().join("data"));
+    (dir, root)
+}
+
+fn mode(seq: u64) -> Persisted {
+    Persisted {
+        created_seq: Seq(1),
+        updated_seq: Seq(seq),
+        event: Event::StateUpdate(StateField::Mode(format!("mode {seq}"))),
+    }
+}
+
+fn meta(next: u64) -> SessionMeta {
+    SessionMeta {
+        fence_epoch: FenceEpoch(1),
+        next_seq: Seq(next),
+        turn: TurnId(0),
+        updated_at: UnixMillis(next),
+    }
+}
+
+#[test]
+fn sqlite_stores_meet_the_contracts() {
+    let (_dir, root) = root();
+    block_on(async {
+        let events = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
+        contract::event_store(&events).await;
+        contract::index_store(&SqliteIndexStore::open(&root).unwrap()).await;
+        contract::blob_store(&FileBlobStore::new(root.blobs_dir())).await;
+    });
+}
+
+#[test]
+fn logs_persist_and_readers_cannot_write() {
+    let (_dir, root) = root();
+    block_on(async {
+        let writer = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
+        writer.write(vec![mode(1)], meta(2)).await.unwrap();
+        let reader = SqliteEventStore::open(&root, ID, Access::Reader).unwrap();
+        assert_eq!(reader.origin(), &contract::origin(ID));
+        assert_eq!(reader.read_since(Seq(0), 10).await.unwrap(), vec![mode(1)]);
+        assert!(matches!(
+            reader.write(vec![mode(2)], meta(3)).await,
+            Err(PortError::Refused(_))
+        ));
+        // The writer's later commits are visible to an open reader.
+        writer.write(vec![mode(2)], meta(3)).await.unwrap();
+        assert_eq!(reader.max_updated_seq().await.unwrap(), Some(Seq(2)));
+        drop((writer, reader));
+
+        let reopened = SqliteEventStore::open(&root, ID, Access::Writer).unwrap();
+        assert_eq!(reopened.meta().await.unwrap(), Some(meta(3)));
+        assert_eq!(
+            reopened.read_since(Seq(0), 10).await.unwrap(),
+            vec![mode(2)]
+        );
+    });
+}
+
+#[test]
+fn creation_is_exclusive_and_opening_needs_the_file() {
+    let (_dir, root) = root();
+    assert!(matches!(
+        SqliteEventStore::open(&root, ID, Access::Reader),
+        Err(OpenError::Missing(_))
+    ));
+    let _first = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
+    assert!(matches!(
+        SqliteEventStore::create(&root, &contract::origin(ID)),
+        Err(OpenError::Exists(_))
+    ));
+}
+
+#[test]
+fn logs_from_another_build_are_refused() {
+    let (_dir, root) = root();
+    drop(SqliteEventStore::create(&root, &contract::origin(ID)).unwrap());
+    let path = root.session_path(ID);
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+        .unwrap();
+    drop(conn);
+    let err = SqliteEventStore::open(&root, ID, Access::Writer).unwrap_err();
+    assert!(matches!(err, OpenError::VersionMismatch { .. }), "{err}");
+    assert!(err.to_string().contains("cockpit reset-store"), "{err}");
+
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE info SET schema_hash = ?1",
+        [&core_schema::SCHEMA_HASH[..]],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    assert!(matches!(
+        SqliteEventStore::open(&root, ID, Access::Reader),
+        Err(OpenError::VersionMismatch { .. })
+    ));
+}
+
+#[test]
+fn a_log_under_the_wrong_name_is_corrupt() {
+    let (_dir, root) = root();
+    drop(SqliteEventStore::create(&root, &contract::origin(ID)).unwrap());
+    let other = SessionId([1; 16]);
+    std::fs::rename(root.session_path(ID), root.session_path(other)).unwrap();
+    assert!(matches!(
+        SqliteEventStore::open(&root, other, Access::Reader),
+        Err(OpenError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn an_index_from_another_build_is_recreated_empty() {
+    let (_dir, root) = root();
+    block_on(async {
+        let index = SqliteIndexStore::open(&root).unwrap();
+        index
+            .upsert_session(core_ports::SessionEntry {
+                id: ID,
+                title: "t".to_owned(),
+                agent: "a".to_owned(),
+                worktree: "w".to_owned(),
+                max_updated_seq: Seq(1),
+                updated_at: UnixMillis(1),
+            })
+            .await
+            .unwrap();
+        drop(index);
+        let conn = Connection::open(root.index_path()).unwrap();
+        conn.pragma_update(None, "user_version", INDEX_DB_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        let index = SqliteIndexStore::open(&root).unwrap();
+        assert_eq!(index.sessions().await.unwrap(), Vec::new());
+    });
+}

@@ -1,0 +1,479 @@
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use core_ports::{EventStore, PortError, PortResult, SessionMeta, SessionOrigin};
+use core_schema::codec;
+use core_schema::event::{Event, Persisted};
+use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
+
+use crate::db::{Db, configure, from_sql, sql, to_sql};
+use crate::layout::{OpenError, StoreRoot, hex};
+
+/// Layout version of a session file. Event bodies are postcard, so a file
+/// is also tied to `SCHEMA_HASH`, which it records.
+pub const SESSION_DB_VERSION: i32 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE info (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    schema_hash BLOB NOT NULL,
+    session BLOB NOT NULL,
+    agent TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    fence_epoch INTEGER NOT NULL,
+    next_seq INTEGER NOT NULL,
+    turn INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE events (
+    key BLOB PRIMARY KEY,
+    kind TEXT NOT NULL,
+    created_seq INTEGER NOT NULL,
+    updated_seq INTEGER NOT NULL UNIQUE,
+    body BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+";
+
+/// How a session file is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The session's acp-worker.
+    Writer,
+    /// Anyone else. Opened read-write with `query_only`, never `mode=ro`,
+    /// which cannot share the writer's WAL index.
+    Reader,
+}
+
+/// One session's log in `sessions/<id>.db`.
+#[derive(Debug)]
+pub struct SqliteEventStore {
+    db: Db,
+    origin: SessionOrigin,
+    access: Access,
+}
+
+fn sqlite_err(path: &Path) -> impl Fn(rusqlite::Error) -> OpenError + '_ {
+    move |source| OpenError::Sqlite {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn flags() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+}
+
+impl SqliteEventStore {
+    /// Creates the log of a new session; fails if it already exists.
+    ///
+    /// # Errors
+    /// The file exists or cannot be created.
+    pub fn create(root: &StoreRoot, origin: &SessionOrigin) -> Result<Self, OpenError> {
+        static DRAFTS: AtomicU64 = AtomicU64::new(0);
+        let path = root.session_path(origin.session);
+        let io_err = |source| OpenError::Io {
+            path: path.clone(),
+            source,
+        };
+        fs::create_dir_all(root.sessions_dir()).map_err(io_err)?;
+        if path.exists() {
+            return Err(OpenError::Exists(path));
+        }
+        // Build the log under a private name and publish it complete: a
+        // reader listing the directory never sees a half-made file, which
+        // would look like a log from another build.
+        let draft = path.with_extension(format!(
+            "db.draft-{}-{}",
+            std::process::id(),
+            DRAFTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let remove_draft = || {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = fs::remove_file(format!("{}{suffix}", draft.display()));
+            }
+        };
+        remove_draft();
+        let built = Self::initialize(&draft, origin).map(|conn| {
+            // Closing the only connection checkpoints and deletes the WAL,
+            // so the draft is one self-contained file.
+            drop(conn);
+        });
+        if let Err(e) = built {
+            remove_draft();
+            return Err(e);
+        }
+        // A hard link publishes atomically and, unlike rename, never
+        // replaces a log another process created meanwhile.
+        let published = fs::hard_link(&draft, &path);
+        remove_draft();
+        match published {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(OpenError::Exists(path));
+            }
+            Err(e) => return Err(io_err(e)),
+        }
+        Self::open(root, origin.session, Access::Writer)
+    }
+
+    fn initialize(path: &Path, origin: &SessionOrigin) -> Result<Connection, OpenError> {
+        let err = sqlite_err(path);
+        let mut conn = Connection::open_with_flags(path, flags() | OpenFlags::SQLITE_OPEN_CREATE)
+            .map_err(&err)?;
+        let mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(&err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(OpenError::Corrupt {
+                path: path.to_owned(),
+                reason: format!("journal_mode is {mode}, WAL required"),
+            });
+        }
+        configure(&conn, false).map_err(&err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(&err)?;
+        tx.execute_batch(SCHEMA).map_err(&err)?;
+        tx.execute(
+            "INSERT INTO info (id, schema_hash, session, agent, worktree, created_at)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5)",
+            params![
+                &core_schema::SCHEMA_HASH[..],
+                &origin.session.0[..],
+                origin.agent,
+                origin.worktree,
+                to_sql(origin.created_at.0, "created_at").map_err(|e| OpenError::Corrupt {
+                    path: path.to_owned(),
+                    reason: e.to_string(),
+                })?,
+            ],
+        )
+        .map_err(&err)?;
+        tx.pragma_update(None, "user_version", SESSION_DB_VERSION)
+            .map_err(&err)?;
+        tx.commit().map_err(&err)?;
+        Ok(conn)
+    }
+
+    /// Opens an existing log. A file from another build is refused.
+    ///
+    /// # Errors
+    /// The file is missing, from another build, or not a session log.
+    pub fn open(root: &StoreRoot, id: SessionId, access: Access) -> Result<Self, OpenError> {
+        let path = root.session_path(id);
+        if !path.exists() {
+            return Err(OpenError::Missing(path));
+        }
+        let err = sqlite_err(&path);
+        let conn = Connection::open_with_flags(&path, flags()).map_err(&err)?;
+        configure(&conn, access == Access::Reader).map_err(&err)?;
+        let corrupt = |reason: String| OpenError::Corrupt {
+            path: path.clone(),
+            reason,
+        };
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(&err)?;
+        if version != SESSION_DB_VERSION {
+            return Err(OpenError::VersionMismatch {
+                path: path.clone(),
+                found: format!("layout {version}"),
+                expected: format!("layout {SESSION_DB_VERSION}"),
+            });
+        }
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .map_err(&err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(corrupt(format!("journal_mode is {mode}, WAL required")));
+        }
+        let (schema_hash, session, agent, worktree, created_at): (
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            String,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT schema_hash, session, agent, worktree, created_at FROM info WHERE id = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(&err)?;
+        if schema_hash != core_schema::SCHEMA_HASH {
+            return Err(OpenError::VersionMismatch {
+                path: path.clone(),
+                found: format!("schema {}", hex(&schema_hash)),
+                expected: format!("schema {}", core_schema::schema_hash_hex()),
+            });
+        }
+        if session != id.0 {
+            return Err(corrupt(format!("holds session {}", hex(&session))));
+        }
+        let origin = SessionOrigin {
+            session: id,
+            agent,
+            worktree,
+            created_at: UnixMillis(
+                from_sql(created_at, "created_at").map_err(|e| corrupt(e.to_string()))?,
+            ),
+        };
+        Self::start(conn, origin, access, &path)
+    }
+
+    fn start(
+        conn: Connection,
+        origin: SessionOrigin,
+        access: Access,
+        path: &Path,
+    ) -> Result<Self, OpenError> {
+        let db = Db::spawn(&hex(&origin.session.0[..4]), conn).map_err(|source| OpenError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Ok(Self { db, origin, access })
+    }
+
+    #[must_use]
+    pub fn access(&self) -> Access {
+        self.access
+    }
+}
+
+fn kind(event: &Event) -> &'static str {
+    match event {
+        Event::MessageUpsert(_) => "MessageUpsert",
+        Event::ToolCallUpsert(_) => "ToolCallUpsert",
+        Event::PlanUpsert(_) => "PlanUpsert",
+        Event::StateUpdate(_) => "StateUpdate",
+        Event::TurnStarted { .. } => "TurnStarted",
+        Event::TurnEnded { .. } => "TurnEnded",
+        Event::PromptQueued(_) => "PromptQueued",
+        Event::ApprovalRequested(_) => "ApprovalRequested",
+        Event::ApprovalResolved(_) => "ApprovalResolved",
+        Event::SubagentUpdate(_) => "SubagentUpdate",
+        Event::BlobRef(_) => "BlobRef",
+    }
+}
+
+fn read_meta(conn: &Connection) -> PortResult<Option<SessionMeta>> {
+    let row: Option<(i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT fence_epoch, next_seq, turn, updated_at FROM meta WHERE id = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((fence, next, turn, updated)) = row else {
+        return Ok(None);
+    };
+    let small = |v: i64, what: &str| {
+        u32::try_from(v).map_err(|_| PortError::Corrupt(format!("{what} out of range: {v}")))
+    };
+    Ok(Some(SessionMeta {
+        fence_epoch: FenceEpoch(small(fence, "fence_epoch")?),
+        next_seq: Seq(from_sql(next, "next_seq")?),
+        turn: TurnId(small(turn, "turn")?),
+        updated_at: UnixMillis(from_sql(updated, "updated_at")?),
+    }))
+}
+
+fn refused(reason: String) -> PortError {
+    PortError::Refused(reason)
+}
+
+fn write(conn: &mut Connection, events: &[Persisted], meta: SessionMeta) -> PortResult<()> {
+    // IMMEDIATE takes the write lock up front: a deferred transaction that
+    // upgrades later can fail with SQLITE_BUSY without waiting.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if let Some(previous) = read_meta(&tx)?
+        && (meta.fence_epoch < previous.fence_epoch
+            || meta.next_seq < previous.next_seq
+            || meta.turn < previous.turn
+            || meta.updated_at < previous.updated_at)
+    {
+        return Err(refused(format!(
+            "meta goes backwards: {previous:?} -> {meta:?}"
+        )));
+    }
+    {
+        let mut existing = tx
+            .prepare_cached("SELECT created_seq, updated_seq FROM events WHERE key = ?1")
+            .map_err(sql)?;
+        let mut taken = tx
+            .prepare_cached("SELECT key FROM events WHERE updated_seq = ?1")
+            .map_err(sql)?;
+        let mut upsert = tx
+            .prepare_cached(
+                "INSERT INTO events (key, kind, created_seq, updated_seq, body) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (key) DO UPDATE SET kind = excluded.kind, updated_seq = excluded.updated_seq,
+                 body = excluded.body",
+            )
+            .map_err(sql)?;
+        for p in events {
+            let key = p.event.key();
+            let key_bytes = codec::encode(&key);
+            let created = to_sql(p.created_seq.0, "created_seq")?;
+            let updated = to_sql(p.updated_seq.0, "updated_seq")?;
+            if p.created_seq.0 == 0 || p.created_seq > p.updated_seq {
+                return Err(refused(format!(
+                    "{key:?}: needs 0 < created_seq <= updated_seq, got {} and {}",
+                    p.created_seq.0, p.updated_seq.0
+                )));
+            }
+            if p.updated_seq >= meta.next_seq {
+                return Err(refused(format!(
+                    "{key:?}: updated_seq {} is not below next_seq {}",
+                    p.updated_seq.0, meta.next_seq.0
+                )));
+            }
+            let stored: Option<(i64, i64)> = existing
+                .query_row([&key_bytes], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(sql)?;
+            if let Some((stored_created, stored_updated)) = stored {
+                if updated <= stored_updated {
+                    return Err(refused(format!("{key:?}: updated_seq does not advance")));
+                }
+                if created != stored_created {
+                    return Err(refused(format!("{key:?}: created_seq changed")));
+                }
+            }
+            let holder: Option<Vec<u8>> = taken
+                .query_row([updated], |r| r.get(0))
+                .optional()
+                .map_err(sql)?;
+            if holder.is_some() {
+                return Err(refused(format!(
+                    "{key:?}: updated_seq {} is already used",
+                    p.updated_seq.0
+                )));
+            }
+            upsert
+                .execute(params![
+                    key_bytes,
+                    kind(&p.event),
+                    created,
+                    updated,
+                    codec::encode(&p.event)
+                ])
+                .map_err(sql)?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO meta (id, fence_epoch, next_seq, turn, updated_at) VALUES (0, ?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET fence_epoch = excluded.fence_epoch, next_seq = excluded.next_seq,
+         turn = excluded.turn, updated_at = excluded.updated_at",
+        params![
+            meta.fence_epoch.0,
+            to_sql(meta.next_seq.0, "next_seq")?,
+            meta.turn.0,
+            to_sql(meta.updated_at.0, "updated_at")?,
+        ],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)
+}
+
+fn read_since(conn: &Connection, after: Seq, limit: u32) -> PortResult<Vec<Persisted>> {
+    // Sequence numbers above i64::MAX are never stored.
+    let Ok(after) = i64::try_from(after.0) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT created_seq, updated_seq, body FROM events WHERE updated_seq > ?1
+             ORDER BY updated_seq LIMIT ?2",
+        )
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map(params![after, i64::from(limit)], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .map_err(sql)?;
+    rows.map(|row| {
+        let (created, updated, body) = row.map_err(sql)?;
+        Ok(Persisted {
+            created_seq: Seq(from_sql(created, "created_seq")?),
+            updated_seq: Seq(from_sql(updated, "updated_seq")?),
+            event: codec::decode(&body)
+                .map_err(|e| PortError::Corrupt(format!("event body: {e}")))?,
+        })
+    })
+    .collect()
+}
+
+impl EventStore for SqliteEventStore {
+    fn origin(&self) -> &SessionOrigin {
+        &self.origin
+    }
+
+    fn write(
+        &self,
+        events: Vec<Persisted>,
+        meta: SessionMeta,
+    ) -> impl Future<Output = PortResult<()>> + Send {
+        let writable = self.access == Access::Writer;
+        let call = self.db.call(move |conn| write(conn, &events, meta));
+        async move {
+            if !writable {
+                return Err(PortError::Refused("opened as a reader".to_owned()));
+            }
+            call.await
+        }
+    }
+
+    fn read_since(
+        &self,
+        after: Seq,
+        limit: u32,
+    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send {
+        self.db.call(move |conn| read_since(conn, after, limit))
+    }
+
+    fn meta(&self) -> impl Future<Output = PortResult<Option<SessionMeta>>> + Send {
+        self.db.call(|conn| read_meta(conn))
+    }
+
+    fn max_updated_seq(&self) -> impl Future<Output = PortResult<Option<Seq>>> + Send {
+        self.db.call(|conn| {
+            let max: Option<i64> = conn
+                .query_row("SELECT max(updated_seq) FROM events", [], |r| r.get(0))
+                .map_err(sql)?;
+            max.map(|v| from_sql(v, "updated_seq").map(Seq)).transpose()
+        })
+    }
+}
+
+/// Every event of a log, in `updated_seq` order, read in pages.
+///
+/// # Errors
+/// As [`EventStore::read_since`].
+pub async fn read_all<S: EventStore>(store: &S) -> PortResult<Vec<Persisted>> {
+    const PAGE: u32 = 1024;
+    let mut out: Vec<Persisted> = Vec::new();
+    loop {
+        let after = out.last().map_or(Seq(0), |p| p.updated_seq);
+        let page = store.read_since(after, PAGE).await?;
+        let done = page.len() < PAGE as usize;
+        out.extend(page);
+        if done {
+            return Ok(out);
+        }
+    }
+}

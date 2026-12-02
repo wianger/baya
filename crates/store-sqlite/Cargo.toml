@@ -1,11 +1,25 @@
 [package]
 name = "store-sqlite"
-description = "SQLite event, index and blob stores."
+description = "SQLite event and index stores, file blob store, write batching, reconcile and GC."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+
+[dependencies]
+blake3 = { workspace = true }
+core-ports = { path = "../core-ports" }
+core-reducer = { path = "../core-reducer" }
+core-schema = { path = "../core-schema" }
+futures = { workspace = true }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+testkit = { path = "../testkit" }
 
 [lints]
 workspace = true
