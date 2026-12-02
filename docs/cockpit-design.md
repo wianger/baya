@@ -108,7 +108,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - Relay：私有 `iroh-relay`（部署文档 + systemd unit）+ n0 公共 relay 兜底；`PathInfo` 上报 UI。
 - **Trust Ring**：
   - Root seed：首次初始化时在手机上软件生成，立即 Argon2id(m=256 MiB, t=3, p=1) + XChaCha20-Poly1305 导出离线备份（文件 + 分片二维码），用 Root 签发本机 `AdminCert` 后内存 `zeroize`，**不在任何设备常驻**。之后签发新 Admin 或吊销 Admin 需导入离线备份（流程结束即清零）。
-  - `AdminCert`：签名私钥在 Android Keystore 硬件内生成，经 `HardwareSigner` 回调给 Rust 请求签名，私钥永不进 JVM 或 Rust 内存。算法在 **P0 第一天**用目标真机 10 行测试确定：KeyMint 支持 `KEY_ALGORITHM_ED25519`（API 33+）则用 Ed25519，否则（部分 OEM/SoC 的 KeyMint HAL 只实现 P-256）定为 ECDSA P-256——只用于签证书/CRL，不影响 iroh 的 Ed25519 节点身份。结果在 P1 冻结证书格式前确定，证书格式只支持选定的那一种。StrongBox 可用且算法为 P-256 时启用 StrongBox。Admin 可签发 Host/Client `DeviceCert`，可吊销自己签发的设备；只有 Root 能吊销 Admin。
+  - `AdminCert`：签名私钥在 Android Keystore 硬件内生成，经 `HardwareSigner` 回调给 Rust 请求签名，私钥永不进 JVM 或 Rust 内存。算法在 **P0 第一天**用目标真机 10 行测试确定：KeyMint 支持 `KEY_ALGORITHM_ED25519`（API 33+）则用 Ed25519，否则（部分 OEM/SoC 的 KeyMint HAL 只实现 P-256）定为 ECDSA P-256——只用于签证书/CRL，不影响 iroh 的 Ed25519 节点身份。**已定（2026-12-03，Pixel 10a 实测）：Ed25519，TEE 级（KeyMint 500）**。证书格式只支持 Ed25519；没有硬件 Ed25519 的设备不能做 Admin。StrongBox 只在算法为 P-256 时启用，因此不启用。Admin 可签发 Host/Client `DeviceCert`，可吊销自己签发的设备；只有 Root 能吊销 Admin。
   - 设备传输密钥（iroh 节点密钥，Ed25519）在 Rust 内生成，用 Keystore AES-GCM 包裹落盘；它由 `DeviceCert.device_key` 绑定，丢失手机 → 用 Root 吊销该 AdminCert 与设备证书。
   - 证书标识：`CertId` = 128-bit 随机数（不用递增 serial），多 Admin 并存零碰撞。
   - **验链**（Hello 收到后严格按序）：`AdminCert` 由已知 Root 公钥签名且其 `CertId` 未吊销 → `DeviceCert`（若有）由该 AdminCert 签名且未吊销、`role` 与连接用途一致 → `conn.remote_id() == 叶证书.device_key`；任一步失败即关闭。链长只能是 1（Admin 自身）或 2。
@@ -242,6 +242,12 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - **CI**：旧 `ci.yml` 整体替换为 rust（Linux + Windows：fmt/clippy/test/check-layers，按 `.zig-version` 装 Zig）、deny、android（按 `.ndk-version` 装 NDK → `cargo xtask android-build` → `assembleDebug ktlintCheck test`）。仅由 tag 或手动触发的旧发布 workflow 保留到 P10。
 - **临时模块 `:keymint-probe`**：在 AndroidKeyStore 中分别以 TEE 和 StrongBox 生成 Ed25519 与 P-256 密钥，执行签名和验签，并报告 KeyInfo 安全级别，最后给出 VERDICT。结论记入本文档后，在 P1 删除该模块。
 
+- **KeyMint 真机结果（2026-12-03）**：Pixel 10a（Tensor G4，Android 17 / SDK 37，`hardware_keystore` = 500，`strongbox_keystore` = 300）。
+  - `ed25519-tee`：密钥级别 TRUSTED_ENVIRONMENT，设备上验签通过；签名另用 Python `cryptography` 离线复验通过。
+  - `ed25519-strongbox`：不支持（`Unsupported StrongBox EC: ed25519`）。
+  - `p256-tee`：TRUSTED_ENVIRONMENT；`p256-strongbox`：STRONGBOX。
+  - 按 §4 规则定为 **Ed25519（TEE）**。代价是放弃 StrongBox（它只支持 P-256），这正是设计规则本身的取舍，不再讨论。
+- 探针最初有两个误判，均已修复：Ed25519 私钥的算法名是 OID `1.3.101.112`，导致 KeyInfo 查询失败、被错判为 P-256；两种密钥都只在软件层时也会报 P-256，现在报 `NO_HARDWARE_KEYSTORE`。
+
 遗留：
-- KeyMint 真机测试尚未运行（无设备连接），证书算法未定，P1 冻结证书格式前必须拿到结果。
 - 新 CI 只在本地等价执行过，尚未在 GitHub 上跑（未 push）。
