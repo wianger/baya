@@ -138,6 +138,13 @@ export class MtuProbe {
       this.consecutiveLosses = 0;
     }
   }
+
+  /** Resets discovered MTU back to the RFC 9000 safe floor after path migration. */
+  reset(): void {
+    this.index = 0;
+    this.probingIndex = null;
+    this.consecutiveLosses = 0;
+  }
 }
 
 /**

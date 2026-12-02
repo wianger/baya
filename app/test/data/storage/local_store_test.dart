@@ -116,4 +116,80 @@ void main() {
       },
     );
   });
+
+  group('SqliteKeyValueStore', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('baya-sqlite-kv-');
+    });
+
+    tearDown(() async {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('persists preferences and sessions in isolated SQLite namespaces across reopen', () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final prefsStore1 = SqliteKeyValueStore(
+        'preferences',
+        directoryProvider: () async => tempDir,
+      );
+      final sessionsStore1 = SqliteKeyValueStore(
+        'sessions',
+        directoryProvider: () async => tempDir,
+      );
+
+      final prefs = Preferences.withStore(prefsStore1);
+      await prefs.load();
+      await prefs.setThemeMode(ThemeMode.dark);
+      await prefs.setConnectionMode('direct');
+      await prefs.setRelayUrl('relay.example.com:7482');
+
+      final storage = PairingStorage(null, sessionsStore1);
+      await storage.saveSessions('epk-1', [
+        const SessionSummary(
+          sessionId: 's1',
+          cwd: '/home/me/app',
+          title: 'SQLite Session',
+          agent: 'claude',
+          agentName: 'Claude',
+        ),
+      ]);
+      await sessionsStore1.write('extra:one', '1');
+      await sessionsStore1.write('extra:two', '2');
+      await sessionsStore1.deleteByPrefix('extra:');
+
+      prefsStore1.close();
+      sessionsStore1.close();
+
+      // Reopen fresh stores against the same baya_cache.db file.
+      final prefsStore2 = SqliteKeyValueStore(
+        'preferences',
+        directoryProvider: () async => tempDir,
+      );
+      final sessionsStore2 = SqliteKeyValueStore(
+        'sessions',
+        directoryProvider: () async => tempDir,
+      );
+      addTearDown(() {
+        prefsStore2.close();
+        sessionsStore2.close();
+      });
+
+      final reloadedPrefs = Preferences.withStore(prefsStore2);
+      await reloadedPrefs.load();
+      expect(reloadedPrefs.themeMode, ThemeMode.dark);
+      expect(reloadedPrefs.connectionMode, 'direct');
+      expect(reloadedPrefs.relayUrl, 'relay.example.com:7482');
+
+      final reloadedStorage = PairingStorage(null, sessionsStore2);
+      final loaded = await reloadedStorage.loadSessions('epk-1');
+      expect(loaded.map((s) => s.title), ['SQLite Session']);
+      expect(await sessionsStore2.read('extra:one'), isNull);
+      // Namespace isolation: preferences keys do not leak into sessions.
+      expect(await sessionsStore2.read('theme_mode'), isNull);
+    });
+  });
 }

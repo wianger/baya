@@ -14,7 +14,7 @@ export const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_RECV_BUFFERED_CHUNKS_PER_STREAM = 512;
 export const MAX_RECV_BUFFERED_BYTES_TOTAL = 4 * 1024 * 1024;
 export const SEND_WINDOW = 4 * 1024 * 1024;
-export const SEND_PIECE = 64 * 1024;
+export const SEND_PIECE = 16 * 1024;
 export const IDLE_TIMEOUT_MS = 65_000;
 export const MAX_SESSIONS = 64;
 

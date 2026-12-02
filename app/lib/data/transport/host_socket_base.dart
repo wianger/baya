@@ -63,6 +63,11 @@ abstract class HostSocket {
   /// The endpoint URL currently carrying this connection, if known.
   String? get activeEndpoint => null;
 
+  /// Attempts in-place transport path migration (e.g. QUIC UDP rebind across
+  /// Wi-Fi <-> 5G while preserving `connId`, cipher keys, and active streams).
+  /// Returns `true` if the existing connection migrated seamlessly.
+  Future<bool> migratePath() async => false;
+
   Future<void> close();
 }
 

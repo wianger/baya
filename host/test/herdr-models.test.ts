@@ -96,7 +96,7 @@ describe("a photo for a pane agent", () => {
     const { dirname, join } = await import("node:path");
     const { readFileSync, statSync } = await import("node:fs");
     const file = imageFile(Buffer.from("png!").toString("base64"), "image/../../escape");
-    expect(dirname(file)).toBe(join(BAYA_HOME, "tmp", "images"));
+    expect(dirname(file)).toBe(join(BAYA_HOME, "media"));
     expect(file.endsWith(".png")).toBe(true);
     expect(readFileSync(file, "utf8")).toBe("png!");
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);

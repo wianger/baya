@@ -316,11 +316,20 @@ void main() {
       expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
       expect(find.byKey(const ValueKey('terminal-tab-t3')), findsNothing);
 
-      // Tap tab 2 to switch directly.
+      // Tap tab 2 to switch directly in-place without dropping the tab bar
+      // or tearing down the route, and verify t2 paints its own content.
       await tester.tap(find.byKey(const ValueKey('terminal-tab-t2')));
       await tester.pumpAndSettle();
       expect(link.attaches.last['terminal'], 't2');
       expect(link.attaches.last['observe'], isNot(true));
+      expect(find.byKey(const ValueKey('terminal-tab-t1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('terminal-tab-t2')), findsOneWidget);
+      link.paint('hello from t2\r\n');
+      await tester.pumpAndSettle();
+      final screen = tester
+          .widget<GhosttyView>(find.byKey(const Key('terminal-screen')))
+          .controller;
+      expect(screen.text, contains('hello from t2'));
 
       // Tap inline X on tab 1 to close t1.
       await tester.tap(find.byKey(const ValueKey('terminal-tab-close-t1')));

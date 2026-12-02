@@ -1,10 +1,20 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import type { RemoteInfo, Socket } from "node:dgram";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { SessionHub } from "../src/acp/hub.ts";
 import { buildQRUri } from "../src/pairing/qr.ts";
 import { CongestionWindow, MtuProbe } from "../src/transport/congestion.ts";
+import {
+  buildHeader,
+  openPacket,
+  PKT_PING,
+  PKT_PONG,
+  sealPacket,
+} from "../src/transport/quic_packet.ts";
+import { QuicPeerSession } from "../src/transport/quic_peer_session.ts";
 import {
   buildZeroRttResp,
   deriveZeroRttKeys,
@@ -119,6 +129,62 @@ describe("BayaQUIC BBR congestion + PLPMTUD + 0-RTT + relay signaling", () => {
       expect(readRelayUrl(dir)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("actively probes PLPMTUD ladder via padded PKT_PING / PKT_PONG and upgrades currentMtu", () => {
+    const sendKey = randomBytes(32);
+    const recvKey = randomBytes(32);
+    const sent: Buffer[] = [];
+    const fakeSocket = {
+      send: (buf: Buffer) => {
+        sent.push(Buffer.from(buf));
+      },
+    } as unknown as Socket;
+    const fakeHub = {
+      connect: () => {},
+      disconnect: () => {},
+      isPaired: () => true,
+      seen: () => {},
+      subscribe: () => () => {},
+    } as unknown as SessionHub;
+    const rinfo: RemoteInfo = { address: "127.0.0.1", family: "IPv4", port: 51000, size: 0 };
+
+    const session = new QuicPeerSession({
+      connId: 0x4242,
+      address: rinfo.address,
+      port: rinfo.port,
+      socket: fakeSocket,
+      sendKey,
+      recvKey,
+      postQuantum: true,
+      phoneKeyBase64: "test-phone-key",
+      hub: fakeHub,
+      onClosed: () => {},
+    });
+    try {
+      expect(session.currentMtu).toBe(1200);
+      expect(session.probeMtuNow()).toBe(true);
+      expect(sent.length).toBe(1);
+      expect(sent[0]!.length).toBe(1350);
+
+      // Simulate peer echoing the padded PKT_PING back as PKT_PONG.
+      const ping1 = openPacket(sendKey, sent[0]!);
+      expect(ping1.header[0]).toBe(PKT_PING);
+      const pong1Hdr = buildHeader(PKT_PONG, 0x4242, 1, 0, 0, 0);
+      session.receiveDatagram(sealPacket(recvKey, pong1Hdr, ping1.plaintext), rinfo);
+      expect(session.currentMtu).toBe(1350);
+
+      // Next probe climbs to 1440 bytes.
+      expect(session.probeMtuNow()).toBe(true);
+      expect(sent[1]!.length).toBe(1440);
+      const ping2 = openPacket(sendKey, sent[1]!);
+      const pong2Hdr = buildHeader(PKT_PONG, 0x4242, 2, 0, 0, 0);
+      session.receiveDatagram(sealPacket(recvKey, pong2Hdr, ping2.plaintext), rinfo);
+      expect(session.currentMtu).toBe(1440);
+      expect(session.probeMtuNow()).toBe(false);
+    } finally {
+      session.destroy();
     }
   });
 });

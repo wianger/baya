@@ -1,6 +1,7 @@
 import 'package:app/acp/acp.dart';
 import 'package:app/data/hosts/host_connection.dart';
 import 'package:app/data/transport/host_socket.dart';
+import 'package:app/data/transport/stun.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -120,4 +121,97 @@ void main() {
     expect(events.single.update, isA<MessageChunk>());
     conn.dispose();
   });
+
+  test('automatically upgrades relayed connection to direct P2P QUIC via STUN punch', () async {
+    final host = FakeHost();
+    host.handlers['_baya/p2p_punch'] = (params) {
+      expect(params['address'], '203.0.113.9');
+      expect(params['port'], 54321);
+      return {'endpoint': 'quic://198.51.100.7:7481'};
+    };
+    String? punchedEndpoint;
+    final conn = HostConnection(
+      host: testPeer(),
+      connect:
+          ({
+            required String endpoint,
+            required String hostKey,
+            required SimpleKeyPair identity,
+          }) async => FakeHostSocket(
+            host,
+            isQuic: true,
+            isRelayed: true,
+            activeEndpoint: 'baya-relay://relay.example.com:7482',
+          ),
+      identity: () => Ed25519().newKeyPair(),
+      p2pUpgradeDelay: const Duration(milliseconds: 10),
+      punchConnect:
+          ({
+            required Future<String?> Function(PublicUdpEndpoint) signalPunch,
+            required String hostKey,
+            required SimpleKeyPair identity,
+          }) async {
+            punchedEndpoint = await signalPunch(
+              const PublicUdpEndpoint(address: '203.0.113.9', port: 54321),
+            );
+            return FakeHostSocket(
+              host,
+              isQuic: true,
+              activeEndpoint: punchedEndpoint,
+            );
+          },
+    );
+    await conn.start();
+    await settle();
+    expect(conn.status, HostStatus.online);
+    expect(conn.isRelayed, isTrue);
+
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    await settle();
+    expect(punchedEndpoint, 'quic://198.51.100.7:7481');
+    expect(conn.status, HostStatus.online);
+    expect(conn.isQuic, isTrue);
+    expect(conn.isRelayed, isFalse);
+    expect(conn.activeEndpoint, 'quic://198.51.100.7:7481');
+    conn.dispose();
+  });
+
+  test(
+    'migrateNetwork uses in-place QUIC migratePath before opening a new socket',
+    () async {
+      final host = FakeHost();
+      var connectCalls = 0;
+      var migratePathCalls = 0;
+      final conn = HostConnection(
+        host: testPeer(),
+        connect:
+            ({
+              required String endpoint,
+              required String hostKey,
+              required SimpleKeyPair identity,
+            }) async {
+              connectCalls++;
+              return FakeHostSocket(
+                host,
+                isQuic: true,
+                activeEndpoint: 'quic://192.168.1.5:7481',
+                onMigratePath: () async {
+                  migratePathCalls++;
+                  return true;
+                },
+              );
+            },
+        identity: () => Ed25519().newKeyPair(),
+      );
+      await conn.start();
+      await settle();
+      expect(connectCalls, 1);
+
+      await conn.migrateNetwork();
+      expect(migratePathCalls, 1);
+      expect(connectCalls, 1); // Zero reconnects: migrated in-place!
+      expect(conn.status, HostStatus.online);
+      conn.dispose();
+    },
+  );
 }

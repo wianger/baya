@@ -112,6 +112,9 @@ class _TerminalPageState extends State<TerminalPage>
   );
 
   bool _attaching = false;
+  int _attachEpoch = 0;
+  Timer? _resizeDebounce;
+  (int, int)? _pendingResize;
   String? _ended;
   String? _error;
   late double _fontSize = widget.fontSize.clamp(_minFont, _maxFont);
@@ -188,6 +191,7 @@ class _TerminalPageState extends State<TerminalPage>
     unawaited(_sizes?.cancel());
     unawaited(_changes?.cancel());
     unawaited(_stream?.close());
+    _resizeDebounce?.cancel();
     _gridHide?.cancel();
     _hold?.cancel();
     _wheel.dispose();
@@ -244,9 +248,8 @@ class _TerminalPageState extends State<TerminalPage>
     try {
       final list = await widget.repository.list();
       if (!mounted) return;
-      final now = list.terminals.where(
-        (t) => t.address == widget.terminal.address,
-      );
+      final currentAddr = _info.address;
+      final now = list.terminals.where((t) => t.address == currentAddr);
       setState(() {
         if (now.isNotEmpty) _info = now.first;
         _siblings = list.terminals.where(_besides).toList()
@@ -260,37 +263,61 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
-  /// Switches to another terminal in this space, preserving current fit mode.
+  void _detachCurrentStream() {
+    _attachEpoch++;
+    _attaching = false;
+    _resizeDebounce?.cancel();
+    _resizeDebounce = null;
+    _pendingResize = null;
+    final old = _stream;
+    final oldBytes = _bytes;
+    final oldResets = _resets;
+    final oldSizes = _sizes;
+    _stream = null;
+    _bytes = null;
+    _resets = null;
+    _sizes = null;
+    unawaited(oldBytes?.cancel());
+    unawaited(oldResets?.cancel());
+    unawaited(oldSizes?.cancel());
+    unawaited(old?.close());
+  }
+
+  /// Switches to another terminal in-place, preserving the sibling tab bar and
+  /// outer `HostTerminal` online notifier while cleanly detaching the previous
+  /// stream before attaching the target terminal.
   void _switchTo(HerdrTerminal terminal) {
-    if (terminal.address == widget.terminal.address) return;
+    if (terminal.address == _info.address) return;
     unawaited(HapticFeedback.selectionClick());
-    unawaited(
-      Navigator.of(context).pushReplacement(
-        PageRouteBuilder<void>(
-          transitionDuration: BayaMotion.fast,
-          pageBuilder: (_, _, _) => TerminalPage(
-            repository: widget.repository,
-            terminal: terminal,
-            online: widget.online,
-            host: widget.host,
-            sessionId: widget.sessionId,
-            fontSize: _fontSize,
-            onFontSize: widget.onFontSize,
-            fixed: _fixed,
-          ),
-          transitionsBuilder: (_, animation, _, child) =>
-              FadeTransition(opacity: animation, child: child),
-        ),
-      ),
-    );
+    _detachCurrentStream();
+    _ghostty.reset();
+    final nextSize = (terminal.cols ?? 80, terminal.rows ?? 24);
+    setState(() {
+      _info = terminal;
+      _size = nextSize;
+      _ended = null;
+      _error = null;
+      _activeLink = null;
+      _dpadOpen = false;
+      _composeOpen = false;
+      _scrolledBack = false;
+      _hasSelection = false;
+      _selectionBounds = null;
+    });
+    if (_fixed) {
+      final cell = terminalCellSize(_fontSize);
+      _ghostty.resize(nextSize.$1, nextSize.$2, cell.width, cell.height);
+      unawaited(_attach(nextSize.$1, nextSize.$2));
+    } else {
+      unawaited(_attach(_ghostty.cols, _ghostty.rows));
+    }
+    unawaited(_refresh());
   }
 
   /// Swiping the header left/right cycles sibling terminals.
   void _cycleSibling(int delta) {
     if (_siblings.length < 2) return;
-    final current = _siblings.indexWhere(
-      (t) => t.address == widget.terminal.address,
-    );
+    final current = _siblings.indexWhere((t) => t.address == _info.address);
     if (current < 0) return;
     final next = (current + delta) % _siblings.length;
     _switchTo(_siblings[next]);
@@ -307,7 +334,7 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     if (!mounted) return;
-    if (terminal.address != widget.terminal.address) {
+    if (terminal.address != _info.address) {
       setState(() {
         _siblings = [
           for (final t in _siblings)
@@ -323,6 +350,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (rest.isEmpty) {
       Navigator.of(context).pop();
     } else {
+      setState(() => _siblings = rest);
       _switchTo(rest[index.clamp(0, rest.length - 1)]);
     }
   }
@@ -350,18 +378,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _setFixedMode(bool fixed) {
     if (_fixed == fixed) return;
     unawaited(HapticFeedback.selectionClick());
-    final old = _stream;
-    final oldBytes = _bytes;
-    final oldResets = _resets;
-    final oldSizes = _sizes;
-    _stream = null;
-    _bytes = null;
-    _resets = null;
-    _sizes = null;
-    unawaited(oldBytes?.cancel());
-    unawaited(oldResets?.cancel());
-    unawaited(oldSizes?.cancel());
-    unawaited(old?.close());
+    _detachCurrentStream();
     _ghostty.reset();
     setState(() {
       _fixed = fixed;
@@ -376,6 +393,16 @@ class _TerminalPageState extends State<TerminalPage>
     }
   }
 
+  void _flushPendingResize() {
+    _resizeDebounce?.cancel();
+    _resizeDebounce = null;
+    final pending = _pendingResize;
+    _pendingResize = null;
+    if (pending != null && !_fixed) {
+      _stream?.resize(pending.$1, pending.$2);
+    }
+  }
+
   /// The view laid out, rotated or zoomed: the first size attaches.
   void _resized(int cols, int rows) {
     if (_fixed) return;
@@ -384,7 +411,18 @@ class _TerminalPageState extends State<TerminalPage>
     }
     final stream = _stream;
     if (stream != null) {
-      stream.resize(cols, rows);
+      // Defer remote PTY resize while actively pinching so rapid font steps
+      // do not flood herdr-core with redraw storms and saturate mobile UDP.
+      if (_pinchFrom != null) {
+        _pendingResize = (cols, rows);
+        return;
+      }
+      _pendingResize = (cols, rows);
+      _resizeDebounce?.cancel();
+      _resizeDebounce = Timer(
+        const Duration(milliseconds: 100),
+        _flushPendingResize,
+      );
     } else {
       unawaited(_attach(cols, rows));
     }
@@ -396,14 +434,16 @@ class _TerminalPageState extends State<TerminalPage>
   Future<void> _attach(int cols, int rows) async {
     if (_attaching || _stream != null || _ended != null) return;
     _attaching = true;
+    final epoch = _attachEpoch;
+    final targetAddress = _info.address;
     try {
       final (stream, info) = await widget.repository.attach(
-        widget.terminal.address,
+        targetAddress,
         cols: cols,
         rows: rows,
         observe: _fixed,
       );
-      if (!mounted) {
+      if (!mounted || epoch != _attachEpoch) {
         await stream.close();
         return;
       }
@@ -433,9 +473,9 @@ class _TerminalPageState extends State<TerminalPage>
         }
       });
     } catch (error) {
-      if (mounted) setState(() => _error = '$error');
+      if (mounted && epoch == _attachEpoch) setState(() => _error = '$error');
     } finally {
-      _attaching = false;
+      if (epoch == _attachEpoch) _attaching = false;
     }
   }
 
@@ -653,7 +693,7 @@ class _TerminalPageState extends State<TerminalPage>
             if (_siblings.isNotEmpty)
               _Tabs(
                 terminals: _siblings,
-                current: widget.terminal.address,
+                current: _info.address,
                 onPick: _switchTo,
                 onClose: (terminal) => unawaited(_close(terminal)),
               ),

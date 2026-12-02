@@ -12,10 +12,12 @@ export interface TerminalPhone {
 }
 
 /**
- * Scrollback sent above the screen when a phone attaches so scrolling up in
- * the terminal directly shows the full conversation history.
+ * Scrollback lines sent above the screen when a phone attaches. Capped at
+ * 2,000 lines (~50 phone screens) so long-running TUIs (e.g. agy) attach
+ * instantaneously without dumping 400KB+ bursts that saturate mobile UDP buffers.
+ * Deeper history remains available via `terminal.read`.
  */
-const HISTORY = 100_000;
+const HISTORY = 2_000;
 /**
  * Terminal bytes the phone's socket may hold before hc is told to wait. Large
  * enough for the full initial scrollback burst without triggering hc to drop
@@ -274,9 +276,15 @@ export class PhoneTerminals {
       sent: Promise.resolve(),
     };
     this.streams.set(stream, entry);
-    // Bytes and sizes reach the phone in the order hc sent them.
+    // Bytes and sizes reach the phone in the order hc sent them, stopping
+    // immediately once this stream has been detached or replaced.
     const inOrder = (send: () => Promise<void> | void) => {
-      entry.sent = entry.sent.then(send).catch(() => {});
+      entry.sent = entry.sent
+        .then(() => {
+          if (this.streams.get(stream) !== entry) return;
+          return send();
+        })
+        .catch(() => {});
       return entry.sent;
     };
     // Its size before its first paint, so the phone draws that at it.

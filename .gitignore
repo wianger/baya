@@ -29,6 +29,8 @@ app/android/app/build/
 app/packages/**/.dart_tool/
 
 # Rust
+core/baya-transport/target/
+target/
 
 # Tooling and operating-system files
 .idea/

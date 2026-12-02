@@ -64,6 +64,9 @@ class WsHostSocket implements HostSocket {
   @override
   String get activeEndpoint => _endpoint;
 
+  @override
+  Future<bool> migratePath() async => false;
+
   /// Decrypts and parses what arrives, off the UI isolate.
   late final InboundWorker _inbound;
   final _messages = StreamController<Json>.broadcast();

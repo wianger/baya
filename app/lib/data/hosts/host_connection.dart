@@ -15,6 +15,8 @@ import 'package:app/data/preferences/preferences.dart';
 import 'package:app/data/transport/host_socket.dart';
 import 'package:app/data/transport/network_monitor.dart';
 import 'package:app/data/transport/noise.dart' show DataFrame;
+import 'package:app/data/transport/quic_socket.dart';
+import 'package:app/data/transport/stun.dart';
 import 'package:app/l10n/l10n.dart';
 import 'package:app/pairing/storage.dart';
 import 'package:cryptography/cryptography.dart';
@@ -57,6 +59,12 @@ class TerminalEvent {
 
 typedef IdentityLoader = Future<SimpleKeyPair> Function();
 
+typedef P2pPunchFactory = Future<HostSocket?> Function({
+  required Future<String?> Function(PublicUdpEndpoint localPublic) signalPunch,
+  required String hostKey,
+  required SimpleKeyPair identity,
+});
+
 const _retryDelays = [1, 2, 5, 10, 20, 30];
 const _callTimeout = Duration(seconds: 30);
 
@@ -68,7 +76,9 @@ class HostConnection extends ChangeNotifier {
     this._cache,
     this._prefs,
     this.onRevoked,
-  });
+    P2pPunchFactory? punchConnect,
+    this.p2pUpgradeDelay = const Duration(milliseconds: 1500),
+  }) : _punchConnect = punchConnect ?? QuicHostSocket.connectWithPunch;
 
   PeerRecord _host;
   final HostSocketFactory _connect;
@@ -76,13 +86,17 @@ class HostConnection extends ChangeNotifier {
   final PairingStorage? _cache;
   final Preferences? _prefs;
   final VoidCallback? onRevoked;
+  final P2pPunchFactory _punchConnect;
+  final Duration p2pUpgradeDelay;
 
   HostSocket? _socket;
   JsonRpcPeer? _peer;
   Timer? _retry;
+  Timer? _p2pTimer;
   StreamSubscription<String>? _networkSub;
   String? _lastNetwork;
   bool _migrating = false;
+  bool _p2pUpgrading = false;
   int _attempt = 0;
   bool _stopped = false;
   bool _opening = false;
@@ -287,6 +301,10 @@ class HostConnection extends ChangeNotifier {
   /// Pre-warms a fresh `Noise_IKpq` socket across all candidate paths on the
   /// new network interface (e.g. Wi-Fi -> 5G) and atomically hot-swaps the
   /// transport without dropping sessions or flashing offline.
+  ///
+  /// When the active link is BayaQUIC, first attempts true in-place QUIC
+  /// connection migration (rebinding UDP while preserving `connId`, cipher keys,
+  /// and streams via `PATH_CHALLENGE`/`PATH_RESPONSE`).
   Future<void> migrateNetwork() async {
     if (_stopped ||
         _disposed ||
@@ -298,65 +316,144 @@ class HostConnection extends ChangeNotifier {
     _migrating = true;
     HostSocket? nextSocket;
     try {
+      final current = _socket;
+      if (current != null && await current.migratePath()) {
+        if (!_stopped && !_disposed && _socket == current) {
+          _notify();
+          unawaited(measureRtt());
+          return;
+        }
+      }
       nextSocket = await _connectBest(_host.allEndpoints);
       if (_stopped || _disposed) {
         await nextSocket.close();
         return;
       }
-      final nextPeer = JsonRpcPeer(
-        write: nextSocket.send,
-        onRequest: _onRequest,
-        onNotification: _onNotification,
-      );
-      final nextSub = nextSocket.messages.listen(nextPeer.receive);
-      final nextFrames = nextSocket.data.listen((frame) {
-        if (!_data.isClosed) _data.add(frame);
-      });
-      final boundSocket = nextSocket;
-      unawaited(
-        boundSocket.closed.then((closed) async {
-          await nextSub.cancel();
-          await nextFrames.cancel();
-          _closed(boundSocket, closed);
-        }),
-      );
-      final device = knownDeviceName;
-      final intro = await nextPeer
-          .call('initialize', {
-            'protocolVersion': protocolVersion,
-            'clientCapabilities': {
-              'fs': {'readTextFile': false, 'writeTextFile': false},
-              'terminal': false,
-            },
-            'clientInfo': {'name': 'baya-android', 'title': 'Baya'},
-            if (device != null)
-              '_meta': {
-                'baya': {'device': device},
-              },
-          })
-          .timeout(const Duration(seconds: 12));
-      if (_stopped || _disposed) {
-        await nextSocket.close();
-        return;
-      }
-      // Atomic hot-swap: detach the old socket before closing it so `_closed`
-      // ignores it and never flashes offline.
-      final oldSocket = _socket;
-      final oldPeer = _peer;
-      _socket = nextSocket;
-      _peer = nextPeer;
-      _intro = HostIntro.fromJson(intro);
-      _absorbEndpoints(intro);
-      _notify();
-      if (!_online.isClosed) _online.add(null);
-      oldPeer?.close(const RpcClosed('Migrated network interface.'));
-      if (oldSocket != null) unawaited(oldSocket.close());
+      await _hotSwapSocket(nextSocket, 'Migrated network interface.');
     } catch (_) {
       if (nextSocket != null && _socket != nextSocket) {
         unawaited(nextSocket.close());
       }
     } finally {
       _migrating = false;
+    }
+  }
+
+  Future<void> _hotSwapSocket(HostSocket nextSocket, String oldReason) async {
+    final nextPeer = JsonRpcPeer(
+      write: nextSocket.send,
+      onRequest: _onRequest,
+      onNotification: _onNotification,
+    );
+    final nextSub = nextSocket.messages.listen(nextPeer.receive);
+    final nextFrames = nextSocket.data.listen((frame) {
+      if (!_data.isClosed) _data.add(frame);
+    });
+    final boundSocket = nextSocket;
+    unawaited(
+      boundSocket.closed.then((closed) async {
+        await nextSub.cancel();
+        await nextFrames.cancel();
+        _closed(boundSocket, closed);
+      }),
+    );
+    final device = knownDeviceName;
+    final intro = await nextPeer
+        .call('initialize', {
+          'protocolVersion': protocolVersion,
+          'clientCapabilities': {
+            'fs': {'readTextFile': false, 'writeTextFile': false},
+            'terminal': false,
+          },
+          'clientInfo': {'name': 'baya-android', 'title': 'Baya'},
+          if (device != null)
+            '_meta': {
+              'baya': {'device': device},
+            },
+        })
+        .timeout(const Duration(seconds: 12));
+    if (_stopped || _disposed) {
+      await nextSocket.close();
+      return;
+    }
+    // Atomic hot-swap: detach the old socket before closing it so `_closed`
+    // ignores it and never flashes offline.
+    final oldSocket = _socket;
+    final oldPeer = _peer;
+    _socket = nextSocket;
+    _peer = nextPeer;
+    _intro = HostIntro.fromJson(intro);
+    _absorbEndpoints(intro);
+    _notify();
+    if (!_online.isClosed) _online.add(null);
+    unawaited(measureRtt());
+    oldPeer?.close(RpcClosed(oldReason));
+    if (oldSocket != null) unawaited(oldSocket.close());
+  }
+
+  void _scheduleP2pUpgrade(HostSocket baseSocket) {
+    _p2pTimer?.cancel();
+    _p2pTimer = null;
+    if ((_prefs?.connectionMode ?? 'auto') == 'relay') return;
+    if (baseSocket.isQuic && !baseSocket.isRelayed) return;
+    _p2pTimer = Timer(p2pUpgradeDelay, () {
+      unawaited(_attemptP2pUpgrade(baseSocket));
+    });
+  }
+
+  /// Coordinates STUN reflexive discovery + `_baya/p2p_punch` signaling over
+  /// the active Relay/WebSocket/Tunnel path to automatically upgrade to a
+  /// zero-relay direct BayaQUIC UDP link.
+  Future<bool> _attemptP2pUpgrade(HostSocket baseSocket) async {
+    if (_stopped ||
+        _disposed ||
+        _migrating ||
+        _p2pUpgrading ||
+        _socket != baseSocket ||
+        _status != HostStatus.online) {
+      return false;
+    }
+    if ((_prefs?.connectionMode ?? 'auto') == 'relay') return false;
+    _p2pUpgrading = true;
+    HostSocket? punched;
+    try {
+      final identity = await _identity();
+      punched = await _punchConnect(
+        signalPunch: (localPublic) async {
+          if (_socket != baseSocket || _status != HostStatus.online) {
+            return null;
+          }
+          try {
+            final reply = await call('_baya/p2p_punch', {
+              'address': localPublic.address,
+              'port': localPublic.port,
+            }, const Duration(seconds: 6));
+            final ep = reply['endpoint'];
+            return ep is String && ep.isNotEmpty ? ep : null;
+          } catch (_) {
+            return null;
+          }
+        },
+        hostKey: _host.remoteEpk,
+        identity: identity,
+      );
+      if (punched == null ||
+          _stopped ||
+          _disposed ||
+          _socket != baseSocket ||
+          _status != HostStatus.online) {
+        if (punched != null) unawaited(punched.close());
+        return false;
+      }
+      await _hotSwapSocket(punched, 'Upgraded to direct P2P QUIC.');
+      return true;
+    } catch (_) {
+      if (punched != null && _socket != punched) {
+        unawaited(punched.close());
+      }
+      return false;
+    } finally {
+      _p2pUpgrading = false;
     }
   }
 
@@ -597,6 +694,7 @@ class HostConnection extends ChangeNotifier {
       _notify();
       if (!_online.isClosed) _online.add(null);
       unawaited(measureRtt());
+      _scheduleP2pUpgrade(socket);
     } on RpcError catch (error) {
       if (error.code == RpcError.notPaired) {
         revoke();
@@ -611,6 +709,8 @@ class HostConnection extends ChangeNotifier {
 
   void _closed(HostSocket socket, SocketClosed closed) {
     if (_socket != socket) return;
+    _p2pTimer?.cancel();
+    _p2pTimer = null;
     _socket = null;
     _sessionsLive = false;
     _peer?.close(RpcClosed(_offlineMessage));
@@ -746,6 +846,8 @@ class HostConnection extends ChangeNotifier {
   Future<void> stop() async {
     _stopped = true;
     _retry?.cancel();
+    _p2pTimer?.cancel();
+    _p2pTimer = null;
     await _networkSub?.cancel();
     _networkSub = null;
     final socket = _socket;

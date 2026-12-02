@@ -124,6 +124,13 @@ class MtuProbe {
       _consecutiveLosses = 0;
     }
   }
+
+  /// Resets discovered MTU back to the RFC 9000 safe floor after path migration.
+  void reset() {
+    _index = 0;
+    _probingIndex = null;
+    _consecutiveLosses = 0;
+  }
 }
 
 /// A token bucket for pacing: bytes are released at a given rate (bytes/second)

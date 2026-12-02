@@ -267,7 +267,14 @@ class FakeHost {
 }
 
 class FakeHostSocket implements HostSocket {
-  FakeHostSocket(this.host) {
+  FakeHostSocket(
+    this.host, {
+    this.isQuic = false,
+    this.isRelayed = false,
+    this.isZeroRtt = false,
+    this.activeEndpoint,
+    this.onMigratePath,
+  }) {
     peer = JsonRpcPeer(
       write: (message) => scheduleMicrotask(() {
         if (!_messages.isClosed) {
@@ -285,6 +292,7 @@ class FakeHostSocket implements HostSocket {
   final _messages = StreamController<Json>.broadcast();
   final _closed = Completer<SocketClosed>();
   final notifications = <({String method, Json params})>[];
+  final Future<bool> Function()? onMigratePath;
 
   @override
   Stream<Json> get messages => _messages.stream;
@@ -293,19 +301,22 @@ class FakeHostSocket implements HostSocket {
   bool get postQuantum => false;
 
   @override
-  bool get isZeroRtt => false;
+  final bool isZeroRtt;
 
   @override
-  bool get isRelayed => false;
+  final bool isRelayed;
 
   @override
-  bool get isQuic => false;
+  final bool isQuic;
 
   @override
   bool get compressed => true;
 
   @override
-  String? get activeEndpoint => null;
+  final String? activeEndpoint;
+
+  @override
+  Future<bool> migratePath() async => await onMigratePath?.call() ?? false;
 
   @override
   void send(Json message) =>

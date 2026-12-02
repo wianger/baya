@@ -1,11 +1,8 @@
 /**
- * Pure helpers shared by PaneSession: agent display names, temporary image
+ * Pure helpers shared by PaneSession: agent display names, persistent image
  * handoff to TUIs, panel screen parsing, context usage extraction, and ids.
  */
-import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { BAYA_HOME } from "../config.ts";
+import { saveMediaImage } from "./media_store.ts";
 import { tokens } from "./models.ts";
 import { agentFamily } from "./records.ts";
 
@@ -28,46 +25,12 @@ export function agentLabel(agent: string): string {
 }
 
 /**
- * A photo from the phone, as a file the agent can open: a TUI takes text,
- * so the image goes in as its path.
+ * A photo from the phone, persisted in Baya's content-addressed LRU media
+ * cache (`~/.baya/media/<sha256>.<ext>`): a TUI takes text, so the image goes
+ * in as its path and remains viewable when scrolling conversation history.
  */
-const IMAGE_EXTENSIONS: Record<string, string> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/webp": "webp",
-  "image/gif": "gif",
-  "image/heic": "heic",
-};
-
-const IMAGE_TTL_MS = 24 * 60 * 60 * 1000;
-
 export function imageFile(base64: string, mime: string): string {
-  const dir = join(BAYA_HOME, "tmp", "images");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Windows ignores POSIX modes.
-  }
-  // Prune stale temp images so disk usage stays bounded.
-  const cutoff = Date.now() - IMAGE_TTL_MS;
-  try {
-    for (const entry of readdirSync(dir)) {
-      const candidate = join(dir, entry);
-      try {
-        if (statSync(candidate).mtimeMs < cutoff) rmSync(candidate, { force: true });
-      } catch {
-        // Already removed.
-      }
-    }
-  } catch {
-    // Best-effort cleanup.
-  }
-  // The type is the phone's word: only a known one names the file.
-  const ext = IMAGE_EXTENSIONS[mime] ?? "png";
-  const file = join(dir, `${randomUUID()}.${ext}`);
-  writeFileSync(file, Buffer.from(base64, "base64"), { mode: 0o600 });
-  return file;
+  return saveMediaImage(base64, mime);
 }
 
 /**

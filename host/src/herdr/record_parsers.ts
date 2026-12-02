@@ -10,7 +10,7 @@ import { agySteps } from "./agy.ts";
 export type Update = Json;
 
 const BAYA_IMAGE_PATH_LINE =
-  /^\s*@?((?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif)))\s*$/iu;
+  /^\s*@?((?:[A-Za-z]:)?[^\s]*?(?:\.baya[\\/](?:media|tmp[\\/]images|uploads)[\\/][^\s]+\.(?:png|jpe?g|webp|gif|heic)))\s*$/iu;
 
 const MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",

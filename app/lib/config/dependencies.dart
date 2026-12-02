@@ -43,9 +43,7 @@ import 'package:provider/provider.dart';
 late final AppServices services;
 
 Future<void> setupDependencies() async {
-  final prefs = Preferences.withStore(
-    JsonFileKeyValueStore('baya_preferences.json'),
-  );
+  final prefs = Preferences.withStore(SqliteKeyValueStore('preferences'));
   await prefs.load();
   final packageInfo = await PackageInfo.fromPlatform();
   await CrashLog.instance.start(
@@ -61,10 +59,7 @@ final class AppServices {
   final PackageInfo _packageInfo;
 
   // ── Infrastructure ────────────────────────────────────────────────────
-  late final storage = PairingStorage(
-    null,
-    JsonFileKeyValueStore('baya_sessions.json'),
-  );
+  late final storage = PairingStorage(null, SqliteKeyValueStore('sessions'));
 
   /// The owner key: kept on this phone, backed up to Block Store when
   /// Google Backup allows it.

@@ -222,6 +222,7 @@ extension _TerminalGestures on _TerminalPageState {
       }
       _pinchFrom = null;
       _pinchStart = null;
+      _flushPendingResize();
     }
   }
 

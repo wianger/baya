@@ -26,6 +26,7 @@ import {
   printPairingCode,
   unpairCommand,
 } from "./cli/pairing.ts";
+import { relayCommand } from "./cli/relay.ts";
 import {
   bold,
   cyan,
@@ -46,6 +47,7 @@ import { HookHttpServer } from "./control/hook_server.ts";
 import type { HostStatus, SessionStatus } from "./control/protocol.ts";
 import { ControlServer } from "./control/server.ts";
 import { herdr } from "./herdr/core.ts";
+import { installAgentHooks } from "./integrations/agent_hooks.ts";
 import { hookOutput, hookQuestion, installClaudeHooks } from "./integrations/claude_hooks.ts";
 import { getOrCreateEd25519Keypair, listPeers } from "./pairing/storage.ts";
 import { issuePendingPairToken } from "./pairing/token_store.ts";
@@ -71,7 +73,6 @@ import {
   saveTunnelUrl,
   startQuickTunnel,
 } from "./transport/tunnel.ts";
-import { UdpRelayServer } from "./transport/udp_relay.ts";
 import {
   cleanUpAfterUpdate,
   clearPendingUpdate,
@@ -117,7 +118,7 @@ ${bold("Phones")}
 ${bold("Host")}
   baya start | stop | restart
   baya tunnel [set <url>|clear]   Expose host without VPN (Cloudflare Quick Tunnel or custom HTTPS)
-  baya relay [--port 7482]        Run a zero-trust stateless UDP relay for Symmetric NAT fallback
+  baya relay [set <host:port>|off|status|--port 7482]  Configure or run a zero-trust UDP relay
   baya logs [-f]          Show the host log  ${dim("-f follows it")}
   baya doctor             Check Tailscale, identity, agents and pairing
   baya autostart on|off   Start Baya when you log in  ${dim("(no admin rights)")}
@@ -429,6 +430,12 @@ async function runForeground(): Promise<void> {
         : { url: hookEndpoint.url, token: hookEndpoint.token };
     if (installClaudeHooks(undefined, hookTarget)) {
       process.stdout.write("[baya] Claude Code hooks installed: its questions reach the phone.\n");
+    }
+    const agentHooks = installAgentHooks({ port: hookEndpoint.port, token: hookEndpoint.token });
+    if (agentHooks.changed) {
+      process.stdout.write(
+        `[baya] Cross-agent hook bridges installed in ${agentHooks.hooksDir}${agentHooks.piAutoInstalled ? " (+ Pi extension)" : ""}.\n`,
+      );
     }
   } catch {
     // Its settings unwritable: its TUI asks, as before.
@@ -772,25 +779,8 @@ async function main(): Promise<void> {
       return remoteCommand(args);
     case "tunnel":
       return tunnelCommand(args);
-    case "relay": {
-      const port = Number(stringFlag(args, "port") ?? "7482");
-      const host = stringFlag(args, "host") ?? "0.0.0.0";
-      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-        throw new Error(`Invalid relay port: ${port}`);
-      }
-      const relay = new UdpRelayServer();
-      const bound = await relay.start(port, host);
-      out(ok(`Baya zero-trust UDP relay listening on udp://${host}:${bound}`));
-      await new Promise<void>((resolve) => {
-        const shutdown = () => {
-          relay.close();
-          resolve();
-        };
-        process.once("SIGINT", shutdown);
-        process.once("SIGTERM", shutdown);
-      });
-      return;
-    }
+    case "relay":
+      return relayCommand(args);
     case "autostart":
       return autostart(args);
     case "update":

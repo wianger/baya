@@ -12,7 +12,7 @@ const int _maxRecvBufferedBytesTotal = 4 * 1024 * 1024;
 const int _sendWindow = 4 * 1024 * 1024;
 
 /// A data frame larger than this is split so one call cannot overrun the window.
-const int _sendPiece = 64 * 1024;
+const int _sendPiece = 16 * 1024;
 const Duration _handshakeTimeout = Duration(seconds: 4);
 const Duration _zeroRttTimeout = Duration(milliseconds: 900);
 const Duration _handshakeRetransmit = Duration(milliseconds: 350);

@@ -26,6 +26,10 @@ import 'package:flutter/foundation.dart';
 part 'quic_handshake.dart';
 part 'quic_packet.dart';
 
+const _mtuProbeMagic = 0x4d545550; // "MTUP"
+const _mtuProbeIntervalMs = 8000;
+const _mtuProbeBackoffMs = 30000;
+
 /// Multi-stream UDP/QUIC [HostSocket] encrypted with `Noise_IKpq` / 0-RTT tickets.
 class QuicHostSocket implements HostSocket {
   QuicHostSocket._(
@@ -44,6 +48,7 @@ class QuicHostSocket implements HostSocket {
     _clock.start();
     _lastActivityMs = _nowMs;
     _lastPingMs = _lastActivityMs;
+    _lastMtuProbeMs = _lastActivityMs - (_mtuProbeIntervalMs - 2000);
     _tickTimer = Timer.periodic(
       const Duration(milliseconds: 60),
       (_) => _tick(),
@@ -53,7 +58,7 @@ class QuicHostSocket implements HostSocket {
   final Stopwatch _clock = Stopwatch();
   int get _nowMs => _clock.elapsedMilliseconds;
 
-  final RawDatagramSocket _udp;
+  RawDatagramSocket _udp;
   final InternetAddress _remoteAddress;
   final int _remotePort;
   final int _connId;
@@ -64,6 +69,7 @@ class QuicHostSocket implements HostSocket {
   final Uint8List? _relayRoomId;
   final String _hostKey;
   final bool _zeroRtt;
+  bool _migratingPath = false;
 
   void _sendUdpPacket(Uint8List packet) {
     if (_isClosed) return;
@@ -87,6 +93,9 @@ class QuicHostSocket implements HostSocket {
   final _windowWaiters = <Completer<void>>[];
   final _congestion = CongestionWindow();
   final _mtuProbe = MtuProbe();
+  late int _lastMtuProbeMs;
+  int _mtuProbeCooldownMs = _mtuProbeIntervalMs;
+  ({int mtu, int sentAtMs})? _inflightMtuProbe;
   final _pacer = Pacer();
   final _loss = LossTracker();
   int _inFlight = 0;
@@ -115,6 +124,240 @@ class QuicHostSocket implements HostSocket {
 
   @override
   String get activeEndpoint => _endpoint;
+
+  /// Current path MTU confirmed by RFC 8899 PLPMTUD probing.
+  int get currentMtu => _mtuProbe.mtu;
+
+  /// Stable BayaQUIC connection identifier preserved across path migration.
+  int get connId => _connId;
+
+  /// Local UDP port currently bound to this QUIC connection.
+  int get localPort => _udp.port;
+
+  /// Sends one padded `PKT_PING` sized to the next PLPMTUD ladder step.
+  bool probeMtuNow() {
+    if (_isClosed || _inflightMtuProbe != null) return false;
+    final probeMtu = _mtuProbe.nextProbeMtu();
+    if (probeMtu == null) return false;
+    final overhead = _relayRoomId != null ? 49 : 32;
+    final payloadLen = max(14, probeMtu - overhead);
+    final payload = Uint8List(payloadLen);
+    final now = _nowMs;
+    final view = ByteData.sublistView(payload);
+    view.setInt64(0, now);
+    view.setUint32(8, _mtuProbeMagic);
+    view.setUint16(12, probeMtu);
+    _inflightMtuProbe = (mtu: probeMtu, sentAtMs: now);
+    _lastMtuProbeMs = now;
+    final header = buildQuicHeader(
+      type: _pktPing,
+      connId: _connId,
+      packetNum: _nextPacketNum++,
+      streamId: 0,
+      streamSeq: 0,
+      flags: 0,
+    );
+    unawaited(
+      sealQuicPacket(_sendKey, header, payload).then((sealed) {
+        if (!_isClosed) _sendUdpPacket(sealed);
+      }),
+    );
+    return true;
+  }
+
+  /// True RFC 9000 in-place QUIC connection migration: binds a fresh UDP
+  /// socket on the new network interface while preserving [_connId], AEAD
+  /// keys, stream sequences, and unacked chunks, then completes mutual
+  /// `PATH_CHALLENGE` / `PATH_RESPONSE` validation before cutting over.
+  @override
+  Future<bool> migratePath() async {
+    if (_isClosed || _migratingPath) return false;
+    _migratingPath = true;
+    RawDatagramSocket? newUdp;
+    StreamSubscription<RawSocketEvent>? probeSub;
+    Timer? retryTimer;
+    try {
+      newUdp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final clientToken = Uint8List(8);
+      final rng = Random.secure();
+      for (var i = 0; i < 8; i++) {
+        clientToken[i] = rng.nextInt(256);
+      }
+
+      void sendOnNew(Uint8List packet) {
+        final wire = _relayRoomId != null
+            ? wrapRelayData(_relayRoomId, packet)
+            : packet;
+        newUdp?.send(wire, _remoteAddress, _remotePort);
+      }
+
+      Future<void> sendClientChallenge() async {
+        if (_isClosed) return;
+        if (_relayRoomId != null) {
+          newUdp?.send(
+            buildRelayRegister(_relayRoomId),
+            _remoteAddress,
+            _remotePort,
+          );
+        }
+        final header = buildQuicHeader(
+          type: _pktPathChallenge,
+          connId: _connId,
+          packetNum: _nextPacketNum++,
+          streamId: 0,
+          streamSeq: 0,
+          flags: 0,
+        );
+        final sealed = await sealQuicPacket(_sendKey, header, clientToken);
+        sendOnNew(sealed);
+      }
+
+      final validated = Completer<bool>();
+      final queuedDatagrams = <Uint8List>[];
+      probeSub = newUdp.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        while (true) {
+          final dg = newUdp?.receive();
+          if (dg == null) break;
+          Uint8List raw = dg.data;
+          if (_relayRoomId != null) {
+            final unwrapped = unwrapRelayData(raw);
+            if (unwrapped == null ||
+                !listEquals(unwrapped.roomId, _relayRoomId)) {
+              continue;
+            }
+            raw = unwrapped.inner;
+          }
+          unawaited(() async {
+            if (_isClosed || validated.isCompleted) {
+              queuedDatagrams.add(raw);
+              return;
+            }
+            try {
+              final opened = await openQuicPacket(_recvKey, raw);
+              final type = opened.header[0];
+              if (type == _pktPathChallenge && opened.plaintext.length == 8) {
+                final packetNum = ByteData.sublistView(opened.header)
+                    .getUint32(5);
+                if (!_replayWindow.accept(packetNum)) return;
+                // Respond to host's path challenge on the new UDP socket, then
+                // immediately re-send our own challenge so host echoes it on
+                // the committed new path.
+                final respHeader = buildQuicHeader(
+                  type: _pktPathResponse,
+                  connId: _connId,
+                  packetNum: _nextPacketNum++,
+                  streamId: 0,
+                  streamSeq: 0,
+                  flags: 0,
+                );
+                sendOnNew(
+                  await sealQuicPacket(_sendKey, respHeader, opened.plaintext),
+                );
+                await sendClientChallenge();
+              } else if (type == _pktPathResponse &&
+                  opened.plaintext.length == 8 &&
+                  listEquals(opened.plaintext, clientToken)) {
+                final packetNum = ByteData.sublistView(opened.header)
+                    .getUint32(5);
+                if (!_replayWindow.accept(packetNum)) return;
+                if (!validated.isCompleted) validated.complete(true);
+              } else {
+                queuedDatagrams.add(raw);
+              }
+            } catch (_) {
+              // Ignore malformed or spoofed datagrams during path validation.
+            }
+          }());
+        }
+      });
+
+      await sendClientChallenge();
+      retryTimer = Timer(
+        const Duration(milliseconds: 350),
+        () => unawaited(sendClientChallenge()),
+      );
+
+      final ok = await validated.future.timeout(
+        const Duration(milliseconds: 1500),
+        onTimeout: () => false,
+      );
+      retryTimer.cancel();
+      if (!ok || _isClosed) {
+        await probeSub.cancel();
+        newUdp.close();
+        return false;
+      }
+
+      // Atomic cutover: bind the validated socket and retire the old one.
+      final oldUdp = _udp;
+      final oldSub = _sub;
+      await probeSub.cancel();
+      _udp = newUdp;
+      final boundUdp = newUdp;
+      _sub = boundUdp.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        while (true) {
+          final dg = boundUdp.receive();
+          if (dg == null) break;
+          Uint8List raw = dg.data;
+          if (_relayRoomId != null) {
+            final unwrapped = unwrapRelayData(raw);
+            if (unwrapped == null ||
+                !listEquals(unwrapped.roomId, _relayRoomId)) {
+              continue;
+            }
+            raw = unwrapped.inner;
+          }
+          unawaited(_onDatagram(raw));
+        }
+      });
+      unawaited(oldSub?.cancel());
+      try {
+        oldUdp.close();
+      } catch (_) {}
+
+      _lastActivityMs = _nowMs;
+      _mtuProbe.reset();
+      _inflightMtuProbe = null;
+      _mtuProbeCooldownMs = _mtuProbeIntervalMs;
+      _lastMtuProbeMs = _nowMs - (_mtuProbeIntervalMs - 2000);
+
+      for (final dg in queuedDatagrams) {
+        unawaited(_onDatagram(dg));
+      }
+      // Flush pending ACKs and re-deliver unacked control/RPC packets immediately.
+      unawaited(_flushAcks());
+      for (final item in _unacked.values.toList()) {
+        if (item.streamId <= 1) {
+          item.sentAtMs = _nowMs;
+          final header = buildQuicHeader(
+            type: _pktStream,
+            connId: _connId,
+            packetNum: _nextPacketNum++,
+            streamId: item.streamId,
+            streamSeq: item.streamSeq,
+            flags: item.flags,
+          );
+          unawaited(
+            sealQuicPacket(_sendKey, header, item.payload).then((sealed) {
+              if (!_isClosed) _sendUdpPacket(sealed);
+            }),
+          );
+        }
+      }
+      return true;
+    } catch (_) {
+      retryTimer?.cancel();
+      await probeSub?.cancel();
+      try {
+        newUdp?.close();
+      } catch (_) {}
+      return false;
+    } finally {
+      _migratingPath = false;
+    }
+  }
 
   @override
   Stream<Json> get messages => _messages.stream;
@@ -449,10 +692,19 @@ class QuicHostSocket implements HostSocket {
       if (!_isClosed) _sendUdpPacket(sealed);
     } else if (type == _pktPong) {
       if (plaintext.length >= 8) {
-        final sentAt = ByteData.sublistView(plaintext).getInt64(0);
+        final pv = ByteData.sublistView(plaintext);
+        final sentAt = pv.getInt64(0);
         final sample = max(1, now - sentAt);
         if (sample < 30000) {
           _rttMs = ((_rttMs * 3 + sample) / 4).round();
+        }
+        if (_inflightMtuProbe != null &&
+            plaintext.length >= 14 &&
+            pv.getUint32(8) == _mtuProbeMagic &&
+            pv.getUint16(12) == _inflightMtuProbe!.mtu) {
+          _inflightMtuProbe = null;
+          _mtuProbeCooldownMs = _mtuProbeIntervalMs;
+          _mtuProbe.onProbeAcked();
         }
       }
     } else if (type == _pktPathChallenge) {
@@ -648,6 +900,16 @@ class QuicHostSocket implements HostSocket {
     if (lost) {
       _congestion.onLoss();
       _mtuProbe.onLoss();
+    }
+    if (_inflightMtuProbe != null) {
+      final probeTimeout = max(1500, _rttMs * 4);
+      if (now - _inflightMtuProbe!.sentAtMs >= probeTimeout) {
+        _inflightMtuProbe = null;
+        _mtuProbeCooldownMs = _mtuProbeBackoffMs;
+        _mtuProbe.onLoss();
+      }
+    } else if (now - _lastMtuProbeMs >= _mtuProbeCooldownMs) {
+      probeMtuNow();
     }
   }
 

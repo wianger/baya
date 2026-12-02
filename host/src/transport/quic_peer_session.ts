@@ -39,6 +39,10 @@ import {
 import { PKT_SESSION_TICKET } from "./quic_tickets.ts";
 import { wrapRelayData } from "./udp_relay.ts";
 
+const MTU_PROBE_MAGIC = 0x4d545550; // "MTUP"
+const MTU_PROBE_INTERVAL_MS = 8_000;
+const MTU_PROBE_BACKOFF_MS = 30_000;
+
 export class QuicPeerSession {
   readonly connId: number;
   address: string;
@@ -79,6 +83,9 @@ export class QuicPeerSession {
   private rttMs = 60;
   private closed = false;
   private readonly mtuProbe = new MtuProbe();
+  private lastMtuProbeAt = performance.now() - (MTU_PROBE_INTERVAL_MS - 2_000);
+  private mtuProbeCooldownMs = MTU_PROBE_INTERVAL_MS;
+  private inflightMtuProbe: { mtu: number; sentAt: number } | null = null;
   private readonly setRelayedStats: (relayed: boolean) => void;
   private readonly configuredRelayRoomId: Buffer | null;
   private relayRoomId: Buffer | null;
@@ -135,6 +142,30 @@ export class QuicPeerSession {
 
     this.tickTimer = setInterval(() => this.tick(), 60);
     this.tickTimer.unref();
+  }
+
+  /** Current path MTU confirmed by RFC 8899 PLPMTUD probing. */
+  get currentMtu(): number {
+    return this.mtuProbe.mtu;
+  }
+
+  /** Sends one padded PKT_PING sized to the next PLPMTUD ladder step. */
+  probeMtuNow(): boolean {
+    if (this.closed || this.inflightMtuProbe) return false;
+    const probeMtu = this.mtuProbe.nextProbeMtu();
+    if (probeMtu === null) return false;
+    const overhead = this.relayRoomId ? 49 : 32; // 16B header + 16B Poly1305 tag (+17B relay header)
+    const payloadLen = Math.max(14, probeMtu - overhead);
+    const payload = Buffer.alloc(payloadLen);
+    const now = performance.now();
+    payload.writeBigInt64BE(BigInt(Math.round(now)), 0);
+    payload.writeUInt32BE(MTU_PROBE_MAGIC, 8);
+    payload.writeUInt16BE(probeMtu, 12);
+    this.inflightMtuProbe = { mtu: probeMtu, sentAt: now };
+    this.lastMtuProbeAt = now;
+    const header = buildHeader(PKT_PING, this.connId, this.nextPacketNum++, 0, 0, 0);
+    this.sendRaw(sealPacket(this.sendKey, header, payload));
+    return true;
   }
 
   /** Streams file bytes as data frames, waiting for the window and pacer. */
@@ -259,6 +290,10 @@ export class QuicPeerSession {
           this.relayRoomId = viaRelay ? this.configuredRelayRoomId : null;
           this.setRelayedStats(this.relayRoomId !== null);
           this.pendingMigration = null;
+          this.mtuProbe.reset();
+          this.inflightMtuProbe = null;
+          this.mtuProbeCooldownMs = MTU_PROBE_INTERVAL_MS;
+          this.lastMtuProbeAt = now - (MTU_PROBE_INTERVAL_MS - 2_000);
           this.flushAcks();
           // Immediately re-deliver unacked control/RPC packets that were sent to the
           // old address while path validation was in flight.
@@ -342,6 +377,24 @@ export class QuicPeerSession {
     } else if (type === PKT_PING) {
       const pongHeader = buildHeader(PKT_PONG, this.connId, this.nextPacketNum++, 0, 0, 0);
       this.sendRaw(sealPacket(this.sendKey, pongHeader, plaintext));
+    } else if (type === PKT_PONG) {
+      if (plaintext.length >= 8) {
+        const sentAt = Number(plaintext.readBigInt64BE(0));
+        const sample = Math.max(1, now - sentAt);
+        if (sample < 30_000) {
+          this.rttMs = Math.round(this.rttMs * 0.75 + sample * 0.25);
+        }
+      }
+      if (
+        this.inflightMtuProbe &&
+        plaintext.length >= 14 &&
+        plaintext.readUInt32BE(8) === MTU_PROBE_MAGIC &&
+        plaintext.readUInt16BE(12) === this.inflightMtuProbe.mtu
+      ) {
+        this.inflightMtuProbe = null;
+        this.mtuProbeCooldownMs = MTU_PROBE_INTERVAL_MS;
+        this.mtuProbe.onProbeAcked();
+      }
     } else if (type === PKT_PATH_CHALLENGE) {
       if (plaintext.length === 8) {
         const respHeader = buildHeader(
@@ -498,7 +551,20 @@ export class QuicPeerSession {
       );
       this.sendRaw(sealPacket(this.sendKey, header, item.payload));
     }
-    if (lost) this.congestion.onLoss();
+    if (lost) {
+      this.congestion.onLoss();
+      this.mtuProbe.onLoss();
+    }
+    if (this.inflightMtuProbe) {
+      const probeTimeout = Math.max(1_500, this.rttMs * 4);
+      if (now - this.inflightMtuProbe.sentAt >= probeTimeout) {
+        this.inflightMtuProbe = null;
+        this.mtuProbeCooldownMs = MTU_PROBE_BACKOFF_MS;
+        this.mtuProbe.onLoss();
+      }
+    } else if (now - this.lastMtuProbeAt >= this.mtuProbeCooldownMs) {
+      this.probeMtuNow();
+    }
   }
 
   /**
@@ -547,7 +613,10 @@ export class QuicPeerSession {
       );
       this.sendRaw(sealPacket(this.sendKey, header, item.payload));
     }
-    if (resent) this.congestion.onLoss();
+    if (resent) {
+      this.congestion.onLoss();
+      this.mtuProbe.onLoss();
+    }
   }
 
   /** Waits until this many more payload bytes fit in the window. */

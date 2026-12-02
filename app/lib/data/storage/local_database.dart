@@ -87,6 +87,15 @@ class LocalTranscriptDatabase {
         tokenize = 'unicode61'
       );
     ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS kv_store (
+        namespace TEXT NOT NULL,
+        k TEXT NOT NULL,
+        v TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (namespace, k)
+      );
+    ''');
   }
 
   static String normHostKey(String key) {
@@ -262,6 +271,68 @@ class LocalTranscriptDatabase {
     try {
       _db.execute('DELETE FROM transcripts');
       _db.execute('DELETE FROM transcript_fts');
+      _db.execute('COMMIT;');
+    } catch (_) {
+      _db.execute('ROLLBACK;');
+    }
+  }
+
+  // ── Unified key-value storage (preferences & cached session lists) ─────
+
+  String? kvRead(String namespace, String key) {
+    if (_closed) return null;
+    final rows = _db.select(
+      'SELECT v FROM kv_store WHERE namespace = ? AND k = ? LIMIT 1',
+      [namespace, key],
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['v'] as String?;
+  }
+
+  void kvWrite(String namespace, String key, String value) {
+    if (_closed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _db.execute(
+      '''
+      INSERT INTO kv_store (namespace, k, v, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(namespace, k) DO UPDATE SET
+        v = excluded.v,
+        updated_at = excluded.updated_at
+      ''',
+      [namespace, key, value, now],
+    );
+  }
+
+  void kvDelete(String namespace, String key) {
+    if (_closed) return;
+    _db.execute('DELETE FROM kv_store WHERE namespace = ? AND k = ?', [
+      namespace,
+      key,
+    ]);
+  }
+
+  Map<String, String> kvReadAll(String namespace) {
+    if (_closed) return const {};
+    final rows = _db.select('SELECT k, v FROM kv_store WHERE namespace = ?', [
+      namespace,
+    ]);
+    return {for (final row in rows) row['k'] as String: row['v'] as String};
+  }
+
+  void kvDeleteByPrefix(String namespace, String prefix) {
+    if (_closed) return;
+    final all = kvReadAll(namespace);
+    final doomed = all.keys.where((k) => k.startsWith(prefix)).toList();
+    if (doomed.isEmpty) return;
+    _db.execute('BEGIN IMMEDIATE;');
+    try {
+      for (final key in doomed) {
+        _db.execute('DELETE FROM kv_store WHERE namespace = ? AND k = ?', [
+          namespace,
+          key,
+        ]);
+      }
       _db.execute('COMMIT;');
     } catch (_) {
       _db.execute('ROLLBACK;');
