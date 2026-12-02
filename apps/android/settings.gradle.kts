@@ -28,6 +28,4 @@ include(
     ":moonlight-bridge",
     ":app",
     ":architecture-tests",
-    // P0-only device probe that decides the AdminCert signature algorithm.
-    ":keymint-probe",
 )

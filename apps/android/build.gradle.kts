@@ -10,7 +10,6 @@ val allowedProjectDependencies: Map<String, Set<String>> =
         ":moonlight-bridge" to emptySet(),
         ":app" to setOf(":core") + features,
         ":architecture-tests" to emptySet(),
-        ":keymint-probe" to emptySet(),
     ) + features.associateWith { if (it == ":feature-screen") setOf(":core", ":moonlight-bridge") else setOf(":core") }
 
 subprojects {
