@@ -1,1 +1,337 @@
-//! Port traits between the pure core and its adapters.
+//! Port traits between the pure core and its adapters (design §P2).
+//!
+//! Async methods return `impl Future + Send`, so adapters are chosen
+//! statically by the process crates; every port has an in-memory
+//! implementation in `testkit`. Ports exchange core-schema types or raw
+//! frames. Nothing here knows about SQLite, iroh, herdr or ghostty.
+
+use std::future::Future;
+use std::time::Duration;
+
+use core_schema::event::{BlobRef, Persisted};
+use core_schema::ids::{
+    BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
+};
+use core_schema::term::{TermDiff, TermSnapshot};
+
+/// Failure of an adapter, reduced to what callers act on.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PortError {
+    #[error("closed by the peer or the adapter")]
+    Closed,
+    #[error("timed out")]
+    Timeout,
+    #[error("not found")]
+    NotFound,
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("stored or received data is corrupt: {0}")]
+    Corrupt(String),
+    #[error("I/O failure: {0}")]
+    Io(String),
+}
+
+pub type PortResult<T> = Result<T, PortError>;
+
+// ---------------------------------------------------------------- time and entropy
+
+/// Wall clock, monotonic clock and timers. Injected so tests control time.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> UnixMillis;
+    /// Time since an arbitrary fixed origin; never goes backwards.
+    fn monotonic(&self) -> Duration;
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
+}
+
+/// Cryptographically secure randomness.
+pub trait Rng: Send + Sync {
+    fn fill(&self, buf: &mut [u8]);
+}
+
+/// Signs with a key that never leaves hardware (the Admin's Keystore key).
+pub trait HardwareSigner: Send + Sync {
+    /// Ed25519 public key of the signing key.
+    fn public_key(&self) -> [u8; 32];
+    fn sign(&self, message: &[u8]) -> impl Future<Output = PortResult<[u8; 64]>> + Send;
+}
+
+// ---------------------------------------------------------------- framed streams
+
+/// One reliable, ordered, bidirectional stream of frames.
+pub trait Duplex: Send {
+    fn send(&mut self, frame: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;
+    /// `None` once the peer finished its side.
+    fn recv(&mut self) -> impl Future<Output = PortResult<Option<Vec<u8>>>> + Send;
+    /// Finishes the sending side; `recv` keeps working.
+    fn finish(&mut self) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+// ---------------------------------------------------------------- transport
+
+/// The kind of a stream, announced by the side that opens it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Channel {
+    /// Ch0: control, approvals, CRL gossip, screen start/stop. Priority 3.
+    Control,
+    /// Ch1-Live: tails of subscribed sessions plus live text. Priority 2.
+    Live,
+    /// Ch2: one terminal's frames and input. Priority 2.
+    Terminal(TermId),
+    /// Ch1-Sync: one page of cold history. Priority 1.
+    Sync,
+    /// One blob pull or upload. Priority 0.
+    Blob,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    Direct,
+    Relay,
+}
+
+/// The network path currently carrying a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathInfo {
+    pub kind: PathKind,
+    pub rtt: Duration,
+    /// The peer's address is RFC 1918, IPv6 ULA or link-local.
+    pub local_scope: bool,
+}
+
+/// An authenticated connection to one peer device.
+pub trait Transport: Send + Sync {
+    type Stream: Duplex;
+
+    /// The verified device on the other side.
+    fn remote(&self) -> DeviceId;
+    fn open(&self, channel: Channel) -> impl Future<Output = PortResult<Self::Stream>> + Send;
+    /// The next stream the peer opened.
+    fn accept(&self) -> impl Future<Output = PortResult<(Channel, Self::Stream)>> + Send;
+    /// Sends one unreliable datagram (Ch3); never larger than
+    /// [`max_datagram_size`](Self::max_datagram_size).
+    ///
+    /// # Errors
+    /// The datagram is too large, the path carries none, or the connection
+    /// is closed.
+    fn send_datagram(&self, datagram: Vec<u8>) -> PortResult<()>;
+    fn recv_datagram(&self) -> impl Future<Output = PortResult<Vec<u8>>> + Send;
+    /// `None` when the path cannot carry datagrams.
+    fn max_datagram_size(&self) -> Option<usize>;
+    fn path(&self) -> PathInfo;
+}
+
+// ---------------------------------------------------------------- storage
+
+/// Per-session bookkeeping persisted next to the events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub fence_epoch: FenceEpoch,
+    pub next_seq: Seq,
+    pub turn: TurnId,
+}
+
+/// One session's event log. Exactly one writer: the session's acp-worker.
+pub trait EventStore: Send + Sync {
+    /// Atomically upserts `events` (by [`Event::key`](core_schema::event::Event::key);
+    /// `created_seq` never changes once written) and stores `meta`.
+    fn write(
+        &self,
+        events: Vec<Persisted>,
+        meta: SessionMeta,
+    ) -> impl Future<Output = PortResult<()>> + Send;
+    /// Events with `updated_seq > after`, ascending, at most `limit`.
+    fn read_since(
+        &self,
+        after: Seq,
+        limit: u32,
+    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send;
+    fn meta(&self) -> impl Future<Output = PortResult<Option<SessionMeta>>> + Send;
+    fn max_updated_seq(&self) -> impl Future<Output = PortResult<Option<Seq>>> + Send;
+}
+
+/// What the index knows about a session, rebuilt from its log on drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEntry {
+    pub id: SessionId,
+    pub title: String,
+    pub agent: String,
+    pub worktree: String,
+    pub max_updated_seq: Seq,
+    pub updated_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub session: SessionId,
+    pub message: MessageId,
+    pub snippet: String,
+}
+
+/// The host's derived, rebuildable index. Only cockpitd writes it.
+pub trait IndexStore: Send + Sync {
+    fn upsert_session(&self, entry: SessionEntry) -> impl Future<Output = PortResult<()>> + Send;
+    fn remove_session(&self, id: SessionId) -> impl Future<Output = PortResult<()>> + Send;
+    fn sessions(&self) -> impl Future<Output = PortResult<Vec<SessionEntry>>> + Send;
+    /// Replaces the indexed text of `messages` (final text after a turn).
+    fn index_text(
+        &self,
+        session: SessionId,
+        messages: Vec<(MessageId, String)>,
+    ) -> impl Future<Output = PortResult<()>> + Send;
+    fn search(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> impl Future<Output = PortResult<Vec<SearchHit>>> + Send;
+}
+
+/// Content-addressed blobs.
+pub trait BlobStore: Send + Sync {
+    /// Stores `bytes` and returns its reference; storing the same bytes twice
+    /// is a no-op.
+    fn put(&self, bytes: Vec<u8>, mime: String)
+    -> impl Future<Output = PortResult<BlobRef>> + Send;
+    /// Reads a blob, failing with [`PortError::Corrupt`] when it would exceed
+    /// `size` bytes or does not hash to `hash`.
+    fn get(&self, hash: BlobHash, size: u64) -> impl Future<Output = PortResult<Vec<u8>>> + Send;
+    /// Every stored blob with its last modification time, for GC.
+    fn list(&self) -> impl Future<Output = PortResult<Vec<(BlobHash, UnixMillis)>>> + Send;
+    fn remove(&self, hash: BlobHash) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+// ---------------------------------------------------------------- terminals
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermInfo {
+    pub id: TermId,
+    pub label: String,
+    pub cwd: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub label: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Interactive terminals (shells, dev servers) hosted by herdr.
+pub trait TerminalRuntime: Send + Sync {
+    /// Raw output bytes in, input bytes out.
+    type Attachment: Duplex;
+
+    fn list(&self) -> impl Future<Output = PortResult<Vec<TermInfo>>> + Send;
+    fn run(&self, spec: RunSpec) -> impl Future<Output = PortResult<TermInfo>> + Send;
+    fn get(&self, id: TermId) -> impl Future<Output = PortResult<TermInfo>> + Send;
+    /// Streams the terminal's output from now on; frames sent are input.
+    fn attach(&self, id: TermId) -> impl Future<Output = PortResult<Self::Attachment>> + Send;
+    fn resize(
+        &self,
+        id: TermId,
+        cols: u16,
+        rows: u16,
+    ) -> impl Future<Output = PortResult<()>> + Send;
+    fn label(&self, id: TermId, label: String) -> impl Future<Output = PortResult<()>> + Send;
+    /// Waits for exit and returns the exit code.
+    fn wait(&self, id: TermId) -> impl Future<Output = PortResult<i32>> + Send;
+    fn kill(&self, id: TermId) -> impl Future<Output = PortResult<()>> + Send;
+    /// Forgets an exited terminal.
+    fn remove(&self, id: TermId) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+/// The host's terminal state machine for one terminal. Synchronous and not
+/// `Send`: it lives on one thread.
+pub trait VtEngine {
+    fn feed(&mut self, bytes: &[u8]);
+    fn resize(&mut self, cols: u16, rows: u16);
+    /// Bytes the terminal wants to write back to the program (query replies).
+    fn take_replies(&mut self) -> Vec<u8>;
+    /// Current frame number; advances when the screen changes.
+    fn frame_no(&self) -> u64;
+    fn snapshot(&mut self) -> TermSnapshot;
+    /// Cumulative changes since `base_frame`, or `None` when they are no
+    /// longer known and a snapshot must be sent.
+    fn diff_since(&mut self, base_frame: u64) -> Option<TermDiff>;
+}
+
+// ---------------------------------------------------------------- push
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushPriority {
+    High,
+    Normal,
+}
+
+/// An end-to-end encrypted push for one registered device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedPush {
+    pub device: DeviceId,
+    pub priority: PushPriority,
+    pub ttl: Duration,
+    /// Identifies the device's push key.
+    pub kid: [u8; 8],
+    /// HPKE ciphertext.
+    pub ct: Vec<u8>,
+}
+
+pub trait PushSink: Send + Sync {
+    fn send(&self, push: SealedPush) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+// ---------------------------------------------------------------- remote desktop
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenRequest {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenSession {
+    pub id: u32,
+    /// Ports the streamer listens on: `GameStream` HTTPS, RTSP and UDP.
+    pub https_port: u16,
+    pub rtsp_port: u16,
+    pub udp_ports: Vec<u16>,
+}
+
+pub trait ScreenBackend: Send + Sync {
+    fn start(
+        &self,
+        request: ScreenRequest,
+    ) -> impl Future<Output = PortResult<ScreenSession>> + Send;
+    fn stop(&self, id: u32) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+// ---------------------------------------------------------------- worker IPC
+
+/// Where a worker listens: a Unix socket path or a Windows pipe name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerEndpoint(pub String);
+
+/// Local, same-user IPC between acp-worker and its clients.
+pub trait WorkerIpc: Send + Sync {
+    type Stream: Duplex;
+    type Listener: WorkerListener<Stream = Self::Stream>;
+
+    fn listen(
+        &self,
+        endpoint: &WorkerEndpoint,
+    ) -> impl Future<Output = PortResult<Self::Listener>> + Send;
+    fn connect(
+        &self,
+        endpoint: &WorkerEndpoint,
+    ) -> impl Future<Output = PortResult<Self::Stream>> + Send;
+}
+
+pub trait WorkerListener: Send {
+    type Stream: Duplex;
+    fn accept(&mut self) -> impl Future<Output = PortResult<Self::Stream>> + Send;
+}
