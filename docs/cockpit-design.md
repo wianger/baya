@@ -271,5 +271,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - **testkit**：只依赖 `futures`，与运行时无关；时间只经 `ManualClock::advance` 推进，随机数用固定种子的 `SeqRng`，`SoftSigner` 用软件 Ed25519 代替 Keystore。`MemEventStore` 与将来的 SQLite 实现遵守同一契约：整批原子写入，`updated_seq` 必须前进，`created_seq` 不可变。`FakeVtEngine` 是只支持纯文本的屏幕，保留 64 帧历史，用于 diff 测试。假 ACP Agent 留到 P5。
 - proptest 覆盖 §2 的全部不变量：任意重复、乱序、截断重放后状态收敛；展示顺序只看 `created_seq`；Turn 与队列的偏序格；审批的吸收与过期；实时文本无重影且收敛（含多字节字符）；diff 只作用于自己的基帧。
 
+- **`.gitattributes`**：`contracts/**` 标为 `-text`。Windows 检出时 `schema_hash.txt` 曾被转成 CRLF，导致金样本测试失败；金样本文件必须逐字节一致。
+
 遗留：
-- 无。
+- 无。GitHub CI 全绿（run 46958516169：rust Linux / rust windows-2022 / deny / android）。
