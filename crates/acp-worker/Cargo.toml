@@ -21,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
+term-herdr = { path = "../term-herdr" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["process", "io-util", "io-std", "net", "fs", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }

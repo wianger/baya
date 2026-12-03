@@ -2,9 +2,11 @@
 //! `session/prompt` runs beside the event loop, at most one at a time
 //! under the steering state machine ([`crate::steer`]); `session/load`
 //! replays history the worker already has, so it is dropped; the `fs`
-//! capability is served within the worktree ([`crate::fs`]).
+//! capability is served against the session's cwd ([`crate::fs`]), and the
+//! `terminal` capability by the host's terminals ([`crate::terminal`]).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
+use core_ports::{PortError, PortResult};
 use core_schema::event::{AgentInfo, Decision, Severity};
 use core_schema::worker::ConfigValue;
 use tokio::sync::mpsc;
@@ -23,6 +26,7 @@ use crate::fs::Workspace;
 use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::{AgentApproval, Canonical};
 use crate::steer::{self, Action};
+use crate::terminal::{AgentTerminals, ExitStatus};
 use crate::v1::Mapper;
 
 #[derive(Debug)]
@@ -57,6 +61,7 @@ enum Inbound {
 }
 
 impl ConnectTo<Agent> for Session {
+    #[expect(clippy::too_many_lines, reason = "a handler for each client method")]
     async fn connect_to(self, agent: impl ConnectTo<Client>) -> Result<(), Error> {
         let shared = self.shared;
         let workspace = Arc::new(Workspace::new(&shared.config.cwd));
@@ -67,6 +72,17 @@ impl ConnectTo<Agent> for Session {
         let tagged = replaying.clone();
         let reads = workspace.clone();
         let writes = workspace.clone();
+        let terms = Terms {
+            terminals: shared.config.terminals.clone(),
+            cwd: shared.config.cwd.clone(),
+        };
+        let (creates, outputs, waits, kills, releases) = (
+            terms.clone(),
+            terms.clone(),
+            terms.clone(),
+            terms.clone(),
+            terms,
+        );
         Client
             .v1()
             .name(shared.config.client_name.clone())
@@ -119,11 +135,140 @@ impl ConnectTo<Agent> for Session {
                 },
                 agent_client_protocol::on_receive_request!(),
             )
+            .on_receive_request(
+                async move |request: v1::CreateTerminalRequest,
+                            responder: Responder<v1::CreateTerminalResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let terms = creates.clone();
+                    answer(responder, async move {
+                        let id = terms.create(request).await?;
+                        Ok(v1::CreateTerminalResponse::new(id))
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::TerminalOutputRequest,
+                            responder: Responder<v1::TerminalOutputResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let terms = outputs.clone();
+                    answer(responder, async move {
+                        let out = terms.get()?.output(&request.terminal_id.0).await?;
+                        Ok(v1::TerminalOutputResponse::new(out.text, out.truncated)
+                            .exit_status(out.exit.as_ref().map(exit_status)))
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::WaitForTerminalExitRequest,
+                            responder: Responder<v1::WaitForTerminalExitResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let terms = waits.clone();
+                    answer(responder, async move {
+                        let exit = terms.get()?.wait_for_exit(&request.terminal_id.0).await?;
+                        Ok(v1::WaitForTerminalExitResponse::new(exit_status(&exit)))
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::KillTerminalRequest,
+                            responder: Responder<v1::KillTerminalResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let terms = kills.clone();
+                    answer(responder, async move {
+                        terms.get()?.kill(&request.terminal_id.0).await?;
+                        Ok(v1::KillTerminalResponse::new())
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::ReleaseTerminalRequest,
+                            responder: Responder<v1::ReleaseTerminalResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let terms = releases.clone();
+                    answer(responder, async move {
+                        terms.get()?.release(&request.terminal_id.0).await?;
+                        Ok(v1::ReleaseTerminalResponse::new())
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
             .connect_with(agent, async move |cx| {
                 run(shared, cx, replaying, inbound, inbox).await
             })
             .await
     }
+}
+
+/// The agent's terminals, as every `terminal/*` handler sees them.
+#[derive(Clone)]
+struct Terms {
+    terminals: Option<Arc<AgentTerminals>>,
+    cwd: PathBuf,
+}
+
+impl Terms {
+    /// An agent that calls `terminal/*` although it was not offered gets
+    /// a refusal, not a crash.
+    fn get(&self) -> PortResult<&AgentTerminals> {
+        self.terminals
+            .as_deref()
+            .ok_or_else(|| PortError::Refused("terminals are not offered".to_owned()))
+    }
+
+    async fn create(&self, request: v1::CreateTerminalRequest) -> PortResult<String> {
+        let mut argv = vec![request.command];
+        argv.extend(request.args);
+        // Relative to the session's cwd, like every path the agent names.
+        let cwd = request
+            .cwd
+            .map_or_else(|| self.cwd.clone(), |dir| self.cwd.join(dir));
+        let env = request
+            .env
+            .into_iter()
+            .map(|var| (var.name, var.value))
+            .collect();
+        self.get()?
+            .create(
+                argv,
+                cwd.to_string_lossy().into_owned(),
+                env,
+                request.output_byte_limit,
+            )
+            .await
+    }
+}
+
+/// Answers on a task of its own: a terminal call may wait as long as the
+/// command runs.
+fn answer<T, F>(responder: Responder<T>, work: F)
+where
+    T: agent_client_protocol::JsonRpcResponse + Send + 'static,
+    F: Future<Output = PortResult<T>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _ = match work.await {
+            Ok(reply) => responder.respond(reply),
+            Err(PortError::NotFound) => {
+                responder.respond_with_error(Error::invalid_params().data("unknown terminal"))
+            }
+            Err(e) => responder.respond_with_error(Error::internal_error().data(e.to_string())),
+        };
+    });
+}
+
+fn exit_status(exit: &ExitStatus) -> v1::TerminalExitStatus {
+    v1::TerminalExitStatus::new()
+        .exit_code(exit.code)
+        .signal(exit.signal.clone())
 }
 
 fn out_block(block: OutBlock) -> v1::ContentBlock {
@@ -166,8 +311,9 @@ fn outcome(decision: Decision) -> v1::RequestPermissionResponse {
     })
 }
 
-fn capabilities() -> v1::ClientCapabilities {
+fn capabilities(terminal: bool) -> v1::ClientCapabilities {
     v1::ClientCapabilities::new()
+        .terminal(terminal)
         .fs(v1::FileSystemCapabilities::new()
             .read_text_file(true)
             .write_text_file(true))
@@ -197,7 +343,7 @@ async fn run(
                     config.client_name.clone(),
                     config.client_version.clone(),
                 ))
-                .client_capabilities(capabilities()),
+                .client_capabilities(capabilities(config.terminals.is_some())),
         )
         .block_task()
         .await?;

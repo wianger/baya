@@ -72,6 +72,8 @@ pub struct LinkConfig {
     pub mcp: Vec<McpStdio>,
     /// How a v1 agent takes input mid-turn.
     pub v1_steering: SteerPolicy,
+    /// The v1 `terminal` capability; without it, it is not offered.
+    pub terminals: Option<Arc<crate::terminal::AgentTerminals>>,
     /// This client, as the agent sees it.
     pub client_name: String,
     pub client_version: String,

@@ -22,6 +22,7 @@ dependencies = [
  "similar",
  "store-sqlite",
  "tempfile",
+ "term-herdr",
  "testkit",
  "thiserror 2.0.21",
  "tokio",

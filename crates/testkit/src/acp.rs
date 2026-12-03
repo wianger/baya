@@ -90,6 +90,13 @@ pub enum Step {
     McpFromPrompt,
     /// Says `echo: <the prompt's text>`.
     Echo,
+    /// Runs `argv` in a client terminal (v1 `terminal/*`): creates it,
+    /// waits for the exit, reads the output and releases it, then says
+    /// `exit <code>: <output>` as `message`.
+    Terminal {
+        argv: Vec<String>,
+        message: String,
+    },
 }
 
 /// What the client sent, for the test to check.
@@ -570,6 +577,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 }))
                 .await?;
             }
+            Step::Terminal { argv, message } => {
+                let Some(text) = self.terminal(&argv).await? else {
+                    return Ok(false);
+                };
+                self.update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
             Step::Echo => {
                 let text = format!("echo: {}", self.prompt_text());
                 let message = format!("echo-{}", self.log.prompts.len());
@@ -634,6 +652,36 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 other => self.later.push_back(other),
             }
         }
+    }
+
+    /// `exit <code>: <output>` of `argv` run in a client terminal; `None`
+    /// when the turn was cancelled meanwhile.
+    async fn terminal(&mut self, argv: &[String]) -> io::Result<Option<String>> {
+        let (command, rest) = argv.split_first().expect("a command");
+        let Some(created) = self
+            .ask(
+                "terminal/create",
+                json!({ "sessionId": SESSION, "command": command, "args": rest }),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let term = json!({ "sessionId": SESSION, "terminalId": created["terminalId"] });
+        let Some(exited) = self.ask("terminal/wait_for_exit", term.clone()).await? else {
+            return Ok(None);
+        };
+        let Some(output) = self.ask("terminal/output", term.clone()).await? else {
+            return Ok(None);
+        };
+        if self.ask("terminal/release", term).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "exit {}: {}",
+            exited["exitCode"],
+            output["output"].as_str().unwrap_or_default().trim_end()
+        )))
     }
 
     /// A v2 prompt during a turn joins it.

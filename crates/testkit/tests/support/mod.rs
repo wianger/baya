@@ -91,7 +91,7 @@ fn freeze(pid: u32, stop: bool) {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         assert_ne!(snapshot, INVALID_HANDLE_VALUE, "no thread snapshot");
         let mut entry = THREADENTRY32 {
-            dwSize: u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap(),
+            dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap(),
             ..std::mem::zeroed()
         };
         let mut more = Thread32First(snapshot, &raw mut entry) != 0;

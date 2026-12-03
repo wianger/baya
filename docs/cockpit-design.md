@@ -616,3 +616,16 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 - `index.db` 在本次启动时新建（被删或版本不符）而又有 worker 无响应时，发诊断告警：它的持有未知，按不持有处理。
 - 派生的 worker 由 cockpitd 启动后自行脱离；cockpitd 只回收这个子进程（`wait`），不持有其生命周期。它的 stderr 写到 `<root>/logs/workers/<session>.log`；启动 30 s 内没连上，或进程先退出，`session_spawn` 回答失败并指向这个日志。
 - 测试中让 worker “挂死”：Linux 用 `SIGSTOP` / `SIGCONT`，Windows 逐个挂起 / 恢复它的线程。真实 worker 的锁与连接都还在，只是不再应答，两平台跑同一个测试。
+
+### 2026-12-03 · P6：索引重建与 v1 `terminal`
+
+- 验收“删 `index.db` 重建”：新测试删去 `index.db`（含 `-wal`、`-shm`）后重开，`was_recreated()` 为真；reconcile 从各分库恢复全部会话的 `workspace`、`parent`、`budget`；`coord_claims` 为空，等存活 worker 重新上报；`host_trust.db` 的字节不变，主机私钥原样读回。
+- v1 `terminal` 能力由 acp-worker 直接交给 term-herdr，不经 cockpitd：`acp-worker run --hc <program>` 时才向 v1 Agent 声明 `terminal: true`，没有这个参数则不声明。cockpitd 启动的 worker 总带 `--hc`，取自 `cockpit.toml` 的 `[terminal] hc`，缺省为 `PATH` 上的 `hc`，连的是用户自己的 herdr 会话，所以 Agent 的终端和用户的终端出现在同一处。
+
+正文未写明、按“更严格、更简单”补定的：
+- Agent 只能操作自己创建的终端；别的 ID 与从未发给它的 ID 一样回答“未知终端”（`invalid_params`）。worker 重启后之前的 ID 也不再认得，终端本身仍留在 herdr 里，用户可见可收。
+- 终端带标签 `cockpit.session`、`cockpit.agent`；大小 200×50，宽到命令输出很少折行。
+- `terminal/output` 读屏幕连同 10 000 行历史的文本；`outputByteLimit` 在 worker 端从前截断，截在字符边界上。
+- `terminal/wait_for_exit` 只在程序退出时返回，状态变化（idle 等）不算。`terminal/release` 先杀掉仍在运行的程序、等它退出，再让 herdr 忘掉这个终端。
+- 退出码：Windows 的退出码是无符号的（含 NTSTATUS），按位原样转成 ACP 的 `u32`；常见信号报名字（`SIGKILL` 等），其余报编号。
+- `cwd` 相对路径按会话 cwd 解析，与 `fs` 一致；不加任何限制。

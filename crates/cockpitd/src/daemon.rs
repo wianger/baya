@@ -886,6 +886,7 @@ where
                 remaining_depth: remaining - 1,
                 root,
             },
+            hc: self.config.terminal.hc.clone(),
         };
         let plan = Plan {
             session,

@@ -15,5 +15,6 @@ pub mod runtime;
 pub mod serve;
 pub mod steer;
 pub mod system;
+pub mod terminal;
 pub mod v1;
 pub mod v2;

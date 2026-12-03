@@ -73,6 +73,8 @@ pub struct Launch {
     pub command: Vec<String>,
     pub parent: SessionRef,
     pub budget: SpawnBudget,
+    /// The herdr core serving the agent's terminals.
+    pub hc: PathBuf,
 }
 
 /// The acp-worker beside this program.
@@ -125,6 +127,8 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
                 launch.budget.root.text()
             ),
         ])
+        .arg("--hc")
+        .arg(&launch.hc)
         .arg("--")
         .arg(program)
         .args(args)

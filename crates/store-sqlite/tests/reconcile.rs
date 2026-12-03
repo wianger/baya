@@ -127,3 +127,101 @@ fn a_log_from_another_build_stops_reconcile() {
         ))
     ));
 }
+
+#[test]
+fn a_deleted_index_comes_back_with_the_lineage_and_leaves_trust_alone() {
+    use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+    use core_schema::ids::DeviceId;
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let host = DeviceId([0x11; 32]);
+    let (parent, child) = (SessionId([0x1; 16]), SessionId([0x2; 16]));
+    let at = |session| SessionRef { host, session };
+    // A root and its child.
+    let root_origin = core_ports::SessionOrigin {
+        session: parent,
+        agent: "claude".to_owned(),
+        workspace: Workspace {
+            mode: WorkspaceMode::Direct,
+            path: "/src/app".to_owned(),
+            base: None,
+        },
+        parent: None,
+        budget: None,
+        created_at: UnixMillis(1),
+    };
+    let child_origin = core_ports::SessionOrigin {
+        session: child,
+        agent: "codex".to_owned(),
+        workspace: Workspace {
+            mode: WorkspaceMode::Worktree,
+            path: "/data/workspaces/worktrees/02".to_owned(),
+            base: Some("abc123".to_owned()),
+        },
+        parent: Some(at(parent)),
+        budget: Some(SpawnBudget {
+            remaining_depth: 2,
+            root: at(parent),
+        }),
+        created_at: UnixMillis(2),
+    };
+    let trust = store_sqlite::HostTrust::open(&root, || [9; 32]).unwrap();
+    drop(trust);
+    let trust_bytes = std::fs::read(root.trust_path()).unwrap();
+    block_on(async {
+        drop(SqliteEventStore::create(&root, &root_origin).unwrap());
+        drop(SqliteEventStore::create(&root, &child_origin).unwrap());
+        let index = SqliteIndexStore::open(&root).unwrap();
+        reconcile(&root, &index).await.unwrap();
+        index
+            .grant_claim("port:8080".to_owned(), child)
+            .await
+            .unwrap();
+        drop(index);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", root.index_path().display()));
+        }
+        let index = SqliteIndexStore::open(&root).unwrap();
+        assert!(index.was_recreated());
+        let report = reconcile(&root, &index).await.unwrap();
+        assert_eq!(report.rebuilt.len(), 2);
+        let sessions = index.sessions().await.unwrap();
+        let found = |id| sessions.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            (
+                found(parent).parent,
+                found(parent).budget,
+                &found(parent).workspace
+            ),
+            (None, None, &root_origin.workspace)
+        );
+        assert_eq!(
+            (
+                found(child).parent,
+                found(child).budget,
+                &found(child).workspace
+            ),
+            (
+                child_origin.parent,
+                child_origin.budget,
+                &child_origin.workspace
+            )
+        );
+        // Claims are what live workers report: gone with the index, learned
+        // again from the workers.
+        assert_eq!(index.claims().await.unwrap(), Vec::new());
+    });
+    assert_eq!(
+        std::fs::read(root.trust_path()).unwrap(),
+        trust_bytes,
+        "the rebuild touched host_trust.db"
+    );
+    assert_eq!(
+        store_sqlite::HostTrust::open(&root, || unreachable!())
+            .unwrap()
+            .secret_key()
+            .unwrap(),
+        [9; 32]
+    );
+}

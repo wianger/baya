@@ -4,13 +4,17 @@
 //! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir>
 //!                [--workspace direct|worktree|snapshot] [--base <commit>]
 //!                [--parent <host>:<session>] [--budget <depth>:<host>:<session>]
-//!                [--v1-steering queue|merge] -- <agent program> [args…]
+//!                [--v1-steering queue|merge] [--hc <program>]
+//!                -- <agent program> [args…]
 //! acp-worker mcp <endpoint>
 //! ```
 //!
-//! `run` serves the session until a client shuts it down. `mcp` is the
+//! `run` serves the session until a client shuts it down. With `--hc`, a
+//! v1 agent is offered the `terminal` capability, served by that herdr
+//! core. `mcp` is the
 //! Coordination MCP server `run` gives the agent.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,6 +23,7 @@ use acp_worker::core::SteerPolicy;
 use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio};
 use acp_worker::runtime::{self, Ports, Stopped};
 use acp_worker::system::{OsRng, SystemClock};
+use acp_worker::terminal::AgentTerminals;
 use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::hex::{hex, unhex};
@@ -27,11 +32,13 @@ use core_schema::worker::WorkerRecord;
 use ipc_local::LocalIpc;
 use ipc_local::presence::Presence;
 use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot};
+use term_herdr::{HcCommand, HerdrRuntime};
 
 const USAGE: &str = "usage:
   acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir> \
 [--workspace direct|worktree|snapshot] [--base <commit>] [--parent <host>:<session>] \
-[--budget <depth>:<host>:<session>] [--v1-steering queue|merge] -- <agent program> [args...]
+[--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
+-- <agent program> [args...]
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -176,6 +183,7 @@ const RUN_ARGS: &[&str] = &[
     "parent",
     "budget",
     "v1-steering",
+    "hc",
 ];
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -206,7 +214,7 @@ fn run(args: &[String]) -> Result<(), String> {
             &root,
             &SessionOrigin {
                 session,
-                agent,
+                agent: agent.clone(),
                 workspace,
                 parent,
                 budget,
@@ -239,6 +247,17 @@ fn run(args: &[String]) -> Result<(), String> {
             args: vec!["mcp".to_owned(), endpoint.0.clone()],
         }],
         v1_steering,
+        terminals: args.get("hc").map(|hc| {
+            let runtime = HerdrRuntime::new(HcCommand {
+                program: PathBuf::from(hc),
+                ..HcCommand::default()
+            });
+            let labels = BTreeMap::from([
+                ("cockpit.session".to_owned(), hex(&session.0)),
+                ("cockpit.agent".to_owned(), agent.clone()),
+            ]);
+            Arc::new(AgentTerminals::new(Arc::new(runtime), labels))
+        }),
         client_name: "cockpit".to_owned(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
     };

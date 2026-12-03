@@ -83,6 +83,17 @@ impl Harness {
         worktree: &Path,
         store: Option<MemEventStore>,
     ) -> Self {
+        Self::with_terminals(protocol, script, worktree, store, None)
+    }
+
+    /// [`Harness::start`], offering the agent `terminals`.
+    pub(crate) fn with_terminals(
+        protocol: Protocol,
+        script: Script,
+        worktree: &Path,
+        store: Option<MemEventStore>,
+        terminals: Option<Arc<acp_worker::terminal::AgentTerminals>>,
+    ) -> Self {
         let clock = ManualClock::new(UnixMillis(1_000));
         let store = store.unwrap_or_else(|| MemEventStore::new(testkit::contract::origin(SESSION)));
         let logs = Arc::new(Mutex::new(Vec::new()));
@@ -98,6 +109,7 @@ impl Harness {
             cwd: worktree.to_owned(),
             mcp: Vec::new(),
             v1_steering: SteerPolicy::CancelAndMerge,
+            terminals,
             client_name: "cockpit".to_owned(),
             client_version: "test".to_owned(),
         };

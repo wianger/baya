@@ -7,6 +7,9 @@
 //!
 //! [repos]
 //! web = "/home/me/src/web"     # aliases other hosts may name in session_spawn
+//!
+//! [terminal]
+//! hc = "/opt/herdr/hc"         # optional: the herdr core for agents' terminals
 //! ```
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
@@ -24,6 +27,24 @@ pub struct Config {
     /// Repository aliases: name → absolute path on this host.
     #[serde(default)]
     pub repos: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub terminal: Terminal,
+}
+
+/// Where agents' terminals run (the v1 `terminal` capability).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Terminal {
+    /// herdr's `hc`; a bare name is looked up on `PATH`.
+    pub hc: PathBuf,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self {
+            hc: PathBuf::from("hc"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -132,6 +153,11 @@ mod tests {
         assert_eq!(config.agents["codex"].read_only_mode, None);
         assert_eq!(config.repo("web"), Some(PathBuf::from(root)));
         assert_eq!(config.repo("relative/path"), None);
+        assert_eq!(config.terminal.hc, PathBuf::from("hc"));
+        let config = Config::parse("[terminal]\nhc = \"/opt/hc\"\n")
+            .ok()
+            .unwrap();
+        assert_eq!(config.terminal.hc, PathBuf::from("/opt/hc"));
     }
 
     #[test]
