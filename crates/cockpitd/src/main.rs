@@ -12,10 +12,24 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cockpitd::daemon::{self, Report, Settings};
+use core_ports::{PortError, PortResult, PushOutcome, PushSink, SealedPush};
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+
+/// Pushes go nowhere until a push relay is configured: each is refused,
+/// and the daemon logs it.
+#[derive(Clone, Copy, Debug)]
+struct NoRelay;
+
+impl PushSink for NoRelay {
+    fn send(&self, _push: SealedPush) -> impl Future<Output = PortResult<PushOutcome>> + Send {
+        std::future::ready(Err(PortError::Refused(
+            "no push relay is configured".to_owned(),
+        )))
+    }
+}
 
 #[expect(clippy::print_stderr, reason = "the daemon's log is its stderr")]
 fn fail(message: &str) -> ExitCode {
@@ -56,7 +70,7 @@ fn main() -> ExitCode {
     };
     runtime.block_on(async move {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let daemon = match daemon::open(LocalIpc, settings, reports).await {
+        let daemon = match daemon::open(LocalIpc, NoRelay, settings, reports).await {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };

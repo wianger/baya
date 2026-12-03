@@ -606,6 +606,8 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "ipc-local",
+ "net-iroh",
+ "push-seal",
  "serde",
  "store-sqlite",
  "tempfile",
@@ -2953,6 +2955,17 @@ name = "push-relay"
 version = "0.1.0"
 
 [[package]]
+name = "push-seal"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "core-schema",
+ "curve25519-dalek",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3827,13 +3840,17 @@ name = "testkit"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cockpitd",
  "core-ports",
  "core-schema",
  "ed25519-dalek",
  "futures",
  "ipc-local",
+ "net-iroh",
+ "push-seal",
  "rustix",
  "serde_json",
+ "store-sqlite",
  "tempfile",
  "term-herdr",
  "term-vt",

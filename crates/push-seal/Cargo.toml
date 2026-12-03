@@ -1,0 +1,18 @@
+[package]
+name = "push-seal"
+description = "End-to-end sealing of pushes: HPKE (RFC 9180) base mode, X25519 / HKDF-SHA256 / ChaCha20Poly1305."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chacha20poly1305 = { workspace = true }
+core-schema = { path = "../core-schema" }
+curve25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -35,4 +35,4 @@ pub use layout::{OpenError, StoreRoot};
 pub use reconcile::{
     ReconcileError, ReconcileReport, index_entry, indexed_texts, rebuild_session, reconcile,
 };
-pub use trust::{HOST_TRUST_DB_VERSION, HostTrust};
+pub use trust::{CardStored, HOST_TRUST_DB_VERSION, HostTrust, PushRegistration, Ring};

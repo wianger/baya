@@ -115,7 +115,7 @@ pub struct PathInfo {
 
 /// An authenticated connection to one peer device.
 pub trait Transport: Send + Sync {
-    type Stream: Duplex;
+    type Stream: SplitDuplex;
 
     /// The verified device on the other side.
     fn remote(&self) -> DeviceId;
@@ -420,6 +420,8 @@ pub enum PushPriority {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedPush {
     pub device: DeviceId,
+    /// The device's push-service token: where the push goes.
+    pub token: String,
     pub priority: PushPriority,
     pub ttl: Duration,
     /// Identifies the device's push key.
@@ -428,8 +430,18 @@ pub struct SealedPush {
     pub ct: Vec<u8>,
 }
 
+/// What became of a push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The push service took it.
+    Delivered,
+    /// The push service no longer knows the token (FCM `UNREGISTERED`):
+    /// the registration is dead.
+    TokenInvalidated,
+}
+
 pub trait PushSink: Send + Sync {
-    fn send(&self, push: SealedPush) -> impl Future<Output = PortResult<()>> + Send;
+    fn send(&self, push: SealedPush) -> impl Future<Output = PortResult<PushOutcome>> + Send;
 }
 
 // ---------------------------------------------------------------- remote desktop

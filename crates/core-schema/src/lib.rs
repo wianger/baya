@@ -6,6 +6,7 @@
 
 pub mod codec;
 pub mod collab;
+pub mod control;
 pub mod event;
 pub mod frozen;
 pub mod hex;
@@ -30,10 +31,17 @@ pub const WIRE_ROOTS: &[&NamedType] = &[
     net::EnrollReply::SCHEMA,
     live::LiveFrame::SCHEMA,
     term::TermFrame::SCHEMA,
+    control::Control::SCHEMA,
+    control::PushMessage::SCHEMA,
 ];
 
 /// Hash of [`WIRE_ROOTS`]; peers whose hashes differ refuse each other.
-pub const SCHEMA_HASH: [u8; 32] = schema_hash::hash_roots(WIRE_ROOTS);
+/// A `static`: evaluated once, here, not in every crate that uses it.
+#[allow(
+    long_running_const_eval,
+    reason = "a bounded walk of the schema tree, not a loop"
+)]
+pub static SCHEMA_HASH: [u8; 32] = schema_hash::hash_roots(WIRE_ROOTS);
 
 /// [`SCHEMA_HASH`] as lowercase hex.
 #[must_use]

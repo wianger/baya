@@ -16,7 +16,11 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+cockpitd = { path = "../cockpitd" }
 ipc-local = { path = "../ipc-local" }
+net-iroh = { path = "../net-iroh" }
+push-seal = { path = "../push-seal" }
+store-sqlite = { path = "../store-sqlite" }
 tempfile = { workspace = true }
 term-herdr = { path = "../term-herdr" }
 term-vt = { path = "../term-vt" }

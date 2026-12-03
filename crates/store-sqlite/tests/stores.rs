@@ -189,3 +189,71 @@ fn the_host_key_is_made_once_and_kept() {
         Err(OpenError::VersionMismatch { .. })
     ));
 }
+
+#[test]
+fn the_trust_store_keeps_ring_crl_cards_and_registrations() {
+    use store_sqlite::{CardStored, HostTrust, PushRegistration, Ring};
+    let (_dir, root) = root();
+    let mut trust = HostTrust::open(&root, || [7; 32]).unwrap();
+    assert_eq!(trust.ring().unwrap(), None);
+    let ring = Ring {
+        root_key: [1; 32],
+        host_cert: vec![2; 40],
+        admin_cert: vec![3; 40],
+    };
+    trust
+        .enroll(&ring, &[([4; 16], vec![3; 40])], b"crl-1")
+        .unwrap();
+    assert!(
+        trust.enroll(&ring, &[], b"crl-1").is_err(),
+        "enrolled twice"
+    );
+    assert_eq!(trust.ring().unwrap(), Some(ring));
+    assert_eq!(trust.crl().unwrap(), Some(b"crl-1".to_vec()));
+
+    // The merged CRL and the Admins its entries need.
+    let issuers = [([5; 16], vec![5; 40]), ([4; 16], vec![3; 40])];
+    trust.set_crl(b"crl-2", &issuers).unwrap();
+    assert_eq!(trust.crl().unwrap(), Some(b"crl-2".to_vec()));
+    assert_eq!(trust.admins().unwrap(), vec![vec![3; 40], vec![5; 40]]);
+
+    // The newest card of each host.
+    let stored = CardStored::Stored;
+    let older = CardStored::Older;
+    assert_eq!(trust.put_card(&[9; 32], 10, b"ten").unwrap(), stored);
+    assert_eq!(trust.put_card(&[9; 32], 10, b"also ten").unwrap(), older);
+    assert_eq!(trust.put_card(&[9; 32], 5, b"five").unwrap(), older);
+    assert_eq!(trust.put_card(&[9; 32], 11, b"eleven").unwrap(), stored);
+    assert_eq!(trust.put_card(&[8; 32], 1, b"other").unwrap(), stored);
+    assert_eq!(
+        trust.cards().unwrap(),
+        vec![b"other".to_vec(), b"eleven".to_vec()]
+    );
+    trust.forget_card(&[8; 32]).unwrap();
+    assert_eq!(trust.cards().unwrap(), vec![b"eleven".to_vec()]);
+
+    // A token the push service dropped goes; a newer one stays.
+    let registration = |token: &str| PushRegistration {
+        device: [6; 32],
+        token: token.to_owned(),
+        push_key: [7; 32],
+        kid: [8; 8],
+        binding: vec![9; 64],
+    };
+    trust.register(&registration("old")).unwrap();
+    trust.register(&registration("new")).unwrap();
+    assert_eq!(trust.registrations().unwrap(), vec![registration("new")]);
+    assert!(!trust.token_invalidated(&[6; 32], "old").unwrap());
+    assert_eq!(trust.registrations().unwrap().len(), 1);
+    assert!(trust.token_invalidated(&[6; 32], "new").unwrap());
+    assert_eq!(trust.registrations().unwrap(), Vec::new());
+    trust.register(&registration("again")).unwrap();
+    trust.unregister(&[6; 32]).unwrap();
+    assert_eq!(trust.registrations().unwrap(), Vec::new());
+
+    // All of it survives a reopen.
+    drop(trust);
+    let trust = HostTrust::open(&root, || unreachable!()).unwrap();
+    assert_eq!(trust.crl().unwrap(), Some(b"crl-2".to_vec()));
+    assert_eq!(trust.cards().unwrap().len(), 1);
+}

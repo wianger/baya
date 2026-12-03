@@ -16,17 +16,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use core_ports::{EventStore as _, IndexStore as _, WorkerEndpoint, WorkerIpc};
+mod front;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use core_ports::{
+    EventStore as _, IndexStore as _, PortResult, PushOutcome, PushSink, Transport, WorkerEndpoint,
+    WorkerIpc,
+};
 use core_schema::collab::{
     Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil, Workspace,
     WorkspaceMode,
 };
+use core_schema::control::{PendingApproval, Reply};
 use core_schema::event::Event;
 use core_schema::hex::{hex, unhex};
-use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
+use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, WorkerRequest};
 use ipc_local::presence::{self, Found};
-use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, StoreRoot};
+use store_sqlite::{Access, HostTrust, SqliteEventStore, SqliteIndexStore, StoreRoot};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -160,6 +169,65 @@ enum Msg {
         ticket: Ticket,
         result: Option<core_schema::collab::Waited>,
     },
+    Peer {
+        id: u64,
+        event: front::PeerEvent,
+    },
+    /// The answer to a peer's request, worked out on a task.
+    Replied {
+        peer: u64,
+        id: u32,
+        reply: Reply,
+    },
+    Pushed {
+        device: DeviceId,
+        token: String,
+        outcome: PortResult<PushOutcome>,
+    },
+    /// The approvals a session's log shows waiting.
+    Pending {
+        session: SessionId,
+        approvals: Vec<PendingApproval>,
+    },
+}
+
+/// Hands the daemon its peers' connections; made by [`Daemon::peers`].
+#[derive(Clone, Debug)]
+pub struct Handle {
+    msgs: mpsc::UnboundedSender<Msg>,
+    next_peer: Arc<AtomicU64>,
+}
+
+impl Handle {
+    /// Serves a verified peer's connection until it ends. `dialed`: this
+    /// host opened it, so it opens Ch0 too.
+    pub fn serve<T: Transport + 'static>(&self, transport: T, peer: net_iroh::Peer, dialed: bool) {
+        let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
+        let (tx, outbox) = mpsc::unbounded_channel();
+        let msgs = self.msgs.clone();
+        let _ = msgs.send(Msg::Peer {
+            id,
+            event: front::PeerEvent::Connected { peer, tx },
+        });
+        tokio::spawn(async move {
+            let frames = msgs.clone();
+            let ended = front::pump(transport, dialed, outbox, move |frame| {
+                let _ = frames.send(Msg::Peer {
+                    id,
+                    event: front::PeerEvent::Frame(frame),
+                });
+            })
+            .await;
+            let why = match ended {
+                Ok(()) => "closed".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            let _ = msgs.send(Msg::Peer {
+                id,
+                event: front::PeerEvent::Gone(why),
+            });
+        });
+    }
 }
 
 /// The pieces the daemon runs on, made by [`open`].
@@ -167,9 +235,18 @@ enum Msg {
     missing_debug_implementations,
     reason = "holds channels and tasks; nothing to show"
 )]
-pub struct Daemon<I> {
+pub struct Daemon<I, P> {
     ipc: I,
+    push_sink: P,
     host: DeviceId,
+    trust: HostTrust,
+    peers: BTreeMap<u64, front::PeerConn>,
+    next_peer: Arc<AtomicU64>,
+    /// Approvals waiting for a decision, by session and request.
+    pending: BTreeMap<(SessionId, RequestId), PendingApproval>,
+    /// Decided while a log read for pending approvals ran: the read must
+    /// not bring them back.
+    settled: BTreeSet<(SessionId, RequestId)>,
     root: StoreRoot,
     workers_dir: PathBuf,
     config: Config,
@@ -211,14 +288,15 @@ fn log(message: &str) {
 ///
 /// # Errors
 /// The configuration is invalid or a store cannot be opened.
-pub async fn open<I>(
+pub async fn open<I, P>(
     ipc: I,
+    push_sink: P,
     settings: Settings,
     reports: mpsc::UnboundedSender<Report>,
-) -> Result<Daemon<I>, String> {
+) -> Result<Daemon<I, P>, String> {
     let root = StoreRoot::new(settings.root.clone());
     let config = Config::load(root.path()).map_err(|e| e.to_string())?;
-    let trust = store_sqlite::HostTrust::open(&root, random).map_err(|e| e.to_string())?;
+    let trust = HostTrust::open(&root, random).map_err(|e| e.to_string())?;
     let secret = trust.secret_key().map_err(|e| e.to_string())?;
     let host = DeviceId(
         ed25519_dalek::SigningKey::from_bytes(&secret)
@@ -262,7 +340,13 @@ pub async fn open<I>(
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
         ipc,
+        push_sink,
         host,
+        trust,
+        peers: BTreeMap::new(),
+        next_peer: Arc::new(AtomicU64::new(0)),
+        pending: BTreeMap::new(),
+        settled: BTreeSet::new(),
         workers_dir: root.path().join("run").join("workers"),
         root,
         config,
@@ -312,15 +396,25 @@ fn clean_snapshots(root: &StoreRoot) {
     }
 }
 
-impl<I> Daemon<I>
+impl<I, P> Daemon<I, P>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
+    P: PushSink + Clone + 'static,
 {
     /// This host's ID.
     #[must_use]
     pub fn host(&self) -> DeviceId {
         self.host
+    }
+
+    /// Where peers' connections go.
+    #[must_use]
+    pub fn peers(&self) -> Handle {
+        Handle {
+            msgs: self.msgs.clone(),
+            next_peer: self.next_peer.clone(),
+        }
     }
 
     /// Runs until `reports` closes.
@@ -551,7 +645,27 @@ where
         }
         self.spawn_failed(session, "the worker exited before it was ready");
         self.recheck(session);
+        self.approvals_gone(session);
+        self.settled.retain(|(s, _)| *s != session);
         self.report(Report::Dead(session));
+    }
+
+    /// Reads which approvals `session`'s log shows waiting. Started once
+    /// its live events flow, so nothing decided from then on is missed.
+    fn read_pending(&mut self, session: SessionId) {
+        self.settled.retain(|(s, _)| *s != session);
+        let (root, msgs, host) = (self.root.clone(), self.msgs.clone(), self.host);
+        tokio::spawn(async move {
+            let Ok(store) = SqliteEventStore::open(&root, session, Access::Reader) else {
+                return;
+            };
+            let Ok(log) = store_sqlite::read_all(&store).await else {
+                return;
+            };
+            let events: Vec<Event> = log.into_iter().map(|p| p.event).collect();
+            let approvals = front::pending_in(host, session, &events);
+            let _ = msgs.send(Msg::Pending { session, approvals });
+        });
     }
 
     // ------------------------------------------------------------ messages
@@ -605,6 +719,21 @@ where
                 }
                 self.deliver(vec![Answer { to, outcome }]);
             }
+            Msg::Peer { id, event } => self.peer_event(id, event),
+            Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
+            Msg::Pushed {
+                device,
+                token,
+                outcome,
+            } => self.pushed(device, &token, outcome),
+            Msg::Pending { session, approvals } => {
+                let settled = &self.settled;
+                let approvals = approvals
+                    .into_iter()
+                    .filter(|a| !settled.contains(&(session, a.request_id)))
+                    .collect();
+                self.pending_found(session, approvals);
+            }
             Msg::WaitChecked { ticket, result } => {
                 let Some(waited) = result else { return };
                 if self.waits.remove(&ticket).is_some() {
@@ -645,6 +774,7 @@ where
                 self.report(Report::Live(session));
                 self.started(session);
                 self.recheck(session);
+                self.read_pending(session);
             }
             Heard::Coordinate { id, request } => {
                 let ticket = Ticket { session, id };
@@ -664,6 +794,7 @@ where
                 }
             }
             Heard::Event(persisted) => {
+                self.approval_event(session, &persisted.event);
                 if matches!(
                     persisted.event,
                     Event::TurnEnded { .. } | Event::ApprovalRequested(_)

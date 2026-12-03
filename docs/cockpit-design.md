@@ -49,7 +49,7 @@
 |---|---|---|---|
 | L0 纯模型 | `core-schema`, `core-reducer` | serde、postcard、postcard-schema、thiserror | tokio、任何 I/O、SQLite、网络、时钟/随机（由调用方传入） |
 | L1 端口 | `core-ports` | L0、futures | 具体实现 |
-| L2 适配器 | `store-sqlite`, `net-iroh`, `term-herdr`, `term-vt`, `push-client`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
+| L2 适配器 | `store-sqlite`, `net-iroh`, `term-herdr`, `term-vt`, `push-client`, `push-seal`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
 | L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
 - `core-ports` traits：`Transport`（`control()`/`live()`/`terminal()` 长流、`open_sync()`/`open_blob()` 短流、`datagrams()`、`max_datagram_size()`、`path() -> PathInfo{kind: Direct|Relay, rtt, local_scope}`）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`HardwareSigner`、`Clock`、`Rng`。
@@ -71,7 +71,7 @@
 ```
 crates/
   core-schema/ core-reducer/ core-ports/                                  # L0/L1
-  store-sqlite/ net-iroh/ term-herdr/ term-vt/ push-client/ screen-sunshine/ ipc-local/ vcs/   # L2
+  store-sqlite/ net-iroh/ term-herdr/ term-vt/ push-client/ push-seal/ screen-sunshine/ ipc-local/ vcs/   # L2
   acp-worker/ cockpitd/ cockpit-cli/ push-relay/ mobile-ffi/ desktop-tui/  # L3
   testkit/                                                                 # 内存实现 + 假 Agent + e2e
 xtask/          # check-layers, gen-contracts, android-build
@@ -635,3 +635,17 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a887df4）在交替屏幕变窄时不重排，切开的宽字符把头部留在新的最后一列；随后该行的 CSI `@`（ICH）清理“右边界的宽字符及其尾部”时越过行尾一格。Debug 构建是断言失败，主机的 Release 构建（ReleaseFast）则是越界写，主机上任何程序都能触发。上游已在 e6db5b633（2026-10-04）修复，但之后的上游要求 Zig 0.16 以上，`libghostty-vt` 也没有新版本。
 
 处理：`vendor/libghostty-vt-sys` 原样携带 0.2.2，构建脚本只多一步：克隆固定提交后按名称顺序 `git apply` `patches/` 里的补丁（当前只有 e6db5b633 的回移植）。克隆强制 LF，补丁文件标为 `-text`，Windows 上照样逐字节应用；源码戳记包含提交与全部补丁，补丁一变即重新获取。根 `Cargo.toml` 以 `[patch.crates-io]` 指向它，`vendor/*` 不是 workspace 成员，不受本仓库的 lint 管辖。`term-vt/tests/resize.rs` 固定复现路径：4 列交替屏幕写入 `ab中`，缩到 3 列后宽字符整体清除，ICH 在行内右移。上游发布含此修复且仍支持 Zig 0.15 的版本时，删掉 vendor 与 patch 条目。
+
+### 2026-12-03 · P6：Ch0 控制面、审批扇出与推送密封
+
+- `host_trust.db`（布局版本 2）补齐：`ring`（Root 公钥、本机 `DeviceCert`、签发它的 `AdminCert`，入网时写一次，主机只入网一次，换环需要新身份）、`admins`（已知 `AdminCert`）、`crl`（合并后的 CRL；冻结格式的 CRL 没有版本号，是只增不减的集合，合并由 `TrustRing` 做，库里存结果）、`peers`（每台主机最新的 `HostCard`，只有更新的 `updated_at` 才替换）、`push`（推送注册）。`TokenInvalidated` 按“设备 + 该 token”删除，设备期间换了新 token 的注册保留。
+- `core-schema::control`：Ch0 帧 `Control{Request{id, body} | Reply{id, body} | Notice}`，进入 `WIRE_ROOTS`，所以 `SCHEMA_HASH` 与 Hello 契约已刷新。`SCHEMA_HASH` 与 `WORKER_SCHEMA_HASH` 一样改为 `static`（编译期哈希在每个使用方 crate 触发 `long_running_const_eval`）。推送明文 `PushMessage{Approval{approval, ttl_secs} | Cancel{host, request_id}}` 同属 `SCHEMA_HASH`：它是主机与手机之间的格式，`PUSH_SCHEMA_HASH` 只覆盖主机与 push-relay 之间的线。
+- 新 L2 crate `push-seal`：RFC 9180 HPKE base 模式（X25519 / HKDF-SHA256 / ChaCha20Poly1305，单次），基于工作区已锁定的 curve25519-dalek 5、sha2 0.11、chacha20poly1305 0.11 自行实现，HMAC 也在其中：现成的 `hpke` 与 `hkdf` crate 会引入第二代摘要与曲线库，违反 `multiple-versions = "deny"`。以 RFC 9180 A.2.1 的密钥派生、密钥日程与首条密文以及 RFC 4231 的 HMAC 向量验证，并拒绝全零 DH 输出。推送密文 = 封装公钥 32 字节 ‖ 密文，`info = "cockpit-push-v1"`，`kid` 作为附加数据。cockpitd 封装，mobile-ffi（P7）解封。`deny.toml` 为 iroh 的 aes-gcm 0.10 留下的上一代 `aead` / `universal-hash` 加了与既有条目同类的跳过项。
+- `PushSink` 端口：`SealedPush` 带 FCM token（relay 无状态，不认识设备），`send` 返回 `PushOutcome{Delivered | TokenInvalidated}`。
+- `Transport::Stream` 要求 `SplitDuplex`，`IrohStream` 补上拆分：Ch0 要一边等帧一边发帧。
+- cockpitd 的对端（`daemon/front.rs`）：每条连接一个 Ch0 泵，由拨号方打开 Ch0；其余通道暂时丢弃。审批：worker 的 `ApprovalRequested` → 通知所有已连客户端（`Client` 与 `Admin`），向所有注册设备发 `HIGH` 推送（ttl = 剩余时间）。决议：客户端 `Resolve` → worker，`Stale` 与 `AlreadyResolved` 都回 `Stale`。worker 的 `ApprovalResolved` → 向决议设备以外的客户端发 `Cancel`，并向其余注册设备发 `NORMAL` 推送（ttl = 剩余时间，已过期则不推）。`RegisterPush` 必须带设备密钥对“设备、token、推送公钥、kid”的签名（域分隔串 `cockpit-push-binding-v1`）。
+
+正文未写明、按“更严格、更简单”补定的：
+- cockpitd 重启后的待审批：worker 连上并开始实时推送后，再读它的日志，取“已请求、未决议”的审批（worker 日志的不变量：每个请求最终都有决议，worker 重启时取消旧请求）。实时流里先看到的决议会被记下，读日志的结果不会把它复活。读到的待审批只发给已连客户端，不重推：它们在发起时已推过。worker 死去时，它的待审批向客户端与设备发 `Cancel`。
+- 客户端连上时收到全部待审批。
+- 未配置 push-relay 时，cockpitd 的推送一律以“未配置”失败并记日志，不静默丢弃。

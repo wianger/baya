@@ -1,7 +1,7 @@
 //! [`Duplex`] over one QUIC bidirectional stream: `[length u32 BE][payload]`
 //! frames, each at most [`MAX_FRAME_LEN`] bytes.
 
-use core_ports::{CloseReason, Duplex, PortError, PortResult};
+use core_ports::{CloseReason, Duplex, FrameSink, FrameSource, PortError, PortResult, SplitDuplex};
 use core_schema::codec::{self, MAX_FRAME_LEN};
 use iroh::endpoint::{
     ConnectionError, ReadError, ReadExactError, RecvStream, SendStream, VarInt, WriteError,
@@ -118,5 +118,38 @@ impl Duplex for IrohStream {
 
     fn finish(&mut self) -> impl Future<Output = PortResult<()>> + Send {
         std::future::ready(self.send.finish().map_err(|_| PortError::Closed))
+    }
+}
+
+/// The sending half of a split [`IrohStream`].
+#[derive(Debug)]
+pub struct IrohSink(SendStream);
+
+/// The receiving half of a split [`IrohStream`].
+#[derive(Debug)]
+pub struct IrohSource(RecvStream);
+
+impl FrameSink for IrohSink {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        IrohStream::write_frame(&mut self.0, &frame).await
+    }
+
+    fn finish(&mut self) -> impl Future<Output = PortResult<()>> + Send {
+        std::future::ready(self.0.finish().map_err(|_| PortError::Closed))
+    }
+}
+
+impl FrameSource for IrohSource {
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        IrohStream::read_frame(&mut self.0).await
+    }
+}
+
+impl SplitDuplex for IrohStream {
+    type Sink = IrohSink;
+    type Source = IrohSource;
+
+    fn split(self) -> (IrohSink, IrohSource) {
+        (IrohSink(self.send), IrohSource(self.recv))
     }
 }

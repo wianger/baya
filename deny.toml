@@ -50,6 +50,8 @@ skip = [
     { crate = "inout@0.1", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4" },
     { crate = "crypto-common@0.1", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4" },
     { crate = "cpufeatures@0.2", reason = "aes 0.8 in noq-proto, as cipher@0.4" },
+    { crate = "aead@0.5", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4; push-seal is on 0.6" },
+    { crate = "universal-hash@0.5", reason = "ghash in aes-gcm 0.10 (noq-proto), as cipher@0.4" },
     { crate = "getrandom@0.2", reason = "ring 0.17 (rustls and noq crypto); iroh itself is on getrandom 0.4" },
     { crate = "windows-sys@0.45", reason = "jni 0.21 (netdev, Android only)" },
     { crate = "jni@0.21", reason = "netdev (netwatch) on Android; n0-dns-resolver is on jni 0.22" },
