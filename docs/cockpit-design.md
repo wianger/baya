@@ -435,3 +435,68 @@ P3 修正（P4 的 Windows CI 暴露）：主机丢弃 `Enrolled`（持久化失
 
 验收结论：GitHub CI 全绿（run 47066821454：rust Linux / rust windows-2022 / deny / android）。两个平台都对真实 hc 0.1.23 跑过运行时契约与端到端测试，包括 viewer 落后后的重绘收敛。
 
+
+### 2026-12-03 · P5
+
+ACP 依据：`agent-client-protocol` 5.6.1（schema 1.22.0），特性 `unstable_protocol_v2`、`unstable_agent_skills`、`unstable_end_turn_token_usage`、`unstable_speed_config_category`、`unstable_session_cursors`。四个真实 Agent 均实测，不移植旧 host 代码。
+
+偏离与补充：
+- **schema 修订**（`core-schema`，SCHEMA_HASH 与 WORKER_SCHEMA_HASH 已重新生成）：
+  - 计划按 `PlanId` 成实体，正文为 `Items | Markdown | Removed`（墓碑）。
+  - `BlockContent` 为 Thinking、Text、Image、Audio、ResourceLink、Resource、Skill；没有任何来源产生的 Code 已删除。
+  - `ToolCall` 增加 name；`ToolKind`、`ToolStatus`、`ApprovalKind` 都有 `Other`/`Unknown` 兜底；`ToolContent` = Content | Diff{changes, patch} | Terminal | Session。
+  - 新实体 `TerminalUpsert`（Agent 自带的终端，输出尾部有上限）、`CompactionUpsert`、`Notice`（Agent 的通知与 `AdapterGap{raw}`）。
+  - `StateField` = Title、Activity、Usage、Context、Commands、ConfigOptions、Agent{name, title, version, protocol}、FenceEpoch。模式与模型都归入 ConfigOptions，v1 的 modes 升维成其中一项。
+  - `TurnEnded.stop` 是 `Option`：Agent 没说为什么结束时为 `None`。`ApprovalResolved.by_device` 是 `Option`：Agent 撤回问题或 turn 先结束时没有设备作答。
+- **turn 与 prompt**：
+  - TurnId 由 worker 分配，v2 也一样，因为 v2 线上没有 turn ID。v2 的 turn 边界只看 `state_update` 的 Running → Idle。
+  - `PromptQueued{turn_target}`：Running 期间的 prompt 进队列，下一个 turn 一次性带上全部排队的 prompt。重发同一 `PromptId` 得到同样的回复。worker 重启后队列按入队顺序（`created_seq`）恢复。
+  - Agent 掉线时，正在取消的 turn 以 `Cancelled` 结束，其余运行中的 turn 以 `Error(原因)` 结束。
+  - v1 的 `session/prompt` 返回值、v2 的 `set_config` 回复与 prompt 失败都进入与通知同一条有序通道，线上顺序即折叠顺序。
+- **v1 升维细节**：
+  - SDK 回退到 v1 时会另开一条 Agent 连接（我们的 v1 initialize 参数与 v2 不同），所以假 Agent 在 v1 下看到的报价是 `[1, 2]`。
+  - v1 的 Diff 只有新旧全文，升维时算出 git patch；缺消息 ID 的 v1 Agent 由适配层补发。
+  - `session/load` 期间 Agent 回放的历史一律丢弃：worker 已经有这些历史。
+  - Steering 默认“取消并合并”（`--v1-steering merge`），可选 `queue`。Draining 超时（5 s）只以替换 Agent 结束，不伪造 Idle。
+- **沙箱**：
+  - fs 能力的路径一律先 realpath，必须落在会话 worktree 内，符号链接逃逸被拒。
+  - 不设资源上限：文档没有给出数值，臆造的上限只会误杀正常构建。Job Object 只用于绑定生命周期（`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION`），worker 一死，Agent 随之终止。
+  - Linux 用 `setsid` 脱离（不用 `systemd-run`，不依赖用户 systemd 会话）。Agent 在 stdin 读到 EOF 时退出，即随 worker 一同结束。
+  - v1 的 `terminal` 能力暂不声明：worker 尚未接入 TerminalRuntime（P6 随 cockpitd 一起接），按“只声明真正实现的能力”处理。四个实测 Agent 都自带 shell，不受影响。
+- **unsafe 白名单补充**：`acp-worker` 的 Windows detach 模块（Job Object，依赖中没有安全封装），模块级 `#![expect(unsafe_code, reason)]` 并逐块写 SAFETY。
+- **存活发现**（`ipc-local::presence`）：
+  - Windows 文件锁是强制锁，被锁住的文件别人读不了，所以 endpoint 不写在锁文件里，而写在旁边的 `<session>.worker`（postcard `WorkerRecord`，先写 `.partial` 再改名）。
+  - `claim` 只拿锁，并删掉死去前任留下的记录；`publish` 在 worker 开始监听之后才写记录。这样，找到记录的人一定连得上。有锁无记录 = `Starting`。
+  - 锁文件永不删除。扫描能拿到锁 = worker 已死：在锁内清理记录，报告 `Dead`。`claim` 最多等 1 s，让正在清理的扫描先放手。
+  - 会话库由 worker 自己创建（首次 `run` 时），cockpitd 不碰。
+- **WorkerIpc**：流必须能拆成独立的发送端与接收端（`SplitDuplex` → `FrameSink`/`FrameSource`）：`recv` 不是取消安全的，不能和发送放进同一个 select。回复可以乱序，按 `id` 对应。
+- **Coordination**：
+  - MCP 工具为 `claim`、`release`、`wait{resource | topic}`、`notify`。`wait{topic}` 映射为新增的 `CoordRequest::Listen`，由下一条 `notify` 以 `CoordOutcome::Message{from, message}` 唤醒。
+  - cockpitd 的仲裁表只在内存里。worker 在新仲裁者订阅后发 `FromWorker::Holding{resources}` 报告自己持有的资源。首次扫描时存活的 worker 全部报到之前，所有请求都回 `Unavailable`（可重试），避免把别人持有的资源再发出去。
+  - 成环的 wait 立即回 `Deadlock{cycle}`；worker 断开即释放其持有、撤销其等待，并把资源交给下一个等待者。
+- **ACP 中会话以外的消息**：
+  - `auth/status_update`：`unauthenticated` 转成一条“需要登录”的 Notice，其余状态不影响会话。账户信息（邮箱、组织）绝不写入会话日志。
+  - `_` 开头的扩展通知按 ACP 扩展性规则忽略。
+  - `cursor_update`（v1 与 v2）：只是供 fork、rewind 等方法使用的位置，Cockpit 不调用这些方法，因此显式忽略。
+- **测试设施**：
+  - testkit 假 Agent 同时讲 v1 与 v2，脚本步骤包括思考、说话、工具、编辑、审批、计划、标题、用量、等待取消、挂起，以及调用 Coordination MCP。`fake-acp-agent` 是它的进程版。
+  - `cargo xtask e2e` 构建 `acp-worker`、`cockpitd`、`fake-acp-agent`，再运行需要真实进程的测试（CI 的 Linux 与 Windows 都跑）。`cargo xtask e2e --agent` 配合 `COCKPIT_AGENT`（可加 `COCKPIT_AGENT_MODE`、`COCKPIT_AGENT_ASKS=no`）驱动真实 Agent。
+
+验收：
+- **等价**（`acp-worker/tests/equivalence.rs`）：同一脚本分别以 v2 与 v1 跑完，物化状态逐字段相等（Agent 字段的协议版本除外），零 `AdapterGap`。连跑 30 次稳定。
+- **崩溃 → Stale**（`acp-worker/tests/runtime.rs`，v1 与 v2 各一例）：worker 在审批悬而未决时崩溃；新 worker 接管会话，fence 前移，旧决议返回 `Stale`，悬着的 turn 以 `Error` 结束，Agent 被要求恢复原会话。另有 v2 原生 steering、v1 取消并合并、v1 Agent 不排空被替换三例。
+- **真实进程**（`testkit/tests/workers.rs`，经 `cargo xtask e2e`）：
+  - 两个 worker（v2、v1）在 cockpitd 下运行。A 的 Agent 通过 MCP → worker → cockpitd 拿到资源；B 停在一个审批上。
+  - SIGKILL / `TerminateProcess` 同时结束 cockpitd 与 B。A 继续工作，此时协调回“不可用”。
+  - cockpitd 重启：报告 A 存活、B 已死并清理；新的 C 去 claim 时得知资源仍归 A，说明持有关系在重启后从 worker 重新学到了。
+  - B 的会话由新 worker 恢复，向死去的 worker 要的决议返回 `Stale`。
+- **真实 Agent**（`testkit/tests/agents.rs`，2026-12-03 本机）：
+
+  | Agent | 版本 | 协商 | 完整 turn | 审批 | steering |
+  |---|---|---|---|---|---|
+  | claude-agent-acp | 0.113.0 | v2 | 通过 | 通过（模式 `default`；默认的 `auto` 不询问） | 原生：`SteerAccepted`，并入运行中的 turn |
+  | codex-acp | 2.12.1 | v2 | 通过 | 通过（模式 `read-only`；其余模式不询问写入） | 原生：`SteerAccepted` |
+  | pi-acp | 0.0.35 | v1 | 通过 | 不适用：pi-acp 从不发 `session/request_permission` | 模拟：`SteerQueued`，turn 2 `Cancelled`，合并后的 turn 3 完成 |
+  | dsh acp（deepseek-harness-acp） | 0.0.1 | v1 | 本机缺 DeepSeek 凭据，Agent 自己报错（`dsh headless` 同样失败）；worker 以 `TurnEnded(Error(原因))` 如实呈现 | 待配置凭据后补测 | 同左 |
+
+  三个能跑的 Agent 均零 `AdapterGap`。

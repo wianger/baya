@@ -1,0 +1,345 @@
+//! Real processes for tests: the daemon, workers, agents and a worker
+//! client. The binaries come from `cargo xtask e2e` (`COCKPIT_BIN_DIR`).
+
+#![allow(dead_code, reason = "each test uses part of the support")]
+
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
+
+use core_ports::{
+    FrameSink as _, FrameSource as _, SplitDuplex as _, WorkerEndpoint, WorkerIpc as _,
+};
+use core_schema::codec;
+use core_schema::event::{BlockContent, Event};
+use core_schema::hex::hex;
+use core_schema::ids::{FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId};
+use core_schema::live::LiveBody;
+use core_schema::worker::{
+    FromWorker, ToWorker, WORKER_SCHEMA_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
+};
+use ipc_local::LocalIpc;
+use ipc_local::presence::{self, Found};
+use tokio::sync::mpsc;
+
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
+pub(crate) fn bin(name: &str) -> PathBuf {
+    let dir = std::env::var_os("COCKPIT_BIN_DIR").expect("run through `cargo xtask e2e`");
+    PathBuf::from(dir).join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// A session ID no other run on this machine uses (pipe names are global
+/// on Windows).
+pub(crate) fn session(n: u8) -> SessionId {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut random = [n; 10];
+    random[1..5].copy_from_slice(&std::process::id().to_be_bytes());
+    random[5..9].copy_from_slice(&now.subsec_nanos().to_be_bytes());
+    SessionId::from_v7(u64::try_from(now.as_millis()).unwrap(), random)
+}
+
+/// A process killed when the test ends, however it ends.
+pub(crate) struct Process(pub(crate) Child);
+
+impl Process {
+    pub(crate) fn kill(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(crate) struct Daemon {
+    pub(crate) process: Process,
+    lines: std_mpsc::Receiver<String>,
+    /// Said, in any order.
+    seen: std::cell::RefCell<Vec<String>>,
+}
+
+impl Daemon {
+    pub(crate) fn start(root: &Path) -> Self {
+        let mut child = Command::new(bin("cockpitd"))
+            .arg("--root")
+            .arg(root)
+            .stdout(Stdio::piped())
+            .stderr(log_file(root, "cockpitd"))
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            process: Process(child),
+            lines,
+            seen: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Waits until the daemon has said `line`, in any order with others.
+    pub(crate) fn expect(&self, line: &str) {
+        if self.seen.borrow().iter().any(|l| l == line) {
+            return;
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let got = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("cockpitd never said `{line}`: {e}"));
+            let found = got == line;
+            self.seen.borrow_mut().push(got);
+            if found {
+                return;
+            }
+        }
+    }
+}
+
+/// Prints every process's log if the test fails.
+pub(crate) struct Logs(pub(crate) PathBuf);
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.0) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "log") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                #[expect(clippy::print_stderr, reason = "the failing test's evidence")]
+                {
+                    eprintln!("--- {}\n{text}", path.display());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn log_file(root: &Path, name: &str) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(format!("{name}.log")))
+        .unwrap()
+}
+
+pub(crate) fn workers_dir(root: &Path) -> PathBuf {
+    root.join("run").join("workers")
+}
+
+pub(crate) fn text(s: &str) -> Vec<core_schema::event::Block> {
+    vec![core_schema::event::Block {
+        id: core_schema::ids::BlockId(0),
+        content: BlockContent::Text(s.to_owned()),
+    }]
+}
+
+/// The fake agent's command line.
+pub(crate) fn fake(protocol: &str, scenario: &str) -> Vec<OsString> {
+    vec![
+        bin("fake-acp-agent").into(),
+        protocol.into(),
+        scenario.into(),
+    ]
+}
+
+pub(crate) fn start_worker(root: &Path, cwd: &Path, id: SessionId, agent: &[OsString]) -> Process {
+    let child = Command::new(bin("acp-worker"))
+        .arg("run")
+        .arg("--root")
+        .arg(root)
+        .args(["--session", &hex(&id.0), "--agent", "e2e", "--cwd"])
+        .arg(cwd)
+        .arg("--")
+        .args(agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log_file(root, &hex(&id.0)))
+        .spawn()
+        .unwrap();
+    Process(child)
+}
+
+/// A client connection to one worker.
+pub(crate) struct Client {
+    sink: <ipc_local::LocalStream as core_ports::SplitDuplex>::Sink,
+    frames: mpsc::UnboundedReceiver<FromWorker>,
+    next_id: u32,
+    /// How long any one wait may take.
+    pub(crate) wait: Duration,
+    /// Every adapter gap the worker reported, as raw JSON.
+    pub(crate) gaps: Vec<String>,
+}
+
+impl Client {
+    pub(crate) async fn connect(root: &Path, id: SessionId) -> Self {
+        let deadline = Instant::now() + WAIT;
+        let endpoint = loop {
+            if let Found::Live { record, .. } = presence::probe(&workers_dir(root), id).unwrap() {
+                break WorkerEndpoint(record.endpoint);
+            }
+            assert!(Instant::now() < deadline, "the worker never came up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut stream = LocalIpc.connect(&endpoint).await.unwrap();
+        let hello = WorkerHello {
+            schema_hash: WORKER_SCHEMA_HASH,
+            build_version: "e2e".to_owned(),
+            session: None,
+        };
+        assert_eq!(
+            ipc_local::hello(&mut stream, &hello).await.unwrap().session,
+            Some(id)
+        );
+        let (sink, mut source) = stream.split();
+        let (tx, frames) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = source.recv().await {
+                if tx.send(codec::decode(&frame).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut client = Self {
+            sink,
+            frames,
+            next_id: 0,
+            wait: WAIT,
+            gaps: Vec::new(),
+        };
+        let caught_up = client
+            .ask(WorkerRequest::Subscribe {
+                after: Seq(0),
+                arbiter: false,
+            })
+            .await;
+        assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));
+        client
+    }
+
+    pub(crate) async fn until<T>(&mut self, mut pick: impl FnMut(&FromWorker) -> Option<T>) -> T {
+        let (frames, gaps) = (&mut self.frames, &mut self.gaps);
+        tokio::time::timeout(self.wait, async {
+            loop {
+                let frame = frames.recv().await.expect("the worker went away");
+                if let FromWorker::Live(LiveBody::Event(p)) = &frame
+                    && let Event::Notice(n) = &p.event
+                    && let core_schema::event::NoticeSource::AdapterGap { raw } = &n.source
+                {
+                    gaps.push(raw.clone());
+                }
+                if let Some(found) = pick(&frame) {
+                    return found;
+                }
+            }
+        })
+        .await
+        .expect("timed out")
+    }
+
+    pub(crate) async fn ask(&mut self, request: WorkerRequest) -> Result<WorkerReply, WorkerError> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.sink
+            .send(codec::encode(&ToWorker { id, request }))
+            .await
+            .unwrap();
+        self.until(|f| match f {
+            FromWorker::Reply { id: got, outcome } if *got == id => Some(outcome.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    pub(crate) async fn event<T>(&mut self, mut pick: impl FnMut(&Event) -> Option<T>) -> T {
+        self.until(|f| match f {
+            FromWorker::Live(LiveBody::Event(p)) => pick(&p.event),
+            _ => None,
+        })
+        .await
+    }
+
+    pub(crate) async fn prompt(&mut self, n: u8) {
+        self.prompt_text(n, "go").await;
+    }
+
+    pub(crate) async fn prompt_text(&mut self, n: u8, text: &str) {
+        let reply = self
+            .ask(WorkerRequest::Prompt {
+                id: PromptId([n; 16]),
+                content: self::text(text),
+            })
+            .await;
+        assert!(
+            matches!(
+                reply,
+                Ok(WorkerReply::PromptAccepted { .. } | WorkerReply::PromptQueued { .. })
+            ),
+            "{reply:?}"
+        );
+    }
+
+    /// The text the fake agent said about coordination in `turn`.
+    pub(crate) async fn coordination(&mut self, turn: TurnId) -> String {
+        let mut said = String::new();
+        loop {
+            let event = self
+                .event(|e| match e {
+                    Event::MessageUpsert(m) if m.id.0 == "coordination" => Some(e.clone()),
+                    Event::TurnEnded { turn: t, .. } if *t == turn => Some(e.clone()),
+                    _ => None,
+                })
+                .await;
+            match event {
+                Event::MessageUpsert(m) => {
+                    said = m
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match &b.content {
+                            BlockContent::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                _ => return said,
+            }
+        }
+    }
+
+    pub(crate) async fn asked(&mut self) -> (RequestId, FenceEpoch) {
+        self.event(|e| match e {
+            Event::ApprovalRequested(r) => Some((r.request_id, r.fence_epoch)),
+            _ => None,
+        })
+        .await
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        let reply = self.ask(WorkerRequest::Shutdown).await;
+        assert_eq!(reply, Ok(WorkerReply::ShuttingDown));
+    }
+}

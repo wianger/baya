@@ -75,8 +75,8 @@ impl Entities {
     }
 
     /// Every entity, unordered.
-    pub fn iter(&self) -> impl Iterator<Item = &Event> {
-        self.map.values().map(|p| &p.event)
+    pub fn iter(&self) -> impl Iterator<Item = &Persisted> {
+        self.map.values()
     }
 
     /// Writes `event` as its entity's newest version, unless that is what

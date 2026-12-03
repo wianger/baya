@@ -73,11 +73,12 @@ pub struct Presence {
 }
 
 impl Presence {
-    /// Takes `session` for this process and publishes `record`.
+    /// Takes `session` for this process. Until [`Presence::publish`], scans
+    /// find it [`Found::Starting`].
     ///
     /// # Errors
     /// [`PortError::Refused`] while another worker runs the session.
-    pub fn claim(dir: &Path, session: SessionId, record: &WorkerRecord) -> PortResult<Self> {
+    pub fn claim(dir: &Path, session: SessionId) -> PortResult<Self> {
         create_dir(dir)?;
         let (lock_path, record_path) = paths(dir, session);
         let lock = open_lock(&lock_path, true).map_err(|e| io_error(&lock_path, &e))?;
@@ -100,14 +101,24 @@ impl Presence {
                 Err(TryLockError::Error(e)) => return Err(io_error(&lock_path, &e)),
             }
         }
-        // Written aside and renamed, so a reader never sees half of it.
-        let partial = record_path.with_extension(format!("{RECORD}.partial"));
-        fs::write(&partial, codec::encode(record)).map_err(|e| io_error(&partial, &e))?;
-        fs::rename(&partial, &record_path).map_err(|e| io_error(&record_path, &e))?;
+        // A dead predecessor's record, if no scan cleaned it up yet.
+        remove(&record_path)?;
         Ok(Self {
             record: record_path,
             _lock: lock,
         })
+    }
+
+    /// Says how to reach this worker: call it once the worker listens, so
+    /// whoever finds the record can connect.
+    ///
+    /// # Errors
+    /// The record cannot be written.
+    pub fn publish(&self, record: &WorkerRecord) -> PortResult<()> {
+        // Written aside and renamed, so a reader never sees half of it.
+        let partial = self.record.with_extension(format!("{RECORD}.partial"));
+        fs::write(&partial, codec::encode(record)).map_err(|e| io_error(&partial, &e))?;
+        fs::rename(&partial, &self.record).map_err(|e| io_error(&self.record, &e))
     }
 }
 

@@ -333,7 +333,8 @@ async fn run(
 fn notification(mapper: &Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<Canonical> {
     let raw = || serde_json::json!({ "method": n.method, "params": n.params }).to_string();
     if n.method != "session/update" {
-        return vec![Canonical::Gap { raw: raw() }];
+        return crate::beyond::notification(n)
+            .unwrap_or_else(|| vec![Canonical::Gap { raw: raw() }]);
     }
     match serde_json::from_value::<v2::UpdateSessionNotification>(n.params.clone()) {
         Ok(update) => mapper.update(update, blobs),

@@ -12,6 +12,7 @@ usage: cargo xtask <command>
 commands:
   check-layers             enforce the crate layering rules (design §P2)
   e2e                      build the host binaries and run the tests that start them
+  e2e --agent              the same with the real agent in COCKPIT_AGENT
   gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
 
@@ -24,7 +25,8 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
-        ["e2e"] => e2e(),
+        ["e2e"] => e2e(None),
+        ["e2e", "--agent"] => e2e(Some("agents")),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
         ["android-build", "--release"] => android::build(true),
@@ -44,7 +46,7 @@ fn main() -> ExitCode {
 
 /// Builds the host's binaries, then runs the tests that start them as real
 /// processes (they are ignored by a plain `cargo test`).
-fn e2e() -> Result<(), String> {
+fn e2e(test: Option<&str>) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let root = workspace_root();
     let run = |args: &[&str], bins: Option<&Path>| {
@@ -84,9 +86,10 @@ fn e2e() -> Result<(), String> {
             "-p",
             "testkit",
             "--test",
-            "workers",
+            test.unwrap_or("workers"),
             "--",
             "--ignored",
+            "--nocapture",
         ],
         Some(&bins),
     )

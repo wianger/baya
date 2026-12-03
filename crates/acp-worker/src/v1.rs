@@ -898,6 +898,9 @@ impl Mapper {
                     cwd: mu(s.cwd).map(|c| c.map(|c| path(&c))),
                 }));
             }
+            // Positions for methods that take a cursor (fork, rewind), and
+            // Cockpit calls none of them.
+            v1::SessionUpdate::CursorUpdate(_) => {}
             other => out.gap(raw(&other)),
         }
         out.events

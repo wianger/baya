@@ -309,7 +309,9 @@ fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
     first.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
     first.prompt(pid(1), text("go")).unwrap();
     activity(&mut first, Activity::Running);
-    first.prompt(pid(2), text("queued")).unwrap();
+    // Queued in the opposite order of their IDs.
+    first.prompt(pid(9), text("first")).unwrap();
+    first.prompt(pid(2), text("second")).unwrap();
     let (request, fence) = ask(&mut first, 1);
     first.take_effects();
     let log = first.entities().since(core_schema::ids::Seq(0));
@@ -330,14 +332,14 @@ fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
         second.resolve(request, fence, DeviceId([1; 32]), Decision::Cancelled),
         Err(WorkerError::Stale)
     );
-    // The queued prompt starts once the agent is back.
+    // The queued prompts start once the agent is back, in their order.
     second.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
     let agent = second.take_effects().agent;
     assert_eq!(
         agent,
         vec![AgentCommand::Prompt {
             turn: TurnId(2),
-            prompts: vec![(pid(2), text("queued"))],
+            prompts: vec![(pid(9), text("first")), (pid(2), text("second"))],
         }]
     );
 }

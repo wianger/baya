@@ -18,18 +18,30 @@ fn record(endpoint: &str) -> WorkerRecord {
     }
 }
 
+fn claimed(dir: &std::path::Path, session: SessionId, endpoint: &str) -> Presence {
+    let claim = Presence::claim(dir, session).unwrap();
+    claim.publish(&record(endpoint)).unwrap();
+    claim
+}
+
 #[test]
 fn a_claim_is_found_live_until_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let workers = dir.path().join("run").join("workers");
     let a = SessionId([0xa; 16]);
     let b = SessionId([0xb; 16]);
-    let claim = Presence::claim(&workers, a, &record("/run/a.sock")).unwrap();
+    let claim = claimed(&workers, a, "/run/a.sock");
     assert!(matches!(
-        Presence::claim(&workers, a, &record("/run/other.sock")),
+        Presence::claim(&workers, a),
         Err(PortError::Refused(_))
     ));
-    let other = Presence::claim(&workers, b, &record("/run/b.sock")).unwrap();
+    let other = Presence::claim(&workers, b).unwrap();
+    // Not listening yet.
+    assert_eq!(
+        presence::probe(&workers, b).unwrap(),
+        Found::Starting { session: b }
+    );
+    other.publish(&record("/run/b.sock")).unwrap();
     assert_eq!(
         presence::scan(&workers).unwrap(),
         vec![
@@ -49,7 +61,7 @@ fn a_claim_is_found_live_until_dropped() {
         Found::Dead { session: a }
     );
     // Claimed again after its worker died.
-    let again = Presence::claim(&workers, a, &record("/run/a2.sock")).unwrap();
+    let again = claimed(&workers, a, "/run/a2.sock");
     assert_eq!(
         presence::probe(&workers, a).unwrap(),
         Found::Live {
@@ -89,8 +101,7 @@ fn child_holds_a_claim() {
     let Ok(dir) = std::env::var(CHILD_DIR) else {
         return;
     };
-    let _claim =
-        Presence::claim(dir.as_ref(), SessionId([7; 16]), &record("/run/child.sock")).unwrap();
+    let _claim = claimed(dir.as_ref(), SessionId([7; 16]), "/run/child.sock");
     #[expect(clippy::print_stdout, reason = "the parent waits for this line")]
     {
         println!("claimed");

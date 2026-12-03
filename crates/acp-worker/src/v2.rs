@@ -702,7 +702,9 @@ impl Mapper {
                 }
             }
             // The worker resumes without replay: it already has the history.
-            v2::SessionUpdate::ReplayComplete(_) => {}
+            // Cursors are positions for methods that take one (fork, rewind),
+            // and Cockpit calls none of them.
+            v2::SessionUpdate::ReplayComplete(_) | v2::SessionUpdate::CursorUpdate(_) => {}
             v2::SessionUpdate::SubagentUpdate(s) => {
                 let activity = mu(s.state).map(|s| s.map(|s| activity(s).0));
                 out.events.push(Canonical::Subagent(SubagentPatch {

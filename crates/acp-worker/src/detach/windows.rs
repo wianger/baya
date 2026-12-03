@@ -35,7 +35,7 @@ pub fn detach() -> io::Result<()> {
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-        .expect("the structure is small");
+        .map_err(|_| io::Error::other("the job limits do not fit a u32"))?;
     // SAFETY: the pointer and size describe `limits`, which outlives the
     // call, and match the information class.
     let set = unsafe {

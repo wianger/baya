@@ -1,5 +1,6 @@
 //! Headless ACP client process: one per agent session (design §6).
 
+mod beyond;
 pub mod client_v1;
 pub mod client_v2;
 pub mod content;

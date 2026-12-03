@@ -30,13 +30,21 @@ pub(crate) fn text(s: &str) -> Vec<Block> {
     }]
 }
 
+/// The fake agents' tasks, each done once its log is in.
+type Agents = Arc<Mutex<Vec<JoinHandle<()>>>>;
+
 /// The fake agent, connected afresh each time the worker starts it.
-fn connector(protocol: Protocol, script: Arc<Script>, logs: Arc<Mutex<Vec<Log>>>) -> AgentSpawn {
+fn connector(
+    protocol: Protocol,
+    script: Arc<Script>,
+    logs: Arc<Mutex<Vec<Log>>>,
+    agents: Agents,
+) -> AgentSpawn {
     AgentSpawn::InProcess(Arc::new(move || {
         let (client, agent) = tokio::io::duplex(64 * 1024);
         let (agent_read, agent_write) = tokio::io::split(agent);
         let (script, logs) = (script.clone(), logs.clone());
-        tokio::spawn(async move {
+        let agent = tokio::spawn(async move {
             let served = serve(
                 protocol,
                 &script,
@@ -49,6 +57,7 @@ fn connector(protocol: Protocol, script: Arc<Script>, logs: Arc<Mutex<Vec<Log>>>
                 logs.lock().unwrap().push(log);
             }
         });
+        agents.lock().unwrap().push(agent);
         let (read, write) = tokio::io::split(client);
         let write: AgentWrite = Box::pin(write.compat_write());
         let read: AgentRead = Box::pin(read.compat());
@@ -62,6 +71,7 @@ pub(crate) struct Harness {
     inputs: mpsc::UnboundedSender<Input>,
     frames: mpsc::UnboundedReceiver<FromWorker>,
     worker: JoinHandle<PortResult<Stopped>>,
+    agents: Agents,
     next_id: u32,
 }
 
@@ -76,6 +86,7 @@ impl Harness {
         let clock = ManualClock::new(UnixMillis(1_000));
         let store = store.unwrap_or_else(|| MemEventStore::new(testkit::contract::origin(SESSION)));
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let agents = Agents::default();
         let ports = Ports {
             store: store.clone(),
             blobs: MemBlobStore::new(clock.clone()),
@@ -83,7 +94,7 @@ impl Harness {
             rng: Arc::new(SeqRng::new(7)),
         };
         let config = LinkConfig {
-            agent: connector(protocol, Arc::new(script), logs.clone()),
+            agent: connector(protocol, Arc::new(script), logs.clone(), agents.clone()),
             cwd: worktree.to_owned(),
             mcp: Vec::new(),
             v1_steering: SteerPolicy::CancelAndMerge,
@@ -100,6 +111,7 @@ impl Harness {
             inputs,
             frames,
             worker,
+            agents,
             next_id: 0,
         }
     }
@@ -154,6 +166,14 @@ impl Harness {
         let reply = self.ask(WorkerRequest::Shutdown).await;
         assert_eq!(reply, Ok(WorkerReply::ShuttingDown));
         assert_eq!(self.worker.await.unwrap(), Ok(Stopped::Shutdown));
+        // The worker closed every agent connection: their logs follow.
+        let agents = std::mem::take(&mut *self.agents.lock().unwrap());
+        for agent in agents {
+            tokio::time::timeout(Duration::from_secs(5), agent)
+                .await
+                .expect("the fake agent saw its connection close")
+                .unwrap();
+        }
         self.store
     }
 

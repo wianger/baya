@@ -164,16 +164,13 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let workers = root.path().join("run").join("workers");
     let endpoint = endpoint(&workers, session);
-    let presence = Presence::claim(
-        &workers,
-        session,
-        &WorkerRecord {
-            endpoint: endpoint.0.clone(),
-            pid: std::process::id(),
-            started_at: clock.now(),
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    // The lock first: only the session's one worker may take its endpoint.
+    let presence = Presence::claim(&workers, session).map_err(|e| e.to_string())?;
+    let record = WorkerRecord {
+        endpoint: endpoint.0.clone(),
+        pid: std::process::id(),
+        started_at: clock.now(),
+    };
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
     let config = LinkConfig {
         agent: AgentSpawn::Process(Launch {
@@ -191,11 +188,14 @@ fn run(args: &[String]) -> Result<(), String> {
         client_name: "cockpit".to_owned(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
+    let claim = &presence;
     let stopped = runtime()?.block_on(async move {
         let listener = LocalIpc
             .listen(&endpoint)
             .await
             .map_err(|e| e.to_string())?;
+        // Found only once it can be reached.
+        claim.publish(&record).map_err(|e| e.to_string())?;
         let (inputs, rx) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(acp_worker::serve::serve(
             listener,

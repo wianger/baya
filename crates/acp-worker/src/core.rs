@@ -161,13 +161,13 @@ impl Core {
         let mut notices = 0;
         let mut requests = Vec::new();
         let mut queued = Vec::new();
-        for event in entities.iter() {
-            match event {
+        for persisted in entities.iter() {
+            match &persisted.event {
                 Event::TurnStarted { turn } => started = started.max(Some(*turn)),
                 Event::TurnEnded { turn, .. } => ended = ended.max(Some(*turn)),
                 Event::Notice(n) => notices = notices.max(n.id.0 + 1),
                 Event::ApprovalRequested(r) => requests.push((r.request_id, r.fence_epoch)),
-                Event::PromptQueued(p) => queued.push(p.clone()),
+                Event::PromptQueued(p) => queued.push((persisted.created_seq, p.id, p.turn_target)),
                 _ => {}
             }
         }
@@ -215,11 +215,12 @@ impl Core {
                 }));
             }
         }
-        queued.sort_by_key(|p| p.id);
+        // In the order they were queued.
+        queued.sort_by_key(|(created, ..)| *created);
         core.queue = queued
             .into_iter()
-            .filter(|p| p.turn_target > core.turn)
-            .map(|p| p.id)
+            .filter(|(_, _, target)| *target > core.turn)
+            .map(|(_, id, _)| id)
             .collect();
         core
     }
