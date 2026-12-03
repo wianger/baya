@@ -88,7 +88,7 @@ async fn a_crash_makes_old_decisions_stale(protocol: Protocol) {
         .ask(WorkerRequest::Resolve {
             request_id,
             fence_epoch,
-            by_device: DeviceId([3; 32]),
+            by_device: DeviceId::from_static("d3"),
             decision: Decision::Selected("allow".to_owned()),
         })
         .await;
@@ -153,7 +153,7 @@ async fn v2_steering_joins_the_running_turn() {
         .ask(WorkerRequest::Resolve {
             request_id,
             fence_epoch,
-            by_device: DeviceId([3; 32]),
+            by_device: DeviceId::from_static("d3"),
             decision: Decision::Selected("allow".to_owned()),
         })
         .await;

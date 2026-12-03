@@ -70,7 +70,7 @@ async fn killed_daemons_and_workers_are_found_again() {
         .ask(WorkerRequest::Resolve {
             request_id,
             fence_epoch,
-            by_device: DeviceId([3; 32]),
+            by_device: DeviceId::from_static("d3"),
             decision: Decision::Selected("allow".to_owned()),
         })
         .await;

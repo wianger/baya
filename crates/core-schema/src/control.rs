@@ -1,12 +1,13 @@
-//! Ch0, the control channel (design §4, §6): one long stream per
-//! connection, opened by the side that dialed, carrying [`Control`] frames
-//! both ways.
+//! Ch0, the control channel (design §4, §6), carrying [`Control`] frames
+//! both ways. A host's first frame on it is always
+//! [`Notice::Welcome`].
 //!
 //! - Between a host and its clients: approvals and their cancellation,
-//!   resolutions, push registrations, CRL and `PeerDirectory` gossip.
-//! - Between two hosts of one Trust Ring: the same gossip, session
-//!   collaboration (§6) on behalf of an agent, and the probes of the
-//!   edge-chasing deadlock detection.
+//!   resolutions, push registrations, the hosts the client can reach and
+//!   the path to it.
+//! - Between two hosts: session collaboration (§6) on behalf of an agent,
+//!   the probes of the edge-chasing deadlock detection, and each host's
+//!   repository aliases.
 //!
 //! A [`Request`] is answered by exactly one [`Reply`] with its ID; a
 //! [`Notice`] is never answered.
@@ -16,34 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::collab::{SessionRef, SessionRequest, SpawnBudget};
 use crate::event::{ApprovalContext, Decision};
-use crate::ids::{DeviceId, FenceEpoch, RequestId, SessionId, UnixMillis};
+use crate::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
 use crate::worker::CoordOutcome;
 
 /// Most hops a probe travels before it is taken for "no cycle".
 pub const PROBE_HOPS: u8 = 16;
-
-/// An Ed25519 signature, in two halves (serde arrays end at 32).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct Signature(pub [u8; 32], pub [u8; 32]);
-
-impl Signature {
-    #[must_use]
-    pub fn from_bytes(bytes: [u8; 64]) -> Self {
-        let mut r = [0; 32];
-        let mut s = [0; 32];
-        r.copy_from_slice(&bytes[..32]);
-        s.copy_from_slice(&bytes[32..]);
-        Self(r, s)
-    }
-
-    #[must_use]
-    pub fn to_bytes(&self) -> [u8; 64] {
-        let mut bytes = [0; 64];
-        bytes[..32].copy_from_slice(&self.0);
-        bytes[32..].copy_from_slice(&self.1);
-        bytes
-    }
-}
 
 /// One Ch0 frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -101,12 +79,52 @@ pub enum Notice {
         host: DeviceId,
         request_id: RequestId,
     },
-    /// The sender's merged CRL, and the `AdminCert`s (frozen format) that
-    /// signed its entries.
-    Crl { crl: Vec<u8>, issuers: Vec<Vec<u8>> },
-    /// `PeerDirectory` gossip: the newest card the sender has of each
-    /// host.
-    Cards(Vec<SignedHostCard>),
+    /// A host's first frame on every Ch0, and again whenever the hosts it
+    /// knows change.
+    Welcome(PeerWelcome),
+    /// A host's repository aliases, after its first [`Notice::Welcome`]
+    /// to another host: the names only, never their paths.
+    Repos(Vec<String>),
+    /// How the network reaches the receiver from the sending host, after
+    /// the first [`Notice::Welcome`] and on every change.
+    Path(PathKind),
+}
+
+/// Who the sending host is and which other hosts the receiver can reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct PeerWelcome {
+    pub device_id: DeviceId,
+    /// Every other device of the network in a Cockpit role but `Client`.
+    pub hosts: Vec<KnownPeer>,
+}
+
+/// A device of the network as a host sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct KnownPeer {
+    pub id: DeviceId,
+    pub label: String,
+    /// Its network addresses, as text (`100.64.0.1`, `fd7a::1`).
+    pub addrs: Vec<String>,
+    pub role: PeerRole,
+}
+
+/// The part a device plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
+pub enum PeerRole {
+    Host,
+    Client,
+    /// The push relay.
+    Relay,
+}
+
+/// The network path between two devices.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
+pub enum PathKind {
+    Direct,
+    /// Through a relay server of the network, named by its region.
+    Relay {
+        region: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -118,7 +136,8 @@ pub struct PendingApproval {
     pub context: ApprovalContext,
 }
 
-/// A client's push registration (design §6).
+/// A client's push registration (design §6). Whose it is comes from the
+/// connection it arrived on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct PushRegistration {
     /// The FCM token.
@@ -127,61 +146,6 @@ pub struct PushRegistration {
     pub push_key: [u8; 32],
     /// Names `push_key` in each push.
     pub kid: [u8; 8],
-    /// The client's device key over [`PushRegistration::signed_bytes`].
-    pub binding: Signature,
-}
-
-impl PushRegistration {
-    /// What the binding signs: the device, the token and the key.
-    #[must_use]
-    pub fn signed_bytes(
-        device: &DeviceId,
-        token: &str,
-        push_key: &[u8; 32],
-        kid: &[u8; 8],
-    ) -> Vec<u8> {
-        let mut bytes = b"cockpit-push-binding-v1".to_vec();
-        bytes.extend_from_slice(&device.0);
-        bytes.extend_from_slice(push_key);
-        bytes.extend_from_slice(kid);
-        bytes.extend_from_slice(token.as_bytes());
-        bytes
-    }
-}
-
-/// A host as the `PeerDirectory` knows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct HostCard {
-    pub host: DeviceId,
-    pub label: String,
-    /// Relay URLs it is reachable through.
-    pub relays: Vec<String>,
-    /// Direct socket addresses, as `ip:port`.
-    pub direct: Vec<String>,
-    /// The names of its repository aliases; never their paths.
-    pub repos: Vec<String>,
-    pub updated_at: UnixMillis,
-}
-
-/// A [`HostCard`] signed by its host, with the host's chain.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct SignedHostCard {
-    pub card: HostCard,
-    /// The issuing `AdminCert`, then the host's `DeviceCert` (frozen).
-    pub admin_cert: Vec<u8>,
-    pub host_cert: Vec<u8>,
-    /// The host's key over [`HostCard::signed_bytes`].
-    pub signature: Signature,
-}
-
-impl HostCard {
-    /// What its host signs.
-    #[must_use]
-    pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut bytes = b"cockpit-host-card-v1".to_vec();
-        bytes.extend_from_slice(&crate::codec::encode(self));
-        bytes
-    }
 }
 
 /// A probe of the edge-chasing deadlock detection: `origin` waits, and the

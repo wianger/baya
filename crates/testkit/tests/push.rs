@@ -1,12 +1,11 @@
 //! Pushes end to end (design §6): an agent asks for approval, cockpitd
-//! seals a push for the phone and hands it to a real push-relay, which
-//! passes it to FCM (a stand-in); the phone opens it. When FCM forgets the
-//! phone's token, the host drops the registration. A CRL the host learns
-//! reaches the relay.
+//! seals a push for the phone and hands it to a real push-relay, found in
+//! the Tailnet by its tag, which passes it to FCM (a stand-in); the phone
+//! opens it. When FCM forgets the phone's token, the host drops the
+//! registration.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
-mod ring;
 mod support;
 
 use std::io::{BufRead as _, BufReader};
@@ -20,39 +19,31 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::codec;
-use core_schema::control::{
-    Control, Notice, PushMessage, PushRegistration, Reply, Request, Signature,
-};
+use core_schema::control::{Control, PushMessage, PushRegistration, Reply, Request};
 use core_schema::event::Decision;
-use core_schema::frozen::cert::DeviceRole;
-use core_schema::frozen::crl::Crl;
-use core_schema::frozen::hello::Chain;
 use core_schema::hex::hex;
 use core_schema::ids::DeviceId;
-use ed25519_dalek::{Signer as _, SigningKey};
-use net_iroh::{IrohStream, IrohTransport, Node, PeerAddr, PeerRole, revoke_device};
-use ring::{NOW, Ring, public};
+use net_tailscale::{COCKPIT_PORT, DialOptions, LinkConfig, LinkStream, PUSH_PORT, TcpLink};
 use serde_json::Value;
 use support::{
-    Client, Daemon, LOOPBACK, Logs, Process, WAIT, bin, fake, log_file, session, start_worker,
+    Client, Daemon, FakeNet, Logs, Process, WAIT, bin, configure, fake, log_file, session,
+    start_worker,
 };
 use testkit::FakeFcm;
 
 /// An RSA key made for the push relay's tests and nothing else.
 const KEY: &str = include_str!("../../push-relay/tests/fixtures/test-service-account-key.pem");
-const PHONE: [u8; 32] = [31; 32];
 const PUSH_SECRET: [u8; 32] = [32; 32];
 const KID: [u8; 8] = [33; 8];
 
-/// push-relay in `dir`, for the ring under `root_key`, sending to `fcm`:
-/// the process and the relay's address.
-fn start_relay(dir: &Path, root_key: [u8; 32], fcm: &FakeFcm) -> (Process, String) {
+/// push-relay in `dir`, on the Tailnet as `tailnet` says, sending to
+/// `fcm`: the process, once it is online at `expected`.
+fn start_relay(dir: &Path, tailnet: &str, fcm: &FakeFcm, expected: SocketAddr) -> Process {
     std::fs::write(dir.join("fcm.json"), fcm.account(KEY)).unwrap();
     std::fs::write(
         dir.join("push-relay.toml"),
         format!(
-            "root_key = \"{}\"\nservice_account = '{}'\nfcm_url = \"{}\"\n{LOOPBACK}",
-            hex(&root_key),
+            "service_account = '{}'\nfcm_url = \"{}\"\n{tailnet}",
             dir.join("fcm.json").display(),
             fcm.base
         ),
@@ -74,20 +65,9 @@ fn start_relay(dir: &Path, root_key: [u8; 32], fcm: &FakeFcm) -> (Process, Strin
             }
         }
     });
-    let next = || lines.recv_timeout(WAIT).expect("push-relay went quiet");
-    let id = next().strip_prefix("relay ").unwrap().to_owned();
-    let online = next();
-    let direct: Vec<String> = online
-        .strip_prefix("online ")
-        .unwrap()
-        .split(' ')
-        .map(|a| format!("{:?}", a.parse::<SocketAddr>().unwrap().to_string()))
-        .collect();
-    let push = format!(
-        "[push]\nrelay = \"{id}\"\ndirect = [{}]\n",
-        direct.join(", ")
-    );
-    (Process(child), push)
+    let online = lines.recv_timeout(WAIT).expect("push-relay went quiet");
+    assert_eq!(online, format!("online Rpush {expected}"));
+    Process(child)
 }
 
 /// Waits until `pick` finds something in what FCM received.
@@ -119,7 +99,7 @@ fn opened(message: &Value) -> PushMessage {
 }
 
 /// The host's reply to request `id` on Ch0, past any notices.
-async fn reply(ch0: &mut IrohStream, id: u32) -> Reply {
+async fn reply(ch0: &mut LinkStream, id: u32) -> Reply {
     loop {
         let frame = tokio::time::timeout(WAIT, ch0.recv())
             .await
@@ -134,73 +114,42 @@ async fn reply(ch0: &mut IrohStream, id: u32) -> Reply {
     }
 }
 
-/// The phone connects and registers for pushes: its node, connection
-/// and Ch0.
-async fn phone(ring: &Ring, addr: &PeerAddr) -> (Node, IrohTransport, IrohStream) {
-    let cert = ring
-        .device(DeviceRole::Client, public(PHONE), "phone")
-        .await;
-    let node = ring
-        .node(PHONE, Chain::Device(ring.admin.clone(), cert))
-        .await;
-    let transport = node.connect(addr, &[PeerRole::Host]).await.unwrap();
-    let mut ch0 = transport.open(Channel::Control).await.unwrap();
-    let device = DeviceId(public(PHONE));
-    let push_key = push_seal::public_key(&PUSH_SECRET);
-    let signed = PushRegistration::signed_bytes(&device, "phone-token", &push_key, &KID);
+/// The phone at `from` links to the host at `host` and registers for
+/// pushes: its link and Ch0.
+async fn phone(from: SocketAddr, host: SocketAddr) -> (TcpLink, LinkStream) {
+    let link = net_tailscale::dial(
+        host,
+        &DialOptions {
+            bind: Some(from.ip()),
+            link: LinkConfig::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut ch0 = link.take(Channel::Control).unwrap();
     let register = Control::Request {
         id: 1,
         body: Request::RegisterPush(PushRegistration {
             token: "phone-token".to_owned(),
-            push_key,
+            push_key: push_seal::public_key(&PUSH_SECRET),
             kid: KID,
-            binding: Signature::from_bytes(SigningKey::from_bytes(&PHONE).sign(&signed).to_bytes()),
         }),
     };
     ch0.send(codec::encode(&register)).await.unwrap();
     assert_eq!(reply(&mut ch0, 1).await, Reply::Registered);
-    (node, transport, ch0)
+    (link, ch0)
 }
 
 /// Waits until the host has no push registration left.
 fn registrations_gone(root: &Path) {
     let deadline = Instant::now() + WAIT;
     loop {
-        let trust =
-            store_sqlite::HostTrust::open(&store_sqlite::StoreRoot::new(root), || unreachable!())
-                .unwrap();
-        if trust.registrations().unwrap().is_empty() {
+        let push = store_sqlite::HostPush::open(&store_sqlite::StoreRoot::new(root)).unwrap();
+        if push.registrations().unwrap().is_empty() {
             return;
         }
         assert!(Instant::now() < deadline, "the registration stayed");
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// A CRL the host learns is passed on to the relay, which keeps it.
-async fn crl_reaches_the_relay(ring: &Ring, admin: &Node, addr: &PeerAddr, relay_dir: &Path) {
-    let other = ring
-        .device(DeviceRole::Client, public([34; 32]), "lost")
-        .await;
-    let mut crl = Crl::default();
-    crl.insert(
-        revoke_device(&ring.signer, &ring.admin, other.cert_id, NOW)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let to_host = admin.connect(addr, &[PeerRole::Host]).await.unwrap();
-    let mut ch0 = to_host.open(Channel::Control).await.unwrap();
-    let notice = Control::Notice(Notice::Crl {
-        crl: crl.encode(),
-        issuers: vec![ring.admin.encode()],
-    });
-    ch0.send(codec::encode(&notice)).await.unwrap();
-    let kept = relay_dir.join("crl.bin");
-    let deadline = Instant::now() + WAIT;
-    while !kept.exists() {
-        assert!(Instant::now() < deadline, "the relay never kept the CRL");
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -214,13 +163,27 @@ async fn an_approval_is_pushed_through_the_relay_to_the_phone() {
     std::fs::create_dir_all(&relay_dir).unwrap();
     let _logs = Logs(root.clone());
     let _relay_logs = Logs(relay_dir.clone());
-    let ring = Ring::new();
+    let mut net = FakeNet::new(212, dir.path());
+    let host_node = net.host("Hpush", 1);
+    let relay_node = net.relay("Rpush", 3);
+    let phone_node = net.phone("Ppush", 4);
     let fcm = FakeFcm::start("cockpit-test", |_, _| {}).await;
-    let (_relay, push) = start_relay(&relay_dir, ring.root.public(), &fcm);
-    std::fs::write(root.join("cockpit.toml"), format!("{LOOPBACK}{push}")).unwrap();
+    let relay_tailnet = net.serve("Rpush");
+    let _relay = start_relay(
+        &relay_dir,
+        &relay_tailnet,
+        &fcm,
+        SocketAddr::new(relay_node.ips[0], PUSH_PORT),
+    );
+    configure(&root, &net.serve("Hpush"));
     let daemon = Daemon::start(&root);
-    let (host, admin, addr) = ring.enroll(&daemon).await;
-    let (_phone, _to_host, mut ch0) = phone(&ring, &addr).await;
+    let host = DeviceId::new(&daemon.line("host ")).unwrap();
+    daemon.line("online ");
+    let (_link, mut ch0) = phone(
+        SocketAddr::new(phone_node.ips[0], 0),
+        SocketAddr::new(host_node.ips[0], COCKPIT_PORT),
+    )
+    .await;
 
     // An agent asks: the phone's push reaches FCM, sealed, HIGH.
     let cwd = tempfile::tempdir().unwrap();
@@ -263,6 +226,4 @@ async fn an_approval_is_pushed_through_the_relay_to_the_phone() {
     assert_ne!(second, request_id);
     fcm_saw(&fcm, |m| (m.len() >= 2).then_some(()));
     registrations_gone(&root);
-
-    crl_reaches_the_relay(&ring, &admin, &addr, &relay_dir).await;
 }

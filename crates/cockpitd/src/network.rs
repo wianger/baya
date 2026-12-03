@@ -1,222 +1,180 @@
-//! The host on the network (design §4, §7): enrollment, the host's node,
-//! incoming peers. It runs beside the daemon, so the host's local duties
-//! never wait for it.
+//! The host on the Tailnet (design §4, §7): its node, the links of its
+//! peers and the roster. It runs beside the daemon, so the host's local
+//! duties never wait for it.
 //!
-//! A host that is not enrolled yet shows a ticket ([`Report::Enroll`])
-//! and waits for an Admin to use it. The enrollment is persisted before
-//! the Admin hears it was accepted, so a host that dies in between comes
-//! back enrolled. From then on every start binds the node from
-//! `host_trust.db`, and every peer that passes the handshake is served by
-//! the daemon.
+//! The host is who the Tailnet says it is: its node's stable ID is its
+//! [`DeviceId`], kept in `<root>/host` the first time so the daemon can
+//! start before tailscaled is up. A later start on a node with another ID
+//! stays off the network: the sessions of the data directory name the old
+//! one.
 
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
-use core_schema::frozen::cert::{AdminCert, DeviceCert};
-use core_schema::frozen::crl::Crl;
-use core_schema::frozen::hello::{BuildVersion, Chain};
-use net_iroh::{EnrollListener, Incoming, Node, NodeConfig, PeerRole, TrustRing, ticket_to_text};
-use store_sqlite::{HostTrust, Ring, StoreRoot};
+use core_schema::control::{KnownPeer, PeerRole};
+use core_schema::ids::DeviceId;
+use net_tailscale::{COCKPIT_PORT, LinkConfig, Peer, Tailnet, TailnetConfig};
 use tokio::sync::mpsc;
 
-use crate::daemon::{Dialing, Gate, Handle, Report, random};
+use crate::daemon::{Dialing, Handle, Net, Report};
 use crate::push::Pusher;
-use core_schema::frozen::cert::AdminCert as Issuer;
-use net_iroh::{Network, PeerAddr, TrustError};
 
-/// Who may connect to a host.
-const ACCEPT: [PeerRole; 3] = [PeerRole::Admin, PeerRole::Client, PeerRole::Host];
+/// Who may link to a host.
+const ACCEPT: [PeerRole; 2] = [PeerRole::Client, PeerRole::Host];
 
-/// Where the host's trust decisions take effect: its node, which closes
-/// the connections a CRL revokes, and the push relay, which learns of
-/// every new entry. Other hosts are dialed through the node too.
-struct HostGate {
-    node: Arc<Node>,
-    pusher: Pusher,
+/// The file that keeps the host's ID.
+const HOST_FILE: &str = "host";
+
+/// The peer as the daemon knows it.
+#[must_use]
+pub fn known(peer: &Peer) -> KnownPeer {
+    KnownPeer {
+        id: peer.id,
+        label: peer.label.clone(),
+        addrs: peer.addrs.iter().map(ToString::to_string).collect(),
+        role: peer.role,
+    }
+}
+
+/// The host's ID as `<root>/host` keeps it, if it was ever on the Tailnet.
+///
+/// # Errors
+/// The file cannot be read or holds no valid ID.
+pub fn kept_host(root: &Path) -> Result<Option<DeviceId>, String> {
+    let path = root.join(HOST_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => DeviceId::new(text.trim())
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Keeps the host's ID in `<root>/host`, replacing the file whole.
+///
+/// # Errors
+/// The file cannot be written.
+pub fn keep_host(root: &Path, host: DeviceId) -> Result<(), String> {
+    let path = root.join(HOST_FILE);
+    let temp = root.join(format!("{HOST_FILE}.new"));
+    let written = std::fs::create_dir_all(root)
+        .and_then(|()| std::fs::File::create(&temp))
+        .and_then(|mut file| {
+            writeln!(file, "{host}")?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, &path));
+    written.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Starts the host's node, waiting for tailscaled to run.
+///
+/// # Errors
+/// The configuration has no `[tailnet]`, or this device is not a host of
+/// the Tailnet.
+pub async fn join(config: Option<TailnetConfig>) -> Result<Tailnet, String> {
+    let config = config.ok_or("cockpit.toml has no [tailnet]: the host cannot join the network")?;
+    Tailnet::start(config, PeerRole::Host, LinkConfig::default())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Dials other hosts at the address the roster gives them.
+struct HostNet {
+    tailnet: Arc<Tailnet>,
     peers: Handle,
 }
 
-impl Gate for HostGate {
-    fn merge_crl(&self, crl: &Crl, issuers: &[Issuer]) -> Result<usize, TrustError> {
-        let new = self.node.merge_crl(crl, issuers)?.new;
-        if new > 0 {
-            let (pusher, ring) = (self.pusher.clone(), self.node.trust());
-            tokio::spawn(async move { pusher.crl_changed(&ring).await });
-        }
-        Ok(new)
-    }
-
-    fn trust(&self) -> TrustRing {
-        self.node.trust()
-    }
-
-    fn dial(&self, addr: PeerAddr) -> Dialing {
-        let (node, peers) = (self.node.clone(), self.peers.clone());
+impl Net for HostNet {
+    fn dial(&self, host: DeviceId) -> Dialing {
+        let (tailnet, peers) = (self.tailnet.clone(), self.peers.clone());
         Box::pin(async move {
-            let transport = node
-                .connect(&addr, &[PeerRole::Host])
+            let ip = {
+                let roster = tailnet.roster();
+                let roster = roster.borrow();
+                let peer = roster
+                    .peers
+                    .get(&host)
+                    .filter(|p| p.role == PeerRole::Host)
+                    .ok_or("it is not a Cockpit host in the Tailnet")?;
+                *peer
+                    .addrs
+                    .iter()
+                    .find(|ip| ip.is_ipv4())
+                    .or_else(|| peer.addrs.first())
+                    .ok_or("it has no address")?
+            };
+            let (link, peer) = tailnet
+                .dial(SocketAddr::new(ip, COCKPIT_PORT))
                 .await
                 .map_err(|e| e.to_string())?;
-            let peer = transport.peer().clone();
-            peers.serve(transport, peer, true);
+            if peer.id != host {
+                return Err(format!("{ip} is {} now", peer.id));
+            }
+            peers.serve(link, known(&peer));
             Ok(())
         })
     }
 }
 
-/// The version this build announces in its Hello.
-fn build_version() -> BuildVersion {
-    BuildVersion::new(env!("CARGO_PKG_VERSION")).expect("crate versions are printable")
-}
-
-/// The name a ticket suggests for this host.
-fn machine_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "host".to_owned())
-}
-
-/// Joins the network and serves peers until the node closes.
+/// Serves the host's peers on its node until the node stops: the roster
+/// goes to the daemon on every change, and every link a peer completes
+/// is served by it.
 ///
 /// # Errors
-/// The store cannot be read or written, or the node cannot be bound.
+/// The node is not the host the data directory belongs to, or it cannot
+/// listen.
 pub async fn run(
-    root: StoreRoot,
-    network: Network,
-    label: Option<String>,
+    tailnet: Tailnet,
+    host: DeviceId,
     peers: Handle,
     pusher: Pusher,
     reports: mpsc::UnboundedSender<Report>,
 ) -> Result<(), String> {
-    let mut trust = HostTrust::open(&root, random).map_err(|e| e.to_string())?;
-    let secret = trust.secret_key().map_err(|e| e.to_string())?;
-    let label = label.unwrap_or_else(machine_name);
-    let node = match trust.ring().map_err(|e| e.to_string())? {
-        Some(ring) => {
-            let (ring, chain) = ring_from(&trust, &ring)?;
-            bind(ring, chain, secret, &network).await?
-        }
-        None => enroll(&mut trust, secret, label, &network, &reports).await?,
-    };
-    let node = Arc::new(node);
-    peers.joined(Arc::new(HostGate {
-        node: node.clone(),
-        pusher: pusher.clone(),
-        peers: peers.clone(),
-    }));
-    pusher.joined(&node).await;
-    node.online().await;
-    let addr = node.addr();
-    peers.online(addr.relays.clone(), addr.direct.clone());
-    let _ = reports.send(Report::Online {
-        relays: addr.relays,
-        direct: addr.direct,
-    });
-    while let Some(incoming) = node.accept().await {
-        match incoming {
-            Incoming::Connected(transport) => {
-                let peer = transport.peer().clone();
-                peers.serve(transport, peer, false);
-            }
-            Incoming::Rejected { remote, error } => {
-                let who =
-                    remote.map_or_else(|| "a peer".to_owned(), |d| core_schema::hex::hex(&d.0));
-                let _ = reports.send(Report::Warning(format!("{who} was refused: {error}")));
-            }
-        }
+    let me = tailnet.me().clone();
+    if me.id != host {
+        return Err(format!(
+            "this device is {} on the Tailnet, but its data belong to host {host}; \
+             move them aside or run cockpit reset-store",
+            me.id
+        ));
     }
-    Ok(())
-}
-
-/// The ring as `host_trust.db` keeps it.
-fn ring_from(trust: &HostTrust, ring: &Ring) -> Result<(TrustRing, Chain), String> {
-    let mut ring_now = TrustRing::new(ring.root_key).map_err(|e| e.to_string())?;
-    let admins = trust
-        .admins()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|bytes| AdminCert::decode(bytes))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("a kept AdminCert: {e}"))?;
-    let crl = match trust.crl().map_err(|e| e.to_string())? {
-        Some(bytes) => Crl::decode(&bytes).map_err(|e| format!("the kept CRL: {e}"))?,
-        None => Crl::default(),
-    };
-    ring_now
-        .merge(&crl, &admins)
-        .map_err(|e| format!("the kept CRL: {e}"))?;
-    let admin =
-        AdminCert::decode(&ring.admin_cert).map_err(|e| format!("the kept AdminCert: {e}"))?;
-    let host =
-        DeviceCert::decode(&ring.host_cert).map_err(|e| format!("the kept DeviceCert: {e}"))?;
-    Ok((ring_now, Chain::Device(admin, host)))
-}
-
-async fn bind(
-    ring: TrustRing,
-    chain: Chain,
-    secret: [u8; 32],
-    network: &Network,
-) -> Result<Node, String> {
-    Node::bind(
-        NodeConfig {
-            secret_key: secret,
-            chain,
-            build_version: build_version(),
-            accept: ACCEPT.to_vec(),
-            network: network.clone(),
-        },
-        ring,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Shows a ticket and waits for an Admin to use it.
-async fn enroll(
-    trust: &mut HostTrust,
-    secret: [u8; 32],
-    label: String,
-    network: &Network,
-    reports: &mpsc::UnboundedSender<Report>,
-) -> Result<Node, String> {
-    let mut listener = EnrollListener::bind(secret, random(), label, build_version(), network)
+    let tailnet = Arc::new(tailnet);
+    let mut listener = tailnet
+        .listen(COCKPIT_PORT, &ACCEPT)
         .await
-        .map_err(|e| e.to_string())?;
-    let ticket = listener.ticket().await;
-    let _ = reports.send(Report::Enroll(ticket_to_text(&ticket)));
-    loop {
-        let enrolled = match listener.next().await {
-            Ok(enrolled) => enrolled,
-            Err(net_iroh::EnrollError::Closed) => {
-                return Err("the enrollment endpoint closed".to_owned());
+        .map_err(|e| format!("listening on port {COCKPIT_PORT}: {e}"))?;
+    pusher.joined(&tailnet);
+    peers.joined(
+        me.label.clone(),
+        Arc::new(HostNet {
+            tailnet: tailnet.clone(),
+            peers: peers.clone(),
+        }),
+    );
+    let mut roster = tailnet.roster();
+    let watcher = peers.clone();
+    let watching = tokio::spawn(async move {
+        loop {
+            let now = roster.borrow_and_update().clone();
+            watcher.roster(now.peers.values().map(known).collect(), now.paths);
+            if roster.changed().await.is_err() {
+                return;
             }
-            Err(e) => {
-                let _ = reports.send(Report::Warning(format!("an enrollment failed: {e}")));
-                continue;
-            }
-        };
-        let Chain::Device(admin, host) = &enrolled.chain else {
-            unreachable!("an enrolled host's chain ends in its DeviceCert")
-        };
-        let ring = Ring {
-            root_key: enrolled.ring.root(),
-            host_cert: host.encode(),
-            admin_cert: admin.encode(),
-        };
-        let admins: Vec<([u8; 16], Vec<u8>)> = enrolled
-            .ring
-            .admins()
-            .map(|a| (a.cert_id.0, a.encode()))
-            .collect();
-        trust
-            .enroll(&ring, &admins, &enrolled.ring.crl().encode())
-            .map_err(|e| e.to_string())?;
-        return listener
-            .into_node(enrolled, ACCEPT.to_vec())
-            .await
-            .map_err(|e| e.to_string());
+        }
+    });
+    let _ = reports.send(Report::Online(
+        me.addrs
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, COCKPIT_PORT))
+            .collect(),
+    ));
+    while let Ok((link, peer)) = listener.accept().await {
+        peers.serve(link, known(&peer));
     }
+    watching.abort();
+    Ok(())
 }

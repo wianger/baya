@@ -1,5 +1,5 @@
 //! `PushClient` against an in-memory relay: one link at a time, redialed
-//! when it breaks, and the relay kept up to date with the CRL.
+//! when it breaks.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use core_ports::{PortError, PortResult, PushOutcome, PushPriority, PushSink as _, SealedPush};
 use core_schema::ids::DeviceId;
-use core_schema::push::{PushReply, PushRequest};
+use core_schema::push;
 use push_client::{PushClient, Relay, RelayLink};
 
 /// A link's state, as the test controls it.
@@ -21,7 +21,7 @@ struct Flags {
 /// What the relay saw, per link.
 #[derive(Default)]
 struct Seen {
-    links: Vec<Vec<PushRequest>>,
+    links: Vec<Vec<push::SealedPush>>,
     flags: Vec<Flags>,
     /// The next dial fails.
     refuse_dial: bool,
@@ -76,7 +76,10 @@ impl FakeRelay {
 }
 
 impl RelayLink for FakeLink {
-    fn call(&self, request: PushRequest) -> impl Future<Output = PortResult<PushReply>> + Send {
+    fn call(
+        &self,
+        request: push::SealedPush,
+    ) -> impl Future<Output = PortResult<PushOutcome>> + Send {
         std::future::ready(self.call_now(request))
     }
 
@@ -86,22 +89,19 @@ impl RelayLink for FakeLink {
 }
 
 impl FakeLink {
-    fn call_now(&self, request: PushRequest) -> PortResult<PushReply> {
+    fn call_now(&self, request: push::SealedPush) -> PortResult<PushOutcome> {
         if self.flags.closed.load(Ordering::SeqCst)
             || self.flags.silently_dead.load(Ordering::SeqCst)
         {
             return Err(PortError::Closed);
         }
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let reply = match &request {
-            PushRequest::Send(push) if seen.dead_tokens.contains(&push.token) => {
-                PushReply::Sent(PushOutcome::TokenInvalidated)
-            }
-            PushRequest::Send(push) if push.token == "refused" => {
-                PushReply::Refused("the push service said no".to_owned())
-            }
-            PushRequest::Send(_) => PushReply::Sent(PushOutcome::Delivered),
-            PushRequest::Crl { .. } => PushReply::Merged,
+        let reply = if seen.dead_tokens.contains(&request.token) {
+            PushOutcome::TokenInvalidated
+        } else if request.token == "refused" {
+            PushOutcome::Failed("the push service said no".to_owned())
+        } else {
+            PushOutcome::Delivered
         };
         seen.links[self.index].push(request);
         Ok(reply)
@@ -110,7 +110,7 @@ impl FakeLink {
 
 fn push(token: &str) -> SealedPush {
     SealedPush {
-        device: DeviceId([1; 32]),
+        device: DeviceId::from_static("d1"),
         token: token.to_owned(),
         priority: PushPriority::Normal,
         ttl: Duration::from_millis(90_900),
@@ -119,31 +119,18 @@ fn push(token: &str) -> SealedPush {
     }
 }
 
-fn crl(n: u8) -> PushRequest {
-    PushRequest::Crl {
-        crl: vec![n],
-        issuers: vec![vec![n, n]],
-    }
-}
-
-fn kinds(requests: &[PushRequest]) -> Vec<String> {
+fn kinds(requests: &[push::SealedPush]) -> Vec<String> {
     requests
         .iter()
-        .map(|r| match r {
-            PushRequest::Send(p) => format!("send {} {}s", p.token, p.ttl_secs),
-            PushRequest::Crl { crl, .. } => format!("crl {}", crl[0]),
-        })
+        .map(|p| format!("send {} {}s", p.token, p.ttl_secs))
         .collect()
 }
 
 #[tokio::test]
-async fn one_link_carries_pushes_and_the_newest_crl() {
+async fn one_link_carries_every_push() {
     let relay = FakeRelay::default();
     let client = PushClient::new(relay.clone());
-
-    // Known before any link: nothing to send yet.
-    client.crl_changed(vec![1], vec![vec![1, 1]]).await.unwrap();
-    assert_eq!(relay.seen().links.len(), 0);
+    assert_eq!(relay.seen().links.len(), 0, "dialed on the first push");
 
     assert_eq!(
         client.send(push("a")).await.unwrap(),
@@ -153,8 +140,6 @@ async fn one_link_carries_pushes_and_the_newest_crl() {
         client.send(push("b")).await.unwrap(),
         PushOutcome::Delivered
     );
-    // An open link hears of a new list at once.
-    client.crl_changed(vec![2], vec![vec![2, 2]]).await.unwrap();
     relay.seen().dead_tokens.push("c".to_owned());
     assert_eq!(
         client.send(push("c")).await.unwrap(),
@@ -162,30 +147,21 @@ async fn one_link_carries_pushes_and_the_newest_crl() {
     );
     assert!(matches!(
         client.send(push("refused")).await,
-        Err(PortError::Refused(_))
+        Ok(PushOutcome::Failed(_))
     ));
 
     let seen = relay.seen();
     assert_eq!(seen.links.len(), 1, "one dial for everything");
     assert_eq!(
         kinds(&seen.links[0]),
-        [
-            "crl 1",
-            "send a 90s",
-            "send b 90s",
-            "crl 2",
-            "send c 90s",
-            "send refused 90s"
-        ]
+        ["send a 90s", "send b 90s", "send c 90s", "send refused 90s"]
     );
-    assert_eq!(seen.links[0][0], crl(1));
 }
 
 #[tokio::test]
-async fn a_broken_link_is_replaced_and_told_the_crl_again() {
+async fn a_broken_link_is_replaced() {
     let relay = FakeRelay::default();
     let client = PushClient::new(relay.clone());
-    client.crl_changed(vec![5], vec![vec![5, 5]]).await.unwrap();
     client.send(push("a")).await.unwrap();
 
     // Closed, and known to be: the next push dials.
@@ -208,10 +184,10 @@ async fn a_broken_link_is_replaced_and_told_the_crl_again() {
     assert_eq!(
         links,
         [
-            vec!["crl 5", "send a 90s"],
-            vec!["crl 5", "send b 90s"],
-            vec!["crl 5", "send c 90s"],
-            vec!["crl 5", "send e 90s"],
+            vec!["send a 90s"],
+            vec!["send b 90s"],
+            vec!["send c 90s"],
+            vec!["send e 90s"],
         ]
     );
 }

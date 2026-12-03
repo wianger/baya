@@ -4,8 +4,7 @@
 [graph]
 all-features = true
 # Only what we ship: Linux and Windows hosts, Android clients. Dependencies
-# reachable only from other targets (iroh's wasm stack, Apple datapaths)
-# never build, so they are not judged.
+# reachable only from other targets never build, so they are not judged.
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
@@ -28,10 +27,9 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    "BSL-1.0",
     # UniFFI (mobile-ffi, xtask); file-level copyleft, compatible with distribution.
     "MPL-2.0",
-    # webpki-roots (via iroh): Mozilla's CA certificate data, permissive.
+    # webpki-roots (push-relay's TLS to FCM): Mozilla's CA certificate data, permissive.
     "CDLA-Permissive-2.0",
 ]
 
@@ -43,22 +41,7 @@ skip = [
     # syn 2 only reaches us through uniffi_parse_rs inside uniffi_bindgen,
     # a build-time binding generator that never ships in a binary.
     { crate = "syn@2", reason = "uniffi_bindgen (tooling only) via uniffi_parse_rs; everything else is on syn 3" },
-    # iroh 1.6 (net-iroh). Each pair is two versions inside iroh's own tree;
-    # nothing on our side pulls the older one.
-    { crate = "base64@0.22", reason = "tokio-websockets (iroh-relay) is on 0.22, hyper-util/reqwest on 0.23" },
-    { crate = "cipher@0.4", reason = "aes-gcm 0.10 in noq-proto (QUIC packet protection) is on the previous RustCrypto generation" },
-    { crate = "inout@0.1", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4" },
-    { crate = "crypto-common@0.1", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4" },
-    { crate = "cpufeatures@0.2", reason = "aes 0.8 in noq-proto, as cipher@0.4" },
-    { crate = "aead@0.5", reason = "aes-gcm 0.10 in noq-proto, as cipher@0.4; push-seal is on 0.6" },
-    { crate = "universal-hash@0.5", reason = "ghash in aes-gcm 0.10 (noq-proto), as cipher@0.4" },
-    { crate = "getrandom@0.2", reason = "ring 0.17 (rustls and noq crypto); iroh itself is on getrandom 0.4" },
-    { crate = "windows-sys@0.45", reason = "jni 0.21 (netdev, Android only)" },
-    { crate = "jni@0.21", reason = "netdev (netwatch) on Android; n0-dns-resolver is on jni 0.22" },
-    { crate = "jni-sys@0.3", reason = "jni 0.21, as above" },
-    { crate = "thiserror@1", reason = "jni 0.21, as above" },
-    { crate = "thiserror-impl@1", reason = "jni 0.21, as above" },
-    { crate = "lru@0.18", reason = "n0-dns-resolver is on 0.18, iroh-relay on 0.19" },
+    { crate = "getrandom@0.2", reason = "ring 0.17 (rustls in push-relay's TLS to FCM); everything else is on getrandom 0.4" },
 ]
 skip-tree = []
 

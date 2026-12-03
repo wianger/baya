@@ -341,7 +341,7 @@ impl Arbiter {
 mod tests {
     use super::*;
 
-    const HOST: DeviceId = DeviceId([0xf; 32]);
+    const HOST: DeviceId = DeviceId::from_static("d15");
     const A: SessionId = SessionId([0xa; 16]);
     const B: SessionId = SessionId([0xb; 16]);
     const C: SessionId = SessionId([0xc; 16]);
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn a_chase_stops_where_the_waits_leave_the_host() {
-        const ELSEWHERE: DeviceId = DeviceId([0xe; 32]);
+        const ELSEWHERE: DeviceId = DeviceId::from_static("d14");
         let far = |session| SessionRef {
             host: ELSEWHERE,
             session,

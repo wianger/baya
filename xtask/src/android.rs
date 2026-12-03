@@ -43,7 +43,7 @@ pub(crate) fn build(release: bool) -> Result<(), String> {
     run(&mut ndk)?;
 
     // Copy our library only: cargo-ndk's `-o` would also ship every cdylib
-    // a dependency declares (iroh and iroh-relay build their own).
+    // a dependency declares.
     let profile = if release { "release" } else { "debug" };
     let built = |triple: &str| root.join("target").join(triple).join(profile).join(LIBRARY);
     for (abi, triple) in ABIS {

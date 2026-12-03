@@ -10,27 +10,10 @@ these bytes.
 
 ## Inputs
 
-`derive(label)` = `SHA-256("cockpit/test-vector/" ‖ label)`, where `label` is
-UTF-8. Ed25519 keys use `derive(label)` as the 32-byte seed; certificate IDs
-are the first 16 bytes of `derive(label)`.
-
 | name | value |
 |---|---|
-| Root key | seed `derive("root")` |
-| Admin signing key | seed `derive("admin-signing")` |
-| Admin node key | seed `derive("admin-node")` |
-| Host node key | seed `derive("host-node")` |
-| Admin cert ID | `derive("admin-cert")[..16]` |
-| Host cert ID | `derive("host-cert")[..16]` |
-| Revoked Admin cert ID | `derive("lost-admin-cert")[..16]` |
-| Revoked client cert ID | `derive("lost-client-cert")[..16]` |
-| issued at | 1764720000000 (Admin), +1 (Host) |
-| revoked at | 1764720000010 |
-| labels | `Pixel 10a` (Admin), `工作站 workstation` (Host) |
 | build version | `0.1.0+contracts` |
-| backup passphrase | `correct horse battery staple` |
-| backup salt | `derive("backup-salt")[..16]` |
-| backup nonce | `derive("backup-nonce")[..24]` |
+| schema hash in `hello.bin` | `SCHEMA_HASH` of this build |
 
 ## Files
 
@@ -39,12 +22,7 @@ are the first 16 bytes of `derive(label)`.
 | `schema_hash.txt` | `SCHEMA_HASH` in lowercase hex |
 | `worker_schema_hash.txt` | `WORKER_SCHEMA_HASH` (worker IPC) in lowercase hex |
 | `push_schema_hash.txt` | `PUSH_SCHEMA_HASH` (host ↔ push relay) in lowercase hex |
-| `admin_cert.bin` | `AdminCert` signed by the Root |
-| `device_cert_host.bin` | Host `DeviceCert` signed by the Admin signing key |
-| `crl.bin` | CRL: the Root revokes an Admin; the Admin revokes a client |
-| `root_backup.bin` | Root seed sealed with Argon2id + XChaCha20-Poly1305 |
-| `hello.bin` | Hello of the Host: chain `[AdminCert, DeviceCert]` |
-| `hello_admin.bin` | Hello of the Admin: chain `[AdminCert]` |
+| `hello.bin` | Hello: magic, `SCHEMA_HASH`, build version |
 | `reject.bin` | Reject, reason version mismatch |
 
 Layouts are documented on the types in `crates/core-schema/src/frozen/`.

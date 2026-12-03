@@ -233,7 +233,7 @@ fn approvals_resolve_once_within_their_fence() {
     activity(&mut core, Activity::Running);
     core.take_effects();
     let (request, fence) = ask(&mut core, 9);
-    let device = DeviceId([1; 32]);
+    let device = DeviceId::from_static("d1");
     assert_eq!(
         core.resolve(
             request,
@@ -290,7 +290,12 @@ fn a_turn_ending_withdraws_its_questions_and_moves_the_fence() {
     core.prompt(pid(2), text("again")).unwrap();
     assert!(core.fence() > fence);
     assert_eq!(
-        core.resolve(request, fence, DeviceId([1; 32]), Decision::Cancelled),
+        core.resolve(
+            request,
+            fence,
+            DeviceId::from_static("d1"),
+            Decision::Cancelled
+        ),
         Err(WorkerError::Stale)
     );
 }
@@ -329,7 +334,12 @@ fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
         }
     )));
     assert_eq!(
-        second.resolve(request, fence, DeviceId([1; 32]), Decision::Cancelled),
+        second.resolve(
+            request,
+            fence,
+            DeviceId::from_static("d1"),
+            Decision::Cancelled
+        ),
         Err(WorkerError::Stale)
     );
     // The queued prompts start once the agent is back, in their order.

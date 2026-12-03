@@ -1,159 +1,236 @@
-//! A host on the network (design §4, §7): cockpitd shows a ticket, an
-//! Admin enrolls it, clients connect. A CRL from the Admin cuts the
-//! revoked client off at once, reaches the other client, and stays in
-//! force after the host restarts.
+//! A host on the Tailnet (design §4, §7): a real cockpitd on a fake
+//! LocalAPI, phones on real TCP links over loopback. The first start takes
+//! the host's ID from the Tailnet and keeps it; every phone hears the
+//! host's welcome first; a phone that leaves the Tailnet is cut off at once
+//! and its push registration goes; a node with another ID never serves the
+//! data of this host.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
-mod ring;
 mod support;
 
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
-use core_ports::{Channel, CloseReason, Duplex as _, Transport as _};
+use core_ports::{Channel, CloseReason, Duplex as _, LinkEnd, PathKind, Transport as _};
 use core_schema::codec;
-use core_schema::control::{Control, Notice, PushRegistration, Reply, Request, Signature};
-use core_schema::frozen::cert::{DeviceCert, DeviceRole};
-use core_schema::frozen::crl::Crl;
-use core_schema::frozen::hello::Chain;
-use core_schema::hex::unhex;
+use core_schema::control::{Control, Notice, PeerRole, PushRegistration, Reply, Request};
 use core_schema::ids::DeviceId;
-use ed25519_dalek::{Signer as _, SigningKey};
-use net_iroh::{HandshakeError, Node, PeerAddr, PeerRole, revoke_device};
-use ring::{NOW, Ring, online, public};
-use support::{Daemon, Logs};
+use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, LinkStream, TcpLink};
+use store_sqlite::{HostPush, StoreRoot};
+use support::{Daemon, FakeNet, Logs, configure};
 
 const QUICK: Duration = Duration::from_secs(5);
 
-/// A client on the host: its node, its connection's Ch0.
+/// A phone linked to the host, past its welcome.
 struct Phone {
-    secret: [u8; 32],
-    cert: DeviceCert,
-    node: Node,
-    transport: net_iroh::IrohTransport,
-    ch0: net_iroh::IrohStream,
+    link: TcpLink,
+    ch0: LinkStream,
+    /// Notices that arrived while waiting for something else.
+    notices: Vec<Notice>,
+}
+
+async fn dial(from: IpAddr, host: IpAddr) -> Result<TcpLink, DialError> {
+    net_tailscale::dial(
+        SocketAddr::new(host, COCKPIT_PORT),
+        &DialOptions {
+            bind: Some(from),
+            link: LinkConfig::default(),
+        },
+    )
+    .await
 }
 
 impl Phone {
-    async fn connect(ring: &Ring, secret: [u8; 32], addr: &PeerAddr) -> Self {
-        let cert = ring
-            .device(DeviceRole::Client, public(secret), "phone")
-            .await;
-        let node = ring
-            .node(secret, Chain::Device(ring.admin.clone(), cert.clone()))
-            .await;
-        let transport = node.connect(addr, &[PeerRole::Host]).await.unwrap();
-        let ch0 = transport.open(Channel::Control).await.unwrap();
+    async fn connect(from: IpAddr, host: IpAddr) -> Self {
+        let link = dial(from, host).await.unwrap();
+        let ch0 = link.take(Channel::Control).unwrap();
         Self {
-            secret,
-            cert,
-            node,
-            transport,
+            link,
             ch0,
+            notices: Vec::new(),
         }
     }
 
-    /// The next frame from the host, past `PeerDirectory` gossip.
     async fn frame(&mut self) -> Control {
+        let frame = tokio::time::timeout(QUICK, self.ch0.recv())
+            .await
+            .expect("the host went quiet")
+            .unwrap()
+            .expect("the host closed Ch0");
+        codec::decode(&frame).unwrap()
+    }
+
+    async fn notice<T>(&mut self, mut pick: impl FnMut(&Notice) -> Option<T>) -> T {
+        if let Some(i) = self.notices.iter().position(|n| pick(n).is_some()) {
+            return pick(&self.notices.remove(i)).unwrap();
+        }
         loop {
-            let frame = tokio::time::timeout(QUICK, self.ch0.recv())
-                .await
-                .expect("the host went quiet")
-                .unwrap()
-                .expect("the host closed Ch0");
-            match codec::decode(&frame).unwrap() {
-                Control::Notice(Notice::Cards(_)) => {}
-                other => return other,
+            match self.frame().await {
+                Control::Notice(notice) => match pick(&notice) {
+                    Some(found) => return found,
+                    None => self.notices.push(notice),
+                },
+                other => panic!("unexpected {other:?}"),
             }
         }
     }
 
-    /// A request the host serves only to a verified client.
-    async fn register(&mut self) {
-        let device = DeviceId(public(self.secret));
-        let push_key = push_seal::public_key(&[5; 32]);
-        let kid = [1; 8];
-        let signed = PushRegistration::signed_bytes(&device, "token", &push_key, &kid);
-        let binding = SigningKey::from_bytes(&self.secret)
-            .sign(&signed)
-            .to_bytes();
+    async fn register(&mut self, token: &str) {
         let request = Control::Request {
             id: 1,
             body: Request::RegisterPush(PushRegistration {
-                token: "token".to_owned(),
-                push_key,
-                kid,
-                binding: Signature::from_bytes(binding),
+                token: token.to_owned(),
+                push_key: push_seal::public_key(&[5; 32]),
+                kid: [1; 8],
             }),
         };
         self.ch0.send(codec::encode(&request)).await.unwrap();
-        assert_eq!(
-            self.frame().await,
-            Control::Reply {
-                id: 1,
-                body: Reply::Registered
+        loop {
+            match self.frame().await {
+                Control::Reply { id: 1, body } => return assert_eq!(body, Reply::Registered),
+                Control::Notice(notice) => self.notices.push(notice),
+                other => panic!("unexpected {other:?}"),
             }
-        );
+        }
+    }
+}
+
+/// The tokens the host keeps, once they are `expected`.
+async fn registered(root: &std::path::Path, expected: &[&str]) {
+    let deadline = Instant::now() + QUICK;
+    loop {
+        let mut left: Vec<String> = HostPush::open(&StoreRoot::new(root))
+            .unwrap()
+            .registrations()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.token)
+            .collect();
+        left.sort();
+        if left == expected {
+            return;
+        }
+        assert!(Instant::now() < deadline, "registrations: {left:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
-async fn an_enrolled_host_serves_clients_until_they_are_revoked() {
+async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let _logs = Logs(root.to_owned());
-    let ring = Ring::new();
+    let root = dir.path().join("host");
+    let _logs = Logs(root.clone());
+    let mut net = FakeNet::new(210, dir.path());
+    let host = net.host("Hnet", 1);
+    net.host("Hother", 2);
+    net.relay("Rnet", 3);
+    let kept_node = net.phone("Pkept", 4);
+    let gone_node = net.phone("Pgone", 5);
+    configure(&root, &net.serve("Hnet"));
 
-    // Not enrolled: cockpitd shows a ticket, and the Admin uses it.
-    let mut daemon = Daemon::start(root);
-    let (host, admin, addr) = ring.enroll(&daemon).await;
+    // The first start waits for the Tailnet, which names the host.
+    let mut daemon = Daemon::start(&root);
+    assert_eq!(daemon.line("host "), "Hnet");
+    assert_eq!(
+        daemon.line("online "),
+        SocketAddr::new(host.ips[0], COCKPIT_PORT).to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("host")).unwrap().trim(),
+        "Hnet"
+    );
 
-    // Two clients connect and are served.
-    let mut revoked = Phone::connect(&ring, [21; 32], &addr).await;
-    let mut kept = Phone::connect(&ring, [22; 32], &addr).await;
-    revoked.register().await;
-    kept.register().await;
+    // Each phone hears first who the host is and which other hosts and
+    // relay the Tailnet has, then how it is reached.
+    let mut kept = Phone::connect(kept_node.ips[0], host.ips[0]).await;
+    let mut gone = Phone::connect(gone_node.ips[0], host.ips[0]).await;
+    assert_eq!(kept.link.remote(), DeviceId::from_static("Hnet"));
+    for phone in [&mut kept, &mut gone] {
+        let Control::Notice(Notice::Welcome(welcome)) = phone.frame().await else {
+            panic!("the first frame is no welcome");
+        };
+        assert_eq!(welcome.device_id, DeviceId::from_static("Hnet"));
+        let others: Vec<(String, PeerRole)> = welcome
+            .hosts
+            .iter()
+            .map(|p| (p.id.to_string(), p.role))
+            .collect();
+        assert_eq!(
+            others,
+            [
+                ("Hother".to_owned(), PeerRole::Host),
+                ("Rnet".to_owned(), PeerRole::Relay)
+            ]
+        );
+        let path = phone
+            .notice(|n| match n {
+                Notice::Path(kind) => Some(kind.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(path, PathKind::Direct);
+    }
+    kept.register("token-kept").await;
+    gone.register("token-gone").await;
+    registered(&root, &["token-gone", "token-kept"]).await;
 
-    // The Admin revokes one of them.
-    let entry = revoke_device(&ring.signer, &ring.admin, revoked.cert.cert_id, NOW)
+    // A phone that leaves the Tailnet is cut off within a second, and its
+    // registration goes.
+    let left = Instant::now();
+    net.net.remove("Pgone");
+    let ended = tokio::time::timeout(QUICK, gone.link.ended())
         .await
         .unwrap();
-    let mut crl = Crl::default();
-    crl.insert(entry).unwrap();
-    let to_host = admin.connect(&addr, &[PeerRole::Host]).await.unwrap();
-    let mut ch0 = to_host.open(Channel::Control).await.unwrap();
-    let notice = Control::Notice(Notice::Crl {
-        crl: crl.encode(),
-        issuers: vec![ring.admin.encode()],
-    });
-    ch0.send(codec::encode(&notice)).await.unwrap();
-
-    // Cut off at once; the other client hears of it.
-    let ended = tokio::time::timeout(QUICK, revoked.transport.closed())
-        .await
-        .unwrap();
-    assert_eq!(ended, net_iroh::Ended::ByPeer(CloseReason::Revoked));
-    assert_eq!(kept.frame().await, notice);
-
-    // The host comes back enrolled, and the revocation holds.
-    daemon.process.kill();
-    drop(daemon);
-    daemon = Daemon::start(root);
-    assert_eq!(DeviceId(unhex(&daemon.line("host ")).unwrap()), host);
-    let addr = online(&daemon, host);
-    let refused = revoked.node.connect(&addr, &[PeerRole::Host]).await;
+    assert_eq!(ended, LinkEnd::ClosedByPeer(CloseReason::Removed));
     assert!(
-        matches!(
-            refused,
-            Err(HandshakeError::Refused(CloseReason::Untrusted))
-        ),
+        left.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        left.elapsed()
+    );
+    registered(&root, &["token-kept"]).await;
+    // The other phone hears of nothing: no host left or came.
+    assert!(kept.notices.is_empty(), "{:?}", kept.notices);
+
+    // A device outside the Tailnet's Cockpit roles is refused.
+    let refused = dial(gone_node.ips[0], host.ips[0]).await;
+    assert!(
+        matches!(refused, Err(DialError::Refused(CloseReason::Unauthorized))),
         "{refused:?}"
     );
-    kept.transport.close(CloseReason::Normal);
-    kept.transport = kept.node.connect(&addr, &[PeerRole::Host]).await.unwrap();
-    kept.ch0 = kept.transport.open(Channel::Control).await.unwrap();
-    // A host with a CRL passes it to whoever connects.
-    assert_eq!(kept.frame().await, notice);
-    kept.register().await;
+
+    // The host comes back as itself.
+    daemon.process.kill();
+    drop(daemon);
+    let daemon = Daemon::start(&root);
+    assert_eq!(daemon.line("host "), "Hnet");
+    daemon.line("online ");
+    let mut again = Phone::connect(kept_node.ips[0], host.ips[0]).await;
+    assert!(matches!(
+        again.frame().await,
+        Control::Notice(Notice::Welcome(_))
+    ));
+    registered(&root, &["token-kept"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn another_node_never_serves_this_hosts_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("host");
+    let _logs = Logs(root.clone());
+    let mut net = FakeNet::new(211, dir.path());
+    net.host("Hnew", 1);
+    configure(&root, &net.serve("Hnew"));
+    std::fs::write(root.join("host"), "Hold\n").unwrap();
+
+    // The data belong to Hold: the daemon runs for them, off the network.
+    let daemon = Daemon::start(&root);
+    assert_eq!(daemon.line("host "), "Hold");
+    let warning = daemon.line("warning off the network: ");
+    assert!(
+        warning.contains("Hnew") && warning.contains("Hold"),
+        "{warning}"
+    );
 }

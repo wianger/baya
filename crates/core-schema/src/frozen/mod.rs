@@ -1,16 +1,9 @@
-//! Formats frozen independently of the wire schema (design §P1). Each has its
-//! own magic and a fixed byte layout, is hand-encoded, and is outside
-//! `SCHEMA_HASH`; changing one means introducing a new format with a new
-//! magic. Decoders are strict: wrong magic, wrong length, trailing bytes and
-//! non-canonical values are all errors.
-//!
-//! Signatures are Ed25519 over [`signed bytes`](cert::AdminCert::signed_bytes),
-//! which always start with the format's magic. Producing and checking them is
-//! the caller's job; this layer has no cryptography.
+//! Formats frozen independently of the wire schema (design §P1): the Hello
+//! and the Reject. Each has its own magic and a fixed byte layout, is
+//! hand-encoded, and is outside `SCHEMA_HASH`; changing one means
+//! introducing a new format with a new magic. Decoders are strict: a wrong
+//! magic, an overlong field or text that is not printable is an error.
 
-pub mod backup;
-pub mod cert;
-pub mod crl;
 pub mod hello;
 
 /// Decoding failure of a frozen format.
@@ -18,16 +11,8 @@ pub mod hello;
 pub enum FrozenError {
     #[error("input ends early")]
     Truncated,
-    #[error("{0} bytes after the end of the value")]
-    TrailingBytes(usize),
     #[error("expected magic {expected:?}, found {found:?}")]
     BadMagic { expected: [u8; 4], found: [u8; 4] },
-    #[error("{what} has length {len}, expected {expected}")]
-    BadLength {
-        what: &'static str,
-        len: usize,
-        expected: usize,
-    },
     #[error("{what} is {len} bytes, at most {max} allowed")]
     TooLong {
         what: &'static str,
@@ -38,10 +23,6 @@ pub enum FrozenError {
     InvalidText(&'static str),
     #[error("unknown {what} {value}")]
     UnknownValue { what: &'static str, value: u32 },
-    #[error("certificate ID is zero, which is reserved for the Root")]
-    ZeroCertId,
-    #[error("CRL entries are not strictly sorted")]
-    Unsorted,
 }
 
 /// Bounded reader over a byte slice.
@@ -81,28 +62,12 @@ impl<'a> Reader<'a> {
         Ok(u16::from_be_bytes(self.array()?))
     }
 
-    pub(crate) fn u32(&mut self) -> Result<u32, FrozenError> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn u64(&mut self) -> Result<u64, FrozenError> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-
     pub(crate) fn magic(&mut self, expected: [u8; 4]) -> Result<(), FrozenError> {
         let found = self.array()?;
         if found == expected {
             Ok(())
         } else {
             Err(FrozenError::BadMagic { expected, found })
-        }
-    }
-
-    pub(crate) fn finish(self) -> Result<(), FrozenError> {
-        if self.bytes.is_empty() {
-            Ok(())
-        } else {
-            Err(FrozenError::TrailingBytes(self.bytes.len()))
         }
     }
 }

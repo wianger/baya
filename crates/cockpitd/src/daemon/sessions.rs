@@ -19,8 +19,7 @@ use core_schema::collab::{
     Delivery, Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil,
     WorkspaceMode,
 };
-use core_schema::control::Reply;
-use core_schema::hex::hex;
+use core_schema::control::{PeerRole, Reply};
 use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use core_schema::worker::CoordOutcome;
 use tokio::time::Instant;
@@ -114,6 +113,12 @@ where
         }
         let served = if host == self.host {
             self.serve(caller, request)
+        } else if let SessionRequest::Spawn(Spawn {
+            repo: Some(repo), ..
+        }) = &request
+            && let Err(why) = self.repo_known(host, repo)
+        {
+            Err(why)
         } else {
             self.forward(caller, host, request);
             Ok(())
@@ -593,28 +598,23 @@ where
         });
     }
 
-    /// Who `name` is: this host, or one the `PeerDirectory` knows, by ID
-    /// or by its unique label.
+    /// Who `name` is: this host, or a host of the Tailnet, by its ID or
+    /// its unique label.
     pub(super) fn host_named(&self, name: &str) -> Result<DeviceId, String> {
-        if name == hex(&self.host.0) || self.label.as_deref() == Some(name) {
+        if name == self.host.as_str() || self.label.as_deref() == Some(name) {
             return Ok(self.host);
         }
-        if let Some(id) = core_schema::hex::unhex::<32>(name).map(DeviceId)
-            && self.directory.contains_key(&id)
-        {
-            return Ok(id);
+        let hosts = || self.roster.values().filter(|p| p.role == PeerRole::Host);
+        if let Some(host) = hosts().find(|p| p.id.as_str() == name) {
+            return Ok(host.id);
         }
-        let mut named = self
-            .directory
-            .iter()
-            .filter(|(_, card)| card.card.label == name)
-            .map(|(id, _)| *id);
+        let mut named = hosts().filter(|p| p.label == name).map(|p| p.id);
         match (named.next(), named.next()) {
             (Some(id), None) => Ok(id),
             (Some(_), Some(_)) => Err(format!(
                 "more than one host is labelled {name}: name it by its ID"
             )),
-            (None, _) => Err(format!("no host {name} in this host's PeerDirectory")),
+            (None, _) => Err(format!("no Cockpit host {name} in the Tailnet")),
         }
     }
 }

@@ -3,7 +3,7 @@
 //! Async methods return `impl Future + Send`, so adapters are chosen
 //! statically by the process crates; every port has an in-memory
 //! implementation in `testkit`. Ports exchange core-schema types or raw
-//! frames. Nothing here knows about SQLite, iroh, herdr or ghostty.
+//! frames. Nothing here knows about SQLite, the network, herdr or ghostty.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -50,13 +50,6 @@ pub trait Rng: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
 
-/// Signs with a key that never leaves hardware (the Admin's Keystore key).
-pub trait HardwareSigner: Send + Sync {
-    /// Ed25519 public key of the signing key.
-    fn public_key(&self) -> [u8; 32];
-    fn sign(&self, message: &[u8]) -> impl Future<Output = PortResult<[u8; 64]>> + Send;
-}
-
 // ---------------------------------------------------------------- framed streams
 
 /// One reliable, ordered, bidirectional stream of frames.
@@ -96,43 +89,48 @@ pub trait SplitDuplex: Duplex + Sized {
 
 // ---------------------------------------------------------------- transport
 
+pub use core_schema::control::PathKind;
 pub use core_schema::net::{Channel, CloseReason};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathKind {
-    Direct,
-    Relay,
-}
-
-/// The network path currently carrying a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The network path currently carrying a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathInfo {
-    pub kind: PathKind,
-    pub rtt: Duration,
-    /// The peer's address is RFC 1918, IPv6 ULA or link-local.
-    pub local_scope: bool,
+    /// `None` where the network does not say: a client learns it from the
+    /// host over [`Channel::Control`].
+    pub kind: Option<PathKind>,
+    /// The last heartbeat's round trip; `None` before the first one.
+    pub rtt: Option<Duration>,
 }
 
-/// An authenticated connection to one peer device.
+/// How a link ended. A link ends exactly once, all four streams together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// This side closed it.
+    Closed(CloseReason),
+    /// The peer closed it.
+    ClosedByPeer(CloseReason),
+    /// A stream failed, or the heartbeat went unanswered.
+    Lost,
+}
+
+/// A link to one peer device: exactly one stream per [`Channel`], set up
+/// together and torn down together.
 pub trait Transport: Send + Sync {
     type Stream: SplitDuplex;
 
-    /// The verified device on the other side.
+    /// The device on the other side, as the network vouched for it.
     fn remote(&self) -> DeviceId;
-    fn open(&self, channel: Channel) -> impl Future<Output = PortResult<Self::Stream>> + Send;
-    /// The next stream the peer opened.
-    fn accept(&self) -> impl Future<Output = PortResult<(Channel, Self::Stream)>> + Send;
-    /// Sends one unreliable datagram (Ch3); never larger than
-    /// [`max_datagram_size`](Self::max_datagram_size).
+    /// Hands out the stream of `channel`; each one once.
     ///
     /// # Errors
-    /// The datagram is too large, the path carries none, or the connection
-    /// is closed.
-    fn send_datagram(&self, datagram: Vec<u8>) -> PortResult<()>;
-    fn recv_datagram(&self) -> impl Future<Output = PortResult<Vec<u8>>> + Send;
-    /// `None` when the path cannot carry datagrams.
-    fn max_datagram_size(&self) -> Option<usize>;
+    /// [`PortError::Refused`] when it was taken already.
+    fn take(&self, channel: Channel) -> PortResult<Self::Stream>;
     fn path(&self) -> PathInfo;
+    /// Ends the link: every stream, at once, the peer told `reason`.
+    /// Does nothing once the link ended.
+    fn close(&self, reason: CloseReason);
+    /// Resolves when the link ended, however it did.
+    fn ended(&self) -> impl Future<Output = LinkEnd> + Send;
 }
 
 // ---------------------------------------------------------------- storage

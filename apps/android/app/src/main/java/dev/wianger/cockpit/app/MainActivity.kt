@@ -7,38 +7,32 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import dev.wianger.cockpit.core.SpikeController
-import dev.wianger.cockpit.feature.trust.SpikeScreen
+import dev.wianger.cockpit.core.HostsController
+import dev.wianger.cockpit.feature.hosts.HostsScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val controller = SpikeController.get(this)
-        if (savedInstanceState == null) handle(intent, controller)
+        if (savedInstanceState == null) handle(intent)
         setContent {
             MaterialTheme {
-                Surface { SpikeScreen(controller) }
+                Surface { HostsScreen(HostsController.get()) }
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handle(intent, SpikeController.get(this))
+        handle(intent)
     }
 
-    /** `adb shell am start … --es ticket cockpit-enroll:…` enrolls, then connects. */
-    private fun handle(
-        intent: Intent,
-        controller: SpikeController,
-    ) {
-        intent.getStringExtra(EXTRA_TICKET)?.let { controller.enroll(it, thenConnect = true) }
-        if (intent.getBooleanExtra(EXTRA_CONNECT, false)) controller.connect()
+    /** `adb shell am start … --es host <address>` links to that host. */
+    private fun handle(intent: Intent) {
+        intent.getStringExtra(EXTRA_HOST)?.let { HostsController.get().connect(it) }
     }
 
     private companion object {
-        const val EXTRA_TICKET = "ticket"
-        const val EXTRA_CONNECT = "connect"
+        const val EXTRA_HOST = "host"
     }
 }

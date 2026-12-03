@@ -1,72 +1,63 @@
-//! This host among the others (design §4, §6): the `PeerDirectory`, calls
-//! to other hosts, and the probes of edge-chasing deadlock detection.
+//! This host among the others (design §4, §6): the devices of the
+//! Tailnet, calls to other hosts, and the probes of edge-chasing deadlock
+//! detection.
 //!
-//! - Every host signs a `HostCard` with where it is reached and the names
-//!   of its repositories, and its peers, clients and hosts alike, pass
-//!   cards on: each host keeps the newest verified card of every other.
-//!   A host revoked by the CRL is forgotten.
-//! - A call to a host goes over a connection with it, either one it
-//!   opened or one this host dials from its card. Calls wait while the
-//!   dial runs; the connection's loss, or a failed dial, refuses them.
+//! - The network node reports every device in a Cockpit role: the roster.
+//!   Every peer hears of the hosts and the push relay in it
+//!   ([`Notice::Welcome`]) first thing and on every change, and only the
+//!   roster's clients keep push registrations.
+//! - Hosts tell each other their repository aliases, so a spawn naming a
+//!   repository another host does not have is refused here.
+//! - A call to a host goes over a link with it, either one it opened or one
+//!   this host dials. Calls wait while the dial runs; the link's loss, or a
+//!   failed dial, refuses them.
 //! - A probe follows the waits from a session of this host; where they
 //!   lead to another host, it is passed on there, each time with one hop
 //!   less and a deadline of 2 s for every hop it may still go. A branch
 //!   that runs out of hops or time is no cycle: never a false deadlock.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use core_ports::{PushSink, WorkerIpc};
-use core_schema::codec;
 use core_schema::collab::SessionRef;
 use core_schema::control::{
-    Control, HostCard, Notice, Probe, Probed, Reply, Request, Signature, SignedHostCard,
+    Control, KnownPeer, Notice, PathKind, PeerRole, PeerWelcome, Probe, Probed, Reply, Request,
 };
-use core_schema::frozen::cert::{AdminCert, DeviceCert};
-use core_schema::frozen::hello::Chain;
-use core_schema::hex::hex;
-use core_schema::ids::{DeviceId, UnixMillis};
-use ed25519_dalek::Signer as _;
-use net_iroh::{PeerAddr, PeerRole, TrustRing};
+use core_schema::ids::DeviceId;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::front::now_ms;
 use super::{Daemon, Msg, log};
 use crate::arbiter::Chase;
 
 /// How long one hop of a probe may take.
 pub const PROBE_HOP: Duration = Duration::from_secs(2);
 
-/// Checks a card: its chain is a Host of this ring, not revoked, and the
-/// host signed it.
-fn verify(trust: &TrustRing, signed: &SignedHostCard) -> Result<(), String> {
-    let admin = AdminCert::decode(&signed.admin_cert).map_err(|e| e.to_string())?;
-    let host = DeviceCert::decode(&signed.host_cert).map_err(|e| e.to_string())?;
-    trust
-        .clone()
-        .verify_chain(
-            &Chain::Device(admin, host),
-            signed.card.host,
-            &[PeerRole::Host],
-        )
-        .map_err(|e| e.to_string())?;
-    let key =
-        ed25519_dalek::VerifyingKey::from_bytes(&signed.card.host.0).map_err(|e| e.to_string())?;
-    key.verify_strict(
-        &signed.card.signed_bytes(),
-        &ed25519_dalek::Signature::from_bytes(&signed.signature.to_bytes()),
-    )
-    .map_err(|_| "the card is not signed by its host".to_owned())
+/// How this host reaches other hosts.
+pub trait Net: Send + Sync {
+    /// Links to `host` and hands the link to the daemon, which hears of it
+    /// as of any peer.
+    ///
+    /// # Errors
+    /// Why the host could not be reached.
+    fn dial(&self, host: DeviceId) -> Dialing;
 }
 
-/// Where a card says its host is.
-fn addr(card: &HostCard) -> PeerAddr {
-    PeerAddr {
-        id: card.host,
-        relays: card.relays.clone(),
-        direct: card.direct.iter().filter_map(|a| a.parse().ok()).collect(),
-    }
+/// A dial under way.
+pub type Dialing = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+/// Whether `name` is an absolute path on some host, Unix or Windows.
+fn absolute_anywhere(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    name.starts_with('/')
+        || name.starts_with(r"\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
 }
 
 impl<I, P> Daemon<I, P>
@@ -75,114 +66,136 @@ where
     I::Stream: 'static,
     P: PushSink + Clone + 'static,
 {
-    // ------------------------------------------------------------ directory
+    // ------------------------------------------------------------ roster
 
-    /// The cards this host passes on: its own and every one it keeps.
-    pub(super) fn cards_notice(&self) -> Option<Control> {
-        let cards: Vec<SignedHostCard> = self
-            .card
-            .iter()
-            .chain(self.directory.values())
-            .cloned()
-            .collect();
-        (!cards.is_empty()).then_some(Control::Notice(Notice::Cards(cards)))
+    /// What every peer is told first: this host, and the other hosts and
+    /// the push relay of the Tailnet.
+    pub(super) fn welcome(&self) -> Control {
+        Control::Notice(Notice::Welcome(PeerWelcome {
+            device_id: self.host,
+            hosts: self
+                .roster
+                .values()
+                .filter(|p| p.role != PeerRole::Client)
+                .cloned()
+                .collect(),
+        }))
     }
 
-    /// The host's node is reachable at these addresses: its card says so.
-    pub(super) fn online(&mut self, relays: Vec<String>, direct: &[std::net::SocketAddr]) {
-        let ring = match self.trust.ring() {
-            Ok(Some(ring)) => ring,
-            Ok(None) => return,
-            Err(e) => return log(&format!("reading the host's certificates: {e}")),
-        };
-        let label = match DeviceCert::decode(&ring.host_cert) {
-            Ok(cert) => cert.label.as_str().to_owned(),
-            Err(e) => return log(&format!("the kept DeviceCert: {e}")),
-        };
-        let updated_at = self
-            .card
-            .as_ref()
-            .map_or(0, |c| c.card.updated_at.0 + 1)
-            .max(now_ms());
-        let card = HostCard {
-            host: self.host,
-            label: label.clone(),
-            relays,
-            direct: direct.iter().map(ToString::to_string).collect(),
-            repos: self.config.repos.keys().cloned().collect(),
-            updated_at: UnixMillis(updated_at),
-        };
-        let signature = self.key.sign(&card.signed_bytes()).to_bytes();
-        self.card = Some(SignedHostCard {
-            card,
-            admin_cert: ring.admin_cert,
-            host_cert: ring.host_cert,
-            signature: Signature::from_bytes(signature),
-        });
-        self.label = Some(label);
-        if let Some(notice) = self.cards_notice() {
+    /// The devices of the Tailnet in a Cockpit role, or the paths to
+    /// them, changed.
+    pub(super) fn roster_changed(
+        &mut self,
+        peers: Vec<KnownPeer>,
+        paths: BTreeMap<DeviceId, PathKind>,
+    ) {
+        let roster: BTreeMap<DeviceId, KnownPeer> = peers
+            .into_iter()
+            .filter(|p| p.id != self.host)
+            .map(|p| (p.id, p))
+            .collect();
+        if roster != self.roster {
+            self.roster = roster;
+            self.members_changed();
+        }
+        if paths != self.paths {
             for conn in self.peers.values() {
-                conn.send(notice.clone());
+                let id = conn.peer.id;
+                if let Some(kind) = paths.get(&id)
+                    && self.paths.get(&id) != Some(kind)
+                {
+                    conn.send(Control::Notice(Notice::Path(kind.clone())));
+                }
             }
+            self.paths = paths;
         }
     }
 
-    /// Cards from peer `from`: the newer ones are kept and passed on.
-    pub(super) fn cards_heard(&mut self, from: u64, cards: Vec<SignedHostCard>) {
-        let Some(gate) = self.gate.clone() else {
-            return;
-        };
-        let trust = gate.trust();
-        let mut news = Vec::new();
-        for signed in cards {
-            let host = signed.card.host;
-            let newer = self
-                .directory
-                .get(&host)
-                .is_none_or(|known| known.card.updated_at < signed.card.updated_at);
-            if host == self.host || !newer {
-                continue;
-            }
-            if let Err(why) = verify(&trust, &signed) {
-                log(&format!("a card for {} was refused: {why}", hex(&host.0)));
-                continue;
-            }
-            let bytes = codec::encode(&signed);
-            if let Err(e) = self
-                .trust
-                .put_card(&host.0, signed.card.updated_at.0, &bytes)
-            {
-                log(&format!("keeping a card: {e}"));
-            }
-            self.directory.insert(host, signed.clone());
-            news.push(signed);
-        }
-        if news.is_empty() {
-            return;
-        }
-        let notice = Control::Notice(Notice::Cards(news));
-        for (id, conn) in &self.peers {
-            if *id != from {
-                conn.send(notice.clone());
-            }
-        }
-    }
-
-    /// The ring changed, or is known at last: hosts it no longer trusts
-    /// leave the directory.
-    pub(super) fn directory_revoked(&mut self, trust: &TrustRing) {
-        let revoked: Vec<DeviceId> = self
-            .directory
-            .iter()
-            .filter(|(_, card)| verify(trust, card).is_err())
-            .map(|(id, _)| *id)
+    /// Who is in the Tailnet changed: registrations of devices that are no
+    /// longer clients go, every peer hears the new hosts, and calls queued
+    /// for hosts that left are refused.
+    fn members_changed(&mut self) {
+        let clients: BTreeSet<DeviceId> = self
+            .roster
+            .values()
+            .filter(|p| p.role == PeerRole::Client)
+            .map(|p| p.id)
             .collect();
-        for host in revoked {
-            self.directory.remove(&host);
-            if let Err(e) = self.trust.forget_card(&host.0) {
-                log(&format!("forgetting a revoked host: {e}"));
+        match self.push.retain(&clients) {
+            Ok(gone) => {
+                for device in gone {
+                    log(&format!(
+                        "dropped the push registration of {device}: no longer a client"
+                    ));
+                }
             }
+            Err(e) => log(&format!("dropping push registrations: {e}")),
         }
+        let roster = &self.roster;
+        self.repos.retain(|host, _| roster.contains_key(host));
+        let welcome = self.welcome();
+        for conn in self.peers.values() {
+            conn.send(welcome.clone());
+        }
+        let gone: Vec<DeviceId> = self
+            .queued
+            .keys()
+            .filter(|h| !self.is_host(**h))
+            .copied()
+            .collect();
+        for host in gone {
+            self.dial_failed(host, "it left the Tailnet");
+        }
+    }
+
+    /// What a peer hears right after the welcome: how it is reached and,
+    /// for a host, this host's repository aliases.
+    pub(super) fn greet(&self, conn: &super::front::PeerConn) {
+        conn.send(self.welcome());
+        if let Some(kind) = self.paths.get(&conn.peer.id) {
+            conn.send(Control::Notice(Notice::Path(kind.clone())));
+        }
+        if conn.peer.role == PeerRole::Host {
+            conn.send(Control::Notice(Notice::Repos(
+                self.config.repos.keys().cloned().collect(),
+            )));
+        }
+    }
+
+    fn is_host(&self, id: DeviceId) -> bool {
+        self.roster
+            .get(&id)
+            .is_some_and(|p| p.role == PeerRole::Host)
+    }
+
+    /// The repository aliases a connected host announced.
+    pub(super) fn repos_heard(&mut self, host: DeviceId, aliases: Vec<String>) {
+        self.repos.insert(host, aliases);
+    }
+
+    /// Refuses, here and now, a spawn on `host` naming a repository it
+    /// announced no alias for, unless the name is an absolute path.
+    pub(super) fn repo_known(&self, host: DeviceId, name: &str) -> Result<(), String> {
+        match self.repos.get(&host) {
+            Some(aliases) if !aliases.iter().any(|a| a == name) && !absolute_anywhere(name) => {
+                Err(format!(
+                    "no repository {name} on host {}: its aliases are {}",
+                    self.host_label(host),
+                    if aliases.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        aliases.join(", ")
+                    }
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn host_label(&self, host: DeviceId) -> String {
+        self.roster
+            .get(&host)
+            .map_or_else(|| host.to_string(), |p| p.label.clone())
     }
 
     // ------------------------------------------------------------ calls
@@ -196,18 +209,16 @@ where
         let (tx, rx) = oneshot::channel();
         if let Some(&peer) = self.hosts.get(&host) {
             self.send_call(peer, body, tx);
-        } else if let Some(card) = self.directory.get(&host) {
-            let addr = addr(&card.card);
+        } else if self.is_host(host) {
             let queue = self.queued.entry(host).or_default();
             let first = queue.is_empty();
             queue.push((body, tx));
             if first {
-                self.dial(host, addr);
+                self.dial(host);
             }
         } else {
             let _ = tx.send(Reply::Refused(format!(
-                "no host {} in this host's PeerDirectory",
-                hex(&host.0)
+                "no Cockpit host {host} in the Tailnet"
             )));
         }
         async move {
@@ -227,8 +238,8 @@ where
         }
     }
 
-    fn dial(&self, host: DeviceId, addr: PeerAddr) {
-        let Some(gate) = self.gate.clone() else {
+    fn dial(&self, host: DeviceId) {
+        let Some(net) = self.net.clone() else {
             let _ = self.msgs.send(Msg::DialFailed {
                 host,
                 why: "this host is not on the network yet".to_owned(),
@@ -237,17 +248,14 @@ where
         };
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
-            if let Err(why) = gate.dial(addr).await {
+            if let Err(why) = net.dial(host).await {
                 let _ = msgs.send(Msg::DialFailed { host, why });
             }
         });
     }
 
     pub(super) fn dial_failed(&mut self, host: DeviceId, why: &str) {
-        let label = self
-            .directory
-            .get(&host)
-            .map_or_else(|| hex(&host.0), |c| c.card.label.clone());
+        let label = self.host_label(host);
         for (_, tx) in self.queued.remove(&host).unwrap_or_default() {
             let _ = tx.send(Reply::Refused(format!("cannot reach host {label}: {why}")));
         }
@@ -264,7 +272,16 @@ where
     /// Peer `peer` is gone: its calls end, and so do its waits. A session
     /// it asked for still starts; only the answer has nowhere to go.
     pub(super) fn host_gone(&mut self, peer: u64) {
-        self.hosts.retain(|_, id| *id != peer);
+        let left: Vec<DeviceId> = self
+            .hosts
+            .iter()
+            .filter(|(_, id)| **id == peer)
+            .map(|(host, _)| *host)
+            .collect();
+        for host in left {
+            self.hosts.remove(&host);
+            self.repos.remove(&host);
+        }
         let lost: Vec<u32> = self
             .calls
             .iter()

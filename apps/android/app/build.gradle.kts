@@ -18,7 +18,7 @@ dependencies {
     implementation(project(":feature-session"))
     implementation(project(":feature-terminal"))
     implementation(project(":feature-screen"))
-    implementation(project(":feature-trust"))
+    implementation(project(":feature-hosts"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
 }

@@ -1,5 +1,5 @@
-//! Wire and event types, frozen handshake and certificate formats, and the
-//! compile-time `SCHEMA_HASH` (design §1, §P1).
+//! Wire and event types, the frozen handshake, and the compile-time
+//! `SCHEMA_HASH` (design §1, §P1).
 //!
 //! Pure data: no I/O, no clock, no randomness. Anything time-based or random
 //! is produced by the caller and passed in.
@@ -25,11 +25,9 @@ use postcard_schema::schema::NamedType;
 /// Every type that crosses a process or network boundary inside a postcard
 /// session, in a fixed order. Adding a channel means adding its root here.
 pub const WIRE_ROOTS: &[&NamedType] = &[
-    net::Channel::SCHEMA,
+    net::ChannelBind::SCHEMA,
+    net::PrimaryReady::SCHEMA,
     net::CloseReason::SCHEMA,
-    net::EnrollTicket::SCHEMA,
-    net::EnrollOffer::SCHEMA,
-    net::EnrollReply::SCHEMA,
     live::LiveFrame::SCHEMA,
     term::TermFrame::SCHEMA,
     control::Control::SCHEMA,

@@ -1,66 +1,90 @@
-//! Connection-level wire types: what follows the frozen Hello on a
-//! connection, and the enrollment exchange.
+//! Connection-level wire types: what follows the frozen Hello on each of
+//! the connections that make up a link between two devices (design §4).
 //!
-//! Every stream after the handshake starts with one frame holding its
-//! [`Channel`]. Frames are length prefixed (see
-//! [`codec::frame_len`](crate::codec::frame_len)). A connection that ends
-//! on purpose carries a [`CloseReason`] as its QUIC application error code.
+//! A link is a group of exactly four connections, one per [`Channel`]. The
+//! dialer opens [`Channel::Control`] first and sends
+//! [`ChannelBind::Primary`]; the acceptor answers [`PrimaryReady`] with the
+//! group's [`ConnEpoch`]. Each of the other three connections then opens
+//! with [`ChannelBind::Secondary`] naming that epoch. The group lives and
+//! ends as one.
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::TermId;
+use crate::ids::DeviceId;
 
-/// ALPN of a Cockpit connection. Never changes: versions are told apart by
-/// the Hello, not by the ALPN.
-pub const ALPN: &[u8] = b"cockpit";
-/// ALPN of the one-shot enrollment of a host by an Admin.
-pub const ENROLL_ALPN: &[u8] = b"cockpit-enroll";
-
-/// The kind of a stream, announced in its first frame by the side that
-/// opens it (design §4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
+/// One of the four connections of a link.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Schema,
+)]
 pub enum Channel {
-    /// Ch0: control, approvals, CRL gossip, screen start and stop.
+    /// Ch0: control, approvals, discovery, screen start and stop. Also
+    /// carries the link's heartbeat.
     Control,
     /// Ch1-Live: tails of subscribed sessions plus live text.
     Live,
-    /// Ch2: one terminal's frames and input.
-    Terminal(TermId),
-    /// Ch1-Sync: one page of cold history.
-    Sync,
-    /// One blob pull or upload.
-    Blob,
+    /// Ch2: every terminal's frames and input, each message naming its
+    /// terminal.
+    Terminal,
+    /// Cold history pages and blobs, one request after another.
+    Bulk,
 }
 
 impl Channel {
-    /// Send priority (design §4): higher is sent first.
+    /// Every channel, in the order a link opens them.
+    pub const ALL: [Self; 4] = [Self::Control, Self::Live, Self::Terminal, Self::Bulk];
+
+    /// Whether small writes go out at once (`TCP_NODELAY`): everything but
+    /// bulk transfers.
     #[must_use]
-    pub const fn priority(self) -> i32 {
-        match self {
-            Self::Control => 3,
-            Self::Live | Self::Terminal(_) => 2,
-            Self::Sync => 1,
-            Self::Blob => 0,
-        }
+    pub const fn interactive(self) -> bool {
+        !matches!(self, Self::Bulk)
     }
 }
 
-/// Why a connection was closed on purpose. The QUIC application error code
-/// is [`code`](Self::code), the variant's index, so renaming or reordering
-/// variants changes `SCHEMA_HASH`.
+/// Identifies a link on the side that accepted it; unique for the life of
+/// that process.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Schema,
+)]
+pub struct ConnEpoch(pub u64);
+
+/// The first frame the dialer sends on each connection of a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ChannelBind {
+    /// On the [`Channel::Control`] connection: starts a new link.
+    Primary,
+    /// On each other connection: joins the link the acceptor numbered.
+    Secondary {
+        conn_epoch: ConnEpoch,
+        channel: Channel,
+    },
+}
+
+/// The acceptor's answer to [`ChannelBind::Primary`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct PrimaryReady {
+    pub conn_epoch: ConnEpoch,
+    /// The acceptor itself: how a dialer that cannot ask the network
+    /// learns whom it reached.
+    pub acceptor: DeviceId,
+}
+
+/// Why a link was closed on purpose, sent in a close marker before the
+/// connections go down. Renaming or reordering variants changes
+/// `SCHEMA_HASH`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub enum CloseReason {
     /// Orderly shutdown.
     Normal,
     /// The schema hashes differ; a Reject frame was sent first.
     VersionMismatch,
-    /// The certificate chain failed verification.
-    Untrusted,
-    /// A certificate in the chain was revoked while connected.
-    Revoked,
-    /// The peer broke the protocol: malformed frames, unknown channels,
-    /// handshake timeout.
+    /// The peer is not allowed in, or not in the role it was dialed for.
+    Unauthorized,
+    /// The peer lost its authorization while connected.
+    Removed,
+    /// The peer broke the protocol: malformed frames, a bad bind, a group
+    /// that did not complete in time.
     Protocol,
 }
 
@@ -68,8 +92,8 @@ impl CloseReason {
     const ALL: [Self; 5] = [
         Self::Normal,
         Self::VersionMismatch,
-        Self::Untrusted,
-        Self::Revoked,
+        Self::Unauthorized,
+        Self::Removed,
         Self::Protocol,
     ];
 
@@ -79,71 +103,23 @@ impl CloseReason {
         match self {
             Self::Normal
             | Self::VersionMismatch
-            | Self::Untrusted
-            | Self::Revoked
+            | Self::Unauthorized
+            | Self::Removed
             | Self::Protocol => {}
         }
     }
 
+    /// The one byte that carries the reason.
     #[must_use]
-    pub const fn code(self) -> u32 {
-        self as u32
+    pub const fn code(self) -> u8 {
+        self as u8
     }
 
     /// `None` for codes this build does not know.
     #[must_use]
-    pub fn from_code(code: u64) -> Option<Self> {
-        Self::ALL.into_iter().find(|r| u64::from(r.code()) == code)
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.code() == code)
     }
-}
-
-/// What a host shows (as a QR code) while it waits to be enrolled: where to
-/// reach it and the one-time token that proves the scanner stood in front
-/// of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct EnrollTicket {
-    /// The host's transport key: the device key its certificate will bind.
-    pub host: [u8; 32],
-    /// The host's suggested label, e.g. its hostname.
-    pub label: String,
-    /// Relay URLs the host is reachable through.
-    pub relays: Vec<String>,
-    /// Direct socket addresses, as `ip:port`.
-    pub direct: Vec<String>,
-    pub token: [u8; 32],
-}
-
-/// What an Admin sends a host it enrolls, after its Hello on
-/// [`ENROLL_ALPN`]. Certificates and the CRL are in their frozen formats.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct EnrollOffer {
-    /// The one-time token from the host's enrollment ticket.
-    pub token: [u8; 32],
-    /// The Root public key: the host's trust anchor from now on.
-    pub root_key: [u8; 32],
-    /// The host's `DeviceCert`, issued by the enrolling Admin.
-    pub host_cert: Vec<u8>,
-    /// The current CRL.
-    pub crl: Vec<u8>,
-    /// The `AdminCert` of every Admin that signed an entry of `crl`.
-    pub issuers: Vec<Vec<u8>>,
-}
-
-/// The host's answer to an [`EnrollOffer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub enum EnrollReply {
-    Accepted,
-    /// The token is wrong or already used.
-    BadToken,
-    /// The Admin's chain does not verify against the offered Root key, or
-    /// the Admin is revoked.
-    UntrustedAdmin,
-    /// The host certificate is not a host certificate for this host issued
-    /// by the enrolling Admin.
-    BadHostCert,
-    /// The CRL is malformed or holds an entry whose signature does not
-    /// verify.
-    BadCrl,
 }
 
 #[cfg(test)]
@@ -153,19 +129,21 @@ mod tests {
     #[test]
     fn close_codes_round_trip_and_unknown_codes_are_none() {
         for reason in CloseReason::ALL {
-            assert_eq!(CloseReason::from_code(reason.code().into()), Some(reason));
+            assert_eq!(CloseReason::from_code(reason.code()), Some(reason));
         }
         assert_eq!(CloseReason::from_code(5), None);
-        assert_eq!(CloseReason::Revoked.code(), 3);
+        assert_eq!(CloseReason::Removed.code(), 3);
     }
 
     #[test]
-    fn priorities_follow_the_design() {
-        assert!(Channel::Control.priority() > Channel::Live.priority());
+    fn only_bulk_is_not_interactive() {
+        let interactive: Vec<_> = Channel::ALL
+            .into_iter()
+            .filter(|c| c.interactive())
+            .collect();
         assert_eq!(
-            Channel::Live.priority(),
-            Channel::Terminal(TermId(1)).priority()
+            interactive,
+            [Channel::Control, Channel::Live, Channel::Terminal]
         );
-        assert!(Channel::Sync.priority() > Channel::Blob.priority());
     }
 }

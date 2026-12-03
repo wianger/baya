@@ -11,9 +11,8 @@ publish = false
 base64 = { workspace = true }
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
-getrandom = { version = "0.4", features = ["std"] }
-net-iroh = { path = "../net-iroh" }
-# HTTP for FCM, over rustls with ring, as iroh's relays already are.
+net-tailscale = { path = "../net-tailscale" }
+# HTTP for FCM, over rustls with ring.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

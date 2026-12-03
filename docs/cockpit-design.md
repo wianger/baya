@@ -710,3 +710,37 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
   - 手机拿不到 LocalAPI：它的 `Transport::path()` 只知道 `rtt`（来自心跳），路径种类由主机经 Ch0 下发。
   - 推送注册不再附设备签名：身份来自 `WhoIs`。
   - 关闭原因：`Untrusted` / `Revoked` 改为 `Unauthorized`（`WhoIs` 不通过）/ `Removed`（节点被移出 Tailnet 或授权失效）。
+
+### 2026-12-04 · P6 net-tailscale 与切换完成
+
+- **删除**：`net-iroh`、`deploy/iroh-relay`、`docs/relay.md`、`deny.toml` 中只为 iroh 的重复版本例外；mobile-ffi 的 spike 与 `jni-sys` / `ndk-context`；`AdminCert` / `DeviceCert` / `Crl` / `RootBackup` / `HostCard` 及其向量；`HardwareSigner`、TrustRing、CRL gossip、`host_trust.db`；Android 的 Keystore 签发、KeyMint 与 spike 界面；cockpitd 的 `daemon/ring.rs` 与 `ed25519-dalek` 依赖（工作区一并移除）。`feature-trust` 改名 `feature-hosts`。
+- **net-tailscale（L2）**：冻结 Hello / Reject；每个对端 4 条 TCP 按 `ConnEpoch` 归组，组超时 5 s，任一连接断开、Ch0 心跳（15 s / 5 s）超时或显式关闭时 4 条一起关闭；帧 `[len u32 BE]` ≤ 8 MiB；监听只绑本机 Tailscale IP；每条入站连接都做 `WhoIs`；`WatchIPNBus` 加 5 s 轮询兜底，节点移出或失去角色后以 `Removed` 关闭其全部连接；push 单链路；`PathInfo` 为 Direct 或 Relay(region)。LocalAPI 隐藏在内部 trait 后面，有 Unix socket、Windows 命名管道、内存假实现三种，另有 `fake` 特性在 socket 或管道上提供假 LocalAPI，供跨进程 e2e 使用。
+- **cockpitd**：
+  - `cockpit.toml` 的 `[network]`、`[push]`、`label` 删除，新增 `[tailnet]`（`users`、`host_tag`、`push_tag`、`localapi`）。主机名称、push-relay 位置与其他主机全部取自 Tailnet。
+  - 主机 ID 取自本节点的 `StableNodeID`，首次启动时写入 `<root>/host`。之后的启动先按该文件开 daemon，再并行接入 Tailnet，本地职责从不等网络。如果本节点 ID 与文件不符，就留在网外并报警：数据目录里的 `SessionRef` 属于原主机。
+  - 每条 Ch0 先发 `PeerWelcome`，随后发 `Path`；对主机再发 `Repos`。roster 每次变化都会重发 `PeerWelcome`，并按 roster 中的客户端集合 `retain` `host_push.db`。
+  - 跨机 `session_spawn` 若点名对方未公布的仓库别名（且不是绝对路径），在本机直接拒绝。
+  - 主机按 `DeviceId` 或唯一 `label` 从 roster 解析；Host ↔ Host 按 roster 地址拨 `COCKPIT_PORT`。
+- **推送**：push-client 的 `RelayLink` 在 cockpitd 里用 `PushStream` 实现，一问一答串行进行；任何错误都标记链路作废，下次推送重拨。relay 取 roster 中 ID 最小的 `Relay`。
+- **mobile-ffi / Android**：`HostLink` 取代 spike：按 Tailscale IP 或 MagicDNS 名连接一台主机，报告 `PeerWelcome` 的设备清单、路径与 RTT、推送注册结果、版本不符。Android 的 `HostsController` 与 `HostsScreen` 是 P6 的主机 / Tailnet / 推送状态页，P7 由完整 core 取代；`ACCESS_NETWORK_STATE` 权限删除。
+- **偏差与正文未定处的取舍**：
+  - Windows 命名管道不需要 `unsafe`：tokio 的 `ClientOptions` 默认就是 `SECURITY_IDENTIFICATION`，所以没有 `#![expect(unsafe_code)]`。
+  - 正文的“结束 = TCP 半关闭”改为带内显式 FIN（保留长度字 `0xFFFF_FFFC`）。裸 EOF 一律视为 `Lost`，这样对端崩溃与正常结束不会混淆。其余保留字：`0xFFFF_FFFF` 关闭 + 原因字节，`0xFFFF_FFFE` ping，`0xFFFF_FFFD` pong。
+  - 关闭时 4 条连接都写关闭标记，再中止任务；结束 Control 流即以 `Normal` 关闭整条链路。在 sink 上 `finish` 之后的 `send` 与再次 `finish` 一律 `Closed`。
+  - `PrimaryReady` 增加 `acceptor: DeviceId`，手机由此得知主机 ID（它拿不到 LocalAPI）。
+  - 每通道每方向队列 2 帧：8 MiB 帧下，Bulk 不会把 Ch0 / Ch2 挤在本地缓冲里。实测 32 × 8 MiB 期间 Control / Terminal 回显最慢 < 100 ms。
+  - 端口：`COCKPIT_PORT` 47310、`PUSH_PORT` 47311。`TailnetConfig` 缺省 Tag 为 `tag:cockpit-host` / `tag:cockpit-push`，`localapi` 缺省取平台路径；`users` 为空即配置错误。
+  - `PushOutcome` 增加 `Failed(String)`：FCM 的其他拒绝原样回传给主机记日志，不再混同于链路错误。
+  - 存储版本：`INDEX_DB_VERSION` 3、`SESSION_DB_VERSION` 4（血缘里的主机 ID 改为 1–64 字节文本），`HOST_PUSH_DB_VERSION` 1。
+  - 测试里每个节点使用独立的 `127.0.n.x`，拨号方把源地址绑定到自己的 IP，这样回环上的 `WhoIs` 能区分各节点。
+- **验收**：
+  - check-layers 无 iroh / PKI 残留，`cargo deny` 通过（剩下的 `CDLA-Permissive-2.0` 与 `getrandom@0.2` 例外都来自 push-relay 到 FCM 的 TLS），契约已刷新。
+  - net-tailscale 23 个测试连跑 8 次稳定，覆盖：`WhoIs` 拒绝共享节点、其他用户、其他 Tag 与过期节点；`VersionMismatch` 返回对端版本；4 通道归组与不完整组以 `Protocol` 关闭；原子关闭；移出 1 s 内踢线；路径跟随网络；Bulk 不拖累 Ch0 / Ch2；push-relay 只接受主机。
+  - 新增 `testkit/tests/tcp_link.rs`：真实 `TcpLink` 通过与内存实现相同的 `Transport` 契约。
+  - e2e（`cargo xtask e2e`）全部通过，network / push / hosts / approvals 连跑 5 次稳定：
+    - `network`：真实 cockpitd 跑在假 LocalAPI 上。首次启动从 Tailnet 取得并保存 ID；手机先收到 `PeerWelcome` 与 `Path`；节点移出 1 s 内断线并删除推送注册；重启后仍是原主机；ID 不符时留在网外。
+    - `push`：真实 push-relay 按 Tag 找到，审批推送经它到 FCM，`TokenInvalidated` 清理 `host_push.db`。
+    - `hosts`：双主机 Named repo 跨机 spawn / send / wait / read；未公布别名在本机拒绝；显式 base 不存在时立即失败；跨机死锁；`SpawnBudget`；主机离开 Tailnet 后不再可达。
+    - `approvals`：双客户端仅一个决定生效；客户端离开 roster 即删除其推送注册。
+  - 本机未能跑 Windows 与 Android：Windows 侧 VS Build Tools 已不在（无 `link.exe`），WSL 内 Android SDK 已不在。这两项由 CI（windows-2022、android 作业）验证。
+  - 真实 Windows / Linux LocalAPI 冒烟与 WSL 独立 `tailscaled` 的三端互通，仍待用户在 WSL 装好 `tailscaled` 后补记。

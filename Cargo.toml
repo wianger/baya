@@ -14,15 +14,11 @@ license = "MIT"
 # Only acp-worker may use it (xtask check-layers). v2 is still behind a feature.
 agent-client-protocol = { version = "=5.6.1", default-features = false, features = ["unstable_protocol_v2", "unstable_agent_skills", "unstable_end_turn_token_usage", "unstable_speed_config_category", "unstable_session_cursors"] }
 base64 = "0.23"
-argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 blake3 = "1.8"
 chacha20poly1305 = "0.11"
 curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"] }
-ed25519-dalek = "3.0"
 futures = "0.3"
 imagesize = "0.14"
-# Default features minus metrics and the Apple datapath; ring as the TLS provider.
-iroh = { version = "1.6", default-features = false, features = ["tls-ring", "portmapper"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 postcard-schema = { version = "0.2.6", features = ["derive", "alloc"] }
 proptest = "1.12"
@@ -52,13 +48,6 @@ unimplemented = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 allow_attributes_without_reason = "warn"
-
-# Argon2id with 256 MiB runs in the contract tests; keep it fast in debug builds.
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
-opt-level = 3
 
 [profile.release]
 lto = "thin"

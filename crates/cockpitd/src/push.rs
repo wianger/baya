@@ -1,111 +1,131 @@
-//! Pushes from this host (design §6): through the push relay of
-//! `cockpit.toml`'s `[push]`, over the host's node, once it has one.
+//! Pushes from this host (design §6): through the push relay of the
+//! Tailnet, the device tagged as such, on its single push connection.
 
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use core_ports::{PortError, PortResult, PushOutcome, PushSink, SealedPush};
-use core_schema::frozen::cert::AdminCert;
-use core_schema::push::{PushReply, PushRequest};
-use net_iroh::{HandshakeError, Node, PeerAddr, PushLink, TrustRing};
+use core_ports::{Duplex as _, PortError, PortResult, PushOutcome, PushSink, SealedPush};
+use core_schema::codec;
+use core_schema::control::PeerRole;
+use core_schema::push;
+use net_tailscale::{DialError, PUSH_PORT, PushStream, Tailnet};
 use push_client::{PushClient, Relay, RelayLink};
 
-use crate::daemon::log;
-
-/// The relay, reached through the host's node.
+/// The relay, found in the roster of the host's Tailnet node.
 #[derive(Debug)]
 pub struct HostRelay {
-    node: Arc<OnceLock<Arc<Node>>>,
-    addr: PeerAddr,
+    tailnet: Arc<OnceLock<Arc<Tailnet>>>,
 }
 
+/// One push connection; the relay answers one push at a time, in order.
 #[derive(Clone, Debug)]
-pub struct Link(PushLink);
+pub struct Link(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    stream: tokio::sync::Mutex<PushStream>,
+    closed: AtomicBool,
+}
+
+impl HostRelay {
+    /// Where the relay listens: the first relay of the roster, by ID.
+    fn addr(tailnet: &Tailnet) -> PortResult<SocketAddr> {
+        let roster = tailnet.roster().borrow().clone();
+        let relay = roster
+            .peers
+            .values()
+            .find(|p| p.role == PeerRole::Relay)
+            .ok_or_else(|| PortError::Refused("no push relay in the Tailnet".to_owned()))?;
+        let ip = relay
+            .addrs
+            .iter()
+            .find(|ip| ip.is_ipv4())
+            .or_else(|| relay.addrs.first())
+            .ok_or_else(|| PortError::Refused("the push relay has no address".to_owned()))?;
+        Ok(SocketAddr::new(*ip, PUSH_PORT))
+    }
+}
 
 impl Relay for HostRelay {
     type Link = Link;
 
     async fn dial(&self) -> PortResult<Link> {
-        let node = self
-            .node
+        let tailnet = self
+            .tailnet
             .get()
-            .ok_or_else(|| PortError::Refused("the host is not enrolled yet".to_owned()))?;
-        node.connect_push(&self.addr)
-            .await
-            .map(Link)
-            .map_err(|e| match e {
-                HandshakeError::Timeout => PortError::Timeout,
-                other => PortError::Refused(format!("the push relay: {other}")),
-            })
+            .ok_or_else(|| PortError::Refused("the host is not on the Tailnet yet".to_owned()))?;
+        let addr = Self::addr(tailnet)?;
+        let stream = tailnet.dial_push(addr).await.map_err(|e| match e {
+            DialError::Timeout => PortError::Timeout,
+            other => PortError::Refused(format!("the push relay: {other}")),
+        })?;
+        Ok(Link(Arc::new(Inner {
+            stream: tokio::sync::Mutex::new(stream),
+            closed: AtomicBool::new(false),
+        })))
+    }
+}
+
+impl Link {
+    async fn exchange(&self, push: &push::SealedPush) -> PortResult<PushOutcome> {
+        let mut stream = self.0.stream.lock().await;
+        stream.send(codec::encode(push)).await?;
+        let reply = stream.recv().await?.ok_or(PortError::Closed)?;
+        codec::decode(&reply).map_err(|e| PortError::Corrupt(e.to_string()))
     }
 }
 
 impl RelayLink for Link {
-    async fn call(&self, request: PushRequest) -> PortResult<PushReply> {
-        self.0.call(&request).await
+    async fn call(&self, push: push::SealedPush) -> PortResult<PushOutcome> {
+        let outcome = self.exchange(&push).await;
+        if outcome.is_err() {
+            // Whatever went wrong, the link is out of step: never reused.
+            self.0.closed.store(true, Ordering::SeqCst);
+        }
+        outcome
     }
 
     fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.0.closed.load(Ordering::SeqCst)
     }
 }
 
-/// Where the daemon's pushes go.
+/// Where the daemon's pushes go: the Tailnet's push relay, once the host
+/// is on the Tailnet.
 #[derive(Clone, Debug)]
-pub enum Pusher {
-    /// No relay is configured: every push is refused, and logged.
-    Off,
-    Relay {
-        client: Arc<PushClient<HostRelay>>,
-        node: Arc<OnceLock<Arc<Node>>>,
-    },
+pub struct Pusher {
+    client: Arc<PushClient<HostRelay>>,
+    tailnet: Arc<OnceLock<Arc<Tailnet>>>,
+}
+
+impl Default for Pusher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Pusher {
-    /// Through the relay at `addr`, if one is configured.
     #[must_use]
-    pub fn new(addr: Option<PeerAddr>) -> Self {
-        let Some(addr) = addr else {
-            return Self::Off;
-        };
-        let node = Arc::new(OnceLock::new());
-        Self::Relay {
+    pub fn new() -> Self {
+        let tailnet = Arc::new(OnceLock::new());
+        Self {
             client: Arc::new(PushClient::new(HostRelay {
-                node: node.clone(),
-                addr,
+                tailnet: tailnet.clone(),
             })),
-            node,
+            tailnet,
         }
     }
 
-    /// The host's node is up: pushes can go out, and the relay will know
-    /// the host's CRL.
-    pub async fn joined(&self, node: &Arc<Node>) {
-        if let Self::Relay { node: cell, .. } = self {
-            let _ = cell.set(node.clone());
-            self.crl_changed(&node.trust()).await;
-        }
-    }
-
-    /// The host's CRL changed: the relay hears of it.
-    pub async fn crl_changed(&self, ring: &TrustRing) {
-        let Self::Relay { client, .. } = self else {
-            return;
-        };
-        let issuers = ring.admins().map(AdminCert::encode).collect();
-        if let Err(e) = client.crl_changed(ring.crl().encode(), issuers).await {
-            log(&format!("telling the push relay the CRL: {e}"));
-        }
+    /// The host is on the Tailnet: pushes can go out.
+    pub fn joined(&self, tailnet: &Arc<Tailnet>) {
+        let _ = self.tailnet.set(tailnet.clone());
     }
 }
 
 impl PushSink for Pusher {
     fn send(&self, push: SealedPush) -> impl Future<Output = PortResult<PushOutcome>> + Send {
-        let this = self.clone();
-        async move {
-            match this {
-                Self::Off => Err(PortError::Refused("no push relay is configured".to_owned())),
-                Self::Relay { client, .. } => client.send(push).await,
-            }
-        }
+        let client = self.client.clone();
+        async move { client.send(push).await }
     }
 }

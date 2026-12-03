@@ -24,7 +24,7 @@ include(
     ":feature-session",
     ":feature-terminal",
     ":feature-screen",
-    ":feature-trust",
+    ":feature-hosts",
     ":moonlight-bridge",
     ":app",
     ":architecture-tests",

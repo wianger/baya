@@ -115,7 +115,7 @@ async fn play(protocol: Protocol, worktree: &std::path::Path) -> Run {
         .ask(WorkerRequest::Resolve {
             request_id,
             fence_epoch,
-            by_device: DeviceId([3; 32]),
+            by_device: DeviceId::from_static("d3"),
             decision: Decision::Selected(s("allow")),
         })
         .await;

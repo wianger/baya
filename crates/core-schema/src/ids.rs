@@ -23,11 +23,6 @@ macro_rules! byte_id {
 }
 
 byte_id!(
-    /// Ed25519 public key of a device: also its iroh node ID.
-    DeviceId,
-    32
-);
-byte_id!(
     /// UUID version 7 of a session, built by the caller with [`SessionId::from_v7`].
     SessionId,
     16
@@ -36,11 +31,6 @@ byte_id!(
     /// BLAKE3 of a blob's uncompressed bytes, independent of the zstd level.
     BlobHash,
     32
-);
-byte_id!(
-    /// 128-bit random certificate identifier. Zero is reserved for the Root.
-    CertId,
-    16
 );
 byte_id!(
     /// Random identifier of an approval request.
@@ -88,9 +78,126 @@ impl SessionId {
     }
 }
 
-impl CertId {
-    /// The issuer ID that names the Root key in a CRL entry.
-    pub const ROOT: Self = Self([0; 16]);
+/// Most bytes in a [`DeviceId`].
+pub const MAX_DEVICE_ID_LEN: usize = 64;
+
+/// A device, as the network underneath names it: an opaque, canonical
+/// identifier of 1 to [`MAX_DEVICE_ID_LEN`] ASCII letters, digits, `-`,
+/// `_` and `.`. Checked when built and when decoded; this layer does not
+/// know or care where the name comes from.
+///
+/// Held inline, so it stays `Copy`. Orders like its text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceId {
+    // Zero padded: comparing the padded bytes first orders like the text.
+    bytes: [u8; MAX_DEVICE_ID_LEN],
+    len: u8,
+}
+
+/// The text is not a valid [`DeviceId`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid device ID {0:?}: 1 to 64 ASCII letters, digits, '-', '_' or '.'")]
+pub struct InvalidDeviceId(pub String);
+
+impl DeviceId {
+    /// # Errors
+    /// Empty, too long, or a character outside the allowed set.
+    pub fn new(id: &str) -> Result<Self, InvalidDeviceId> {
+        let valid = (1..=MAX_DEVICE_ID_LEN).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid {
+            return Err(InvalidDeviceId(id.to_owned()));
+        }
+        let mut bytes = [0; MAX_DEVICE_ID_LEN];
+        bytes[..id.len()].copy_from_slice(id.as_bytes());
+        #[expect(clippy::cast_possible_truncation, reason = "at most 64")]
+        Ok(Self {
+            bytes,
+            len: id.len() as u8,
+        })
+    }
+
+    /// A fixed ID, checked at compile time where it is a constant.
+    ///
+    /// # Panics
+    /// `id` is not a valid ID.
+    #[must_use]
+    pub const fn from_static(id: &'static str) -> Self {
+        let src = id.as_bytes();
+        assert!(
+            !src.is_empty() && src.len() <= MAX_DEVICE_ID_LEN,
+            "a device ID is 1 to 64 bytes"
+        );
+        let mut bytes = [0; MAX_DEVICE_ID_LEN];
+        let mut i = 0;
+        while i < src.len() {
+            let b = src[i];
+            assert!(
+                b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.',
+                "a device ID is ASCII letters, digits, '-', '_' and '.'"
+            );
+            bytes[i] = b;
+            i += 1;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "at most 64")]
+        Self {
+            bytes,
+            len: src.len() as u8,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let bytes = &self.bytes[..usize::from(self.len)];
+        // Checked to be ASCII when built.
+        core::str::from_utf8(bytes).unwrap_or_default()
+    }
+}
+
+impl core::fmt::Debug for DeviceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "DeviceId({})", self.as_str())
+    }
+}
+
+impl core::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for DeviceId {
+    type Err = InvalidDeviceId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl Serialize for DeviceId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_struct("DeviceId", self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "DeviceId")]
+        struct Text(String);
+        let Text(text) = Text::deserialize(deserializer)?;
+        Self::new(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Schema for DeviceId {
+    const SCHEMA: &'static postcard_schema::schema::NamedType =
+        &postcard_schema::schema::NamedType {
+            name: "DeviceId",
+            ty: &postcard_schema::schema::DataModelType::NewtypeStruct(<String as Schema>::SCHEMA),
+        };
 }
 
 macro_rules! number_id {
@@ -173,7 +280,29 @@ number_id!(
 
 #[cfg(test)]
 mod tests {
-    use super::SessionId;
+    use super::{DeviceId, SessionId};
+
+    #[test]
+    fn device_ids_are_checked_and_round_trip() {
+        let id = DeviceId::new("nAbc123-x_y.z").unwrap();
+        assert_eq!(id.as_str(), "nAbc123-x_y.z");
+        let bytes = postcard::to_allocvec(&id).unwrap();
+        assert_eq!(bytes[0] as usize, id.as_str().len(), "a plain string");
+        assert_eq!(postcard::from_bytes::<DeviceId>(&bytes).unwrap(), id);
+        for bad in ["", "has space", "ünicode", &"x".repeat(65)] {
+            assert!(DeviceId::new(bad).is_err(), "{bad:?}");
+            let encoded = postcard::to_allocvec(&bad.to_owned()).unwrap();
+            assert!(
+                postcard::from_bytes::<DeviceId>(&encoded).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(DeviceId::new(&"x".repeat(64)).is_ok());
+        let fixed = const { DeviceId::from_static("nHost1CNTRL") };
+        assert_eq!(fixed, DeviceId::new("nHost1CNTRL").unwrap());
+        assert!(DeviceId::new("a").unwrap() < DeviceId::new("ab").unwrap());
+        assert!(DeviceId::new("ab").unwrap() < DeviceId::new("b").unwrap());
+    }
 
     #[test]
     fn uuid_v7_layout() {

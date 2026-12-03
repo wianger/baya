@@ -1,16 +1,16 @@
 //! Behaviour every implementation of a port must share. Run against the
 //! in-memory implementations here and against the real adapters in their
-//! own crates (SQLite and file stores, iroh transport, local IPC). Each
+//! own crates (SQLite and file stores, the Tailnet transport, local IPC). Each
 //! function expects fresh instances and panics on the first violation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use core_ports::{
-    AttachEvent, BlobStore, Channel, Duplex, EventStore, FrameSink as _, FrameSource as _,
-    IndexStore, PortError, RunSpec, SessionEntry, SessionMeta, SessionOrigin, SplitDuplex as _,
-    TermAttachment, TermEvent, TermEvents, TermInfo, TermState, TermWait, TerminalRuntime,
-    Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
+    AttachEvent, BlobStore, Channel, CloseReason, Duplex, EventStore, FrameSink as _,
+    FrameSource as _, IndexStore, LinkEnd, PortError, RunSpec, SessionEntry, SessionMeta,
+    SessionOrigin, SplitDuplex as _, TermAttachment, TermEvent, TermEvents, TermInfo, TermState,
+    TermWait, TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
@@ -23,7 +23,7 @@ use core_schema::term::{Row, TermFrame};
 #[must_use]
 pub fn origin(session: SessionId) -> SessionOrigin {
     let root = SessionRef {
-        host: DeviceId([7; 32]),
+        host: DeviceId::from_static("d7"),
         session: SessionId([8; 16]),
     };
     SessionOrigin {
@@ -35,7 +35,7 @@ pub fn origin(session: SessionId) -> SessionOrigin {
             base: Some("0123abcd".to_owned()),
         },
         parent: Some(SessionRef {
-            host: DeviceId([6; 32]),
+            host: DeviceId::from_static("d6"),
             session: SessionId([5; 16]),
         }),
         budget: Some(SpawnBudget {
@@ -236,7 +236,7 @@ fn entry(id: u8, updated_at: u64) -> SessionEntry {
     // Odd sessions are roots in a plain directory; even ones are children.
     let child = id.is_multiple_of(2);
     let root = SessionRef {
-        host: DeviceId([id; 32]),
+        host: DeviceId::new(&format!("d{id}")).unwrap(),
         session: SessionId([id.wrapping_add(1); 16]),
     };
     SessionEntry {
@@ -507,8 +507,8 @@ async fn exchange<A: Duplex, B: Duplex>(a: &mut A, b: &mut B) {
     assert_eq!(a.recv().await.unwrap(), None);
 }
 
-/// `a` and `b` are the two ends of one fresh connection between the
-/// devices `a_id` and `b_id`.
+/// `a` and `b` are the two ends of one fresh link between the devices
+/// `a_id` and `b_id`. Closes the link.
 ///
 /// # Panics
 /// On the first violation.
@@ -516,41 +516,41 @@ pub async fn transport<A: Transport, B: Transport>(a: &A, b: &B, a_id: DeviceId,
     assert_eq!(a.remote(), b_id);
     assert_eq!(b.remote(), a_id);
 
-    let mut out = a.open(Channel::Terminal(TermId(7))).await.unwrap();
-    // The stream reaches the peer before any payload is sent.
-    let (channel, mut inbound) = b.accept().await.unwrap();
-    assert_eq!(channel, Channel::Terminal(TermId(7)));
-    exchange(&mut out, &mut inbound).await;
+    // Every channel is there once, on both sides, and keeps to itself.
+    let mut ours = Vec::new();
+    let mut theirs = Vec::new();
+    for channel in Channel::ALL {
+        ours.push(a.take(channel).unwrap());
+        theirs.push(b.take(channel).unwrap());
+        assert!(matches!(a.take(channel), Err(PortError::Refused(_))));
+    }
+    for (i, stream) in ours.iter_mut().enumerate() {
+        stream.send(vec![u8::try_from(i).unwrap()]).await.unwrap();
+    }
+    for (i, stream) in theirs.iter_mut().enumerate() {
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            Some(vec![u8::try_from(i).unwrap()])
+        );
+    }
 
-    // Concurrent streams each keep their channel, whichever side opens.
-    let opened = [
-        Channel::Control,
-        Channel::Live,
-        Channel::Sync,
-        Channel::Blob,
-    ];
-    let mut streams = Vec::new();
-    for (i, channel) in opened.into_iter().enumerate() {
-        let mut s = b.open(channel).await.unwrap();
-        s.send(vec![u8::try_from(i).unwrap()]).await.unwrap();
-        streams.push(s);
-    }
-    let mut seen = Vec::new();
-    for _ in opened {
-        let (channel, mut s) = a.accept().await.unwrap();
-        let tag = s.recv().await.unwrap().unwrap();
-        seen.push((channel, tag[0]));
-    }
-    seen.sort_by_key(|(_, tag)| *tag);
-    let expected: Vec<_> = opened.into_iter().zip(0..).collect();
-    assert_eq!(seen, expected);
+    // A stream other than Control is a full Duplex: finishing it ends only
+    // it.
+    let terminal = Channel::ALL
+        .iter()
+        .position(|c| *c == Channel::Terminal)
+        .unwrap();
+    exchange(&mut ours[terminal], &mut theirs[terminal]).await;
 
-    // Datagrams up to the path's limit; larger ones are refused.
-    if let Some(max) = a.max_datagram_size() {
-        a.send_datagram(vec![3; max]).unwrap();
-        assert_eq!(b.recv_datagram().await.unwrap(), vec![3; max]);
-        assert!(a.send_datagram(vec![3; max + 1]).is_err());
-    }
+    // Closing ends the whole link, once, on both sides.
+    a.close(CloseReason::Removed);
+    assert_eq!(a.ended().await, LinkEnd::Closed(CloseReason::Removed));
+    assert_eq!(b.ended().await, LinkEnd::ClosedByPeer(CloseReason::Removed));
+    a.close(CloseReason::Normal);
+    assert_eq!(a.ended().await, LinkEnd::Closed(CloseReason::Removed));
+    let control = 0;
+    assert_eq!(theirs[control].recv().await, Err(PortError::Closed));
+    assert_eq!(ours[control].send(vec![1]).await, Err(PortError::Closed));
 }
 
 /// `endpoint` must be unused.

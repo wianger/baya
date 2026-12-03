@@ -1,173 +1,273 @@
 use std::sync::{Arc, Mutex};
 
-use core_ports::{Channel, PathInfo, PathKind, PortError, PortResult, Transport};
+use core_ports::{
+    Channel, CloseReason, Duplex, FrameSink, FrameSource, LinkEnd, PathInfo, PortError, PortResult,
+    SplitDuplex, Transport,
+};
 use core_schema::ids::DeviceId;
-use futures::StreamExt as _;
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures::lock::Mutex as AsyncMutex;
+use futures::FutureExt as _;
+use futures::channel::oneshot;
+use futures::future::Shared;
 
-use crate::duplex::{MemDuplex, duplex_pair};
+use crate::duplex::{MemDuplex, MemSink, MemSource, duplex_pair};
 
-/// One side of an in-memory connection between two devices.
-#[derive(Debug)]
-pub struct MemTransport {
-    remote: DeviceId,
-    streams_out: UnboundedSender<(Channel, MemDuplex)>,
-    streams_in: AsyncMutex<UnboundedReceiver<(Channel, MemDuplex)>>,
-    datagrams_out: UnboundedSender<Vec<u8>>,
-    datagrams_in: AsyncMutex<UnboundedReceiver<Vec<u8>>>,
-    shared: Arc<Mutex<Shared>>,
+/// How an in-memory link ended, seen from nowhere in particular.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// Side 0 or 1 closed it.
+    Closed {
+        by: usize,
+        reason: CloseReason,
+    },
+    Lost,
 }
 
+type Ended = Shared<oneshot::Receiver<End>>;
+
 #[derive(Debug)]
-struct Shared {
-    max_datagram: Option<usize>,
-    path: PathInfo,
+struct Link {
+    end: Mutex<Option<oneshot::Sender<End>>>,
+    ended: Ended,
+    path: Mutex<[PathInfo; 2]>,
+}
+
+impl Link {
+    fn finish(&self, end: End) {
+        if let Some(tx) = self.end.lock().unwrap().take() {
+            let _ = tx.send(end);
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.ended.peek().is_some()
+    }
+}
+
+/// One side of an in-memory link between two devices: four streams, set
+/// up together and ended together.
+#[derive(Debug)]
+pub struct MemTransport {
+    side: usize,
+    remote: DeviceId,
+    link: Arc<Link>,
+    streams: Mutex<[Option<MemLinkStream>; 4]>,
+}
+
+fn index(channel: Channel) -> usize {
+    Channel::ALL
+        .iter()
+        .position(|c| *c == channel)
+        .expect("every channel is in ALL")
 }
 
 impl MemTransport {
-    /// A connection between `a` and `b`: the first value is `a`'s side.
+    /// A link between `a` and `b`: the first value is `a`'s side.
     #[must_use]
     pub fn pair(a: DeviceId, b: DeviceId) -> (Self, Self) {
-        let shared = Arc::new(Mutex::new(Shared {
-            max_datagram: Some(1200),
-            path: PathInfo {
-                kind: PathKind::Direct,
-                rtt: std::time::Duration::from_millis(1),
-                local_scope: true,
-            },
-        }));
-        let (a_streams, b_streams_in) = unbounded();
-        let (b_streams, a_streams_in) = unbounded();
-        let (a_dgrams, b_dgrams_in) = unbounded();
-        let (b_dgrams, a_dgrams_in) = unbounded();
+        let (tx, rx) = oneshot::channel();
+        let link = Arc::new(Link {
+            end: Mutex::new(Some(tx)),
+            ended: rx.shared(),
+            path: Mutex::new(std::array::from_fn(|_| PathInfo {
+                kind: None,
+                rtt: None,
+            })),
+        });
+        let mut ours: [Option<MemLinkStream>; 4] = Default::default();
+        let mut theirs: [Option<MemLinkStream>; 4] = Default::default();
+        for channel in Channel::ALL {
+            let (x, y) = duplex_pair();
+            let wrap = |inner: MemDuplex| {
+                let (sink, source) = inner.split();
+                MemLinkStream {
+                    sink: MemLinkSink {
+                        inner: sink,
+                        link: Arc::clone(&link),
+                    },
+                    source: MemLinkSource {
+                        inner: source,
+                        ended: link.ended.clone(),
+                    },
+                }
+            };
+            ours[index(channel)] = Some(wrap(x));
+            theirs[index(channel)] = Some(wrap(y));
+        }
         (
             Self {
+                side: 0,
                 remote: b,
-                streams_out: a_streams,
-                streams_in: AsyncMutex::new(a_streams_in),
-                datagrams_out: a_dgrams,
-                datagrams_in: AsyncMutex::new(a_dgrams_in),
-                shared: shared.clone(),
+                link: Arc::clone(&link),
+                streams: Mutex::new(ours),
             },
             Self {
+                side: 1,
                 remote: a,
-                streams_out: b_streams,
-                streams_in: AsyncMutex::new(b_streams_in),
-                datagrams_out: b_dgrams,
-                datagrams_in: AsyncMutex::new(b_dgrams_in),
-                shared,
+                link,
+                streams: Mutex::new(theirs),
             },
         )
     }
 
-    /// Changes the path both sides report, e.g. to simulate falling back to
-    /// a relay.
+    /// Changes the path this side reports.
     ///
     /// # Panics
     /// If the internal lock is poisoned.
-    pub fn set_path(&self, path: PathInfo, max_datagram: Option<usize>) {
-        let mut s = self.shared.lock().unwrap();
-        s.path = path;
-        s.max_datagram = max_datagram;
+    pub fn set_path(&self, path: PathInfo) {
+        self.link.path.lock().unwrap()[self.side] = path;
+    }
+
+    /// Ends the link as a network failure would: both sides see
+    /// [`LinkEnd::Lost`].
+    pub fn lose(&self) {
+        self.link.finish(End::Lost);
     }
 }
 
 impl Transport for MemTransport {
-    type Stream = MemDuplex;
+    type Stream = MemLinkStream;
 
     fn remote(&self) -> DeviceId {
         self.remote
     }
 
-    async fn open(&self, channel: Channel) -> PortResult<MemDuplex> {
-        let (mine, theirs) = duplex_pair();
-        self.streams_out
-            .unbounded_send((channel, theirs))
-            .map_err(|_| PortError::Closed)?;
-        Ok(mine)
-    }
-
-    async fn accept(&self) -> PortResult<(Channel, MemDuplex)> {
-        self.streams_in
-            .lock()
-            .await
-            .next()
-            .await
-            .ok_or(PortError::Closed)
-    }
-
-    fn send_datagram(&self, datagram: Vec<u8>) -> PortResult<()> {
-        match self.max_datagram_size() {
-            None => Err(PortError::Refused("path carries no datagrams".to_owned())),
-            Some(max) if datagram.len() > max => {
-                Err(PortError::Refused(format!("datagram exceeds {max} bytes")))
-            }
-            Some(_) => self
-                .datagrams_out
-                .unbounded_send(datagram)
-                .map_err(|_| PortError::Closed),
-        }
-    }
-
-    async fn recv_datagram(&self) -> PortResult<Vec<u8>> {
-        self.datagrams_in
-            .lock()
-            .await
-            .next()
-            .await
-            .ok_or(PortError::Closed)
-    }
-
-    fn max_datagram_size(&self) -> Option<usize> {
-        self.shared.lock().unwrap().max_datagram
+    fn take(&self, channel: Channel) -> PortResult<MemLinkStream> {
+        self.streams.lock().unwrap()[index(channel)]
+            .take()
+            .ok_or_else(|| PortError::Refused(format!("{channel:?} was taken already")))
     }
 
     fn path(&self) -> PathInfo {
-        self.shared.lock().unwrap().path
+        self.link.path.lock().unwrap()[self.side].clone()
+    }
+
+    fn close(&self, reason: CloseReason) {
+        self.link.finish(End::Closed {
+            by: self.side,
+            reason,
+        });
+    }
+
+    async fn ended(&self) -> LinkEnd {
+        match self.link.ended.clone().await {
+            Ok(End::Closed { by, reason }) if by == self.side => LinkEnd::Closed(reason),
+            Ok(End::Closed { reason, .. }) => LinkEnd::ClosedByPeer(reason),
+            Ok(End::Lost) | Err(_) => LinkEnd::Lost,
+        }
+    }
+}
+
+impl Drop for MemTransport {
+    fn drop(&mut self) {
+        self.close(CloseReason::Normal);
+    }
+}
+
+/// One of a [`MemTransport`]'s streams.
+#[derive(Debug)]
+pub struct MemLinkStream {
+    sink: MemLinkSink,
+    source: MemLinkSource,
+}
+
+#[derive(Debug)]
+pub struct MemLinkSink {
+    inner: MemSink,
+    link: Arc<Link>,
+}
+
+#[derive(Debug)]
+pub struct MemLinkSource {
+    inner: MemSource,
+    ended: Ended,
+}
+
+impl FrameSink for MemLinkSink {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        if self.link.is_over() {
+            return Err(PortError::Closed);
+        }
+        self.inner.send(frame).await
+    }
+
+    async fn finish(&mut self) -> PortResult<()> {
+        if self.link.is_over() {
+            return Err(PortError::Closed);
+        }
+        self.inner.finish().await
+    }
+}
+
+impl FrameSource for MemLinkSource {
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        if self.ended.peek().is_some() {
+            return Err(PortError::Closed);
+        }
+        futures::select_biased! {
+            _ = self.ended.clone().fuse() => Err(PortError::Closed),
+            frame = self.inner.recv().fuse() => frame,
+        }
+    }
+}
+
+impl Duplex for MemLinkStream {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        self.sink.send(frame).await
+    }
+
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.source.recv().await
+    }
+
+    async fn finish(&mut self) -> PortResult<()> {
+        self.sink.finish().await
+    }
+}
+
+impl SplitDuplex for MemLinkStream {
+    type Sink = MemLinkSink;
+    type Source = MemLinkSource;
+
+    fn split(self) -> (MemLinkSink, MemLinkSource) {
+        (self.sink, self.source)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_ports::Duplex as _;
-    use core_schema::ids::TermId;
+    use core_ports::PathKind;
     use futures::executor::block_on;
+
+    fn ids() -> (DeviceId, DeviceId) {
+        (DeviceId::from_static("d1"), DeviceId::from_static("d2"))
+    }
 
     #[test]
     fn mem_transport_meets_the_contract() {
         block_on(async {
-            let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
+            let (a, b) = ids();
             let (phone, host) = MemTransport::pair(a, b);
             crate::contract::transport(&phone, &host, a, b).await;
         });
     }
 
     #[test]
-    fn streams_carry_their_channel_and_datagrams_respect_the_path() {
+    fn a_lost_link_is_lost_on_both_sides() {
         block_on(async {
-            let (phone, host) = MemTransport::pair(DeviceId([1; 32]), DeviceId([2; 32]));
-            assert_eq!(phone.remote(), DeviceId([2; 32]));
-            let mut out = phone.open(Channel::Terminal(TermId(4))).await.unwrap();
-            let (channel, mut inbound) = host.accept().await.unwrap();
-            assert_eq!(channel, Channel::Terminal(TermId(4)));
-            out.send(b"keys".to_vec()).await.unwrap();
-            assert_eq!(inbound.recv().await.unwrap(), Some(b"keys".to_vec()));
-
-            phone.send_datagram(vec![0; 1200]).unwrap();
-            assert_eq!(host.recv_datagram().await.unwrap().len(), 1200);
-            assert!(phone.send_datagram(vec![0; 1201]).is_err());
-            host.set_path(
-                PathInfo {
-                    kind: PathKind::Relay,
-                    rtt: std::time::Duration::from_millis(80),
-                    local_scope: false,
-                },
-                None,
-            );
-            assert_eq!(phone.path().kind, PathKind::Relay);
-            assert!(phone.send_datagram(vec![0]).is_err());
+            let (a, b) = ids();
+            let (phone, host) = MemTransport::pair(a, b);
+            host.set_path(PathInfo {
+                kind: Some(PathKind::Direct),
+                rtt: None,
+            });
+            assert_eq!(host.path().kind, Some(PathKind::Direct));
+            assert_eq!(phone.path().kind, None);
+            let mut live = phone.take(Channel::Live).unwrap();
+            host.lose();
+            assert_eq!(phone.ended().await, LinkEnd::Lost);
+            assert_eq!(host.ended().await, LinkEnd::Lost);
+            assert_eq!(live.recv().await, Err(PortError::Closed));
         });
     }
 }

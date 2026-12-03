@@ -12,10 +12,10 @@ pub(crate) const COLUMNS: &str = "
     workspace_mode TEXT NOT NULL CHECK (workspace_mode IN ('direct', 'worktree', 'snapshot')),
     workspace_path TEXT NOT NULL,
     workspace_base TEXT,
-    parent_host BLOB CHECK (length(parent_host) = 32),
+    parent_host TEXT CHECK (length(parent_host) BETWEEN 1 AND 64),
     parent_session BLOB CHECK (length(parent_session) = 16),
     budget_depth INTEGER CHECK (budget_depth BETWEEN 0 AND 255),
-    root_host BLOB CHECK (length(root_host) = 32),
+    root_host TEXT CHECK (length(root_host) BETWEEN 1 AND 64),
     root_session BLOB CHECK (length(root_session) = 16),
     CHECK ((parent_host IS NULL) = (parent_session IS NULL)),
     CHECK ((budget_depth IS NULL) = (root_host IS NULL)
@@ -43,15 +43,16 @@ pub(crate) fn values(
     budget: Option<SpawnBudget>,
 ) -> [Value; COUNT] {
     let blob = |bytes: &[u8]| Value::Blob(bytes.to_vec());
+    let text = |id: DeviceId| Value::Text(id.as_str().to_owned());
     let opt = |v: Option<Value>| v.unwrap_or(Value::Null);
     [
         Value::Text(mode_text(workspace.mode).to_owned()),
         Value::Text(workspace.path.clone()),
         opt(workspace.base.clone().map(Value::Text)),
-        opt(parent.map(|p| blob(&p.host.0))),
+        opt(parent.map(|p| text(p.host))),
         opt(parent.map(|p| blob(&p.session.0))),
         opt(budget.map(|b| Value::Integer(i64::from(b.remaining_depth)))),
-        opt(budget.map(|b| blob(&b.root.host.0))),
+        opt(budget.map(|b| text(b.root.host))),
         opt(budget.map(|b| blob(&b.root.session.0))),
     ]
 }
@@ -64,10 +65,10 @@ pub(crate) type Raw = (
     String,
     String,
     Option<String>,
-    Option<Vec<u8>>,
+    Option<String>,
     Option<Vec<u8>>,
     Option<i64>,
-    Option<Vec<u8>>,
+    Option<String>,
     Option<Vec<u8>>,
 );
 
@@ -94,11 +95,11 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
         "snapshot" => WorkspaceMode::Snapshot,
         _ => return Err(corrupt("unknown workspace mode")),
     };
-    let session_ref = |host: Option<Vec<u8>>, session: Option<Vec<u8>>| -> PortResult<_> {
+    let session_ref = |host: Option<String>, session: Option<Vec<u8>>| -> PortResult<_> {
         match (host, session) {
             (None, None) => Ok(None),
             (Some(host), Some(session)) => Ok(Some(SessionRef {
-                host: DeviceId(host.try_into().map_err(|_| corrupt("host id length"))?),
+                host: DeviceId::new(&host).map_err(|_| corrupt("host id"))?,
                 session: SessionId(
                     session
                         .try_into()

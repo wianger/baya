@@ -1,16 +1,11 @@
-//! Between a host and the push relay (design §6): ALPN [`PUSH_ALPN`].
+//! Between a host and the push relay (design §6).
 //!
-//! The host dials and sends a frozen Hello carrying [`PUSH_SCHEMA_HASH`]
-//! and its certificate chain, then finishes its side of the stream. The
-//! relay answers a Reject when the hashes differ, closes the connection
-//! when the chain does not verify as a host's, and otherwise finishes its
-//! side without a byte: accepted. The relay is not in the Trust Ring; the
-//! host knows it by its node key.
-//!
-//! Then each request has a stream of its own: the host sends one
-//! [`PushRequest`], the relay answers one [`PushReply`], both postcard
-//! frames. The relay never learns who a push is for beyond its token, and
-//! cannot read it.
+//! The host dials and both sides send a frozen Hello carrying
+//! [`PUSH_SCHEMA_HASH`]; the relay answers a Reject when the hashes differ.
+//! Then, on that one connection, the host sends a [`SealedPush`] frame and
+//! the relay answers one [`PushOutcome`] frame, one push after another. The
+//! relay never learns who a push is for beyond its token, and cannot read
+//! it.
 //!
 //! The protocol has its own hash, so changing what hosts and clients say
 //! to each other never breaks the handshake with a deployed relay.
@@ -19,10 +14,7 @@ use postcard_schema::Schema;
 use postcard_schema::schema::NamedType;
 use serde::{Deserialize, Serialize};
 
-/// ALPN of a host's connection to the push relay.
-pub const PUSH_ALPN: &[u8] = b"cockpit-push";
-
-pub const PUSH_ROOTS: &[&NamedType] = &[PushRequest::SCHEMA, PushReply::SCHEMA];
+pub const PUSH_ROOTS: &[&NamedType] = &[SealedPush::SCHEMA, PushOutcome::SCHEMA];
 
 #[allow(
     long_running_const_eval,
@@ -39,13 +31,15 @@ pub enum PushPriority {
 }
 
 /// What became of a push.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub enum PushOutcome {
     /// The push service took it.
     Delivered,
     /// The push service no longer knows the token (FCM `UNREGISTERED`):
     /// the registration is dead.
     TokenInvalidated,
+    /// It was not delivered, and why; the host may try again later.
+    Failed(String),
 }
 
 /// One push, sealed for its device.
@@ -60,23 +54,4 @@ pub struct SealedPush {
     pub kid: [u8; 8],
     /// HPKE: encapsulated key, then ciphertext.
     pub ct: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub enum PushRequest {
-    Send(SealedPush),
-    /// The host's CRL, frozen format, with the `AdminCert`s needed to
-    /// check it: the relay refuses hosts it revokes.
-    Crl {
-        crl: Vec<u8>,
-        issuers: Vec<Vec<u8>>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub enum PushReply {
-    Sent(PushOutcome),
-    /// The CRL is merged.
-    Merged,
-    Refused(String),
 }

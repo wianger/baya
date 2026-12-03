@@ -2,11 +2,9 @@
 
 uniffi::setup_scaffolding!();
 
-#[cfg(target_os = "android")]
-mod android;
-mod spike;
+mod hosts;
 
-pub use spike::{KeystoreSigner, SignerError, Spike, SpikeError, SpikeEvent, SpikeListener};
+pub use hosts::{HostEvent, HostLink, HostLinkError, HostListener, KnownHost};
 
 /// Version of the Rust core linked into the app, shown on the diagnostics page.
 #[uniffi::export]

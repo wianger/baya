@@ -1,13 +1,13 @@
-//! Two hosts of one Trust Ring (design §4, §6, P6 acceptance): both
-//! daemons in this process on in-memory connections, every worker a real
-//! process. A phone passes each host's card to the other; from then on
-//! they reach each other themselves. An agent on one host spawns, prompts,
-//! waits for and reads a session on the other; a cycle of waits across
-//! both hosts is found by probes; the spawn budget holds across hosts.
+//! Two hosts of one Tailnet (design §4, §6, P6 acceptance): both daemons
+//! in this process on in-memory links, every worker a real process. Each
+//! host learns the other from its roster and dials it when an agent needs
+//! it. An agent on one host spawns, prompts, waits for and reads a session
+//! on the other, naming its repository; a cycle of waits across both hosts
+//! is found by probes; the spawn budget holds across hosts; a host that
+//! leaves the Tailnet is no longer reached.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
-mod ring;
 mod support;
 
 use std::collections::BTreeMap;
@@ -16,55 +16,38 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cockpitd::daemon::{self, Dialing, Gate, Report, Settings};
-use core_ports::{Channel, Duplex as _, Transport as _};
-use core_schema::codec;
+use cockpitd::daemon::{self, Dialing, Net, Report, Settings};
 use core_schema::collab::SessionRef;
-use core_schema::control::{Control, Notice, SignedHostCard};
-use core_schema::frozen::cert::{AdminCert, DeviceRole};
-use core_schema::frozen::crl::Crl;
-use core_schema::hex::hex;
-use core_schema::ids::{CertId, DeviceId, SessionId, TurnId};
+use core_schema::control::{KnownPeer, PeerRole};
+use core_schema::ids::{DeviceId, SessionId, TurnId};
 use ipc_local::LocalIpc;
-use net_iroh::{Peer, PeerAddr, PeerRole, TrustError, TrustRing, revoke_device};
-use ring::{NOW, Ring, public};
 use serde_json::{Value, json};
-use store_sqlite::{HostTrust, StoreRoot};
 use support::{Client, Logs, WAIT, bin, fake, session, start_worker};
-use testkit::{MemDuplex, MemPushSink, MemTransport};
+use testkit::{MemPushSink, MemTransport};
 
 /// The daemons of the test, by host: where peers go, and who the host is
 /// to them.
-type Net = Arc<Mutex<BTreeMap<DeviceId, (daemon::Handle, Peer)>>>;
+type Hosts = Arc<Mutex<BTreeMap<DeviceId, (daemon::Handle, KnownPeer)>>>;
 
-/// A host's network, in memory: a dial connects to the daemon of that
-/// host in this process.
-struct MemGate {
-    ring: Mutex<TrustRing>,
+/// A host's network, in memory: a dial links to the daemon of that host in
+/// this process.
+struct MemNet {
     me: DeviceId,
-    net: Net,
+    hosts: Hosts,
 }
 
-impl Gate for MemGate {
-    fn merge_crl(&self, crl: &Crl, issuers: &[AdminCert]) -> Result<usize, TrustError> {
-        self.ring.lock().unwrap().merge(crl, issuers)
-    }
-
-    fn trust(&self) -> TrustRing {
-        self.ring.lock().unwrap().clone()
-    }
-
-    fn dial(&self, addr: PeerAddr) -> Dialing {
-        let net = self.net.lock().unwrap();
-        let ends = net.get(&self.me).cloned().zip(net.get(&addr.id).cloned());
+impl Net for MemNet {
+    fn dial(&self, host: DeviceId) -> Dialing {
+        let hosts = self.hosts.lock().unwrap();
+        let ends = hosts.get(&self.me).cloned().zip(hosts.get(&host).cloned());
         Box::pin(std::future::ready(match ends {
             Some(((mine, me), (theirs, them))) => {
-                let (here, there) = MemTransport::pair(me.device, them.device);
-                theirs.serve(there, me, false);
-                mine.serve(here, them, true);
+                let (here, there) = MemTransport::pair(me.id, them.id);
+                theirs.serve(there, me);
+                mine.serve(here, them);
                 Ok(())
             }
-            None => Err(format!("no host {} here", hex(&addr.id.0))),
+            None => Err(format!("no host {host} here")),
         }))
     }
 }
@@ -75,17 +58,16 @@ type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
 /// reports.
 struct Host {
     id: DeviceId,
-    cert: CertId,
     peers: daemon::Handle,
     root: PathBuf,
     reports: Reports,
 }
 
 impl Host {
-    /// Enrolls a host labelled `label` in `ring` and starts its daemon,
-    /// with a repository aliased `web` and the fake agent as `echo` (v2)
-    /// and `drive` (v1).
-    async fn start(dir: &Path, label: &str, key_seed: u8, ring: &Ring, net: &Net) -> Self {
+    /// Starts the daemon of host `label` (its ID `n<label>`), with a
+    /// repository aliased `web` and the fake agent as `echo` (v2) and
+    /// `drive` (v1).
+    async fn start(dir: &Path, label: &str, hosts: &Hosts) -> Self {
         let root = dir.join(label);
         std::fs::create_dir_all(&root).unwrap();
         let repo = repo(&dir.join(format!("{label}-repo")));
@@ -101,27 +83,13 @@ impl Host {
             ),
         )
         .unwrap();
-        let mut trust = HostTrust::open(&StoreRoot::new(&root), || [key_seed; 32]).unwrap();
-        let id = DeviceId(public(trust.secret_key().unwrap()));
-        let cert = ring.device(DeviceRole::Host, id.0, label).await;
-        trust
-            .enroll(
-                &store_sqlite::Ring {
-                    root_key: ring.root.public(),
-                    host_cert: cert.encode(),
-                    admin_cert: ring.admin.encode(),
-                },
-                &[(ring.admin.cert_id.0, ring.admin.encode())],
-                &Crl::default().encode(),
-            )
-            .unwrap();
-        drop(trust);
-
+        let id = DeviceId::new(&format!("n{label}")).unwrap();
         let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
         let daemon = daemon::open(
             LocalIpc,
             MemPushSink::default(),
             Settings {
+                host: id,
                 root: root.clone(),
                 scan_every: Duration::from_millis(200),
                 worker: bin("acp-worker"),
@@ -130,30 +98,37 @@ impl Host {
         )
         .await
         .unwrap();
-        assert_eq!(daemon.host(), id);
         let peers = daemon.peers();
         tokio::spawn(daemon.run());
-        let me = Peer {
-            device: id,
-            role: PeerRole::Host,
-            admin: ring.admin.cert_id,
-            cert: cert.cert_id,
+        let me = KnownPeer {
+            id,
             label: label.to_owned(),
+            addrs: Vec::new(),
+            role: PeerRole::Host,
         };
-        net.lock().unwrap().insert(id, (peers.clone(), me));
-        peers.joined(Arc::new(MemGate {
-            ring: Mutex::new(TrustRing::new(ring.root.public()).unwrap()),
-            me: id,
-            net: net.clone(),
-        }));
-        peers.online(Vec::new(), Vec::new());
+        hosts.lock().unwrap().insert(id, (peers.clone(), me));
+        peers.joined(
+            label.to_owned(),
+            Arc::new(MemNet {
+                me: id,
+                hosts: hosts.clone(),
+            }),
+        );
         Self {
             id,
-            cert: cert.cert_id,
             peers,
             root,
             reports: seen,
         }
+    }
+
+    /// The Tailnet as this host sees it: `others` are there.
+    fn sees(&self, hosts: &Hosts, others: &[&Host]) {
+        let hosts = hosts.lock().unwrap();
+        self.peers.roster(
+            others.iter().map(|h| hosts[&h.id].1.clone()).collect(),
+            BTreeMap::new(),
+        );
     }
 
     async fn live(&mut self, session: SessionId) {
@@ -166,17 +141,6 @@ impl Host {
                 return;
             }
         }
-    }
-
-    /// The cards `host_trust.db` keeps.
-    fn cards(&self) -> Vec<SignedHostCard> {
-        HostTrust::open(&StoreRoot::new(&self.root), || unreachable!())
-            .unwrap()
-            .cards()
-            .unwrap()
-            .iter()
-            .map(|bytes| codec::decode(bytes).unwrap())
-            .collect()
     }
 }
 
@@ -202,66 +166,6 @@ fn repo(dir: &Path) -> PathBuf {
     git(dir, &["add", "."]);
     git(dir, &["commit", "--quiet", "-m", "one"]);
     dir.to_owned()
-}
-
-/// A phone on Ch0 of a host.
-async fn phone(host: &Host, ring: &Ring) -> MemDuplex {
-    let device = DeviceId(public([41; 32]));
-    let (mine, theirs) = MemTransport::pair(device, host.id);
-    host.peers.serve(
-        mine,
-        Peer {
-            device,
-            role: PeerRole::Client,
-            admin: ring.admin.cert_id,
-            cert: CertId([41; 16]),
-            label: "phone".to_owned(),
-        },
-        false,
-    );
-    theirs.open(Channel::Control).await.unwrap()
-}
-
-/// The cards a host sends a phone that connects.
-async fn cards_from(ch0: &mut MemDuplex) -> Vec<SignedHostCard> {
-    loop {
-        let frame = tokio::time::timeout(WAIT, ch0.recv())
-            .await
-            .expect("no cards came")
-            .unwrap()
-            .unwrap();
-        if let Control::Notice(Notice::Cards(cards)) = codec::decode(&frame).unwrap() {
-            return cards;
-        }
-    }
-}
-
-/// The phone shows each host the other: from then on they know each
-/// other, and keep it.
-async fn introduce(a: &Host, b: &Host, ring: &Ring) {
-    let mut to_a = phone(a, ring).await;
-    let mut to_b = phone(b, ring).await;
-    let from_a = cards_from(&mut to_a).await;
-    let from_b = cards_from(&mut to_b).await;
-    assert_eq!(from_a[0].card.label, "alpha");
-    assert_eq!(from_a[0].card.repos, ["web"]);
-    to_b.send(codec::encode(&Control::Notice(Notice::Cards(from_a))))
-        .await
-        .unwrap();
-    to_a.send(codec::encode(&Control::Notice(Notice::Cards(from_b))))
-        .await
-        .unwrap();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let (a_knows, b_knows) = (a.cards(), b.cards());
-        if a_knows.iter().any(|c| c.card.host == b.id)
-            && b_knows.iter().any(|c| c.card.host == a.id)
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the hosts never met");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 /// A tool call for a driving agent.
@@ -315,13 +219,13 @@ fn spawn_on(host: &str, agent: &str, prompt: &str) -> Value {
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn two_hosts_work_together() {
     let dir = tempfile::tempdir().unwrap();
-    let ring = Ring::new();
-    let net = Net::default();
-    let mut a = Host::start(dir.path(), "alpha", 51, &ring, &net).await;
-    let b = Host::start(dir.path(), "beta", 52, &ring, &net).await;
+    let hosts = Hosts::default();
+    let mut a = Host::start(dir.path(), "alpha", &hosts).await;
+    let b = Host::start(dir.path(), "beta", &hosts).await;
     let _logs_a = Logs(a.root.clone());
     let _logs_b = Logs(b.root.clone());
-    introduce(&a, &b, &ring).await;
+    a.sees(&hosts, &[&b]);
+    b.sees(&hosts, &[&a]);
 
     // The root session works on alpha.
     let cwd = tempfile::tempdir().unwrap();
@@ -359,7 +263,7 @@ async fn two_hosts_work_together() {
     assert!(said.contains("turn 2 ended"), "{said}");
     assert_eq!(root.call("session_read", read).await, "echo: again");
     let said = root
-        .call("session_list", json!({ "host": hex(&b.id.0) }))
+        .call("session_list", json!({ "host": b.id.to_string() }))
         .await;
     assert!(
         said.contains(&format!(
@@ -381,38 +285,53 @@ async fn two_hosts_work_together() {
         "{said}"
     );
 
-    deadlock_across_hosts(&mut root, &a, &b, me).await;
-    budget_across_hosts(&mut root, me).await;
-    revoked(&mut root, &a, &b, &ring).await;
-}
-
-/// The Admin revokes beta: alpha forgets it and reaches it no more.
-async fn revoked(root: &mut Driver, a: &Host, b: &Host, ring: &Ring) {
-    let mut crl = Crl::default();
-    crl.insert(
-        revoke_device(&ring.signer, &ring.admin, b.cert, NOW)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mut to_a = phone(a, ring).await;
-    let notice = Control::Notice(Notice::Crl {
-        crl: crl.encode(),
-        issuers: vec![ring.admin.encode()],
-    });
-    to_a.send(codec::encode(&notice)).await.unwrap();
-    let deadline = Instant::now() + WAIT;
-    while a.cards().iter().any(|c| c.card.host == b.id) {
-        assert!(Instant::now() < deadline, "alpha kept beta's card");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // A repository beta never announced is refused here, before any call.
     let said = root
-        .call("session_spawn", spawn_on("beta", "echo", "hello"))
+        .call(
+            "session_spawn",
+            json!({ "agent": "echo", "prompt": "x", "workspace": "worktree",
+                    "repo": "nope", "target_host": "beta" }),
+        )
         .await;
     assert!(
-        said.contains("no host beta in this host's PeerDirectory"),
+        said.contains("no repository nope on host beta: its aliases are web"),
         "{said}"
     );
+
+    // An explicit base beta's repository lacks fails at once: nothing is
+    // fetched to find it.
+    let asked = Instant::now();
+    let said = root
+        .call(
+            "session_spawn",
+            json!({ "agent": "echo", "prompt": "x", "workspace": "worktree",
+                    "repo": "web", "base": "no-such-rev", "target_host": "beta" }),
+        )
+        .await;
+    assert!(
+        said.contains("could not start") && said.contains("no-such-rev"),
+        "{said}"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+
+    deadlock_across_hosts(&mut root, &a, &b, me).await;
+    budget_across_hosts(&mut root, me).await;
+    left(&mut root, &a, &hosts).await;
+}
+
+/// Beta leaves the Tailnet: alpha reaches it no more.
+async fn left(root: &mut Driver, a: &Host, hosts: &Hosts) {
+    a.sees(hosts, &[]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let said = root
+            .call("session_spawn", spawn_on("beta", "echo", "hello"))
+            .await;
+        if said.contains("no Cockpit host beta in the Tailnet") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{said}");
+    }
 }
 
 /// The root R holds `res` and waits for D on beta; D waits for E, which

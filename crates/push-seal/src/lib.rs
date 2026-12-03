@@ -60,7 +60,7 @@ mod tests {
     fn a_push_opens_only_for_its_key_and_kid() {
         let secret = [3; 32];
         let message = PushMessage::Cancel {
-            host: DeviceId([1; 32]),
+            host: DeviceId::from_static("d1"),
             request_id: RequestId([2; 16]),
         };
         let ct = seal(&message, &public_key(&secret), b"kid-0001", &[9; 32]).unwrap();

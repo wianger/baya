@@ -5,9 +5,9 @@
 //!   and every registered device gets a sealed `HIGH` push. The first
 //!   decision that reaches the worker wins; the rest of the devices are
 //!   told to drop it, on Ch0 and with a `NORMAL` push.
-//! - Push registrations are bound to the device's key and kept in
-//!   `host_trust.db`; one whose token the push service gave up on is
-//!   dropped.
+//! - Push registrations are kept in `host_push.db` under the device the
+//!   link's `WhoIs` names: no signature binds them, the Tailnet does. One
+//!   whose token the push service gave up on is dropped.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,22 +17,22 @@ use core_ports::{
 };
 use core_schema::codec;
 use core_schema::control::{
-    Control, Notice, PendingApproval, PushMessage, PushRegistration, Reply, Request,
+    Control, KnownPeer, Notice, PeerRole, PendingApproval, PushMessage, PushRegistration, Reply,
+    Request,
 };
 use core_schema::event::{ApprovalResolved, Decision, Event};
-use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
+use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId, UnixMillis};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
-use net_iroh::{Peer, PeerRole};
 use tokio::sync::mpsc;
 
-use super::{Daemon, Msg, log, random, ring};
+use super::{Daemon, Msg, log, random};
 use crate::link::CallError;
 
 /// What a peer's connection reports to the daemon.
 #[derive(Debug)]
 pub(crate) enum PeerEvent {
     Connected {
-        peer: Peer,
+        peer: KnownPeer,
         tx: mpsc::UnboundedSender<Control>,
     },
     Frame(Control),
@@ -40,13 +40,13 @@ pub(crate) enum PeerEvent {
 }
 
 pub(crate) struct PeerConn {
-    pub(crate) peer: Peer,
+    pub(crate) peer: KnownPeer,
     tx: mpsc::UnboundedSender<Control>,
 }
 
 impl PeerConn {
     fn is_client(&self) -> bool {
-        matches!(self.peer.role, PeerRole::Client | PeerRole::Admin)
+        self.peer.role == PeerRole::Client
     }
 
     pub(super) fn send(&self, frame: Control) {
@@ -55,29 +55,19 @@ impl PeerConn {
     }
 }
 
-/// Carries Ch0 of one connection: frames from `outbox` go out, frames
-/// that come in go to `heard`. The side that dialed opens the stream.
+/// Carries Ch0 of one link: frames from `outbox` go out, frames that
+/// come in go to `heard`. When the daemon lets go of the peer, the link
+/// is closed.
 ///
 /// # Errors
-/// The connection failed, or the peer sent something that is not a
-/// control frame.
+/// The link failed, or the peer sent something that is not a control
+/// frame.
 pub(crate) async fn pump<T: Transport>(
     transport: T,
-    dialed: bool,
     mut outbox: mpsc::UnboundedReceiver<Control>,
     heard: impl Fn(Control) + Send,
 ) -> PortResult<()> {
-    let stream = if dialed {
-        transport.open(Channel::Control).await?
-    } else {
-        loop {
-            match transport.accept().await? {
-                (Channel::Control, stream) => break stream,
-                // Nothing else is served yet: the stream is dropped.
-                (_, other) => drop(other),
-            }
-        }
-    };
+    let stream = transport.take(Channel::Control)?;
     let (mut sink, mut source) = stream.split();
     loop {
         tokio::select! {
@@ -137,22 +127,13 @@ where
         match event {
             PeerEvent::Connected { peer, tx } => {
                 let conn = PeerConn { peer, tx };
-                if let Some(notice) = self
-                    .gate
-                    .as_ref()
-                    .and_then(|g| ring::crl_notice(&g.trust()))
-                {
-                    conn.send(notice);
-                }
-                if let Some(cards) = self.cards_notice() {
-                    conn.send(cards);
-                }
+                self.greet(&conn);
                 if conn.is_client() {
                     for approval in self.pending.values() {
                         conn.send(Control::Notice(Notice::Approval(approval.clone())));
                     }
                 }
-                let host = (conn.peer.role == PeerRole::Host).then_some(conn.peer.device);
+                let host = (conn.peer.role == PeerRole::Host).then_some(conn.peer.id);
                 self.peers.insert(id, conn);
                 if let Some(host) = host {
                     self.host_connected(id, host);
@@ -163,9 +144,8 @@ where
                 self.host_gone(id);
                 if let Some(conn) = self.peers.remove(&id) {
                     log(&format!(
-                        "{:?} {} left: {why}",
-                        conn.peer.role,
-                        core_schema::hex::hex(&conn.peer.device.0)
+                        "{:?} {} ({}) left: {why}",
+                        conn.peer.role, conn.peer.label, conn.peer.id
                     ));
                 }
             }
@@ -190,7 +170,7 @@ where
                     fence_epoch,
                     decision,
                 } if conn.is_client() => {
-                    let device = conn.peer.device;
+                    let device = conn.peer.id;
                     self.resolve(
                         peer,
                         id,
@@ -201,7 +181,7 @@ where
                     );
                 }
                 Request::RegisterPush(registration) if conn.is_client() => {
-                    let device = conn.peer.device;
+                    let device = conn.peer.id;
                     let reply = self.register_push(device, &registration);
                     self.reply(peer, id, reply);
                 }
@@ -210,7 +190,7 @@ where
                     caller,
                     budget,
                     request,
-                } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.device => {
+                } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.id => {
                     self.remote_session((peer, id), caller, budget, request);
                 }
                 Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
@@ -219,10 +199,19 @@ where
                 _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
             },
             Control::Reply { id, body } => self.call_replied(peer, id, body),
-            Control::Notice(Notice::Crl { crl, issuers }) => self.crl_heard(peer, &crl, &issuers),
-            Control::Notice(Notice::Cards(cards)) => self.cards_heard(peer, cards),
-            // Approvals are a host's to tell its clients.
-            Control::Notice(Notice::Approval(_) | Notice::Cancel { .. }) => {}
+            Control::Notice(Notice::Repos(aliases)) if conn.peer.role == PeerRole::Host => {
+                let host = conn.peer.id;
+                self.repos_heard(host, aliases);
+            }
+            // The network tells this host whom it reaches and how; approvals
+            // are a host's to tell its clients.
+            Control::Notice(
+                Notice::Welcome(_)
+                | Notice::Path(_)
+                | Notice::Repos(_)
+                | Notice::Approval(_)
+                | Notice::Cancel { .. },
+            ) => {}
         }
     }
 
@@ -266,30 +255,14 @@ where
     }
 
     fn register_push(&mut self, device: DeviceId, registration: &PushRegistration) -> Reply {
-        let signed = PushRegistration::signed_bytes(
-            &device,
-            &registration.token,
-            &registration.push_key,
-            &registration.kid,
-        );
-        let bound = ed25519_dalek::VerifyingKey::from_bytes(&device.0).is_ok_and(|key| {
-            key.verify_strict(
-                &signed,
-                &ed25519_dalek::Signature::from_bytes(&registration.binding.to_bytes()),
-            )
-            .is_ok()
-        });
-        if !bound {
-            return Reply::Refused("the binding is not signed by this device".to_owned());
-        }
         let stored = store_sqlite::PushRegistration {
-            device: device.0,
+            device,
             token: registration.token.clone(),
             push_key: registration.push_key,
             kid: registration.kid,
-            binding: registration.binding.to_bytes().to_vec(),
+            updated_at: UnixMillis(now_ms()),
         };
-        match self.trust.register(&stored) {
+        match self.push.register(&stored) {
             Ok(()) => Reply::Registered,
             Err(e) => {
                 log(&format!("recording a push registration: {e}"));
@@ -354,7 +327,7 @@ where
         for conn in self
             .peers
             .values()
-            .filter(|c| c.is_client() && Some(c.peer.device) != by)
+            .filter(|c| c.is_client() && Some(c.peer.id) != by)
         {
             conn.send(Control::Notice(notice.clone()));
         }
@@ -415,7 +388,7 @@ where
         ttl: Duration,
         except: Option<DeviceId>,
     ) {
-        let registrations = match self.trust.registrations() {
+        let registrations = match self.push.registrations() {
             Ok(registrations) => registrations,
             Err(e) => {
                 log(&format!("reading push registrations: {e}"));
@@ -423,7 +396,7 @@ where
             }
         };
         for registration in registrations {
-            let device = DeviceId(registration.device);
+            let device = registration.device;
             if Some(device) == except {
                 continue;
             }
@@ -470,10 +443,11 @@ where
         match outcome {
             Ok(PushOutcome::Delivered) => {}
             Ok(PushOutcome::TokenInvalidated) => {
-                if let Err(e) = self.trust.token_invalidated(&device.0, token) {
+                if let Err(e) = self.push.token_invalidated(device, token) {
                     log(&format!("dropping a dead push registration: {e}"));
                 }
             }
+            Ok(PushOutcome::Failed(why)) => log(&format!("the push service refused a push: {why}")),
             Err(e) => log(&format!("a push failed: {e}")),
         }
     }

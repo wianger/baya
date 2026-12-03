@@ -9,7 +9,7 @@ use crate::event::StopReason;
 use crate::hex::{hex, unhex};
 use crate::ids::{DeviceId, RequestId, Seq, SessionId, TurnId};
 
-/// A session anywhere in the Trust Ring.
+/// A session on any host.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Schema,
 )]
@@ -19,10 +19,10 @@ pub struct SessionRef {
 }
 
 impl SessionRef {
-    /// `<host hex>:<session hex>`, the form agents see and give back.
+    /// `<host>:<session hex>`, the form agents see and give back.
     #[must_use]
     pub fn text(&self) -> String {
-        format!("{}:{}", hex(&self.host.0), hex(&self.session.0))
+        format!("{}:{}", self.host, hex(&self.session.0))
     }
 
     /// Reads [`SessionRef::text`] back.
@@ -30,7 +30,7 @@ impl SessionRef {
     pub fn parse(text: &str) -> Option<Self> {
         let (host, session) = text.split_once(':')?;
         Some(Self {
-            host: DeviceId(unhex(host)?),
+            host: DeviceId::new(host).ok()?,
             session: SessionId(unhex(session)?),
         })
     }
@@ -233,11 +233,12 @@ mod tests {
     #[test]
     fn session_refs_read_back_their_text() {
         let r = SessionRef {
-            host: DeviceId([0xab; 32]),
-            session: SessionId([0x01; 16]),
+            host: DeviceId::from_static("nHost1CNTRL"),
+            session: SessionId([0xab; 16]),
         };
+        assert_eq!(r.text(), format!("nHost1CNTRL:{}", hex(&[0xab; 16])));
         assert_eq!(SessionRef::parse(&r.text()), Some(r));
-        assert_eq!(SessionRef::parse(&hex(&[0xab; 32])), None);
+        assert_eq!(SessionRef::parse("nHost1CNTRL"), None);
         assert_eq!(SessionRef::parse(&r.text().to_uppercase()), None);
     }
 }

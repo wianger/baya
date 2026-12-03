@@ -17,7 +17,7 @@ use crate::lineage;
 
 /// Layout version of a session file. Event bodies are postcard, so a file
 /// is also tied to `SCHEMA_HASH`, which it records.
-pub const SESSION_DB_VERSION: i32 = 3;
+pub const SESSION_DB_VERSION: i32 = 4;
 
 /// The `info` table: the session's origin, written once.
 fn info_schema() -> String {

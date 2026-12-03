@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hosts_address">Host address (Tailscale IP or MagicDNS name)</string>
+    <string name="hosts_connect">Connect</string>
+    <string name="hosts_disconnect">Disconnect</string>
+    <string name="hosts_host">Host: %1$s</string>
+    <string name="hosts_path_direct">Path: direct</string>
+    <string name="hosts_path_relay">Path: DERP relay %1$s</string>
+    <string name="hosts_rtt">Round trip: %1$d ms</string>
+    <string name="hosts_push_none">Pushes: not registered</string>
+    <string name="hosts_push_registered">Pushes: registered</string>
+    <string name="hosts_push_refused">Pushes refused: %1$s</string>
+    <string name="hosts_others">Other devices in the Tailnet</string>
+    <string name="hosts_upgrade">The host runs %1$s, which speaks another protocol version. Upgrade both sides to the same build.</string>
+</resources>

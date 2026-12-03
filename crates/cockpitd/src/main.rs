@@ -4,9 +4,9 @@
 //! It prints what it sees, one line each: `host <id>` first, then
 //! `live <session>`, `dead <session>`, `lost <session> <why>`,
 //! `unresponsive <session> <resources held, comma-separated>`,
-//! `warning <text>`, `enroll <ticket>` while it waits to be enrolled, and
-//! `online <relay URLs and direct addresses, space-separated>` once its
-//! node is up.
+//! `warning <text>`, and `online <addresses, space-separated>` once it is
+//! on the Tailnet. The first start waits for tailscaled, which names the
+//! host; later ones start at once and join the Tailnet beside.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -17,7 +17,6 @@ use cockpitd::daemon::{self, Report, Settings};
 use cockpitd::push::Pusher;
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
-use store_sqlite::StoreRoot;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 
@@ -36,15 +35,11 @@ fn line(report: Report) -> String {
             format!("unresponsive {} {}", hex(&session.0), holding.join(","))
         }
         Report::Warning(text) => format!("warning {text}"),
-        Report::Enroll(ticket) => format!("enroll {ticket}"),
-        Report::Online { relays, direct } => {
+        Report::Online(addrs) => {
             let mut text = "online".to_owned();
-            for addr in relays
-                .into_iter()
-                .chain(direct.iter().map(ToString::to_string))
-            {
+            for addr in addrs {
                 text.push(' ');
-                text.push_str(&addr);
+                text.push_str(&addr.to_string());
             }
             text
         }
@@ -71,38 +66,58 @@ fn main() -> ExitCode {
         Ok(exe) => exe.with_file_name(format!("acp-worker{}", std::env::consts::EXE_SUFFIX)),
         Err(e) => return fail(&format!("cannot find cockpitd itself: {e}")),
     };
-    let settings = Settings {
-        root: PathBuf::from(root),
-        scan_every: SCAN_EVERY,
-        worker,
-    };
+    let root = PathBuf::from(root);
     runtime.block_on(async move {
-        let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let pusher = match cockpitd::config::Config::load(&settings.root) {
-            Ok(config) => Pusher::new(config.push.as_ref().and_then(cockpitd::config::Push::addr)),
+        let config = match cockpitd::config::Config::load(&root) {
+            Ok(config) => config,
             Err(e) => return fail(&e.to_string()),
         };
+        let (host, tailnet) = match cockpitd::network::kept_host(&root) {
+            Ok(Some(host)) => (host, None),
+            Ok(None) => match cockpitd::network::join(config.tailnet.clone()).await {
+                Ok(tailnet) => {
+                    let host = tailnet.me().id;
+                    if let Err(e) = cockpitd::network::keep_host(&root, host) {
+                        return fail(&e);
+                    }
+                    (host, Some(tailnet))
+                }
+                Err(e) => return fail(&e),
+            },
+            Err(e) => return fail(&e),
+        };
+        let settings = Settings {
+            host,
+            root,
+            scan_every: SCAN_EVERY,
+            worker,
+        };
+        let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let pusher = Pusher::new();
         let daemon = match daemon::open(LocalIpc, pusher.clone(), settings, reports.clone()).await {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };
         let mut stdout = std::io::stdout();
-        let host = format!("host {}", hex(&daemon.host().0));
-        let network = daemon.config().network.clone();
-        let label = daemon.config().label.clone();
+        let host_line = format!("host {host}");
         let peers = daemon.peers();
-        let root = StoreRoot::new(daemon.root().to_owned());
         tokio::spawn(daemon.run());
         let warnings = reports.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                cockpitd::network::run(root, network, label, peers, pusher, reports).await
-            {
+            let joined = match tailnet {
+                Some(tailnet) => Ok(tailnet),
+                None => cockpitd::network::join(config.tailnet).await,
+            };
+            let ran = match joined {
+                Ok(tailnet) => cockpitd::network::run(tailnet, host, peers, pusher, reports).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = ran {
                 let _ = warnings.send(Report::Warning(format!("off the network: {e}")));
             }
         });
         let mut print = |text: &str| writeln!(stdout, "{text}").and_then(|()| stdout.flush());
-        if print(&host).is_err() {
+        if print(&host_line).is_err() {
             return ExitCode::SUCCESS;
         }
         while let Some(report) = seen.recv().await {

@@ -101,7 +101,7 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
                 emit(Event::ApprovalResolved(ApprovalResolved {
                     request_id: rid(*k),
                     fence_epoch: requests[k],
-                    by_device: Some(DeviceId([7; 32])),
+                    by_device: Some(DeviceId::from_static("d7")),
                     decision: Decision::Selected("allow".to_owned()),
                 }));
             }

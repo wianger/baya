@@ -621,7 +621,7 @@ mod tests {
         assert!(call("steal", json!({})).is_err());
 
         let session = SessionRef {
-            host: core_schema::ids::DeviceId([1; 32]),
+            host: core_schema::ids::DeviceId::from_static("d1"),
             session: core_schema::ids::SessionId([2; 16]),
         };
         assert_eq!(
@@ -656,7 +656,7 @@ mod tests {
         assert!(
             call(
                 "session_spawn",
-                json!({ "agent": "a", "prompt": "p", "workspace": "sandbox" })
+                json!({ "agent": "a", "prompt": "p", "workspace": "container" })
             )
             .is_err()
         );

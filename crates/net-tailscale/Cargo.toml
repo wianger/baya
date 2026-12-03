@@ -1,0 +1,27 @@
+[package]
+name = "net-tailscale"
+description = "Links between Cockpit devices over the personal Tailnet: four TCP connections per peer, authenticated by the Tailscale LocalAPI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# An in-memory Tailnet and a LocalAPI server for it, for tests.
+fake = []
+
+[dependencies]
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

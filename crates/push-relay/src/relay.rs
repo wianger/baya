@@ -1,16 +1,12 @@
-//! Serving hosts: every request is checked against the current CRL, a
-//! push goes to the push service, a CRL is merged and kept.
+//! Serving hosts: each push a host sends goes to the push service, and
+//! what became of it goes back, in order.
 
 use std::sync::Arc;
 
-use core_ports::CloseReason;
-use core_schema::frozen::cert::AdminCert;
-use core_schema::frozen::crl::Crl;
-use core_schema::hex::hex;
-use core_schema::push::{PushOutcome, PushReply, PushRequest, SealedPush};
-use net_iroh::{PushCaller, PushIncoming, PushListener};
-
-use crate::store::Store;
+use core_ports::{Duplex as _, PortError};
+use core_schema::codec;
+use core_schema::push::{PushOutcome, SealedPush};
+use net_tailscale::{Peer, PushListener, PushStream};
 
 /// Where pushes go: FCM, or a fake in tests.
 pub trait Service: Send + Sync + 'static {
@@ -25,89 +21,39 @@ fn log(message: &str) {
 }
 
 /// Serves every host that connects, until the listener closes.
-pub async fn serve<S: Service>(listener: Arc<PushListener>, service: Arc<S>, store: Arc<Store>) {
-    while let Some(incoming) = listener.accept().await {
-        match incoming {
-            PushIncoming::Connected(caller) => {
-                tokio::spawn(host(
-                    listener.clone(),
-                    service.clone(),
-                    store.clone(),
-                    caller,
-                ));
-            }
-            PushIncoming::Rejected { remote, error } => {
-                let who = remote.map_or_else(|| "a peer".to_owned(), |d| hex(&d.0));
-                log(&format!("{who} was refused: {error}"));
-            }
-        }
+pub async fn serve<S: Service>(mut listener: PushListener, service: Arc<S>) {
+    while let Ok((peer, stream)) = listener.accept().await {
+        tokio::spawn(host(Arc::clone(&service), peer, stream));
     }
 }
 
-async fn host<S: Service>(
-    listener: Arc<PushListener>,
-    service: Arc<S>,
-    store: Arc<Store>,
-    caller: PushCaller,
-) {
+async fn host<S: Service>(service: Arc<S>, peer: Peer, mut stream: PushStream) {
     loop {
-        let (request, responder) = match caller.next().await {
-            Ok(Some(next)) => next,
-            Ok(None) => return,
+        let frame = match stream.recv().await {
+            Ok(Some(frame)) => frame,
+            // Done, gone, or no longer a host of the Tailnet.
+            Ok(None) | Err(PortError::Closed) => return,
             Err(e) => {
-                log(&format!("{:?}: {e}", caller.peer().label));
+                log(&format!("{:?}: {e}", peer.label));
                 return;
             }
         };
-        // Revoked since the handshake by a list that reached the relay
-        // some other way than through this host.
-        if !listener.still_trusted(caller.peer()) {
-            caller.close(CloseReason::Revoked);
+        let push: SealedPush = match codec::decode(&frame) {
+            Ok(push) => push,
+            Err(e) => {
+                log(&format!("{:?} sent a malformed push: {e}", peer.label));
+                return;
+            }
+        };
+        let outcome = match service.send(&push).await {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                log(&format!("a push from {:?} failed: {why}", peer.label));
+                PushOutcome::Failed(why)
+            }
+        };
+        if stream.send(codec::encode(&outcome)).await.is_err() {
             return;
         }
-        let (listener, service, store) = (listener.clone(), service.clone(), store.clone());
-        let label = caller.peer().label.clone();
-        tokio::spawn(async move {
-            let reply = match request {
-                PushRequest::Send(push) => match service.send(&push).await {
-                    Ok(outcome) => PushReply::Sent(outcome),
-                    Err(why) => {
-                        log(&format!("a push from {label:?} failed: {why}"));
-                        PushReply::Refused(why)
-                    }
-                },
-                PushRequest::Crl { crl, issuers } => merge(&listener, &store, &crl, &issuers),
-            };
-            // A host that left does not need its answer.
-            let _ = responder.reply(&reply).await;
-        });
-    }
-}
-
-fn merge(listener: &PushListener, store: &Store, crl: &[u8], issuers: &[Vec<u8>]) -> PushReply {
-    let decoded = Crl::decode(crl).and_then(|crl| {
-        let issuers = issuers
-            .iter()
-            .map(|bytes| AdminCert::decode(bytes))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((crl, issuers))
-    });
-    let (crl, issuers) = match decoded {
-        Ok(decoded) => decoded,
-        Err(e) => return PushReply::Refused(format!("the CRL: {e}")),
-    };
-    match listener.merge_crl(&crl, &issuers) {
-        Ok(merged) => {
-            for peer in &merged.revoked {
-                log(&format!("{:?} was revoked", peer.label));
-            }
-            if merged.new > 0
-                && let Err(e) = store.keep(|| listener.trust())
-            {
-                log(&format!("keeping the CRL: {e}"));
-            }
-            PushReply::Merged
-        }
-        Err(e) => PushReply::Refused(format!("the CRL: {e}")),
     }
 }

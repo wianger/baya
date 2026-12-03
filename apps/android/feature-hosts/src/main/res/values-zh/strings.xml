@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hosts_address">主机地址（Tailscale IP 或 MagicDNS 名）</string>
+    <string name="hosts_connect">连接</string>
+    <string name="hosts_disconnect">断开</string>
+    <string name="hosts_host">主机：%1$s</string>
+    <string name="hosts_path_direct">路径：直连</string>
+    <string name="hosts_path_relay">路径：DERP 中继 %1$s</string>
+    <string name="hosts_rtt">往返：%1$d ms</string>
+    <string name="hosts_push_none">推送：未注册</string>
+    <string name="hosts_push_registered">推送：已注册</string>
+    <string name="hosts_push_refused">推送被拒：%1$s</string>
+    <string name="hosts_others">Tailnet 内的其他设备</string>
+    <string name="hosts_upgrade">主机运行 %1$s，协议版本不同，请同步升级两端。</string>
+</resources>

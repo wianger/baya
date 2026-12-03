@@ -1,0 +1,494 @@
+//! A link: the four connections of one [`ConnEpoch`], driven as one
+//! (design §4).
+//!
+//! Each connection has a reader and a writer task; a supervisor owns them
+//! all. The supervisor sends the heartbeat on [`Channel::Control`] and ends
+//! the link exactly once: on [`Transport::close`], on the peer's close
+//! marker, on any connection failing or ending without one, or on a ping
+//! going unanswered. Ending aborts every task, which drops (and so closes)
+//! all four sockets at once. A closing side puts its close marker on all
+//! four connections first, so the peer reads the reason on whichever it
+//! reads first.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use core_ports::{
+    Duplex, FrameSink, FrameSource, LinkEnd, PathInfo, PathKind, PortError, PortResult,
+    SplitDuplex, Transport,
+};
+use core_schema::codec::MAX_FRAME_LEN;
+use core_schema::ids::DeviceId;
+use core_schema::net::{Channel, CloseReason, ConnEpoch};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::wire::{self, Wire};
+
+/// Frames buffered per direction and channel before `send` waits. Small:
+/// a frame can be 8 MiB, and the sockets buffer too.
+const QUEUE: usize = 2;
+/// How long a closing side waits for its close marker to go out.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Timings of links. The defaults are the design's; tests shorten them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkConfig {
+    /// A ping goes out on [`Channel::Control`] this often.
+    pub heartbeat: Duration,
+    /// A ping not answered within this ends the link as [`LinkEnd::Lost`].
+    pub heartbeat_timeout: Duration,
+    /// All four connections must be bound within this.
+    pub group_timeout: Duration,
+    /// Each TCP connect and Hello must finish within this.
+    pub connect_timeout: Duration,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(15),
+            heartbeat_timeout: Duration::from_secs(5),
+            group_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+pub(crate) fn index(channel: Channel) -> usize {
+    match channel {
+        Channel::Control => 0,
+        Channel::Live => 1,
+        Channel::Terminal => 2,
+        Channel::Bulk => 3,
+    }
+}
+
+enum Out {
+    Frame(Vec<u8>),
+    Finish,
+}
+
+enum In {
+    Frame(Vec<u8>),
+    Finished,
+}
+
+enum Ctl {
+    Ping,
+    Pong,
+    Close(CloseReason, oneshot::Sender<()>),
+}
+
+enum Event {
+    Pong,
+    PeerClosed(CloseReason),
+    Lost,
+}
+
+/// What a link's handles share with its supervisor.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    remote: DeviceId,
+    epoch: ConnEpoch,
+    streams: Mutex<[Option<LinkStream>; 4]>,
+    kind: Mutex<Option<PathKind>>,
+    rtt: Mutex<Option<Duration>>,
+    end: watch::Receiver<Option<LinkEnd>>,
+    close: mpsc::UnboundedSender<CloseReason>,
+}
+
+impl Shared {
+    pub(crate) fn close(&self, reason: CloseReason) {
+        let _ = self.close.send(reason);
+    }
+
+    pub(crate) fn set_kind(&self, kind: Option<PathKind>) {
+        *self.kind.lock().unwrap_or_else(PoisonError::into_inner) = kind;
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.end.borrow().is_some()
+    }
+
+    pub(crate) fn remote(&self) -> DeviceId {
+        self.remote
+    }
+}
+
+/// One link to a peer: a [`Transport`] whose streams are TCP connections.
+/// Dropping it closes the link ([`CloseReason::Normal`]).
+#[derive(Debug)]
+pub struct TcpLink {
+    shared: Arc<Shared>,
+}
+
+impl TcpLink {
+    /// Starts the tasks of a bound group. `conns` are in [`Channel::ALL`]
+    /// order, each past its Hello and bind.
+    pub(crate) fn start(
+        remote: DeviceId,
+        epoch: ConnEpoch,
+        conns: [TcpStream; 4],
+        config: LinkConfig,
+    ) -> Self {
+        let (close_tx, close_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        let mut ctls = Vec::with_capacity(4);
+        let mut streams: [Option<LinkStream>; 4] = Default::default();
+        let mut halves = Vec::with_capacity(4);
+        for (channel, conn) in Channel::ALL.into_iter().zip(conns) {
+            let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+            ctls.push(ctl_tx);
+            halves.push((channel, conn.into_split(), ctl_rx));
+        }
+        for (channel, (read, write), ctl_rx) in halves {
+            let (out_tx, out_rx) = mpsc::channel(QUEUE);
+            let (in_tx, in_rx) = mpsc::channel(QUEUE);
+            let i = index(channel);
+            tasks.spawn(reader(
+                channel,
+                read,
+                in_tx,
+                ctls[i].clone(),
+                events_tx.clone(),
+            ));
+            tasks.spawn(writer(write, out_rx, ctl_rx, events_tx.clone()));
+            streams[i] = Some(LinkStream {
+                sink: LinkSink {
+                    tx: out_tx,
+                    control: channel == Channel::Control,
+                    close: close_tx.clone(),
+                    finished: false,
+                },
+                source: LinkSource {
+                    rx: in_rx,
+                    finished: false,
+                },
+            });
+        }
+        let (end_tx, end_rx) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            remote,
+            epoch,
+            streams: Mutex::new(streams),
+            kind: Mutex::new(None),
+            rtt: Mutex::new(None),
+            end: end_rx,
+            close: close_tx,
+        });
+        tokio::spawn(supervise(
+            Arc::downgrade(&shared),
+            end_tx,
+            tasks,
+            ctls,
+            close_rx,
+            events_rx,
+            config,
+        ));
+        Self { shared }
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    /// The link's number on the side that accepted it.
+    #[must_use]
+    pub fn conn_epoch(&self) -> ConnEpoch {
+        self.shared.epoch
+    }
+}
+
+impl Drop for TcpLink {
+    fn drop(&mut self) {
+        self.shared.close(CloseReason::Normal);
+    }
+}
+
+impl Transport for TcpLink {
+    type Stream = LinkStream;
+
+    fn remote(&self) -> DeviceId {
+        self.shared.remote
+    }
+
+    fn take(&self, channel: Channel) -> PortResult<LinkStream> {
+        self.shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)[index(channel)]
+        .take()
+        .ok_or_else(|| PortError::Refused(format!("{channel:?} was taken already")))
+    }
+
+    fn path(&self) -> PathInfo {
+        PathInfo {
+            kind: self
+                .shared
+                .kind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            rtt: *self
+                .shared
+                .rtt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    fn close(&self, reason: CloseReason) {
+        self.shared.close(reason);
+    }
+
+    async fn ended(&self) -> LinkEnd {
+        let mut end = self.shared.end.clone();
+        let Ok(value) = end.wait_for(Option::is_some).await else {
+            return LinkEnd::Lost;
+        };
+        value.unwrap_or(LinkEnd::Lost)
+    }
+}
+
+async fn reader(
+    channel: Channel,
+    mut read: OwnedReadHalf,
+    frames: mpsc::Sender<In>,
+    ctl: mpsc::UnboundedSender<Ctl>,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    loop {
+        let event = match wire::read(&mut read).await {
+            Ok(Some(Wire::Frame(frame))) => {
+                // An application that dropped the stream gets nothing more,
+                // but the connection stays read so the link lives on.
+                let _ = frames.send(In::Frame(frame)).await;
+                continue;
+            }
+            Ok(Some(Wire::Ping)) => {
+                let _ = ctl.send(Ctl::Pong);
+                continue;
+            }
+            Ok(Some(Wire::Pong)) => {
+                let _ = events.send(Event::Pong);
+                continue;
+            }
+            // The control stream lives as long as the link.
+            Ok(Some(Wire::Fin)) if channel != Channel::Control => {
+                let _ = frames.send(In::Finished).await;
+                continue;
+            }
+            Ok(Some(Wire::Close(reason))) => Event::PeerClosed(reason),
+            Ok(Some(Wire::Fin) | None) | Err(_) => Event::Lost,
+        };
+        let _ = events.send(event);
+        return;
+    }
+}
+
+async fn writer(
+    mut write: OwnedWriteHalf,
+    mut frames: mpsc::Receiver<Out>,
+    mut ctl: mpsc::UnboundedReceiver<Ctl>,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    let mut finished = false;
+    let mut app_gone = false;
+    loop {
+        let result = tokio::select! {
+            biased;
+            command = ctl.recv() => match command {
+                Some(Ctl::Ping) => wire::write_ping(&mut write).await,
+                Some(Ctl::Pong) => wire::write_pong(&mut write).await,
+                Some(Ctl::Close(reason, done)) => {
+                    let _ = wire::write_close(&mut write, reason).await;
+                    let _ = done.send(());
+                    return;
+                }
+                None => return,
+            },
+            out = frames.recv(), if !finished && !app_gone => match out {
+                Some(Out::Frame(frame)) => wire::write_frame(&mut write, &frame).await,
+                Some(Out::Finish) => {
+                    finished = true;
+                    wire::write_fin(&mut write).await
+                }
+                None => {
+                    app_gone = true;
+                    Ok(())
+                }
+            },
+        };
+        if result.is_err() {
+            let _ = events.send(Event::Lost);
+            return;
+        }
+    }
+}
+
+async fn supervise(
+    shared: std::sync::Weak<Shared>,
+    end: watch::Sender<Option<LinkEnd>>,
+    tasks: JoinSet<()>,
+    ctls: Vec<mpsc::UnboundedSender<Ctl>>,
+    mut close: mpsc::UnboundedReceiver<CloseReason>,
+    mut events: mpsc::UnboundedReceiver<Event>,
+    config: LinkConfig,
+) {
+    let mut next_ping = Instant::now();
+    let mut outstanding: Option<Instant> = None;
+    let outcome = loop {
+        let deadline = outstanding.map_or(next_ping, |sent| sent + config.heartbeat_timeout);
+        tokio::select! {
+            reason = close.recv() => {
+                // Every handle is gone when `None`: nobody can use the link.
+                let reason = reason.unwrap_or(CloseReason::Normal);
+                let mut sent = Vec::with_capacity(ctls.len());
+                for ctl in &ctls {
+                    let (done, written) = oneshot::channel();
+                    if ctl.send(Ctl::Close(reason, done)).is_ok() {
+                        sent.push(written);
+                    }
+                }
+                let _ = tokio::time::timeout(CLOSE_GRACE, async {
+                    for written in sent {
+                        let _ = written.await;
+                    }
+                })
+                .await;
+                break LinkEnd::Closed(reason);
+            }
+            event = events.recv() => match event {
+                Some(Event::Pong) => {
+                    if let Some(sent) = outstanding.take()
+                        && let Some(shared) = shared.upgrade()
+                    {
+                        *shared.rtt.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(sent.elapsed());
+                    }
+                }
+                Some(Event::PeerClosed(reason)) => break LinkEnd::ClosedByPeer(reason),
+                Some(Event::Lost) | None => break LinkEnd::Lost,
+            },
+            () = tokio::time::sleep_until(deadline) => {
+                if outstanding.is_some() {
+                    break LinkEnd::Lost;
+                }
+                if ctls[0].send(Ctl::Ping).is_err() {
+                    break LinkEnd::Lost;
+                }
+                let now = Instant::now();
+                outstanding = Some(now);
+                next_ping = now + config.heartbeat;
+            }
+        }
+    };
+    // Aborts every reader and writer: all four sockets close together.
+    drop(tasks);
+    end.send_replace(Some(outcome));
+}
+
+/// One of a link's four streams.
+#[derive(Debug)]
+pub struct LinkStream {
+    sink: LinkSink,
+    source: LinkSource,
+}
+
+/// The sending half of a [`LinkStream`].
+#[derive(Debug)]
+pub struct LinkSink {
+    tx: mpsc::Sender<Out>,
+    /// Finishing the control stream closes the link.
+    control: bool,
+    close: mpsc::UnboundedSender<CloseReason>,
+    /// Finished: nothing more goes out.
+    finished: bool,
+}
+
+/// The receiving half of a [`LinkStream`].
+#[derive(Debug)]
+pub struct LinkSource {
+    rx: mpsc::Receiver<In>,
+    finished: bool,
+}
+
+impl FrameSink for LinkSink {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        if self.finished {
+            return Err(PortError::Closed);
+        }
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(PortError::Refused(format!(
+                "a frame of {} bytes",
+                frame.len()
+            )));
+        }
+        self.tx
+            .send(Out::Frame(frame))
+            .await
+            .map_err(|_| PortError::Closed)
+    }
+
+    /// On [`Channel::Control`], closes the whole link
+    /// ([`CloseReason::Normal`]): the control stream lives as long as it.
+    async fn finish(&mut self) -> PortResult<()> {
+        if std::mem::replace(&mut self.finished, true) {
+            return Err(PortError::Closed);
+        }
+        if self.control {
+            return self
+                .close
+                .send(CloseReason::Normal)
+                .map_err(|_| PortError::Closed);
+        }
+        self.tx
+            .send(Out::Finish)
+            .await
+            .map_err(|_| PortError::Closed)
+    }
+}
+
+impl FrameSource for LinkSource {
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        if self.finished {
+            return Ok(None);
+        }
+        match self.rx.recv().await {
+            Some(In::Frame(frame)) => Ok(Some(frame)),
+            Some(In::Finished) => {
+                self.finished = true;
+                Ok(None)
+            }
+            None => Err(PortError::Closed),
+        }
+    }
+}
+
+impl Duplex for LinkStream {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        self.sink.send(frame).await
+    }
+
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.source.recv().await
+    }
+
+    async fn finish(&mut self) -> PortResult<()> {
+        self.sink.finish().await
+    }
+}
+
+impl SplitDuplex for LinkStream {
+    type Sink = LinkSink;
+    type Source = LinkSource;
+
+    fn split(self) -> (LinkSink, LinkSource) {
+        (self.sink, self.source)
+    }
+}

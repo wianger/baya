@@ -1,1 +1,1 @@
-//! cockpit command-line tool: enroll, attach, reset-store, service.
+//! cockpit command-line tool: attach, reset-store, service.

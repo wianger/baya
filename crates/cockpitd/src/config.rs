@@ -11,20 +11,15 @@
 //! [terminal]
 //! hc = "/opt/herdr/hc"         # optional: the herdr core for agents' terminals
 //!
-//! [network]                    # optional, every key too
-//! relays = ["https://relay.example.com"]  # our own iroh-relay
-//! public_relays = true         # n0's relays as a fallback
-//! address_lookup = true        # publish and resolve addresses via n0's DNS
-//! bind = "0.0.0.0:7777"        # the UDP socket; any port when absent
-//!
-//! [push]                       # optional: where approvals are pushed from
-//! relay = "…64 hex digits…"    # the push relay's node ID, as it prints it
-//! relays = ["https://relay.example.com"]  # how to reach it
-//! direct = ["203.0.113.7:7778"]
+//! [tailnet]
+//! users = [12345]              # Tailnet user IDs whose untagged devices are clients
+//! host_tag = "tag:cockpit-host"  # optional, this default
+//! push_tag = "tag:cockpit-push"  # optional, this default
+//! localapi = "/var/run/tailscale/tailscaled.sock"  # optional, the platform's
 //! ```
 //!
-//! and, before any table, `label = "workstation"`: the name the
-//! enrollment ticket suggests, the machine's by default.
+//! What the host is called, where the push relay is and which hosts there
+//! are all come from the Tailnet; none of it is configured here.
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
 
@@ -36,8 +31,6 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// What the enrollment ticket suggests calling this host.
-    pub label: Option<String>,
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
     /// Repository aliases: name → absolute path on this host.
@@ -45,32 +38,8 @@ pub struct Config {
     pub repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub terminal: Terminal,
-    #[serde(default)]
-    pub network: net_iroh::Network,
-    pub push: Option<Push>,
-}
-
-/// The push relay this host hands its pushes to.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Push {
-    pub relay: String,
-    #[serde(default)]
-    pub relays: Vec<String>,
-    #[serde(default)]
-    pub direct: Vec<std::net::SocketAddr>,
-}
-
-impl Push {
-    /// Where the relay is; `None` if `relay` is not a node ID.
-    #[must_use]
-    pub fn addr(&self) -> Option<net_iroh::PeerAddr> {
-        Some(net_iroh::PeerAddr {
-            id: core_schema::ids::DeviceId(core_schema::hex::unhex(&self.relay)?),
-            relays: self.relays.clone(),
-            direct: self.direct.clone(),
-        })
-    }
+    /// Who is who on the Tailnet; required to go on it.
+    pub tailnet: Option<net_tailscale::TailnetConfig>,
 }
 
 /// Where agents' terminals run (the v1 `terminal` capability).
@@ -142,9 +111,9 @@ impl Config {
                 )));
             }
         }
-        if config.push.as_ref().is_some_and(|p| p.addr().is_none()) {
+        if config.tailnet.as_ref().is_some_and(|t| t.users.is_empty()) {
             return Err(Parsed::Invalid(
-                "push.relay must be the relay's node ID, 64 hex digits".to_owned(),
+                "tailnet.users needs the user ID of whoever's devices are clients".to_owned(),
             ));
         }
         for (name, path) in &config.repos {
@@ -205,36 +174,14 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(config.terminal.hc, PathBuf::from("/opt/hc"));
-        assert_eq!(config.network, net_iroh::Network::internet(Vec::new()));
-        assert_eq!(config.label, None);
-        let config = Config::parse(
-            "label = \"box\"\n[network]\nrelays = [\"https://r.example\"]\n\
-             public_relays = false\nbind = \"127.0.0.1:0\"\n",
-        )
-        .ok()
-        .unwrap();
-        assert_eq!(
-            config.network,
-            net_iroh::Network {
-                relays: vec!["https://r.example".to_owned()],
-                public_relays: false,
-                address_lookup: true,
-                bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
-            }
-        );
-        assert_eq!(config.label.as_deref(), Some("box"));
-        let relay = "cd".repeat(32);
-        let config = Config::parse(&format!(
-            "[push]\nrelay = \"{relay}\"\ndirect = [\"127.0.0.1:9\"]\n"
-        ))
-        .ok()
-        .unwrap();
-        let addr = config.push.unwrap().addr().unwrap();
-        assert_eq!(addr.id.0, [0xcd; 32]);
-        assert_eq!(
-            addr.direct,
-            [std::net::SocketAddr::from(([127, 0, 0, 1], 9))]
-        );
+        assert_eq!(config.tailnet, None);
+        let config = Config::parse("[tailnet]\nusers = [7]\nhost_tag = \"tag:h\"\n")
+            .ok()
+            .unwrap();
+        let tailnet = config.tailnet.unwrap();
+        assert_eq!(tailnet.users, [7]);
+        assert_eq!(tailnet.host_tag, "tag:h");
+        assert_eq!(tailnet.push_tag, "tag:cockpit-push");
     }
 
     #[test]
@@ -245,10 +192,12 @@ mod tests {
             "[agents.a]\ncommand = []\n",
             "[agents.a]\nread_only_mode = \"plan\"\n",
             "[repos]\nweb = \"relative\"\n",
-            "[network]\nport = 1\n",
+            "label = \"box\"\n",
+            "[network]\nrelays = []\n",
             "[push]\nrelay = \"abc\"\n",
-            "[push]\nrelays = []\n",
-            "[network]\nbind = \"nowhere\"\n",
+            "[tailnet]\nusers = []\n",
+            "[tailnet]\nhost_tag = \"tag:h\"\n",
+            "[tailnet]\nusers = [1]\nport = 1\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }

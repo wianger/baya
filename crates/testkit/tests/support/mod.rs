@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc as std_mpsc;
@@ -23,6 +24,7 @@ use core_schema::worker::{
 };
 use ipc_local::LocalIpc;
 use ipc_local::presence::{self, Found};
+use net_tailscale::fake::{FakeNode, FakeServer, FakeTailnet};
 use tokio::sync::mpsc;
 
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
@@ -127,20 +129,108 @@ pub(crate) struct Daemon {
     seen: std::cell::RefCell<Vec<String>>,
 }
 
-/// Keeps a test's cockpitd off the internet: direct loopback addresses
-/// only.
-pub(crate) const LOOPBACK: &str =
-    "[network]\npublic_relays = false\naddress_lookup = false\nbind = \"127.0.0.1:0\"\n";
+/// The Tailnet users whose untagged devices are clients in every test.
+pub(crate) const CLIENT_USER: i64 = 1;
+/// The owner of the tagged devices.
+pub(crate) const TAG_OWNER: i64 = 99;
+pub(crate) const HOST_TAG: &str = "tag:cockpit-host";
+pub(crate) const PUSH_TAG: &str = "tag:cockpit-push";
+
+/// A LocalAPI endpoint of this test run named `name`: a socket in `dir` on
+/// Unix, a pipe on Windows (pipe names are global).
+pub(crate) fn endpoint(dir: &Path, name: &str) -> String {
+    if cfg!(windows) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        format!(r"\\.\pipe\cockpit-e2e-{}-{now}-{name}", std::process::id())
+    } else {
+        dir.join(format!("{name}.sock")).display().to_string()
+    }
+}
+
+/// The `[tailnet]` table of a process whose LocalAPI is at `endpoint`.
+pub(crate) fn tailnet_toml(endpoint: &str) -> String {
+    format!(
+        "[tailnet]\nusers = [{CLIENT_USER}]\nhost_tag = {HOST_TAG:?}\npush_tag = {PUSH_TAG:?}\n\
+         localapi = {endpoint:?}\n"
+    )
+}
+
+/// A test's Tailnet: its devices on `127.0.<subnet>.x`, each process's
+/// LocalAPI served from it.
+pub(crate) struct FakeNet {
+    pub(crate) net: FakeTailnet,
+    subnet: u8,
+    dir: PathBuf,
+    servers: Vec<FakeServer>,
+}
+
+impl FakeNet {
+    /// `subnet` keeps the test's addresses apart from every other test's.
+    pub(crate) fn new(subnet: u8, dir: &Path) -> Self {
+        Self {
+            net: FakeTailnet::new(),
+            subnet,
+            dir: dir.to_owned(),
+            servers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ip(&self, n: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(127, 0, self.subnet, n))
+    }
+
+    /// A host `id` at `.n`.
+    pub(crate) fn host(&self, id: &str, n: u8) -> FakeNode {
+        let node = FakeNode::new(id, self.ip(n), TAG_OWNER).tagged(HOST_TAG);
+        self.net.upsert(node.clone());
+        node
+    }
+
+    /// The push relay `id` at `.n`.
+    pub(crate) fn relay(&self, id: &str, n: u8) -> FakeNode {
+        let node = FakeNode::new(id, self.ip(n), TAG_OWNER).tagged(PUSH_TAG);
+        self.net.upsert(node.clone());
+        node
+    }
+
+    /// A phone `id` at `.n`.
+    pub(crate) fn phone(&self, id: &str, n: u8) -> FakeNode {
+        let node = FakeNode::new(id, self.ip(n), CLIENT_USER);
+        self.net.upsert(node.clone());
+        node
+    }
+
+    /// Serves node `id`'s LocalAPI: the `[tailnet]` table that reaches it.
+    pub(crate) fn serve(&mut self, id: &str) -> String {
+        let endpoint = endpoint(&self.dir, &format!("lapi-{id}"));
+        self.servers.push(self.net.serve(id, &endpoint).unwrap());
+        tailnet_toml(&endpoint)
+    }
+}
+
+/// Appends `text` to `root`'s `cockpit.toml`.
+pub(crate) fn configure(root: &Path, text: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    let config = root.join("cockpit.toml");
+    let mut old = std::fs::read_to_string(&config).unwrap_or_default();
+    old.push_str(text);
+    std::fs::write(&config, old).unwrap();
+}
 
 impl Daemon {
-    /// Starts cockpitd on `root`; on loopback unless its `cockpit.toml`
-    /// says how to network.
+    /// Starts cockpitd on `root`. Unless its `cockpit.toml` has a
+    /// `[tailnet]`, it is host `host1` of a Tailnet it never reaches: its
+    /// local duties go on without it.
     pub(crate) fn start(root: &Path) -> Self {
-        let config = root.join("cockpit.toml");
-        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
-        if !text.contains("[network]") {
-            text.push_str(LOOPBACK);
-            std::fs::write(&config, text).unwrap();
+        let text = std::fs::read_to_string(root.join("cockpit.toml")).unwrap_or_default();
+        if !text.contains("[tailnet]") {
+            configure(root, &tailnet_toml(&endpoint(root, "no-tailscaled")));
+            if !root.join("host").exists() {
+                std::fs::write(root.join("host"), "host1\n").unwrap();
+            }
         }
         let mut child = Command::new(bin("cockpitd"))
             .arg("--root")

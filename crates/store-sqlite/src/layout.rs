@@ -70,10 +70,10 @@ impl StoreRoot {
         self.root.join("index.db")
     }
 
-    /// The host's authoritative trust store.
+    /// The host's authoritative push registrations.
     #[must_use]
-    pub fn trust_path(&self) -> PathBuf {
-        self.root.join("host_trust.db")
+    pub fn push_path(&self) -> PathBuf {
+        self.root.join("host_push.db")
     }
 
     #[must_use]

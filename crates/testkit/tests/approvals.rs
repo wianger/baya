@@ -1,6 +1,7 @@
 //! Approvals reach every device, and the first decision wins (design §6,
 //! P6 acceptance): cockpitd in this process, a real worker whose agent
-//! asks, two phones on in-memory connections, pushes into a fake relay.
+//! asks, two phones on in-memory links, pushes into a fake relay. A phone
+//! that leaves the Tailnet loses its push registration.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
@@ -12,51 +13,57 @@ use cockpitd::daemon::{self, Report, Settings};
 use core_ports::{Channel, Duplex as _, PushPriority, Transport as _};
 use core_schema::codec;
 use core_schema::control::{
-    Control, Notice, PendingApproval, PushMessage, PushRegistration, Reply, Request, Signature,
+    Control, KnownPeer, Notice, PeerRole, PendingApproval, PushMessage, PushRegistration, Reply,
+    Request,
 };
 use core_schema::event::Decision;
-use core_schema::ids::{CertId, DeviceId};
-use ed25519_dalek::{Signer as _, SigningKey};
+use core_schema::ids::DeviceId;
 use ipc_local::LocalIpc;
-use net_iroh::{Peer, PeerRole};
 use support::{Client, Logs, WAIT, fake, session, start_worker};
-use testkit::{MemDuplex, MemPushSink, MemTransport};
+use testkit::{MemLinkStream, MemPushSink, MemTransport};
 
 /// A phone connected to the host over Ch0.
 struct Phone {
     device: DeviceId,
-    key: SigningKey,
     push_secret: [u8; 32],
     kid: [u8; 8],
-    ch0: MemDuplex,
+    ch0: MemLinkStream,
+    /// Holds the link open.
+    _link: MemTransport,
     next: u32,
     /// Notices that arrived while waiting for something else.
     notices: Vec<Notice>,
 }
 
 impl Phone {
+    /// The phone as the Tailnet knows it.
+    fn known(n: u8) -> KnownPeer {
+        KnownPeer {
+            id: DeviceId::new(&format!("phone{n}")).unwrap(),
+            label: format!("phone {n}"),
+            addrs: vec![format!("100.64.0.{n}")],
+            role: PeerRole::Client,
+        }
+    }
+
+    /// Links to the host and takes its welcome.
     async fn connect(n: u8, host: DeviceId, peers: &daemon::Handle) -> Self {
-        let key = SigningKey::from_bytes(&[n; 32]);
-        let device = DeviceId(key.verifying_key().to_bytes());
-        let (mine, theirs) = MemTransport::pair(device, host);
-        peers.serve(
-            mine,
-            Peer {
-                device,
-                role: PeerRole::Client,
-                admin: CertId([1; 16]),
-                cert: CertId([n; 16]),
-                label: format!("phone {n}"),
-            },
-            false,
-        );
-        let ch0 = theirs.open(Channel::Control).await.unwrap();
+        let device = Self::known(n).id;
+        let (mine, theirs) = MemTransport::pair(host, device);
+        peers.serve(mine, Self::known(n));
+        let mut ch0 = theirs.take(Channel::Control).unwrap();
+        let first = tokio::time::timeout(WAIT, ch0.recv()).await.unwrap();
+        let first: Control = codec::decode(&first.unwrap().unwrap()).unwrap();
+        let Control::Notice(Notice::Welcome(welcome)) = first else {
+            panic!("the first frame is {first:?}");
+        };
+        assert_eq!(welcome.device_id, host);
         Self {
             device,
-            key,
             push_secret: [n.wrapping_add(100); 32],
             kid: [n; 8],
             ch0,
+            _link: theirs,
             next: 0,
             notices: Vec::new(),
         }
@@ -107,13 +114,10 @@ impl Phone {
     }
 
     async fn register(&mut self, token: &str) {
-        let push_key = push_seal::public_key(&self.push_secret);
-        let signed = PushRegistration::signed_bytes(&self.device, token, &push_key, &self.kid);
         let registration = PushRegistration {
             token: token.to_owned(),
-            push_key,
+            push_key: push_seal::public_key(&self.push_secret),
             kid: self.kid,
-            binding: Signature::from_bytes(self.key.sign(&signed).to_bytes()),
         };
         let id = self.send(Request::RegisterPush(registration)).await;
         assert_eq!(self.reply(id).await, Reply::Registered);
@@ -159,6 +163,7 @@ async fn start(root: &std::path::Path) -> (DeviceId, daemon::Handle, MemPushSink
         LocalIpc,
         sink.clone(),
         Settings {
+            host: DeviceId::from_static("host1"),
             root: root.to_owned(),
             scan_every: Duration::from_millis(200),
             worker: support::bin("acp-worker"),
@@ -173,6 +178,28 @@ async fn start(root: &std::path::Path) -> (DeviceId, daemon::Handle, MemPushSink
     (host, peers, sink, seen)
 }
 
+/// The tokens `host_push.db` keeps, once they are `expected`.
+async fn registered(root: &std::path::Path, expected: &[&str]) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let left: Vec<String> = store_sqlite::HostPush::open(&store_sqlite::StoreRoot::new(root))
+            .unwrap()
+            .registrations()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.token)
+            .collect();
+        if left == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "registrations: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The push service drops b's token: the registration goes with it.
 async fn token_invalidated(
     sink: &MemPushSink,
@@ -185,26 +212,7 @@ async fn token_invalidated(
     let (second, _) = client.asked().await;
     assert_ne!(second, request_id);
     pushes(sink, 5).await;
-    let trust =
-        || store_sqlite::HostTrust::open(&store_sqlite::StoreRoot::new(root), || unreachable!());
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let left: Vec<String> = trust()
-            .unwrap()
-            .registrations()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.token)
-            .collect();
-        if left == ["token-a"] {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "registrations: {left:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    registered(root, &["token-a"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -215,6 +223,13 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
     let _logs = Logs(root.to_owned());
     let cwd = tempfile::tempdir().unwrap();
     let (host, peers, sink, mut seen) = start(root).await;
+    let roster = |phones: &[u8]| {
+        peers.roster(
+            phones.iter().map(|n| Phone::known(*n)).collect(),
+            std::collections::BTreeMap::new(),
+        );
+    };
+    roster(&[1, 2]);
 
     let mut a = Phone::connect(1, host, &peers).await;
     let mut b = Phone::connect(2, host, &peers).await;
@@ -306,4 +321,8 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
     );
 
     token_invalidated(&sink, &mut client, root, request_id).await;
+
+    // a leaves the Tailnet: its registration goes too.
+    roster(&[]);
+    registered(root, &[]).await;
 }

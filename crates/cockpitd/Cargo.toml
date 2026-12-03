@@ -1,6 +1,6 @@
 [package]
 name = "cockpitd"
-description = "Host daemon: trust, routing, index, terminals, push, screen."
+description = "Host daemon: Tailnet peers, routing, index, terminals, push, screen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,9 @@ publish = false
 [dependencies]
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
-ed25519-dalek = { workspace = true }
 getrandom = { version = "0.4", features = ["std"] }
 ipc-local = { path = "../ipc-local" }
-net-iroh = { path = "../net-iroh" }
+net-tailscale = { path = "../net-tailscale" }
 push-client = { path = "../push-client" }
 push-seal = { path = "../push-seal" }
 serde = { workspace = true }

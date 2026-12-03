@@ -1,0 +1,2 @@
+# Product names written as words in docs, beside clippy's own list.
+doc-valid-idents = ["LocalAPI", "MagicDNS", "WireGuard", ".."]

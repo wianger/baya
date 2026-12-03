@@ -129,12 +129,12 @@ fn a_log_from_another_build_stops_reconcile() {
 }
 
 #[test]
-fn a_deleted_index_comes_back_with_the_lineage_and_leaves_trust_alone() {
+fn a_deleted_index_comes_back_with_the_lineage_and_leaves_push_alone() {
     use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
     use core_schema::ids::DeviceId;
     let dir = tempfile::tempdir().unwrap();
     let root = StoreRoot::new(dir.path());
-    let host = DeviceId([0x11; 32]);
+    let host = DeviceId::from_static("d17");
     let (parent, child) = (SessionId([0x1; 16]), SessionId([0x2; 16]));
     let at = |session| SessionRef { host, session };
     // A root and its child.
@@ -165,9 +165,17 @@ fn a_deleted_index_comes_back_with_the_lineage_and_leaves_trust_alone() {
         }),
         created_at: UnixMillis(2),
     };
-    let trust = store_sqlite::HostTrust::open(&root, || [9; 32]).unwrap();
-    drop(trust);
-    let trust_bytes = std::fs::read(root.trust_path()).unwrap();
+    let mut push = store_sqlite::HostPush::open(&root).unwrap();
+    push.register(&store_sqlite::PushRegistration {
+        device: DeviceId::from_static("nPhone1CNTRL"),
+        token: "t".to_owned(),
+        push_key: [1; 32],
+        kid: [2; 8],
+        updated_at: UnixMillis(3),
+    })
+    .unwrap();
+    drop(push);
+    let push_bytes = std::fs::read(root.push_path()).unwrap();
     block_on(async {
         drop(SqliteEventStore::create(&root, &root_origin).unwrap());
         drop(SqliteEventStore::create(&root, &child_origin).unwrap());
@@ -213,15 +221,16 @@ fn a_deleted_index_comes_back_with_the_lineage_and_leaves_trust_alone() {
         assert_eq!(index.claims().await.unwrap(), Vec::new());
     });
     assert_eq!(
-        std::fs::read(root.trust_path()).unwrap(),
-        trust_bytes,
-        "the rebuild touched host_trust.db"
+        std::fs::read(root.push_path()).unwrap(),
+        push_bytes,
+        "the rebuild touched host_push.db"
     );
     assert_eq!(
-        store_sqlite::HostTrust::open(&root, || unreachable!())
+        store_sqlite::HostPush::open(&root)
             .unwrap()
-            .secret_key()
-            .unwrap(),
-        [9; 32]
+            .registrations()
+            .unwrap()
+            .len(),
+        1
     );
 }

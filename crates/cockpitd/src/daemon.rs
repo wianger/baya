@@ -18,10 +18,9 @@ use std::time::Duration;
 
 mod front;
 mod hosts;
-mod ring;
 mod sessions;
 
-pub use ring::{Dialing, Gate};
+pub use hosts::{Dialing, Net};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,13 +30,13 @@ use core_ports::{
     WorkerIpc,
 };
 use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
-use core_schema::control::{PendingApproval, Reply, Request, SignedHostCard};
+use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
 use core_schema::event::Event;
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found};
-use store_sqlite::{Access, HostTrust, SqliteEventStore, SqliteIndexStore, StoreRoot};
+use store_sqlite::{Access, HostPush, SqliteEventStore, SqliteIndexStore, StoreRoot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -82,19 +81,15 @@ pub enum Report {
         holding: Vec<String>,
     },
     Warning(String),
-    /// The host is not enrolled: this ticket, shown to an Admin, enrolls
-    /// it.
-    Enroll(String),
-    /// The host's node is up, reachable here.
-    Online {
-        relays: Vec<String>,
-        direct: Vec<std::net::SocketAddr>,
-    },
+    /// The host is on the Tailnet, reachable at these addresses.
+    Online(Vec<std::net::SocketAddr>),
 }
 
 /// Where the daemon keeps its state and how often it looks.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// This host's ID on the network.
+    pub host: DeviceId,
     pub root: PathBuf,
     pub scan_every: Duration,
     /// The acp-worker program spawned sessions run in.
@@ -230,9 +225,11 @@ enum Msg {
         host: DeviceId,
         why: String,
     },
-    Online {
-        relays: Vec<String>,
-        direct: Vec<std::net::SocketAddr>,
+    /// The devices of the network in a Cockpit role, and how each is
+    /// reached.
+    Roster {
+        peers: Vec<KnownPeer>,
+        paths: BTreeMap<DeviceId, PathKind>,
     },
     Peer {
         id: u64,
@@ -254,8 +251,12 @@ enum Msg {
         session: SessionId,
         approvals: Vec<PendingApproval>,
     },
-    /// The host is on the network: trust now lives here.
-    Joined(Arc<dyn Gate>),
+    /// The host is on the network as `label`: other hosts are dialed
+    /// through `net`.
+    Joined {
+        label: String,
+        net: Arc<dyn Net>,
+    },
 }
 
 /// Hands the daemon its peers' connections; made by [`Daemon::peers`].
@@ -266,19 +267,19 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// The host joined its Trust Ring; `gate` decides trust from now on.
-    pub fn joined(&self, gate: Arc<dyn Gate>) {
-        let _ = self.msgs.send(Msg::Joined(gate));
+    /// The host is on the network, where it is called `label`; `net`
+    /// dials other hosts from now on.
+    pub fn joined(&self, label: String, net: Arc<dyn Net>) {
+        let _ = self.msgs.send(Msg::Joined { label, net });
     }
 
-    /// The host's node is up and reachable there.
-    pub fn online(&self, relays: Vec<String>, direct: Vec<std::net::SocketAddr>) {
-        let _ = self.msgs.send(Msg::Online { relays, direct });
+    /// The devices of the network in a Cockpit role, and the paths to them.
+    pub fn roster(&self, peers: Vec<KnownPeer>, paths: BTreeMap<DeviceId, PathKind>) {
+        let _ = self.msgs.send(Msg::Roster { peers, paths });
     }
 
-    /// Serves a verified peer's connection until it ends. `dialed`: this
-    /// host opened it, so it opens Ch0 too.
-    pub fn serve<T: Transport + 'static>(&self, transport: T, peer: net_iroh::Peer, dialed: bool) {
+    /// Serves a verified peer's link over its Ch0 until it ends.
+    pub fn serve<T: Transport + 'static>(&self, transport: T, peer: KnownPeer) {
         let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
         let (tx, outbox) = mpsc::unbounded_channel();
         let msgs = self.msgs.clone();
@@ -288,7 +289,7 @@ impl Handle {
         });
         tokio::spawn(async move {
             let frames = msgs.clone();
-            let ended = front::pump(transport, dialed, outbox, move |frame| {
+            let ended = front::pump(transport, outbox, move |frame| {
                 let _ = frames.send(Msg::Peer {
                     id,
                     event: front::PeerEvent::Frame(frame),
@@ -316,16 +317,17 @@ pub struct Daemon<I, P> {
     ipc: I,
     push_sink: P,
     host: DeviceId,
-    /// The host's key: it signs the host's card.
-    key: ed25519_dalek::SigningKey,
-    /// What its certificate calls this host, once enrolled.
+    /// What the network calls this host, once it is on it.
     label: Option<String>,
-    trust: HostTrust,
+    /// The clients' push registrations, `host_push.db`.
+    push: HostPush,
     peers: BTreeMap<u64, front::PeerConn>,
-    /// This host's card, once its node is up.
-    card: Option<SignedHostCard>,
-    /// The `PeerDirectory`: the newest verified card of every other host.
-    directory: BTreeMap<DeviceId, SignedHostCard>,
+    /// The devices of the network in a Cockpit role, this host left out.
+    roster: BTreeMap<DeviceId, KnownPeer>,
+    /// How the network reaches each of them.
+    paths: BTreeMap<DeviceId, PathKind>,
+    /// The repository aliases each connected host announced.
+    repos: BTreeMap<DeviceId, Vec<String>>,
     /// A connection with each host connected.
     hosts: BTreeMap<DeviceId, u64>,
     /// Calls to hosts waiting for their reply, by request ID.
@@ -335,7 +337,7 @@ pub struct Daemon<I, P> {
     queued: BTreeMap<DeviceId, Vec<(Request, oneshot::Sender<Reply>)>>,
     next_peer: Arc<AtomicU64>,
     /// Set once the host is on the network.
-    gate: Option<Arc<dyn Gate>>,
+    net: Option<Arc<dyn Net>>,
     /// Approvals waiting for a decision, by session and request.
     pending: BTreeMap<(SessionId, RequestId), PendingApproval>,
     /// Decided while a log read for pending approvals ran: the read must
@@ -390,17 +392,8 @@ pub async fn open<I, P>(
 ) -> Result<Daemon<I, P>, String> {
     let root = StoreRoot::new(settings.root.clone());
     let config = Config::load(root.path()).map_err(|e| e.to_string())?;
-    let trust = HostTrust::open(&root, random).map_err(|e| e.to_string())?;
-    let key =
-        ed25519_dalek::SigningKey::from_bytes(&trust.secret_key().map_err(|e| e.to_string())?);
-    let host = DeviceId(key.verifying_key().to_bytes());
-    let directory = trust
-        .cards()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .filter_map(|bytes| core_schema::codec::decode::<SignedHostCard>(bytes).ok())
-        .map(|signed| (signed.card.host, signed))
-        .collect();
+    let push = HostPush::open(&root).map_err(|e| e.to_string())?;
+    let host = settings.host;
     let index_fresh = !root.index_path().exists();
     let index = SqliteIndexStore::open(&root).map_err(|e| e.to_string())?;
     let index_fresh = index_fresh || index.was_recreated();
@@ -440,18 +433,18 @@ pub async fn open<I, P>(
         ipc,
         push_sink,
         host,
-        key,
         label: None,
-        trust,
+        push,
         peers: BTreeMap::new(),
-        card: None,
-        directory,
+        roster: BTreeMap::new(),
+        paths: BTreeMap::new(),
+        repos: BTreeMap::new(),
         hosts: BTreeMap::new(),
         calls: BTreeMap::new(),
         next_call: 0,
         queued: BTreeMap::new(),
         next_peer: Arc::new(AtomicU64::new(0)),
-        gate: None,
+        net: None,
         pending: BTreeMap::new(),
         settled: BTreeSet::new(),
         workers_dir: root.path().join("run").join("workers"),
@@ -850,11 +843,11 @@ where
             },
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
-            Msg::Online { relays, direct } => self.online(relays, &direct),
+            Msg::Roster { peers, paths } => self.roster_changed(peers, paths),
             Msg::Peer { id, event } => self.peer_event(id, event),
-            Msg::Joined(gate) => {
-                self.directory_revoked(&gate.trust());
-                self.gate = Some(gate);
+            Msg::Joined { label, net } => {
+                self.label = Some(label);
+                self.net = Some(net);
             }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Pushed {

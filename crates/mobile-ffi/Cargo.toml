@@ -13,16 +13,10 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
-futures = { workspace = true }
-getrandom = { version = "0.4", features = ["std"] }
-net-iroh = { path = "../net-iroh" }
+net-tailscale = { path = "../net-tailscale" }
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
 uniffi.workspace = true
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni-sys = "0.4"
-ndk-context = "0.1"
 
 [lints]
 workspace = true
