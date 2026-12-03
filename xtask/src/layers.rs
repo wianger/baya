@@ -29,7 +29,7 @@ impl Layer {
         Some(match package {
             "core-schema" | "core-reducer" => Self::L0,
             "core-ports" => Self::L1,
-            "store-sqlite" | "net-iroh" | "term-herdr" | "term-vt" | "push-client"
+            "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "push-client"
             | "push-seal" | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
             "acp-worker" | "cockpitd" | "cockpit-cli" | "push-relay" | "desktop-tui"
             | "mobile-ffi" => Self::L3,
@@ -62,9 +62,75 @@ const PURE_FORBIDDEN: &[&str] = &[
     "rusqlite",
     "libsqlite3-sys",
     "getrandom",
-    "iroh",
-    "quinn",
 ];
+/// Crate families that must not appear anywhere in the resolved graph, dev
+/// dependencies included (design revision 7: the network is the Tailnet,
+/// with plain TCP per channel). A family is the name itself and every
+/// `<name>-*` crate.
+const BANNED: &[&str] = &["iroh", "quinn", "noq", "yamux"];
+
+fn banned_family(name: &str) -> Option<&'static str> {
+    BANNED.iter().copied().find(|family| {
+        name == *family
+            || name
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.starts_with('-'))
+    })
+}
+
+/// Words an L0 or L1 source file must not contain: the pure model and the
+/// ports know nothing of the network that carries them (design revision 7).
+const NETWORK_WORDS: &[&str] = &["tailscale", "tailnet", "stablenode", "whois", "derp"];
+
+/// The first [`NETWORK_WORDS`] entry `text` contains, ignoring case.
+pub(crate) fn network_word(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    NETWORK_WORDS.iter().copied().find(|w| lower.contains(w))
+}
+
+/// Every L0 and L1 source file that mentions a [`NETWORK_WORDS`] entry.
+pub(crate) fn network_mentions(metadata: &Metadata) -> Result<Vec<Violation>, String> {
+    let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
+    let mut out = Vec::new();
+    for package in metadata.packages.iter().filter(|p| members.contains(&p.id)) {
+        if !matches!(Layer::of(&package.name), Some(Layer::L0 | Layer::L1)) {
+            continue;
+        }
+        let dir = package
+            .manifest_path
+            .parent()
+            .ok_or("a manifest without a directory")?;
+        let mut stack = vec![dir.as_std_path().to_path_buf()];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                let entries =
+                    std::fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                for entry in entries {
+                    stack.push(entry.map_err(|e| e.to_string())?.path());
+                }
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "toml") {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some(word) = network_word(&text) {
+                    out.push(Violation {
+                        package: package.name.to_string(),
+                        message: format!(
+                            "{} mentions `{word}`: L0 and L1 must not know the network",
+                            path.strip_prefix(dir.as_std_path())
+                                .unwrap_or(&path)
+                                .display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
@@ -87,6 +153,8 @@ pub(crate) struct Graph {
     /// Every crate reachable from each workspace crate through normal and
     /// build edges of the resolved graph.
     pub(crate) closure: BTreeMap<String, BTreeSet<String>>,
+    /// Every crate in the resolved graph, through edges of any kind.
+    pub(crate) resolved: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,6 +198,11 @@ impl Graph {
             .packages
             .iter()
             .map(|p| (&p.id, p.name.to_string()))
+            .collect();
+        graph.resolved = resolve
+            .nodes
+            .iter()
+            .map(|node| names[&node.id].clone())
             .collect();
         let edges: BTreeMap<_, Vec<_>> = resolve
             .nodes
@@ -211,6 +284,14 @@ impl Graph {
                         );
                     }
                 }
+            }
+        }
+        for name in &self.resolved {
+            if let Some(family) = banned_family(name) {
+                report(
+                    "workspace",
+                    format!("resolves `{name}`: the `{family}` family is banned everywhere"),
+                );
             }
         }
         out.sort();
@@ -295,7 +376,7 @@ mod tests {
             "core-reducer",
             "core-ports",
             "store-sqlite",
-            "net-iroh",
+            "net-tailscale",
             "term-vt",
             "acp-worker",
             "cockpitd",
@@ -345,7 +426,7 @@ mod tests {
             ("term-vt", "libghostty-vt", Kind::Normal),
             ("acp-worker", "agent-client-protocol", Kind::Normal),
             ("acp-worker", "store-sqlite", Kind::Normal),
-            ("cockpitd", "net-iroh", Kind::Normal),
+            ("cockpitd", "net-tailscale", Kind::Normal),
             ("cockpitd", "term-vt", Kind::Normal),
             ("testkit", "core-ports", Kind::Normal),
             ("testkit", "cockpitd", Kind::Dev),
@@ -360,7 +441,7 @@ mod tests {
             messages(&[
                 ("core-schema", "core-reducer", Kind::Normal),
                 ("core-ports", "store-sqlite", Kind::Normal),
-                ("store-sqlite", "net-iroh", Kind::Normal),
+                ("store-sqlite", "net-tailscale", Kind::Normal),
                 ("cockpitd", "acp-worker", Kind::Normal),
                 ("store-sqlite", "cockpitd", Kind::Dev),
             ]),
@@ -369,7 +450,7 @@ mod tests {
                 "core-ports: normal dependency on `store-sqlite`: L1 must not depend on L2",
                 "core-schema: normal dependency on `core-reducer`: L0 must not depend on L0",
                 "store-sqlite: dev dependency on `cockpitd`: L2 must not depend on L3",
-                "store-sqlite: normal dependency on `net-iroh`: L2 must not depend on L2",
+                "store-sqlite: normal dependency on `net-tailscale`: L2 must not depend on L2",
             ]
         );
     }
@@ -432,6 +513,41 @@ mod tests {
                 "testkit: dev dependency on `libghostty-vt`: only `term-vt` may depend on it",
             ]
         );
+    }
+
+    #[test]
+    fn banned_families_fail_wherever_they_resolve() {
+        let mut g = graph(&[]);
+        for name in [
+            "iroh-relay",
+            "noq-proto",
+            "quinn",
+            "yamux",
+            "irohx",
+            "noqueue",
+        ] {
+            g.resolved.insert(name.to_owned());
+        }
+        assert_eq!(
+            g.check()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "workspace: resolves `iroh-relay`: the `iroh` family is banned everywhere",
+                "workspace: resolves `noq-proto`: the `noq` family is banned everywhere",
+                "workspace: resolves `quinn`: the `quinn` family is banned everywhere",
+                "workspace: resolves `yamux`: the `yamux` family is banned everywhere",
+            ]
+        );
+    }
+
+    #[test]
+    fn network_words_are_found_in_any_case() {
+        assert_eq!(network_word("use tailscale::WhoIs;"), Some("tailscale"));
+        assert_eq!(network_word("// a StableNodeID"), Some("stablenode"));
+        assert_eq!(network_word("over DERP"), Some("derp"));
+        assert_eq!(network_word("pub struct DeviceId(String);"), None);
     }
 
     #[test]

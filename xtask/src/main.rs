@@ -103,7 +103,8 @@ fn check_layers() -> Result<(), String> {
         .exec()
         .map_err(|e| format!("cargo metadata failed: {e}"))?;
     let graph = layers::Graph::from_metadata(&metadata)?;
-    let violations = graph.check();
+    let mut violations = graph.check();
+    violations.extend(layers::network_mentions(&metadata)?);
     if violations.is_empty() {
         return Ok(());
     }

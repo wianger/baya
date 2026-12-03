@@ -38,10 +38,11 @@
 - 定位：Cockpit 是多主机算力驾驶舱与移动端调度壳（类似移动端的 herdr）。执行安全**完全交由 Agent Harness**（Claude Code、Codex、pi、dsh 等）自己负责：它们的权限模式与审批流决定 Agent 能做什么。Cockpit 不对 Agent 做 OS 级隔离，不设资源上限。
 - Cockpit 读写文件、检出仓库、运行进程，都以当前 OS 用户的权限、按标准方式进行，不对路径、仓库或其钩子与过滤器设防。
 - 网络信任完全交给个人 Tailnet：能以允许的身份出现在本 Tailnet 里的设备就是可信设备，移出 Tailnet 即失去访问（§4）。
-- 留下的机制各有各的用途：
-  - `setsid` / Windows Job Object（`KILL_ON_JOB_CLOSE`）：进程树的生命周期清理。
-  - `SO_PEERCRED` / SDDL、Tailscale `WhoIs` 角色校验与移出即踢线、E2EE 推送：保护 Cockpit 自身的控制面与网络链路。
-  - `SpawnBudget` 与会话配额：防 Agent 互相派生成死循环的工程保险丝。
+- 威胁模型：执行安全交由 Agent Harness；网络身份交由 Tailnet。留下的机制各有唯一用途：
+  - `setsid` / Windows Job Object（`KILL_ON_JOB_CLOSE`）：仅用于进程树的生命周期清理。
+  - `SO_PEERCRED` / SDDL：仅保护本机控制面（WorkerIpc）。
+  - Tailscale `WhoIs` 角色校验与移出即踢线、E2EE 推送：保护 Cockpit 自身的网络控制面与推送链路。
+  - `SpawnBudget` 与会话配额：仅作防递归死循环的工程保险丝。
   - 工作区模式（Worktree / Snapshot）：多会话并发写的隔离与时间点一致性。
 
 ### P2 分层与依赖门禁（P0 起 CI 强制）
@@ -53,9 +54,9 @@
 | L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `push-client`, `push-seal`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
 | L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
-- `core-ports` traits：`Transport`（按 `Channel` 开流与收流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
+- `core-ports` traits：`Transport`（一个对端的连接组：固定的 `Control` / `Live` / `Terminal` / `Bulk` 四条帧流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`、整组关闭）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
 - 每个 trait 有内存实现（`testkit`，仅 dev-dependency）；`tests/e2e` 用内存 Transport/Store + 假 TerminalRuntime + 假 ACP Agent（v1 与 v2 两种）跑满“手机 ↔ cockpitd ↔ acp-worker”全链路。
-- `xtask check-layers` 读 `cargo metadata`，按上表校验 workspace 依赖边与受限外部 crate 出现位置，并禁止 `iroh*`、`quinn*`、`noq*`、`yamux` 出现在解析出的依赖图中的任何位置（含 dev 依赖）；`cargo deny` 管许可证与重复依赖。
+- `xtask check-layers` 读 `cargo metadata`，按上表校验 workspace 依赖边与受限外部 crate 出现位置，并禁止 `iroh*`、`quinn*`、`noq*`、`yamux` 出现在解析出的依赖图中的任何位置（含 dev 依赖），L0 / L1 的源码不得出现 Tailscale 的类型或概念；`cargo deny` 管许可证与重复依赖。
 - Android Gradle 模块：`:ffi`（UniFFI 生成）→ `:core`（StateFlow 包装）→ `:feature-inbox` `:feature-session` `:feature-terminal` `:feature-screen` `:feature-hosts` → `:app`；Moonlight Java/JNI 隔离在 `:moonlight-bridge`（仅 `:feature-screen` 可依赖）。Konsist 断言 `:feature-*` 不 import `android.database.*`、`java.net.*`、`okhttp3.*`、`com.limelight.*`。
 
 ## 对原蓝图的事实校正（2026-12）
@@ -82,7 +83,7 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 `edition = "2024"`，锁定 `rust-version`，`clippy::pedantic`，`unsafe_code = "deny"`（仅 term-vt、mobile-ffi 渲染与平台 FFI 局部 allow + SAFETY 注释）。
 
 ## 1. core-schema（L0）
-- ID：`DeviceId` = 设备的 Tailscale `StableNodeID`（`core-schema` 强类型：1–64 字节 ASCII 字母数字，构造与解码时校验，非法即拒绝）；`SessionId` UUIDv7（调用方生成）；`TurnId` 每会话单调 u32；`FenceEpoch` u32；`BlobHash = BLAKE3(未压缩明文)`（与 zstd 等级无关）。
+- ID：`DeviceId` 是不透明的规范标识：1–64 字节，只含 ASCII 字母、数字、`-`、`_`、`.`，构造与解码时校验，非法即拒绝。L0 不知道它从哪里来；把 Tailscale `StableNodeID` 映射成 `DeviceId` 只发生在 net-tailscale 内部；`SessionId` UUIDv7（调用方生成）；`TurnId` 每会话单调 u32；`FenceEpoch` u32；`BlobHash = BLAKE3(未压缩明文)`（与 zstd 等级无关）。
 - 每个持久事件带 `created_seq`（不可变，决定展示顺序）与 `updated_seq`（单调递增，增量同步游标）。
 - 事件族（全部可按偏序归约）：`MessageUpsert{id, role, blocks: Vec<Block{id, kind: Thinking|Text|Code|Image, content}>}`、`ToolCallUpsert`、`PlanUpsert`、`StateUpdate{field, value, updated_seq}`（每字段 LWW）、`TurnStarted{turn}`/`TurnEnded{turn, stop}`、`PromptQueued{turn_target}`、`ApprovalRequested{request_id, fence_epoch, context}`、`ApprovalResolved{request_id, fence_epoch, by_device, decision}`、`SubagentUpdate`、`BlobRef{hash, size, mime, preview}`。
 - 瞬态：`LiveSnapshot{message_id, blocks 当前内存态, as_of_seq}`、`LiveDelta{message_id, block_id, byte_offset, text}`——只走 Ch1-Live，从不持久化。
@@ -113,33 +114,34 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 
 ## 4. 网络（net-tailscale）
 - **前提**：全部设备在同一个个人 Tailnet 内。Tailscale 负责设备身份、WireGuard 加密、NAT 穿透与 DERP 中继；net-tailscale 只在其上跑普通 TCP，零 `quinn`、零 `yamux`、零自研 P2P。
-- **端口**：主机固定监听 `COCKPIT_PORT`，push-relay 固定监听 `PUSH_PORT`（常量，在 `core-schema`）。监听**只绑定本机的 Tailscale 地址**（LocalAPI `Status.Self.TailscaleIPs`，IPv4 与 IPv6 各一），绝不绑定 `0.0.0.0` / `::`。Tailscale 未运行时等它进入 `Running` 再绑定。
-- **每条连接的握手**：TCP 建立后立即 `TCP_NODELAY`，双方交换冻结 Hello（P1）；失配回 Reject 后关闭。随后拨号方发首帧 postcard `ChannelOpen{link, channel}`，此后统一为 `[len u32 BE][payload]` 帧，`len ≤ 8 MiB`。
-  - `link` 是拨号方为一条逻辑连接随机生成的 128 位标识：一个 `Transport` = 同一对端同一 `link` 的一组 TCP 连接。`Control` 必须最先打开，它的结束就是整个 `Transport` 的结束；其他通道引用未知 `link` 即被拒。
-  - 只有拨号方开通道（手机不监听）。接受方对一条接受来的 `Transport` 调 `open` 得到 `Refused`。
-  - 流尾：`finish` = TCP 半关闭（FIN），对端 `recv` 得到 `None`。带原因的关闭：长度字 `0xFFFF_FFFF` 后跟 1 字节 `CloseReason`，随后关闭连接。长度字 `0xFFFF_FFFE` / `0xFFFF_FFFD` 是心跳 ping / pong。三个保留字永远不是合法长度（上限 8 MiB），由传输层吞掉，应用看不到。
-- **通道**（每条一条独立 TCP 连接，互不队头阻塞）：
+- **端口**：主机固定监听 `COCKPIT_PORT`，push-relay 固定监听 `PUSH_PORT`（常量）。监听**只绑定本机的 Tailscale 地址**（LocalAPI `Status.Self.TailscaleIPs`），绝不绑定 `0.0.0.0` / `::`。Tailscale 未运行时等它进入 `Running` 再绑定。
+- **每条 TCP 的握手**：建立后双方交换冻结 Hello（P1），失配回 Reject 后关闭。之后统一为 `[len u32 BE][payload]` 帧，`len ≤ 8 MiB`。
+- **连接组：4 条常驻 TCP + `ConnEpoch` 原子归组**（零按需短连接）。每个已连对端在上层表现为一个逻辑连接组，固定由 4 条独立 TCP 长连接组成：
 
-  | 通道 | 形态 | 内容 |
+  | 通道 | `TCP_NODELAY` | 内容 |
   |---|---|---|
-  | Ch0 Control | 长连接 | 控制、审批请求与决议、主机清单与路径状态、屏幕启停与配对 |
-  | Ch1-Live | 长连接 | 已订阅会话的持久事件尾部 + LiveSnapshot/LiveDelta |
-  | Ch2 Terminal | 每终端一条长连接 | TermSnapshot/TermDiff、按键与 resize |
-  | Ch1-Sync | 按需短连接 | 冷历史分页（`updated_seq > ?`） |
-  | Blob | 按需短连接 | blob 懒拉、附件上传 |
+  | Ch0 Control | 是 | 控制、审批请求与决议、发现同步、心跳、屏幕启停与配对 |
+  | Ch1 Live | 是 | 已订阅会话的持久事件尾部 + LiveSnapshot/LiveDelta |
+  | Ch2 Terminal | 是 | 全部终端多路复用，每条消息带 `term_id`；配合主机 60 Hz 脏行合并与丢帧背压 |
+  | Bulk | 否 | 冷历史 `Sync` 分页与 Blob 拉取 / 上传，按请求顺序分块复用；DERP 下也无需再建连 |
 
-  大 Blob 传输与 Ch0 走不同的 TCP 连接，控制帧的延迟不受其影响。
-- **Ch0 心跳**：空闲时每 15 s 发 ping，5 s 内收不到 pong 即判定半开死连接，以 `Lost` 结束整个 `Transport`。移动网络切换、DERP 切换后留下的死连接由此在 20 s 内发现。最近一次心跳往返就是 `PathInfo.rtt`。
-- **鉴权（LocalAPI `WhoIs`）**：接受每条连接时，主机（与 push-relay）以对端 `ip:port` 调 Tailscale LocalAPI `WhoIs`：
+  - 归组：拨号方先连 Ch0，通过 Hello 后发 postcard `ChannelBind::Primary`。接受方经 `WhoIs` 鉴权，分配本机唯一的 `ConnEpoch`，回 `PrimaryReady{conn_epoch}`。拨号方随即打开另外 3 条 TCP，各自通过 Hello 后发 `ChannelBind::Secondary{conn_epoch, channel}`。接受方核对每条都来自同一对端，5 s 内 4 条全部到齐才向上层报告连接，否则全部关闭。
+  - 原子销毁：4 条中任一条断开、出错，或 Ch0 心跳超时，立即关闭该 `ConnEpoch` 下的全部 4 条连接，上层只看到一次结束。不会留下僵尸流，也不会在重连时串到别的连接组。
+  - 只有拨号方开连接（手机只拨号、不监听）。
+  - 流尾：`finish` = TCP 半关闭（FIN），对端 `recv` 得到 `None`。带原因的关闭：长度字 `0xFFFF_FFFF` 后跟 1 字节 `CloseReason`。长度字 `0xFFFF_FFFE` / `0xFFFF_FFFD` 为心跳 ping / pong。保留字都大于 8 MiB，永远不是合法长度，由传输层吞掉，应用看不到。
+  - Ch0 心跳：空闲时每 15 s 发 ping，5 s 内收不到 pong 即判定半开死连接，以 `Lost` 原子关闭整组。移动网络切换、DERP 切换后留下的死连接由此在 20 s 内发现。最近一次心跳往返就是 `PathInfo.rtt`。
+  - 大流量只走 Bulk：连续传输大 Blob 时，Ch0 与 Ch2 的帧延迟不受拖累。
+- **push 链路**：`push-client` ↔ `push-relay` 只需一条带帧 TCP 长连接（Hello 携带 `PUSH_SCHEMA_HASH`，接受方 `WhoIs` 校验），不建连接组。
+- **鉴权（LocalAPI `WhoIs`）**：接受每条 TCP 时，主机与 push-relay 以对端 `ip:port` 调 Tailscale LocalAPI `WhoIs`：
   - 必须是本 Tailnet 的节点；**外部共享进来的节点（`ShareeNode`）一律拒绝**，密钥已过期的节点同样拒绝。
-  - 角色按 Tailscale 身份判定（配置 `[tailnet]`）：带主机 Tag 的节点为 `Host`，带推送 Tag 的为 `Relay`，不带 Tag、属于配置的 Tailnet 用户 ID 的节点为 `Client`；其余拒绝（`Unauthorized`）。每个监听方只接受自己允许的角色：cockpitd 接受 `Client` 与 `Host`，push-relay 只接受 `Host`。
-  - 主机拨出（Host ↔ Host、主机 → push-relay）时同样对目标地址 `WhoIs`，目标角色不符即断开。手机拿不到 LocalAPI，只拨号，信任 Tailnet 的路由。
-  - `DeviceId` 就是 `WhoIs` 给出的 `StableNodeID`。
-- **移出即踢线（`WatchIPNBus`）**：主机订阅 LocalAPI 的 IPN 总线，网络图每次变化都重新取 `Status` 与在线对端比对。对端节点被移出 Tailnet、变成共享节点、Tag 或用户授权失效时，1 s 内以 `Removed` 关闭它的全部连接，并删除它在 `host_push.db` 里的推送注册。
-- **路径与主机清单（LocalAPI `Status`）**：对端的 `CurAddr` 非空为 `Direct`，否则为 `Relay(derp_region)`。`Status` 中带主机 Tag 的其他节点构成同 Tailnet 的 Cockpit 主机清单（`StableNodeID`、主机名、Tailscale 地址），主机经 Ch0 把它和每个对端的路径状态下发给手机：手机不需要 LocalAPI 也能发现全部主机。
-- **LocalAPI 适配**：Linux 经 `/var/run/tailscale/tailscaled.sock`，Windows 经 tailscaled 的本机命名管道，HTTP/1.1。全部调用封装在一个 trait 之后，单测与 e2e 注入内存假实现。
-- **Host ↔ Host**：同 Tailnet 内带主机 Tag 的 Cockpit 主机之间按需直接拨号（`COCKPIT_PORT`），同样的 Hello、`WhoIs` 与踢线，不新增层间依赖边。
-  - 每条 Ch0 建立时，主机先发自己的 `HostInfo{host_id, label, repos}`（`repos` 只列 `[repos]` 别名，不暴露本地路径），再发主机清单。主机之间只承载会话协作（§6），会话的流式内容不经别的主机转发。
+  - 角色按 Tailscale 身份判定（配置 `[tailnet]`）：带主机 Tag 的节点为 `Host`，带推送 Tag 的为 `Relay`，不带 Tag 且属于配置的 Tailnet 用户 ID 的节点为 `Client`；其余拒绝（`Unauthorized`）。cockpitd 接受 `Client` 与 `Host`，push-relay 只接受 `Host`。
+  - 主机拨出（Host ↔ Host、主机 → push-relay）时同样对目标地址 `WhoIs`，角色不符即断开。手机拿不到 LocalAPI，只拨号，信任 Tailnet 的路由。
+- **移出即踢线（`WatchIPNBus`）**：主机订阅 LocalAPI 的 IPN 总线，网络图每次变化都重新取 `Status` 与在线对端比对。对端被移出 Tailnet、变成共享节点、Tag 或用户授权失效时，1 s 内以 `Removed` 原子关闭它的全部连接组，并删除它在 `host_push.db` 里的推送注册。
+- **路径（LocalAPI `Status`）**：对端的 `CurAddr` 非空为 `Direct`，否则为 `Relay(derp_region)`，供 UI 与 Ch3 画质策略使用。
+- **Ch0 首条业务消息 `PeerWelcome`**：Android 拿不到 LocalAPI，所以主机在 Ch0 建立后先发 `PeerWelcome{device_id, hosts}`，告诉对端主机自己的 `DeviceId`，以及经 `Status` 查得的同 Tailnet 内其他 Cockpit 主机（地址 + 标签 + 角色，按主机 Tag 筛选）。Android 把主机清单持久化到 `hosts.db`，冷启动时并行直连全部已知主机，种子主机关机也不会失联。主机清单变化时重发。
+- **LocalAPI 适配**：Linux 经 `/var/run/tailscale/tailscaled.sock`；Windows 经命名管道 `\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled`（以 Identification 级打开，`unsafe` 局限在模块内，模块级 `#![expect(unsafe_code, reason)]`，逐块 `SAFETY` 说明）。请求为 HTTP/1.0。全部调用封装在 net-tailscale 内部的 trait 之后，单测与 e2e 注入内存假实现。
+- **Host ↔ Host**：同 Tailnet 内带主机 Tag 的 Cockpit 主机之间按需直接拨号（`COCKPIT_PORT`），同样的连接组、Hello、`WhoIs` 与踢线，不新增层间依赖边。
+  - 每条 Ch0 上，主机在 `PeerWelcome` 之后广播自己的仓库别名清单 `Repos{aliases}`（只列 `[repos]` 别名，不暴露本地路径）。主机之间只承载会话协作（§6），会话的流式内容不经别的主机转发。
 - **本地 IPC**（ipc-local）：Linux Unix socket，目录 `0700`，`SO_PEERCRED` 校验 UID；Windows Named Pipe 显式 SDDL `D:P(A;;GA;;;OW)`，`PIPE_REJECT_REMOTE_CLIENTS`，并校验客户端 SID。
 
 ## 5. 终端（路线 A：主机唯一 VT 权威）
@@ -215,9 +217,12 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 - **不迁入**：Office→PDF、ADB 桥、音视频/归档/SVG/CSV/Notebook 查看器、剪贴板同步、Web 预览端口代理、额度探测、标题生成、完整 git 页面（branch/stash/log/PR）、分享入口与桌面快捷方式。
 
 ## 8. Ch3 远程桌面（screen-sunshine，`ScreenBackend`）
-- 数据面完全交给 Tailscale：Sunshine / Apollo **只绑定主机的 Tailscale 接口**（按配置也可放行本机），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Cockpit 不转发、不解析任何串流字节。
+- 数据面完全交给 Tailscale：Sunshine / Apollo **只绑定主机的 Tailscale 接口**（或只允许本机 Tailnet 访问），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Cockpit 不转发、不解析任何串流字节。
 - 控制走 Ch0：`ScreenStart{w,h,fps}` → Apollo/Sunshine REST 建虚拟屏，并完成一次性 PIN 配对（移植 `host/src/screen/sunshine.ts`）；`ScreenStop` 或 Ch0 断开即销毁虚拟屏。
-- 画质预设由主机按 LocalAPI 报告的对端路径自动选择：`Direct` 下发高画质预设，`Relay(DERP)` 下发低码率、文字清晰的预设。路径在串流中途改变时，下次 `ScreenStart` 生效。
+- **DERP 反压底线**：
+  - `Direct`（直连 UDP）：全画质，零干预。
+  - 主机经 LocalAPI 发现对端走 DERP 时（该对端的全部 WireGuard 流量共用一条到 DERP 的 TCP），自动向 Apollo/Sunshine 下发无 FEC（`fec_percentage = 0`）+ 低帧率低码率、文字清晰的预设。
+  - 串流期间持续观测 Ch0 心跳 RTT：RTT 异常飙升时主动通知客户端降档，或弹出告警。绝不让视频流拖死控制与审批。
 
 ## 9. mobile-ffi + Android
 - **mobile-ffi**（UniFFI proc-macro，cargo-ndk 构建 arm64-v8a + x86_64）：
@@ -248,9 +253,9 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 | P3 | ipc-local + 网络层与 Android 真机 spike（UniFFI callback、切网）。网络层原为 net-iroh，修订版 7 起由 P6 的 net-tailscale 取代 | 本机 IPC 只放行同一 OS 用户；版本失配显示升级提示 |
 | P4 | term-herdr、term-vt | 快照/diff 黄金向量；积压丢帧后画面与权威屏幕逐格一致 |
 | P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、进程脱离、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
-| P6 | **net-tailscale**（冻结 Hello、每通道独立 TCP、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径与主机清单、Ch0 心跳）+ cockpitd（`host_push.db`、index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ push-client + push-relay（`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale：本机回环真实 TCP + 假 LocalAPI，`WhoIs` 拒绝 `ShareeNode` 与未授权 Tag，`VersionMismatch` 返回可读版本，节点移出 1 s 内踢线，Ch0 心跳发现死连接，大 Blob 传输期间 Ch0 控制帧延迟不飙升。双客户端并发审批仅一生效、另一端收到 NORMAL Cancel；`TokenInvalidated` 清理 `host_push.db`；`index.db` 删库重建后推送注册完好，reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
+| P6 | **net-tailscale**（冻结 Hello、4 通道 `ConnEpoch` 连接组、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径、`PeerWelcome` 主机清单、Ch0 心跳）+ cockpitd（`host_push.db`、index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ push-client + push-relay（`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale（本机回环真实 TCP + 假 LocalAPI，另附真实 Windows / Linux LocalAPI 冒烟）：`WhoIs` 拒绝 `ShareeNode` 与未授权用户 / Tag；`VersionMismatch` 返回可读版本；4 通道归组正常，任一子流断开或 Ch0 心跳超时时其余连接被原子关闭；节点移出 1 s 内踢断全部连接并清理推送注册；Bulk 连续传输大 Blob 期间 Ch0 与 Ch2 帧延迟不受拖累。双客户端并发审批仅一生效、另一端收到 NORMAL Cancel；`TokenInvalidated` 清理 `host_push.db`；`index.db` 删库重建后推送注册完好，reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
-| P8 | Ch3（Sunshine 仅绑定 Tailscale 接口、Ch0 虚拟屏启停与 PIN 配对、按 Direct / DERP 自动选预设） | Direct 下 60 fps 无黑屏；DERP 下自动切到低码率预设且文字可读；Ch0 断开后虚拟屏被销毁 |
+| P8 | Ch3（Sunshine 仅绑定 Tailscale 接口、Ch0 虚拟屏启停与 PIN 配对、DERP 反压底线） | Direct 下 60 fps 无黑屏；DERP 下自动切到无 FEC 低码率预设且文字可读，串流期间 Ch0 审批不受拖累；Ch0 断开后虚拟屏被销毁 |
 | P9 | desktop-tui | cockpitd 重启期间持续刷新 |
 | P10 | 切换：删除旧目录，重写 README/PROTOCOL.md、release workflow（acp-worker/cockpitd/cockpit × Win/Linux、push-relay Linux、签名 APK） | 全新机器从加入 Tailnet 到锁屏审批成功 |
 
@@ -553,7 +558,7 @@ P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autoc
 ### 2026-12-03 · 修订版 5、6（用户）
 
 用户在 P6 开始前给出的设计修订（修订版 6 取代当天早些时候的修订版 5），已写入正文：
-- “安全边界”：完全信任 Agent Harness，不做 sandbox（见下方“边界收口”）。
+- “安全边界”：完全信任 Agent Harness（见下方“边界收口”）。
 - §P1：派生库删库重建，`host_trust.db`。
 - §3：`SessionOrigin` 的 `parent: SessionRef`、`workspace`、`budget`；`index.db` 只放派生缓存；`host_trust.db`（含 `PeerDirectory`）。
 - §4：Host ↔ Host 与 `PeerDirectory`；直连超时回落 Relay；Admin 吊销级联是有意识的边界。
@@ -582,8 +587,8 @@ P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autoc
 
 ### 2026-12-03 · 边界收口（用户）
 
-Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Agent Harness 自身的安全防护，不承担任何 Agent 沙箱职责。正文新增“安全边界”一节，删去全文中的沙箱、防路径逃逸、防恶意仓库表述。代码随之收口：
-- acp-worker 的 v1 `fs` 回调去掉 realpath 校验与“必须在 worktree 内、拒绝符号链接逃逸”的限制及其拒绝测试；绝对路径原样使用，相对路径按会话 cwd 解析。
+Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Agent Harness 自身的安全防护，执行安全由它负责。正文新增“安全边界”一节，删去全文中限制 Agent 的表述。代码随之收口：
+- acp-worker 的 v1 `fs` 回调去掉 realpath 校验与“必须在 worktree 内、拒绝符号链接”的限制及其拒绝测试；绝对路径原样使用，相对路径按会话 cwd 解析。
 - worktree 检出还原为标准 `git worktree add -b`（`.jj` 下为标准 `jj workspace add`）：不再清空 `core.hooksPath`、不覆盖 filter driver、不设 `GIT_LFS_SKIP_SMUDGE`、不分步 `--no-checkout`，依赖 LFS 或正常钩子与过滤器的仓库不再被误伤。测试改为验证标准检出：新分支、基准提交、主检出不受影响。
 - `Snapshot`：目的限定为时间点一致性与工作区并发隔离；保留无侵入捕获（临时 `GIT_INDEX_FILE` + `write-tree` + `commit-tree -p HEAD`，不碰父工作树、索引与 refs，禁用 `git stash`），检出改为标准 `git worktree add --detach`。Cockpit 不再拦它的 `fs.writeTextFile`，只在 Agent 支持时透传只读或审查模式；不得合并或提交回分支，以及自动清理的规则保留。
 - 留下的 `setsid` / Job Object 只做进程树生命周期清理；`SO_PEERCRED` / SDDL、Trust Ring 与 E2EE 推送只保护 Cockpit 自身控制面与链路；`SpawnBudget` 只是防死循环的工程保险丝。
@@ -692,11 +697,14 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 
 ### 2026-12-04 · 修订版 7：架构切换到 Tailnet（用户）
 
-用户拍板两项前提：完全信任个人 Tailnet（Android 端与 FlClash 共存已解决），完全信任 Agent Harness。据此删除 iroh 与 P2P 中继、整套自研 PKI（Root / Admin / Device 证书、CRL、Root 备份、入网 enroll、`HostCard` 与 `PeerDirectory` gossip、`HardwareSigner` 与 Keystore 签发流）、QUIC datagram 与 Ch3 回环桥，以及全部“沙箱”表述。正文 §P1、信任边界、§1、§3、§4、§6 推送、§7、§8、§9 与阶段表已按新架构重写。
+用户拍板两项前提：完全信任个人 Tailnet（Android 端与 FlClash 共存已解决），完全信任 Agent Harness。据此删除 iroh 与 P2P 中继、整套自研 PKI（Root / Admin / Device 证书、CRL、Root 备份、入网 enroll、`HostCard` 与 `PeerDirectory` gossip、`HardwareSigner` 与 Keystore 签发流）、QUIC datagram 与 Ch3 回环桥，以及全部限制 Agent 的表述。正文 §P1、信任边界、§1、§3、§4、§6 推送、§7、§8、§9 与阶段表已按新架构重写。
 
 - 未完成的 S5（iroh 直连超时回落 Relay）随 iroh 一并作废。结论留作记录：iroh 1.6 的新连接 Initial 发往全部已知路径，应答方把连接钉在第一个到达的路径上；单向 UDP 下，即使在同一 endpoint 上改为只走 Relay 重拨，同样挂起。最终方案（给 iroh 打补丁，加只走 Relay 的握手选项）未提交。
+- 用户第二轮细化（同日）：连接改为 4 条常驻 TCP + `ConnEpoch` 原子归组（取代按需短连接）；`DeviceId` 在 L0 为不透明值，`StableNodeID` 的映射只在 net-tailscale；Ch0 首条业务消息 `PeerWelcome`；§8 增加 DERP 反压底线；威胁模型逐条写明。正文已按此再次修订。
+- **Day 0 环境实测**（写 net-tailscale 之前）：
+  - WSL2 起初**没有**独立的 `tailscaled`：WSL 里看到的 `eth5`（100.83.50.36）是镜像网络模式下 Windows 节点 `wiang-1` 的 Tailscale 网卡，两边共用一个身份（`StableID` `n1kUr58S1Y11CNTRL`），WSL 内也没有 LocalAPI socket。已向用户报告，用户决定在 WSL 内安装独立的 `tailscaled`，使 WSL 与 Windows 成为两台独立主机。三端互通与 WSL 侧 `WhoIs` 实测待安装后补记。
+  - Windows LocalAPI：命名管道 `\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled`，HTTP/1.0。以普通用户、`Identification` 或 `Impersonation` 级打开，`Status`、`WhoIs`（`addr=ip:port`）、`watch-ipn-bus` 均返回 200，**不需要** `Tailscale-Cap` 请求头；`Anonymous` 级返回 401（“Cannot open an anonymous level security token”）。取更窄的 `Identification`。tailscaled 1.104.5，`Tailscale-Cap: 148`。
 - 正文未定、取更严格或更简单一侧的地方：
-  - `ChannelOpen{link, channel}`：首帧在 `Channel` 之外带拨号方生成的 128 位 `link`。同一对端的多个逻辑连接（例如重连时旧 Ch0 尚未被心跳判死）不会串到一起；`Control` 结束即整个 `Transport` 结束。
   - 端口固定为常量 `COCKPIT_PORT` / `PUSH_PORT`，不可配置：主机之间按 Tailnet 主机清单互拨，无需交换端口。
   - 角色只看 Tailscale 身份：主机与 push-relay 必须带配置的 Tag，客户端是配置的用户 ID 名下不带 Tag 的节点。主机清单也按主机 Tag 从 `Status` 取。
   - 手机拿不到 LocalAPI：它的 `Transport::path()` 只知道 `rtt`（来自心跳），路径种类由主机经 Ch0 下发。
