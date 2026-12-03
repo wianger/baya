@@ -22,6 +22,9 @@ fn hooks_and_filters_never_run() {
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    // Line endings are the user's choice (Windows runners convert them);
+    // this test is about hooks and filters only.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
     std::fs::write(repo.join(".gitattributes"), "*.bin filter=evil\n").unwrap();
     std::fs::create_dir(repo.join("sub")).unwrap();
