@@ -5,6 +5,7 @@
 //! is produced by the caller and passed in.
 
 pub mod codec;
+pub mod collab;
 pub mod event;
 pub mod frozen;
 pub mod hex;

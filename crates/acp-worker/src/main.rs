@@ -4,12 +4,10 @@
 //! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree>
 //!                [--v1-steering queue|merge] -- <agent program> [args…]
 //! acp-worker mcp <endpoint>
-//! acp-worker worktree --repo <repo> --path <path> --branch <name> [--base <rev>]
 //! ```
 //!
 //! `run` serves the session until a client shuts it down. `mcp` is the
-//! Coordination MCP server `run` gives the agent. `worktree` makes a
-//! session's worktree.
+//! Coordination MCP server `run` gives the agent.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,7 +17,6 @@ use acp_worker::core::SteerPolicy;
 use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio};
 use acp_worker::runtime::{self, Ports, Stopped};
 use acp_worker::system::{OsRng, SystemClock};
-use acp_worker::worktree;
 use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
@@ -31,8 +28,7 @@ use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot
 const USAGE: &str = "usage:
   acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree> \
 [--v1-steering queue|merge] -- <agent program> [args...]
-  acp-worker mcp <endpoint>
-  acp-worker worktree --repo <repo> --path <path> --branch <name> [--base <rev>]";
+  acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
 fn fail(message: impl std::fmt::Display) -> ExitCode {
@@ -93,7 +89,6 @@ fn main() -> ExitCode {
     let outcome = match command.as_str() {
         "run" => run(args),
         "mcp" => mcp(args),
-        "worktree" => make_worktree(args),
         _ => Err(USAGE.to_owned()),
     };
     match outcome {
@@ -226,18 +221,4 @@ fn mcp(args: &[String]) -> Result<(), String> {
     runtime()?
         .block_on(acp_worker::mcp::run(endpoint))
         .map_err(|e| e.to_string())
-}
-
-fn make_worktree(args: &[String]) -> Result<(), String> {
-    let args = Args::parse(args, &["repo", "path", "branch", "base"])?;
-    if !args.rest.is_empty() {
-        return Err(USAGE.to_owned());
-    }
-    let spec = worktree::Spec {
-        repo: PathBuf::from(args.need("repo")?),
-        path: PathBuf::from(args.need("path")?),
-        branch: args.need("branch")?.to_owned(),
-        base: args.get("base").map(str::to_owned),
-    };
-    worktree::create(&spec).map(drop).map_err(|e| e.to_string())
 }

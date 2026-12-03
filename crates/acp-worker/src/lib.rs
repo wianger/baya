@@ -17,4 +17,3 @@ pub mod steer;
 pub mod system;
 pub mod v1;
 pub mod v2;
-pub mod worktree;

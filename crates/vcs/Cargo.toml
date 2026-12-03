@@ -1,0 +1,16 @@
+[package]
+name = "vcs"
+description = "Session workspaces in git and jj repositories: worktrees, snapshots and diffs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-schema = { path = "../core-schema" }
+tempfile = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

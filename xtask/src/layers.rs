@@ -30,7 +30,7 @@ impl Layer {
             "core-schema" | "core-reducer" => Self::L0,
             "core-ports" => Self::L1,
             "store-sqlite" | "net-iroh" | "term-herdr" | "term-vt" | "push-client"
-            | "screen-sunshine" | "ipc-local" => Self::L2,
+            | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
             "acp-worker" | "cockpitd" | "cockpit-cli" | "push-relay" | "desktop-tui"
             | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,

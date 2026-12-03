@@ -49,7 +49,7 @@
 |---|---|---|---|
 | L0 纯模型 | `core-schema`, `core-reducer` | serde、postcard、postcard-schema、thiserror | tokio、任何 I/O、SQLite、网络、时钟/随机（由调用方传入） |
 | L1 端口 | `core-ports` | L0、futures | 具体实现 |
-| L2 适配器 | `store-sqlite`, `net-iroh`, `term-herdr`, `term-vt`, `push-client`, `screen-sunshine`, `ipc-local` | L0、L1 + 各自外部库 | 互相引用 |
+| L2 适配器 | `store-sqlite`, `net-iroh`, `term-herdr`, `term-vt`, `push-client`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
 | L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
 - `core-ports` traits：`Transport`（`control()`/`live()`/`terminal()` 长流、`open_sync()`/`open_blob()` 短流、`datagrams()`、`max_datagram_size()`、`path() -> PathInfo{kind: Direct|Relay, rtt, local_scope}`）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`HardwareSigner`、`Clock`、`Rng`。
@@ -71,7 +71,7 @@
 ```
 crates/
   core-schema/ core-reducer/ core-ports/                                  # L0/L1
-  store-sqlite/ net-iroh/ term-herdr/ term-vt/ push-client/ screen-sunshine/ ipc-local/   # L2
+  store-sqlite/ net-iroh/ term-herdr/ term-vt/ push-client/ screen-sunshine/ ipc-local/ vcs/   # L2
   acp-worker/ cockpitd/ cockpit-cli/ push-relay/ mobile-ffi/ desktop-tui/  # L3
   testkit/                                                                 # 内存实现 + 假 Agent + e2e
 xtask/          # check-layers, gen-contracts, android-build

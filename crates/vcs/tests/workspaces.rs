@@ -1,0 +1,236 @@
+//! Worktrees, snapshots and diffs on real git and jj repositories. The jj
+//! tests need `jj` 0.47.1 on `PATH`.
+
+use std::path::Path;
+use std::process::Command;
+
+use core_schema::collab::ChangeKind;
+use vcs::Kind;
+
+fn run(program: &str, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("JJ_USER", "t")
+        .env("JJ_EMAIL", "t@example.com")
+        .output()
+        .unwrap_or_else(|e| panic!("{program}: {e} (is it installed?)"));
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    run("git", dir, args)
+}
+
+fn jj(dir: &Path, args: &[&str]) -> String {
+    run("jj", dir, args)
+}
+
+/// A repository with one commit, `a.txt` = "one\n".
+fn git_repo(dir: &Path) -> std::path::PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "one"]);
+    repo
+}
+
+/// Everything a snapshot must leave alone in the parent.
+fn git_state(repo: &Path) -> (String, String, String, Vec<u8>) {
+    (
+        git(repo, &["status", "--porcelain=v2", "--untracked-files=all"]),
+        git(repo, &["for-each-ref"]),
+        git(repo, &["stash", "list"]),
+        std::fs::read(repo.join(".git").join("index")).unwrap(),
+    )
+}
+
+#[test]
+fn a_git_worktree_starts_from_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    git(&repo, &["commit", "--quiet", "-am", "two"]);
+
+    let path = dir.path().join("wt");
+    let made = vcs::worktree(&repo, &path, "cockpit/one", Some(&first)).unwrap();
+    assert_eq!((made.kind, made.base.as_str()), (Kind::Git, first.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(path.join("a.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(matches!(
+        vcs::worktree(&repo, &path, "cockpit/two", None),
+        Err(vcs::Error::Exists(_))
+    ));
+    // A base that does not resolve here fails at once: nothing is fetched.
+    assert!(matches!(
+        vcs::worktree(
+            &repo,
+            &dir.path().join("wt2"),
+            "cockpit/three",
+            Some("no-such-rev")
+        ),
+        Err(vcs::Error::Unresolved(_))
+    ));
+    assert!(!dir.path().join("wt2").exists());
+}
+
+#[test]
+fn a_git_snapshot_holds_the_parents_work_in_progress_and_leaves_it_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    // Staged, unstaged, untracked and ignored work in the parent.
+    std::fs::write(repo.join("a.txt"), "one\nstaged\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    std::fs::write(repo.join("a.txt"), "one\nstaged\nunstaged\n").unwrap();
+    std::fs::create_dir(repo.join("new")).unwrap();
+    std::fs::write(repo.join("new/b.txt"), "untracked\n").unwrap();
+    std::fs::write(repo.join("ignored.txt"), "ignored\n").unwrap();
+    let before = git_state(&repo);
+
+    let path = dir.path().join("snap");
+    let made = vcs::snapshot(&repo, &path, "snap").unwrap();
+    assert_eq!(made.kind, Kind::Git);
+    assert_eq!(git_state(&repo), before, "the parent was touched");
+
+    // The child sees all of it, detached, on top of the parent's HEAD.
+    assert_eq!(
+        std::fs::read_to_string(path.join("a.txt")).unwrap(),
+        "one\nstaged\nunstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("new/b.txt")).unwrap(),
+        "untracked\n"
+    );
+    assert!(!path.join("ignored.txt").exists());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]).trim(), made.base);
+    assert_eq!(git(&path, &["rev-parse", "HEAD~1"]).trim(), head);
+    let wip = git(&path, &["diff", "--name-status", "HEAD~1"]);
+    assert_eq!(wip, "M\ta.txt\nA\tnew/b.txt\n");
+    assert_eq!(git(&path, &["status", "--porcelain"]), "");
+
+    // What the child changes stays in the child.
+    std::fs::write(path.join("a.txt"), "child\n").unwrap();
+    std::fs::write(path.join("c.txt"), "child\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "one\nstaged\nunstaged\n"
+    );
+    assert!(!repo.join("c.txt").exists());
+    assert_eq!(git_state(&repo), before);
+
+    vcs::remove(&path).unwrap();
+    assert!(!path.exists());
+    assert_eq!(git_state(&repo), before);
+}
+
+#[test]
+fn a_git_diff_covers_everything_since_the_base_without_touching_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(repo.join("committed.txt"), "c\n").unwrap();
+    git(&repo, &["add", "committed.txt"]);
+    git(&repo, &["commit", "--quiet", "-m", "c"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+    std::fs::write(repo.join("ignored.txt"), "i\n").unwrap();
+    let index = std::fs::read(repo.join(".git/index")).unwrap();
+
+    let diff = vcs::diff(&repo, &base).unwrap();
+    let files: Vec<_> = diff
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.kind, f.lines))
+        .collect();
+    assert_eq!(
+        files,
+        vec![
+            ("a.txt", ChangeKind::Modified, Some((1, 0))),
+            ("committed.txt", ChangeKind::Added, Some((1, 0))),
+            ("untracked.txt", ChangeKind::Added, Some((1, 0))),
+        ]
+    );
+    assert!(diff.patch.contains("+two"));
+    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+}
+
+fn jj_repo(dir: &Path) -> std::path::PathBuf {
+    let repo = dir.join("jjrepo");
+    std::fs::create_dir(&repo).unwrap();
+    jj(&repo, &["git", "init", "--quiet"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    jj(&repo, &["commit", "--quiet", "-m", "one"]);
+    repo
+}
+
+#[test]
+fn jj_workspaces_snapshots_and_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = jj_repo(dir.path());
+    let committed = jj(&repo, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
+
+    let ws = dir.path().join("ws");
+    let made = vcs::worktree(&repo, &ws, "child", None).unwrap();
+    assert_eq!(
+        (made.kind, made.base.as_str()),
+        (Kind::Jj, committed.as_str())
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
+    std::fs::write(ws.join("b.txt"), "b\n").unwrap();
+    let diff = vcs::diff(&ws, &made.base).unwrap();
+    let files: Vec<_> = diff
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.kind))
+        .collect();
+    assert_eq!(files, vec![("b.txt", ChangeKind::Added)]);
+
+    // Work in progress in the parent, then a snapshot of it.
+    std::fs::write(repo.join("a.txt"), "one\nwip\n").unwrap();
+    let snap = dir.path().join("snap");
+    let made = vcs::snapshot(&repo, &snap, "snap").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(snap.join("a.txt")).unwrap(),
+        "one\nwip\n"
+    );
+    // Not a descendant of the parent's working copy: later work in the
+    // parent does not reach the snapshot.
+    let under_parent = jj(
+        &repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("{} & descendants(@)", made.base),
+            "-T",
+            "commit_id",
+        ],
+    );
+    assert_eq!(under_parent, "");
+    std::fs::write(repo.join("a.txt"), "one\nwip\nlater\n").unwrap();
+    jj(&repo, &["status"]);
+    jj(&snap, &["status"]);
+    assert_eq!(
+        std::fs::read_to_string(snap.join("a.txt")).unwrap(),
+        "one\nwip\n"
+    );
+    vcs::remove(&snap).unwrap();
+    assert!(!snap.exists());
+}
