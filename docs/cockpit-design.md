@@ -34,11 +34,14 @@
   - `trust.db` / `push_dedup.db` / `host_trust.db` 用各自独立版本号。
 - ACP 边界（2026-12-03 用户决定，取代原“只实现 v1”）：外部协议，全部封装在 acp-worker。使用 `agent-client-protocol = "=5.6.1"`（精确锁定，开启 `unstable_protocol_v2`；v2 仍是 Draft，SDK 声明该特性会在 minor 版本中变化，所以只能有意识地手动升级）。连接时经 `Client::protocol_connector()` **优先协商 v2**，对端只支持 v1 时由 SDK 回退到 v1，再由 acp-worker 的 **v1→v2 无损升维适配层**补齐差异。内部模型 `CanonicalEvent` 完全按 v2 思维定义（§6）。这是全系统唯一允许的“版本分支”，且只存在于 acp-worker 的两个适配器里：Cockpit 自己的线协议、存储、归约和 UI 都看不到 ACP 版本。等所有目标 Agent 都支持 v2 之后，直接删除 v1 适配器。
 
-### 安全边界：完全信任 Agent Harness，不做 Sandbox
-- 威胁模型：Cockpit **完全信任**它运行的 Agent Harness（Claude Code、Codex、pi、dsh 等）自身的安全防护，不实现任何 OS 级 sandbox（无 Landlock、无 `bwrap`、无 Windows Restricted Token），也不设资源上限。
-- ACP `fs` 路径的 `realpath` 校验、worktree 检出时禁用 hooks 与 filter，都只是**工程防呆与确定性检出**，不承诺隔离 Agent 自带的工具或 shell。
-- 工作区隔离（Worktree / Snapshot）只为解决多会话并发写冲突与时间点一致性，不是安全边界。
-- 信任边界在设备之间：Trust Ring 的证书链、吊销与端到端加密（§4）。
+### 安全边界：Cockpit 是驾驶舱，不是沙箱
+- 定位：Cockpit 是多主机算力驾驶舱与移动端调度壳（类似移动端的 herdr）。执行安全**完全交由 Agent Harness**（Claude Code、Codex、pi、dsh 等）自己负责：它们的权限模式与审批流决定 Agent 能做什么。Cockpit 不承担任何 Agent 沙箱职责，不做 OS 级隔离，不设资源上限。
+- Cockpit 读写文件、检出仓库、运行进程，都以当前 OS 用户的权限、按标准方式进行，不对路径、仓库或其钩子与过滤器设防。
+- 留下的机制各有各的用途，都不是 Agent 的隔离手段：
+  - `setsid` / Windows Job Object（`KILL_ON_JOB_CLOSE`）：进程树的生命周期清理。
+  - `SO_PEERCRED` / SDDL、Trust Ring 证书链与吊销、E2EE 推送：保护 Cockpit 自身的控制面与网络链路。
+  - `SpawnBudget` 与会话配额：防 Agent 互相派生成死循环的工程保险丝。
+  - 工作区模式（Worktree / Snapshot）：多会话并发写的隔离与时间点一致性。
 
 ### P2 分层与依赖门禁（P0 起 CI 强制）
 
@@ -144,7 +147,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - 手机：mobile-ffi 只做光栅化（§9），无 VT 状态机、无 Zig。
 
 ## 6. acp-worker、协调与推送
-- **acp-worker**：独立无头进程（Linux `systemd-run --user --scope` 或 `setsid` 脱离；Windows `DETACHED_PROCESS` + Job Object 绑定 Agent 与 worker 的生命周期、cockpitd 不持有其生命周期；不设资源上限，见“安全边界”），不进入任何 PTY，无 OSC。
+- **acp-worker**：独立无头进程（Linux `systemd-run --user --scope` 或 `setsid` 脱离；Windows `DETACHED_PROCESS` + Job Object 绑定 Agent 与 worker 的生命周期、cockpitd 不持有其生命周期，仅用于进程树的生命周期清理，见“安全边界”），不进入任何 PTY，无 OSC。
   - 生命周期、状态、审批、实时流全部经 `WorkerIpc`（postcard 帧，与 Ch1 同构）；`cockpit attach <id>` 订阅同一 IPC 打印纯文本摘要。
   - **存活发现**：worker 启动即打开 `run/workers/<session_id>.lock` 并持有 OS 独占文件锁（Linux `flock(LOCK_EX)` / Windows `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)`），内容 `{endpoint: sock 路径 | pipe 名, pid, started_at}`。cockpitd / desktop-tui 启动时扫描目录：试锁失败 = worker 存活，读 endpoint 直连 IPC；试锁成功 = worker 已死（OS 在进程退出瞬间释放锁），清理残留并把会话标记为可恢复。两平台行为一致，不依赖 PID，也不需要枚举 Named Pipe。
   - 作为 ACP client 拉起适配器（agent-client-protocol 唯一出现处）。`protocol_connector().with_v2(..).with_v1(..)` 优先 v2；协商结果写入 `meta.acp_version` 并上报 UI 诊断页。
@@ -163,11 +166,11 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
     - 阻塞的 `session/prompt` 由适配层放进后台任务，对上表现为非阻塞 Prompt；它的返回值转成 `TurnEnded`。
     - v1 没有原生 steering，由适配层的 **Steering 状态机**模拟（见下条）。v1 没有 subagent 概念，因此不产生 `SubagentUpdate`。
     - “无损”的判定：v1 schema 中带 `#[non_exhaustive]` 的枚举，通配分支一律产生 `AdapterGap{raw}` 事件（记入诊断、UI 可见），**不静默丢弃**。v1 录制流量金样本经适配后不得出现任何 `AdapterGap`，且与等价 v2 流折叠出的物化状态逐字段相等。
-  - 只声明真正实现的客户端能力：`fs.readTextFile/writeTextFile`（路径 `realpath` 后必须位于会话工作区根内，拒绝符号链接逃逸；这是防呆，不是隔离，见“安全边界”；`Snapshot` 会话拒绝 `writeTextFile`）、`terminal`（v1 能力；v2 Agent 自带终端）；未实现的一律不声明。
+  - 只声明真正实现的客户端能力：`fs.readTextFile/writeTextFile`（绝对路径原样使用，相对路径按会话 cwd 解析；能读写什么由 OS 用户权限与 Agent Harness 自己的审批决定）、`terminal`（v1 能力；v2 Agent 自带终端）；未实现的一律不声明。
   - `terminal` 由 acp-worker（L3）**直接**依赖 term-herdr（L2）提供，绝不经 cockpitd 代理：cockpitd 崩溃重启时，存活 Agent 与它正在跑的终端工具都不受影响。
   - **Steering 状态机（仅 v1 适配层；v2 Agent 原生处理 steering，不经过它）**：`Idle → Running(turn) → Cancelling{pending} → Draining(超时 5 s) → Idle → Running(turn+1)`；任何时刻最多一个在途 `session/prompt`；Running 中的新 prompt 进 pending 队列（可配“排队”或“取消并合并”），Cancelling 未得到 `session/prompt` 返回前绝不发下一条；Draining 超时则杀适配器并以 `session/load` 恢复。
   - `fence_epoch` 持久化于 `meta`，worker 启动及每次 turn 切换 +1；决议必须匹配当前 epoch，否则 `Stale`。
-  - Worktree：`git -c core.hooksPath=<cockpit 空目录> worktree add --no-checkout`，再以同样 hooksPath 并对 `.gitattributes` 中每个 filter driver 覆盖 `filter.<name>.process=` / `smudge=cat`、设 `GIT_LFS_SKIP_SMUDGE=1` 执行 checkout；检测到 `.jj` 用 `jj workspace add`。
+  - Worktree：标准 `git worktree add -b <branch> <path> [base]`；检测到 `.jj` 用标准 `jj workspace add`。仓库的 hooks、filter 与 LFS 照常运行。
 - **Coordination MCP**：acp-worker 向 Agent 暴露 stdio MCP 入口，请求经 `WorkerIpc` 转发给本机 cockpitd；cockpitd 不可用时返回可重试错误。Agent ↔ Agent 协作只走这一条路（MCP → WorkerIpc → cockpitd，跨机再经 cockpitd ↔ cockpitd 的 Ch0），不退回 PTY / OSC；term-herdr 只管交互式 Shell 与进程。
   - **资源**（单机作用域）：`claim`（不阻塞）、`release`、`wait{resource | topic}`、`notify`。
   - **会话协作**（同一协作树内，见下；`session_ref` 是 `SessionRef`）：
@@ -176,8 +179,8 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
       - 目标主机的 cockpitd 拉起新的无头 acp-worker，设好模式后投递首条 prompt。`agent` 是目标主机配置（`<root>/cockpit.toml`）中登记的名字；`mode` 是该 Agent 的模式配置值。
       - 跨机派出后，会话完全由目标主机管辖：日志落目标主机分库，审批由目标主机直接推给手机，流式内容不经发起主机转发。
       - **工作区**：
-        - `Worktree`（本机与跨机）：既有的安全检出流程（禁 hooks 与 filter、`GIT_LFS_SKIP_SMUDGE=1`，有 `.jj` 则 `jj workspace add`）。仓库：本机缺省为父会话工作区所在仓库；跨机必须给 `repo`，先按目标主机登记的仓库别名解析，否则必须是目标主机上的绝对路径。`base` 缺省为该仓库的 `HEAD`（jj 为当前工作副本的父提交）；显式给出而目标仓库在本地解析不了，立即失败，绝不隐式 `fetch`，主机之间也不传仓库内容。
-        - `Snapshot`（只限本机，跨机调用返回不支持）：给审查或验证用的时间点一致的子会话。绝不修改父工作区、父索引或 refs（禁止 `git stash`）。git 下用临时 `GIT_INDEX_FILE` 对父目录 `add -A`（遵循 `.gitignore`，同样禁 hooks 与 clean filter）→ `write-tree` → `commit-tree -p HEAD`，得到一个不挂在任何 ref 上的快照提交，再用安全流程检出为 detached worktree：子会话看到父的全部未提交改动与未跟踪文件，`git diff HEAD~1` 就是父的 WIP。`.jj` 下物化父当前工作树为独立快照，不挂到父的可变 `@` 之下。`Snapshot` 会话拒绝 `fs.writeTextFile`，并在 Agent 有只读模式时设为只读（配置项 `read_only_mode`），免得审查 Agent 白费轮次；它不能被合并或提交回任何分支。会话删除时一并移除快照目录；cockpitd 启动时清理会话已不存在的快照目录（`Worktree` 目录可能有用户的工作，从不自动删除）。
+        - `Worktree`（本机与跨机）：标准 `git worktree add`（有 `.jj` 则 `jj workspace add`）。仓库：本机缺省为父会话工作区所在仓库；跨机必须给 `repo`，先按目标主机登记的仓库别名解析，否则必须是目标主机上的绝对路径。`base` 缺省为该仓库的 `HEAD`（jj 为当前工作副本的父提交）；显式给出而目标仓库在本地解析不了，立即失败，绝不隐式 `fetch`，主机之间也不传仓库内容。
+        - `Snapshot`（只限本机，跨机调用返回不支持）：唯一目的是**时间点一致性与工作区并发隔离**，让审查或验证用的子会话不与父会话互踩文件、不撞 `.git/index.lock`；它不是安全隔离手段。捕获不侵入父会话：绝不修改父工作区、父索引或 refs（禁止 `git stash`）。git 下用临时 `GIT_INDEX_FILE` 对父目录 `add -A`（遵循 `.gitignore`）→ `write-tree` → `commit-tree -p HEAD`，得到一个不挂在任何 ref 上的快照提交，再以标准 `git worktree add --detach` 检出：子会话看到父的全部未提交改动与未跟踪文件，`git diff HEAD~1` 就是父的 WIP。`.jj` 下物化父当前工作树为独立快照，不挂到父的可变 `@` 之下。Agent 有只读或审查模式时透传为该模式（配置项 `read_only_mode`），Cockpit 自己不拦写入。`Snapshot` 会话不能被合并或提交回任何分支。会话删除时一并移除快照目录；cockpitd 启动时清理会话已不存在的快照目录（`Worktree` 目录可能有用户的工作，从不自动删除）。
       - **防进程炸弹**：沿调用链透传 `SpawnBudget{remaining_depth, root: SessionRef}`。根会话的预算是 3 层，每派出一层减 1，到 0 即拒绝；跨机也照样带着走。另外每台主机上同一 `root` 同时存活的会话最多 8 个。超限即拒绝，不排队。
     - `session_send(session_ref, prompt, steering = false)`：本机经 `WorkerIpc`，跨机经 Ch0 路由到目标主机。`steering = true` 且目标有运行中的 turn 时发 `Steer`（v2 原生，v1 经 steering 状态机），否则发 `Prompt`。返回 worker 的回复。
     - `session_wait(session_ref, until = Turn(t) | Idle, wake_on_blocked = false)`：本机与跨机都支持。`Turn(t)` 等第 t 个 turn 结束（缺省为调用方最近一次投递所得的 turn），`Idle` 等目标没有运行中的 turn 且队列为空。返回 `Ended{turn, stop}`，`stop` 含 `Error`。`wake_on_blocked = true` 时，目标发起人工审批即返回 `Blocked{request_id, title}`；否则静默等人类批复后继续等。目标的 worker 死去时返回 `Lost`。
@@ -248,7 +251,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 | P2 | store-sqlite（分库、created/updated_seq、微批、FTS、reconcile、GC、炸弹防护） | 10 万 token 流后每消息 1 行且顺序正确；两 worker 并发写零 `SQLITE_BUSY`；GC 与写入竞争测试零误删 |
 | P3 | net-iroh + Trust Ring（证书链验证）+ ipc-local + **真机 spike**（Android bind/打洞/relay/Wi-Fi↔5G 迁移、UniFFI callback、HardwareSigner 用 P0 选定算法签发） | 切网不断流；冒用证书、链长非法、Admin 已吊销均被拒；吊销 1 s 内踢线；版本失配显示升级提示 |
 | P4 | term-herdr、term-vt | 快照/diff 黄金向量；积压丢帧后画面与权威屏幕逐格一致 |
-| P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、沙箱、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
+| P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、进程脱离、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
 | P6 | cockpitd（host_trust.db、index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 `PeerDirectory`）+ push-client + push-relay（`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）+ acp-worker v1 `terminal`（直连 term-herdr）+ net-iroh 直连超时回落 Relay（自 P8 前置），内存全链路 e2e | 契约刷新（含 `PUSH_SCHEMA_HASH`），check-layers / deny / Linux / Windows / Android CI 全绿；双客户端并发审批仅一生效、另一端收到 NORMAL Cancel；`TokenInvalidated` 清理 `host_trust.db` 注册；`index.db` 删库重建后 `host_trust.db` 完好，reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；全内存双主机：`PeerDirectory` 发现，A 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，“A 持本机 R1 等 B、B 跨机等 A（或 B 派给 A 的子会话争 R1）”经 Edge-Chasing 毫秒级返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机无限递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康；单向 UDP 丢包下拨号在直连超时后回落 Relay、不挂起 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
 | P8 | Ch3 三路径 | LAN 旁路 60 fps；iroh 直连无黑屏；relay 下人为限速制造视频积压时键鼠输入延迟不升高 |
@@ -505,9 +508,8 @@ ACP 依据：`agent-client-protocol` 5.6.1（schema 1.22.0），特性 `unstable
   - v1 的 Diff 只有新旧全文，升维时算出 git patch；缺消息 ID 的 v1 Agent 由适配层补发。
   - `session/load` 期间 Agent 回放的历史一律丢弃：worker 已经有这些历史。
   - Steering 默认“取消并合并”（`--v1-steering merge`），可选 `queue`。Draining 超时（5 s）只以替换 Agent 结束，不伪造 Idle。
-- **沙箱**：
-  - fs 能力的路径一律先 realpath，必须落在会话 worktree 内，符号链接逃逸被拒。
-  - 不设资源上限：文档没有给出数值，臆造的上限只会误杀正常构建。Job Object 只用于绑定生命周期（`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION`），worker 一死，Agent 随之终止。
+- **进程脱离**：
+  - Job Object 只用于绑定生命周期（`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION`），worker 一死，Agent 随之终止。
   - Linux 用 `setsid` 脱离（不用 `systemd-run`，不依赖用户 systemd 会话）。Agent 在 stdin 读到 EOF 时退出，即随 worker 一同结束。
   - v1 的 `terminal` 能力暂不声明：worker 尚未接入 TerminalRuntime（P6 随 cockpitd 一起接），按“只声明真正实现的能力”处理。四个实测 Agent 都自带 shell，不受影响。
 - **unsafe 白名单补充**：`acp-worker` 的 Windows detach 模块（Job Object，依赖中没有安全封装），模块级 `#![expect(unsafe_code, reason)]` 并逐块写 SAFETY。
@@ -548,14 +550,14 @@ ACP 依据：`agent-client-protocol` 5.6.1（schema 1.22.0），特性 `unstable
 
   三个能跑的 Agent 均零 `AdapterGap`。
 
-P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autocrlf=false`。Windows runner 全局开启了它，checkout 会转换行尾；行尾属于用户的选择，该测试只验 hooks 与 filter。
+P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autocrlf=false`。Windows runner 全局开启了它，checkout 会转换行尾；行尾属于用户的选择，与该测试无关。
 
 验收结论：GitHub CI 全绿（run 47087720353：rust Linux / rust windows-2022 / deny / android）。`cargo xtask e2e` 在两个平台都跑了真实进程：Linux 以 SIGKILL、Windows 以 `TerminateProcess` 结束 cockpitd 与一个 worker，重启后重连存活 worker、清理已死 worker。真实 Agent 中 claude、codex、pi 通过；dsh 待 DeepSeek 凭据后补测（不阻塞后续阶段）。
 
 ### 2026-12-03 · 修订版 5、6（用户）
 
 用户在 P6 开始前给出的设计修订（修订版 6 取代当天早些时候的修订版 5），已写入正文：
-- “安全边界”：完全信任 Agent Harness，不做 sandbox。P5 实现记录中称为“沙箱”的 realpath 校验与 Job Object，按此重新定位为防呆与生命周期绑定。
+- “安全边界”：完全信任 Agent Harness，不做 sandbox（见下方“边界收口”）。
 - §P1：派生库删库重建，`host_trust.db`。
 - §3：`SessionOrigin` 的 `parent: SessionRef`、`workspace`、`budget`；`index.db` 只放派生缓存；`host_trust.db`（含 `PeerDirectory`）。
 - §4：Host ↔ Host 与 `PeerDirectory`；直连超时回落 Relay；Admin 吊销级联是有意识的边界。
@@ -563,7 +565,7 @@ P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autoc
 - §7：主机配置 `cockpit.toml`、Host ↔ Host。§8：路径 2/3 关闭 Sunshine 内层加密。阶段表 P6。
 
 用户当场裁决：
-- `ReadOnlyParent` 改为 `Snapshot`：共享父目录、拒绝 `fs.writeTextFile` 挡不住 v2 Agent 自己的写工具和任何 Agent 的 shell（P5 实测）。
+- `ReadOnlyParent` 改为 `Snapshot`：共享父目录的子会话会与父互踩文件；Snapshot 给子会话自己的时间点副本。
 - 重启屏障超时：不杀 worker，不静默重复授予，也不永久排除。`coord_claims` 是存活 worker 所报持有的缓存，因此 `index.db` 仍是可删库重建的派生库。
 - 跨机 `Worktree` 的仓库：目标主机登记的别名（`HostCard` 只广播别名），否则目标主机上的绝对路径。`base` 缺省为目标仓库 `HEAD`，显式给出却解析不了即失败，不 fetch，不传仓库。
 
@@ -581,3 +583,11 @@ P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autoc
 - 快照目录的自动清理只针对 `Snapshot`；`Worktree` 目录从不自动删除。
 - `ttl_secs` 的用法：手机以单调时钟的“收到时刻 + ttl_secs”为本地截止，主机仍是过期的权威。
 - `session_read(diff)` 以 `workspace.base` 为基准，用临时索引计算，不碰目标的索引。
+
+### 2026-12-03 · 边界收口（用户）
+
+Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Agent Harness 自身的安全防护，不承担任何 Agent 沙箱职责。正文新增“安全边界”一节，删去全文中的沙箱、防路径逃逸、防恶意仓库表述。代码随之收口：
+- acp-worker 的 v1 `fs` 回调去掉 realpath 校验与“必须在 worktree 内、拒绝符号链接逃逸”的限制及其拒绝测试；绝对路径原样使用，相对路径按会话 cwd 解析。
+- worktree 检出还原为标准 `git worktree add -b`（`.jj` 下为标准 `jj workspace add`）：不再清空 `core.hooksPath`、不覆盖 filter driver、不设 `GIT_LFS_SKIP_SMUDGE`、不分步 `--no-checkout`，依赖 LFS 或正常钩子与过滤器的仓库不再被误伤。测试改为验证标准检出：新分支、基准提交、主检出不受影响。
+- `Snapshot`：目的限定为时间点一致性与工作区并发隔离；保留无侵入捕获（临时 `GIT_INDEX_FILE` + `write-tree` + `commit-tree -p HEAD`，不碰父工作树、索引与 refs，禁用 `git stash`），检出改为标准 `git worktree add --detach`。Cockpit 不再拦它的 `fs.writeTextFile`，只在 Agent 支持时透传只读或审查模式；不得合并或提交回分支，以及自动清理的规则保留。
+- 留下的 `setsid` / Job Object 只做进程树生命周期清理；`SO_PEERCRED` / SDDL、Trust Ring 与 E2EE 推送只保护 Cockpit 自身控制面与链路；`SpawnBudget` 只是防死循环的工程保险丝。

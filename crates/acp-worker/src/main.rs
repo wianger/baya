@@ -239,10 +239,5 @@ fn make_worktree(args: &[String]) -> Result<(), String> {
         branch: args.need("branch")?.to_owned(),
         base: args.get("base").map(str::to_owned),
     };
-    // Never inside the repository: hooks must not see it.
-    let empty_hooks =
-        std::env::temp_dir().join(format!("cockpit-empty-hooks-{}", std::process::id()));
-    let made = worktree::create(&spec, &empty_hooks);
-    let _ = std::fs::remove_dir_all(&empty_hooks);
-    made.map(drop).map_err(|e| e.to_string())
+    worktree::create(&spec).map(drop).map_err(|e| e.to_string())
 }

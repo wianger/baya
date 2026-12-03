@@ -1,78 +1,59 @@
-//! Worktrees are made without running the repository's hooks or filters.
+//! A session's worktree is the standard `git worktree add`.
 
 use std::path::Path;
 use std::process::Command;
 
 use acp_worker::worktree::{self, Kind, Spec};
 
-fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(args)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "git {args:?}");
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
-fn hooks_and_filters_never_run() {
+fn a_worktree_gets_its_own_branch() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--quiet", "--initial-branch=main"]);
-    // Line endings are the user's choice (Windows runners convert them);
-    // this test is about hooks and filters only.
     git(&repo, &["config", "core.autocrlf", "false"]);
-    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
-    std::fs::write(repo.join(".gitattributes"), "*.bin filter=evil\n").unwrap();
-    std::fs::create_dir(repo.join("sub")).unwrap();
-    std::fs::write(repo.join("sub/.gitattributes"), "*.dat filter=nested\n").unwrap();
-    std::fs::write(repo.join("x.bin"), "raw\n").unwrap();
-    std::fs::write(repo.join("sub/y.dat"), "raw too\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["commit", "--quiet", "-m", "init"]);
-    // A smudge that fails, a required driver nobody configured, and a hook
-    // that leaves a mark.
-    let marker = dir.path().join("HOOK_RAN");
-    git(&repo, &["config", "filter.evil.smudge", "false"]);
-    git(&repo, &["config", "filter.evil.required", "true"]);
-    git(&repo, &["config", "filter.nested.required", "true"]);
-    let hooks = repo.join(".git").join("hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    let hook = hooks.join("post-checkout");
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    git(&repo, &["commit", "--quiet", "-m", "one"]);
+    let first = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    git(&repo, &["commit", "--quiet", "-am", "two"]);
 
     let path = dir.path().join("session");
     let spec = Spec {
         repo: repo.clone(),
         path: path.clone(),
         branch: "cockpit/session".to_owned(),
-        base: None,
+        base: Some(first.trim().to_owned()),
     };
-    let empty = dir.path().join("empty-hooks");
-    assert_eq!(worktree::create(&spec, &empty).unwrap(), Kind::Git);
+    assert_eq!(worktree::create(&spec).unwrap(), Kind::Git);
     assert_eq!(
         std::fs::read_to_string(path.join("a.txt")).unwrap(),
-        "hello\n"
+        "one\n"
     );
     assert_eq!(
-        std::fs::read_to_string(path.join("x.bin")).unwrap(),
-        "raw\n"
+        git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "cockpit/session"
     );
+    // The repository's own checkout is untouched.
     assert_eq!(
-        std::fs::read_to_string(path.join("sub/y.dat")).unwrap(),
-        "raw too\n"
+        std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "two\n"
     );
-    assert!(!marker.exists(), "the post-checkout hook ran");
     assert!(matches!(
-        worktree::create(&spec, &empty),
+        worktree::create(&spec),
         Err(worktree::Error::Exists(_))
     ));
 }

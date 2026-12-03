@@ -59,10 +59,7 @@ enum Inbound {
 impl ConnectTo<Agent> for Session {
     async fn connect_to(self, agent: impl ConnectTo<Client>) -> Result<(), Error> {
         let shared = self.shared;
-        let workspace = Arc::new(
-            Workspace::new(&shared.config.cwd)
-                .map_err(|e| Error::internal_error().data(format!("worktree: {e}")))?,
-        );
+        let workspace = Arc::new(Workspace::new(&shared.config.cwd));
         let replaying = Arc::new(AtomicBool::new(false));
         let (inbound, inbox) = mpsc::unbounded_channel();
         let notes = inbound.clone();
