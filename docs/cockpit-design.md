@@ -390,3 +390,6 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 - **P8 非对称 UDP**：只封主机出站 UDP 时，主机能收到手机的 Initial，并沿同一路径回复，但回复被丢弃，握手挂起，没有回落到 relay。需要在握手阶段设置直连超时，然后改走 relay。
 - 手机时钟比主机快约 2 s，只影响日志对照。
 
+
+遗留：
+- 已列入后续阶段：P7 前台服务与国内私有 relay，P8 非对称 UDP 下的直连超时。GitHub CI 全绿（run 47047316816：rust Linux / rust windows-2022 / deny / android），ipc-local 全部测试在 Windows 上通过。
