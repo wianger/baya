@@ -425,7 +425,7 @@ hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`
 - **testkit** 新增 `contract::terminal_runtime` 与 `contract::vt_engine`，内存假实现与真实适配器跑同一份契约；`FakeTerminalRuntime` 重写以符合新端口。
 
 验收：
-- **黄金向量**（`term-vt/tests/golden/*.txt`，`COCKPIT_BLESS=1` 重新生成，人工审阅）：纯文本、SGR、宽字符与字素簇、2027 切换（含跨 feed 的 RIS）、滚动区与擦除、模式与光标、resize 重排、备用屏幕切掉宽字符、hc 真实首帧。每步记录帧类型、postcard 线上字节与渲染后的屏幕，并断言接收方屏幕与引擎快照一致。
+- **黄金向量**（`term-vt/tests/golden/*.txt`，`COCKPIT_BLESS=1` 重新生成，人工审阅；与 `contracts/` 一样在 `.gitattributes` 中标为 `-text`，Windows 检出不转换行尾）：纯文本、SGR、宽字符与字素簇、2027 切换（含跨 feed 的 RIS）、滚动区与擦除、模式与光标、resize 重排、备用屏幕切掉宽字符、hc 真实首帧。每步记录帧类型、postcard 线上字节与渲染后的屏幕，并断言接收方屏幕与引擎快照一致。
 - **积压丢帧**（`term-vt/tests/backlog.rs`，proptest）：随机字节流（文本、CJK、emoji 簇、控制序列、SGR、滚动区、插删行列、模式、RIS、随机字节）在随机位置切开，穿插 resize、断线与重启；发送方随机跳过帧，只按 `frame_since(上次已发送)` 发送，接收方经 `core-reducer` 应用后逐格与引擎屏幕比较。默认 300 例；`PROPTEST_CASES=100000`（release）全部通过，用时 62 s。另有一例 6000 个真彩色单元，触发样式表重编号与切口。
 - **真实 hc**（`term-herdr/tests/hc.rs`，私有 core）：运行时契约；3 MB 输出越过首个 256 KiB credit 窗口；事件合并成整条记录（标题、标签、尺寸）；core 停止后附着与事件流结束、下一次调用重建连接；第 20 个以上的终端编号往返。
 - **端到端**（`testkit/tests/herdr_vt.rs`）：hc 观察流 → `GhosttyEngine`，引擎屏幕必须与 hc `terminal.read` 的结尾逐行一致；覆盖首帧、输入回显、本附着缩小、另一个 viewer 抢走尺寸。另一例让 viewer 在约 7 MB 输出期间完全不读：实际只收到不到 5 MiB（hc 丢弃积压并重绘），最终屏幕仍与 hc 一致。`terminal.read` 不是网格本身：它省略底部空行，再从历史补满一屏，所以比较的是“引擎屏幕为 hc 读数的结尾”。
