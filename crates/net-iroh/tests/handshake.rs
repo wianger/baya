@@ -360,11 +360,17 @@ async fn revocation_disconnects_within_a_second_and_blocks_reconnecting() {
     crl.insert(entry).unwrap();
 
     let started = Instant::now();
-    let kicked = host
+    let merged = host
         .merge_crl(&crl, std::slice::from_ref(&w.admin.cert))
         .unwrap();
-    assert_eq!(kicked.len(), 1);
-    assert_eq!(kicked[0].device, DeviceId(public(secret(PHONE))));
+    assert_eq!(merged.new, 1);
+    assert_eq!(merged.revoked.len(), 1);
+    assert_eq!(merged.revoked[0].device, DeviceId(public(secret(PHONE))));
+    // The same list again changes nothing.
+    let again = host
+        .merge_crl(&crl, std::slice::from_ref(&w.admin.cert))
+        .unwrap();
+    assert_eq!(again, net_iroh::Merged::default());
     let ended = tokio::time::timeout(QUICK, to_host.closed()).await.unwrap();
     let elapsed = started.elapsed();
     assert_eq!(ended, Ended::ByPeer(CloseReason::Revoked));
@@ -399,10 +405,11 @@ async fn an_admin_cannot_revoke_what_it_did_not_issue() {
             .unwrap(),
     )
     .unwrap();
-    let kicked = host
+    let merged = host
         .merge_crl(&crl, std::slice::from_ref(&other.cert))
         .unwrap();
-    assert_eq!(kicked, []);
+    assert_eq!(merged.new, 2);
+    assert_eq!(merged.revoked, []);
 
     let phone = node(secret(PHONE), w.phone.clone(), &[], w.ring.trust()).await;
     let (dial, at_host) = link_ok(&phone, &host).await;

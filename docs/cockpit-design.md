@@ -649,3 +649,12 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 - cockpitd 重启后的待审批：worker 连上并开始实时推送后，再读它的日志，取“已请求、未决议”的审批（worker 日志的不变量：每个请求最终都有决议，worker 重启时取消旧请求）。实时流里先看到的决议会被记下，读日志的结果不会把它复活。读到的待审批只发给已连客户端，不重推：它们在发起时已推过。worker 死去时，它的待审批向客户端与设备发 `Cancel`。
 - 客户端连上时收到全部待审批。
 - 未配置 push-relay 时，cockpitd 的推送一律以“未配置”失败并记日志，不静默丢弃。
+
+### 2026-12-03 · P6：cockpitd 上网（入网、对端、CRL 传播）
+
+- cockpitd 的网络部分（`network.rs`）与守护核心并行运行：未入网或网络起不来时，本机的 worker 发现、协调与会话原语照常工作。未入网的主机打印 `enroll <ticket>` 等 Admin 扫码；入网结果先写入 `host_trust.db`，再告诉 Admin 已接受，所以两者之间死掉的主机回来时已入网。之后每次启动都从库里重建 `TrustRing`（Root 公钥 + 已知 Admin + 合并后的 CRL）与证书链并绑定节点，打印 `online <地址…>`。接受 `Admin`、`Client`、`Host` 三种角色。
+- `cockpit.toml` 新增 `[network]`：`relays`、`public_relays`、`address_lookup`、`bind`、`label`，全部可选，缺省与 `Network::internet` 相同；`label` 缺省取机器名。测试的 cockpitd 一律只用回环直连，不碰公网。
+- CRL 传播：任何已验证的对端都可以转来 CRL，因为每条记录自带签发者签名，来源无关紧要。带来新记录的列表会被持久化，转给其余所有对端，被吊销的对端立即放手；网络节点在合并时已用 `Revoked` 关掉它们的连接。对端连上时，只要列表非空就收到一份。`Node::merge_crl` 改为返回 `Merged{new, revoked}`，“有无新记录”决定是否继续传播，同一列表来回转发到此为止。守护核心只认 `Gate` 特征（合并 + 当前 ring），由网络节点实现；内存测试用 `Mutex<TrustRing>`。
+- `EnrollError` 增加 `Closed`：监听端点关闭与连接失败分开，调用方不再比对错误文本。
+- 端到端（`testkit/tests/network.rs`，真实 cockpitd 进程，回环 iroh）：打印票据 → Admin 入网 → 两个客户端连上并被服务 → Admin 发 CRL 吊销其一：它的连接立即以 `Revoked` 关闭，另一个收到转发的 CRL → 杀掉并重启 cockpitd：身份不变、不再要求入网，被吊销者握手被拒（`Untrusted`），另一个重连后先收到 CRL。
+- 留给 P7 客户端的一点：主机进程被杀、新进程换了端口时，若客户端仍持有指向旧进程的半开连接，向同一节点 ID 的新拨号会超时，直到旧连接因空闲超时关闭。客户端重连前应先关闭旧连接（测试即如此）。

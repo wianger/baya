@@ -67,6 +67,9 @@ pub enum EnrollError {
     Connection(String),
     #[error("invalid ticket: {0}")]
     Ticket(String),
+    /// The listener's endpoint closed: no attempt can come any more.
+    #[error("the endpoint closed")]
+    Closed,
 }
 
 /// Text form of a ticket, for a QR code.
@@ -250,7 +253,7 @@ impl EnrollListener {
             tokio::select! {
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else {
-                        return Err(EnrollError::Connection("endpoint closed".to_owned()));
+                        return Err(EnrollError::Closed);
                     };
                     let host = self.endpoint.id();
                     let token = self.token;

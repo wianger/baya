@@ -25,7 +25,7 @@ use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
 use net_iroh::{Peer, PeerRole};
 use tokio::sync::mpsc;
 
-use super::{Daemon, Msg, log, random};
+use super::{Daemon, Msg, log, random, ring};
 use crate::link::CallError;
 
 /// What a peer's connection reports to the daemon.
@@ -49,7 +49,7 @@ impl PeerConn {
         matches!(self.peer.role, PeerRole::Client | PeerRole::Admin)
     }
 
-    fn send(&self, frame: Control) {
+    pub(super) fn send(&self, frame: Control) {
         // A closed channel: the connection is going; its Gone follows.
         let _ = self.tx.send(frame);
     }
@@ -137,6 +137,13 @@ where
         match event {
             PeerEvent::Connected { peer, tx } => {
                 let conn = PeerConn { peer, tx };
+                if let Some(notice) = self
+                    .gate
+                    .as_ref()
+                    .and_then(|g| ring::crl_notice(&g.trust()))
+                {
+                    conn.send(notice);
+                }
                 if conn.is_client() {
                     for approval in self.pending.values() {
                         conn.send(Control::Notice(Notice::Approval(approval.clone())));
@@ -192,8 +199,9 @@ where
                 }
                 _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
             },
-            // No request of ours is outstanding yet; notices from clients
-            // are gossip this host does not take from them yet.
+            Control::Notice(Notice::Crl { crl, issuers }) => self.crl_heard(peer, &crl, &issuers),
+            // No request of ours is outstanding yet, and the rest is not
+            // a client's or another host's to tell.
             Control::Reply { .. } | Control::Notice(_) => {}
         }
     }

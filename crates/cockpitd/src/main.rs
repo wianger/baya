@@ -3,8 +3,10 @@
 //! arbitrates their coordination and carries out the session primitives.
 //! It prints what it sees, one line each: `host <id>` first, then
 //! `live <session>`, `dead <session>`, `lost <session> <why>`,
-//! `unresponsive <session> <resources held, comma-separated>` and
-//! `warning <text>`.
+//! `unresponsive <session> <resources held, comma-separated>`,
+//! `warning <text>`, `enroll <ticket>` while it waits to be enrolled, and
+//! `online <relay URLs and direct addresses, space-separated>` once its
+//! node is up.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use cockpitd::daemon::{self, Report, Settings};
 use core_ports::{PortError, PortResult, PushOutcome, PushSink, SealedPush};
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
+use store_sqlite::StoreRoot;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 
@@ -46,6 +49,18 @@ fn line(report: Report) -> String {
             format!("unresponsive {} {}", hex(&session.0), holding.join(","))
         }
         Report::Warning(text) => format!("warning {text}"),
+        Report::Enroll(ticket) => format!("enroll {ticket}"),
+        Report::Online { relays, direct } => {
+            let mut text = "online".to_owned();
+            for addr in relays
+                .into_iter()
+                .chain(direct.iter().map(ToString::to_string))
+            {
+                text.push(' ');
+                text.push_str(&addr);
+            }
+            text
+        }
     }
 }
 
@@ -70,13 +85,22 @@ fn main() -> ExitCode {
     };
     runtime.block_on(async move {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let daemon = match daemon::open(LocalIpc, NoRelay, settings, reports).await {
+        let daemon = match daemon::open(LocalIpc, NoRelay, settings, reports.clone()).await {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };
         let mut stdout = std::io::stdout();
         let host = format!("host {}", hex(&daemon.host().0));
+        let network = daemon.network().clone();
+        let peers = daemon.peers();
+        let root = StoreRoot::new(daemon.root().to_owned());
         tokio::spawn(daemon.run());
+        let warnings = reports.clone();
+        tokio::spawn(async move {
+            if let Err(e) = cockpitd::network::run(root, network, peers, reports).await {
+                let _ = warnings.send(Report::Warning(format!("off the network: {e}")));
+            }
+        });
         let mut print = |text: &str| writeln!(stdout, "{text}").and_then(|()| stdout.flush());
         if print(&host).is_err() {
             return ExitCode::SUCCESS;

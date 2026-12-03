@@ -234,6 +234,15 @@ fn register(shared: &Arc<Shared>, conn: &Connection, peer: &Peer) -> bool {
     true
 }
 
+/// What merging a CRL changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// Entries this node did not have.
+    pub new: usize,
+    /// Connected peers it revoked, now disconnected.
+    pub revoked: Vec<Peer>,
+}
+
 /// A device's endpoint.
 #[derive(Debug)]
 pub struct Node {
@@ -402,18 +411,18 @@ impl Node {
 
     /// Merges a received CRL and at once closes, with
     /// [`CloseReason::Revoked`], every connection whose chain it revokes.
-    /// Returns the peers it disconnected. The caller persists
-    /// [`trust`](Self::trust) afterwards.
+    /// When entries were new, the caller persists [`trust`](Self::trust)
+    /// and passes the list on.
     ///
     /// # Errors
     /// The list does not verify; nothing changed.
     ///
     /// # Panics
     /// If a lock is poisoned.
-    pub fn merge_crl(&self, crl: &Crl, issuers: &[AdminCert]) -> Result<Vec<Peer>, TrustError> {
+    pub fn merge_crl(&self, crl: &Crl, issuers: &[AdminCert]) -> Result<Merged, TrustError> {
         let mut live = self.shared.live.lock().expect("registry lock");
         let mut ring = self.shared.ring.lock().expect("ring lock");
-        ring.merge(crl, issuers)?;
+        let new = ring.merge(crl, issuers)?;
         let mut kicked = Vec::new();
         live.retain(|_, (peer, weak)| {
             if ring.still_trusted(peer) {
@@ -425,7 +434,10 @@ impl Node {
             kicked.push(peer.clone());
             false
         });
-        Ok(kicked)
+        Ok(Merged {
+            new,
+            revoked: kicked,
+        })
     }
 
     /// A copy of the current trust state, for persisting.

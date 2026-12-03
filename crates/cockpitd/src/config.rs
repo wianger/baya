@@ -10,11 +10,19 @@
 //!
 //! [terminal]
 //! hc = "/opt/herdr/hc"         # optional: the herdr core for agents' terminals
+//!
+//! [network]                    # optional, every key too
+//! relays = ["https://relay.example.com"]  # our own iroh-relay
+//! public_relays = true         # n0's relays as a fallback
+//! address_lookup = true        # publish and resolve addresses via n0's DNS
+//! bind = "0.0.0.0:7777"        # the UDP socket; any port when absent
+//! label = "workstation"        # the name the ticket suggests; the machine's by default
 //! ```
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -29,6 +37,44 @@ pub struct Config {
     pub repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub terminal: Terminal,
+    #[serde(default)]
+    pub network: Network,
+}
+
+/// How the host reaches and is reached by its peers.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Network {
+    pub relays: Vec<String>,
+    pub public_relays: bool,
+    pub address_lookup: bool,
+    pub bind: Option<SocketAddr>,
+    /// What the enrollment ticket suggests calling this host.
+    pub label: Option<String>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            relays: Vec::new(),
+            public_relays: true,
+            address_lookup: true,
+            bind: None,
+            label: None,
+        }
+    }
+}
+
+impl Network {
+    #[must_use]
+    pub fn to_iroh(&self) -> net_iroh::Network {
+        net_iroh::Network {
+            relays: self.relays.clone(),
+            public_relays: self.public_relays,
+            address_lookup: self.address_lookup,
+            bind: self.bind,
+        }
+    }
 }
 
 /// Where agents' terminals run (the v1 `terminal` capability).
@@ -158,6 +204,23 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(config.terminal.hc, PathBuf::from("/opt/hc"));
+        assert_eq!(config.network, Network::default());
+        let config = Config::parse(
+            "[network]\nrelays = [\"https://r.example\"]\npublic_relays = false\n\
+             bind = \"127.0.0.1:0\"\nlabel = \"box\"\n",
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            config.network,
+            Network {
+                relays: vec!["https://r.example".to_owned()],
+                public_relays: false,
+                address_lookup: true,
+                bind: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+                label: Some("box".to_owned()),
+            }
+        );
     }
 
     #[test]
@@ -168,6 +231,8 @@ mod tests {
             "[agents.a]\ncommand = []\n",
             "[agents.a]\nread_only_mode = \"plan\"\n",
             "[repos]\nweb = \"relative\"\n",
+            "[network]\nport = 1\n",
+            "[network]\nbind = \"nowhere\"\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }

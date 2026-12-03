@@ -127,8 +127,21 @@ pub(crate) struct Daemon {
     seen: std::cell::RefCell<Vec<String>>,
 }
 
+/// Keeps a test's cockpitd off the internet: direct loopback addresses
+/// only.
+pub(crate) const LOOPBACK: &str =
+    "[network]\npublic_relays = false\naddress_lookup = false\nbind = \"127.0.0.1:0\"\n";
+
 impl Daemon {
+    /// Starts cockpitd on `root`; on loopback unless its `cockpit.toml`
+    /// says how to network.
     pub(crate) fn start(root: &Path) -> Self {
+        let config = root.join("cockpit.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        if !text.contains("[network]") {
+            text.push_str(LOOPBACK);
+            std::fs::write(&config, text).unwrap();
+        }
         let mut child = Command::new(bin("cockpitd"))
             .arg("--root")
             .arg(root)

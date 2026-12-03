@@ -21,7 +21,7 @@ pub use enroll::{
 };
 pub use handshake::{HANDSHAKE_TIMEOUT, HandshakeError};
 pub use issue::{RootKey, issue_device, new_cert_id, revoke_device};
-pub use node::{Incoming, Network, Node, NodeConfig, NodeError, PeerAddr, device_id};
+pub use node::{Incoming, Merged, Network, Node, NodeConfig, NodeError, PeerAddr, device_id};
 pub use stream::{Ended, IrohSink, IrohSource, IrohStream};
 pub use transport::{IrohTransport, is_local_scope};
 pub use trust::{Peer, PeerRole, TrustError, TrustRing};

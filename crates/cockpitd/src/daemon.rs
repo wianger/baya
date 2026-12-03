@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod front;
+mod ring;
+
+pub use ring::Gate;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +82,14 @@ pub enum Report {
         holding: Vec<String>,
     },
     Warning(String),
+    /// The host is not enrolled: this ticket, shown to an Admin, enrolls
+    /// it.
+    Enroll(String),
+    /// The host's node is up, reachable here.
+    Online {
+        relays: Vec<String>,
+        direct: Vec<std::net::SocketAddr>,
+    },
 }
 
 /// Where the daemon keeps its state and how often it looks.
@@ -189,6 +200,8 @@ enum Msg {
         session: SessionId,
         approvals: Vec<PendingApproval>,
     },
+    /// The host is on the network: trust now lives here.
+    Joined(Arc<dyn Gate>),
 }
 
 /// Hands the daemon its peers' connections; made by [`Daemon::peers`].
@@ -199,6 +212,11 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// The host joined its Trust Ring; `gate` decides trust from now on.
+    pub fn joined(&self, gate: Arc<dyn Gate>) {
+        let _ = self.msgs.send(Msg::Joined(gate));
+    }
+
     /// Serves a verified peer's connection until it ends. `dialed`: this
     /// host opened it, so it opens Ch0 too.
     pub fn serve<T: Transport + 'static>(&self, transport: T, peer: net_iroh::Peer, dialed: bool) {
@@ -242,6 +260,8 @@ pub struct Daemon<I, P> {
     trust: HostTrust,
     peers: BTreeMap<u64, front::PeerConn>,
     next_peer: Arc<AtomicU64>,
+    /// Set once the host is on the network.
+    gate: Option<Arc<dyn Gate>>,
     /// Approvals waiting for a decision, by session and request.
     pending: BTreeMap<(SessionId, RequestId), PendingApproval>,
     /// Decided while a log read for pending approvals ran: the read must
@@ -273,7 +293,7 @@ pub struct Daemon<I, P> {
     settings: Settings,
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).expect("the OS provides randomness");
     bytes
@@ -345,6 +365,7 @@ pub async fn open<I, P>(
         trust,
         peers: BTreeMap::new(),
         next_peer: Arc::new(AtomicU64::new(0)),
+        gate: None,
         pending: BTreeMap::new(),
         settled: BTreeSet::new(),
         workers_dir: root.path().join("run").join("workers"),
@@ -406,6 +427,18 @@ where
     #[must_use]
     pub fn host(&self) -> DeviceId {
         self.host
+    }
+
+    /// The host's network settings, from its configuration.
+    #[must_use]
+    pub fn network(&self) -> &crate::config::Network {
+        &self.config.network
+    }
+
+    /// The host's data directory.
+    #[must_use]
+    pub fn root(&self) -> &std::path::Path {
+        self.root.path()
     }
 
     /// Where peers' connections go.
@@ -720,6 +753,7 @@ where
                 self.deliver(vec![Answer { to, outcome }]);
             }
             Msg::Peer { id, event } => self.peer_event(id, event),
+            Msg::Joined(gate) => self.gate = Some(gate),
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Pushed {
                 device,
