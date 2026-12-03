@@ -17,6 +17,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Line tables keep backtraces useful at a fraction of full debug info's
+  # size: with the whole workspace, its tests and the e2e binaries, full
+  # debug info fills the runner's disk (the linker died of SIGBUS).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   rust:

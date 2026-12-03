@@ -669,3 +669,27 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 - FCM HTTP v1：服务账号以 JWT bearer 授权（RS256，`ring` 签名，`kid` = `private_key_id`，有效期 3600 s），access token 提前 60 s 续期，被 401 拒绝即丢弃。消息为 data-only：`data = {kid, ct}`，两者都是无填充 URL-safe base64；`android.priority` 为 `HIGH` / `NORMAL`，`android.ttl` 为 `"<ttl_secs>s"`。只有 `UNREGISTERED` 映射为 `TokenInvalidated`，其余失败一律报错；错误与日志不含 token。HTTPS 用 rustls + ring + Mozilla 根证书（与 iroh 同一套 TLS 依赖，不引入 aws-lc）。APNs / UnifiedPush 仍是 relay 内 `Service` 的后续实现位，不写空壳。
 - cockpitd：`cockpit.toml` 的 `[push]`（`relay`、`relays`、`direct`）。未配置时推送以“未配置”被拒并记日志。`HostGate` 取代直接把 `Node` 当 `Gate`：合并 CRL 有新记录时同时转告 relay；节点就绪时 relay 先收到当前 CRL。
 - 测试：net-iroh `tests/push.rs`（主机被服务、客户端 / 他环主机 / 不同推送协议被拒、吊销立即断开且重连被拒）；push-client 单测；push-relay `tests/fcm.rs`（对本地 FCM 替身：断言签名用测试专用 RSA 密钥验证、token 复用、消息字段、`UNREGISTERED`、500、401 后换 token）；端到端 `testkit/tests/push.rs`：真实 cockpitd + 真实 push-relay + FCM 替身，Agent 请求审批 → 手机的推送以 HIGH 到达 FCM，手机解封得到该审批 → 手机经 Ch0 决议 → FCM 遗忘 token 后，下一次推送使主机删除注册 → Admin 发给主机的 CRL 经主机转到 relay 并落盘。FCM 替身（`testkit::FakeFcm`）供两处测试共用。
+
+### 2026-12-04 · P6：Host ↔ Host、`PeerDirectory` 与跨机探针
+
+- `PeerDirectory`：主机节点就绪后签自己的 `HostCard`。`label` 取证书（`DeviceCert`）上的名字而不是配置，`repos` 只列别名，`updated_at` 取 `max(现在, 上一张 + 1)`。卡片在每条新连接（客户端或主机）建立时整套发出，自己的卡变了也发。收到的卡逐张验证：链是本环未吊销的 `Host`、`card.host` 就是该证书的密钥、签名出自该密钥。只收比已知更新的卡，存入 `host_trust.db` 的 `peers`，再转给除来源外的所有对端。CRL 变化时、以及入网（`Joined`）时用当前 ring 复核整个目录，被吊销的主机立即被遗忘。
+- 主机间连接（正文未定，取更简单的一侧）：不维持全连接网，只在调用需要时按对端卡片拨号（`Gate::dial`：生产用网络节点，测试用内存连接）。任一方向建立的连接两边都用。拨号期间调用排队；拨号失败或连接断开时，排队和在途的调用一律以 `Refused` 结束。主机对端只能发两种请求：`Session`，且只能替自己的会话发（`caller.host` 必须等于连接对端）；以及 `Probe`。
+- 跨机原语：由目标会话所在主机执行（`spawn` 看 `target_host`，`list` 看 `host`）。转发时带上调用方和它的有效 `SpawnBudget`（根会话为 `ROOT_DEPTH`）。目标主机以 `budget.root` 判定协作树；派生的会话以调用方为 `parent`，预算减 1。被转发来的请求不再转发。不带 turn 的 `session_wait` 所需的“上次送达”记录在目标主机上，以调用方的 `SessionRef` 为键。
+- 跨机派生只允许 `Worktree`，且仓库必须是目标主机上的仓库（别名或绝对路径）。`Direct`、`Snapshot` 以及不带 `repo` 的 `Worktree` 都会被拒：父会话的工作区在另一台主机上。这是比正文更严格的一侧。
+- 死锁检测：
+  - 等待图的顶点改为 `SessionRef`。一条边归等待者的主机所有：对他机会话的 `session_wait`，在转发出去的等待持续期间，是等待者主机图中的一条边；目标主机不记录它。
+  - 新边入图之前由等待者的主机检查，包括本机等待、资源的 `claim` / `wait` 和跨机 `session_wait`。`Arbiter::chase` 从目标（或资源持有者）出发：本机就成环，立即返回 `Deadlock`；走出本机的路径各发一个探针。
+  - 探针为 `Probe{origin, target, path, hops_left}`：`path` 以 `origin` 开头、以 `target` 结尾，`hops_left` 从 16 起。收到探针的主机从 `target` 出发、避开 `path` 上已走过的会话继续走：成环就回答 `Cycle(path + 本机段)`，走出本机就转发，跳数减 1。
+  - 每个探针的时限是 2 s 乘以它还可走的跳数，相当于每跳 2 s。超时、跳数用尽或连不上，一律按无环处理。
+  - 全部无环后，请求只做本机检查再执行一次（等待期间状态可能已变）。边只在检查通过后才入图，所以并发探针永远看不到一条随后被拒的边：不会误报。两条同时闭合同一环的边可能互相看不见，这是允许的漏报。
+- `Settings.worker`：acp-worker 的路径由进程入口给出（cockpitd 用自身旁边的那个），守护核心不再自己读 `current_exe`。这样测试里在进程内运行的守护进程也能拉起真实 worker。假 Agent 的脚本从 16 轮加到 64 轮，长会话不再跑出脚本。
+- 测试：
+  - arbiter 单测：`chase` 在跨机边处停下、跳过已探过的会话、能从远端起点找回环。
+  - e2e `testkit/tests/hosts.rs`：两个守护进程在同一进程内，用内存连接互连，worker 都是真实进程。
+    - 手机把两台主机的卡互相转交，双方 `host_trust.db` 落盘。
+    - alpha 上的根会话按标签在 beta 派生（beta 的 `web` 仓库工作树），再 `send` → `wait` → `read`，并按 ID `list` beta；`direct` 跨机派生被拒。
+    - 跨两台主机的环“R（alpha）持 `res` 等 beta 上的 D，D 等它派回 alpha 的 E，E `claim(res)`”：E 得到 `E → R → D → E`，耗时小于 2 s。
+    - 跨机交替派生的链在第 4 层被预算拦下。
+    - Admin 的 CRL 吊销 beta 后，alpha 遗忘 beta 的卡，再派生到 beta 即被拒。
+  - network e2e 的手机读帧时跳过卡片 gossip。
+- CI：`CARGO_PROFILE_DEV_DEBUG=line-tables-only`。97d1f3e 的 Ubuntu 作业链接时 `ld` 被 SIGBUS 杀死，典型的磁盘写满；改用行表调试信息后 `target/` 体积大减。

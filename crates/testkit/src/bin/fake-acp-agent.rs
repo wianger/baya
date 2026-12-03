@@ -14,7 +14,8 @@ use futures::io::AllowStdIo;
 use serde_json::json;
 use testkit::acp::{Protocol, Script, Step, serve};
 
-const TURNS: usize = 16;
+/// Turns the script plays; a longer session runs past it.
+const TURNS: usize = 64;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

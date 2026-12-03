@@ -66,9 +66,15 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(e) => return fail(&format!("cannot start the async runtime: {e}")),
     };
+    // The acp-worker installed beside this program.
+    let worker = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name(format!("acp-worker{}", std::env::consts::EXE_SUFFIX)),
+        Err(e) => return fail(&format!("cannot find cockpitd itself: {e}")),
+    };
     let settings = Settings {
         root: PathBuf::from(root),
         scan_every: SCAN_EVERY,
+        worker,
     };
     runtime.block_on(async move {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();

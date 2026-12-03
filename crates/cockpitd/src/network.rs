@@ -18,20 +18,21 @@ use net_iroh::{EnrollListener, Incoming, Node, NodeConfig, PeerRole, TrustRing, 
 use store_sqlite::{HostTrust, Ring, StoreRoot};
 use tokio::sync::mpsc;
 
-use crate::daemon::{Gate, Handle, Report, random};
+use crate::daemon::{Dialing, Gate, Handle, Report, random};
 use crate::push::Pusher;
 use core_schema::frozen::cert::AdminCert as Issuer;
-use net_iroh::{Network, TrustError};
+use net_iroh::{Network, PeerAddr, TrustError};
 
 /// Who may connect to a host.
 const ACCEPT: [PeerRole; 3] = [PeerRole::Admin, PeerRole::Client, PeerRole::Host];
 
 /// Where the host's trust decisions take effect: its node, which closes
 /// the connections a CRL revokes, and the push relay, which learns of
-/// every new entry.
+/// every new entry. Other hosts are dialed through the node too.
 struct HostGate {
     node: Arc<Node>,
     pusher: Pusher,
+    peers: Handle,
 }
 
 impl Gate for HostGate {
@@ -46,6 +47,19 @@ impl Gate for HostGate {
 
     fn trust(&self) -> TrustRing {
         self.node.trust()
+    }
+
+    fn dial(&self, addr: PeerAddr) -> Dialing {
+        let (node, peers) = (self.node.clone(), self.peers.clone());
+        Box::pin(async move {
+            let transport = node
+                .connect(&addr, &[PeerRole::Host])
+                .await
+                .map_err(|e| e.to_string())?;
+            let peer = transport.peer().clone();
+            peers.serve(transport, peer, true);
+            Ok(())
+        })
     }
 }
 
@@ -90,10 +104,12 @@ pub async fn run(
     peers.joined(Arc::new(HostGate {
         node: node.clone(),
         pusher: pusher.clone(),
+        peers: peers.clone(),
     }));
     pusher.joined(&node).await;
     node.online().await;
     let addr = node.addr();
+    peers.online(addr.relays.clone(), addr.direct.clone());
     let _ = reports.send(Report::Online {
         relays: addr.relays,
         direct: addr.direct,

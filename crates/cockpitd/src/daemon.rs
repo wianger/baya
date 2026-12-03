@@ -17,9 +17,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod front;
+mod hosts;
 mod ring;
+mod sessions;
 
-pub use ring::Gate;
+pub use ring::{Dialing, Gate};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,18 +30,15 @@ use core_ports::{
     EventStore as _, IndexStore as _, PortResult, PushOutcome, PushSink, Transport, WorkerEndpoint,
     WorkerIpc,
 };
-use core_schema::collab::{
-    Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil, Workspace,
-    WorkspaceMode,
-};
-use core_schema::control::{PendingApproval, Reply};
+use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
+use core_schema::control::{PendingApproval, Reply, Request, SignedHostCard};
 use core_schema::event::Event;
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
-use core_schema::worker::{CoordOutcome, CoordRequest, WorkerRequest};
+use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found};
 use store_sqlite::{Access, HostTrust, SqliteEventStore, SqliteIndexStore, StoreRoot};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -48,6 +47,7 @@ use crate::collab::{self, Until};
 use crate::config::Config;
 use crate::launch::{self, Launch, Plan};
 use crate::link::{self, Heard, Link};
+pub use hosts::PROBE_HOP;
 
 /// How long the first scan's workers have to report what they hold.
 pub const BARRIER: Duration = Duration::from_secs(5);
@@ -97,6 +97,8 @@ pub enum Report {
 pub struct Settings {
     pub root: PathBuf,
     pub scan_every: Duration,
+    /// The acp-worker program spawned sessions run in.
+    pub worker: PathBuf,
 }
 
 /// A session as cockpitd knows it: what its log says it was started as.
@@ -138,8 +140,39 @@ struct Wait {
     wake_on_blocked: bool,
 }
 
+/// Where the answer to a session primitive goes: the worker of one of
+/// this host's sessions, or a host's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum To {
+    Worker(Ticket),
+    Peer { peer: u64, id: u32 },
+}
+
+impl To {
+    fn is_from(&self, session: SessionId) -> bool {
+        matches!(self, Self::Worker(t) if t.session == session)
+    }
+}
+
+/// What to carry on with once probes come back clear.
+#[derive(Clone, Debug)]
+enum Then {
+    Resource(Ticket, ResourceRequest),
+    Session(Ticket, SessionRequest),
+}
+
+impl Then {
+    fn ticket(&self) -> Ticket {
+        match self {
+            Self::Resource(t, _) | Self::Session(t, _) => *t,
+        }
+    }
+}
+
 struct Spawning {
-    ticket: Ticket,
+    to: To,
+    /// Who asked for it.
+    caller: SessionRef,
     prompt: String,
     mode: Option<collab::Mode>,
     prompt_id: PromptId,
@@ -171,14 +204,35 @@ enum Msg {
         status: String,
     },
     Answer {
-        to: Ticket,
+        to: To,
+        caller: SessionRef,
         outcome: CoordOutcome,
-        /// A prompt reached `target` for this turn.
+        /// A prompt of the caller's reached this session in this turn.
         delivered: Option<(SessionId, TurnId)>,
     },
     WaitChecked {
-        ticket: Ticket,
+        to: To,
         result: Option<core_schema::collab::Waited>,
+    },
+    /// The probes before `then` came back: the cycle one found, if any.
+    Chased {
+        then: Then,
+        cycle: Option<Vec<SessionRef>>,
+    },
+    /// Another host's answer to a primitive forwarded there; `wait` is
+    /// the edge it held in this host's graph.
+    Forwarded {
+        to: To,
+        wait: Option<Ticket>,
+        reply: Reply,
+    },
+    DialFailed {
+        host: DeviceId,
+        why: String,
+    },
+    Online {
+        relays: Vec<String>,
+        direct: Vec<std::net::SocketAddr>,
     },
     Peer {
         id: u64,
@@ -215,6 +269,11 @@ impl Handle {
     /// The host joined its Trust Ring; `gate` decides trust from now on.
     pub fn joined(&self, gate: Arc<dyn Gate>) {
         let _ = self.msgs.send(Msg::Joined(gate));
+    }
+
+    /// The host's node is up and reachable there.
+    pub fn online(&self, relays: Vec<String>, direct: Vec<std::net::SocketAddr>) {
+        let _ = self.msgs.send(Msg::Online { relays, direct });
     }
 
     /// Serves a verified peer's connection until it ends. `dialed`: this
@@ -257,8 +316,23 @@ pub struct Daemon<I, P> {
     ipc: I,
     push_sink: P,
     host: DeviceId,
+    /// The host's key: it signs the host's card.
+    key: ed25519_dalek::SigningKey,
+    /// What its certificate calls this host, once enrolled.
+    label: Option<String>,
     trust: HostTrust,
     peers: BTreeMap<u64, front::PeerConn>,
+    /// This host's card, once its node is up.
+    card: Option<SignedHostCard>,
+    /// The `PeerDirectory`: the newest verified card of every other host.
+    directory: BTreeMap<DeviceId, SignedHostCard>,
+    /// A connection with each host connected.
+    hosts: BTreeMap<DeviceId, u64>,
+    /// Calls to hosts waiting for their reply, by request ID.
+    calls: BTreeMap<u32, (u64, oneshot::Sender<Reply>)>,
+    next_call: u32,
+    /// Calls waiting for a host to be dialed.
+    queued: BTreeMap<DeviceId, Vec<(Request, oneshot::Sender<Reply>)>>,
     next_peer: Arc<AtomicU64>,
     /// Set once the host is on the network.
     gate: Option<Arc<dyn Gate>>,
@@ -283,9 +357,9 @@ pub struct Daemon<I, P> {
     /// Live at the first scan and not yet heard from.
     barrier: Option<(BTreeSet<SessionId>, Instant)>,
     members: BTreeMap<SessionId, Member>,
-    waits: BTreeMap<Ticket, Wait>,
+    waits: BTreeMap<To, Wait>,
     /// The last turn each caller's prompt reached each target in.
-    delivered: BTreeMap<(SessionId, SessionId), TurnId>,
+    delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
     msgs: mpsc::UnboundedSender<Msg>,
     inbox: mpsc::UnboundedReceiver<Msg>,
@@ -317,12 +391,16 @@ pub async fn open<I, P>(
     let root = StoreRoot::new(settings.root.clone());
     let config = Config::load(root.path()).map_err(|e| e.to_string())?;
     let trust = HostTrust::open(&root, random).map_err(|e| e.to_string())?;
-    let secret = trust.secret_key().map_err(|e| e.to_string())?;
-    let host = DeviceId(
-        ed25519_dalek::SigningKey::from_bytes(&secret)
-            .verifying_key()
-            .to_bytes(),
-    );
+    let key =
+        ed25519_dalek::SigningKey::from_bytes(&trust.secret_key().map_err(|e| e.to_string())?);
+    let host = DeviceId(key.verifying_key().to_bytes());
+    let directory = trust
+        .cards()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter_map(|bytes| core_schema::codec::decode::<SignedHostCard>(bytes).ok())
+        .map(|signed| (signed.card.host, signed))
+        .collect();
     let index_fresh = !root.index_path().exists();
     let index = SqliteIndexStore::open(&root).map_err(|e| e.to_string())?;
     let index_fresh = index_fresh || index.was_recreated();
@@ -362,8 +440,16 @@ pub async fn open<I, P>(
         ipc,
         push_sink,
         host,
+        key,
+        label: None,
         trust,
         peers: BTreeMap::new(),
+        card: None,
+        directory,
+        hosts: BTreeMap::new(),
+        calls: BTreeMap::new(),
+        next_call: 0,
+        queued: BTreeMap::new(),
         next_peer: Arc::new(AtomicU64::new(0)),
         gate: None,
         pending: BTreeMap::new(),
@@ -627,7 +713,7 @@ where
             conn.task.abort();
         }
         self.arbiter.frozen(session);
-        self.waits.retain(|t, _| t.session != session);
+        self.waits.retain(|to, _| !to.is_from(session));
         let retry = if let Some(retry) = self.unresponsive.get(&session) {
             Retry {
                 at: Instant::now() + retry.delay,
@@ -670,7 +756,7 @@ where
                 self.barrier = None;
             }
         }
-        self.waits.retain(|t, _| t.session != session);
+        self.waits.retain(|to, _| !to.is_from(session));
         let answers = self.arbiter.gone(session);
         self.settle(answers).await;
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
@@ -744,16 +830,32 @@ where
             }
             Msg::Answer {
                 to,
+                caller,
                 outcome,
                 delivered,
             } => {
                 if let Some((target, turn)) = delivered {
-                    self.delivered.insert((to.session, target), turn);
+                    self.delivered.insert((caller, target), turn);
                 }
-                self.deliver(vec![Answer { to, outcome }]);
+                self.answer(to, outcome);
             }
+            Msg::Chased { then, cycle } => match (cycle, then) {
+                (Some(cycle), then) => {
+                    self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
+                }
+                (None, Then::Resource(ticket, request)) => {
+                    self.resource(ticket, request, true).await;
+                }
+                (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
+            },
+            Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
+            Msg::DialFailed { host, why } => self.dial_failed(host, &why),
+            Msg::Online { relays, direct } => self.online(relays, &direct),
             Msg::Peer { id, event } => self.peer_event(id, event),
-            Msg::Joined(gate) => self.gate = Some(gate),
+            Msg::Joined(gate) => {
+                self.directory_revoked(&gate.trust());
+                self.gate = Some(gate);
+            }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Pushed {
                 device,
@@ -768,14 +870,9 @@ where
                     .collect();
                 self.pending_found(session, approvals);
             }
-            Msg::WaitChecked { ticket, result } => {
-                let Some(waited) = result else { return };
-                if self.waits.remove(&ticket).is_some() {
-                    self.arbiter.session_waited(ticket);
-                    self.deliver(vec![Answer {
-                        to: ticket,
-                        outcome: CoordOutcome::Waited(waited),
-                    }]);
+            Msg::WaitChecked { to, result } => {
+                if let Some(waited) = result {
+                    self.wait_checked(to, waited);
                 }
             }
         }
@@ -820,11 +917,8 @@ where
                     return;
                 }
                 match request {
-                    CoordRequest::Resource(request) => {
-                        let answers = self.arbiter.request(ticket, request);
-                        self.settle(answers).await;
-                    }
-                    CoordRequest::Session(request) => self.session(ticket, request),
+                    CoordRequest::Resource(request) => self.resource(ticket, request, false).await,
+                    CoordRequest::Session(request) => self.session(ticket, request, false),
                 }
             }
             Heard::Event(persisted) => {
@@ -839,6 +933,26 @@ where
         }
     }
 
+    /// A resource request. `chased`: the probes it needed came back
+    /// clear; the arbiter's own check is the last word.
+    async fn resource(&mut self, ticket: Ticket, request: ResourceRequest, chased: bool) {
+        if !chased
+            && let ResourceRequest::Claim { resource } | ResourceRequest::Wait { resource } =
+                &request
+            && let Some(holder) = self.arbiter.holder(resource)
+            && holder != ticket.session
+            && self.chased_first(
+                self.me(ticket.session),
+                self.me(holder),
+                Then::Resource(ticket, request.clone()),
+            )
+        {
+            return;
+        }
+        let answers = self.arbiter.request(ticket, request);
+        self.settle(answers).await;
+    }
+
     fn ended(&mut self, session: SessionId, why: String) {
         let was_heard = self.conns.get(&session).is_some_and(|c| c.heard);
         if was_heard {
@@ -846,7 +960,7 @@ where
             // stays held, and it is reconnected at once if it lives.
             self.conns.remove(&session);
             self.arbiter.frozen(session);
-            self.waits.retain(|t, _| t.session != session);
+            self.waits.retain(|to, _| !to.is_from(session));
             self.unresponsive.insert(
                 session,
                 Retry {
@@ -879,217 +993,6 @@ where
         for Answer { to, outcome } in answers {
             if let Some(link) = self.conns.get(&to.session).and_then(|c| c.link.as_ref()) {
                 link.tell(WorkerRequest::Coordinated { id: to.id, outcome });
-            }
-        }
-    }
-
-    fn answer(&self, to: Ticket, outcome: CoordOutcome) {
-        self.deliver(vec![Answer { to, outcome }]);
-    }
-
-    /// Runs `work` as a task whose outcome answers `to`.
-    fn task<F>(&self, to: Ticket, work: F)
-    where
-        F: Future<Output = (CoordOutcome, Option<(SessionId, TurnId)>)> + Send + 'static,
-    {
-        let msgs = self.msgs.clone();
-        tokio::spawn(async move {
-            let (outcome, delivered) = work.await;
-            let _ = msgs.send(Msg::Answer {
-                to,
-                outcome,
-                delivered,
-            });
-        });
-    }
-
-    // ------------------------------------------------------------ sessions
-
-    fn session(&mut self, ticket: Ticket, request: SessionRequest) {
-        let Some(root) = self.root_of(ticket.session) else {
-            self.answer(
-                ticket,
-                CoordOutcome::Refused("this session's origin is not known yet; retry".to_owned()),
-            );
-            return;
-        };
-        let outcome = match request {
-            SessionRequest::Spawn(spawn) => self.spawn(ticket, root, spawn),
-            SessionRequest::Send {
-                target,
-                prompt,
-                steering,
-            } => self.send(ticket, root, target, prompt, steering),
-            SessionRequest::Wait {
-                target,
-                until,
-                wake_on_blocked,
-            } => self.wait(ticket, root, target, until, wake_on_blocked),
-            SessionRequest::Read { target, view } => {
-                self.target(root, target).map(|(target, m)| {
-                    let (store, workspace) = (self.root.clone(), m.workspace.clone());
-                    self.task(ticket, async move {
-                        let outcome = match collab::read(&store, target, &workspace, view).await {
-                            Ok(read) => CoordOutcome::Read(read),
-                            Err(why) => CoordOutcome::Refused(why),
-                        };
-                        (outcome, None)
-                    });
-                })
-            }
-            SessionRequest::List { host } => self.list(ticket, root, host.as_deref()),
-            SessionRequest::Cancel { target } => {
-                self.target(root, target).and_then(|(target, _)| {
-                    let link = self
-                        .link(target)
-                        .cloned()
-                        .ok_or("the session is not running")?;
-                    self.task(ticket, async move {
-                        let outcome = match collab::abort(&link).await {
-                            Ok(()) => CoordOutcome::Cancelled,
-                            Err(why) => CoordOutcome::Refused(why),
-                        };
-                        (outcome, None)
-                    });
-                    Ok(())
-                })
-            }
-        };
-        if let Err(why) = outcome {
-            self.answer(ticket, CoordOutcome::Refused(why));
-        }
-    }
-
-    /// Whether `name` (a host ID or label) is this host.
-    fn is_me(&self, name: &str) -> bool {
-        name == hex(&self.host.0)
-    }
-
-    /// A session of the caller's tree on this host.
-    fn target(&self, root: SessionRef, target: SessionRef) -> Result<(SessionId, &Member), String> {
-        if target.host != self.host {
-            return Err(format!(
-                "host {} is not in this host's Trust Ring",
-                hex(&target.host.0)
-            ));
-        }
-        self.members
-            .get(&target.session)
-            .filter(|_| self.root_of(target.session) == Some(root))
-            .map(|m| (target.session, m))
-            .ok_or_else(|| format!("no session {} in your collaboration tree", target.text()))
-    }
-
-    /// Sessions of the tree alive here, or about to be.
-    fn alive_in_tree(&self, root: SessionRef) -> usize {
-        let alive = |s: &SessionId| {
-            self.conns.contains_key(s)
-                || self.unresponsive.contains_key(s)
-                || self.spawning.contains_key(s)
-        };
-        let members = self
-            .members
-            .keys()
-            .filter(|s| alive(s) && self.root_of(**s) == Some(root));
-        let unknown = self
-            .spawning
-            .iter()
-            .filter(|(s, p)| !self.members.contains_key(s) && p.root == root);
-        members.count() + unknown.count()
-    }
-
-    fn spawn(&mut self, ticket: Ticket, root: SessionRef, spawn: Spawn) -> Result<(), String> {
-        let caller = self.members.get(&ticket.session).ok_or("unknown caller")?;
-        let remaining = caller
-            .budget
-            .map_or(SpawnBudget::ROOT_DEPTH, |b| b.remaining_depth);
-        if remaining == 0 {
-            return Err(format!(
-                "the spawn budget is used up: a tree is at most {} levels deep",
-                SpawnBudget::ROOT_DEPTH
-            ));
-        }
-        if let Some(host) = &spawn.target_host
-            && !self.is_me(host)
-        {
-            return Err(format!("no host {host} in this host's Trust Ring"));
-        }
-        if self.alive_in_tree(root) >= TREE_QUOTA {
-            return Err(format!(
-                "your collaboration tree already has {TREE_QUOTA} live sessions on this host"
-            ));
-        }
-        let agent = self.config.agents.get(&spawn.agent).ok_or_else(|| {
-            let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
-            format!(
-                "no agent {} on this host; it has: {}",
-                spawn.agent,
-                known.join(", ")
-            )
-        })?;
-        let source = self.source(&caller.workspace, &spawn)?;
-        let mode = match (&spawn.mode, spawn.workspace) {
-            (Some(mode), _) => Some(collab::Mode::Required(mode.clone())),
-            (None, WorkspaceMode::Snapshot) => agent.read_only_mode.clone().map(collab::Mode::Hint),
-            (None, _) => None,
-        };
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        let session = SessionId::from_v7(now_ms, random());
-        let launch = Launch {
-            root: self.root.path().to_owned(),
-            session,
-            agent: spawn.agent.clone(),
-            command: agent.command.clone(),
-            parent: self.me(ticket.session),
-            budget: SpawnBudget {
-                remaining_depth: remaining - 1,
-                root,
-            },
-            hc: self.config.terminal.hc.clone(),
-        };
-        let plan = Plan {
-            session,
-            mode: spawn.workspace,
-            source,
-            base: spawn.base.clone(),
-        };
-        self.spawning.insert(
-            session,
-            Spawning {
-                ticket,
-                prompt: spawn.prompt,
-                mode,
-                prompt_id: PromptId(random()),
-                root,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
-            },
-        );
-        self.launch(launch, plan);
-        Ok(())
-    }
-
-    /// Where a spawn's workspace comes from: a worktree's repository, else
-    /// the parent's workspace.
-    fn source(&self, parent: &Workspace, spawn: &Spawn) -> Result<PathBuf, String> {
-        let parent_dir = PathBuf::from(&parent.path);
-        match spawn.workspace {
-            WorkspaceMode::Worktree => match &spawn.repo {
-                Some(name) => self.config.repo(name).ok_or_else(|| {
-                    format!("no repository {name}: not an alias here, nor an absolute path")
-                }),
-                None => Ok(parent_dir),
-            },
-            WorkspaceMode::Direct | WorkspaceMode::Snapshot => {
-                if spawn.repo.is_some() || spawn.base.is_some() {
-                    return Err("repo and base go with a worktree".to_owned());
-                }
-                Ok(parent_dir)
             }
         }
     }
@@ -1127,183 +1030,6 @@ where
                 }
             }
         });
-    }
-
-    fn spawn_failed(&mut self, session: SessionId, why: &str) {
-        if let Some(spawning) = self.spawning.remove(&session) {
-            self.answer(
-                spawning.ticket,
-                CoordOutcome::Refused(format!(
-                    "could not start {}: {why}",
-                    self.me(session).text()
-                )),
-            );
-        }
-    }
-
-    /// A spawned worker is up: its first turn.
-    fn started(&mut self, session: SessionId) {
-        let Some(spawning) = self.spawning.remove(&session) else {
-            return;
-        };
-        let Some(link) = self.link(session).cloned() else {
-            return;
-        };
-        let me = self.me(session);
-        self.task(spawning.ticket, async move {
-            match collab::start(&link, spawning.mode, &spawning.prompt, spawning.prompt_id).await {
-                Ok(turn) => (
-                    CoordOutcome::Spawned { session: me, turn },
-                    Some((session, turn)),
-                ),
-                Err(why) => (
-                    CoordOutcome::Refused(format!("{} started, but {why}", me.text())),
-                    None,
-                ),
-            }
-        });
-    }
-
-    fn send(
-        &self,
-        ticket: Ticket,
-        root: SessionRef,
-        target: SessionRef,
-        prompt: String,
-        steering: bool,
-    ) -> Result<(), String> {
-        let (target, _) = self.target(root, target)?;
-        let link = self
-            .link(target)
-            .cloned()
-            .ok_or("the session is not running")?;
-        let id = PromptId(random());
-        self.task(ticket, async move {
-            match collab::send(&link, &prompt, steering, id).await {
-                Ok(delivery) => {
-                    let turn = match delivery {
-                        core_schema::collab::Delivery::Started(t)
-                        | core_schema::collab::Delivery::Queued(t)
-                        | core_schema::collab::Delivery::Steered(t)
-                        | core_schema::collab::Delivery::SteerQueued(t) => t,
-                    };
-                    (CoordOutcome::Sent(delivery), Some((target, turn)))
-                }
-                Err(why) => (CoordOutcome::Refused(why), None),
-            }
-        });
-        Ok(())
-    }
-
-    fn wait(
-        &mut self,
-        ticket: Ticket,
-        root: SessionRef,
-        target: SessionRef,
-        until: WaitUntil,
-        wake_on_blocked: bool,
-    ) -> Result<(), String> {
-        let (target, _) = self.target(root, target)?;
-        let until = match until {
-            WaitUntil::Turn(Some(turn)) => Until::Turn(turn),
-            WaitUntil::Turn(None) => Until::Turn(
-                *self
-                    .delivered
-                    .get(&(ticket.session, target))
-                    .ok_or("you have sent it nothing yet; name the turn to wait for")?,
-            ),
-            WaitUntil::Idle => Until::Idle,
-        };
-        if let Err(deadlock) = self.arbiter.wait_for_session(ticket, target) {
-            self.answer(ticket, deadlock);
-            return Ok(());
-        }
-        self.waits.insert(
-            ticket,
-            Wait {
-                target,
-                until,
-                wake_on_blocked,
-            },
-        );
-        self.check(ticket);
-        Ok(())
-    }
-
-    /// Checks one wait against its target's state.
-    fn check(&self, ticket: Ticket) {
-        let Some(wait) = self.waits.get(&ticket) else {
-            return;
-        };
-        let link = self.link(wait.target).cloned();
-        let gone = !self.conns.contains_key(&wait.target)
-            && !self.unresponsive.contains_key(&wait.target)
-            && !self.spawning.contains_key(&wait.target);
-        let (root, target, until, wake) = (
-            self.root.clone(),
-            wait.target,
-            wait.until,
-            wait.wake_on_blocked,
-        );
-        let msgs = self.msgs.clone();
-        tokio::spawn(async move {
-            let result = collab::check(&root, target, link.as_ref(), until, wake, gone).await;
-            let _ = msgs.send(Msg::WaitChecked { ticket, result });
-        });
-    }
-
-    /// Checks every wait on `target`.
-    fn recheck(&self, target: SessionId) {
-        for (ticket, wait) in &self.waits {
-            if wait.target == target {
-                self.check(*ticket);
-            }
-        }
-    }
-
-    fn list(&self, ticket: Ticket, root: SessionRef, host: Option<&str>) -> Result<(), String> {
-        if let Some(host) = host
-            && !self.is_me(host)
-        {
-            return Err(format!("no host {host} in this host's Trust Ring"));
-        }
-        let members: Vec<(SessionId, Member, Liveness, Option<Link>)> = self
-            .members
-            .iter()
-            .filter(|(s, _)| self.root_of(**s) == Some(root))
-            .map(|(s, m)| {
-                let liveness = if self.conns.get(s).is_some_and(|c| c.heard) {
-                    Liveness::Live
-                } else if self.unresponsive.contains_key(s) {
-                    Liveness::Unresponsive
-                } else {
-                    Liveness::Dead
-                };
-                (*s, m.clone(), liveness, self.link(*s).cloned())
-            })
-            .collect();
-        let host = self.host;
-        self.task(ticket, async move {
-            let mut sessions = Vec::new();
-            for (session, member, liveness, link) in members {
-                let status = match &link {
-                    Some(link) => collab::status(link).await.ok(),
-                    None => None,
-                };
-                sessions.push(SessionSummary {
-                    session: SessionRef { host, session },
-                    parent: member.parent,
-                    agent: member.agent,
-                    liveness,
-                    running: status.as_ref().and_then(|s| s.running),
-                    approvals: status
-                        .as_ref()
-                        .map_or(0, |s| u32::try_from(s.approvals.len()).unwrap_or(u32::MAX)),
-                });
-            }
-            (CoordOutcome::Sessions(sessions), None)
-        });
-        Ok(())
     }
 }
 

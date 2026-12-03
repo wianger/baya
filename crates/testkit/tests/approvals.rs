@@ -161,6 +161,7 @@ async fn start(root: &std::path::Path) -> (DeviceId, daemon::Handle, MemPushSink
         Settings {
             root: root.to_owned(),
             scan_every: Duration::from_millis(200),
+            worker: support::bin("acp-worker"),
         },
         reports,
     )

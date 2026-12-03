@@ -6,6 +6,12 @@
 //! cycle is refused at once, and so is a claim whose holder already waits,
 //! through the graph, for the claimant: retrying could never succeed.
 //!
+//! A `session_wait` may point at a session on another host. This host
+//! knows where such a session's own waits lead only by asking its host:
+//! [`Arbiter::chase`] reports the paths that leave the host, for the
+//! daemon to follow with probes (design §6, edge chasing) before it makes
+//! the request. The arbiter's own checks stop at those edges.
+//!
 //! Pure: callers feed it requests and deliver the answers it returns, which
 //! may be for other sessions (a release grants a waiter; a notify wakes
 //! listeners). Every change to who holds what is also recorded, to be
@@ -31,6 +37,17 @@ pub struct Answer {
     pub outcome: CoordOutcome,
 }
 
+/// Where the waits from a session lead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chase {
+    /// Back to the origin: the sessions on the way, the start first and the
+    /// origin last.
+    Cycle(Vec<SessionRef>),
+    /// Not here; these paths (the start first) end at sessions of other
+    /// hosts, whose waits only their hosts know.
+    Open(Vec<Vec<SessionRef>>),
+}
+
 /// A change to the lock table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -45,8 +62,8 @@ pub struct Arbiter {
     /// Waiters per resource, first come first served.
     queues: BTreeMap<String, VecDeque<Ticket>>,
     listeners: BTreeMap<String, Vec<Ticket>>,
-    /// `session_wait`s: who waits for which session.
-    session_waits: BTreeMap<Ticket, SessionId>,
+    /// `session_wait`s: who waits for which session, here or elsewhere.
+    session_waits: BTreeMap<Ticket, SessionRef>,
     changes: Vec<Change>,
 }
 
@@ -90,8 +107,8 @@ impl Arbiter {
         match request {
             ResourceRequest::Claim { resource } => match self.holders.get(&resource) {
                 Some(&holder) if holder != from.session => {
-                    now(match self.path(holder, from.session) {
-                        Some(path) => self.deadlock(from.session, &path),
+                    now(match self.cycle(self.me(holder), from.session) {
+                        Some(path) => self.deadlock(from.session, path),
                         None => CoordOutcome::Busy { holder },
                     })
                 }
@@ -117,8 +134,8 @@ impl Arbiter {
                 }
                 Some(&holder) if holder == from.session => now(CoordOutcome::Held),
                 Some(&holder) => {
-                    if let Some(path) = self.path(holder, from.session) {
-                        return now(self.deadlock(from.session, &path));
+                    if let Some(path) = self.cycle(self.me(holder), from.session) {
+                        return now(self.deadlock(from.session, path));
                     }
                     self.queues.entry(resource).or_default().push_back(from);
                     Vec::new()
@@ -158,10 +175,10 @@ impl Arbiter {
     pub fn wait_for_session(
         &mut self,
         from: Ticket,
-        target: SessionId,
+        target: SessionRef,
     ) -> Result<(), CoordOutcome> {
-        if let Some(path) = self.path(target, from.session) {
-            return Err(self.deadlock(from.session, &path));
+        if let Some(path) = self.cycle(target, from.session) {
+            return Err(self.deadlock(from.session, path));
         }
         self.session_waits.insert(from, target);
         Ok(())
@@ -254,25 +271,26 @@ impl Arbiter {
         .collect()
     }
 
-    fn deadlock(&self, from: SessionId, path: &[SessionId]) -> CoordOutcome {
-        let cycle = std::iter::once(from)
-            .chain(path.iter().copied())
-            .map(|session| SessionRef {
-                host: self.host,
-                session,
-            })
-            .collect();
+    fn me(&self, session: SessionId) -> SessionRef {
+        SessionRef {
+            host: self.host,
+            session,
+        }
+    }
+
+    fn deadlock(&self, from: SessionId, path: Vec<SessionRef>) -> CoordOutcome {
+        let cycle = std::iter::once(self.me(from)).chain(path).collect();
         CoordOutcome::Deadlock { cycle }
     }
 
-    /// Sessions `from` waits for, directly: holders of what it waits on and
-    /// the sessions it waits for.
-    fn waits_for(&self, from: SessionId) -> BTreeSet<SessionId> {
+    /// The sessions a session of this host waits for, directly: holders of
+    /// what it waits on and the sessions it waits for.
+    fn waits_for(&self, from: SessionId) -> BTreeSet<SessionRef> {
         let holders = self
             .queues
             .iter()
             .filter(|(_, waiters)| waiters.iter().any(|t| t.session == from))
-            .filter_map(|(resource, _)| self.holders.get(resource).copied());
+            .filter_map(|(resource, _)| self.holders.get(resource).map(|h| self.me(*h)));
         let targets = self
             .session_waits
             .iter()
@@ -281,25 +299,41 @@ impl Arbiter {
         holders.chain(targets).collect()
     }
 
-    /// A chain of waits from `from` to `to`, `from` first, if there is one.
-    fn path(&self, from: SessionId, to: SessionId) -> Option<Vec<SessionId>> {
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![vec![from]];
+    /// A chain of this host's waits from `start` back to `origin`.
+    fn cycle(&self, start: SessionRef, origin: SessionId) -> Option<Vec<SessionRef>> {
+        match self.chase(start, self.me(origin), &[]) {
+            Chase::Cycle(path) => Some(path),
+            Chase::Open(_) => None,
+        }
+    }
+
+    /// Follows the waits from `start`, looking for `origin`, never through
+    /// a session of `avoid` (where a probe has been already). A cycle
+    /// found here wins over paths that leave the host.
+    #[must_use]
+    pub fn chase(&self, start: SessionRef, origin: SessionRef, avoid: &[SessionRef]) -> Chase {
+        let mut seen: BTreeSet<SessionRef> = avoid.iter().copied().collect();
+        let mut open = Vec::new();
+        let mut stack = vec![vec![start]];
         while let Some(path) = stack.pop() {
-            let last = *path.last().expect("paths are never empty");
-            if last == to {
-                return Some(path);
+            let Some(&last) = path.last() else { continue };
+            if last == origin {
+                return Chase::Cycle(path);
             }
             if !seen.insert(last) {
                 continue;
             }
-            for next in self.waits_for(last) {
+            if last.host != self.host {
+                open.push(path);
+                continue;
+            }
+            for next in self.waits_for(last.session) {
                 let mut longer = path.clone();
                 longer.push(next);
                 stack.push(longer);
             }
         }
-        None
+        Chase::Open(open)
     }
 }
 
@@ -484,7 +518,7 @@ mod tests {
         let mut arb = Arbiter::new(HOST);
         // A holds x and waits for session B.
         arb.request(t(A, 1), claim("x"));
-        assert_eq!(arb.wait_for_session(t(A, 2), B), Ok(()));
+        assert_eq!(arb.wait_for_session(t(A, 2), r(B)), Ok(()));
         // B claiming x could never succeed.
         assert_eq!(
             arb.request(t(B, 1), claim("x")),
@@ -501,7 +535,7 @@ mod tests {
             CoordOutcome::Deadlock { .. }
         ));
         assert_eq!(
-            arb.wait_for_session(t(B, 3), A),
+            arb.wait_for_session(t(B, 3), r(A)),
             Err(CoordOutcome::Deadlock {
                 cycle: vec![r(B), r(A), r(B)]
             })
@@ -513,9 +547,40 @@ mod tests {
         );
         // Once A's wait is over, B may wait for A.
         arb.session_waited(t(A, 2));
-        assert_eq!(arb.wait_for_session(t(B, 3), A), Ok(()));
+        assert_eq!(arb.wait_for_session(t(B, 3), r(A)), Ok(()));
         // A session never waits for itself.
-        assert!(arb.wait_for_session(t(C, 2), C).is_err());
+        assert!(arb.wait_for_session(t(C, 2), r(C)).is_err());
+    }
+
+    #[test]
+    fn a_chase_stops_where_the_waits_leave_the_host() {
+        const ELSEWHERE: DeviceId = DeviceId([0xe; 32]);
+        let far = |session| SessionRef {
+            host: ELSEWHERE,
+            session,
+        };
+        let mut arb = Arbiter::new(HOST);
+        // A holds x and waits for a session on another host; B waits for x.
+        arb.request(t(A, 1), claim("x"));
+        assert_eq!(arb.wait_for_session(t(A, 2), far(C)), Ok(()));
+        assert_eq!(arb.request(t(B, 1), wait("x")), Vec::new());
+        // From B the waits lead off the host by way of A.
+        assert_eq!(
+            arb.chase(r(B), far(B), &[]),
+            Chase::Open(vec![vec![r(B), r(A), far(C)]])
+        );
+        // Not past where a probe has been.
+        assert_eq!(arb.chase(r(B), far(B), &[r(A)]), Chase::Open(Vec::new()));
+        // A probe from the far session C finds the way back to it.
+        assert_eq!(
+            arb.chase(r(B), far(C), &[]),
+            Chase::Cycle(vec![r(B), r(A), far(C)])
+        );
+        // On its own, the arbiter sees no cycle through the other host.
+        assert_eq!(
+            arb.request(t(C, 1), claim("x")),
+            vec![answer(t(C, 1), CoordOutcome::Busy { holder: A })]
+        );
     }
 
     #[test]

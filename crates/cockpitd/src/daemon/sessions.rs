@@ -1,0 +1,620 @@
+//! The session primitives (design §6), for this host's agents and, over
+//! Ch0, for agents of other hosts.
+//!
+//! A primitive is carried out on the host of the session it acts on: one
+//! that names another host is forwarded there, with the caller and its
+//! `SpawnBudget`, and that host's answer is the caller's. Every primitive
+//! acts within the caller's collaboration tree only, the tree its
+//! budget's root names.
+//!
+//! The host whose session would wait checks the new edge: through this
+//! host's wait graph, and through every other host the chain of waits
+//! leads to, with probes ([`super::hosts`]). A cycle is `Deadlock`, and
+//! the wait is not made.
+
+use std::path::PathBuf;
+
+use core_ports::{PushSink, WorkerIpc};
+use core_schema::collab::{
+    Delivery, Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil,
+    WorkspaceMode,
+};
+use core_schema::control::Reply;
+use core_schema::hex::hex;
+use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
+use core_schema::worker::CoordOutcome;
+use tokio::time::Instant;
+
+use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, TREE_QUOTA, Then, To, Wait, random};
+use crate::arbiter::{Answer, Chase, Ticket};
+use crate::collab::{self, Until};
+use crate::launch::{Launch, Plan};
+use crate::link::Link;
+
+/// Who asked for a primitive, and where the answer goes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Caller {
+    pub(super) who: SessionRef,
+    /// Its own budget; a root's is the whole depth.
+    pub(super) budget: SpawnBudget,
+    pub(super) to: To,
+}
+
+impl Caller {
+    fn root(&self) -> SessionRef {
+        self.budget.root
+    }
+}
+
+/// A primitive's outcome, and the turn a prompt reached its target in.
+type Worked = (CoordOutcome, Option<(SessionId, TurnId)>);
+
+impl<I, P> Daemon<I, P>
+where
+    I: WorkerIpc + Clone + Send + Sync + 'static,
+    I::Stream: 'static,
+    P: PushSink + Clone + 'static,
+{
+    /// Answers whoever asked.
+    pub(super) fn answer(&self, to: To, outcome: CoordOutcome) {
+        match to {
+            To::Worker(ticket) => self.deliver(vec![Answer {
+                to: ticket,
+                outcome,
+            }]),
+            To::Peer { peer, id } => self.replied(peer, id, Reply::Session(outcome)),
+        }
+    }
+
+    /// Runs `work` as a task whose outcome answers `to`, for `caller`.
+    fn task<F>(&self, to: To, caller: SessionRef, work: F)
+    where
+        F: Future<Output = Worked> + Send + 'static,
+    {
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let (outcome, delivered) = work.await;
+            let _ = msgs.send(Msg::Answer {
+                to,
+                caller,
+                outcome,
+                delivered,
+            });
+        });
+    }
+
+    /// A primitive from one of this host's agents. `chased`: the probes
+    /// its wait needed came back clear.
+    pub(super) fn session(&mut self, ticket: Ticket, request: SessionRequest, chased: bool) {
+        let Some(member) = self.members.get(&ticket.session) else {
+            self.answer(
+                To::Worker(ticket),
+                CoordOutcome::Refused("this session's origin is not known yet; retry".to_owned()),
+            );
+            return;
+        };
+        let who = self.me(ticket.session);
+        let caller = Caller {
+            who,
+            budget: member.budget.unwrap_or(SpawnBudget {
+                remaining_depth: SpawnBudget::ROOT_DEPTH,
+                root: who,
+            }),
+            to: To::Worker(ticket),
+        };
+        let host = match self.host_of(&request) {
+            Ok(host) => host,
+            Err(why) => return self.answer(caller.to, CoordOutcome::Refused(why)),
+        };
+        if let SessionRequest::Wait { target, .. } = &request
+            && !chased
+            && self.chased_first(who, *target, Then::Session(ticket, request.clone()))
+        {
+            return;
+        }
+        let served = if host == self.host {
+            self.serve(caller, request)
+        } else {
+            self.forward(caller, host, request);
+            Ok(())
+        };
+        if let Err(why) = served {
+            self.answer(caller.to, CoordOutcome::Refused(why));
+        }
+    }
+
+    /// A primitive another host forwards for one of its agents.
+    pub(super) fn remote_session(
+        &mut self,
+        (peer, id): (u64, u32),
+        who: SessionRef,
+        budget: SpawnBudget,
+        request: SessionRequest,
+    ) {
+        let caller = Caller {
+            who,
+            budget,
+            to: To::Peer { peer, id },
+        };
+        if !self.ready() {
+            return self.answer(caller.to, CoordOutcome::Unavailable);
+        }
+        let served = match self.host_of(&request) {
+            Ok(host) if host == self.host => self.serve(caller, request),
+            Ok(_) => Err("that is not this host's to carry out".to_owned()),
+            Err(why) => Err(why),
+        };
+        if let Err(why) = served {
+            self.answer(caller.to, CoordOutcome::Refused(why));
+        }
+    }
+
+    /// The host a primitive is for.
+    fn host_of(&self, request: &SessionRequest) -> Result<DeviceId, String> {
+        match request {
+            SessionRequest::Spawn(Spawn {
+                target_host: Some(name),
+                ..
+            })
+            | SessionRequest::List { host: Some(name) } => self.host_named(name),
+            SessionRequest::Spawn(_) | SessionRequest::List { host: None } => Ok(self.host),
+            SessionRequest::Send { target, .. }
+            | SessionRequest::Wait { target, .. }
+            | SessionRequest::Read { target, .. }
+            | SessionRequest::Cancel { target } => Ok(target.host),
+        }
+    }
+
+    /// Follows the waits from `target` off this host before `origin` may
+    /// wait for it: true if probes went out, and `then` is carried on when
+    /// they come back.
+    pub(super) fn chased_first(
+        &mut self,
+        origin: SessionRef,
+        target: SessionRef,
+        then: Then,
+    ) -> bool {
+        match self.arbiter.chase(target, origin, &[]) {
+            Chase::Open(paths) if !paths.is_empty() => {
+                let probes = self.probe(origin, &[origin], paths, core_schema::control::PROBE_HOPS);
+                let msgs = self.msgs.clone();
+                tokio::spawn(async move {
+                    let cycle = probes.await;
+                    let _ = msgs.send(Msg::Chased { then, cycle });
+                });
+                true
+            }
+            // A cycle here is the arbiter's to refuse.
+            Chase::Open(_) | Chase::Cycle(_) => false,
+        }
+    }
+
+    /// Hands a primitive to the host it is for. A wait is an edge of this
+    /// host's graph while it lasts: it leaves from one of its sessions.
+    fn forward(&mut self, caller: Caller, host: DeviceId, request: SessionRequest) {
+        let To::Worker(ticket) = caller.to else {
+            unreachable!("only this host's agents are forwarded for");
+        };
+        let wait = if let SessionRequest::Wait { target, .. } = &request {
+            if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
+                return self.answer(caller.to, deadlock);
+            }
+            Some(ticket)
+        } else {
+            None
+        };
+        let reply = self.call_host(
+            host,
+            core_schema::control::Request::Session {
+                caller: caller.who,
+                budget: caller.budget,
+                request,
+            },
+        );
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let reply = reply.await;
+            let _ = msgs.send(Msg::Forwarded {
+                to: caller.to,
+                wait,
+                reply,
+            });
+        });
+    }
+
+    /// What another host answered to a forwarded primitive.
+    pub(super) fn forwarded(&mut self, to: To, wait: Option<Ticket>, reply: Reply) {
+        if let Some(ticket) = wait {
+            self.arbiter.session_waited(ticket);
+        }
+        let outcome = match reply {
+            Reply::Session(outcome) => outcome,
+            Reply::Refused(why) => CoordOutcome::Refused(why),
+            other => CoordOutcome::Refused(format!("the other host answered {other:?}")),
+        };
+        self.answer(to, outcome);
+    }
+
+    /// Carries out a primitive on this host.
+    fn serve(&mut self, caller: Caller, request: SessionRequest) -> Result<(), String> {
+        match request {
+            SessionRequest::Spawn(spawn) => self.spawn(caller, spawn),
+            SessionRequest::Send {
+                target,
+                prompt,
+                steering,
+            } => self.send(caller, target, prompt, steering),
+            SessionRequest::Wait {
+                target,
+                until,
+                wake_on_blocked,
+            } => self.wait(caller, target, until, wake_on_blocked),
+            SessionRequest::Read { target, view } => {
+                let (target, m) = self.target(caller.root(), target)?;
+                let (store, workspace) = (self.root.clone(), m.workspace.clone());
+                self.task(caller.to, caller.who, async move {
+                    let outcome = match collab::read(&store, target, &workspace, view).await {
+                        Ok(read) => CoordOutcome::Read(read),
+                        Err(why) => CoordOutcome::Refused(why),
+                    };
+                    (outcome, None)
+                });
+                Ok(())
+            }
+            SessionRequest::List { .. } => {
+                self.list(caller);
+                Ok(())
+            }
+            SessionRequest::Cancel { target } => {
+                let (target, _) = self.target(caller.root(), target)?;
+                let link = self
+                    .link(target)
+                    .cloned()
+                    .ok_or("the session is not running")?;
+                self.task(caller.to, caller.who, async move {
+                    let outcome = match collab::abort(&link).await {
+                        Ok(()) => CoordOutcome::Cancelled,
+                        Err(why) => CoordOutcome::Refused(why),
+                    };
+                    (outcome, None)
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// A session of the tree `root` on this host.
+    fn target(&self, root: SessionRef, target: SessionRef) -> Result<(SessionId, &Member), String> {
+        if target.host != self.host {
+            return Err(format!("{} is on another host", target.text()));
+        }
+        self.members
+            .get(&target.session)
+            .filter(|_| self.root_of(target.session) == Some(root))
+            .map(|m| (target.session, m))
+            .ok_or_else(|| format!("no session {} in your collaboration tree", target.text()))
+    }
+
+    /// Sessions of the tree alive here, or about to be.
+    fn alive_in_tree(&self, root: SessionRef) -> usize {
+        let alive = |s: &SessionId| {
+            self.conns.contains_key(s)
+                || self.unresponsive.contains_key(s)
+                || self.spawning.contains_key(s)
+        };
+        let members = self
+            .members
+            .keys()
+            .filter(|s| alive(s) && self.root_of(**s) == Some(root));
+        let unknown = self
+            .spawning
+            .iter()
+            .filter(|(s, p)| !self.members.contains_key(s) && p.root == root);
+        members.count() + unknown.count()
+    }
+
+    fn spawn(&mut self, caller: Caller, spawn: Spawn) -> Result<(), String> {
+        let remaining = caller.budget.remaining_depth;
+        if remaining == 0 {
+            return Err(format!(
+                "the spawn budget is used up: a tree is at most {} levels deep",
+                SpawnBudget::ROOT_DEPTH
+            ));
+        }
+        let root = caller.root();
+        if self.alive_in_tree(root) >= TREE_QUOTA {
+            return Err(format!(
+                "your collaboration tree already has {TREE_QUOTA} live sessions on this host"
+            ));
+        }
+        let agent = self.config.agents.get(&spawn.agent).ok_or_else(|| {
+            let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
+            format!(
+                "no agent {} on this host; it has: {}",
+                spawn.agent,
+                known.join(", ")
+            )
+        })?;
+        let source = self.source(caller, &spawn)?;
+        let mode = match (&spawn.mode, spawn.workspace) {
+            (Some(mode), _) => Some(collab::Mode::Required(mode.clone())),
+            (None, WorkspaceMode::Snapshot) => agent.read_only_mode.clone().map(collab::Mode::Hint),
+            (None, _) => None,
+        };
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let session = SessionId::from_v7(now_ms, random());
+        let launch = Launch {
+            root: self.root.path().to_owned(),
+            worker: self.settings.worker.clone(),
+            session,
+            agent: spawn.agent.clone(),
+            command: agent.command.clone(),
+            parent: caller.who,
+            budget: SpawnBudget {
+                remaining_depth: remaining - 1,
+                root,
+            },
+            hc: self.config.terminal.hc.clone(),
+        };
+        let plan = Plan {
+            session,
+            mode: spawn.workspace,
+            source,
+            base: spawn.base.clone(),
+        };
+        self.spawning.insert(
+            session,
+            Spawning {
+                to: caller.to,
+                caller: caller.who,
+                prompt: spawn.prompt,
+                mode,
+                prompt_id: PromptId(random()),
+                root,
+                deadline: Instant::now() + LAUNCH_TIMEOUT,
+            },
+        );
+        self.launch(launch, plan);
+        Ok(())
+    }
+
+    /// Where a spawn's workspace comes from: a worktree's repository, else
+    /// the parent's workspace, which only the parent's host has.
+    fn source(&self, caller: Caller, spawn: &Spawn) -> Result<PathBuf, String> {
+        let parent = (caller.who.host == self.host)
+            .then(|| self.members.get(&caller.who.session))
+            .flatten()
+            .map(|m| PathBuf::from(&m.workspace.path));
+        let away = "a session started for another host's agent works in a worktree of \
+                    one of this host's repositories: name it with repo";
+        match spawn.workspace {
+            WorkspaceMode::Worktree => match &spawn.repo {
+                Some(name) => self.config.repo(name).ok_or_else(|| {
+                    format!("no repository {name}: not an alias here, nor an absolute path")
+                }),
+                None => parent.ok_or_else(|| away.to_owned()),
+            },
+            WorkspaceMode::Direct | WorkspaceMode::Snapshot => {
+                if spawn.repo.is_some() || spawn.base.is_some() {
+                    return Err("repo and base go with a worktree".to_owned());
+                }
+                parent.ok_or_else(|| away.to_owned())
+            }
+        }
+    }
+
+    pub(super) fn spawn_failed(&mut self, session: SessionId, why: &str) {
+        if let Some(spawning) = self.spawning.remove(&session) {
+            self.answer(
+                spawning.to,
+                CoordOutcome::Refused(format!(
+                    "could not start {}: {why}",
+                    self.me(session).text()
+                )),
+            );
+        }
+    }
+
+    /// A spawned worker is up: its first turn.
+    pub(super) fn started(&mut self, session: SessionId) {
+        let Some(spawning) = self.spawning.remove(&session) else {
+            return;
+        };
+        let Some(link) = self.link(session).cloned() else {
+            return;
+        };
+        let me = self.me(session);
+        self.task(spawning.to, spawning.caller, async move {
+            match collab::start(&link, spawning.mode, &spawning.prompt, spawning.prompt_id).await {
+                Ok(turn) => (
+                    CoordOutcome::Spawned { session: me, turn },
+                    Some((session, turn)),
+                ),
+                Err(why) => (
+                    CoordOutcome::Refused(format!("{} started, but {why}", me.text())),
+                    None,
+                ),
+            }
+        });
+    }
+
+    fn send(
+        &self,
+        caller: Caller,
+        target: SessionRef,
+        prompt: String,
+        steering: bool,
+    ) -> Result<(), String> {
+        let (target, _) = self.target(caller.root(), target)?;
+        let link = self
+            .link(target)
+            .cloned()
+            .ok_or("the session is not running")?;
+        let id = PromptId(random());
+        self.task(caller.to, caller.who, async move {
+            match collab::send(&link, &prompt, steering, id).await {
+                Ok(delivery) => {
+                    let turn = match delivery {
+                        Delivery::Started(t)
+                        | Delivery::Queued(t)
+                        | Delivery::Steered(t)
+                        | Delivery::SteerQueued(t) => t,
+                    };
+                    (CoordOutcome::Sent(delivery), Some((target, turn)))
+                }
+                Err(why) => (CoordOutcome::Refused(why), None),
+            }
+        });
+        Ok(())
+    }
+
+    fn wait(
+        &mut self,
+        caller: Caller,
+        target: SessionRef,
+        until: WaitUntil,
+        wake_on_blocked: bool,
+    ) -> Result<(), String> {
+        let target_ref = target;
+        let (target, _) = self.target(caller.root(), target)?;
+        let until = match until {
+            WaitUntil::Turn(Some(turn)) => Until::Turn(turn),
+            WaitUntil::Turn(None) => Until::Turn(
+                *self
+                    .delivered
+                    .get(&(caller.who, target))
+                    .ok_or("you have sent it nothing yet; name the turn to wait for")?,
+            ),
+            WaitUntil::Idle => Until::Idle,
+        };
+        // A wait from another host is that host's edge, checked there.
+        if let To::Worker(ticket) = caller.to
+            && let Err(deadlock) = self.arbiter.wait_for_session(ticket, target_ref)
+        {
+            self.answer(caller.to, deadlock);
+            return Ok(());
+        }
+        self.waits.insert(
+            caller.to,
+            Wait {
+                target,
+                until,
+                wake_on_blocked,
+            },
+        );
+        self.check(caller.to);
+        Ok(())
+    }
+
+    /// Checks one wait against its target's state.
+    pub(super) fn check(&self, to: To) {
+        let Some(wait) = self.waits.get(&to) else {
+            return;
+        };
+        let link = self.link(wait.target).cloned();
+        let gone = !self.conns.contains_key(&wait.target)
+            && !self.unresponsive.contains_key(&wait.target)
+            && !self.spawning.contains_key(&wait.target);
+        let (root, target, until, wake) = (
+            self.root.clone(),
+            wait.target,
+            wait.until,
+            wait.wake_on_blocked,
+        );
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let result = collab::check(&root, target, link.as_ref(), until, wake, gone).await;
+            let _ = msgs.send(Msg::WaitChecked { to, result });
+        });
+    }
+
+    /// Checks every wait on `target`.
+    pub(super) fn recheck(&self, target: SessionId) {
+        for (to, wait) in &self.waits {
+            if wait.target == target {
+                self.check(*to);
+            }
+        }
+    }
+
+    /// A wait is over.
+    pub(super) fn wait_checked(&mut self, to: To, waited: core_schema::collab::Waited) {
+        if self.waits.remove(&to).is_some() {
+            if let To::Worker(ticket) = to {
+                self.arbiter.session_waited(ticket);
+            }
+            self.answer(to, CoordOutcome::Waited(waited));
+        }
+    }
+
+    fn list(&self, caller: Caller) {
+        let root = caller.root();
+        let members: Vec<(SessionId, Member, Liveness, Option<Link>)> = self
+            .members
+            .iter()
+            .filter(|(s, _)| self.root_of(**s) == Some(root))
+            .map(|(s, m)| {
+                let liveness = if self.conns.get(s).is_some_and(|c| c.heard) {
+                    Liveness::Live
+                } else if self.unresponsive.contains_key(s) {
+                    Liveness::Unresponsive
+                } else {
+                    Liveness::Dead
+                };
+                (*s, m.clone(), liveness, self.link(*s).cloned())
+            })
+            .collect();
+        let host = self.host;
+        self.task(caller.to, caller.who, async move {
+            let mut sessions = Vec::new();
+            for (session, member, liveness, link) in members {
+                let status = match &link {
+                    Some(link) => collab::status(link).await.ok(),
+                    None => None,
+                };
+                sessions.push(SessionSummary {
+                    session: SessionRef { host, session },
+                    parent: member.parent,
+                    agent: member.agent,
+                    liveness,
+                    running: status.as_ref().and_then(|s| s.running),
+                    approvals: status
+                        .as_ref()
+                        .map_or(0, |s| u32::try_from(s.approvals.len()).unwrap_or(u32::MAX)),
+                });
+            }
+            (CoordOutcome::Sessions(sessions), None)
+        });
+    }
+
+    /// Who `name` is: this host, or one the `PeerDirectory` knows, by ID
+    /// or by its unique label.
+    pub(super) fn host_named(&self, name: &str) -> Result<DeviceId, String> {
+        if name == hex(&self.host.0) || self.label.as_deref() == Some(name) {
+            return Ok(self.host);
+        }
+        if let Some(id) = core_schema::hex::unhex::<32>(name).map(DeviceId)
+            && self.directory.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        let mut named = self
+            .directory
+            .iter()
+            .filter(|(_, card)| card.card.label == name)
+            .map(|(id, _)| *id);
+        match (named.next(), named.next()) {
+            (Some(id), None) => Ok(id),
+            (Some(_), Some(_)) => Err(format!(
+                "more than one host is labelled {name}: name it by its ID"
+            )),
+            (None, _) => Err(format!("no host {name} in this host's PeerDirectory")),
+        }
+    }
+}

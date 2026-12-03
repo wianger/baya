@@ -53,13 +53,19 @@ impl Phone {
         }
     }
 
+    /// The next frame from the host, past `PeerDirectory` gossip.
     async fn frame(&mut self) -> Control {
-        let frame = tokio::time::timeout(QUICK, self.ch0.recv())
-            .await
-            .expect("the host went quiet")
-            .unwrap()
-            .expect("the host closed Ch0");
-        codec::decode(&frame).unwrap()
+        loop {
+            let frame = tokio::time::timeout(QUICK, self.ch0.recv())
+                .await
+                .expect("the host went quiet")
+                .unwrap()
+                .expect("the host closed Ch0");
+            match codec::decode(&frame).unwrap() {
+                Control::Notice(Notice::Cards(_)) => {}
+                other => return other,
+            }
+        }
     }
 
     /// A request the host serves only to a verified client.

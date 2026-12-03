@@ -5,15 +5,17 @@
 //! brings new entries is persisted, passed on to every other peer, and
 //! every peer it revokes is let go at once (the network node has already
 //! closed their connections). A peer that connects is sent the list,
-//! unless it is empty.
+//! unless it is empty. Hosts it revokes leave the `PeerDirectory`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 
 use core_ports::{PushSink, WorkerIpc};
 use core_schema::control::{Control, Notice};
 use core_schema::frozen::cert::AdminCert;
 use core_schema::frozen::crl::Crl;
-use net_iroh::{TrustError, TrustRing};
+use net_iroh::{PeerAddr, TrustError, TrustRing};
 
 use super::{Daemon, Report, log};
 
@@ -28,7 +30,17 @@ pub trait Gate: Send + Sync {
 
     /// The ring as it stands.
     fn trust(&self) -> TrustRing;
+
+    /// Connects to the host at `addr` and hands the connection to the
+    /// daemon; the daemon hears of it as of any peer.
+    ///
+    /// # Errors
+    /// Why the host could not be reached.
+    fn dial(&self, addr: PeerAddr) -> Dialing;
 }
+
+/// A dial under way.
+pub type Dialing = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// A ring with no connections of its own under it: the daemon lets go of
 /// revoked peers itself.
@@ -41,6 +53,12 @@ impl Gate for Mutex<TrustRing> {
 
     fn trust(&self) -> TrustRing {
         self.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn dial(&self, _: PeerAddr) -> Dialing {
+        Box::pin(std::future::ready(Err(
+            "this host has no network to dial over".to_owned(),
+        )))
     }
 }
 
@@ -101,6 +119,7 @@ where
         if let Err(e) = self.trust.set_crl(&ring.crl().encode(), &issuers) {
             log(&format!("keeping the CRL: {e}"));
         }
+        self.directory_revoked(ring);
         self.peers.retain(|_, conn| {
             let trusted = ring.still_trusted(&conn.peer);
             if !trusted {

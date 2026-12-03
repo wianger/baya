@@ -144,15 +144,23 @@ where
                 {
                     conn.send(notice);
                 }
+                if let Some(cards) = self.cards_notice() {
+                    conn.send(cards);
+                }
                 if conn.is_client() {
                     for approval in self.pending.values() {
                         conn.send(Control::Notice(Notice::Approval(approval.clone())));
                     }
                 }
+                let host = (conn.peer.role == PeerRole::Host).then_some(conn.peer.device);
                 self.peers.insert(id, conn);
+                if let Some(host) = host {
+                    self.host_connected(id, host);
+                }
             }
             PeerEvent::Frame(frame) => self.control(id, frame),
             PeerEvent::Gone(why) => {
+                self.host_gone(id);
                 if let Some(conn) = self.peers.remove(&id) {
                     log(&format!(
                         "{:?} {} left: {why}",
@@ -197,12 +205,24 @@ where
                     let reply = self.register_push(device, &registration);
                     self.reply(peer, id, reply);
                 }
+                // A host speaks for its own sessions only.
+                Request::Session {
+                    caller,
+                    budget,
+                    request,
+                } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.device => {
+                    self.remote_session((peer, id), caller, budget, request);
+                }
+                Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
+                    self.probed((peer, id), &probe);
+                }
                 _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
             },
+            Control::Reply { id, body } => self.call_replied(peer, id, body),
             Control::Notice(Notice::Crl { crl, issuers }) => self.crl_heard(peer, &crl, &issuers),
-            // No request of ours is outstanding yet, and the rest is not
-            // a client's or another host's to tell.
-            Control::Reply { .. } | Control::Notice(_) => {}
+            Control::Notice(Notice::Cards(cards)) => self.cards_heard(peer, cards),
+            // Approvals are a host's to tell its clients.
+            Control::Notice(Notice::Approval(_) | Notice::Cancel { .. }) => {}
         }
     }
 

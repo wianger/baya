@@ -68,6 +68,8 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub root: PathBuf,
+    /// The acp-worker program.
+    pub worker: PathBuf,
     pub session: SessionId,
     pub agent: String,
     pub command: Vec<String>,
@@ -75,15 +77,6 @@ pub struct Launch {
     pub budget: SpawnBudget,
     /// The herdr core serving the agent's terminals.
     pub hc: PathBuf,
-}
-
-/// The acp-worker beside this program.
-fn worker_program() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find cockpitd: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| format!("{} has no directory", exe.display()))?;
-    Ok(dir.join(format!("acp-worker{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Starts the worker; its stderr goes to `logs/workers/<session>.log`.
@@ -106,7 +99,7 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
         .command
         .split_first()
         .ok_or("the agent has no command")?;
-    let mut command = tokio::process::Command::new(worker_program()?);
+    let mut command = tokio::process::Command::new(&launch.worker);
     command
         .arg("run")
         .arg("--root")
