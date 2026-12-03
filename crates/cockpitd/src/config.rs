@@ -16,13 +16,19 @@
 //! public_relays = true         # n0's relays as a fallback
 //! address_lookup = true        # publish and resolve addresses via n0's DNS
 //! bind = "0.0.0.0:7777"        # the UDP socket; any port when absent
-//! label = "workstation"        # the name the ticket suggests; the machine's by default
+//!
+//! [push]                       # optional: where approvals are pushed from
+//! relay = "…64 hex digits…"    # the push relay's node ID, as it prints it
+//! relays = ["https://relay.example.com"]  # how to reach it
+//! direct = ["203.0.113.7:7778"]
 //! ```
+//!
+//! and, before any table, `label = "workstation"`: the name the
+//! enrollment ticket suggests, the machine's by default.
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -30,6 +36,8 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// What the enrollment ticket suggests calling this host.
+    pub label: Option<String>,
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
     /// Repository aliases: name → absolute path on this host.
@@ -38,42 +46,30 @@ pub struct Config {
     #[serde(default)]
     pub terminal: Terminal,
     #[serde(default)]
-    pub network: Network,
+    pub network: net_iroh::Network,
+    pub push: Option<Push>,
 }
 
-/// How the host reaches and is reached by its peers.
+/// The push relay this host hands its pushes to.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Network {
+#[serde(deny_unknown_fields)]
+pub struct Push {
+    pub relay: String,
+    #[serde(default)]
     pub relays: Vec<String>,
-    pub public_relays: bool,
-    pub address_lookup: bool,
-    pub bind: Option<SocketAddr>,
-    /// What the enrollment ticket suggests calling this host.
-    pub label: Option<String>,
+    #[serde(default)]
+    pub direct: Vec<std::net::SocketAddr>,
 }
 
-impl Default for Network {
-    fn default() -> Self {
-        Self {
-            relays: Vec::new(),
-            public_relays: true,
-            address_lookup: true,
-            bind: None,
-            label: None,
-        }
-    }
-}
-
-impl Network {
+impl Push {
+    /// Where the relay is; `None` if `relay` is not a node ID.
     #[must_use]
-    pub fn to_iroh(&self) -> net_iroh::Network {
-        net_iroh::Network {
+    pub fn addr(&self) -> Option<net_iroh::PeerAddr> {
+        Some(net_iroh::PeerAddr {
+            id: core_schema::ids::DeviceId(core_schema::hex::unhex(&self.relay)?),
             relays: self.relays.clone(),
-            public_relays: self.public_relays,
-            address_lookup: self.address_lookup,
-            bind: self.bind,
-        }
+            direct: self.direct.clone(),
+        })
     }
 }
 
@@ -146,6 +142,11 @@ impl Config {
                 )));
             }
         }
+        if config.push.as_ref().is_some_and(|p| p.addr().is_none()) {
+            return Err(Parsed::Invalid(
+                "push.relay must be the relay's node ID, 64 hex digits".to_owned(),
+            ));
+        }
         for (name, path) in &config.repos {
             if !path.is_absolute() {
                 return Err(Parsed::Invalid(format!(
@@ -204,22 +205,35 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(config.terminal.hc, PathBuf::from("/opt/hc"));
-        assert_eq!(config.network, Network::default());
+        assert_eq!(config.network, net_iroh::Network::internet(Vec::new()));
+        assert_eq!(config.label, None);
         let config = Config::parse(
-            "[network]\nrelays = [\"https://r.example\"]\npublic_relays = false\n\
-             bind = \"127.0.0.1:0\"\nlabel = \"box\"\n",
+            "label = \"box\"\n[network]\nrelays = [\"https://r.example\"]\n\
+             public_relays = false\nbind = \"127.0.0.1:0\"\n",
         )
         .ok()
         .unwrap();
         assert_eq!(
             config.network,
-            Network {
+            net_iroh::Network {
                 relays: vec!["https://r.example".to_owned()],
                 public_relays: false,
                 address_lookup: true,
-                bind: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-                label: Some("box".to_owned()),
+                bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
             }
+        );
+        assert_eq!(config.label.as_deref(), Some("box"));
+        let relay = "cd".repeat(32);
+        let config = Config::parse(&format!(
+            "[push]\nrelay = \"{relay}\"\ndirect = [\"127.0.0.1:9\"]\n"
+        ))
+        .ok()
+        .unwrap();
+        let addr = config.push.unwrap().addr().unwrap();
+        assert_eq!(addr.id.0, [0xcd; 32]);
+        assert_eq!(
+            addr.direct,
+            [std::net::SocketAddr::from(([127, 0, 0, 1], 9))]
         );
     }
 
@@ -232,6 +246,8 @@ mod tests {
             "[agents.a]\nread_only_mode = \"plan\"\n",
             "[repos]\nweb = \"relative\"\n",
             "[network]\nport = 1\n",
+            "[push]\nrelay = \"abc\"\n",
+            "[push]\nrelays = []\n",
             "[network]\nbind = \"nowhere\"\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");

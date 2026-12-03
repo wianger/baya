@@ -410,11 +410,7 @@ pub trait VtEngine {
 
 // ---------------------------------------------------------------- push
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PushPriority {
-    High,
-    Normal,
-}
+pub use core_schema::push::{PushOutcome, PushPriority};
 
 /// An end-to-end encrypted push for one registered device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,16 +424,6 @@ pub struct SealedPush {
     pub kid: [u8; 8],
     /// HPKE ciphertext.
     pub ct: Vec<u8>,
-}
-
-/// What became of a push.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PushOutcome {
-    /// The push service took it.
-    Delivered,
-    /// The push service no longer knows the token (FCM `UNREGISTERED`):
-    /// the registration is dead.
-    TokenInvalidated,
 }
 
 pub trait PushSink: Send + Sync {

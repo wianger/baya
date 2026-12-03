@@ -18,11 +18,36 @@ use net_iroh::{EnrollListener, Incoming, Node, NodeConfig, PeerRole, TrustRing, 
 use store_sqlite::{HostTrust, Ring, StoreRoot};
 use tokio::sync::mpsc;
 
-use crate::config::Network;
-use crate::daemon::{Handle, Report, random};
+use crate::daemon::{Gate, Handle, Report, random};
+use crate::push::Pusher;
+use core_schema::frozen::cert::AdminCert as Issuer;
+use net_iroh::{Network, TrustError};
 
 /// Who may connect to a host.
 const ACCEPT: [PeerRole; 3] = [PeerRole::Admin, PeerRole::Client, PeerRole::Host];
+
+/// Where the host's trust decisions take effect: its node, which closes
+/// the connections a CRL revokes, and the push relay, which learns of
+/// every new entry.
+struct HostGate {
+    node: Arc<Node>,
+    pusher: Pusher,
+}
+
+impl Gate for HostGate {
+    fn merge_crl(&self, crl: &Crl, issuers: &[Issuer]) -> Result<usize, TrustError> {
+        let new = self.node.merge_crl(crl, issuers)?.new;
+        if new > 0 {
+            let (pusher, ring) = (self.pusher.clone(), self.node.trust());
+            tokio::spawn(async move { pusher.crl_changed(&ring).await });
+        }
+        Ok(new)
+    }
+
+    fn trust(&self) -> TrustRing {
+        self.node.trust()
+    }
+}
 
 /// The version this build announces in its Hello.
 fn build_version() -> BuildVersion {
@@ -46,12 +71,14 @@ fn machine_name() -> String {
 pub async fn run(
     root: StoreRoot,
     network: Network,
+    label: Option<String>,
     peers: Handle,
+    pusher: Pusher,
     reports: mpsc::UnboundedSender<Report>,
 ) -> Result<(), String> {
     let mut trust = HostTrust::open(&root, random).map_err(|e| e.to_string())?;
     let secret = trust.secret_key().map_err(|e| e.to_string())?;
-    let label = network.label.clone().unwrap_or_else(machine_name);
+    let label = label.unwrap_or_else(machine_name);
     let node = match trust.ring().map_err(|e| e.to_string())? {
         Some(ring) => {
             let (ring, chain) = ring_from(&trust, &ring)?;
@@ -60,7 +87,11 @@ pub async fn run(
         None => enroll(&mut trust, secret, label, &network, &reports).await?,
     };
     let node = Arc::new(node);
-    peers.joined(node.clone());
+    peers.joined(Arc::new(HostGate {
+        node: node.clone(),
+        pusher: pusher.clone(),
+    }));
+    pusher.joined(&node).await;
     node.online().await;
     let addr = node.addr();
     let _ = reports.send(Report::Online {
@@ -119,7 +150,7 @@ async fn bind(
             chain,
             build_version: build_version(),
             accept: ACCEPT.to_vec(),
-            network: network.to_iroh(),
+            network: network.clone(),
         },
         ring,
     )
@@ -135,10 +166,9 @@ async fn enroll(
     network: &Network,
     reports: &mpsc::UnboundedSender<Report>,
 ) -> Result<Node, String> {
-    let mut listener =
-        EnrollListener::bind(secret, random(), label, build_version(), &network.to_iroh())
-            .await
-            .map_err(|e| e.to_string())?;
+    let mut listener = EnrollListener::bind(secret, random(), label, build_version(), network)
+        .await
+        .map_err(|e| e.to_string())?;
     let ticket = listener.ticket().await;
     let _ = reports.send(Report::Enroll(ticket_to_text(&ticket)));
     loop {

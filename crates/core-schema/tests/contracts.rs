@@ -181,6 +181,12 @@ fn worker_schema_hash_is_locked() {
 }
 
 #[test]
+fn push_schema_hash_is_locked() {
+    let hex = core_schema::hex::hex(&core_schema::push::PUSH_SCHEMA_HASH);
+    check("push_schema_hash.txt", format!("{hex}\n").as_bytes());
+}
+
+#[test]
 fn certificates() {
     let f = fixture();
     verify(

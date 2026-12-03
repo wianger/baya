@@ -14,6 +14,7 @@ pub mod acp;
 mod clock;
 pub mod contract;
 mod duplex;
+mod fcm;
 mod ipc;
 mod push;
 mod screen;
@@ -24,6 +25,7 @@ mod transport;
 
 pub use clock::ManualClock;
 pub use duplex::{MemDuplex, duplex_pair};
+pub use fcm::{FakeFcm, FcmState};
 pub use ipc::{MemListener, MemWorkerIpc};
 pub use push::MemPushSink;
 pub use screen::FakeScreenBackend;

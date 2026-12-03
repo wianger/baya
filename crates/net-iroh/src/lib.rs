@@ -8,9 +8,11 @@
 //! merged CRL revokes its peer. No iroh type appears in this crate's API.
 
 mod enroll;
+mod guard;
 mod handshake;
 mod issue;
 mod node;
+mod push;
 mod stream;
 mod transport;
 mod trust;
@@ -19,9 +21,11 @@ pub use enroll::{
     EnrollError, EnrollListener, Enrolled, TICKET_PREFIX, ticket_addr, ticket_from_text,
     ticket_to_text,
 };
+pub use guard::Merged;
 pub use handshake::{HANDSHAKE_TIMEOUT, HandshakeError};
 pub use issue::{RootKey, issue_device, new_cert_id, revoke_device};
-pub use node::{Incoming, Merged, Network, Node, NodeConfig, NodeError, PeerAddr, device_id};
+pub use node::{Incoming, Network, Node, NodeConfig, NodeError, PeerAddr, device_id};
+pub use push::{PushCaller, PushIncoming, PushLink, PushListener, PushResponder};
 pub use stream::{Ended, IrohSink, IrohSource, IrohStream};
 pub use transport::{IrohTransport, is_local_scope};
 pub use trust::{Peer, PeerRole, TrustError, TrustRing};

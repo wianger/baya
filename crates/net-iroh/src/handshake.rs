@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use core_ports::CloseReason;
 use core_schema::frozen::hello::{
-    Hello, MAX_HELLO_LEN, Partial, REJECT_MAGIC, Reject, RejectReason,
+    BuildVersion, Hello, MAX_HELLO_LEN, Partial, REJECT_MAGIC, Reject, RejectReason,
 };
 use iroh::endpoint::{Connection, ReadToEndError, RecvStream, SendStream};
 
@@ -69,14 +69,18 @@ pub(crate) struct Local<'a> {
     pub(crate) allowed: &'a [PeerRole],
 }
 
-fn ended(conn: &Connection, context: &str) -> HandshakeError {
+pub(crate) fn ended(conn: &Connection, context: &str) -> HandshakeError {
     conn.close_reason()
         .map_or(HandshakeError::Connection(context.to_owned()), |e| {
             HandshakeError::from_ended(Ended::from_error(&e), context)
         })
 }
 
-fn fail(conn: &Connection, reason: CloseReason, error: HandshakeError) -> HandshakeError {
+pub(crate) fn fail(
+    conn: &Connection,
+    reason: CloseReason,
+    error: HandshakeError,
+) -> HandshakeError {
     conn.close(code(reason), b"");
     error
 }
@@ -231,9 +235,19 @@ async fn read_hello(conn: &Connection, recv: &mut RecvStream) -> Result<Hello, H
 
 /// Sends a Reject, lets the dialer read it, then closes.
 async fn reject(conn: &Connection, send: &mut SendStream, local: &Local<'_>) {
+    reject_as(conn, send, &local.hello.build_version).await;
+}
+
+/// Sends a Reject naming `build_version`, lets the dialer read it, then
+/// closes.
+pub(crate) async fn reject_as(
+    conn: &Connection,
+    send: &mut SendStream,
+    build_version: &BuildVersion,
+) {
     let frame = Reject {
         reason: RejectReason::VersionMismatch,
-        build_version: local.hello.build_version.clone(),
+        build_version: build_version.clone(),
     }
     .encode();
     if send.write_all(&frame).await.is_ok() && send.finish().is_ok() {
@@ -243,7 +257,7 @@ async fn reject(conn: &Connection, send: &mut SendStream, local: &Local<'_>) {
 }
 
 /// Decodes a frame that must fill `bytes` exactly.
-fn exact<T>(
+pub(crate) fn exact<T>(
     bytes: &[u8],
     decode: impl FnOnce(&[u8]) -> Result<Partial<T>, core_schema::frozen::FrozenError>,
 ) -> Result<T, HandshakeError> {

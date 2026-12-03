@@ -14,6 +14,7 @@ ed25519-dalek = { workspace = true }
 getrandom = { version = "0.4", features = ["std"] }
 ipc-local = { path = "../ipc-local" }
 net-iroh = { path = "../net-iroh" }
+push-client = { path = "../push-client" }
 push-seal = { path = "../push-seal" }
 serde = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }

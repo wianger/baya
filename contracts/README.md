@@ -37,6 +37,8 @@ are the first 16 bytes of `derive(label)`.
 | file | content |
 |---|---|
 | `schema_hash.txt` | `SCHEMA_HASH` in lowercase hex |
+| `worker_schema_hash.txt` | `WORKER_SCHEMA_HASH` (worker IPC) in lowercase hex |
+| `push_schema_hash.txt` | `PUSH_SCHEMA_HASH` (host ↔ push relay) in lowercase hex |
 | `admin_cert.bin` | `AdminCert` signed by the Root |
 | `device_cert_host.bin` | Host `DeviceCert` signed by the Admin signing key |
 | `crl.bin` | CRL: the Root revokes an Admin; the Admin revokes a client |

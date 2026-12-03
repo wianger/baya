@@ -607,6 +607,7 @@ dependencies = [
  "getrandom 0.4.3",
  "ipc-local",
  "net-iroh",
+ "push-client",
  "push-seal",
  "serde",
  "store-sqlite",
@@ -2949,10 +2950,32 @@ dependencies = [
 [[package]]
 name = "push-client"
 version = "0.1.0"
+dependencies = [
+ "core-ports",
+ "core-schema",
+ "tokio",
+]
 
 [[package]]
 name = "push-relay"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "core-ports",
+ "core-schema",
+ "getrandom 0.4.3",
+ "net-iroh",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "toml",
+ "webpki-roots",
+]
 
 [[package]]
 name = "push-seal"
@@ -3839,6 +3862,7 @@ dependencies = [
 name = "testkit"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "cockpitd",
  "core-ports",

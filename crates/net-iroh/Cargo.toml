@@ -14,7 +14,7 @@ core-schema = { path = "../core-schema" }
 ed25519-dalek = { workspace = true }
 futures = { workspace = true }
 iroh = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }
 

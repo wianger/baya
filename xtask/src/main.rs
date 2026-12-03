@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
-        ["e2e"] => e2e(&["workers", "sessions", "approvals", "network"]),
+        ["e2e"] => e2e(&["workers", "sessions", "approvals", "network", "push"]),
         ["e2e", "--agent"] => e2e(&["agents"]),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
@@ -76,6 +76,8 @@ fn e2e(tests: &[&str]) -> Result<(), String> {
             "cockpitd",
             "-p",
             "testkit",
+            "-p",
+            "push-relay",
         ],
         None,
     )?;

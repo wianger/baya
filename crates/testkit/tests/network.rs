@@ -5,110 +5,25 @@
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
+mod ring;
 mod support;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use core_ports::{Channel, CloseReason, Duplex as _, Rng as _, Transport as _};
+use core_ports::{Channel, CloseReason, Duplex as _, Transport as _};
 use core_schema::codec;
 use core_schema::control::{Control, Notice, PushRegistration, Reply, Request, Signature};
-use core_schema::frozen::cert::{AdminCert, DeviceCert, DeviceRole, Label};
+use core_schema::frozen::cert::{DeviceCert, DeviceRole};
 use core_schema::frozen::crl::Crl;
-use core_schema::frozen::hello::{BuildVersion, Chain};
+use core_schema::frozen::hello::Chain;
 use core_schema::hex::unhex;
-use core_schema::ids::{DeviceId, UnixMillis};
-use core_schema::net::EnrollOffer;
+use core_schema::ids::DeviceId;
 use ed25519_dalek::{Signer as _, SigningKey};
-use net_iroh::{
-    HandshakeError, Network, Node, NodeConfig, PeerAddr, PeerRole, RootKey, TrustRing,
-    issue_device, new_cert_id, revoke_device, ticket_from_text,
-};
+use net_iroh::{HandshakeError, Node, PeerAddr, PeerRole, revoke_device};
+use ring::{NOW, Ring, online, public};
 use support::{Daemon, Logs};
-use testkit::{SeqRng, SoftSigner};
 
-const NOW: UnixMillis = UnixMillis(1_764_720_000_000);
 const QUICK: Duration = Duration::from_secs(5);
-
-fn public(secret: [u8; 32]) -> [u8; 32] {
-    SigningKey::from_bytes(&secret).verifying_key().to_bytes()
-}
-
-/// The Trust Ring of the test: a Root and one Admin.
-struct Ring {
-    rng: SeqRng,
-    root: RootKey,
-    admin: AdminCert,
-    signer: SoftSigner,
-}
-
-const ADMIN: [u8; 32] = [11; 32];
-
-impl Ring {
-    fn new() -> Self {
-        let rng = SeqRng::new(7);
-        let root = RootKey::generate(&rng);
-        let mut seed = [0; 32];
-        rng.fill(&mut seed);
-        let signer = SoftSigner::from_seed(seed);
-        let admin = root.issue_admin(
-            new_cert_id(&rng),
-            NOW,
-            public(ADMIN),
-            core_ports::HardwareSigner::public_key(&signer),
-            Label::new("admin").unwrap(),
-        );
-        Self {
-            rng,
-            root,
-            admin,
-            signer,
-        }
-    }
-
-    async fn device(&self, role: DeviceRole, key: [u8; 32], label: &str) -> DeviceCert {
-        issue_device(
-            &self.signer,
-            &self.admin,
-            new_cert_id(&self.rng),
-            role,
-            NOW,
-            key,
-            Label::new(label).unwrap(),
-        )
-        .await
-        .unwrap()
-    }
-
-    async fn node(&self, secret: [u8; 32], chain: Chain) -> Node {
-        Node::bind(
-            NodeConfig {
-                secret_key: secret,
-                chain,
-                build_version: BuildVersion::new("0.1.0+test").unwrap(),
-                accept: Vec::new(),
-                network: Network::loopback(),
-            },
-            TrustRing::new(self.root.public()).unwrap(),
-        )
-        .await
-        .unwrap()
-    }
-}
-
-/// Where cockpitd says it is.
-fn online(daemon: &Daemon, host: DeviceId) -> PeerAddr {
-    let direct = daemon
-        .line("online ")
-        .split(' ')
-        .map(|addr| addr.parse::<SocketAddr>().unwrap())
-        .collect();
-    PeerAddr {
-        id: host,
-        relays: Vec::new(),
-        direct,
-    }
-}
 
 /// A client on the host: its node, its connection's Ch0.
 struct Phone {
@@ -186,22 +101,7 @@ async fn an_enrolled_host_serves_clients_until_they_are_revoked() {
 
     // Not enrolled: cockpitd shows a ticket, and the Admin uses it.
     let mut daemon = Daemon::start(root);
-    let host = DeviceId(unhex(&daemon.line("host ")).unwrap());
-    let ticket = ticket_from_text(&daemon.line("enroll ")).unwrap();
-    assert_eq!(ticket.host, host.0);
-    let host_cert = ring
-        .device(DeviceRole::Host, ticket.host, &ticket.label)
-        .await;
-    let admin = ring.node(ADMIN, Chain::Admin(ring.admin.clone())).await;
-    let offer = EnrollOffer {
-        token: ticket.token,
-        root_key: ring.root.public(),
-        host_cert: host_cert.encode(),
-        crl: Crl::default().encode(),
-        issuers: Vec::new(),
-    };
-    admin.enroll(&ticket, &offer).await.unwrap();
-    let addr = online(&daemon, host);
+    let (host, admin, addr) = ring.enroll(&daemon).await;
 
     // Two clients connect and are served.
     let mut revoked = Phone::connect(&ring, [21; 32], &addr).await;

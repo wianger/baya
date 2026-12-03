@@ -7,5 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
 [lints]
 workspace = true

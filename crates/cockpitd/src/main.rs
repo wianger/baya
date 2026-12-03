@@ -14,25 +14,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use cockpitd::daemon::{self, Report, Settings};
-use core_ports::{PortError, PortResult, PushOutcome, PushSink, SealedPush};
+use cockpitd::push::Pusher;
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
 use store_sqlite::StoreRoot;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
-
-/// Pushes go nowhere until a push relay is configured: each is refused,
-/// and the daemon logs it.
-#[derive(Clone, Copy, Debug)]
-struct NoRelay;
-
-impl PushSink for NoRelay {
-    fn send(&self, _push: SealedPush) -> impl Future<Output = PortResult<PushOutcome>> + Send {
-        std::future::ready(Err(PortError::Refused(
-            "no push relay is configured".to_owned(),
-        )))
-    }
-}
 
 #[expect(clippy::print_stderr, reason = "the daemon's log is its stderr")]
 fn fail(message: &str) -> ExitCode {
@@ -85,19 +72,26 @@ fn main() -> ExitCode {
     };
     runtime.block_on(async move {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let daemon = match daemon::open(LocalIpc, NoRelay, settings, reports.clone()).await {
+        let pusher = match cockpitd::config::Config::load(&settings.root) {
+            Ok(config) => Pusher::new(config.push.as_ref().and_then(cockpitd::config::Push::addr)),
+            Err(e) => return fail(&e.to_string()),
+        };
+        let daemon = match daemon::open(LocalIpc, pusher.clone(), settings, reports.clone()).await {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };
         let mut stdout = std::io::stdout();
         let host = format!("host {}", hex(&daemon.host().0));
-        let network = daemon.network().clone();
+        let network = daemon.config().network.clone();
+        let label = daemon.config().label.clone();
         let peers = daemon.peers();
         let root = StoreRoot::new(daemon.root().to_owned());
         tokio::spawn(daemon.run());
         let warnings = reports.clone();
         tokio::spawn(async move {
-            if let Err(e) = cockpitd::network::run(root, network, peers, reports).await {
+            if let Err(e) =
+                cockpitd::network::run(root, network, label, peers, pusher, reports).await
+            {
                 let _ = warnings.send(Report::Warning(format!("off the network: {e}")));
             }
         });

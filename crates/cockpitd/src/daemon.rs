@@ -300,7 +300,7 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
 }
 
 #[expect(clippy::print_stderr, reason = "the daemon's log is its stderr")]
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     eprintln!("cockpitd: {message}");
 }
 
@@ -429,10 +429,10 @@ where
         self.host
     }
 
-    /// The host's network settings, from its configuration.
+    /// The host's configuration.
     #[must_use]
-    pub fn network(&self) -> &crate::config::Network {
-        &self.config.network
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// The host's data directory.

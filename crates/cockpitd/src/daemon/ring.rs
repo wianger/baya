@@ -13,7 +13,7 @@ use core_ports::{PushSink, WorkerIpc};
 use core_schema::control::{Control, Notice};
 use core_schema::frozen::cert::AdminCert;
 use core_schema::frozen::crl::Crl;
-use net_iroh::{Node, TrustError, TrustRing};
+use net_iroh::{TrustError, TrustRing};
 
 use super::{Daemon, Report, log};
 
@@ -28,17 +28,6 @@ pub trait Gate: Send + Sync {
 
     /// The ring as it stands.
     fn trust(&self) -> TrustRing;
-}
-
-/// The host's network node.
-impl Gate for Node {
-    fn merge_crl(&self, crl: &Crl, issuers: &[AdminCert]) -> Result<usize, TrustError> {
-        Self::merge_crl(self, crl, issuers).map(|merged| merged.new)
-    }
-
-    fn trust(&self) -> TrustRing {
-        Self::trust(self)
-    }
 }
 
 /// A ring with no connections of its own under it: the daemon lets go of

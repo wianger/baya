@@ -1,27 +1,25 @@
 //! One device's iroh endpoint: dialing, accepting, and closing connections
 //! whose certificates are revoked.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use core_ports::CloseReason;
 use core_schema::frozen::cert::AdminCert;
 use core_schema::frozen::crl::Crl;
 use core_schema::frozen::hello::{BuildVersion, Chain, Hello};
 use core_schema::ids::DeviceId;
 use core_schema::net::ALPN;
-use iroh::endpoint::{Connection, WeakConnectionHandle, presets};
+use iroh::endpoint::{Connection, presets};
 use iroh::{
     Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher as _,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::guard::{Guard, Merged};
 use crate::handshake::{self, HandshakeError, Local};
-use crate::stream::code;
 use crate::transport::IrohTransport;
-use crate::trust::{Peer, PeerRole, TrustError, TrustRing};
+use crate::trust::{PeerRole, TrustError, TrustRing};
 
 /// The device ID (transport public key) of a secret key.
 #[must_use]
@@ -30,7 +28,8 @@ pub fn device_id(secret_key: &[u8; 32]) -> DeviceId {
 }
 
 /// How a node reaches the network.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Network {
     /// Relays of our own (design §4: a private `iroh-relay`).
     pub relays: Vec<String>,
@@ -41,6 +40,14 @@ pub struct Network {
     pub address_lookup: bool,
     /// Local socket to bind; any port on all interfaces when `None`.
     pub bind: Option<SocketAddr>,
+}
+
+/// Production, with no relay of our own: as a configuration file's
+/// `[network]` table starts out.
+impl Default for Network {
+    fn default() -> Self {
+        Self::internet(Vec::new())
+    }
 }
 
 impl Network {
@@ -201,46 +208,10 @@ pub enum Incoming {
     },
 }
 
-/// Live connections by QUIC connection ID, kept weakly so the registry
-/// never keeps a connection open.
-type Registry = HashMap<usize, (Peer, WeakConnectionHandle)>;
-
 #[derive(Debug)]
 struct Shared {
     hello: Hello,
-    ring: Mutex<TrustRing>,
-    /// Lock order: `live`, then `ring`.
-    live: Mutex<Registry>,
-}
-
-/// Registers a connection unless its peer was revoked while the handshake
-/// ran, and forgets it once it closes.
-fn register(shared: &Arc<Shared>, conn: &Connection, peer: &Peer) -> bool {
-    let mut live = shared.live.lock().expect("registry lock");
-    if !shared.ring.lock().expect("ring lock").still_trusted(peer) {
-        conn.close(code(CloseReason::Revoked), b"");
-        return false;
-    }
-    let id = conn.stable_id();
-    let weak = conn.weak_handle();
-    live.insert(id, (peer.clone(), weak.clone()));
-    let shared = Arc::downgrade(shared);
-    tokio::spawn(async move {
-        weak.closed().await;
-        if let Some(shared) = shared.upgrade() {
-            shared.live.lock().expect("registry lock").remove(&id);
-        }
-    });
-    true
-}
-
-/// What merging a CRL changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Merged {
-    /// Entries this node did not have.
-    pub new: usize,
-    /// Connected peers it revoked, now disconnected.
-    pub revoked: Vec<Peer>,
+    guard: Arc<Guard>,
 }
 
 /// A device's endpoint.
@@ -327,8 +298,7 @@ impl Node {
                 build_version,
                 certs: chain.to_slots(),
             },
-            ring: Mutex::new(ring),
-            live: Mutex::new(HashMap::new()),
+            guard: Guard::new(ring),
         });
         let (tx, rx) = mpsc::channel(PENDING_CONNECTIONS);
         let acceptor = accepting
@@ -393,11 +363,11 @@ impl Node {
             .map_err(|e| HandshakeError::Connection(e.to_string()))?;
         let local = Local {
             hello: &self.shared.hello,
-            ring: &self.shared.ring,
+            ring: &self.shared.guard.ring,
             allowed,
         };
         let peer = handshake::dial(&conn, &local).await?;
-        if !register(&self.shared, &conn, &peer) {
+        if !self.shared.guard.register(&conn, &peer) {
             return Err(HandshakeError::Untrusted(TrustError::RevokedMeanwhile));
         }
         Ok(IrohTransport::new(conn, peer))
@@ -420,24 +390,7 @@ impl Node {
     /// # Panics
     /// If a lock is poisoned.
     pub fn merge_crl(&self, crl: &Crl, issuers: &[AdminCert]) -> Result<Merged, TrustError> {
-        let mut live = self.shared.live.lock().expect("registry lock");
-        let mut ring = self.shared.ring.lock().expect("ring lock");
-        let new = ring.merge(crl, issuers)?;
-        let mut kicked = Vec::new();
-        live.retain(|_, (peer, weak)| {
-            if ring.still_trusted(peer) {
-                return true;
-            }
-            if let Some(conn) = weak.upgrade() {
-                conn.close(code(CloseReason::Revoked), b"");
-            }
-            kicked.push(peer.clone());
-            false
-        });
-        Ok(Merged {
-            new,
-            revoked: kicked,
-        })
+        self.shared.guard.merge_crl(crl, issuers)
     }
 
     /// A copy of the current trust state, for persisting.
@@ -446,7 +399,7 @@ impl Node {
     /// If a lock is poisoned.
     #[must_use]
     pub fn trust(&self) -> TrustRing {
-        self.shared.ring.lock().expect("ring lock").clone()
+        self.shared.guard.trust()
     }
 
     /// Closes every connection and the endpoint.
@@ -489,11 +442,11 @@ async fn answer(shared: &Arc<Shared>, allowed: &[PeerRole], conn: Connection) ->
     let remote = Some(DeviceId(*conn.remote_id().as_bytes()));
     let local = Local {
         hello: &shared.hello,
-        ring: &shared.ring,
+        ring: &shared.guard.ring,
         allowed,
     };
     match handshake::answer(&conn, &local).await {
-        Ok(peer) if register(shared, &conn, &peer) => {
+        Ok(peer) if shared.guard.register(&conn, &peer) => {
             Incoming::Connected(IrohTransport::new(conn, peer))
         }
         Ok(_) => Incoming::Rejected {
