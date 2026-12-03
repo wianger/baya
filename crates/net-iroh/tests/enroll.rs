@@ -83,23 +83,21 @@ async fn an_admin_enrolls_a_host_which_then_accepts_it() {
     );
 
     let good = offer(&ring, &admin, &ticket, TOKEN).await;
-    let (sent, outcome) = tokio::join!(admin_node.enroll(&ticket, &good), listener.next());
+    let root = ring.root.public();
+    // The Admin hears `Accepted` only once the host runs its node, on the
+    // same endpoint, so it can dial at once.
+    let host_up = async move {
+        let enrolled = listener.next().await.unwrap();
+        assert_eq!(enrolled.ring.root(), root);
+        listener
+            .into_node(enrolled, vec![PeerRole::Admin, PeerRole::Client])
+            .await
+            .unwrap()
+    };
+    let (sent, host) = tokio::join!(admin_node.enroll(&ticket, &good), host_up);
     sent.unwrap();
-    let enrolled = outcome.unwrap();
-    assert_eq!(enrolled.ring.root(), ring.root.public());
-    listener.close().await;
-
-    // The host comes up with what it was given and lets the Admin in.
-    let host = Node::bind(
-        config(
-            secret(HOST),
-            enrolled.chain,
-            &[PeerRole::Admin, PeerRole::Client],
-        ),
-        enrolled.ring,
-    )
-    .await
-    .unwrap();
+    let direct: Vec<String> = host.addr().direct.iter().map(ToString::to_string).collect();
+    assert_eq!(direct, ticket.direct);
     let (dial, at_host) = link_ok(&admin_node, &host).await;
     assert_eq!(dial.unwrap().peer().label, "workstation");
     assert_eq!(at_host.peer().device, DeviceId(admin.cert.node_key));
@@ -188,6 +186,24 @@ async fn a_host_refuses_offers_it_cannot_trust() {
     assert_eq!(
         attempt(&admin_node, &mut listener, &ticket, &revoked).await,
         EnrollReply::UntrustedAdmin
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_enrollment_is_never_reported_as_accepted() {
+    let ring = Ring::new(1);
+    let admin = ring.admin(secret(ADMIN), "Pixel 10a");
+    let mut listener = listener().await;
+    let ticket = listener.ticket().await;
+    let admin_node = admin_node(&ring, &admin).await;
+    let good = offer(&ring, &admin, &ticket, TOKEN).await;
+    // The host validates the offer, then fails to persist it.
+    let (sent, ()) = tokio::join!(admin_node.enroll(&ticket, &good), async {
+        drop(listener.next().await.unwrap());
+    });
+    assert!(
+        matches!(sent, Err(EnrollError::Connection(_))),
+        "got {sent:?}"
     );
 }
 

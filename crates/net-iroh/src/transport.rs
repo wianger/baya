@@ -64,12 +64,23 @@ impl IrohTransport {
         Ended::from_error(&self.conn.closed().await)
     }
 
-    /// The current path, then the path again every time the set of paths
-    /// or the selected path changes. Ends with the connection.
+    /// The current path, then the path again each time it changes kind
+    /// (direct or relay) or scope. Round-trip times drift constantly and
+    /// are read from [`Self::path`] instead. Ends with the connection.
     pub fn path_changes(&self) -> impl Stream<Item = PathInfo> + Send + 'static {
         let conn = self.conn.clone();
-        futures::stream::once(futures::future::ready(path_of(&conn)))
-            .chain(self.conn.path_events().map(move |_| path_of(&conn)))
+        let first = path_of(&conn);
+        let mut shown = (first.kind, first.local_scope);
+        futures::stream::once(futures::future::ready(first)).chain(
+            self.conn
+                .path_events()
+                .map(move |_| path_of(&conn))
+                .filter(move |path| {
+                    let changed = (path.kind, path.local_scope) != shown;
+                    shown = (path.kind, path.local_scope);
+                    futures::future::ready(changed)
+                }),
+        )
     }
 }
 

@@ -421,8 +421,11 @@ async fn exchange<A: Duplex, B: Duplex>(a: &mut A, b: &mut B) {
     sent.unwrap();
     assert_eq!(big.unwrap().map(|f| f.len()), Some(MAX_FRAME_LEN));
 
-    // Finishing ends the peer's receive side; the other direction goes on.
+    // Finishing ends the peer's receive side for good, and this side's
+    // sending; the other direction goes on.
     a.finish().await.unwrap();
+    assert_eq!(a.send(b"late".to_vec()).await, Err(PortError::Closed));
+    assert_eq!(b.recv().await.unwrap(), None);
     assert_eq!(b.recv().await.unwrap(), None);
     b.send(b"after".to_vec()).await.unwrap();
     assert_eq!(a.recv().await.unwrap(), Some(b"after".to_vec()));

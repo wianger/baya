@@ -15,6 +15,7 @@ const ABIS: &[(&str, &str)] = &[
     ("x86_64", "x86_64-linux-android"),
 ];
 const MIN_SDK: &str = "33";
+const LIBRARY: &str = "libmobile_ffi.so";
 
 pub(crate) fn build(release: bool) -> Result<(), String> {
     let root = workspace_root();
@@ -35,20 +36,24 @@ pub(crate) fn build(release: bool) -> Result<(), String> {
     for (abi, _) in ABIS {
         ndk.args(["-t", abi]);
     }
-    ndk.arg("-o")
-        .arg(&jni_libs)
-        .args(["build", "--package", "mobile-ffi", "--locked"]);
+    ndk.args(["build", "--package", "mobile-ffi", "--locked"]);
     if release {
         ndk.arg("--release");
     }
     run(&mut ndk)?;
 
+    // Copy our library only: cargo-ndk's `-o` would also ship every cdylib
+    // a dependency declares (iroh and iroh-relay build their own).
     let profile = if release { "release" } else { "debug" };
-    let library = root
-        .join("target")
-        .join(ABIS[0].1)
-        .join(profile)
-        .join("libmobile_ffi.so");
+    let built = |triple: &str| root.join("target").join(triple).join(profile).join(LIBRARY);
+    for (abi, triple) in ABIS {
+        let dir = jni_libs.join(abi);
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        fs::copy(built(triple), dir.join(LIBRARY))
+            .map_err(|e| format!("cannot copy {LIBRARY} for {abi}: {e}"))?;
+    }
+
+    let library = built(ABIS[0].1);
     let mut bindgen = Command::new("cargo");
     bindgen
         .current_dir(&root)

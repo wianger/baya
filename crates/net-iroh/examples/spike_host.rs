@@ -10,8 +10,9 @@
 //!    BE][host ms u64 BE]`), printing every path change and the phone's
 //!    acknowledgements.
 //!
-//! With `--mismatch`, step 2 instead answers every connection with a Reject
-//! as build `9.9.9-spike`, to show the phone's upgrade prompt.
+//! With `--mismatch`, step 2 instead restarts as build `9.9.9-spike` of
+//! another schema and answers every connection with a Reject, to show the
+//! phone's upgrade prompt.
 
 #![expect(clippy::print_stdout, reason = "a manual test tool reports on stdout")]
 
@@ -20,9 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::frozen::hello::{BuildVersion, Reject, RejectReason};
 use futures::StreamExt as _;
-use net_iroh::{
-    EnrollListener, Incoming, IrohTransport, Network, Node, NodeConfig, PeerRole, ticket_to_text,
-};
+use net_iroh::{EnrollListener, Incoming, IrohTransport, Network, PeerRole, ticket_to_text};
 
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
@@ -42,6 +41,11 @@ fn now_ms() -> u64 {
 
 #[tokio::main]
 async fn main() {
+    // `RUST_LOG=iroh=debug` shows path selection and relay traffic.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
     let mismatch = std::env::args().any(|a| a == "--mismatch");
     let secret: [u8; 32] = random();
     let version = BuildVersion::new(env!("CARGO_PKG_VERSION")).unwrap();
@@ -65,24 +69,18 @@ async fn main() {
             Err(e) => println!("enrollment attempt failed: {e}"),
         }
     };
-    listener.close().await;
     println!("enrolled by Admin {:?}", enrolled.chain);
 
+    // Same endpoint: the phone dials the ticket's addresses right away.
+    let node = listener
+        .into_node(enrolled, vec![PeerRole::Admin, PeerRole::Client])
+        .await
+        .unwrap();
     if mismatch {
+        // Come back as another build, as after a one-sided upgrade.
+        node.close().await;
         return serve_mismatch(secret).await;
     }
-    let node = Node::bind(
-        NodeConfig {
-            secret_key: secret,
-            chain: enrolled.chain,
-            build_version: version,
-            accept: vec![PeerRole::Admin, PeerRole::Client],
-            network,
-        },
-        enrolled.ring,
-    )
-    .await
-    .unwrap();
     println!("listening as {:?}", node.id());
     while let Some(incoming) = node.accept().await {
         match incoming {

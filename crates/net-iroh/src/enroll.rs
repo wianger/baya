@@ -10,6 +10,12 @@
 //! The host trusts the offered Root key because the token proves the Admin
 //! read the ticket off the host's screen. The token is used up only by a
 //! successful enrollment.
+//!
+//! A valid offer is answered only by [`EnrollListener::into_node`], once the
+//! host accepts connections on the same endpoint: the Admin dials as soon
+//! as it reads `Accepted`, and must find the host ready. A host that drops
+//! an [`Enrolled`] instead (it could not persist it, say) leaves the Admin
+//! with a lost connection, never a false acceptance.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -25,7 +31,7 @@ use core_schema::frozen::hello::{
 use core_schema::ids::DeviceId;
 use core_schema::net::{ENROLL_ALPN, EnrollOffer, EnrollReply, EnrollTicket};
 use iroh::Endpoint;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, SendStream};
 use tokio::task::JoinSet;
 
 use crate::handshake::HANDSHAKE_TIMEOUT;
@@ -144,13 +150,17 @@ fn unframe<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, EnrollErro
     codec::decode(payload).map_err(|e| EnrollError::Protocol(e.to_string()))
 }
 
-/// What a host gets out of a successful enrollment.
-#[derive(Clone, Debug)]
+/// A valid enrollment the Admin still waits to hear about: persist it,
+/// then pass it to [`EnrollListener::into_node`], within the Admin's
+/// [`HANDSHAKE_TIMEOUT`].
+#[derive(Debug)]
 pub struct Enrolled {
     /// Trust anchor and CRL to persist.
     pub ring: TrustRing,
     /// The host's chain: the enrolling Admin, then its own certificate.
     pub chain: Chain,
+    conn: Connection,
+    send: SendStream,
 }
 
 /// A host waiting to be enrolled.
@@ -243,9 +253,47 @@ impl EnrollListener {
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
+
+    /// Becomes the enrolled host's node on the same endpoint (same port and
+    /// addresses, so the Admin reaches it from the ticket it just used),
+    /// then tells the Admin it was accepted. Attempts still in flight are
+    /// dropped.
+    ///
+    /// # Errors
+    /// [`NodeError::ChainKeyMismatch`] if `enrolled` is not for this key.
+    pub async fn into_node(
+        self,
+        enrolled: Enrolled,
+        accept: Vec<PeerRole>,
+    ) -> Result<Node, NodeError> {
+        let Enrolled {
+            ring,
+            chain,
+            conn,
+            mut send,
+        } = enrolled;
+        let node = Node::start(
+            self.endpoint,
+            &chain,
+            self.build_version,
+            accept,
+            self.network,
+            ring,
+        )?;
+        // The node is accepting: only now may the Admin dial it. If the
+        // Admin is gone, it retries its connection later; the node stands.
+        reply(
+            &conn,
+            &mut send,
+            &frame(&codec::encode(&EnrollReply::Accepted)),
+        )
+        .await;
+        conn.close(code(CloseReason::Normal), b"");
+        Ok(node)
+    }
 }
 
-async fn reply(conn: &Connection, send: &mut iroh::endpoint::SendStream, bytes: &[u8]) {
+async fn reply(conn: &Connection, send: &mut SendStream, bytes: &[u8]) {
     if send.write_all(bytes).await.is_ok() && send.finish().is_ok() {
         let _ = tokio::time::timeout(REPLY_LINGER, conn.closed()).await;
     }
@@ -283,14 +331,20 @@ async fn serve(
     }
     let offer: EnrollOffer = unframe(&request[used..])?;
     let remote = DeviceId(*conn.remote_id().as_bytes());
-    let outcome = check(&hello, &offer, remote, host, token);
-    let answer = match &outcome {
-        Ok(_) => EnrollReply::Accepted,
-        Err(refusal) => *refusal,
-    };
-    reply(conn, &mut send, &frame(&codec::encode(&answer))).await;
-    conn.close(code(CloseReason::Normal), b"");
-    outcome.map_err(EnrollError::RefusedAdmin)
+    match check(&hello, &offer, remote, host, token) {
+        // Answered by `into_node`, once the host is ready.
+        Ok((ring, chain)) => Ok(Enrolled {
+            ring,
+            chain,
+            conn: conn.clone(),
+            send,
+        }),
+        Err(refusal) => {
+            reply(conn, &mut send, &frame(&codec::encode(&refusal))).await;
+            conn.close(code(CloseReason::Normal), b"");
+            Err(EnrollError::RefusedAdmin(refusal))
+        }
+    }
 }
 
 /// Validates an offer; the error is what the host answers.
@@ -300,7 +354,7 @@ fn check(
     remote: DeviceId,
     host: DeviceId,
     token: [u8; 32],
-) -> Result<Enrolled, EnrollReply> {
+) -> Result<(TrustRing, Chain), EnrollReply> {
     // Constant time: the token is the only secret here.
     let diff = offer
         .token
@@ -330,7 +384,7 @@ fn check(
     let chain = Chain::Device(admin.clone(), host_cert);
     ring.verify_chain(&chain, host, &[PeerRole::Host])
         .map_err(|_| EnrollReply::BadHostCert)?;
-    Ok(Enrolled { ring, chain })
+    Ok((ring, chain))
 }
 
 impl Node {

@@ -252,6 +252,19 @@ impl Drop for Node {
     }
 }
 
+/// The chain must end in the key the node runs with.
+fn check_leaf(chain: &Chain, key: [u8; 32]) -> Result<(), NodeError> {
+    let leaf = match chain {
+        Chain::Admin(admin) => admin.node_key,
+        Chain::Device(_, device) => device.device_key,
+    };
+    if leaf == key {
+        Ok(())
+    } else {
+        Err(NodeError::ChainKeyMismatch)
+    }
+}
+
 /// Incoming connections not yet taken by [`Node::accept`].
 const PENDING_CONNECTIONS: usize = 16;
 
@@ -263,42 +276,57 @@ impl Node {
     /// The chain is not for this key, a relay URL is invalid, or binding
     /// fails.
     pub async fn bind(config: NodeConfig, ring: TrustRing) -> Result<Self, NodeError> {
-        let public = SecretKey::from_bytes(&config.secret_key).public();
-        let leaf = match &config.chain {
-            Chain::Admin(admin) => admin.node_key,
-            Chain::Device(_, device) => device.device_key,
-        };
-        if leaf != *public.as_bytes() {
-            return Err(NodeError::ChainKeyMismatch);
-        }
-        let accepting = !config.accept.is_empty();
-        let alpns = if accepting {
+        // Refuse before binding any socket.
+        check_leaf(
+            &config.chain,
+            *SecretKey::from_bytes(&config.secret_key)
+                .public()
+                .as_bytes(),
+        )?;
+        let endpoint = endpoint(config.secret_key, &config.network, Vec::new()).await?;
+        Self::start(
+            endpoint,
+            &config.chain,
+            config.build_version,
+            config.accept,
+            config.network,
+            ring,
+        )
+    }
+
+    /// Runs a node on an endpoint already bound with the transport key:
+    /// checks the chain against it, switches it to [`ALPN`] and starts
+    /// accepting.
+    pub(crate) fn start(
+        endpoint: Endpoint,
+        chain: &Chain,
+        build_version: BuildVersion,
+        accept: Vec<PeerRole>,
+        network: Network,
+        ring: TrustRing,
+    ) -> Result<Self, NodeError> {
+        check_leaf(chain, *endpoint.id().as_bytes())?;
+        let accepting = !accept.is_empty();
+        endpoint.set_alpns(if accepting {
             vec![ALPN.to_vec()]
         } else {
             Vec::new()
-        };
-        let endpoint = endpoint(config.secret_key, &config.network, alpns).await?;
+        });
         let shared = Arc::new(Shared {
             hello: Hello {
                 schema_hash: core_schema::SCHEMA_HASH,
-                build_version: config.build_version,
-                certs: config.chain.to_slots(),
+                build_version,
+                certs: chain.to_slots(),
             },
             ring: Mutex::new(ring),
             live: Mutex::new(HashMap::new()),
         });
         let (tx, rx) = mpsc::channel(PENDING_CONNECTIONS);
-        let acceptor = accepting.then(|| {
-            tokio::spawn(accept_loop(
-                endpoint.clone(),
-                shared.clone(),
-                config.accept.clone(),
-                tx,
-            ))
-        });
+        let acceptor = accepting
+            .then(|| tokio::spawn(accept_loop(endpoint.clone(), shared.clone(), accept, tx)));
         Ok(Self {
             endpoint,
-            network: config.network,
+            network,
             shared,
             incoming: tokio::sync::Mutex::new(rx),
             acceptor,

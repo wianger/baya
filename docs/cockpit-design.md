@@ -310,3 +310,83 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 
 遗留：
 - 无。GitHub CI 全绿（run 46968810175：rust Linux / rust windows-2022 / deny / android），存储层全部测试在 Windows 上通过。
+
+### 2026-12-03 · P3
+
+偏离与补充：
+- **线上类型纳入 SCHEMA_HASH**：`Channel`、`CloseReason`、`EnrollTicket`/`EnrollOffer`/`EnrollReply` 定义在 `core-schema::net`。`core-ports` 改为转出这些类型，不再自带 `Channel`。QUIC 关闭码就是 `CloseReason` 的变体序号，所以改动关闭语义会改变 hash，旧版本对端在握手阶段就会被拒。
+- **帧**：每条流第一帧是 postcard 编码的 `Channel`，之后每帧为 `[len u32 BE][payload]`，`MAX_FRAME_LEN` = 8 MiB。发送端拒发超长帧，接收端读到超长长度前缀即判协议错误。内存 `MemDuplex` 执行同一上限。
+- **握手（“finish 即裁决”）**：
+  - 拨号方开一条双向流，发 Hello，但不 finish。
+  - 接受方读取恰好一个 Hello。schema 不符时，回 `Reject`、finish、等待 3 s 让对端读到，再以 `VersionMismatch` 关闭。链校验失败以 `Untrusted` 关闭。校验通过则回自己的 Hello 并 finish。
+  - 拨号方读到流尾后校验对方，通过才 finish 自己那一侧，这一 finish 就是它的裁决。接受方以 `read_to_end` 读到 0 字节视为对方接受。
+  - 双方在各自裁决之前都不会上报连接。整个握手超时 10 s。
+  - 等待对端开流时，每条流头的读取并发进行，各有 10 s 超时，一个沉默的对端不会挡住其他流。
+- **吊销语义**（`TrustRing`，`Crl::is_revoked` 改为 `entries_for`，因为谁签的条目才决定它是否生效）：
+  - AdminCert 只能被 Root 签发的条目吊销。
+  - DeviceCert 可被 Root 或它自己的签发 Admin 吊销，其 Admin 被吊销时也一并失效。
+  - 无权 Admin 签的条目保留在 CRL 中（便于 gossip），但永不匹配。
+  - 合并是全有或全无：每条签名都要验证，非 Root 签名者的 AdminCert 必须随附或已知。已吊销 Admin 早先签发的吊销条目仍然有效。
+- **吊销即时踢线**：节点登记表对连接持弱引用，锁序为 live → ring。`register` 在锁内重新验证信任，所以握手进行中落地的吊销也会被拦下。`merge_crl` 立即以 `Revoked` 关闭受影响的连接。实测 < 1 s，之后的重连被拒。
+- **CRL 持久化**：文档写的是“写 index.db”，但 index.db 是派生数据，版本不符时会被删除重建（P2），CRL 不能放在那里。主机 CRL 改为独立的持久存储，具体在 P6 的 cockpitd 中落地。
+- **入网协议**（ALPN `cockpit-enroll`，与业务连接分离）：
+  - 主机显示 `EnrollTicket`（主机公钥、标签、relay、直连地址、32 字节一次性 token），文本形式为 `cockpit-enroll:` + postcard 字节的小写 hex，供二维码使用。
+  - Admin 连接后发送 Hello 和带帧的 `EnrollOffer`（token、Root 公钥、HostCert、CRL、CRL 签名者），然后 finish。
+  - 主机用常量时间比较 token，依次校验 Admin 链、HostCert（Host 角色、绑定本机公钥）、CRL。拒绝立即回复；只有成功的入网才消耗 token，同一 listener 上多次尝试并发处理。
+  - **`Accepted` 延后到节点就绪**：校验通过后 `EnrollListener::next` 返回 `Enrolled`，但不回复。调用方持久化之后调用 `into_node`，在同一个 endpoint 上（设备只有一个 endpoint，§4）把 ALPN 切到 `cockpit` 并启动节点，然后才回 `Accepted`。所以 Admin 一收到 `Accepted` 就能拨号。真机经 relay 入网时曾出现竞态：手机比主机切 ALPN 更早拨入，被 TLS alert 120 拒绝。若调用方丢弃 `Enrolled`（持久化失败），Admin 看到的是连接错误，绝不是 `Accepted`。
+  - 10 分钟有效期由 P6 的 `cockpit enroll` 计时。
+- **net-iroh 公共 API 不暴露任何 iroh 类型**。`Network::internet(relays)` 使用私有 relay，n0 公共 relay 兜底，并开启 n0 DNS/pkarr 地址发现。没有 relay 时 `Endpoint::online()` 永不返回，所以改用 `reachable()`：有 relay 时等 relay，否则等出现一个直连地址。
+- **iroh 版本**：文档写的是 iroh 1.0，实际采用当前的 1.6（基于 noq）。`set_priority` 按 `Channel::priority()` 设置。
+- **未做本地 relay 测试**：在进程内起 relay 需要一个生产代码中跳过 TLS 校验的开关，dev 依赖还会带进大量重复 crate。relay 路径改由真机验证。
+- **私有 relay**：`docs/relay.md`，`deploy/iroh-relay/{iroh-relay.toml, iroh-relay.service}`。
+  - iroh-relay 版本与 workspace 中的 iroh 一致，强制 relay 协议 v3，metrics 只监听本机，systemd 采用 DynamicUser 并收紧到只保留 `CAP_NET_BIND_SERVICE`。
+  - 配置已用真实的 `iroh-relay 1.6.0` 二进制启动验证（自签证书，四个端口全部监听）。
+  - 访问控制为 `everyone` 加每客户端限速：relay 只看得到端到端密文，而 allowlist 每次入网都要改 relay 配置。
+  - 目前没有 VPS，未实际部署。
+- **ipc-local**：
+  - 帧格式与网络相同。`finish` 不关闭写半边，而是发送长度头 `0xFFFF_FFFF`（任何帧都不可能有的长度）作为流尾：命名管道没有半关闭，tokio 的 `shutdown` 在管道上是空操作，对端永远读不到流尾（Windows 上契约测试因此挂起）。两个平台用同一套流尾标记，行为一致，Linux CI 也能覆盖它。`finish` 之后 `send` 返回 `Closed`，读到流尾后 `recv` 一直返回 `None`。这两条也加进了共享的 `Duplex` 契约。
+  - Linux：
+    - 目录必须为 0700 且属于本用户，socket 路径为绝对路径且 ≤ 107 字节。
+    - 端点归属靠 `<socket>.lock` 上的排他锁判定。锁文件永不删除。不用“连一下试试”：试探连接会留在真监听者的 backlog 里，被当成一个真实客户端。
+    - 两端都用 `SO_PEERCRED` 校验 UID。
+  - Windows：
+    - 显式 SDDL `D:P(A;;GA;;;OW)`，`reject_remote_clients`，`first_pipe_instance`。
+    - 两端都按对端 PID 取用户 SID 比较。
+    - 保持 8 个等待中的实例作为 backlog，与 Unix 一样允许客户端先于 accept 连入。
+- **unsafe 白名单补充**：
+  - `ipc-local` 的 Windows 模块（SDDL、进程令牌、SID，依赖中没有安全封装）。
+  - `mobile-ffi` 的 JNI 入口。UniFFI 经 JNA 用 dlopen 加载库，`JNI_OnLoad` 不会执行，所以 Kotlin 端必须显式调用 `AndroidContext.install(context)`，为 iroh 的 DNS 与网卡探测初始化 ndk-context。
+  - 两处都是模块级 `#![expect(unsafe_code, reason)]`，每个 unsafe 块都附 SAFETY 说明。
+- **cargo-deny**：`[graph] targets` 只列出要交付的四个目标（x86_64 Linux/Windows，aarch64/x86_64 Android），避免 wasm 专用依赖引入的许可证误报。iroh 内部的重复依赖逐条列入 skip 并写明原因。新增许可证 CDLA-Permissive-2.0（webpki-roots 的 Mozilla 根证书数据）。
+- **Android 构建**：`cargo xtask android-build` 只拷贝 `libmobile_ffi.so`。cargo-ndk 的 `-o` 会把依赖自带的 cdylib（iroh、iroh-relay，每个 ABI 约 260 MB）一并拷入，曾导致 CI 磁盘耗尽。
+- **真机 spike**（`mobile-ffi::spike`，P7 由正式 core 取代）：
+  - Admin 签名密钥在 TEE 内生成（Ed25519，AndroidKeyStore），Rust 通过 UniFFI 回调 `KeystoreSigner` 请求签名，并逐次验证返回的签名。
+  - Root 每次启动在内存中重新生成，签发完 AdminCert 即丢弃；Root 备份与导入在 P7 实现。
+  - 主机端为 `cargo run -p net-iroh --example spike_host [-- --mismatch]`，以 10 Hz 在 Ch1-Live 推送 tick，`RUST_LOG` 控制 iroh 日志（dev 依赖 tracing-subscriber）。手机端上报路径、丢失数与最长停顿，并写入 logcat（tag `CockpitSpike`），便于 adb 自动化。
+  - **网络变化**：只监听默认网络不够。开着 VPN 时默认网络一直是 VPN，底层 Wi-Fi 的断开与恢复不会通知。因此另外用 `registerBestMatchingNetworkCallback` 跟踪最佳物理网络（`NetworkRequest` 默认排除 VPN），两个回调都调用 `networkChanged()`。
+  - **`path_changes`** 只在路径种类或 `local_scope` 变化时上报；iroh 的路径事件对同一路径会重复触发。
+
+验收（自动化，`cargo test -p net-iroh`，loopback 上的真实 iroh 连接）：
+- 冒用证书（链密钥与连接密钥不符）、伪造 Root、错误签发者或签名、链长 3、角色不符、Admin 已吊销：全部被拒。
+- 吊销后 1 s 内踢线，重连被拒。Admin 不能吊销非自己签发的证书。CRL 中有一条坏条目则整份拒收。
+- 版本失配：双方都得到 `VersionMismatch`，拨号方拿到对端的 build 版本。
+- transport 与 worker IPC 契约由内存实现与真实适配器共同执行。
+
+真机验收（Pixel 10a，Android 17，TEE；主机 WSL2；校园 Wi-Fi，WPA2-Enterprise。没有 SIM 卡，Wi-Fi↔5G 改为下列三种切换）：
+
+| 场景 | 结果 |
+|---|---|
+| 入网（TEE 签发 HostCert） | 签名在 Rust 端验证 10–18 ms；入网到首个 tick 约 170 ms；入网后立即拨号 30 ms 连上 |
+| 直连 | LAN，RTT 7–10 ms |
+| Wi-Fi 关 8 s 再开 | 同一连接，0 丢失，最长停顿 16 s（8 s 断网 + 企业 Wi-Fi 重新认证），恢复后积压一次送达 |
+| VPN（FlClash）停止 | 默认网络切换约 2.5 s 内通知到 iroh；连接迁移到公网 IPv6 直连，0 丢失，约 0.4 s 延迟 |
+| 主机 UDP 双向封锁（iptables，VPN 开） | 仅经 relay 入网 2.1 s；relay 连接 RTT 500–700 ms，连续运行 75 分钟，0 丢失 |
+| 解除封锁 | 同一连接从 Relay 迁回直连（先公网 IPv6 14 ms，再 LAN 8 ms），0 丢失 |
+| 版本失配（`--mismatch`） | 手机显示“主机 spike-host 运行 9.9.9-spike，协议版本不同，请同步升级两端。” |
+
+后续阶段的发现：
+- **P7 前台服务**：Android 会冻结后台（cached）应用，进程冻结后连接随之中断。实时会话期间需要前台服务。
+- **P7/P8 国内私有 relay**：不开代理时，校园网到 n0 公共 relay 的 TCP 能连上，但 TLS 被切断。只封 UDP 且不开 VPN 时，连接 37 s 后丢失，没有 relay 可兜底。私有 relay 必须部署在国内可达的位置。
+- **P8 非对称 UDP**：只封主机出站 UDP 时，主机能收到手机的 Initial，并沿同一路径回复，但回复被丢弃，握手挂起，没有回落到 relay。需要在握手阶段设置直连超时，然后改走 relay。
+- 手机时钟比主机快约 2 s，只影响日志对照。
+

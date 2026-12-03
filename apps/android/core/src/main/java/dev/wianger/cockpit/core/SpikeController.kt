@@ -2,8 +2,14 @@ package dev.wianger.cockpit.core
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import dev.wianger.cockpit.ffi.Spike
 import dev.wianger.cockpit.ffi.SpikeEvent
 import dev.wianger.cockpit.ffi.SpikeListener
@@ -53,16 +59,30 @@ class SpikeController private constructor(
     init {
         val identity = "core ${CoreInfo.version} · ${spike.identity()} · key in ${key.securityLevel()}"
         mutableState.update { it.copy(identity = identity) }
-        context
-            .getSystemService(ConnectivityManager::class.java)
-            .registerDefaultNetworkCallback(
-                object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) = changed("network available: $network")
-
-                    override fun onLost(network: Network) = changed("network lost: $network")
-                },
-            )
+        // The default network alone misses changes under a VPN: the VPN
+        // stays the default while Wi-Fi or cellular beneath it come and
+        // go. Follow the best physical network as well (requests exclude
+        // VPNs by default).
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        connectivity.registerDefaultNetworkCallback(watcher("default"))
+        connectivity.registerBestMatchingNetworkCallback(
+            NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
+            watcher("physical"),
+            Handler(Looper.getMainLooper()),
+        )
     }
+
+    private fun watcher(kind: String) =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = changed("$kind network available: $network")
+
+            override fun onLost(network: Network) = changed("$kind network lost: $network")
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                properties: LinkProperties,
+            ) = changed("$kind network $network now ${properties.linkAddresses.joinToString()}")
+        }
 
     private fun changed(line: String) {
         log(line)
@@ -85,7 +105,11 @@ class SpikeController private constructor(
 
     fun disconnect() = spike.disconnect()
 
-    private fun log(line: String) = mutableState.update { it.copy(log = (it.log + line).takeLast(LOG_LINES)) }
+    /** Shown on screen, and in logcat for adb-driven runs. */
+    private fun log(line: String) {
+        Log.i(TAG, line)
+        mutableState.update { it.copy(log = (it.log + line).takeLast(LOG_LINES)) }
+    }
 
     private fun apply(event: SpikeEvent) {
         when (event) {
@@ -112,7 +136,10 @@ class SpikeController private constructor(
                 mutableState.update { it.copy(path = path) }
                 log("path: $path")
             }
-            is SpikeEvent.Tick ->
+            is SpikeEvent.Tick -> {
+                if (event.seq % TICKS_PER_LOG == 0UL) {
+                    Log.i(TAG, "tick ${event.seq} gaps ${event.gaps} max stall ${event.maxStallMs} ms")
+                }
                 mutableState.update {
                     it.copy(
                         seq = event.seq.toLong(),
@@ -120,6 +147,7 @@ class SpikeController private constructor(
                         maxStallMs = event.maxStallMs.toLong(),
                     )
                 }
+            }
             is SpikeEvent.Disconnected -> {
                 mutableState.update { it.copy(connected = false) }
                 log("disconnected: ${event.reason}")
@@ -135,6 +163,8 @@ class SpikeController private constructor(
     companion object {
         private const val KEY_ALIAS = "cockpit-admin"
         private const val LOG_LINES = 40
+        private const val TAG = "CockpitSpike"
+        private const val TICKS_PER_LOG = 50UL
 
         @Volatile
         private var instance: SpikeController? = null

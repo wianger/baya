@@ -9,8 +9,10 @@
 //!   with `PIPE_REJECT_REMOTE_CLIENTS`; both sides check the other's user
 //!   SID.
 //!
-//! Frames are `[length u32 BE][payload]`, as on the network. Every method
-//! must run inside a tokio runtime.
+//! Frames are `[length u32 BE][payload]`, as on the network. Finishing a
+//! side sends the header [`END`] instead of shutting the stream down:
+//! named pipes have no half-close, so both platforms mark the end in band.
+//! Every method must run inside a tokio runtime.
 
 use core_ports::{Duplex, PortError, PortResult, WorkerEndpoint, WorkerIpc, WorkerListener};
 use core_schema::codec::{self, MAX_FRAME_LEN};
@@ -33,6 +35,10 @@ pub struct LocalIpc;
 #[derive(Debug)]
 pub struct LocalListener(platform::Listener);
 
+/// The header that finishes a side: a length no frame can have.
+const END: [u8; 4] = [0xff; 4];
+const _: () = assert!(MAX_FRAME_LEN < u32::MAX as usize);
+
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -40,6 +46,10 @@ type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 pub struct LocalStream {
     read: Reader,
     write: Writer,
+    /// This side sent [`END`].
+    finished: bool,
+    /// The peer sent [`END`] or went away.
+    ended: bool,
 }
 
 impl std::fmt::Debug for LocalStream {
@@ -54,6 +64,8 @@ impl LocalStream {
         Self {
             read: Box::new(read),
             write: Box::new(write),
+            finished: false,
+            ended: false,
         }
     }
 }
@@ -70,6 +82,9 @@ fn io(error: &std::io::Error) -> PortError {
 
 impl Duplex for LocalStream {
     async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        if self.finished {
+            return Err(PortError::Closed);
+        }
         let header = codec::frame_header(frame.len()).map_err(|_| {
             PortError::Refused(format!(
                 "frame of {} bytes exceeds {MAX_FRAME_LEN}",
@@ -82,11 +97,17 @@ impl Duplex for LocalStream {
     }
 
     async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        if self.ended {
+            return Ok(None);
+        }
         let mut header = [0; 4];
         let mut filled = 0;
         while filled < header.len() {
             match self.read.read(&mut header[filled..]).await {
-                Ok(0) if filled == 0 => return Ok(None),
+                Ok(0) if filled == 0 => {
+                    self.ended = true;
+                    return Ok(None);
+                }
                 Ok(0) => {
                     return Err(PortError::Corrupt(format!(
                         "stream ended {filled} bytes into a frame header"
@@ -95,6 +116,10 @@ impl Duplex for LocalStream {
                 Ok(n) => filled += n,
                 Err(e) => return Err(io(&e)),
             }
+        }
+        if header == END {
+            self.ended = true;
+            return Ok(None);
         }
         let len = codec::frame_len(header).map_err(|e| PortError::Corrupt(e.to_string()))?;
         let mut payload = vec![0; len];
@@ -108,7 +133,12 @@ impl Duplex for LocalStream {
     }
 
     async fn finish(&mut self) -> PortResult<()> {
-        self.write.shutdown().await.map_err(|e| io(&e))
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.write.write_all(&END).await.map_err(|e| io(&e))?;
+        self.write.flush().await.map_err(|e| io(&e))
     }
 }
 

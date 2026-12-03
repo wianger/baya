@@ -12,9 +12,11 @@
 )]
 
 use std::ffi::c_void;
+use std::future::{Future as _, poll_fn};
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::ptr::null_mut;
+use std::task::Poll;
 use std::time::Duration;
 
 use core_ports::{PortError, PortResult};
@@ -41,6 +43,9 @@ const SDDL: &str = "D:P(A;;GA;;;OW)";
 const PREFIX: &str = r"\\.\pipe\";
 /// How long a client retries while every instance is momentarily busy.
 const BUSY_RETRY: Duration = Duration::from_secs(1);
+/// Instances waiting for clients: like a socket's listen backlog, clients
+/// may connect before the listener accepts them.
+const BACKLOG: usize = 8;
 
 fn check_name(name: &str) -> PortResult<()> {
     let rest = name.strip_prefix(PREFIX).unwrap_or_default();
@@ -180,37 +185,60 @@ fn win32(error: &io::Error, code: u32) -> bool {
 #[derive(Debug)]
 pub(crate) struct Listener {
     name: String,
-    /// The instance waiting for the next client.
-    next: NamedPipeServer,
+    /// Instances waiting for clients; any of them may be connected already.
+    waiting: Vec<NamedPipeServer>,
 }
 
 impl Listener {
     pub(crate) fn bind(name: &str) -> PortResult<Self> {
         check_name(name)?;
-        let next = create_instance(name, true).map_err(|e| {
+        let io = |e: io::Error| PortError::Io(format!("{name}: {e}"));
+        let first = create_instance(name, true).map_err(|e| {
             if win32(&e, ERROR_ACCESS_DENIED) || win32(&e, ERROR_PIPE_BUSY) {
                 PortError::Refused(format!("{name} is already in use"))
             } else {
-                PortError::Io(format!("{name}: {e}"))
+                io(e)
             }
         })?;
+        let mut waiting = Vec::with_capacity(BACKLOG);
+        waiting.push(first);
+        for _ in 1..BACKLOG {
+            waiting.push(create_instance(name, false).map_err(io)?);
+        }
         Ok(Self {
             name: name.to_owned(),
-            next,
+            waiting,
         })
     }
 
     /// The next connection from this user; others are dropped unanswered.
     pub(crate) async fn accept(&mut self) -> PortResult<LocalStream> {
         loop {
-            self.next
-                .connect()
+            let (index, connected) = {
+                // `connect` is cancel safe: the instances that lose the race
+                // stay waiting, and keep any client that already arrived.
+                let mut connects: Vec<_> = self
+                    .waiting
+                    .iter()
+                    .map(|instance| Box::pin(instance.connect()))
+                    .collect();
+                poll_fn(|cx| {
+                    connects
+                        .iter_mut()
+                        .enumerate()
+                        .find_map(|(index, connect)| match connect.as_mut().poll(cx) {
+                            Poll::Ready(result) => Some(Poll::Ready((index, result))),
+                            Poll::Pending => None,
+                        })
+                        .unwrap_or(Poll::Pending)
+                })
                 .await
-                .map_err(|e| PortError::Io(e.to_string()))?;
-            // Keep an instance listening before handing this one out.
+            };
+            connected.map_err(|e| PortError::Io(e.to_string()))?;
+            // Keep the backlog full before handing this instance out.
             let fresh = create_instance(&self.name, false)
                 .map_err(|e| PortError::Io(format!("{}: {e}", self.name)))?;
-            let connected = std::mem::replace(&mut self.next, fresh);
+            let connected = std::mem::replace(&mut self.waiting[index], fresh);
             if same_user(connected.as_raw_handle(), GetNamedPipeClientProcessId).is_ok() {
                 return Ok(LocalStream::new(connected));
             }
