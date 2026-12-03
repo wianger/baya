@@ -87,6 +87,7 @@ fn message(id: usize, text: &str) -> Event {
 fn tool(id: usize) -> Event {
     Event::ToolCallUpsert(ToolCallUpsert {
         id: ToolCallId(format!("t{id}")),
+        name: None,
         title: format!("tool {id}"),
         kind: ToolKind::Read,
         status: ToolStatus::Completed,

@@ -13,6 +13,7 @@ pub mod net;
 pub mod schema_hash;
 pub mod sha256;
 pub mod term;
+pub mod worker;
 
 use postcard_schema::Schema;
 use postcard_schema::schema::NamedType;

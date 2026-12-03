@@ -30,7 +30,7 @@ use proptest::prelude::*;
 enum Op {
     Message(u8, String),
     Tool(u8, u8),
-    Mode(u8),
+    Title(u8),
     BumpFence,
     Request(u8),
     Resolve(u8),
@@ -43,7 +43,7 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         (0..3u8, "[a-z]{0,6}").prop_map(|(k, t)| Op::Message(k, t)),
         (0..2u8, 0..4u8).prop_map(|(k, s)| Op::Tool(k, s)),
-        (0..3u8).prop_map(Op::Mode),
+        (0..3u8).prop_map(Op::Title),
         Just(Op::BumpFence),
         (0..3u8).prop_map(Op::Request),
         (0..3u8).prop_map(Op::Resolve),
@@ -82,7 +82,7 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
                 }],
             })),
             Op::Tool(k, status) => emit(Event::ToolCallUpsert(tool(*k, *status))),
-            Op::Mode(m) => emit(Event::StateUpdate(StateField::Mode(format!("mode{m}")))),
+            Op::Title(m) => emit(Event::StateUpdate(StateField::Title(format!("title{m}")))),
             Op::BumpFence => {
                 fence += 1;
                 emit(Event::StateUpdate(StateField::FenceEpoch(FenceEpoch(
@@ -131,6 +131,7 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
 fn tool(k: u8, status: u8) -> ToolCallUpsert {
     ToolCallUpsert {
         id: ToolCallId(format!("t{k}")),
+        name: None,
         title: format!("tool {k}"),
         kind: ToolKind::Execute,
         status: [
@@ -138,7 +139,8 @@ fn tool(k: u8, status: u8) -> ToolCallUpsert {
             ToolStatus::InProgress,
             ToolStatus::Completed,
             ToolStatus::Failed,
-        ][usize::from(status)],
+        ][usize::from(status)]
+        .clone(),
         locations: Vec::new(),
         content: Vec::new(),
         raw_input: None,
@@ -153,8 +155,9 @@ fn rid(k: u8) -> RequestId {
 fn context(k: u8) -> ApprovalContext {
     ApprovalContext {
         tool_call: Some(ToolCallId(format!("t{k}"))),
+        command: None,
         title: "run".to_owned(),
-        summary: String::new(),
+        summary: None,
         options: Vec::new(),
         expires_at: UnixMillis(0),
     }

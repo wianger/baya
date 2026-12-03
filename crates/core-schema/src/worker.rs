@@ -1,0 +1,186 @@
+//! What acp-worker and its clients (cockpitd, desktop-tui, `cockpit
+//! attach`) say over `WorkerIpc` (design §6).
+//!
+//! Each side's first frame is a [`WorkerHello`]; a client whose
+//! [`WORKER_SCHEMA_HASH`] differs is answered and then closed, so a worker
+//! left running across an update is told apart instead of misread. The
+//! protocol has its own hash: the network's (`SCHEMA_HASH`) does not move
+//! when only this local one changes, and phones never speak it.
+//!
+//! After the hellos, the client sends [`ToWorker`] frames and the worker
+//! sends [`FromWorker`] frames, both postcard.
+
+use postcard_schema::Schema;
+use postcard_schema::schema::NamedType;
+use serde::{Deserialize, Serialize};
+
+use crate::event::{Block, Decision};
+use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId};
+use crate::live::LiveBody;
+
+pub const WORKER_ROOTS: &[&NamedType] =
+    &[WorkerHello::SCHEMA, ToWorker::SCHEMA, FromWorker::SCHEMA];
+
+pub const WORKER_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(WORKER_ROOTS);
+
+/// The first frame each way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct WorkerHello {
+    pub schema_hash: [u8; 32],
+    /// The sender's build, for the message shown on a mismatch.
+    pub build_version: String,
+    /// The worker's session; `None` from a client.
+    pub session: Option<SessionId>,
+}
+
+/// A client's request, answered by a [`FromWorker::Reply`] with the same
+/// `id`. Requests on one connection are answered in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ToWorker {
+    pub id: u32,
+    pub request: WorkerRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum WorkerRequest {
+    /// Every persisted event with `updated_seq > after`, as
+    /// [`FromWorker::Live`] events, then [`WorkerReply::CaughtUp`], then
+    /// everything live as it happens.
+    Subscribe {
+        after: Seq,
+    },
+    /// Starts a turn, or queues the prompt for the next one.
+    Prompt {
+        id: PromptId,
+        content: Vec<Block>,
+    },
+    /// Adds to the running `turn`.
+    Steer {
+        turn: TurnId,
+        content: Vec<Block>,
+    },
+    /// Stops the running `turn`.
+    Cancel {
+        turn: TurnId,
+    },
+    Resolve {
+        request_id: RequestId,
+        fence_epoch: FenceEpoch,
+        by_device: DeviceId,
+        decision: Decision,
+    },
+    SetConfig {
+        id: String,
+        value: ConfigValue,
+    },
+    /// Answers a [`FromWorker::Coordinate`].
+    Coordinated {
+        id: u32,
+        outcome: CoordOutcome,
+    },
+    /// Ends the agent and the worker.
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ConfigValue {
+    Choice(String),
+    Boolean(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum FromWorker {
+    Reply {
+        id: u32,
+        outcome: Result<WorkerReply, WorkerError>,
+    },
+    /// The session's events and live text, as Ch1-Live carries them.
+    Live(LiveBody),
+    /// The agent asks for coordination; answered with
+    /// [`WorkerRequest::Coordinated`]. Sent to the first subscriber that
+    /// declared itself the arbiter.
+    Coordinate { id: u32, request: CoordRequest },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum WorkerReply {
+    /// Every event up to `seq` was sent; live ones follow.
+    CaughtUp {
+        seq: Seq,
+    },
+    PromptAccepted {
+        turn: TurnId,
+    },
+    PromptQueued {
+        turn_target: TurnId,
+    },
+    SteerAccepted {
+        turn: TurnId,
+    },
+    SteerQueued {
+        turn_target: TurnId,
+    },
+    CancelSent,
+    Resolved,
+    ConfigSet,
+    ShuttingDown,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum WorkerError {
+    /// The approval belongs to an earlier fence: the worker restarted or
+    /// the turn moved on since it was asked.
+    Stale,
+    /// Already resolved, by this or another device.
+    AlreadyResolved,
+    NotFound,
+    /// The turn named is not the running one.
+    NotRunning,
+    /// The agent refused or failed; its message.
+    Agent(String),
+    Refused(String),
+}
+
+/// What the agent asks of the host's coordination arbiter (design §6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum CoordRequest {
+    /// Takes `resource` exclusively, or fails at once if another session
+    /// holds it.
+    Claim {
+        resource: String,
+    },
+    Release {
+        resource: String,
+    },
+    /// Waits until `resource` is free, then holds it. Refused at once when
+    /// the wait would close a cycle.
+    Wait {
+        resource: String,
+    },
+    /// Posts `message` on `topic` for sessions waiting there.
+    Notify {
+        topic: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum CoordOutcome {
+    Held,
+    Released,
+    Notified {
+        delivered: u32,
+    },
+    /// Held by another session.
+    Busy {
+        holder: SessionId,
+    },
+    /// The wait would deadlock: the sessions in the cycle.
+    Deadlock {
+        cycle: Vec<SessionId>,
+    },
+    /// No arbiter now (cockpitd is down); try again.
+    Unavailable,
+    Refused(String),
+}

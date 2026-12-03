@@ -253,6 +253,8 @@ fn kind(event: &Event) -> &'static str {
         Event::MessageUpsert(_) => "MessageUpsert",
         Event::ToolCallUpsert(_) => "ToolCallUpsert",
         Event::PlanUpsert(_) => "PlanUpsert",
+        Event::TerminalUpsert(_) => "TerminalUpsert",
+        Event::CompactionUpsert(_) => "CompactionUpsert",
         Event::StateUpdate(_) => "StateUpdate",
         Event::TurnStarted { .. } => "TurnStarted",
         Event::TurnEnded { .. } => "TurnEnded",
@@ -260,6 +262,7 @@ fn kind(event: &Event) -> &'static str {
         Event::ApprovalRequested(_) => "ApprovalRequested",
         Event::ApprovalResolved(_) => "ApprovalResolved",
         Event::SubagentUpdate(_) => "SubagentUpdate",
+        Event::Notice(_) => "Notice",
         Event::BlobRef(_) => "BlobRef",
     }
 }

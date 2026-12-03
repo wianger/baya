@@ -20,11 +20,11 @@ fn root() -> (tempfile::TempDir, StoreRoot) {
     (dir, root)
 }
 
-fn mode(seq: u64) -> Persisted {
+fn title(seq: u64) -> Persisted {
     Persisted {
         created_seq: Seq(1),
         updated_seq: Seq(seq),
-        event: Event::StateUpdate(StateField::Mode(format!("mode {seq}"))),
+        event: Event::StateUpdate(StateField::Title(format!("title {seq}"))),
     }
 }
 
@@ -53,16 +53,16 @@ fn logs_persist_and_readers_cannot_write() {
     let (_dir, root) = root();
     block_on(async {
         let writer = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
-        writer.write(vec![mode(1)], meta(2)).await.unwrap();
+        writer.write(vec![title(1)], meta(2)).await.unwrap();
         let reader = SqliteEventStore::open(&root, ID, Access::Reader).unwrap();
         assert_eq!(reader.origin(), &contract::origin(ID));
-        assert_eq!(reader.read_since(Seq(0), 10).await.unwrap(), vec![mode(1)]);
+        assert_eq!(reader.read_since(Seq(0), 10).await.unwrap(), vec![title(1)]);
         assert!(matches!(
-            reader.write(vec![mode(2)], meta(3)).await,
+            reader.write(vec![title(2)], meta(3)).await,
             Err(PortError::Refused(_))
         ));
         // The writer's later commits are visible to an open reader.
-        writer.write(vec![mode(2)], meta(3)).await.unwrap();
+        writer.write(vec![title(2)], meta(3)).await.unwrap();
         assert_eq!(reader.max_updated_seq().await.unwrap(), Some(Seq(2)));
         drop((writer, reader));
 
@@ -70,7 +70,7 @@ fn logs_persist_and_readers_cannot_write() {
         assert_eq!(reopened.meta().await.unwrap(), Some(meta(3)));
         assert_eq!(
             reopened.read_since(Seq(0), 10).await.unwrap(),
-            vec![mode(2)]
+            vec![title(2)]
         );
     });
 }

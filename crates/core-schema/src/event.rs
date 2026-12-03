@@ -5,13 +5,16 @@
 //! patches into these entities, so a later `updated_seq` always carries the
 //! complete newer state and replicas converge regardless of duplication or
 //! order.
+//!
+//! The entities follow ACP v2's model; v1 agents are upgraded into it by the
+//! worker. Kinds ACP leaves open (`Other(String)`) are kept as text.
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Seq, SubagentId,
-    TermId, ToolCallId, TurnId, UnixMillis,
+    AgentTermId, BlobHash, BlockId, CompactionId, DeviceId, FenceEpoch, MessageId, NoticeId,
+    PlanId, PromptId, RequestId, Seq, SubagentId, TermId, ToolCallId, TurnId, UnixMillis,
 };
 
 /// An event with its sequence numbers.
@@ -29,6 +32,8 @@ pub enum Event {
     MessageUpsert(MessageUpsert),
     ToolCallUpsert(ToolCallUpsert),
     PlanUpsert(PlanUpsert),
+    TerminalUpsert(TerminalUpsert),
+    CompactionUpsert(CompactionUpsert),
     StateUpdate(StateField),
     TurnStarted { turn: TurnId },
     TurnEnded { turn: TurnId, stop: StopReason },
@@ -36,6 +41,7 @@ pub enum Event {
     ApprovalRequested(ApprovalRequested),
     ApprovalResolved(ApprovalResolved),
     SubagentUpdate(SubagentUpdate),
+    Notice(Notice),
     BlobRef(BlobRef),
 }
 
@@ -44,7 +50,9 @@ pub enum Event {
 pub enum EventKey {
     Message(MessageId),
     ToolCall(ToolCallId),
-    Plan,
+    Plan(PlanId),
+    Terminal(AgentTermId),
+    Compaction(CompactionId),
     State(StateKey),
     TurnStarted(TurnId),
     TurnEnded(TurnId),
@@ -52,6 +60,7 @@ pub enum EventKey {
     ApprovalRequest(RequestId),
     ApprovalResolution(RequestId),
     Subagent(SubagentId),
+    Notice(NoticeId),
     Blob(BlobHash),
 }
 
@@ -61,7 +70,9 @@ impl Event {
         match self {
             Self::MessageUpsert(m) => EventKey::Message(m.id.clone()),
             Self::ToolCallUpsert(t) => EventKey::ToolCall(t.id.clone()),
-            Self::PlanUpsert(_) => EventKey::Plan,
+            Self::PlanUpsert(p) => EventKey::Plan(p.id.clone()),
+            Self::TerminalUpsert(t) => EventKey::Terminal(t.id.clone()),
+            Self::CompactionUpsert(c) => EventKey::Compaction(c.id.clone()),
             Self::StateUpdate(field) => EventKey::State(field.key()),
             Self::TurnStarted { turn } => EventKey::TurnStarted(*turn),
             Self::TurnEnded { turn, .. } => EventKey::TurnEnded(*turn),
@@ -69,6 +80,7 @@ impl Event {
             Self::ApprovalRequested(a) => EventKey::ApprovalRequest(a.request_id),
             Self::ApprovalResolved(a) => EventKey::ApprovalResolution(a.request_id),
             Self::SubagentUpdate(s) => EventKey::Subagent(s.id.clone()),
+            Self::Notice(n) => EventKey::Notice(n.id),
             Self::BlobRef(b) => EventKey::Blob(b.hash),
         }
     }
@@ -76,36 +88,42 @@ impl Event {
     /// Every blob the event references; what blob GC must keep.
     #[must_use]
     pub fn blob_hashes(&self) -> Vec<BlobHash> {
+        let mut out = Vec::new();
         match self {
             Self::MessageUpsert(MessageUpsert { blocks, .. })
             | Self::PromptQueued(PromptQueued {
                 content: blocks, ..
-            }) => blocks
-                .iter()
-                .filter_map(|b| match &b.content {
-                    BlockContent::Image(image) => Some(image.blob),
-                    _ => None,
-                })
-                .collect(),
-            Self::ToolCallUpsert(t) => t
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    ToolContent::Image(image) => Some(image.blob),
-                    _ => None,
-                })
-                .collect(),
-            Self::BlobRef(b) => vec![b.hash],
+            })
+            | Self::CompactionUpsert(CompactionUpsert {
+                summary: blocks, ..
+            }) => {
+                for block in blocks {
+                    block.content.blobs(&mut out);
+                }
+            }
+            Self::ToolCallUpsert(t) => {
+                for content in &t.content {
+                    if let ToolContent::Content(c) = content {
+                        c.blobs(&mut out);
+                    }
+                }
+            }
+            Self::BlobRef(b) => out.push(b.hash),
             Self::PlanUpsert(_)
+            | Self::TerminalUpsert(_)
             | Self::StateUpdate(_)
             | Self::TurnStarted { .. }
             | Self::TurnEnded { .. }
             | Self::ApprovalRequested(_)
             | Self::ApprovalResolved(_)
-            | Self::SubagentUpdate(_) => Vec::new(),
+            | Self::SubagentUpdate(_)
+            | Self::Notice(_) => {}
         }
+        out
     }
 }
+
+// ---------------------------------------------------------------- messages
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct MessageUpsert {
@@ -114,10 +132,15 @@ pub struct MessageUpsert {
     pub blocks: Vec<Block>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum Role {
     User,
     Agent,
+    /// A message this session sent to or received from another session.
+    Session {
+        from: Option<String>,
+        to: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -130,8 +153,12 @@ pub struct Block {
 pub enum BlockContent {
     Thinking(String),
     Text(String),
-    Code { language: String, text: String },
     Image(ImageRef),
+    Audio(MediaRef),
+    ResourceLink(ResourceLink),
+    Resource(Resource),
+    /// A skill the user invoked, by name.
+    Skill(String),
 }
 
 impl BlockContent {
@@ -139,8 +166,28 @@ impl BlockContent {
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match self {
-            Self::Thinking(t) | Self::Text(t) | Self::Code { text: t, .. } => Some(t),
-            Self::Image(_) => None,
+            Self::Thinking(t) | Self::Text(t) => Some(t),
+            Self::Image(_)
+            | Self::Audio(_)
+            | Self::ResourceLink(_)
+            | Self::Resource(_)
+            | Self::Skill(_) => None,
+        }
+    }
+
+    fn blobs(&self, out: &mut Vec<BlobHash>) {
+        match self {
+            Self::Image(image) => out.push(image.blob),
+            Self::Audio(audio) => out.push(audio.blob),
+            Self::Resource(Resource {
+                body: ResourceBody::Blob(blob),
+                ..
+            }) => out.push(*blob),
+            Self::Thinking(_)
+            | Self::Text(_)
+            | Self::ResourceLink(_)
+            | Self::Resource(_)
+            | Self::Skill(_) => {}
         }
     }
 }
@@ -149,13 +196,49 @@ impl BlockContent {
 pub struct ImageRef {
     pub blob: BlobHash,
     pub mime: String,
-    pub width: u32,
-    pub height: u32,
+    /// Pixel size, when the image could be measured.
+    pub size: Option<(u32, u32)>,
+    /// Where the agent says the image came from.
+    pub uri: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct MediaRef {
+    pub blob: BlobHash,
+    pub mime: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ResourceLink {
+    pub uri: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// A resource whose contents the agent or user embedded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Resource {
+    pub uri: String,
+    pub mime: Option<String>,
+    pub body: ResourceBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ResourceBody {
+    Text(String),
+    Blob(BlobHash),
+}
+
+// ---------------------------------------------------------------- tool calls
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct ToolCallUpsert {
     pub id: ToolCallId,
+    /// The tool's own name, when the agent gives one.
+    pub name: Option<String>,
     pub title: String,
     pub kind: ToolKind,
     pub status: ToolStatus,
@@ -167,7 +250,7 @@ pub struct ToolCallUpsert {
     pub raw_output: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ToolKind {
     Read,
     Edit,
@@ -179,14 +262,19 @@ pub enum ToolKind {
     Fetch,
     SwitchMode,
     Other,
+    /// A kind newer than this schema, as the agent named it.
+    Unknown(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ToolStatus {
     Pending,
     InProgress,
+    Paused,
     Completed,
     Failed,
+    Cancelled,
+    Other(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -197,19 +285,75 @@ pub struct ToolLocation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ToolContent {
-    Text(String),
-    Diff {
-        path: String,
-        old_text: Option<String>,
-        new_text: String,
-    },
-    Terminal(TermId),
-    Image(ImageRef),
+    Content(BlockContent),
+    Diff(Diff),
+    Terminal(AgentTermId),
+    /// The child session the tool runs (a subagent).
+    Session(SubagentId),
+}
+
+/// File changes, with the patch when the agent gives one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Diff {
+    pub changes: Vec<FileChange>,
+    pub patch: Option<Patch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct FileChange {
+    pub op: FileOp,
+    pub path: String,
+    pub file_type: Option<FileType>,
+    pub mime: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum FileOp {
+    Add,
+    Delete,
+    Modify,
+    Move { from: String },
+    Copy { from: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum FileType {
+    Text,
+    Binary,
+    Directory,
+    Symlink,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Patch {
+    pub format: PatchFormat,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum PatchFormat {
+    Git,
+    Other(String),
+}
+
+// ---------------------------------------------------------------- plans
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct PlanUpsert {
-    pub entries: Vec<PlanEntry>,
+    pub id: PlanId,
+    pub body: PlanBody,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum PlanBody {
+    Items(Vec<PlanEntry>),
+    Markdown {
+        text: String,
+        path: Option<String>,
+    },
+    /// The agent removed the plan.
+    Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -219,45 +363,103 @@ pub struct PlanEntry {
     pub status: PlanStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum PlanPriority {
     High,
     Medium,
     Low,
+    Other(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum PlanStatus {
     Pending,
     InProgress,
     Completed,
+    Cancelled,
+    Other(String),
 }
+
+// ---------------------------------------------------------------- terminals
+
+/// A terminal the agent reports on, with the tail of its output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TerminalUpsert {
+    pub id: AgentTermId,
+    /// The live terminal behind it, when Cockpit runs it (ACP v1).
+    pub term: Option<TermId>,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    /// The last [`TERMINAL_OUTPUT_TAIL`] bytes of output, cut at a
+    /// character boundary.
+    pub output: String,
+    /// Output was cut from the front.
+    pub truncated: bool,
+    pub exit: Option<TerminalExit>,
+}
+
+/// How much terminal output an event carries.
+pub const TERMINAL_OUTPUT_TAIL: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TerminalExit {
+    pub code: Option<i64>,
+    pub signal: Option<String>,
+}
+
+// ---------------------------------------------------------------- compaction
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct CompactionUpsert {
+    pub id: CompactionId,
+    pub status: CompactionStatus,
+    /// The retained summary of the compacted context.
+    pub summary: Vec<Block>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum CompactionStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Cancelled,
+    Other(String),
+}
+
+// ---------------------------------------------------------------- state
 
 /// One independently versioned piece of session state (last writer wins per
 /// field).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum StateField {
-    Mode(String),
-    Model(String),
     Title(String),
+    /// What the agent is doing in the foreground.
+    Activity(Activity),
+    /// Token counts the agent reported for its last turn.
     Usage(Usage),
+    /// The context window and what the session cost so far.
+    Context(ContextUsage),
     Commands(Vec<SlashCommand>),
-    Config {
-        id: String,
-        value: String,
-    },
+    /// Everything the user can configure, modes and models included.
+    ConfigOptions(Vec<ConfigOption>),
+    /// The agent behind the session and the protocol it speaks.
+    Agent(AgentInfo),
     /// The worker's current approval fence.
     FenceEpoch(FenceEpoch),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Schema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Schema,
+)]
 pub enum StateKey {
-    Mode,
-    Model,
     Title,
+    Activity,
     Usage,
+    Context,
     Commands,
-    Config(String),
+    ConfigOptions,
+    Agent,
     FenceEpoch,
 }
 
@@ -265,43 +467,138 @@ impl StateField {
     #[must_use]
     pub fn key(&self) -> StateKey {
         match self {
-            Self::Mode(_) => StateKey::Mode,
-            Self::Model(_) => StateKey::Model,
             Self::Title(_) => StateKey::Title,
+            Self::Activity(_) => StateKey::Activity,
             Self::Usage(_) => StateKey::Usage,
+            Self::Context(_) => StateKey::Context,
             Self::Commands(_) => StateKey::Commands,
-            Self::Config { id, .. } => StateKey::Config(id.clone()),
+            Self::ConfigOptions(_) => StateKey::ConfigOptions,
+            Self::Agent(_) => StateKey::Agent,
             Self::FenceEpoch(_) => StateKey::FenceEpoch,
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Activity {
+    Running,
+    Idle {
+        stop: Option<StopReason>,
+    },
+    /// Foreground work waits for the user (an approval, say).
+    RequiresAction,
+    /// The agent cannot tell.
+    Unknown,
+    /// A state newer than this schema, as the agent named it.
+    Other(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct Usage {
+    pub total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub context_used: u64,
-    pub context_size: u64,
-    /// Cost in millionths of the agent's currency unit, when it reports one.
-    pub cost_micros: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<Cost>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Cost {
+    /// Millionths of `currency`.
+    pub micros: i64,
+    pub currency: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct SlashCommand {
     pub name: String,
     pub description: String,
-    pub input_hint: Option<String>,
+    pub kind: CommandKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum CommandKind {
+    /// Takes free text after the name; the hint says what.
+    Command {
+        input_hint: Option<String>,
+    },
+    Skill {
+        path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<ConfigCategory>,
+    pub kind: ConfigKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ConfigCategory {
+    Mode,
+    Model,
+    ModelConfig,
+    Speed,
+    ThoughtLevel,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ConfigKind {
+    Select {
+        current: String,
+        groups: Vec<ConfigGroup>,
+    },
+    Boolean(bool),
+}
+
+/// Choices, grouped as the agent groups them (one unnamed group if not).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ConfigGroup {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub choices: Vec<ConfigChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ConfigChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct AgentInfo {
+    pub name: String,
+    pub title: Option<String>,
+    pub version: String,
+    /// The ACP protocol version negotiated with it.
+    pub protocol: u16,
+}
+
+// ---------------------------------------------------------------- turns
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum StopReason {
     EndTurn,
     MaxTokens,
     MaxTurnRequests,
     Refusal,
     Cancelled,
+    /// The turn failed; the agent's message, if any.
+    Error(Option<String>),
+    Other(String),
 }
 
 /// A prompt waiting for `turn_target`; obsolete once that turn has ended.
@@ -311,6 +608,8 @@ pub struct PromptQueued {
     pub turn_target: TurnId,
     pub content: Vec<Block>,
 }
+
+// ---------------------------------------------------------------- approvals
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct ApprovalRequested {
@@ -323,10 +622,18 @@ pub struct ApprovalRequested {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct ApprovalContext {
     pub tool_call: Option<ToolCallId>,
+    /// A command the agent wants to run, when that is the question.
+    pub command: Option<CommandSubject>,
     pub title: String,
-    pub summary: String,
+    pub summary: Option<String>,
     pub options: Vec<ApprovalOption>,
     pub expires_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct CommandSubject {
+    pub command: String,
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -336,12 +643,13 @@ pub struct ApprovalOption {
     pub kind: ApprovalKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ApprovalKind {
     AllowOnce,
     AllowAlways,
     RejectOnce,
     RejectAlways,
+    Other(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -359,22 +667,50 @@ pub enum Decision {
     Cancelled,
 }
 
+// ---------------------------------------------------------------- subagents
+
+/// A child session the agent runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct SubagentUpdate {
     pub id: SubagentId,
-    pub parent_tool_call: Option<ToolCallId>,
-    pub title: String,
-    pub status: SubagentStatus,
-    pub summary: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub activity: Option<Activity>,
+    pub cwd: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub enum SubagentStatus {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
+// ---------------------------------------------------------------- notices
+
+/// Information for the user beside the conversation: the agent's notices,
+/// and what the worker could not map from the agent's protocol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Notice {
+    pub id: NoticeId,
+    pub severity: Severity,
+    pub title: String,
+    pub description: Option<String>,
+    pub source: NoticeSource,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum NoticeSource {
+    Agent,
+    /// A message the worker had no mapping for, as JSON text. Never
+    /// dropped silently.
+    AdapterGap {
+        raw: String,
+    },
+}
+
+// ---------------------------------------------------------------- blobs
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct BlobRef {
@@ -389,13 +725,13 @@ pub struct BlobRef {
 mod tests {
     use super::*;
 
-    fn image(byte: u8) -> ImageRef {
-        ImageRef {
+    fn image(byte: u8) -> BlockContent {
+        BlockContent::Image(ImageRef {
             blob: BlobHash([byte; 32]),
             mime: "image/png".to_owned(),
-            width: 1,
-            height: 1,
-        }
+            size: Some((1, 1)),
+            uri: None,
+        })
     }
 
     fn blocks(byte: u8) -> Vec<Block> {
@@ -406,13 +742,13 @@ mod tests {
             },
             Block {
                 id: BlockId(1),
-                content: BlockContent::Image(image(byte)),
+                content: image(byte),
             },
         ]
     }
 
     #[test]
-    fn blob_hashes_cover_every_image_and_blob_reference() {
+    fn blob_hashes_cover_every_blob_reference() {
         let message = Event::MessageUpsert(MessageUpsert {
             id: MessageId("m".to_owned()),
             role: Role::User,
@@ -425,13 +761,14 @@ mod tests {
         });
         let tool = Event::ToolCallUpsert(ToolCallUpsert {
             id: ToolCallId("t".to_owned()),
+            name: None,
             title: "screenshot".to_owned(),
             kind: ToolKind::Read,
             status: ToolStatus::Completed,
             locations: Vec::new(),
             content: vec![
-                ToolContent::Text("x".to_owned()),
-                ToolContent::Image(image(3)),
+                ToolContent::Content(BlockContent::Text("x".to_owned())),
+                ToolContent::Content(image(3)),
             ],
             raw_input: None,
             raw_output: None,
@@ -442,7 +779,38 @@ mod tests {
             mime: "text/plain".to_owned(),
             preview: None,
         });
-        for (event, byte) in [(message, 1), (prompt, 2), (tool, 3), (blob, 4)] {
+        let compaction = Event::CompactionUpsert(CompactionUpsert {
+            id: CompactionId("c".to_owned()),
+            status: CompactionStatus::Completed,
+            summary: vec![Block {
+                id: BlockId(0),
+                content: BlockContent::Resource(Resource {
+                    uri: "file:///a".to_owned(),
+                    mime: None,
+                    body: ResourceBody::Blob(BlobHash([5; 32])),
+                }),
+            }],
+            error: None,
+        });
+        let audio = Event::MessageUpsert(MessageUpsert {
+            id: MessageId("a".to_owned()),
+            role: Role::Agent,
+            blocks: vec![Block {
+                id: BlockId(0),
+                content: BlockContent::Audio(MediaRef {
+                    blob: BlobHash([6; 32]),
+                    mime: "audio/wav".to_owned(),
+                }),
+            }],
+        });
+        for (event, byte) in [
+            (message, 1),
+            (prompt, 2),
+            (tool, 3),
+            (blob, 4),
+            (compaction, 5),
+            (audio, 6),
+        ] {
             assert_eq!(event.blob_hashes(), vec![BlobHash([byte; 32])], "{event:?}");
         }
         assert_eq!(

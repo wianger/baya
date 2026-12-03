@@ -168,6 +168,19 @@ fn schema_hash_is_locked() {
 }
 
 #[test]
+fn worker_schema_hash_is_locked() {
+    let hex = core_schema::worker::WORKER_SCHEMA_HASH.iter().fold(
+        String::with_capacity(65),
+        |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        },
+    );
+    check("worker_schema_hash.txt", format!("{hex}\n").as_bytes());
+}
+
+#[test]
 fn certificates() {
     let f = fixture();
     verify(

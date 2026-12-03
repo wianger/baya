@@ -44,5 +44,4 @@ pub struct LiveDelta {
 pub enum LiveBlockKind {
     Thinking,
     Text,
-    Code { language: String },
 }

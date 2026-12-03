@@ -60,7 +60,7 @@ impl Session {
                 self.started = self.started.max(Some(turn));
             }
             Event::TurnEnded { turn, stop } => {
-                if self.ended.is_none_or(|(ended, _)| turn > ended) {
+                if self.ended.as_ref().is_none_or(|(ended, _)| turn > *ended) {
                     self.ended = Some((turn, stop));
                 }
             }
@@ -178,7 +178,6 @@ impl Session {
             None if byte_offset == 0 => Some(match kind {
                 LiveBlockKind::Thinking => BlockContent::Thinking(text),
                 LiveBlockKind::Text => BlockContent::Text(text),
-                LiveBlockKind::Code { language } => BlockContent::Code { language, text },
             }),
             None => None,
             Some(mut content) => {
@@ -225,11 +224,14 @@ impl Session {
             match &entry.event {
                 Event::MessageUpsert(m) => timeline.push(TimelineItem::Message(self.render(
                     m.id.clone(),
-                    m.role,
+                    m.role.clone(),
                     &m.blocks,
                 ))),
                 Event::ToolCallUpsert(_)
                 | Event::PlanUpsert(_)
+                | Event::TerminalUpsert(_)
+                | Event::CompactionUpsert(_)
+                | Event::Notice(_)
                 | Event::SubagentUpdate(_)
                 | Event::BlobRef(_)
                 | Event::ApprovalResolved(_) => {
@@ -255,7 +257,8 @@ impl Session {
                 Event::PromptQueued(prompt)
                     if self
                         .ended
-                        .is_none_or(|(ended, _)| prompt.turn_target > ended) =>
+                        .as_ref()
+                        .is_none_or(|(ended, _)| prompt.turn_target > *ended) =>
                 {
                     queued_prompts.push(prompt.clone());
                 }
@@ -291,11 +294,11 @@ impl Session {
     }
 
     fn turn(&self) -> TurnStatus {
-        match (self.started, self.ended) {
-            (Some(started), ended) if ended.is_none_or(|(e, _)| started > e) => {
+        match (self.started, &self.ended) {
+            (Some(started), ended) if ended.as_ref().is_none_or(|(e, _)| started > *e) => {
                 TurnStatus::Running(started)
             }
-            (_, last) => TurnStatus::Idle { last },
+            (_, last) => TurnStatus::Idle { last: last.clone() },
         }
     }
 
@@ -326,35 +329,22 @@ fn is_strictly_ahead(overlay: &BlockContent, persisted: &BlockContent) -> bool {
         | (BlockContent::Text(o), BlockContent::Text(p)) => {
             o.len() > p.len() && o.starts_with(p.as_str())
         }
-        (
-            BlockContent::Code {
-                language: lo,
-                text: o,
-            },
-            BlockContent::Code {
-                language: lp,
-                text: p,
-            },
-        ) => lo == lp && o.len() > p.len() && o.starts_with(p.as_str()),
         _ => false,
     }
 }
 
 fn matches_kind(content: &BlockContent, kind: &LiveBlockKind) -> bool {
-    match (content, kind) {
+    matches!(
+        (content, kind),
         (BlockContent::Thinking(_), LiveBlockKind::Thinking)
-        | (BlockContent::Text(_), LiveBlockKind::Text) => true,
-        (BlockContent::Code { language, .. }, LiveBlockKind::Code { language: l }) => language == l,
-        _ => false,
-    }
+            | (BlockContent::Text(_), LiveBlockKind::Text)
+    )
 }
 
 fn push_text(content: &mut BlockContent, more: &str) {
     match content {
-        BlockContent::Thinking(t) | BlockContent::Text(t) | BlockContent::Code { text: t, .. } => {
-            t.push_str(more);
-        }
-        BlockContent::Image(_) => unreachable!("matches_kind excludes images"),
+        BlockContent::Thinking(t) | BlockContent::Text(t) => t.push_str(more),
+        _ => unreachable!("matches_kind admits only text blocks"),
     }
 }
 

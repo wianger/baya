@@ -29,11 +29,11 @@ pub fn origin(session: SessionId) -> SessionOrigin {
     }
 }
 
-fn mode(created: u64, updated: u64, name: &str) -> Persisted {
+fn title(created: u64, updated: u64, name: &str) -> Persisted {
     Persisted {
         created_seq: Seq(created),
         updated_seq: Seq(updated),
-        event: Event::StateUpdate(StateField::Mode(name.to_owned())),
+        event: Event::StateUpdate(StateField::Title(name.to_owned())),
     }
 }
 
@@ -84,7 +84,7 @@ async fn refused<S: EventStore>(store: &S, events: Vec<Persisted>, meta: Session
 async fn refusals<S: EventStore>(store: &S) {
     refused(
         store,
-        vec![mode(0, 5, "d")],
+        vec![title(0, 5, "d")],
         meta(6),
         "sequence numbers start at 1",
     )
@@ -98,14 +98,14 @@ async fn refusals<S: EventStore>(store: &S) {
     .await;
     refused(
         store,
-        vec![mode(1, 4, "d")],
+        vec![title(1, 4, "d")],
         meta(6),
         "updated_seq must advance",
     )
     .await;
     refused(
         store,
-        vec![mode(9, 5, "d")],
+        vec![title(9, 5, "d")],
         meta(6),
         "created_seq is immutable",
     )
@@ -126,7 +126,7 @@ async fn refusals<S: EventStore>(store: &S) {
     .await;
     refused(
         store,
-        vec![message("n", 5, 5, "x"), mode(1, 4, "d")],
+        vec![message("n", 5, 5, "x"), title(1, 4, "d")],
         meta(6),
         "a batch is atomic",
     )
@@ -173,24 +173,24 @@ pub async fn event_store<S: EventStore>(store: &S) {
     assert_eq!(all(store).await, Vec::new());
 
     store
-        .write(vec![mode(1, 1, "a"), message("m", 2, 2, "hi")], meta(3))
+        .write(vec![title(1, 1, "a"), message("m", 2, 2, "hi")], meta(3))
         .await
         .unwrap();
     assert_eq!(store.meta().await.unwrap(), Some(meta(3)));
     // An upsert replaces the entity, keeps created_seq and moves it to the
     // end of the sync order; one batch may advance the same entity twice.
     store
-        .write(vec![mode(1, 3, "b"), mode(1, 4, "c")], meta(5))
+        .write(vec![title(1, 3, "b"), title(1, 4, "c")], meta(5))
         .await
         .unwrap();
     assert_eq!(
         all(store).await,
-        vec![message("m", 2, 2, "hi"), mode(1, 4, "c")]
+        vec![message("m", 2, 2, "hi"), title(1, 4, "c")]
     );
     assert_eq!(store.max_updated_seq().await.unwrap(), Some(Seq(4)));
     assert_eq!(
         store.read_since(Seq(2), 10).await.unwrap(),
-        vec![mode(1, 4, "c")]
+        vec![title(1, 4, "c")]
     );
     assert_eq!(
         store.read_since(Seq(0), 1).await.unwrap(),

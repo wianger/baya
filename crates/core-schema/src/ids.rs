@@ -149,8 +149,26 @@ text_id!(
     ToolCallId
 );
 text_id!(
-    /// Subagent identifier assigned by the agent.
+    /// A subagent: the session ID the agent gave its child session.
     SubagentId
+);
+text_id!(
+    /// Plan identifier assigned by the agent (v1 agents without one share a
+    /// single plan).
+    PlanId
+);
+text_id!(
+    /// A terminal the agent reports on (its own in ACP v2, one Cockpit runs
+    /// for it in v1).
+    AgentTermId
+);
+text_id!(
+    /// Context compaction identifier assigned by the agent.
+    CompactionId
+);
+number_id!(
+    /// Worker-assigned identifier of a notice, unique within a session.
+    NoticeId(u64)
 );
 
 #[cfg(test)]
