@@ -1,3 +1,5 @@
 # Golden vectors are compared byte for byte: never convert line endings.
 /contracts/** -text
 /crates/term-vt/tests/golden/** -text
+# Applied to an upstream tree with `git apply`: keep them as written.
+/vendor/*/patches/** -text

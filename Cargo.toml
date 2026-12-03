@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# Third-party crates carried with fixes of ours; see each one's patches.
+exclude = ["vendor/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -60,3 +62,8 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# libghostty-vt-sys 0.2.2, building its pinned Ghostty with the backported
+# fixes in vendor/libghostty-vt-sys/patches.
+[patch.crates-io]
+libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }

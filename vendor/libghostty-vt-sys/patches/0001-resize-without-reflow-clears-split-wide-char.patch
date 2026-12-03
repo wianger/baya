@@ -1,0 +1,22 @@
+Backport of ghostty e6db5b633a9ae820fea1620af52dbf87cc7e430c
+("terminal: fix crash after shrinking columns splits a wide char") onto the
+pinned a887df4. Without it, narrowing the alternate screen leaves a wide
+char's head in the last column; CSI @ then clears a cell past the row
+(an assertion in Debug, an out-of-bounds write in ReleaseFast).
+
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 79aa96f18..97361b722 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -2347,7 +2347,10 @@ fn resizeWithoutReflow(self: *PageList, opts: Resize) Allocator.Error!void {
+                     const rows = page.rows.ptr(page.memory);
+                     for (0..page.size.rows) |i| {
+                         const row = &rows[i];
+-                        page.clearCells(row, cols, self.cols);
++                        // If the cut splits a wide char, clear its head too.
++                        const cells = row.cells.ptr(page.memory);
++                        const start = if (cells[cols - 1].wide == .wide) cols - 1 else cols;
++                        page.clearCells(row, start, self.cols);
+                     }
+ 
+                     page.size.cols = cols;

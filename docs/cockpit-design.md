@@ -629,3 +629,9 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 - `terminal/wait_for_exit` 只在程序退出时返回，状态变化（idle 等）不算。`terminal/release` 先杀掉仍在运行的程序、等它退出，再让 herdr 忘掉这个终端。
 - 退出码：Windows 的退出码是无符号的（含 NTSTATUS），按位原样转成 ACP 的 `u32`；常见信号报名字（`SIGKILL` 等），其余报编号。
 - `cwd` 相对路径按会话 cwd 解析，与 `fs` 一致；不加任何限制。
+
+### 2026-12-03 · libghostty-vt 越界修复
+
+CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a887df4）在交替屏幕变窄时不重排，切开的宽字符把头部留在新的最后一列；随后该行的 CSI `@`（ICH）清理“右边界的宽字符及其尾部”时越过行尾一格。Debug 构建是断言失败，主机的 Release 构建（ReleaseFast）则是越界写，主机上任何程序都能触发。上游已在 e6db5b633（2026-10-04）修复，但之后的上游要求 Zig 0.16 以上，`libghostty-vt` 也没有新版本。
+
+处理：`vendor/libghostty-vt-sys` 原样携带 0.2.2，构建脚本只多一步：克隆固定提交后按名称顺序 `git apply` `patches/` 里的补丁（当前只有 e6db5b633 的回移植）。克隆强制 LF，补丁文件标为 `-text`，Windows 上照样逐字节应用；源码戳记包含提交与全部补丁，补丁一变即重新获取。根 `Cargo.toml` 以 `[patch.crates-io]` 指向它，`vendor/*` 不是 workspace 成员，不受本仓库的 lint 管辖。`term-vt/tests/resize.rs` 固定复现路径：4 列交替屏幕写入 `ab中`，缩到 3 列后宽字符整体清除，ICH 在行内右移。上游发布含此修复且仍支持 Zig 0.15 的版本时，删掉 vendor 与 patch 条目。
