@@ -729,7 +729,7 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
   - 关闭时 4 条连接都写关闭标记，再中止任务；结束 Control 流即以 `Normal` 关闭整条链路。在 sink 上 `finish` 之后的 `send` 与再次 `finish` 一律 `Closed`。
   - `PrimaryReady` 增加 `acceptor: DeviceId`，手机由此得知主机 ID（它拿不到 LocalAPI）。
   - 每通道每方向队列 2 帧：8 MiB 帧下，Bulk 不会把 Ch0 / Ch2 挤在本地缓冲里。实测 32 × 8 MiB 期间 Control / Terminal 回显最慢 < 100 ms。
-  - 端口：`COCKPIT_PORT` 47310、`PUSH_PORT` 47311。`TailnetConfig` 缺省 Tag 为 `tag:cockpit-host` / `tag:cockpit-push`，`localapi` 缺省取平台路径；`users` 为空即配置错误。
+  - 端口：`COCKPIT_PORT` 27310、`PUSH_PORT` 27311。最初定为 47310 / 47311，但本机 Windows 实测绑定失败（`WSAEADDRINUSE`）：WSL 镜像网络在 Windows 上为 WSL 保留一段临时端口（本机为 44620–48715），Windows 进程无法绑定其中的端口，CI 的 Windows 机器没有 WSL 所以没暴露。改到所有常见临时端口段（Linux 32768–60999、Windows 49152–65535、WSL 镜像段）之下。`TailnetConfig` 缺省 Tag 为 `tag:cockpit-host` / `tag:cockpit-push`，`localapi` 缺省取平台路径；`users` 为空即配置错误。
   - `PushOutcome` 增加 `Failed(String)`：FCM 的其他拒绝原样回传给主机记日志，不再混同于链路错误。
   - 存储版本：`INDEX_DB_VERSION` 3、`SESSION_DB_VERSION` 4（血缘里的主机 ID 改为 1–64 字节文本），`HOST_PUSH_DB_VERSION` 1。
   - 测试里每个节点使用独立的 `127.0.n.x`，拨号方把源地址绑定到自己的 IP，这样回环上的 `WhoIs` 能区分各节点。

@@ -312,7 +312,11 @@ async fn two_hosts_work_together() {
         said.contains("could not start") && said.contains("no-such-rev"),
         "{said}"
     );
-    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
 
     deadlock_across_hosts(&mut root, &a, &b, me).await;
     budget_across_hosts(&mut root, me).await;

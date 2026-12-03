@@ -4,7 +4,6 @@ import android.util.Log
 import dev.wianger.cockpit.ffi.HostEvent
 import dev.wianger.cockpit.ffi.HostLink
 import dev.wianger.cockpit.ffi.HostListener
-import dev.wianger.cockpit.ffi.KnownHost
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,7 +16,7 @@ data class HostsState(
     val hostId: String? = null,
     val connecting: Boolean = false,
     /** The other hosts and the push relay, as the host names them. */
-    val others: List<KnownHost> = emptyList(),
+    val others: List<TailnetDevice> = emptyList(),
     /** `null` until the host says; a DERP region when relayed. */
     val path: Path? = null,
     val rttMs: Int? = null,
@@ -25,6 +24,15 @@ data class HostsState(
     /** The host's build when it speaks another protocol version. */
     val mismatch: String? = null,
     val lastError: String? = null,
+)
+
+/** A device of the Tailnet in a Cockpit role. */
+data class TailnetDevice(
+    val id: String,
+    val label: String,
+    val addrs: List<String>,
+    /** `host` or `relay`. */
+    val role: String,
 )
 
 sealed interface Path {
@@ -81,7 +89,8 @@ class HostsController private constructor() {
             when (event) {
                 is HostEvent.Connected ->
                     state.copy(hostId = event.hostId, connecting = false, lastError = null)
-                is HostEvent.Hosts -> state.copy(others = event.hosts)
+                is HostEvent.Hosts ->
+                    state.copy(others = event.hosts.map { TailnetDevice(it.id, it.label, it.addrs, it.role) })
                 is HostEvent.Path ->
                     state.copy(path = event.relayRegion?.let { Path.Relayed(it) } ?: Path.Direct)
                 is HostEvent.Rtt -> state.copy(rttMs = event.ms.toInt())

@@ -27,10 +27,13 @@ use crate::localapi::{ApiError, Bus, LocalApi, Status};
 use crate::push::PushStream;
 use crate::wire::{self, Wire};
 
-/// Cockpit hosts listen here.
-pub const COCKPIT_PORT: u16 = 47_310;
+/// Cockpit hosts listen here. Both ports sit below every ephemeral range
+/// a host may hand out (Linux 32768–60999, Windows 49152–65535, and the
+/// range WSL's mirrored networking reserves on Windows, 40000s), so an
+/// outgoing connection never takes them first.
+pub const COCKPIT_PORT: u16 = 27_310;
 /// The push relay listens here.
-pub const PUSH_PORT: u16 = 47_311;
+pub const PUSH_PORT: u16 = 27_311;
 
 /// How often `status` is read even without a bus message: the path to a
 /// peer changes without one.

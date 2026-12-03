@@ -1,7 +1,7 @@
 // Module graph (design §P2): ffi -> core -> feature-* -> app. Moonlight stays
 // behind :moonlight-bridge, which only :feature-screen may use. Any other
 // project dependency fails configuration.
-val features = listOf("inbox", "session", "terminal", "screen", "trust").map { ":feature-$it" }
+val features = listOf("inbox", "session", "terminal", "screen", "hosts").map { ":feature-$it" }
 
 val allowedProjectDependencies: Map<String, Set<String>> =
     mapOf(
