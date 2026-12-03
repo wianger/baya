@@ -14,6 +14,8 @@ blake3 = "1.8"
 chacha20poly1305 = "0.11"
 ed25519-dalek = "3.0"
 futures = "0.3"
+# Default features minus metrics and the Apple datapath; ring as the TLS provider.
+iroh = { version = "1.6", default-features = false, features = ["tls-ring", "portmapper"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 postcard-schema = { version = "0.2.6", features = ["derive", "alloc"] }
 proptest = "1.12"
@@ -22,6 +24,7 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 sha2 = "0.11"
 tempfile = "3.27"
 thiserror = { version = "2.0.21", default-features = false }
+tokio = { version = "1.52", features = ["rt", "time", "sync", "macros"] }
 uniffi = "0.33"
 zstd = "0.14"
 
