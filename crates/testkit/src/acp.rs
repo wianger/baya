@@ -1,0 +1,621 @@
+//! A fake ACP agent: plays one [`Script`] over raw JSON-RPC as either
+//! protocol version, so the worker's v1 upgrade can be checked against v2
+//! (design §6: the same script, the same materialized state, no gaps).
+//!
+//! It speaks the wire, not the SDK: newline-delimited JSON-RPC 2.0 written
+//! with `serde_json`, the way a real agent in another language would.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    V1,
+    V2,
+}
+
+/// What the agent offers and does, one list of steps per prompt.
+#[derive(Clone, Debug, Default)]
+pub struct Script {
+    /// The current mode and every mode as `(id, name)`.
+    pub modes: Option<(String, Vec<(String, String)>)>,
+    /// Slash commands as `(name, description)`.
+    pub commands: Vec<(String, String)>,
+    /// Played in order, one per prompt; a prompt beyond them just ends.
+    pub turns: Vec<Vec<Step>>,
+    /// Turns played so far, by every connection: an agent started again
+    /// goes on with the next turn.
+    pub played: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    Think {
+        message: String,
+        text: String,
+    },
+    Say {
+        message: String,
+        text: String,
+    },
+    Tool {
+        id: String,
+        title: String,
+        kind: String,
+    },
+    ToolStatus {
+        id: String,
+        status: String,
+    },
+    /// Rewrites `file` (relative to the session's cwd). `patch` is the git
+    /// patch a v2 agent sends with it.
+    Edit {
+        tool: String,
+        file: String,
+        old: Option<String>,
+        new: String,
+        patch: String,
+    },
+    /// Asks permission for the tool and waits for the answer.
+    Ask {
+        tool: String,
+        options: Vec<(String, String, String)>,
+    },
+    /// Entries as `(content, priority, status)`.
+    Plan(Vec<(String, String, String)>),
+    Title(String),
+    Usage {
+        used: u64,
+        size: u64,
+    },
+    /// Waits until the client cancels the turn.
+    AwaitCancel,
+    /// Ignores everything until the connection closes.
+    Hang,
+}
+
+/// What the client sent, for the test to check.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Log {
+    /// The protocol the client initialized with first.
+    pub offered: Option<u16>,
+    pub prompts: Vec<Value>,
+    /// The outcome of each permission request.
+    pub answers: Vec<Value>,
+    pub cancels: u32,
+    /// Session IDs the client asked to resume.
+    pub resumed: Vec<String>,
+}
+
+/// The session the fake hands out.
+pub const SESSION: &str = "fake-session";
+
+/// Serves one connection until the client closes it.
+///
+/// # Errors
+/// I/O failures and malformed JSON-RPC.
+pub async fn serve<R, W>(
+    protocol: Protocol,
+    script: &Script,
+    reader: R,
+    writer: W,
+) -> io::Result<Log>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut agent = Agent {
+        protocol,
+        script,
+        lines: BufReader::new(reader),
+        writer,
+        later: VecDeque::new(),
+        next_id: 0,
+        log: Log::default(),
+        cwd: String::new(),
+    };
+    agent.run().await?;
+    Ok(agent.log)
+}
+
+enum Message {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+    },
+    Response {
+        id: Value,
+        result: Value,
+    },
+}
+
+struct Agent<'a, R, W> {
+    protocol: Protocol,
+    script: &'a Script,
+    lines: BufReader<R>,
+    writer: W,
+    /// Read while waiting for something else.
+    later: VecDeque<Message>,
+    next_id: u64,
+    log: Log,
+    cwd: String,
+}
+
+fn invalid(what: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.into())
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
+    async fn read(&mut self) -> io::Result<Option<Message>> {
+        if let Some(m) = self.later.pop_front() {
+            return Ok(Some(m));
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.lines.read_line(&mut line).await? == 0 {
+                return Ok(None);
+            }
+            if !line.trim().is_empty() {
+                break;
+            }
+        }
+        let value: Value = serde_json::from_str(&line).map_err(|e| invalid(e.to_string()))?;
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = value.get("id").cloned();
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        Ok(Some(match (method, id) {
+            (Some(method), Some(id)) => Message::Request { id, method, params },
+            (Some(method), None) => Message::Notification { method },
+            (None, Some(id)) => Message::Response {
+                id,
+                result: value
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("error response: {value}")))?,
+            },
+            (None, None) => return Err(invalid(format!("not JSON-RPC: {value}"))),
+        }))
+    }
+
+    async fn write(&mut self, value: &Value) -> io::Result<()> {
+        let mut line = value.to_string();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await?;
+        self.writer.flush().await
+    }
+
+    async fn respond(&mut self, id: Value, result: Value) -> io::Result<()> {
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .await
+    }
+
+    async fn fail(&mut self, id: Value, message: &str) -> io::Result<()> {
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": message },
+        }))
+        .await
+    }
+
+    async fn update(&mut self, update: Value) -> io::Result<()> {
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": SESSION, "update": update },
+        }))
+        .await
+    }
+
+    async fn state(&mut self, state: Value) -> io::Result<()> {
+        if self.protocol == Protocol::V2 {
+            let mut update = json!({ "sessionUpdate": "state_update" });
+            merge(&mut update, state);
+            self.update(update).await?;
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self) -> io::Result<()> {
+        while let Some(message) = self.read().await? {
+            match message {
+                Message::Request { id, method, params } => {
+                    self.request(id, &method, params).await?;
+                }
+                Message::Notification { .. } | Message::Response { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn request(&mut self, id: Value, method: &str, params: Value) -> io::Result<()> {
+        match method {
+            "initialize" => {
+                let offered = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok());
+                self.log.offered.get_or_insert(offered.unwrap_or(0));
+                let result = match self.protocol {
+                    Protocol::V2 => json!({
+                        "protocolVersion": 2,
+                        "info": { "name": "fake-agent", "version": "1.0.0" },
+                        "capabilities": {},
+                    }),
+                    Protocol::V1 => json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": { "loadSession": true },
+                        "agentInfo": { "name": "fake-agent", "version": "1.0.0" },
+                    }),
+                };
+                self.respond(id, result).await
+            }
+            "session/new" => {
+                params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .clone_into(&mut self.cwd);
+                let result = self.session_setup();
+                self.respond(id, result).await?;
+                self.v1_commands().await
+            }
+            "session/load" | "session/resume" => {
+                params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .clone_into(&mut self.cwd);
+                let session = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.log.resumed.push(session);
+                let mut result = self.session_setup();
+                if let Some(o) = result.as_object_mut() {
+                    o.remove("sessionId");
+                }
+                self.respond(id, result).await?;
+                self.v1_commands().await
+            }
+            "session/prompt" => self.prompt(id, params).await,
+            "session/close" => self.respond(id, json!({})).await,
+            "session/set_mode" | "session/set_config_option" => self.fail(id, "not scripted").await,
+            other => self.fail(id, &format!("{other} is not scripted")).await,
+        }
+    }
+
+    fn session_setup(&self) -> Value {
+        let mut result = json!({ "sessionId": SESSION });
+        match self.protocol {
+            Protocol::V2 => {
+                if let Some((current, modes)) = &self.script.modes {
+                    result["configOptions"] = json!([{
+                        "configId": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": current,
+                        "options": modes
+                            .iter()
+                            .map(|(id, name)| json!({ "value": id, "name": name }))
+                            .collect::<Vec<_>>(),
+                    }]);
+                }
+                if !self.script.commands.is_empty() {
+                    result["availableCommands"] = commands(&self.script.commands, true);
+                }
+            }
+            Protocol::V1 => {
+                if let Some((current, modes)) = &self.script.modes {
+                    result["modes"] = json!({
+                        "currentModeId": current,
+                        "availableModes": modes
+                            .iter()
+                            .map(|(id, name)| json!({ "id": id, "name": name }))
+                            .collect::<Vec<_>>(),
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    async fn v1_commands(&mut self) -> io::Result<()> {
+        if self.protocol == Protocol::V1 && !self.script.commands.is_empty() {
+            let available = commands(&self.script.commands, false);
+            self.update(json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": available,
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn prompt(&mut self, id: Value, params: Value) -> io::Result<()> {
+        let prompt = params.get("prompt").cloned().unwrap_or(Value::Null);
+        self.log.prompts.push(prompt.clone());
+        if self.protocol == Protocol::V2 {
+            let key = params
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map_or_else(
+                    || format!("prompt-{}", self.log.prompts.len()),
+                    str::to_owned,
+                );
+            self.respond(id.clone(), json!({ "messageId": key }))
+                .await?;
+            self.state(json!({ "state": "running" })).await?;
+            self.update(json!({
+                "sessionUpdate": "user_message",
+                "messageId": key,
+                "content": prompt,
+            }))
+            .await?;
+        }
+        let turn = self.script.played.fetch_add(1, Ordering::SeqCst);
+        let steps = self.script.turns.get(turn).cloned().unwrap_or_default();
+        let mut stop = "end_turn";
+        for step in steps {
+            if !self.step(step).await? {
+                stop = "cancelled";
+                break;
+            }
+        }
+        match self.protocol {
+            Protocol::V2 => {
+                self.state(json!({ "state": "idle", "stopReason": stop }))
+                    .await
+            }
+            Protocol::V1 => self.respond(id, json!({ "stopReason": stop })).await,
+        }
+    }
+
+    /// Plays one step; `false` when the turn was cancelled.
+    #[expect(clippy::too_many_lines, reason = "one arm per step, both versions")]
+    async fn step(&mut self, step: Step) -> io::Result<bool> {
+        let v2 = self.protocol == Protocol::V2;
+        match step {
+            Step::Think { message, text } => {
+                self.update(json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
+            Step::Say { message, text } => {
+                self.update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
+            Step::Tool { id, title, kind } => {
+                let tag = if v2 { "tool_call_update" } else { "tool_call" };
+                self.update(json!({
+                    "sessionUpdate": tag,
+                    "toolCallId": id,
+                    "title": title,
+                    "kind": kind,
+                    "status": "pending",
+                }))
+                .await?;
+            }
+            Step::ToolStatus { id, status } => {
+                self.update(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": status,
+                }))
+                .await?;
+            }
+            Step::Edit {
+                tool,
+                file,
+                old,
+                new,
+                patch,
+            } => {
+                let path = format!("{}/{file}", self.cwd.trim_end_matches(['/', '\\']));
+                let content = if v2 {
+                    json!({
+                        "type": "diff",
+                        "changes": [{
+                            "operation": if old.is_some() { "modify" } else { "add" },
+                            "path": path,
+                            "fileType": "text",
+                        }],
+                        "patch": { "format": "git_patch", "text": patch },
+                    })
+                } else {
+                    json!({
+                        "type": "diff",
+                        "path": path,
+                        "oldText": old,
+                        "newText": new,
+                    })
+                };
+                self.update(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tool,
+                    "content": [content],
+                }))
+                .await?;
+            }
+            Step::Ask { tool, options } => {
+                let options: Vec<Value> = options
+                    .iter()
+                    .map(|(id, name, kind)| json!({ "optionId": id, "name": name, "kind": kind }))
+                    .collect();
+                let params = if v2 {
+                    self.state(json!({ "state": "requires_action" })).await?;
+                    json!({
+                        "sessionId": SESSION,
+                        "title": self.title_of(&tool),
+                        "subject": { "type": "tool_call", "toolCall": { "toolCallId": tool } },
+                        "options": options,
+                    })
+                } else {
+                    json!({
+                        "sessionId": SESSION,
+                        "toolCall": { "toolCallId": tool },
+                        "options": options,
+                    })
+                };
+                let answer = self.ask("session/request_permission", params).await?;
+                let Some(answer) = answer else {
+                    return Ok(false);
+                };
+                self.log.answers.push(answer["outcome"].clone());
+                self.state(json!({ "state": "running" })).await?;
+            }
+            Step::Plan(entries) => {
+                let entries: Vec<Value> = entries
+                    .iter()
+                    .map(|(content, priority, status)| {
+                        json!({ "content": content, "priority": priority, "status": status })
+                    })
+                    .collect();
+                let update = if v2 {
+                    json!({
+                        "sessionUpdate": "plan_update",
+                        "plan": { "type": "items", "planId": "plan", "entries": entries },
+                    })
+                } else {
+                    json!({ "sessionUpdate": "plan", "entries": entries })
+                };
+                self.update(update).await?;
+            }
+            Step::Title(title) => {
+                self.update(json!({ "sessionUpdate": "session_info_update", "title": title }))
+                    .await?;
+            }
+            Step::Usage { used, size } => {
+                self.update(json!({ "sessionUpdate": "usage_update", "used": used, "size": size }))
+                    .await?;
+            }
+            Step::AwaitCancel => {
+                self.await_cancel().await?;
+                return Ok(false);
+            }
+            Step::Hang => {
+                while self.read_now().await?.is_some() {}
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(true)
+    }
+
+    fn title_of(&self, tool: &str) -> String {
+        self.script
+            .turns
+            .iter()
+            .flatten()
+            .find_map(|s| match s {
+                Step::Tool { id, title, .. } if id == tool => Some(title.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Permission requested".to_owned())
+    }
+
+    /// Sends a request and waits for its answer; `None` when the turn is
+    /// cancelled first.
+    async fn ask(&mut self, method: &str, params: Value) -> io::Result<Option<Value>> {
+        self.next_id += 1;
+        let asked = json!(format!("fake-{}", self.next_id));
+        self.write(&json!({ "jsonrpc": "2.0", "id": asked, "method": method, "params": params }))
+            .await?;
+        loop {
+            let Some(message) = self.read_now().await? else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            match message {
+                Message::Response { id, result } if id == asked => return Ok(Some(result)),
+                Message::Notification { method, .. } if method == "session/cancel" => {
+                    self.log.cancels += 1;
+                    return Ok(None);
+                }
+                Message::Request { id, method, params }
+                    if method == "session/prompt" && self.protocol == Protocol::V2 =>
+                {
+                    self.steer(id, &params).await?;
+                }
+                other => self.later.push_back(other),
+            }
+        }
+    }
+
+    /// A v2 prompt during a turn joins it.
+    async fn steer(&mut self, id: Value, params: &Value) -> io::Result<()> {
+        let prompt = params.get("prompt").cloned().unwrap_or(Value::Null);
+        self.log.prompts.push(prompt.clone());
+        let key = format!("steer-{}", self.log.prompts.len());
+        self.respond(id, json!({ "messageId": key })).await?;
+        self.update(json!({ "sessionUpdate": "user_message", "messageId": key, "content": prompt }))
+            .await
+    }
+
+    async fn await_cancel(&mut self) -> io::Result<()> {
+        loop {
+            let Some(message) = self.read_now().await? else {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            };
+            match message {
+                Message::Notification { method, .. } if method == "session/cancel" => {
+                    self.log.cancels += 1;
+                    return Ok(());
+                }
+                Message::Request { id, method, params }
+                    if method == "session/prompt" && self.protocol == Protocol::V2 =>
+                {
+                    self.steer(id, &params).await?;
+                }
+                other => self.later.push_back(other),
+            }
+        }
+    }
+
+    /// Reads the wire, skipping what was set aside for later.
+    async fn read_now(&mut self) -> io::Result<Option<Message>> {
+        let later = std::mem::take(&mut self.later);
+        let message = self.read().await;
+        self.later = later;
+        message
+    }
+}
+
+fn commands(commands: &[(String, String)], v2: bool) -> Value {
+    commands
+        .iter()
+        .map(|(name, description)| {
+            let mut c = json!({ "name": name, "description": description });
+            if v2 {
+                c["type"] = json!("command");
+            }
+            c
+        })
+        .collect()
+}
+
+fn merge(into: &mut Value, from: Value) {
+    if let (Some(into), Value::Object(from)) = (into.as_object_mut(), from) {
+        into.extend(from);
+    }
+}

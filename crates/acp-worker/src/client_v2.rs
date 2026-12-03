@@ -40,6 +40,9 @@ enum Inbound {
         )>,
     ),
     Withdrawn(AgentApproval),
+    /// What a response said. Through the inbox, so it is applied after
+    /// every update the agent sent before it.
+    Answered(Vec<Canonical>),
 }
 
 impl ConnectTo<Agent> for Session {
@@ -133,7 +136,7 @@ async fn run(
         )
         .block_task()
         .await?;
-    let cwd = config.launch.cwd.clone();
+    let cwd = config.cwd.clone();
     let mcp: Vec<v2::McpServer> = config
         .mcp
         .iter()
@@ -231,24 +234,26 @@ async fn run(
                                 Ok(key) => session.send_prompt_blocks_with_key(blocks, key),
                                 Err(_) => session.send_prompt_blocks(blocks),
                             };
-                            let shared = shared.clone();
+                            let answered = inbound.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = sent.block_task().await {
-                                    shared.emit(vec![Canonical::TurnFailed { message: e.to_string() }], Vec::new());
+                                    let failed = Canonical::TurnFailed { message: e.to_string() };
+                                    let _ = answered.send(Inbound::Answered(vec![failed]));
                                 }
                             });
                         }
                     }
                     ToAgent::Steer { blocks } => {
                         let sent = session.send_prompt_blocks(blocks.into_iter().map(out_block).collect());
-                        let shared = shared.clone();
+                        let answered = inbound.clone();
                         tokio::spawn(async move {
                             if let Err(e) = sent.block_task().await {
-                                shared.emit(vec![Canonical::Notice {
+                                let refused = Canonical::Notice {
                                     severity: Severity::Warning,
                                     title: "The agent refused the steering input".to_owned(),
                                     description: Some(e.to_string()),
-                                }], Vec::new());
+                                };
+                                let _ = answered.send(Inbound::Answered(vec![refused]));
                             }
                         });
                     }
@@ -269,7 +274,7 @@ async fn run(
                             ConfigValue::Boolean(b) => v2::SessionConfigOptionValue::Boolean { value: b },
                         };
                         let sent = session.set_config_option(id, value);
-                        let shared = shared.clone();
+                        let answered = inbound.clone();
                         tokio::spawn(async move {
                             match sent.block_task().await {
                                 Ok(response) => {
@@ -278,7 +283,7 @@ async fn run(
                                         core_schema::event::StateField::ConfigOptions(options),
                                     )];
                                     events.extend(gaps.into_iter().map(|raw| Canonical::Gap { raw }));
-                                    shared.emit(events, Vec::new());
+                                    let _ = answered.send(Inbound::Answered(events));
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(e) => {
@@ -306,6 +311,7 @@ async fn run(
                         held.insert(handle, responder);
                         mapper.permission(request, handle, &mut blobs)
                     }
+                    Inbound::Answered(events) => events,
                     Inbound::Withdrawn(handle) => match held.remove(&handle) {
                         Some(responder) => {
                             let _ = responder.respond(outcome(Decision::Cancelled));

@@ -13,10 +13,12 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
+futures = { workspace = true }
 imagesize = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
+store-sqlite = { path = "../store-sqlite" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["process", "io-util", "net", "fs"] }
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -25,6 +27,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 testkit = { path = "../testkit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

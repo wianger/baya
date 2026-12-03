@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use core_ports::{
-    AttachEvent, BlobStore, Channel, Duplex, EventStore, IndexStore, PortError, RunSpec,
-    SessionEntry, SessionMeta, SessionOrigin, TermAttachment, TermEvent, TermEvents, TermInfo,
-    TermState, TermWait, TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc,
-    WorkerListener,
+    AttachEvent, BlobStore, Channel, Duplex, EventStore, FrameSink as _, FrameSource as _,
+    IndexStore, PortError, RunSpec, SessionEntry, SessionMeta, SessionOrigin, SplitDuplex as _,
+    TermAttachment, TermEvent, TermEvents, TermInfo, TermState, TermWait, TerminalRuntime,
+    Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
@@ -522,9 +522,27 @@ pub async fn worker_ipc<I: WorkerIpc>(ipc: &I, endpoint: &WorkerEndpoint) {
     assert_eq!(ipc.connect(endpoint).await.err(), Some(PortError::NotFound));
     let mut again = ipc.listen(endpoint).await.unwrap();
     let mut client = ipc.connect(endpoint).await.unwrap();
-    let mut server = again.accept().await.unwrap();
+    let server = again.accept().await.unwrap();
     client.send(b"again".to_vec()).await.unwrap();
-    assert_eq!(server.recv().await.unwrap(), Some(b"again".to_vec()));
+
+    // Split halves: a pending receive does not hold up sending.
+    let (mut sink, mut source) = server.split();
+    assert_eq!(source.recv().await.unwrap(), Some(b"again".to_vec()));
+    let (sent, received) = futures::join!(
+        async {
+            sink.send(b"while waiting".to_vec()).await.unwrap();
+            assert_eq!(
+                client.recv().await.unwrap(),
+                Some(b"while waiting".to_vec())
+            );
+            client.send(b"answer".to_vec()).await.unwrap();
+        },
+        source.recv()
+    );
+    let () = sent;
+    assert_eq!(received.unwrap(), Some(b"answer".to_vec()));
+    sink.finish().await.unwrap();
+    assert_eq!(client.recv().await.unwrap(), None);
 }
 
 /// The next attachment event that is not output.

@@ -279,12 +279,19 @@ impl Core {
         self.start_queued();
     }
 
-    /// The agent is gone; a running turn ends with it.
+    /// The agent is gone; a running turn ends with it. A turn being
+    /// cancelled ends cancelled: replacing an agent that would not stop is
+    /// how its cancellation completes.
     pub fn agent_lost(&mut self, why: &str) {
         self.ready = false;
-        if self.running.is_some() {
-            self.end_turn(Some(StopReason::Error(Some(why.to_owned()))));
-            self.state(StateField::Activity(Activity::Idle { stop: None }));
+        if let Some(running) = self.running {
+            let stop = if running.cancelling {
+                StopReason::Cancelled
+            } else {
+                StopReason::Error(Some(why.to_owned()))
+            };
+            self.end_turn(Some(stop.clone()));
+            self.state(StateField::Activity(Activity::Idle { stop: Some(stop) }));
         }
     }
 

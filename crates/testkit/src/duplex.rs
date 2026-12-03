@@ -1,4 +1,4 @@
-use core_ports::{Duplex, PortError, PortResult};
+use core_ports::{Duplex, FrameSink, FrameSource, PortError, PortResult, SplitDuplex};
 use core_schema::codec::MAX_FRAME_LEN;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -6,9 +6,17 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 /// One end of an in-memory [`Duplex`].
 #[derive(Debug)]
 pub struct MemDuplex {
-    tx: Option<UnboundedSender<Vec<u8>>>,
-    rx: UnboundedReceiver<Vec<u8>>,
+    tx: MemSink,
+    rx: MemSource,
 }
+
+/// The sending half of a [`MemDuplex`].
+#[derive(Debug)]
+pub struct MemSink(Option<UnboundedSender<Vec<u8>>>);
+
+/// The receiving half of a [`MemDuplex`].
+#[derive(Debug)]
+pub struct MemSource(UnboundedReceiver<Vec<u8>>);
 
 /// Two connected ends.
 #[must_use]
@@ -17,17 +25,17 @@ pub fn duplex_pair() -> (MemDuplex, MemDuplex) {
     let (b_tx, a_rx) = unbounded();
     (
         MemDuplex {
-            tx: Some(a_tx),
-            rx: a_rx,
+            tx: MemSink(Some(a_tx)),
+            rx: MemSource(a_rx),
         },
         MemDuplex {
-            tx: Some(b_tx),
-            rx: b_rx,
+            tx: MemSink(Some(b_tx)),
+            rx: MemSource(b_rx),
         },
     )
 }
 
-impl Duplex for MemDuplex {
+impl FrameSink for MemSink {
     async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
         if frame.len() > MAX_FRAME_LEN {
             return Err(PortError::Refused(format!(
@@ -35,17 +43,42 @@ impl Duplex for MemDuplex {
                 frame.len()
             )));
         }
-        let tx = self.tx.as_ref().ok_or(PortError::Closed)?;
+        let tx = self.0.as_ref().ok_or(PortError::Closed)?;
         tx.unbounded_send(frame).map_err(|_| PortError::Closed)
     }
 
+    async fn finish(&mut self) -> PortResult<()> {
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl FrameSource for MemSource {
     async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
-        Ok(self.rx.next().await)
+        Ok(self.0.next().await)
+    }
+}
+
+impl Duplex for MemDuplex {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        self.tx.send(frame).await
+    }
+
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.rx.recv().await
     }
 
     async fn finish(&mut self) -> PortResult<()> {
-        self.tx = None;
-        Ok(())
+        self.tx.finish().await
+    }
+}
+
+impl SplitDuplex for MemDuplex {
+    type Sink = MemSink;
+    type Source = MemSource;
+
+    fn split(self) -> (MemSink, MemSource) {
+        (self.tx, self.rx)
     }
 }
 

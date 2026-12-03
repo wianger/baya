@@ -7,6 +7,7 @@
 //! versions only in [`crate::client_v1`] and [`crate::client_v2`].
 
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,8 +31,29 @@ pub struct Launch {
     pub args: Vec<String>,
     /// Added to the worker's environment.
     pub env: Vec<(String, String)>,
-    /// The session's worktree.
-    pub cwd: PathBuf,
+}
+
+pub type AgentWrite = Pin<Box<dyn futures::AsyncWrite + Send>>;
+pub type AgentRead = Pin<Box<dyn futures::AsyncRead + Send>>;
+/// Opens a fresh connection to an agent in this process.
+pub type Connect = Arc<dyn Fn() -> (AgentWrite, AgentRead) + Send + Sync>;
+
+/// Where the agent runs.
+#[derive(Clone)]
+pub enum AgentSpawn {
+    /// Its own process, killed when the connection ends.
+    Process(Launch),
+    /// In this process (tests).
+    InProcess(Connect),
+}
+
+impl std::fmt::Debug for AgentSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Process(launch) => f.debug_tuple("Process").field(launch).finish(),
+            Self::InProcess(_) => f.write_str("InProcess"),
+        }
+    }
 }
 
 /// An MCP server the agent is given for the session.
@@ -44,7 +66,9 @@ pub struct McpStdio {
 
 #[derive(Clone, Debug)]
 pub struct LinkConfig {
-    pub launch: Launch,
+    pub agent: AgentSpawn,
+    /// The session's worktree: the agent's working directory.
+    pub cwd: PathBuf,
     pub mcp: Vec<McpStdio>,
     /// How a v1 agent takes input mid-turn.
     pub v1_steering: SteerPolicy,
@@ -156,6 +180,24 @@ pub struct Shared {
 }
 
 impl Shared {
+    #[must_use]
+    pub fn new(
+        config: LinkConfig,
+        agent_session: Option<String>,
+        commands: mpsc::UnboundedReceiver<ToAgent>,
+        events: mpsc::UnboundedSender<FromAgent>,
+    ) -> Self {
+        Self {
+            config,
+            agent_session: Mutex::new(agent_session),
+            commands: tokio::sync::Mutex::new(commands),
+            events,
+            ended: Mutex::new(None),
+            next_handle: std::sync::atomic::AtomicU64::new(0),
+            stderr: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     pub fn send(&self, event: FromAgent) {
         // The runtime outlives every link; a closed channel means it is
         // shutting down and nothing is listening.
@@ -197,10 +239,11 @@ const STDERR_TAIL: usize = 4 * 1024;
 /// Longest wait between restarts of an agent that keeps dying.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The agent's process as an ACP transport. Killed when dropped, so a
+/// The agent as an ACP transport. A process is killed when dropped, so a
 /// fallback to v1 on a fresh connection does not leave the probe running.
 struct AgentProcess {
-    launch: Launch,
+    spawn: AgentSpawn,
+    cwd: PathBuf,
     stderr: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -209,20 +252,26 @@ impl ConnectTo<Client> for AgentProcess {
         self,
         client: impl ConnectTo<agent_client_protocol::Agent>,
     ) -> Result<(), agent_client_protocol::Error> {
-        let mut command = tokio::process::Command::new(&self.launch.program);
+        let launch = match self.spawn {
+            AgentSpawn::Process(launch) => launch,
+            AgentSpawn::InProcess(connect) => {
+                let (write, read) = connect();
+                let transport = agent_client_protocol::ByteStreams::new(write, read);
+                return ConnectTo::<Client>::connect_to(transport, client).await;
+            }
+        };
+        let mut command = tokio::process::Command::new(&launch.program);
         command
-            .args(&self.launch.args)
-            .envs(self.launch.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&self.launch.cwd)
+            .args(&launch.args)
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&self.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|e| {
-            agent_client_protocol::Error::internal_error().data(format!(
-                "cannot start {}: {e}",
-                self.launch.program.display()
-            ))
+            agent_client_protocol::Error::internal_error()
+                .data(format!("cannot start {}: {e}", launch.program.display()))
         })?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -275,7 +324,8 @@ pub async fn run(shared: Arc<Shared>) {
             .with_v2(move || crate::client_v2::Session::new(v2.clone()))
             .with_v1(move || crate::client_v1::Session::new(v1.clone()))
             .connect_to(move || AgentProcess {
-                launch: agent.config.launch.clone(),
+                spawn: agent.config.agent.clone(),
+                cwd: agent.config.cwd.clone(),
                 stderr: agent.stderr.clone(),
             })
             .await;

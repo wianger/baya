@@ -10,6 +10,7 @@
     reason = "in-memory fakes complete synchronously but implement async port methods"
 )]
 
+pub mod acp;
 mod clock;
 pub mod contract;
 mod duplex;

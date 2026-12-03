@@ -14,7 +14,10 @@
 //! named pipes have no half-close, so both platforms mark the end in band.
 //! Every method must run inside a tokio runtime.
 
-use core_ports::{Duplex, PortError, PortResult, WorkerEndpoint, WorkerIpc, WorkerListener};
+use core_ports::{
+    Duplex, FrameSink, FrameSource, PortError, PortResult, SplitDuplex, WorkerEndpoint, WorkerIpc,
+    WorkerListener,
+};
 use core_schema::codec::{self, MAX_FRAME_LEN};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -43,18 +46,35 @@ type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// One connection, from a peer running as the same user.
+#[derive(Debug)]
 pub struct LocalStream {
-    read: Reader,
+    sink: LocalSink,
+    source: LocalSource,
+}
+
+/// The sending half of a [`LocalStream`].
+pub struct LocalSink {
     write: Writer,
     /// This side sent [`END`].
     finished: bool,
+}
+
+/// The receiving half of a [`LocalStream`].
+pub struct LocalSource {
+    read: Reader,
     /// The peer sent [`END`] or went away.
     ended: bool,
 }
 
-impl std::fmt::Debug for LocalStream {
+impl std::fmt::Debug for LocalSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalStream").finish_non_exhaustive()
+        f.debug_struct("LocalSink").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for LocalSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalSource").finish_non_exhaustive()
     }
 }
 
@@ -62,10 +82,14 @@ impl LocalStream {
     fn new<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S) -> Self {
         let (read, write) = tokio::io::split(stream);
         Self {
-            read: Box::new(read),
-            write: Box::new(write),
-            finished: false,
-            ended: false,
+            sink: LocalSink {
+                write: Box::new(write),
+                finished: false,
+            },
+            source: LocalSource {
+                read: Box::new(read),
+                ended: false,
+            },
         }
     }
 }
@@ -82,6 +106,29 @@ fn io(error: &std::io::Error) -> PortError {
 
 impl Duplex for LocalStream {
     async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        self.sink.send(frame).await
+    }
+
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.source.recv().await
+    }
+
+    async fn finish(&mut self) -> PortResult<()> {
+        self.sink.finish().await
+    }
+}
+
+impl SplitDuplex for LocalStream {
+    type Sink = LocalSink;
+    type Source = LocalSource;
+
+    fn split(self) -> (LocalSink, LocalSource) {
+        (self.sink, self.source)
+    }
+}
+
+impl FrameSink for LocalSink {
+    async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
         if self.finished {
             return Err(PortError::Closed);
         }
@@ -96,6 +143,17 @@ impl Duplex for LocalStream {
         self.write.flush().await.map_err(|e| io(&e))
     }
 
+    async fn finish(&mut self) -> PortResult<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.write.write_all(&END).await.map_err(|e| io(&e))?;
+        self.write.flush().await.map_err(|e| io(&e))
+    }
+}
+
+impl FrameSource for LocalSource {
     async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
         if self.ended {
             return Ok(None);
@@ -130,15 +188,6 @@ impl Duplex for LocalStream {
             )),
             Err(e) => Err(io(&e)),
         }
-    }
-
-    async fn finish(&mut self) -> PortResult<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
-        self.write.write_all(&END).await.map_err(|e| io(&e))?;
-        self.write.flush().await.map_err(|e| io(&e))
     }
 }
 

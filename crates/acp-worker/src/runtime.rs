@@ -1,0 +1,505 @@
+//! The worker's session runtime: one task owns the [`Core`], feeds it what
+//! the agent says and what clients ask, makes its writes durable and only
+//! then shows them to subscribers (design §6: the worker is the session's
+//! only writer; a client never sees a sequence number the log could lose).
+//!
+//! Generic over the ports, so tests run it on in-memory stores and an agent
+//! in the same process.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use core_ports::{BlobStore, Clock, EventStore, PortError, PortResult, Rng};
+use core_schema::event::{Block, BlockContent, ResourceBody, Severity};
+use core_schema::ids::SessionId;
+use core_schema::live::LiveBody;
+use core_schema::worker::{
+    CoordOutcome, CoordRequest, FromWorker, WorkerError, WorkerReply, WorkerRequest,
+};
+use store_sqlite::WriteBatcher;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::core::{AgentCommand, Core, Steering};
+use crate::link::{self, FromAgent, LinkConfig, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::patch::Canonical;
+
+/// No prompt attachment is read back larger than this.
+const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
+
+/// What the runtime needs from the host.
+pub struct Ports<S, B, C> {
+    pub store: S,
+    pub blobs: B,
+    pub clock: C,
+    pub rng: Arc<dyn Rng>,
+}
+
+impl<S, B, C> std::fmt::Debug for Ports<S, B, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ports").finish_non_exhaustive()
+    }
+}
+
+/// A connected client, as the IPC server reports it.
+pub type ConnId = u64;
+
+#[derive(Debug)]
+pub enum Input {
+    /// A client connected; frames for it go to `sink`.
+    Opened {
+        conn: ConnId,
+        sink: mpsc::UnboundedSender<FromWorker>,
+    },
+    Call {
+        conn: ConnId,
+        id: u32,
+        request: WorkerRequest,
+    },
+    Closed {
+        conn: ConnId,
+    },
+}
+
+struct Client {
+    sink: mpsc::UnboundedSender<FromWorker>,
+    subscribed: bool,
+}
+
+/// A coordination request waiting for the arbiter.
+struct Asked {
+    conn: ConnId,
+    id: u32,
+}
+
+struct Runtime<S, B, C> {
+    ports: Ports<S, B, C>,
+    core: Core,
+    batcher: WriteBatcher,
+    clients: BTreeMap<ConnId, Client>,
+    arbiter: Option<ConnId>,
+    asked: BTreeMap<u32, Asked>,
+    next_ask: u32,
+    to_agent: Option<mpsc::UnboundedSender<ToAgent>>,
+}
+
+/// How the runtime stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// A client asked it to.
+    Shutdown,
+    /// Every client source is gone.
+    Orphaned,
+}
+
+/// Runs the session until a client shuts it down.
+///
+/// # Errors
+/// A store that fails: the worker cannot go on without its log.
+pub async fn run<S, B, C>(
+    ports: Ports<S, B, C>,
+    config: LinkConfig,
+    mut inputs: mpsc::UnboundedReceiver<Input>,
+) -> PortResult<Stopped>
+where
+    S: EventStore,
+    B: BlobStore,
+    C: Clock,
+{
+    let log = store_sqlite::read_all(&ports.store).await?;
+    let meta = ports.store.meta().await?;
+    let steering = Steering::Emulated(config.v1_steering);
+    let core = Core::start(log, meta, steering, ports.rng.clone());
+    let (to_agent, commands) = mpsc::unbounded_channel();
+    let (events, mut from_agent) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared::new(
+        config,
+        core.agent_session().map(str::to_owned),
+        commands,
+        events,
+    ));
+    let agent = tokio::spawn(link::run(shared));
+    let mut rt = Runtime {
+        ports,
+        core,
+        batcher: WriteBatcher::default(),
+        clients: BTreeMap::new(),
+        arbiter: None,
+        asked: BTreeMap::new(),
+        next_ask: 0,
+        to_agent: Some(to_agent),
+    };
+    rt.settle().await?;
+    let stopped = loop {
+        let wait = rt
+            .batcher
+            .deadline()
+            .map(|at| at.saturating_sub(rt.ports.clock.monotonic()));
+        tokio::select! {
+            input = inputs.recv() => {
+                let Some(input) = input else { break Stopped::Orphaned };
+                if rt.input(input).await? {
+                    break Stopped::Shutdown;
+                }
+            }
+            event = from_agent.recv() => {
+                // The link only ends after the runtime drops its sender.
+                let Some(event) = event else { continue };
+                rt.agent(event).await?;
+            }
+            () = rt.ports.clock.sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+        }
+        rt.settle().await?;
+        if rt.batcher.is_due(rt.ports.clock.monotonic()) {
+            rt.flush().await?;
+        }
+    };
+    rt.flush().await?;
+    // Closing the command channel ends the agent's session.
+    rt.to_agent = None;
+    drop(from_agent);
+    let _ = agent.await;
+    Ok(stopped)
+}
+
+impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
+    fn send(&self, conn: ConnId, frame: FromWorker) {
+        if let Some(client) = self.clients.get(&conn) {
+            // A closed sink means the connection is going away; its Closed
+            // input follows.
+            let _ = client.sink.send(frame);
+        }
+    }
+
+    fn reply(&self, conn: ConnId, id: u32, outcome: Result<WorkerReply, WorkerError>) {
+        self.send(conn, FromWorker::Reply { id, outcome });
+    }
+
+    fn broadcast(&self, body: &LiveBody) {
+        for client in self.clients.values().filter(|c| c.subscribed) {
+            let _ = client.sink.send(FromWorker::Live(body.clone()));
+        }
+    }
+
+    /// Writes what is pending, then shows it.
+    async fn flush(&mut self) -> PortResult<()> {
+        if self.batcher.is_empty() {
+            return Ok(());
+        }
+        let batch = self.batcher.take();
+        let meta = self.core.meta(self.ports.clock.now());
+        self.ports.store.write(batch.clone(), meta).await?;
+        for persisted in batch {
+            self.broadcast(&LiveBody::Event(persisted));
+        }
+        Ok(())
+    }
+
+    /// Carries out what the core decided.
+    async fn settle(&mut self) -> PortResult<()> {
+        loop {
+            let effects = self.core.take_effects();
+            if effects.is_empty() {
+                return Ok(());
+            }
+            let now = self.ports.clock.monotonic();
+            let mut due = false;
+            for persisted in effects.persisted {
+                due |= self.batcher.push(persisted, now);
+            }
+            if due {
+                self.flush().await?;
+            }
+            for live in &effects.live {
+                self.broadcast(live);
+            }
+            for command in effects.agent {
+                self.command(command).await;
+            }
+        }
+    }
+
+    async fn command(&mut self, command: AgentCommand) {
+        let message = match command {
+            AgentCommand::Prompt { turn, prompts } => {
+                let mut out = Vec::with_capacity(prompts.len());
+                for (id, content) in prompts {
+                    out.push(OutPrompt {
+                        id,
+                        blocks: self.out_blocks(&content).await,
+                        content: content.into_iter().map(|b| b.content).collect(),
+                    });
+                }
+                ToAgent::Prompt { turn, prompts: out }
+            }
+            AgentCommand::Steer { content, .. } => ToAgent::Steer {
+                blocks: self.out_blocks(&content).await,
+            },
+            AgentCommand::Cancel { turn } => ToAgent::Cancel { turn },
+            AgentCommand::Resolve { handle, decision } => ToAgent::Resolve { handle, decision },
+        };
+        if let Some(to_agent) = &self.to_agent {
+            let _ = to_agent.send(message);
+        }
+    }
+
+    /// Prompt content as the agent is sent it, attachments read back.
+    async fn out_blocks(&mut self, content: &[Block]) -> Vec<OutBlock> {
+        let mut out = Vec::with_capacity(content.len());
+        for block in content {
+            match self.out_block(&block.content).await {
+                Ok(Some(block)) => out.push(block),
+                Ok(None) => {}
+                Err(e) => self.core.apply(
+                    Canonical::Notice {
+                        severity: Severity::Error,
+                        title: "An attachment could not be sent to the agent".to_owned(),
+                        description: Some(e.to_string()),
+                    },
+                    self.ports.clock.now(),
+                ),
+            }
+        }
+        out
+    }
+
+    async fn out_block(&self, content: &BlockContent) -> PortResult<Option<OutBlock>> {
+        let blobs = &self.ports.blobs;
+        Ok(Some(match content {
+            BlockContent::Text(text) => OutBlock::Text(text.clone()),
+            // A prompt has no thinking of its own.
+            BlockContent::Thinking(_) => return Ok(None),
+            BlockContent::Image(image) => OutBlock::Image {
+                data: blobs.get(image.blob, MAX_ATTACHMENT).await?,
+                mime: image.mime.clone(),
+                uri: image.uri.clone(),
+            },
+            BlockContent::Audio(audio) => OutBlock::Audio {
+                data: blobs.get(audio.blob, MAX_ATTACHMENT).await?,
+                mime: audio.mime.clone(),
+            },
+            BlockContent::ResourceLink(link) => OutBlock::Link(link.clone()),
+            BlockContent::Resource(resource) => match &resource.body {
+                ResourceBody::Text(text) => OutBlock::TextResource {
+                    uri: resource.uri.clone(),
+                    mime: resource.mime.clone(),
+                    text: text.clone(),
+                },
+                ResourceBody::Blob(hash) => {
+                    let data = blobs.get(*hash, MAX_ATTACHMENT).await?;
+                    let textual = resource
+                        .mime
+                        .as_deref()
+                        .is_none_or(|m| m.starts_with("text/"));
+                    match String::from_utf8(data) {
+                        Ok(text) if textual => OutBlock::TextResource {
+                            uri: resource.uri.clone(),
+                            mime: resource.mime.clone(),
+                            text,
+                        },
+                        Ok(text) => OutBlock::BlobResource {
+                            uri: resource.uri.clone(),
+                            mime: resource.mime.clone(),
+                            data: text.into_bytes(),
+                        },
+                        Err(e) => OutBlock::BlobResource {
+                            uri: resource.uri.clone(),
+                            mime: resource.mime.clone(),
+                            data: e.into_bytes(),
+                        },
+                    }
+                }
+            },
+            BlockContent::Skill(name) => OutBlock::Skill(name.clone()),
+        }))
+    }
+
+    async fn agent(&mut self, event: FromAgent) -> PortResult<()> {
+        match event {
+            FromAgent::Ready {
+                info,
+                agent_session,
+                steering,
+            } => self.core.agent_ready(info, agent_session, steering),
+            FromAgent::Events { events, blobs } => {
+                // Stored before anything refers to them.
+                for blob in blobs {
+                    let stored = self.ports.blobs.put(blob.bytes, blob.mime).await?;
+                    if stored.hash != blob.hash {
+                        return Err(PortError::Corrupt(
+                            "the blob store hashed a blob differently".to_owned(),
+                        ));
+                    }
+                }
+                let now = self.ports.clock.now();
+                for event in events {
+                    self.core.apply(event, now);
+                }
+            }
+            FromAgent::Restarting { why } => self.core.agent_lost(&why),
+        }
+        Ok(())
+    }
+
+    /// Handles a client's input; `true` to shut down.
+    async fn input(&mut self, input: Input) -> PortResult<bool> {
+        match input {
+            Input::Opened { conn, sink } => {
+                self.clients.insert(
+                    conn,
+                    Client {
+                        sink,
+                        subscribed: false,
+                    },
+                );
+            }
+            Input::Closed { conn } => {
+                self.clients.remove(&conn);
+                if self.arbiter == Some(conn) {
+                    self.arbiter = None;
+                    for (_, asked) in std::mem::take(&mut self.asked) {
+                        self.reply(
+                            asked.conn,
+                            asked.id,
+                            Ok(WorkerReply::Coordination(CoordOutcome::Unavailable)),
+                        );
+                    }
+                }
+            }
+            Input::Call { conn, id, request } => return self.call(conn, id, request).await,
+        }
+        Ok(false)
+    }
+
+    async fn call(&mut self, conn: ConnId, id: u32, request: WorkerRequest) -> PortResult<bool> {
+        let outcome = match request {
+            WorkerRequest::Subscribe { after, arbiter } => {
+                if arbiter && self.arbiter.is_some_and(|a| a != conn) {
+                    Err(WorkerError::Refused(
+                        "another client arbitrates this worker".to_owned(),
+                    ))
+                } else {
+                    // Everything in memory becomes durable, so the catch-up
+                    // and the live events after it meet exactly.
+                    self.flush().await?;
+                    for persisted in self.core.entities().since(after) {
+                        self.send(conn, FromWorker::Live(LiveBody::Event(persisted)));
+                    }
+                    if let Some(client) = self.clients.get_mut(&conn) {
+                        client.subscribed = true;
+                    }
+                    if arbiter {
+                        self.arbiter = Some(conn);
+                    }
+                    let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
+                    Ok(WorkerReply::CaughtUp { seq })
+                }
+            }
+            WorkerRequest::Prompt {
+                id: prompt,
+                content,
+            } => self.core.prompt(prompt, content),
+            WorkerRequest::Steer { turn, content } => self.core.steer(turn, content),
+            WorkerRequest::Cancel { turn } => self.core.cancel(turn),
+            WorkerRequest::Resolve {
+                request_id,
+                fence_epoch,
+                by_device,
+                decision,
+            } => self
+                .core
+                .resolve(request_id, fence_epoch, by_device, decision),
+            WorkerRequest::SetConfig { id: option, value } => {
+                self.set_config(conn, id, option, value);
+                return Ok(false);
+            }
+            WorkerRequest::Coordinate(request) => {
+                self.coordinate(conn, id, request);
+                return Ok(false);
+            }
+            WorkerRequest::Coordinated { id: asked, outcome } => {
+                if self.arbiter == Some(conn) {
+                    if let Some(asked) = self.asked.remove(&asked) {
+                        self.reply(asked.conn, asked.id, Ok(WorkerReply::Coordination(outcome)));
+                    }
+                    Ok(WorkerReply::Done)
+                } else {
+                    Err(WorkerError::Refused(
+                        "only the arbiter answers coordination".to_owned(),
+                    ))
+                }
+            }
+            WorkerRequest::Shutdown => {
+                self.reply(conn, id, Ok(WorkerReply::ShuttingDown));
+                return Ok(true);
+            }
+        };
+        self.reply(conn, id, outcome);
+        Ok(false)
+    }
+
+    fn set_config(
+        &self,
+        conn: ConnId,
+        id: u32,
+        option: String,
+        value: core_schema::worker::ConfigValue,
+    ) {
+        let Some(client) = self.clients.get(&conn) else {
+            return;
+        };
+        let sink = client.sink.clone();
+        let (reply, answer) = oneshot::channel();
+        let sent = self.to_agent.as_ref().is_some_and(|to_agent| {
+            to_agent
+                .send(ToAgent::SetConfig {
+                    id: option,
+                    value,
+                    reply,
+                })
+                .is_ok()
+        });
+        if !sent {
+            let _ = sink.send(FromWorker::Reply {
+                id,
+                outcome: Err(WorkerError::Refused("the agent is gone".to_owned())),
+            });
+            return;
+        }
+        tokio::spawn(async move {
+            let outcome = match answer.await {
+                Ok(Ok(())) => Ok(WorkerReply::ConfigSet),
+                Ok(Err(message)) => Err(WorkerError::Agent(message)),
+                // The agent restarted before it answered.
+                Err(_) => Err(WorkerError::Agent(
+                    "the agent restarted before it answered".to_owned(),
+                )),
+            };
+            let _ = sink.send(FromWorker::Reply { id, outcome });
+        });
+    }
+
+    fn coordinate(&mut self, conn: ConnId, id: u32, request: CoordRequest) {
+        let Some(arbiter) = self.arbiter else {
+            self.reply(
+                conn,
+                id,
+                Ok(WorkerReply::Coordination(CoordOutcome::Unavailable)),
+            );
+            return;
+        };
+        self.next_ask = self.next_ask.wrapping_add(1);
+        let asked = self.next_ask;
+        self.asked.insert(asked, Asked { conn, id });
+        self.send(arbiter, FromWorker::Coordinate { id: asked, request });
+    }
+}
+
+/// The session a worker runs, for its hello.
+#[must_use]
+pub fn hello(session: SessionId) -> core_schema::worker::WorkerHello {
+    core_schema::worker::WorkerHello {
+        schema_hash: core_schema::worker::WORKER_SCHEMA_HASH,
+        build_version: env!("CARGO_PKG_VERSION").to_owned(),
+        session: Some(session),
+    }
+}

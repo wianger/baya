@@ -5,16 +5,14 @@
 //! capability is served within the worktree ([`crate::fs`]).
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
-use core_schema::event::{Activity, AgentInfo, Decision, Severity, StopReason};
+use core_schema::event::{AgentInfo, Decision, Severity};
 use core_schema::worker::ConfigValue;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -53,13 +51,16 @@ enum Inbound {
     Withdrawn(AgentApproval),
     ConfigOptions(Vec<v1::SessionConfigOption>),
     ModeSet(String),
+    /// `session/prompt` returned. Through the inbox, so it is handled after
+    /// every update the agent sent before it.
+    Returned(Result<v1::PromptResponse, String>),
 }
 
 impl ConnectTo<Agent> for Session {
     async fn connect_to(self, agent: impl ConnectTo<Client>) -> Result<(), Error> {
         let shared = self.shared;
         let workspace = Arc::new(
-            Workspace::new(&shared.config.launch.cwd)
+            Workspace::new(&shared.config.cwd)
                 .map_err(|e| Error::internal_error().data(format!("worktree: {e}")))?,
         );
         let replaying = Arc::new(AtomicBool::new(false));
@@ -168,8 +169,6 @@ fn outcome(decision: Decision) -> v1::RequestPermissionResponse {
     })
 }
 
-type InFlight = Pin<Box<dyn Future<Output = Result<v1::PromptResponse, Error>> + Send>>;
-
 fn capabilities() -> v1::ClientCapabilities {
     v1::ClientCapabilities::new()
         .fs(v1::FileSystemCapabilities::new()
@@ -205,7 +204,7 @@ async fn run(
         )
         .block_task()
         .await?;
-    let cwd: PathBuf = config.launch.cwd.clone();
+    let cwd: PathBuf = config.cwd.clone();
     let mcp: Vec<v1::McpServer> = config
         .mcp
         .iter()
@@ -285,7 +284,6 @@ async fn run(
 
     let epoch = Instant::now();
     let mut steering: steer::Steering<Vec<OutPrompt>> = steer::Steering::default();
-    let mut in_flight: Option<InFlight> = None;
     let mut held: BTreeMap<AgentApproval, Responder<v1::RequestPermissionResponse>> =
         BTreeMap::new();
     let mut commands = shared.commands.lock().await;
@@ -316,17 +314,10 @@ async fn run(
                     }
                 }
             }
-            result = async { in_flight.as_mut().expect("guarded").await }, if in_flight.is_some() => {
-                in_flight = None;
-                let result = result.map_err(|e| e.to_string());
-                shared.emit(mapper.prompt_returned(result), Vec::new());
-                actions = steering.returned();
-            }
             () = async { tokio::time::sleep_until(deadline.expect("guarded")).await }, if deadline.is_some() => {
+                // The core ends the cancelled turn when the link reports
+                // the replacement; nothing reaches the dying agent before.
                 if steering.tick(epoch.elapsed()).contains(&Action::Restart) {
-                    shared.emit(vec![Canonical::Activity(Activity::Idle {
-                        stop: Some(StopReason::Cancelled),
-                    })], Vec::new());
                     shared.end(Ended::Replace);
                     return Ok(());
                 }
@@ -365,6 +356,10 @@ async fn run(
                     },
                     Inbound::ConfigOptions(options) => mapper.config_options_set(options),
                     Inbound::ModeSet(mode) => mapper.mode_set(mode),
+                    Inbound::Returned(result) => {
+                        actions = steering.returned();
+                        mapper.prompt_returned(result)
+                    }
                 };
                 shared.emit(events, blobs.take());
             }
@@ -384,7 +379,11 @@ async fn run(
                         .map(out_block)
                         .collect();
                     let sent = cx.send_request(v1::PromptRequest::new(session.clone(), blocks));
-                    in_flight = Some(Box::pin(sent.block_task()));
+                    let returned = inbound.clone();
+                    tokio::spawn(async move {
+                        let result = sent.block_task().await.map_err(|e| e.to_string());
+                        let _ = returned.send(Inbound::Returned(result));
+                    });
                 }
                 Action::SendCancel => {
                     cx.send_notification(v1::CancelNotification::new(session.clone()))?;

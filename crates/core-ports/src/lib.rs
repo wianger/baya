@@ -70,6 +70,29 @@ pub trait Duplex: Send {
     fn finish(&mut self) -> impl Future<Output = PortResult<()>> + Send;
 }
 
+/// The sending half of a split [`Duplex`].
+pub trait FrameSink: Send {
+    /// As [`Duplex::send`].
+    fn send(&mut self, frame: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;
+    /// As [`Duplex::finish`].
+    fn finish(&mut self) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+/// The receiving half of a split [`Duplex`].
+pub trait FrameSource: Send {
+    /// As [`Duplex::recv`].
+    fn recv(&mut self) -> impl Future<Output = PortResult<Option<Vec<u8>>>> + Send;
+}
+
+/// A [`Duplex`] whose halves can be driven by different tasks. `recv` is not
+/// cancel-safe (a frame read halfway is lost), so a task that must send while
+/// it waits for the next frame splits the stream instead of racing the two.
+pub trait SplitDuplex: Duplex + Sized {
+    type Sink: FrameSink + 'static;
+    type Source: FrameSource + 'static;
+    fn split(self) -> (Self::Sink, Self::Source);
+}
+
 // ---------------------------------------------------------------- transport
 
 pub use core_schema::net::{Channel, CloseReason};
@@ -419,7 +442,7 @@ pub struct WorkerEndpoint(pub String);
 
 /// Local, same-user IPC between acp-worker and its clients.
 pub trait WorkerIpc: Send + Sync {
-    type Stream: Duplex;
+    type Stream: SplitDuplex;
     type Listener: WorkerListener<Stream = Self::Stream>;
 
     fn listen(
@@ -433,6 +456,6 @@ pub trait WorkerIpc: Send + Sync {
 }
 
 pub trait WorkerListener: Send {
-    type Stream: Duplex;
+    type Stream: SplitDuplex;
     fn accept(&mut self) -> impl Future<Output = PortResult<Self::Stream>> + Send;
 }
