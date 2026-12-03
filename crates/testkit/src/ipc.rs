@@ -60,6 +60,14 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
+    fn mem_ipc_meets_the_contract() {
+        block_on(crate::contract::worker_ipc(
+            &MemWorkerIpc::default(),
+            &WorkerEndpoint("contract".to_owned()),
+        ));
+    }
+
+    #[test]
     fn connect_reaches_the_listener_and_dead_endpoints_are_not_found() {
         block_on(async {
             let ipc = MemWorkerIpc::default();

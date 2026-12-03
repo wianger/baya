@@ -9,6 +9,7 @@ pub mod event;
 pub mod frozen;
 pub mod ids;
 pub mod live;
+pub mod net;
 pub mod schema_hash;
 pub mod sha256;
 pub mod term;
@@ -18,7 +19,15 @@ use postcard_schema::schema::NamedType;
 
 /// Every type that crosses a process or network boundary inside a postcard
 /// session, in a fixed order. Adding a channel means adding its root here.
-pub const WIRE_ROOTS: &[&NamedType] = &[live::LiveFrame::SCHEMA, term::TermFrame::SCHEMA];
+pub const WIRE_ROOTS: &[&NamedType] = &[
+    net::Channel::SCHEMA,
+    net::CloseReason::SCHEMA,
+    net::EnrollTicket::SCHEMA,
+    net::EnrollOffer::SCHEMA,
+    net::EnrollReply::SCHEMA,
+    live::LiveFrame::SCHEMA,
+    term::TermFrame::SCHEMA,
+];
 
 /// Hash of [`WIRE_ROOTS`]; peers whose hashes differ refuse each other.
 pub const SCHEMA_HASH: [u8; 32] = schema_hash::hash_roots(WIRE_ROOTS);

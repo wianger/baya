@@ -65,12 +65,14 @@ impl Crl {
         &self.entries
     }
 
+    /// Every entry naming `cert_id`, whoever signed it. Whether one of them
+    /// revokes the certificate depends on who may revoke it, which the
+    /// caller decides.
     #[must_use]
-    pub fn is_revoked(&self, cert_id: CertId) -> bool {
+    pub fn entries_for(&self, cert_id: CertId) -> &[Revocation] {
         let start = self.entries.partition_point(|e| e.cert_id < cert_id);
-        self.entries
-            .get(start)
-            .is_some_and(|e| e.cert_id == cert_id)
+        let end = self.entries.partition_point(|e| e.cert_id <= cert_id);
+        &self.entries[start..end]
     }
 
     /// Adds `entry` unless the same (cert ID, issuer) is already present.
@@ -189,8 +191,8 @@ mod tests {
             .map(|e| (e.cert_id.0[0], e.issuer.0[0]))
             .collect();
         assert_eq!(order, [(1, 0), (3, 0), (3, 1)]);
-        assert!(crl.is_revoked(CertId([3; 16])));
-        assert!(!crl.is_revoked(CertId([2; 16])));
+        assert_eq!(crl.entries_for(CertId([3; 16])).len(), 2);
+        assert_eq!(crl.entries_for(CertId([2; 16])), []);
         assert_eq!(Crl::decode(&crl.encode()).unwrap(), crl);
         assert_eq!(crl.insert(entry(0, 1)), Err(FrozenError::ZeroCertId));
     }

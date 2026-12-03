@@ -136,6 +136,15 @@ mod tests {
     use futures::executor::block_on;
 
     #[test]
+    fn mem_transport_meets_the_contract() {
+        block_on(async {
+            let (a, b) = (DeviceId([1; 32]), DeviceId([2; 32]));
+            let (phone, host) = MemTransport::pair(a, b);
+            crate::contract::transport(&phone, &host, a, b).await;
+        });
+    }
+
+    #[test]
     fn streams_carry_their_channel_and_datagrams_respect_the_path() {
         block_on(async {
             let (phone, host) = MemTransport::pair(DeviceId([1; 32]), DeviceId([2; 32]));

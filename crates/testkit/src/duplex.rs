@@ -1,4 +1,5 @@
 use core_ports::{Duplex, PortError, PortResult};
+use core_schema::codec::MAX_FRAME_LEN;
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
@@ -41,6 +42,12 @@ impl MemDuplex {
 
 impl Duplex for MemDuplex {
     async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
+        if frame.len() > MAX_FRAME_LEN {
+            return Err(PortError::Refused(format!(
+                "frame of {} bytes exceeds {MAX_FRAME_LEN}",
+                frame.len()
+            )));
+        }
         let tx = self.tx.as_ref().ok_or(PortError::Closed)?;
         tx.unbounded_send(frame).map_err(|_| PortError::Closed)
     }

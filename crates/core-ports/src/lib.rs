@@ -60,6 +60,9 @@ pub trait HardwareSigner: Send + Sync {
 
 /// One reliable, ordered, bidirectional stream of frames.
 pub trait Duplex: Send {
+    /// Sends one frame of at most
+    /// [`MAX_FRAME_LEN`](core_schema::codec::MAX_FRAME_LEN) bytes; a larger
+    /// one is [`PortError::Refused`] and nothing is sent.
     fn send(&mut self, frame: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;
     /// `None` once the peer finished its side.
     fn recv(&mut self) -> impl Future<Output = PortResult<Option<Vec<u8>>>> + Send;
@@ -69,20 +72,7 @@ pub trait Duplex: Send {
 
 // ---------------------------------------------------------------- transport
 
-/// The kind of a stream, announced by the side that opens it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Channel {
-    /// Ch0: control, approvals, CRL gossip, screen start/stop. Priority 3.
-    Control,
-    /// Ch1-Live: tails of subscribed sessions plus live text. Priority 2.
-    Live,
-    /// Ch2: one terminal's frames and input. Priority 2.
-    Terminal(TermId),
-    /// Ch1-Sync: one page of cold history. Priority 1.
-    Sync,
-    /// One blob pull or upload. Priority 0.
-    Blob,
-}
+pub use core_schema::net::{Channel, CloseReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {

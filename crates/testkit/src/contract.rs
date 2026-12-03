@@ -1,17 +1,19 @@
-//! Behaviour every implementation of a storage port must share. Run against
-//! the in-memory stores here and against the SQLite and file stores in
-//! `store-sqlite`; each function expects a fresh, empty store and panics on
-//! the first violation.
+//! Behaviour every implementation of a port must share. Run against the
+//! in-memory implementations here and against the real adapters in their
+//! own crates (SQLite and file stores, iroh transport, local IPC). Each
+//! function expects fresh instances and panics on the first violation.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use core_ports::{
-    BlobStore, EventStore, IndexStore, PortError, SessionEntry, SessionMeta, SessionOrigin,
+    BlobStore, Channel, Duplex, EventStore, IndexStore, PortError, SessionEntry, SessionMeta,
+    SessionOrigin, Transport, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
+use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
 use core_schema::ids::{
-    BlobHash, BlockId, FenceEpoch, MessageId, Seq, SessionId, TurnId, UnixMillis,
+    BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
 
 #[must_use]
@@ -395,4 +397,124 @@ pub async fn blob_store<S: BlobStore>(store: &S) {
         empty
     );
     assert_eq!(store.get(empty.hash, 0).await.unwrap(), Vec::<u8>::new());
+}
+
+// ---------------------------------------------------------------- framed streams
+
+async fn exchange<A: Duplex, B: Duplex>(a: &mut A, b: &mut B) {
+    // Frames arrive whole and in order, empty ones included.
+    a.send(b"first".to_vec()).await.unwrap();
+    a.send(Vec::new()).await.unwrap();
+    assert_eq!(b.recv().await.unwrap(), Some(b"first".to_vec()));
+    assert_eq!(b.recv().await.unwrap(), Some(Vec::new()));
+    b.send("回复 🙂".as_bytes().to_vec()).await.unwrap();
+    assert_eq!(a.recv().await.unwrap(), Some("回复 🙂".as_bytes().to_vec()));
+
+    // One byte over the limit is refused before anything is sent; the
+    // largest frame passes. Sending and receiving run concurrently: a real
+    // stream applies back-pressure long before 8 MiB.
+    assert!(matches!(
+        a.send(vec![7; MAX_FRAME_LEN + 1]).await,
+        Err(PortError::Refused(_))
+    ));
+    let (sent, big) = futures::join!(a.send(vec![7; MAX_FRAME_LEN]), b.recv());
+    sent.unwrap();
+    assert_eq!(big.unwrap().map(|f| f.len()), Some(MAX_FRAME_LEN));
+
+    // Finishing ends the peer's receive side; the other direction goes on.
+    a.finish().await.unwrap();
+    assert_eq!(b.recv().await.unwrap(), None);
+    b.send(b"after".to_vec()).await.unwrap();
+    assert_eq!(a.recv().await.unwrap(), Some(b"after".to_vec()));
+    b.finish().await.unwrap();
+    assert_eq!(a.recv().await.unwrap(), None);
+}
+
+/// `a` and `b` are the two ends of one fresh connection between the
+/// devices `a_id` and `b_id`.
+///
+/// # Panics
+/// On the first violation.
+pub async fn transport<A: Transport, B: Transport>(a: &A, b: &B, a_id: DeviceId, b_id: DeviceId) {
+    assert_eq!(a.remote(), b_id);
+    assert_eq!(b.remote(), a_id);
+
+    let mut out = a.open(Channel::Terminal(TermId(7))).await.unwrap();
+    // The stream reaches the peer before any payload is sent.
+    let (channel, mut inbound) = b.accept().await.unwrap();
+    assert_eq!(channel, Channel::Terminal(TermId(7)));
+    exchange(&mut out, &mut inbound).await;
+
+    // Concurrent streams each keep their channel, whichever side opens.
+    let opened = [
+        Channel::Control,
+        Channel::Live,
+        Channel::Sync,
+        Channel::Blob,
+    ];
+    let mut streams = Vec::new();
+    for (i, channel) in opened.into_iter().enumerate() {
+        let mut s = b.open(channel).await.unwrap();
+        s.send(vec![u8::try_from(i).unwrap()]).await.unwrap();
+        streams.push(s);
+    }
+    let mut seen = Vec::new();
+    for _ in opened {
+        let (channel, mut s) = a.accept().await.unwrap();
+        let tag = s.recv().await.unwrap().unwrap();
+        seen.push((channel, tag[0]));
+    }
+    seen.sort_by_key(|(_, tag)| *tag);
+    let expected: Vec<_> = opened.into_iter().zip(0..).collect();
+    assert_eq!(seen, expected);
+
+    // Datagrams up to the path's limit; larger ones are refused.
+    if let Some(max) = a.max_datagram_size() {
+        a.send_datagram(vec![3; max]).unwrap();
+        assert_eq!(b.recv_datagram().await.unwrap(), vec![3; max]);
+        assert!(a.send_datagram(vec![3; max + 1]).is_err());
+    }
+}
+
+/// `endpoint` must be unused.
+///
+/// # Panics
+/// On the first violation.
+pub async fn worker_ipc<I: WorkerIpc>(ipc: &I, endpoint: &WorkerEndpoint) {
+    assert_eq!(ipc.connect(endpoint).await.err(), Some(PortError::NotFound));
+
+    let mut listener = ipc.listen(endpoint).await.unwrap();
+    assert!(
+        matches!(ipc.listen(endpoint).await, Err(PortError::Refused(_))),
+        "an endpoint has one listener"
+    );
+
+    let mut first = ipc.connect(endpoint).await.unwrap();
+    let mut second = ipc.connect(endpoint).await.unwrap();
+    let mut first_server = listener.accept().await.unwrap();
+    let mut second_server = listener.accept().await.unwrap();
+    // Connections are told apart by what they carry, not by accept order.
+    first.send(b"1".to_vec()).await.unwrap();
+    second.send(b"2".to_vec()).await.unwrap();
+    let a = first_server.recv().await.unwrap().unwrap();
+    let b = second_server.recv().await.unwrap().unwrap();
+    let (mut one, mut two) = if a == b"1" {
+        (first_server, second_server)
+    } else {
+        assert_eq!(a, b"2");
+        (second_server, first_server)
+    };
+    assert_eq!(b, if a == b"1" { b"2" } else { b"1" });
+    exchange(&mut first, &mut one).await;
+    exchange(&mut second, &mut two).await;
+
+    // Once the listener and its connections are gone (the worker exited),
+    // the endpoint is free again.
+    drop((listener, first, second, one, two));
+    assert_eq!(ipc.connect(endpoint).await.err(), Some(PortError::NotFound));
+    let mut again = ipc.listen(endpoint).await.unwrap();
+    let mut client = ipc.connect(endpoint).await.unwrap();
+    let mut server = again.accept().await.unwrap();
+    client.send(b"again".to_vec()).await.unwrap();
+    assert_eq!(server.recv().await.unwrap(), Some(b"again".to_vec()));
 }
