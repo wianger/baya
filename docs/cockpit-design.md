@@ -431,3 +431,5 @@ hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`
 - **端到端**（`testkit/tests/herdr_vt.rs`）：hc 观察流 → `GhosttyEngine`，引擎屏幕必须与 hc `terminal.read` 的结尾逐行一致；覆盖首帧、输入回显、本附着缩小、另一个 viewer 抢走尺寸。另一例让 viewer 在约 7 MB 输出期间完全不读：实际只收到不到 5 MiB（hc 丢弃积压并重绘），最终屏幕仍与 hc 一致。`terminal.read` 不是网格本身：它省略底部空行，再从历史补满一屏，所以比较的是“引擎屏幕为 hc 读数的结尾”。
 - CI 安装固定版本 hc 0.1.23（releases.herdr.dev，sha256 校验），以 `COCKPIT_HC` 提供给测试；Linux 与 Windows 都跑真实 hc。本地 Windows（hc 0.1.23）上 term-herdr 全部测试通过。
 
+P3 修正（P4 的 Windows CI 暴露）：主机丢弃 `Enrolled`（持久化失败）时，被丢弃的 QUIC 发送流会正常 finish，Admin 可能先读到一个干净的空流尾（报 “truncated frame”），而不是连接错误。现在未回复的 `Enrolled` 在 drop 时 reset 回复流并关闭连接，Admin 只会看到连接错误。该测试在本地 Windows 上连跑 20 次通过。
+

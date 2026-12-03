@@ -159,8 +159,38 @@ pub struct Enrolled {
     pub ring: TrustRing,
     /// The host's chain: the enrolling Admin, then its own certificate.
     pub chain: Chain,
-    conn: Connection,
-    send: SendStream,
+    answer: Unanswered,
+}
+
+/// The reply stream of a valid enrollment. Dropped unanswered (the host
+/// failed to persist), it is reset, never finished: a dropped QUIC send
+/// stream would otherwise end cleanly, and the Admin could read that end
+/// before the connection's close.
+#[derive(Debug)]
+struct Unanswered(Option<(Connection, SendStream)>);
+
+impl Unanswered {
+    async fn accept(mut self) {
+        let (conn, mut send) = self.0.take().expect("answered once");
+        // The node is accepting: only now may the Admin dial it. If the
+        // Admin is gone, it retries its connection later; the node stands.
+        reply(
+            &conn,
+            &mut send,
+            &frame(&codec::encode(&EnrollReply::Accepted)),
+        )
+        .await;
+        conn.close(code(CloseReason::Normal), b"");
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if let Some((conn, mut send)) = self.0.take() {
+            let _ = send.reset(code(CloseReason::Normal));
+            conn.close(code(CloseReason::Normal), b"");
+        }
+    }
 }
 
 /// A host waiting to be enrolled.
@@ -269,8 +299,7 @@ impl EnrollListener {
         let Enrolled {
             ring,
             chain,
-            conn,
-            mut send,
+            answer,
         } = enrolled;
         let node = Node::start(
             self.endpoint,
@@ -280,15 +309,7 @@ impl EnrollListener {
             self.network,
             ring,
         )?;
-        // The node is accepting: only now may the Admin dial it. If the
-        // Admin is gone, it retries its connection later; the node stands.
-        reply(
-            &conn,
-            &mut send,
-            &frame(&codec::encode(&EnrollReply::Accepted)),
-        )
-        .await;
-        conn.close(code(CloseReason::Normal), b"");
+        answer.accept().await;
         Ok(node)
     }
 }
@@ -336,8 +357,7 @@ async fn serve(
         Ok((ring, chain)) => Ok(Enrolled {
             ring,
             chain,
-            conn: conn.clone(),
-            send,
+            answer: Unanswered(Some((conn.clone(), send))),
         }),
         Err(refusal) => {
             reply(conn, &mut send, &frame(&codec::encode(&refusal))).await;
