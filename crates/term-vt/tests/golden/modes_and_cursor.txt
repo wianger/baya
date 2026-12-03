@@ -1,0 +1,39 @@
+start 10x3
+snapshot 0
+wire 0007000a03000001000000000100000000000003010000000a00010000000a00010000000a0000
+|          |
+|          |
+|          |
+cursor 0,0 visible Block · modes 0x0 kitty 0
+
+## 1: feed main
+diff 0 -> 1 rows [0]
+wire 010700010400010000000001000000000000010005016d00000101610000010169000001016e000001000000060000
+|main      |
+|          |
+|          |
+cursor 4,0 visible Block · modes 0x0 kitty 0
+
+## 2: feed \x1b[?1049h\x1b[?1h\x1b=\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>1u
+diff 1 -> 2 rows [0]
+wire 010701020400010000d70401010000000000000100010000000a0000
+|          |
+|          |
+|          |
+cursor 4,0 visible Block · modes 0x257 kitty 1
+
+## 3: feed alt\x1b[5 q\x1b[?25l
+diff 2 -> 3 rows [0]
+wire 010702030700000102d7040101000000000000010005000000040161000001016c0000010174000001000000030000
+|    alt   |
+|          |
+|          |
+cursor 7,0 hidden Bar blinking · modes 0x257 kitty 1
+
+## 4: feed \x1b[?1049l\x1b[?1l\x1b>\x1b[?2004l\x1b[?1000l\x1b[?1006l\x1b[<u\x1b[?25h\x1b[2 q
+diff 3 -> 4 rows [0]
+wire 010703040400010000000001000000000000010005016d00000101610000010169000001016e000001000000060000
+|main      |
+|          |
+|          |
+cursor 4,0 visible Block · modes 0x0 kitty 0

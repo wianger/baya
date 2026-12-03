@@ -5,7 +5,7 @@
 //! implementation in `testkit`. Ports exchange core-schema types or raw
 //! frames. Nothing here knows about SQLite, iroh, herdr or ghostty.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
     BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
-use core_schema::term::{TermDiff, TermSnapshot};
+use core_schema::term::{TermFrame, TermSnapshot};
 
 /// Failure of an adapter, reduced to what callers act on.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -216,63 +216,144 @@ pub trait BlobStore: Send + Sync {
 
 // ---------------------------------------------------------------- terminals
 
+/// How a terminal's program ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermExit {
+    /// `None` when a signal ended it.
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// The runtime's word for why: `exited`, `killed`, `holder_lost` …
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermState {
+    Live,
+    Finished(TermExit),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermInfo {
     pub id: TermId,
-    pub label: String,
+    /// Unique among live terminals when set.
+    pub name: Option<String>,
+    pub argv: Vec<String>,
     pub cwd: String,
-    pub running: bool,
-    pub exit_code: Option<i32>,
+    /// Set by the program (OSC 0/2).
+    pub title: String,
+    /// Free-form, never interpreted by the runtime.
+    pub labels: BTreeMap<String, String>,
+    pub cols: u16,
+    pub rows: u16,
+    /// The program's own word for what it is doing (`working`, `idle` …),
+    /// if it reports one.
+    pub status: Option<String>,
+    pub state: TermState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSpec {
-    pub command: String,
-    pub args: Vec<String>,
+    /// Program and arguments; empty runs the host's shell.
+    pub argv: Vec<String>,
     pub cwd: String,
-    pub env: Vec<(String, String)>,
-    pub label: String,
+    /// Added to the runtime's environment.
+    pub env: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
 }
 
-/// Interactive terminals (shells, dev servers) hosted by herdr.
-pub trait TerminalRuntime: Send + Sync {
-    /// Raw output bytes in, input bytes out.
-    type Attachment: Duplex;
+/// Why [`TerminalRuntime::wait`] returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermWait {
+    Exited(TermExit),
+    /// The program reported a status other than `working`.
+    Status(String),
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachEvent {
+    /// Program output, for a [`VtEngine`].
+    Output(Vec<u8>),
+    /// The terminal has this size now; the output that follows paints the
+    /// screen at it.
+    Resized { cols: u16, rows: u16 },
+}
+
+/// One viewer of a live terminal. Dropping it detaches.
+pub trait TermAttachment: Send {
+    /// The first event is [`AttachEvent::Resized`] with the current size.
+    /// `None` once the stream ended: the terminal finished or the runtime
+    /// went away.
+    fn next(&mut self) -> impl Future<Output = PortResult<Option<AttachEvent>>> + Send;
+    /// Types into the program. Never changes the terminal's size.
+    fn input(&mut self, bytes: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;
+    /// Gives the terminal this size; it arrives as [`AttachEvent::Resized`].
+    fn resize(&mut self, cols: u16, rows: u16) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermEvent {
+    /// Every terminal, replacing what was known: first, and again whenever
+    /// the subscriber fell behind.
+    Reset(Vec<TermInfo>),
+    /// A terminal appeared or changed.
+    Upsert(TermInfo),
+    Removed(TermId),
+}
+
+pub trait TermEvents: Send {
+    /// `None` once the runtime went away.
+    fn next(&mut self) -> impl Future<Output = PortResult<Option<TermEvent>>> + Send;
+}
+
+/// Interactive terminals (shells, dev servers) hosted by herdr. Terminals
+/// outlive this process and every viewer.
+pub trait TerminalRuntime: Send + Sync {
+    type Attachment: TermAttachment;
+    type Events: TermEvents;
+
+    /// Every terminal, live and finished.
     fn list(&self) -> impl Future<Output = PortResult<Vec<TermInfo>>> + Send;
     fn run(&self, spec: RunSpec) -> impl Future<Output = PortResult<TermInfo>> + Send;
     fn get(&self, id: TermId) -> impl Future<Output = PortResult<TermInfo>> + Send;
-    /// Streams the terminal's output from now on; frames sent are input.
     fn attach(&self, id: TermId) -> impl Future<Output = PortResult<Self::Attachment>> + Send;
-    fn resize(
+    fn events(&self) -> impl Future<Output = PortResult<Self::Events>> + Send;
+    /// Pastes `text` and presses Enter once the program is ready for it.
+    fn send(&self, id: TermId, text: String) -> impl Future<Output = PortResult<()>> + Send;
+    /// Presses named keys (`enter`, `ctrl+c`, `up` …), encoded for the
+    /// program's current keyboard modes.
+    fn keys(&self, id: TermId, keys: Vec<String>) -> impl Future<Output = PortResult<()>> + Send;
+    /// The screen and `history` lines above it, as plain text.
+    fn read(&self, id: TermId, history: u32) -> impl Future<Output = PortResult<String>> + Send;
+    /// Sets labels; an empty value removes one.
+    fn label(
         &self,
         id: TermId,
-        cols: u16,
-        rows: u16,
+        labels: BTreeMap<String, String>,
     ) -> impl Future<Output = PortResult<()>> + Send;
-    fn label(&self, id: TermId, label: String) -> impl Future<Output = PortResult<()>> + Send;
-    /// Waits for exit and returns the exit code.
-    fn wait(&self, id: TermId) -> impl Future<Output = PortResult<i32>> + Send;
+    /// Waits until the program exits or stops working.
+    fn wait(&self, id: TermId) -> impl Future<Output = PortResult<TermWait>> + Send;
     fn kill(&self, id: TermId) -> impl Future<Output = PortResult<()>> + Send;
-    /// Forgets an exited terminal.
+    /// Forgets a finished terminal.
     fn remove(&self, id: TermId) -> impl Future<Output = PortResult<()>> + Send;
 }
 
-/// The host's terminal state machine for one terminal. Synchronous and not
-/// `Send`: it lives on one thread.
+/// The host's terminal state machine for one terminal, fed with
+/// [`AttachEvent`]s. Synchronous and not `Send`: it lives on one thread.
+/// Query replies are the runtime's business (herdr answers them), so an
+/// engine never writes back to the program.
 pub trait VtEngine {
     fn feed(&mut self, bytes: &[u8]);
+    /// The next frame is a snapshot.
     fn resize(&mut self, cols: u16, rows: u16);
-    /// Bytes the terminal wants to write back to the program (query replies).
-    fn take_replies(&mut self) -> Vec<u8>;
-    /// Current frame number; advances when the screen changes.
+    /// Advances whenever anything a frame carries changes.
     fn frame_no(&self) -> u64;
     fn snapshot(&mut self) -> TermSnapshot;
-    /// Cumulative changes since `base_frame`, or `None` when they are no
-    /// longer known and a snapshot must be sent.
-    fn diff_since(&mut self, base_frame: u64) -> Option<TermDiff>;
+    /// What brings a receiver at frame `sent` to the current screen: `None`
+    /// when it is current, a diff while every change since `sent` is
+    /// known, otherwise a snapshot.
+    fn frame_since(&mut self, sent: u64) -> Option<TermFrame>;
 }
 
 // ---------------------------------------------------------------- push

@@ -1,0 +1,66 @@
+start 16x4
+snapshot 0
+wire 000700100400000100000000010000000000000401000000100001000000100001000000100001000000100000
+|                |
+|                |
+|                |
+|                |
+cursor 0,0 visible Block · modes 0x0 kitty 0
+
+## 1: feed \x1b[1mbold\x1b[0m \x1b[3;4mit-ul\x1b[0m
+diff 0 -> 1 rows [0]
+wire 010700010a0001000000000300000000000001000000000102000000010401000b0162000101016f000101016c0001010164000101012000000101690002010174000201012d0002010175000201016c000201000000060000
+|bold it-ul      |
+|                |
+|                |
+|                |
+  0:0+4 fg - bg - bold
+  0:5+5 fg - bg - underline Single - italic
+cursor 10,0 visible Block · modes 0x0 kitty 0
+
+## 2: feed \r\n\x1b[4:3;58;2;255;0;0mcurly\x1b[0m \x1b[9;53mso\x1b[0m
+diff 1 -> 2 rows [1]
+wire 01070102080101000000000300000000000003000002ff000003000400000000c001010109016300030101750003010172000301016c000301017900030101200000010173000401016f000401000000080000
+|bold it-ul      |
+|curly so        |
+|                |
+|                |
+  0:0+4 fg - bg - bold
+  0:5+5 fg - bg - underline Single - italic
+  1:0+5 fg - bg - underline Curly #ff0000
+  1:6+2 fg - bg - strike overline
+cursor 8,1 visible Block · modes 0x0 kitty 0
+
+## 3: feed \r\n\x1b[31;42mansi\x1b[38;5;208;48;5;17m256\x1b[38;2;1;2;3mrgb\x1b[0m
+diff 2 -> 3 rows [2]
+wire 010702030a0201000000000400000000000005010101020000000601d001110000000702010203011100000001020b0161000501016e00050101730005010169000501013200060101350006010136000601017200070101670007010162000701000000060000
+|bold it-ul      |
+|curly so        |
+|ansi256rgb      |
+|                |
+  0:0+4 fg - bg - bold
+  0:5+5 fg - bg - underline Single - italic
+  1:0+5 fg - bg - underline Curly #ff0000
+  1:6+2 fg - bg - strike overline
+  2:0+4 fg 1 bg 2
+  2:4+3 fg 208 bg 17
+  2:7+3 fg #010203 bg 17
+cursor 10,2 visible Block · modes 0x0 kitty 0
+
+## 4: feed \r\n\x1b[44m\x1b[K\x1b[0mx\x1b[2;7;5;8mdim\x1b[0m
+diff 3 -> 4 rows [3]
+wire 01070304040301000000000300000000000008000000003a09000104000000010305017800000101640008010169000801016d0008010000090c0000
+|bold it-ul      |
+|curly so        |
+|ansi256rgb      |
+|xdim            |
+  0:0+4 fg - bg - bold
+  0:5+5 fg - bg - underline Single - italic
+  1:0+5 fg - bg - underline Curly #ff0000
+  1:6+2 fg - bg - strike overline
+  2:0+4 fg 1 bg 2
+  2:4+3 fg 208 bg 17
+  2:7+3 fg #010203 bg 17
+  3:1+3 fg - bg - faint blink inverse invisible
+  3:4+12 fg - bg 4
+cursor 4,3 visible Block · modes 0x0 kitty 0

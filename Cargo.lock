@@ -3410,12 +3410,27 @@ dependencies = [
 [[package]]
 name = "term-herdr"
 version = "0.1.0"
+dependencies = [
+ "core-ports",
+ "core-schema",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "testkit",
+ "tokio",
+]
 
 [[package]]
 name = "term-vt"
 version = "0.1.0"
 dependencies = [
+ "core-ports",
+ "core-reducer",
+ "core-schema",
  "libghostty-vt",
+ "postcard",
+ "proptest",
+ "testkit",
 ]
 
 [[package]]
@@ -3436,6 +3451,10 @@ dependencies = [
  "core-schema",
  "ed25519-dalek",
  "futures",
+ "tempfile",
+ "term-herdr",
+ "term-vt",
+ "tokio",
 ]
 
 [[package]]

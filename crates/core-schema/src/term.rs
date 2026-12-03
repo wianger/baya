@@ -37,7 +37,7 @@ pub struct TermDiff {
     pub frame_no: u64,
     pub cursor: Cursor,
     pub modes: TermModes,
-    /// Styles introduced since `base_frame`.
+    /// Every style the changed rows use, whatever the receiver saw before.
     pub styles: Vec<StyleEntry>,
     pub changed: Vec<ChangedRow>,
     /// `None` when placements are unchanged.
@@ -106,7 +106,7 @@ pub struct StyleEntry {
     pub style: Style,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
@@ -127,14 +127,14 @@ impl Style {
     pub const OVERLINE: u16 = 1 << 7;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub enum Color {
     Default,
     Indexed(u8),
     Rgb([u8; 3]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub enum Underline {
     None,
     Single,

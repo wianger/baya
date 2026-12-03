@@ -1,186 +1,332 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use core_ports::{PortError, PortResult, RunSpec, TermInfo, TerminalRuntime, VtEngine};
+use core_ports::{
+    AttachEvent, PortError, PortResult, RunSpec, TermAttachment, TermEvent, TermEvents, TermExit,
+    TermInfo, TermState, TermWait, TerminalRuntime, VtEngine,
+};
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
     Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, Row, Run, Style, StyleEntry, TermDiff,
-    TermModes, TermSnapshot, Underline,
+    TermFrame, TermModes, TermSnapshot, Underline,
 };
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
-
-use crate::duplex::{MemDuplex, duplex_pair};
 
 #[derive(Debug)]
 struct FakeTerm {
     info: TermInfo,
-    size: (u16, u16),
-    attachments: Vec<MemDuplex>,
-    waiters: Vec<oneshot::Sender<i32>>,
+    attachments: Vec<UnboundedSender<AttachEvent>>,
+    input: Vec<u8>,
+    sent: Vec<String>,
+    keys: Vec<String>,
+    screen: String,
+    waiters: Vec<oneshot::Sender<TermWait>>,
 }
 
-/// Terminals whose output the test scripts with [`FakeTerminalRuntime::emit`].
-#[derive(Clone, Debug, Default)]
-pub struct FakeTerminalRuntime(Arc<Mutex<(u32, BTreeMap<TermId, FakeTerm>)>>);
+#[derive(Debug, Default)]
+struct State {
+    next_id: u32,
+    terms: BTreeMap<TermId, FakeTerm>,
+    subscribers: Vec<UnboundedSender<TermEvent>>,
+}
 
-impl FakeTerminalRuntime {
-    /// Writes program output to every attachment.
-    ///
-    /// # Panics
-    /// If the terminal does not exist or the lock is poisoned.
-    pub fn emit(&self, id: TermId, bytes: &[u8]) {
-        let mut state = self.0.lock().unwrap();
-        let term = state.1.get_mut(&id).expect("unknown terminal");
-        term.attachments
-            .retain(|a| a.send_now(bytes.to_vec()).is_ok());
+impl State {
+    fn term(&mut self, id: TermId) -> PortResult<&mut FakeTerm> {
+        self.terms.get_mut(&id).ok_or(PortError::NotFound)
     }
 
-    /// Input written by attached clients so far.
-    ///
-    /// # Panics
-    /// If the terminal does not exist or the lock is poisoned.
-    #[must_use]
-    pub fn take_input(&self, id: TermId) -> Vec<Vec<u8>> {
-        let mut state = self.0.lock().unwrap();
-        let term = state.1.get_mut(&id).expect("unknown terminal");
-        term.attachments
-            .iter_mut()
-            .flat_map(|a| std::iter::from_fn(|| a.try_recv()))
-            .collect()
-    }
-
-    /// Ends the program with `code`.
-    ///
-    /// # Panics
-    /// If the terminal does not exist or the lock is poisoned.
-    pub fn exit(&self, id: TermId, code: i32) {
-        let mut state = self.0.lock().unwrap();
-        let term = state.1.get_mut(&id).expect("unknown terminal");
-        term.info.running = false;
-        term.info.exit_code = Some(code);
-        term.attachments.clear();
-        for waiter in term.waiters.drain(..) {
-            let _ = waiter.send(code);
+    fn live(&mut self, id: TermId) -> PortResult<&mut FakeTerm> {
+        let term = self.term(id)?;
+        match term.info.state {
+            TermState::Live => Ok(term),
+            TermState::Finished(_) => Err(PortError::Refused(format!("{id:?} has finished"))),
         }
     }
 
-    /// The size last requested for the terminal.
-    ///
-    /// # Panics
-    /// If the terminal does not exist or the lock is poisoned.
-    #[must_use]
-    pub fn size(&self, id: TermId) -> (u16, u16) {
-        self.0.lock().unwrap().1[&id].size
+    fn publish(&mut self, event: &TermEvent) {
+        self.subscribers
+            .retain(|s| s.unbounded_send(event.clone()).is_ok());
     }
 
-    fn with<T>(&self, id: TermId, f: impl FnOnce(&mut FakeTerm) -> T) -> PortResult<T> {
-        self.0
-            .lock()
-            .unwrap()
-            .1
-            .get_mut(&id)
-            .map(f)
-            .ok_or(PortError::NotFound)
+    fn changed(&mut self, id: TermId) {
+        if let Some(term) = self.terms.get(&id) {
+            let event = TermEvent::Upsert(term.info.clone());
+            self.publish(&event);
+        }
+    }
+}
+
+/// Terminals whose programs the test plays: [`FakeTerminalRuntime::emit`]
+/// writes their output, [`FakeTerminalRuntime::exit`] ends them.
+#[derive(Clone, Debug, Default)]
+pub struct FakeTerminalRuntime(Arc<Mutex<State>>);
+
+impl FakeTerminalRuntime {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().expect("fake runtime lock")
+    }
+
+    /// Writes program output to every attachment.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    pub fn emit(&self, id: TermId, bytes: &[u8]) {
+        let mut state = self.state();
+        let term = state.terms.get_mut(&id).expect("unknown terminal");
+        term.attachments.retain(|a| {
+            a.unbounded_send(AttachEvent::Output(bytes.to_vec()))
+                .is_ok()
+        });
+    }
+
+    /// Sets what [`TerminalRuntime::read`] returns.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    pub fn set_screen(&self, id: TermId, text: &str) {
+        let mut state = self.state();
+        let term = state.terms.get_mut(&id).expect("unknown terminal");
+        text.clone_into(&mut term.screen);
+    }
+
+    /// Bytes typed through attachments so far.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    #[must_use]
+    pub fn take_input(&self, id: TermId) -> Vec<u8> {
+        std::mem::take(
+            &mut self
+                .state()
+                .terms
+                .get_mut(&id)
+                .expect("unknown terminal")
+                .input,
+        )
+    }
+
+    /// Texts sent and keys pressed so far.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    #[must_use]
+    pub fn take_sent(&self, id: TermId) -> (Vec<String>, Vec<String>) {
+        let mut state = self.state();
+        let term = state.terms.get_mut(&id).expect("unknown terminal");
+        (
+            std::mem::take(&mut term.sent),
+            std::mem::take(&mut term.keys),
+        )
+    }
+
+    /// Ends the program.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    pub fn exit(&self, id: TermId, exit: TermExit) {
+        let mut state = self.state();
+        let term = state.terms.get_mut(&id).expect("unknown terminal");
+        term.attachments.clear();
+        for waiter in term.waiters.drain(..) {
+            let _ = waiter.send(TermWait::Exited(exit.clone()));
+        }
+        term.info.state = TermState::Finished(exit);
+        state.changed(id);
+    }
+}
+
+/// A viewer of a [`FakeTerminalRuntime`] terminal.
+#[derive(Debug)]
+pub struct FakeAttachment {
+    runtime: FakeTerminalRuntime,
+    id: TermId,
+    events: UnboundedReceiver<AttachEvent>,
+}
+
+impl TermAttachment for FakeAttachment {
+    async fn next(&mut self) -> PortResult<Option<AttachEvent>> {
+        Ok(self.events.next().await)
+    }
+
+    async fn input(&mut self, bytes: Vec<u8>) -> PortResult<()> {
+        let mut state = self.runtime.state();
+        state.live(self.id)?.input.extend(bytes);
+        Ok(())
+    }
+
+    async fn resize(&mut self, cols: u16, rows: u16) -> PortResult<()> {
+        let mut state = self.runtime.state();
+        let term = state.live(self.id)?;
+        term.info.cols = cols;
+        term.info.rows = rows;
+        term.attachments.retain(|a| {
+            a.unbounded_send(AttachEvent::Resized { cols, rows })
+                .is_ok()
+        });
+        state.changed(self.id);
+        Ok(())
+    }
+}
+
+/// Changes to [`FakeTerminalRuntime`] terminals.
+#[derive(Debug)]
+pub struct FakeTermEvents(UnboundedReceiver<TermEvent>);
+
+impl TermEvents for FakeTermEvents {
+    async fn next(&mut self) -> PortResult<Option<TermEvent>> {
+        Ok(self.0.next().await)
     }
 }
 
 impl TerminalRuntime for FakeTerminalRuntime {
-    type Attachment = MemDuplex;
+    type Attachment = FakeAttachment;
+    type Events = FakeTermEvents;
 
     async fn list(&self) -> PortResult<Vec<TermInfo>> {
         Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .1
+            .state()
+            .terms
             .values()
             .map(|t| t.info.clone())
             .collect())
     }
 
     async fn run(&self, spec: RunSpec) -> PortResult<TermInfo> {
-        let mut state = self.0.lock().unwrap();
-        state.0 += 1;
+        if spec.cols == 0 || spec.rows == 0 {
+            return Err(PortError::Refused("empty size".to_owned()));
+        }
+        let mut state = self.state();
+        state.next_id += 1;
         let info = TermInfo {
-            id: TermId(state.0),
-            label: spec.label,
+            id: TermId(state.next_id),
+            name: None,
+            argv: spec.argv,
             cwd: spec.cwd,
-            running: true,
-            exit_code: None,
+            title: String::new(),
+            labels: spec.labels,
+            cols: spec.cols,
+            rows: spec.rows,
+            status: None,
+            state: TermState::Live,
         };
-        state.1.insert(
+        state.terms.insert(
             info.id,
             FakeTerm {
                 info: info.clone(),
-                size: (spec.cols, spec.rows),
                 attachments: Vec::new(),
+                input: Vec::new(),
+                sent: Vec::new(),
+                keys: Vec::new(),
+                screen: String::new(),
                 waiters: Vec::new(),
             },
         );
+        state.changed(info.id);
         Ok(info)
     }
 
     async fn get(&self, id: TermId) -> PortResult<TermInfo> {
-        self.with(id, |t| t.info.clone())
+        Ok(self.state().term(id)?.info.clone())
     }
 
-    async fn attach(&self, id: TermId) -> PortResult<MemDuplex> {
-        self.with(id, |t| {
-            if !t.info.running {
-                return Err(PortError::Closed);
+    async fn attach(&self, id: TermId) -> PortResult<FakeAttachment> {
+        let mut state = self.state();
+        let term = state.live(id)?;
+        let (tx, rx) = unbounded();
+        tx.unbounded_send(AttachEvent::Resized {
+            cols: term.info.cols,
+            rows: term.info.rows,
+        })
+        .expect("receiver alive");
+        term.attachments.push(tx);
+        Ok(FakeAttachment {
+            runtime: self.clone(),
+            id,
+            events: rx,
+        })
+    }
+
+    async fn events(&self) -> PortResult<FakeTermEvents> {
+        let mut state = self.state();
+        let (tx, rx) = unbounded();
+        let all = state.terms.values().map(|t| t.info.clone()).collect();
+        tx.unbounded_send(TermEvent::Reset(all))
+            .expect("receiver alive");
+        state.subscribers.push(tx);
+        Ok(FakeTermEvents(rx))
+    }
+
+    async fn send(&self, id: TermId, text: String) -> PortResult<()> {
+        self.state().live(id)?.sent.push(text);
+        Ok(())
+    }
+
+    async fn keys(&self, id: TermId, keys: Vec<String>) -> PortResult<()> {
+        self.state().live(id)?.keys.extend(keys);
+        Ok(())
+    }
+
+    async fn read(&self, id: TermId, _history: u32) -> PortResult<String> {
+        Ok(self.state().term(id)?.screen.clone())
+    }
+
+    async fn label(&self, id: TermId, labels: BTreeMap<String, String>) -> PortResult<()> {
+        let mut state = self.state();
+        let term = state.term(id)?;
+        for (key, value) in labels {
+            if value.is_empty() {
+                term.info.labels.remove(&key);
+            } else {
+                term.info.labels.insert(key, value);
             }
-            let (mine, theirs) = duplex_pair();
-            t.attachments.push(theirs);
-            Ok(mine)
-        })?
+        }
+        state.changed(id);
+        Ok(())
     }
 
-    async fn resize(&self, id: TermId, cols: u16, rows: u16) -> PortResult<()> {
-        self.with(id, |t| t.size = (cols, rows))
-    }
-
-    async fn label(&self, id: TermId, label: String) -> PortResult<()> {
-        self.with(id, |t| t.info.label = label)
-    }
-
-    async fn wait(&self, id: TermId) -> PortResult<i32> {
-        let waiter = self.with(id, |t| {
-            if let Some(code) = t.info.exit_code {
-                return Err(code);
+    async fn wait(&self, id: TermId) -> PortResult<TermWait> {
+        let waiter = {
+            let mut state = self.state();
+            let term = state.term(id)?;
+            if let TermState::Finished(exit) = &term.info.state {
+                return Ok(TermWait::Exited(exit.clone()));
             }
             let (tx, rx) = oneshot::channel();
-            t.waiters.push(tx);
-            Ok(rx)
-        })?;
-        match waiter {
-            Err(code) => Ok(code),
-            Ok(rx) => rx.await.map_err(|_| PortError::Closed),
-        }
+            term.waiters.push(tx);
+            rx
+        };
+        waiter.await.map_err(|_| PortError::Closed)
     }
 
     async fn kill(&self, id: TermId) -> PortResult<()> {
-        self.with(id, |_| ())?;
-        self.exit(id, -9);
+        self.state().live(id)?;
+        self.exit(
+            id,
+            TermExit {
+                code: None,
+                signal: Some(1),
+                reason: "killed".to_owned(),
+            },
+        );
         Ok(())
     }
 
     async fn remove(&self, id: TermId) -> PortResult<()> {
-        let mut state = self.0.lock().unwrap();
-        match state.1.get(&id) {
-            None => Err(PortError::NotFound),
-            Some(t) if t.info.running => {
-                Err(PortError::Refused("terminal is still running".to_owned()))
-            }
-            Some(_) => {
-                state.1.remove(&id);
-                Ok(())
-            }
+        let mut state = self.state();
+        if matches!(state.term(id)?.info.state, TermState::Live) {
+            return Err(PortError::Refused(format!("{id:?} is still running")));
         }
+        state.terms.remove(&id);
+        state.publish(&TermEvent::Removed(id));
+        Ok(())
     }
 }
 
 /// A text-only screen: printable characters, `\r`, `\n` and backspace; every
-/// other control byte is ignored. Keeps 64 frames of history for diffs.
+/// other control byte is ignored. Remembers the frame each row last changed
+/// in, so diffs reach back to the last resize.
 #[derive(Debug)]
 pub struct FakeVtEngine {
     term_id: TermId,
@@ -189,11 +335,10 @@ pub struct FakeVtEngine {
     lines: Vec<Vec<char>>,
     cursor: (u16, u16),
     frame_no: u64,
-    /// Rows changed by each frame, newest last.
-    history: Vec<(u64, BTreeSet<u16>)>,
+    changed_at: Vec<u64>,
+    /// Frames before this one cannot be diffed against.
+    resized_at: u64,
 }
-
-const HISTORY: usize = 64;
 
 impl FakeVtEngine {
     #[must_use]
@@ -205,28 +350,30 @@ impl FakeVtEngine {
             lines: vec![vec![' '; usize::from(cols)]; usize::from(rows)],
             cursor: (0, 0),
             frame_no: 0,
-            history: Vec::new(),
+            changed_at: vec![0; usize::from(rows)],
+            resized_at: 0,
         }
     }
 
     fn row(&self, index: u16) -> Row {
-        let line = &self.lines[usize::from(index)];
+        let mut runs: Vec<Run> = Vec::new();
+        for c in &self.lines[usize::from(index)] {
+            let cell = Cell {
+                grapheme: if *c == ' ' {
+                    String::new()
+                } else {
+                    c.to_string()
+                },
+                width: CellWidth::Narrow,
+                style: StyleId(0),
+            };
+            match runs.last_mut() {
+                Some(run) if run.cell == cell => run.count += 1,
+                _ => runs.push(Run { cell, count: 1 }),
+            }
+        }
         Row {
-            runs: line
-                .iter()
-                .map(|c| Run {
-                    cell: Cell {
-                        grapheme: if *c == ' ' {
-                            String::new()
-                        } else {
-                            c.to_string()
-                        },
-                        width: CellWidth::Narrow,
-                        style: StyleId(0),
-                    },
-                    count: 1,
-                })
-                .collect(),
+            runs,
             wrapped: false,
         }
     }
@@ -241,6 +388,11 @@ impl FakeVtEngine {
         }
     }
 
+    const MODES: TermModes = TermModes {
+        bits: 0,
+        kitty_keyboard: 0,
+    };
+
     fn style_table() -> Vec<StyleEntry> {
         vec![StyleEntry {
             id: StyleId(0),
@@ -254,7 +406,7 @@ impl FakeVtEngine {
         }]
     }
 
-    fn newline(&mut self, dirty: &mut BTreeSet<u16>) {
+    fn newline(&mut self, dirty: &mut Vec<u16>) {
         if self.cursor.1 + 1 < self.rows {
             self.cursor.1 += 1;
         } else {
@@ -267,7 +419,8 @@ impl FakeVtEngine {
 
 impl VtEngine for FakeVtEngine {
     fn feed(&mut self, bytes: &[u8]) {
-        let mut dirty = BTreeSet::new();
+        let before = self.cursor;
+        let mut dirty = Vec::new();
         for c in String::from_utf8_lossy(bytes).chars() {
             match c {
                 '\r' => self.cursor.0 = 0,
@@ -280,27 +433,26 @@ impl VtEngine for FakeVtEngine {
                         self.newline(&mut dirty);
                     }
                     self.lines[usize::from(self.cursor.1)][usize::from(self.cursor.0)] = c;
-                    dirty.insert(self.cursor.1);
+                    dirty.push(self.cursor.1);
                     self.cursor.0 += 1;
                 }
             }
         }
         self.cursor.0 = self.cursor.0.min(self.cols - 1);
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || self.cursor != before {
             self.frame_no += 1;
-            self.history.push((self.frame_no, dirty));
-            if self.history.len() > HISTORY {
-                self.history.remove(0);
+            for row in dirty {
+                self.changed_at[usize::from(row)] = self.frame_no;
             }
         }
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
+        let frame_no = self.frame_no + 1;
         *self = Self::new(self.term_id, cols, rows);
-    }
-
-    fn take_replies(&mut self) -> Vec<u8> {
-        Vec::new()
+        self.frame_no = frame_no;
+        self.resized_at = frame_no;
+        self.changed_at.fill(frame_no);
     }
 
     fn frame_no(&self) -> u64 {
@@ -314,109 +466,97 @@ impl VtEngine for FakeVtEngine {
             cols: self.cols,
             rows: self.rows,
             cursor: self.cursor(),
-            modes: TermModes {
-                bits: 0,
-                kitty_keyboard: 0,
-            },
+            modes: Self::MODES,
             styles: Self::style_table(),
             lines: (0..self.rows).map(|r| self.row(r)).collect(),
             images: Vec::new(),
         }
     }
 
-    fn diff_since(&mut self, base_frame: u64) -> Option<TermDiff> {
-        if base_frame >= self.frame_no {
+    fn frame_since(&mut self, sent: u64) -> Option<TermFrame> {
+        if sent == self.frame_no {
             return None;
         }
-        // History must reach back to the frame right after the base.
-        if self
-            .history
-            .first()
-            .is_none_or(|(first, _)| *first > base_frame + 1)
-        {
-            return None;
+        if sent < self.resized_at || sent > self.frame_no {
+            return Some(TermFrame::Snapshot(self.snapshot()));
         }
-        let rows: BTreeSet<u16> = self
-            .history
-            .iter()
-            .filter(|(f, _)| *f > base_frame)
-            .flat_map(|(_, r)| r.iter().copied())
-            .collect();
-        Some(TermDiff {
+        Some(TermFrame::Diff(TermDiff {
             term_id: self.term_id,
-            base_frame,
+            base_frame: sent,
             frame_no: self.frame_no,
             cursor: self.cursor(),
-            modes: TermModes {
-                bits: 0,
-                kitty_keyboard: 0,
-            },
+            modes: Self::MODES,
             styles: Vec::new(),
-            changed: rows
-                .into_iter()
+            changed: (0..self.rows)
+                .filter(|r| self.changed_at[usize::from(*r)] > sent)
                 .map(|index| ChangedRow {
                     index,
                     row: self.row(index),
                 })
                 .collect(),
             images: None,
-        })
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_ports::Duplex as _;
+    use crate::contract;
     use futures::executor::block_on;
 
-    fn spec() -> RunSpec {
-        RunSpec {
-            command: "sh".to_owned(),
-            args: Vec::new(),
-            cwd: "/".to_owned(),
-            env: Vec::new(),
-            label: "shell".to_owned(),
-            cols: 80,
-            rows: 24,
-        }
+    #[test]
+    fn fake_runtime_meets_the_contract() {
+        block_on(contract::terminal_runtime(
+            &FakeTerminalRuntime::default(),
+            &["sleep".to_owned(), "600".to_owned()],
+            "/",
+        ));
     }
 
     #[test]
-    fn runtime_scripts_output_collects_input_and_reports_exit() {
+    fn fake_engine_meets_the_contract() {
+        contract::vt_engine(|cols, rows| FakeVtEngine::new(TermId(1), cols, rows));
+    }
+
+    #[test]
+    fn runtime_scripts_output_and_collects_input() {
         block_on(async {
             let runtime = FakeTerminalRuntime::default();
-            let info = runtime.run(spec()).await.unwrap();
+            let info = runtime
+                .run(RunSpec {
+                    argv: Vec::new(),
+                    cwd: "/".to_owned(),
+                    env: BTreeMap::new(),
+                    labels: BTreeMap::new(),
+                    cols: 80,
+                    rows: 24,
+                })
+                .await
+                .unwrap();
             let mut attached = runtime.attach(info.id).await.unwrap();
+            assert_eq!(
+                attached.next().await.unwrap(),
+                Some(AttachEvent::Resized { cols: 80, rows: 24 })
+            );
             runtime.emit(info.id, b"$ ");
-            assert_eq!(attached.recv().await.unwrap(), Some(b"$ ".to_vec()));
-            attached.send(b"ls\r".to_vec()).await.unwrap();
-            assert_eq!(runtime.take_input(info.id), vec![b"ls\r".to_vec()]);
-            assert!(runtime.remove(info.id).await.is_err(), "still running");
-            runtime.exit(info.id, 3);
-            assert_eq!(runtime.wait(info.id).await.unwrap(), 3);
-            assert_eq!(attached.recv().await.unwrap(), None);
-            runtime.remove(info.id).await.unwrap();
+            assert_eq!(
+                attached.next().await.unwrap(),
+                Some(AttachEvent::Output(b"$ ".to_vec()))
+            );
+            attached.input(b"ls\r".to_vec()).await.unwrap();
+            assert_eq!(runtime.take_input(info.id), b"ls\r");
+            runtime.send(info.id, "hello".to_owned()).await.unwrap();
+            runtime
+                .keys(info.id, vec!["enter".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(
+                runtime.take_sent(info.id),
+                (vec!["hello".to_owned()], vec!["enter".to_owned()])
+            );
+            runtime.set_screen(info.id, "$ ls");
+            assert_eq!(runtime.read(info.id, 0).await.unwrap(), "$ ls");
         });
-    }
-
-    #[test]
-    fn vt_engine_diffs_reach_back_until_history_runs_out() {
-        let mut vt = FakeVtEngine::new(TermId(1), 4, 2);
-        vt.feed(b"ab");
-        vt.feed(b"\r\ncd");
-        assert_eq!(vt.frame_no(), 2);
-        let diff = vt.diff_since(0).unwrap();
-        assert_eq!(
-            diff.changed.iter().map(|c| c.index).collect::<Vec<_>>(),
-            [0, 1]
-        );
-        assert_eq!(vt.diff_since(1).unwrap().changed.len(), 1);
-        assert!(vt.diff_since(2).is_none());
-        for _ in 0..HISTORY {
-            vt.feed(b"x\x08");
-        }
-        assert!(vt.diff_since(0).is_none(), "too old");
-        assert_eq!(vt.snapshot().lines.len(), 2);
     }
 }

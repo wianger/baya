@@ -3,18 +3,21 @@
 //! own crates (SQLite and file stores, iroh transport, local IPC). Each
 //! function expects fresh instances and panics on the first violation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use core_ports::{
-    BlobStore, Channel, Duplex, EventStore, IndexStore, PortError, SessionEntry, SessionMeta,
-    SessionOrigin, Transport, WorkerEndpoint, WorkerIpc, WorkerListener,
+    AttachEvent, BlobStore, Channel, Duplex, EventStore, IndexStore, PortError, RunSpec,
+    SessionEntry, SessionMeta, SessionOrigin, TermAttachment, TermEvent, TermEvents, TermInfo,
+    TermState, TermWait, TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc,
+    WorkerListener,
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
 use core_schema::ids::{
     BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
+use core_schema::term::{Row, TermFrame};
 
 #[must_use]
 pub fn origin(session: SessionId) -> SessionOrigin {
@@ -520,4 +523,210 @@ pub async fn worker_ipc<I: WorkerIpc>(ipc: &I, endpoint: &WorkerEndpoint) {
     let mut server = again.accept().await.unwrap();
     client.send(b"again".to_vec()).await.unwrap();
     assert_eq!(server.recv().await.unwrap(), Some(b"again".to_vec()));
+}
+
+/// The next attachment event that is not output.
+async fn next_change<A: TermAttachment>(attachment: &mut A) -> Option<AttachEvent> {
+    loop {
+        match attachment.next().await.unwrap() {
+            Some(AttachEvent::Output(_)) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Skips events until one about `id` satisfies `matches`.
+async fn event_about<E: TermEvents>(
+    events: &mut E,
+    id: TermId,
+    matches: impl Fn(&TermEvent) -> bool,
+) -> TermEvent {
+    loop {
+        let event = events.next().await.unwrap().expect("events ended");
+        let about = match &event {
+            TermEvent::Upsert(info) => info.id == id,
+            TermEvent::Removed(removed) => *removed == id,
+            TermEvent::Reset(all) => all.iter().any(|t| t.id == id),
+        };
+        if about && matches(&event) {
+            return event;
+        }
+    }
+}
+
+/// `long_running` must run until killed; `cwd` must exist.
+///
+/// # Panics
+/// On the first violation.
+pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[String], cwd: &str) {
+    let mut events = runtime.events().await.unwrap();
+    assert!(matches!(
+        events.next().await.unwrap(),
+        Some(TermEvent::Reset(_))
+    ));
+    let spec = RunSpec {
+        argv: long_running.to_vec(),
+        cwd: cwd.to_owned(),
+        env: BTreeMap::new(),
+        labels: BTreeMap::from([("contract".to_owned(), "yes".to_owned())]),
+        cols: 40,
+        rows: 10,
+    };
+    let info = runtime.run(spec.clone()).await.unwrap();
+    let id = info.id;
+    assert_eq!(info.state, TermState::Live);
+    assert_eq!((info.cols, info.rows), (40, 10));
+    assert_eq!(info.argv, long_running);
+    assert_eq!(info.labels["contract"], "yes");
+    assert_eq!(runtime.get(id).await.unwrap().id, id);
+    assert!(runtime.list().await.unwrap().iter().any(|t| t.id == id));
+    event_about(&mut events, id, |e| matches!(e, TermEvent::Upsert(_))).await;
+
+    // An attachment starts with the size, then follows every change.
+    let mut attached = runtime.attach(id).await.unwrap();
+    assert_eq!(
+        next_change(&mut attached).await,
+        Some(AttachEvent::Resized { cols: 40, rows: 10 })
+    );
+    attached.resize(50, 12).await.unwrap();
+    assert_eq!(
+        next_change(&mut attached).await,
+        Some(AttachEvent::Resized { cols: 50, rows: 12 })
+    );
+    let resized = runtime.get(id).await.unwrap();
+    assert_eq!((resized.cols, resized.rows), (50, 12));
+    attached.input(b"x".to_vec()).await.unwrap();
+
+    // Labels: an empty value removes one.
+    runtime
+        .label(
+            id,
+            BTreeMap::from([
+                ("contract".to_owned(), String::new()),
+                ("k".to_owned(), "v".to_owned()),
+            ]),
+        )
+        .await
+        .unwrap();
+    let labels = runtime.get(id).await.unwrap().labels;
+    assert_eq!(labels, BTreeMap::from([("k".to_owned(), "v".to_owned())]));
+    event_about(
+        &mut events,
+        id,
+        |e| matches!(e, TermEvent::Upsert(TermInfo { labels, .. }) if labels.contains_key("k")),
+    )
+    .await;
+
+    // A live terminal is not removed; a killed one ends its streams.
+    assert!(matches!(
+        runtime.remove(id).await,
+        Err(PortError::Refused(_))
+    ));
+    runtime.kill(id).await.unwrap();
+    assert!(matches!(
+        runtime.wait(id).await.unwrap(),
+        TermWait::Exited(_)
+    ));
+    assert_eq!(next_change(&mut attached).await, None);
+    assert!(matches!(
+        runtime.get(id).await.unwrap().state,
+        TermState::Finished(_)
+    ));
+    event_about(&mut events, id, |e| {
+        matches!(
+            e,
+            TermEvent::Upsert(TermInfo {
+                state: TermState::Finished(_),
+                ..
+            })
+        )
+    })
+    .await;
+    assert!(runtime.attach(id).await.is_err());
+    assert!(matches!(
+        runtime.send(id, "late".to_owned()).await,
+        Err(PortError::Refused(_))
+    ));
+    assert!(matches!(
+        runtime.keys(id, vec!["enter".to_owned()]).await,
+        Err(PortError::Refused(_))
+    ));
+
+    runtime.remove(id).await.unwrap();
+    assert_eq!(runtime.get(id).await.err(), Some(PortError::NotFound));
+    assert_eq!(runtime.remove(id).await.err(), Some(PortError::NotFound));
+    event_about(&mut events, id, |e| matches!(e, TermEvent::Removed(_))).await;
+    assert_eq!(
+        runtime.get(TermId(u32::MAX)).await.err(),
+        Some(PortError::NotFound)
+    );
+}
+
+/// The text of a row, blanks as spaces.
+#[must_use]
+pub fn row_text(row: &Row) -> String {
+    row.runs
+        .iter()
+        .flat_map(|run| {
+            let text = if run.cell.grapheme.is_empty() {
+                " ".to_owned()
+            } else {
+                run.cell.grapheme.clone()
+            };
+            std::iter::repeat_n(text, usize::from(run.count))
+        })
+        .collect()
+}
+
+/// `make(cols, rows)` gives a fresh engine. Plain text only.
+///
+/// # Panics
+/// On the first violation.
+pub fn vt_engine<E: VtEngine>(make: impl Fn(u16, u16) -> E) {
+    let mut vt = make(10, 3);
+    let start = vt.frame_no();
+    assert_eq!(vt.frame_since(start), None, "nothing new");
+    let snapshot = vt.snapshot();
+    assert_eq!((snapshot.cols, snapshot.rows), (10, 3));
+    assert_eq!(snapshot.lines.len(), 3);
+    assert!(snapshot.lines.iter().all(|l| l.columns() == 10));
+
+    vt.feed(b"");
+    assert_eq!(vt.frame_no(), start, "no change, no frame");
+    vt.feed(b"ab");
+    let first = vt.frame_no();
+    assert!(first > start);
+    let Some(TermFrame::Diff(diff)) = vt.frame_since(start) else {
+        panic!("a diff from a known frame")
+    };
+    assert_eq!((diff.base_frame, diff.frame_no), (start, first));
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].index, 0);
+    assert_eq!(row_text(&diff.changed[0].row), "ab        ");
+    assert_eq!((diff.cursor.col, diff.cursor.row), (2, 0));
+
+    vt.feed(b"\r\ncd");
+    // Changes accumulate: from the start both rows, from `first` one.
+    let rows = |frame: Option<TermFrame>| match frame {
+        Some(TermFrame::Diff(d)) => d.changed.iter().map(|c| c.index).collect::<Vec<_>>(),
+        other => panic!("expected a diff, got {other:?}"),
+    };
+    assert_eq!(rows(vt.frame_since(start)), [0, 1]);
+    assert_eq!(rows(vt.frame_since(first)), [1]);
+    // A frame the engine never produced gets a snapshot.
+    assert!(matches!(
+        vt.frame_since(vt.frame_no() + 1),
+        Some(TermFrame::Snapshot(_))
+    ));
+
+    // A resize cuts the history: older receivers need a snapshot.
+    let before = vt.frame_no();
+    vt.resize(12, 4);
+    assert!(vt.frame_no() > before);
+    let Some(TermFrame::Snapshot(snapshot)) = vt.frame_since(before) else {
+        panic!("a snapshot across a resize")
+    };
+    assert_eq!((snapshot.cols, snapshot.rows), (12, 4));
+    assert_eq!(snapshot.frame_no, vt.frame_no());
+    assert_eq!(vt.frame_since(vt.frame_no()), None);
 }

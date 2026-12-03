@@ -1,0 +1,35 @@
+start 8x4
+snapshot 0
+wire 000700080400000100000000010000000000000401000000080001000000080001000000080001000000080000
+|        |
+|        |
+|        |
+|        |
+cursor 0,0 visible Block · modes 0x0 kitty 0
+
+## 1: feed \xe4\xb8\xad\xe6\x96\x87ab
+diff 0 -> 1 rows [0]
+wire 01070001060001000000000100000000000001000503e4b8ad01000103e6968701000101610000010162000001000000020000
+|中文ab  |
+|        |
+|        |
+|        |
+cursor 6,0 visible Block · modes 0x0 kitty 0
+
+## 2: feed \r\n\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7e\xcc\x81
+diff 1 -> 2 rows [1]
+wire 01070102050101000000000100000000000001010408f09f918df09f8fbd01000112f09f91a8e2808df09f91a9e2808df09f91a70100010365cc81000001000000030000
+|中文ab  |
+|👍🏽👨‍👩‍👧é   |
+|        |
+|        |
+cursor 5,1 visible Block · modes 0x0 kitty 0
+
+## 3: feed \r\nabcdefg\xe4\xb8\xad
+diff 2 -> 3 rows [2, 3]
+wire 01070203020301000000000100000000000002020801610000010162000001016300000101640000010165000001016600000101670000010000000101030203e4b8ad010001000000060000
+|中文ab  |
+|👍🏽👨‍👩‍👧é   |
+|abcdefg ~
+|中      |
+cursor 2,3 visible Block · modes 0x0 kitty 0

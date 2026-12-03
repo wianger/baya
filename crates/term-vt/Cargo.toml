@@ -7,9 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[dev-dependencies]
-# Becomes a normal dependency in P4; until then only the link test uses it.
+[dependencies]
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
 libghostty-vt = "0.2.2"
+
+[dev-dependencies]
+core-reducer = { path = "../core-reducer" }
+postcard = { workspace = true }
+proptest = { workspace = true }
+testkit = { path = "../testkit" }
 
 [lints]
 workspace = true

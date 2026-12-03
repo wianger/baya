@@ -393,3 +393,41 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 
 遗留：
 - 已列入后续阶段：P7 前台服务与国内私有 relay，P8 非对称 UDP 下的直连超时。GitHub CI 全绿（run 47047316816：rust Linux / rust windows-2022 / deny / android），ipc-local 全部测试在 Windows 上通过。
+
+### 2026-12-03 · P4
+
+hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`、`events.rs`、`terminals.rs`、`addr.rs`），不移植旧 `core.ts`。
+
+偏离与补充：
+- **端口重塑**（`core-ports`）：
+  - `TermAttachment` 只表达观看与输入：`next()` 依次给出 `Resized{cols,rows}`（第一个事件必为它）与 `Output(bytes)`，`None` 表示终端结束；`input` 从不改变尺寸；`resize` 是唯一改尺寸的入口。尺寸从 `TerminalRuntime` 挪到了附着上。
+  - 退出信息为 `TermExit{code, signal, reason}`；`TermState` 为 `Live | Finished(TermExit)`；`wait` 返回 `Exited(TermExit) | Status(String)`。
+  - 补齐 `send`、`keys`、`read(history)`、`label`（空值即删除）、`get`、`remove` 与 `events()`。事件流为 `TermEvent::{Reset(全部), Upsert(整条记录), Removed}`：hc 的增量事实在适配器内合并成整条记录，上层不需要知道 hc 的事件类型。
+  - `VtEngine` 不再有 `take_replies`：终端查询由 hc 应答，引擎只读不写。`diff_since` 改为 `frame_since(sent) -> Option<TermFrame>`：没有新内容为 `None`，能补差则给 `Diff`，否则给 `Snapshot`。
+- **term-herdr**：
+  - 每个 `HerdrRuntime` 一条 `hc connect`（由它负责找到或启动 core）。握手要求 generation 1、framed、特性 `attach`/`events`/`resize_notifications`，缺一即拒绝并提示升级 herdr。
+  - 读循环在把开流调用的回复交给调用方之前先登记通道，流的第一帧不会丢；调用方已超时的开流回复会被立即 CLOSE。
+  - **一个附着 = 两条 hc 流**。观察流（`observe` + `resize_notifications`）喂给引擎：实测非观察者在别的 viewer 抢走尺寸时收不到任何通知，它的输出无法解释；观察者则先收到 RESIZE，再收到新尺寸下的完整重绘。键入流在第一次输入或改尺寸时才打开，按当前尺寸附着（hc 让最后键入的 viewer 决定尺寸），收到观察流的 RESIZE 时同步过去；它的输出由读循环直接回 credit 并丢弃。
+  - credit 在帧交给调用方时才归还，读得慢的调用方让 hc 放慢，落后超过 4 MiB 时由 hc 丢弃积压并重绘。
+  - 普通调用 20 s 无应答即视为连接失效，杀掉后下一次调用重建连接；`send`/`keys`/`wait` 由 hc 主动挂起，给 90 s。`wait` 每轮 60 s，`ended=false`（超时打卡或有人给等待方发消息）就继续等。
+  - 错误映射：`not_found`、`machine_unknown` → `NotFound`；`unavailable`（终端丢失、等待新 shell）→ `Io`；其余（`finished`、`live`、`blocked` 等）→ `Refused`。
+  - **地址**：hc 的终端号是从 1 开始的双射计数，首位 1–9，其后用 30 个不含元音的符号（`t19` 之后是 `t1b`，`t20` 是第 40 个）。`TermId` 即这个计数，编解码照搬 hc 并用 hc 自己的对照表测试。`TermId(0)` 不发往 hc 直接 `NotFound`：`t0` 在 hc 中是合法的终端名。其他机器上的终端（`box/t7`）不属于本机 Cockpit，一律滤掉。
+  - 事件：按 `seq` 丢弃重复；`missed` 带来新快照，转成 `Reset`；`created`/`restarted` 整条替换；`finished`、`status`、`title`、`labels`、`size` 合并后发 `Upsert`；`lost`、`keep`、`turn`、`foreground`、文档事件与 `heartbeat` 不关心。事件行以换行结尾，可能跨帧。
+  - `run` 固定带 `no_parent` 与 `no_notify`：Cockpit 的终端不随某个父进程结束，hc 也不往父 agent 里打字。
+  - `HcCommand::isolated(program, session, root)` 让 core 的状态、socket 与配置都落在 `root` 下（HOME 与 `XDG_*`），这也是 hc 自己的测试做法，在 Windows 上同样生效。测试据此每个用例起一个私有 core，结束时 `server stop`，不会碰到用户自己的 session。
+- **term-vt**（`GhosttyEngine`）：
+  - 每行记 `changed_at` 帧号，另记一个 `cut_at`。resize 与样式表重编号都是“切口”。`frame_since(sent)` 在 `cut_at ≤ sent < frame_no` 时给出自 `sent` 以来所有变过的行，否则给快照。内存恒定，补差没有回溯深度上限（P1 的 `FakeVtEngine` 保留 64 帧历史，现已改成同一模型）。
+  - 样式表：ID 0 为默认样式，新样式按出现顺序编号；超过 4096 个时整表重编号并切口，长期运行的终端样式表不会无限增长。
+  - **diff 的样式**：携带变更行用到的全部样式，而不是文档写的“自 base 以来新增的样式”。后者要求接收方的样式表与发送方完全同步，重编号或丢帧后就会出错。`TermDiff.styles` 的注释已改为这一含义。
+  - **字素簇**：hc 默认开启 mode 2027（字素簇宽度），RIS 后仍保持，只有显式 `?2027l` 才关闭；libghostty 默认关闭，RIS 也会把它复位。引擎在创建时以及每次 RIS 之后开启 2027（RIS 被拆在两次 feed 之间也能识别），宽度与 hc 的权威屏幕一致。
+  - 行布局：宽字符只有紧跟 spacer tail 时才算宽，孤立的半个字符与 spacer 一律变成同样式的窄空格，每行宽度严格等于列数（备用屏幕不重排，缩窄会切掉边缘的宽字符，再放宽时会留下半个）。
+  - 暂不承载：调色板改写、超链接、回滚区（`max_scrollback` 0，历史由 hc 的 `read` 提供）、图片（kitty 存储保持关闭，P7 与手机渲染一起做）。
+- **testkit** 新增 `contract::terminal_runtime` 与 `contract::vt_engine`，内存假实现与真实适配器跑同一份契约；`FakeTerminalRuntime` 重写以符合新端口。
+
+验收：
+- **黄金向量**（`term-vt/tests/golden/*.txt`，`COCKPIT_BLESS=1` 重新生成，人工审阅）：纯文本、SGR、宽字符与字素簇、2027 切换（含跨 feed 的 RIS）、滚动区与擦除、模式与光标、resize 重排、备用屏幕切掉宽字符、hc 真实首帧。每步记录帧类型、postcard 线上字节与渲染后的屏幕，并断言接收方屏幕与引擎快照一致。
+- **积压丢帧**（`term-vt/tests/backlog.rs`，proptest）：随机字节流（文本、CJK、emoji 簇、控制序列、SGR、滚动区、插删行列、模式、RIS、随机字节）在随机位置切开，穿插 resize、断线与重启；发送方随机跳过帧，只按 `frame_since(上次已发送)` 发送，接收方经 `core-reducer` 应用后逐格与引擎屏幕比较。默认 300 例；`PROPTEST_CASES=100000`（release）全部通过，用时 62 s。另有一例 6000 个真彩色单元，触发样式表重编号与切口。
+- **真实 hc**（`term-herdr/tests/hc.rs`，私有 core）：运行时契约；3 MB 输出越过首个 256 KiB credit 窗口；事件合并成整条记录（标题、标签、尺寸）；core 停止后附着与事件流结束、下一次调用重建连接；第 20 个以上的终端编号往返。
+- **端到端**（`testkit/tests/herdr_vt.rs`）：hc 观察流 → `GhosttyEngine`，引擎屏幕必须与 hc `terminal.read` 的结尾逐行一致；覆盖首帧、输入回显、本附着缩小、另一个 viewer 抢走尺寸。另一例让 viewer 在约 7 MB 输出期间完全不读：实际只收到不到 5 MiB（hc 丢弃积压并重绘），最终屏幕仍与 hc 一致。`terminal.read` 不是网格本身：它省略底部空行，再从历史补满一屏，所以比较的是“引擎屏幕为 hc 读数的结尾”。
+- CI 安装固定版本 hc 0.1.23（releases.herdr.dev，sha256 校验），以 `COCKPIT_HC` 提供给测试；Linux 与 Windows 都跑真实 hc。本地 Windows（hc 0.1.23）上 term-herdr 全部测试通过。
+

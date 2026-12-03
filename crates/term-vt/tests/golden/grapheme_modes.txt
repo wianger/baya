@@ -1,0 +1,38 @@
+start 12x4
+snapshot 0
+wire 0007000c04000001000000000100000000000004010000000c00010000000c00010000000c00010000000c0000
+|            |
+|            |
+|            |
+|            |
+cursor 0,0 visible Block · modes 0x0 kitty 0
+
+## 1: feed \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7|\r\n
+diff 0 -> 1 rows [0]
+wire 01070001000101000000000100000000000001000312f09f91a8e2808df09f91a9e2808df09f91a7010001017c000001000000090000
+|👨‍👩‍👧|         |
+|            |
+|            |
+|            |
+cursor 0,1 visible Block · modes 0x0 kitty 0
+
+## 2: feed \x1b
+no frame
+
+## 3: feed c\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7|
+diff 1 -> 2 rows []
+wire 0107010203000100000000000000
+|👨‍👩‍👧|         |
+|            |
+|            |
+|            |
+cursor 3,0 visible Block · modes 0x0 kitty 0
+
+## 4: feed \x1b[?2027l\r\n\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7|
+diff 2 -> 3 rows [1]
+wire 01070203070101000000000100000000000001010507f09f91a8e2808d01000107f09f91a9e2808d01000104f09f91a7010001017c000001000000050000
+|👨‍👩‍👧|         |
+|👨‍👩‍👧|     |
+|            |
+|            |
+cursor 7,1 visible Block · modes 0x0 kitty 0

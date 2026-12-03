@@ -27,19 +27,6 @@ pub fn duplex_pair() -> (MemDuplex, MemDuplex) {
     )
 }
 
-impl MemDuplex {
-    /// Sends without awaiting, for fakes that produce output synchronously.
-    pub(crate) fn send_now(&self, frame: Vec<u8>) -> PortResult<()> {
-        let tx = self.tx.as_ref().ok_or(PortError::Closed)?;
-        tx.unbounded_send(frame).map_err(|_| PortError::Closed)
-    }
-
-    /// Takes a frame that has already arrived, if any.
-    pub(crate) fn try_recv(&mut self) -> Option<Vec<u8>> {
-        self.rx.try_recv().ok()
-    }
-}
-
 impl Duplex for MemDuplex {
     async fn send(&mut self, frame: Vec<u8>) -> PortResult<()> {
         if frame.len() > MAX_FRAME_LEN {

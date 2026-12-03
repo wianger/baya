@@ -1,0 +1,201 @@
+//! term-herdr against a real hc core, each test on a private one.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use common::isolated::Isolated;
+use core_ports::{
+    AttachEvent, PortError, RunSpec, TermAttachment as _, TermEvent, TermEvents as _, TermInfo,
+    TerminalRuntime as _,
+};
+use term_herdr::HerdrRuntime;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// `script` in the platform's shell.
+fn shell(unix: &str, windows: &str) -> Vec<String> {
+    if cfg!(windows) {
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        ["sh", "-c", unix].map(str::to_owned).to_vec()
+    }
+}
+
+fn spec(argv: Vec<String>, core: &Isolated) -> RunSpec {
+    RunSpec {
+        argv,
+        cwd: core.root().to_string_lossy().into_owned(),
+        env: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        cols: 80,
+        rows: 24,
+    }
+}
+
+async fn patiently<T>(what: &str, f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PATIENCE, f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn herdr_meets_the_runtime_contract() {
+    let core = Isolated::start("contract");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let long_running = shell("sleep 600", "Start-Sleep 600");
+    let cwd = core.root().to_string_lossy().into_owned();
+    patiently(
+        "contract",
+        testkit::contract::terminal_runtime(&runtime, &long_running, &cwd),
+    )
+    .await;
+}
+
+/// More output than the first window of credit gets through: every frame
+/// is credited as it is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_flows_past_the_first_window() {
+    const BYTES: usize = 3_000_000;
+    let core = Isolated::start("credit");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell(
+        &format!("read x; head -c {BYTES} /dev/zero | tr '\\0' x; printf 'DONE'; sleep 600"),
+        &format!(
+            "$null = [Console]::ReadLine(); [Console]::Out.Write('x' * {BYTES}); \
+             [Console]::Out.Write('DONE'); Start-Sleep 600"
+        ),
+    );
+    let id = runtime.run(spec(argv, &core)).await.unwrap().id;
+    let mut attached = runtime.attach(id).await.unwrap();
+    attached.input(b"go\r".to_vec()).await.unwrap();
+    let mut seen = 0;
+    let mut tail = Vec::new();
+    patiently("all output", async {
+        loop {
+            match attached.next().await.unwrap() {
+                Some(AttachEvent::Output(bytes)) => {
+                    seen += bytes.len();
+                    tail.extend_from_slice(&bytes);
+                    if tail.windows(4).any(|w| w == b"DONE") {
+                        break;
+                    }
+                    let keep = tail.len().saturating_sub(3);
+                    tail.drain(..keep);
+                }
+                Some(AttachEvent::Resized { .. }) => {}
+                None => panic!("the stream ended early"),
+            }
+        }
+    })
+    .await;
+    assert!(seen > BYTES, "{seen} bytes for {BYTES} printed");
+    runtime.kill(id).await.unwrap();
+}
+
+/// What hc reports piecemeal arrives as whole records.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_carry_whole_records() {
+    let core = Isolated::start("events");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let mut events = runtime.events().await.unwrap();
+    assert!(matches!(
+        events.next().await.unwrap(),
+        Some(TermEvent::Reset(_))
+    ));
+    let argv = shell(
+        "read x; printf '\\033]0;named\\007'; sleep 600",
+        "$null = [Console]::ReadLine(); \
+         [Console]::Out.Write([char]27 + ']0;named' + [char]7); Start-Sleep 600",
+    );
+    let mut run = spec(argv, &core);
+    run.labels.insert("k".to_owned(), "v".to_owned());
+    let id = runtime.run(run).await.unwrap().id;
+    let mut attached = runtime.attach(id).await.unwrap();
+    attached.input(b"go\r".to_vec()).await.unwrap();
+    let wanted = |info: &TermInfo| info.id == id && info.title == "named";
+    let titled = patiently("title", async {
+        loop {
+            if let Some(TermEvent::Upsert(info)) = events.next().await.unwrap()
+                && wanted(&info)
+            {
+                return info;
+            }
+        }
+    })
+    .await;
+    assert_eq!(titled.labels["k"], "v", "the rest of the record is kept");
+
+    attached.resize(100, 30).await.unwrap();
+    patiently("size", async {
+        loop {
+            if let Some(TermEvent::Upsert(info)) = events.next().await.unwrap()
+                && info.id == id
+                && (info.cols, info.rows) == (100, 30)
+            {
+                assert_eq!(info.title, "named");
+                return;
+            }
+        }
+    })
+    .await;
+    runtime.kill(id).await.unwrap();
+}
+
+/// A connection that ends (here: the core stopped) is replaced on the next
+/// call, which starts the core again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_is_replaced() {
+    let core = Isolated::start("reconnect");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell("sleep 600", "Start-Sleep 600");
+    let id = runtime.run(spec(argv, &core)).await.unwrap().id;
+    let mut attached = runtime.attach(id).await.unwrap();
+    let mut events = runtime.events().await.unwrap();
+    runtime.stop_server().await.unwrap();
+    patiently("attachment ends", async {
+        while attached.next().await.unwrap().is_some() {}
+    })
+    .await;
+    patiently("events end", async {
+        while events.next().await.unwrap().is_some() {}
+    })
+    .await;
+    assert_eq!(attached.input(b"x".to_vec()).await, Err(PortError::Closed));
+    // The stopped core finished its program; a new one remembers it.
+    let after = patiently("reconnect", runtime.get(id)).await.unwrap();
+    assert!(matches!(after.state, core_ports::TermState::Finished(_)));
+}
+
+/// hc writes terminal numbers past 19 with letters (`t1b` is 20): every
+/// one is found again under the number it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_past_nineteen_keep_their_numbers() {
+    let core = Isolated::start("many");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let mut ids = Vec::new();
+    for _ in 0..22 {
+        let argv = shell("exit 0", "exit 0");
+        ids.push(runtime.run(spec(argv, &core)).await.unwrap().id);
+    }
+    let numbers: Vec<u32> = ids.iter().map(|id| id.0).collect();
+    assert_eq!(numbers, (1..=22).collect::<Vec<_>>());
+    for id in ids {
+        assert_eq!(runtime.get(id).await.unwrap().id, id);
+    }
+    let listed = runtime.list().await.unwrap();
+    assert_eq!(listed.len(), 22);
+    assert_eq!(
+        runtime.get(core_schema::ids::TermId(0)).await.err(),
+        Some(PortError::NotFound)
+    );
+}
