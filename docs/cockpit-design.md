@@ -1,4 +1,4 @@
-# Baya → Cockpit 彻底重构方案（Windows / Linux 主机 + Android 客户端）· 修订版 4
+# Baya → Cockpit 彻底重构方案（Windows / Linux 主机 + Android 客户端）· 修订版 5
 
 ## 给实现 agent 的交接说明
 
@@ -28,7 +28,10 @@
 - **冻结外层握手帧**（永不随 schema 变化，`contracts/hello.bin` 锁定）：`[magic "CKPT" 4B][schema_hash 32B][ver_len u16 BE][utf8 build_version][chain_len u8 ∈ {1,2}][cert_len u16 BE][cert_1][cert_len u16 BE][cert_2?]`。Admin 设备发 `[AdminCert]`（Root 直签）；Host/Client 发 `[AdminCert, DeviceCert]`。验链见 §4。双方先交换 Hello；`schema_hash` 不等 → 发冻结帧 `[magic "CKPX"][reason u8 = VersionMismatch][对端可读的 build_version]` 后关闭，UI 显示“主机 X 运行 vY，请同步升级”。通过后才进入 postcard 会话。代码中**不存在**任何协议版本分支、`V1/V2` 变体或兼容字段。
 - **SCHEMA_HASH 生成**：所有线类型 `#[derive(postcard_schema::Schema)]`，得到 `const SCHEMA: &'static NamedType`；在 `core-schema` 内实现一个流式 const fn SHA-256 状态机（`const fn update(state, bytes) -> state`），遍历 schema 树时边走边 update 规范编码（类型名、字段名、类型标签、顺序），不拼定长缓冲 → `pub const SCHEMA_HASH: [u8; 32]`。遍历带深度计数，编译期断言 `depth <= 32`；递归（自引用）线类型被禁止，出现即编译失败。无 build.rs、无重复定义；`contracts/schema_hash.txt` 黄金测试锁定，任何字段名/类型/顺序变化都会让测试失败并要求显式更新。
 - **独立冻结的格式**（不进入 SCHEMA_HASH，各带自己的 magic + 固定布局，改动只能新建格式）：`DeviceCert`、`Crl`、Root 离线备份文件。改一个 UI 字段不会废掉冷备份与证书。
-- 本地库 `PRAGMA user_version = SCHEMA_DB_VERSION`：手机 `mirror.db` 不匹配即删库重拉；主机不匹配拒绝启动并提示 `cockpit reset-store`。不写迁移。`trust.db` / `push_dedup.db` 用各自独立版本号。
+- 本地库 `PRAGMA user_version = SCHEMA_DB_VERSION`，不写迁移：
+  - 纯派生缓存不匹配即删库重建：手机 `mirror.db` 删库重拉，主机 `index.db` 删库后经 reconcile 重建。
+  - 权威数据不匹配则拒绝启动并提示 `cockpit reset-store`：主机 `sessions/<id>.db` 与 `host_trust.db`。
+  - `trust.db` / `push_dedup.db` / `host_trust.db` 用各自独立版本号。
 - ACP 边界（2026-12-03 用户决定，取代原“只实现 v1”）：外部协议，全部封装在 acp-worker。使用 `agent-client-protocol = "=5.6.1"`（精确锁定，开启 `unstable_protocol_v2`；v2 仍是 Draft，SDK 声明该特性会在 minor 版本中变化，所以只能有意识地手动升级）。连接时经 `Client::protocol_connector()` **优先协商 v2**，对端只支持 v1 时由 SDK 回退到 v1，再由 acp-worker 的 **v1→v2 无损升维适配层**补齐差异。内部模型 `CanonicalEvent` 完全按 v2 思维定义（§6）。这是全系统唯一允许的“版本分支”，且只存在于 acp-worker 的两个适配器里：Cockpit 自己的线协议、存储、归约和 UI 都看不到 ACP 版本。等所有目标 Agent 都支持 v2 之后，直接删除 v1 适配器。
 
 ### P2 分层与依赖门禁（P0 起 CI 强制）
@@ -87,7 +90,9 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 ## 3. 存储（store-sqlite）
 - **主机**：
   - `sessions/<id>.db` —— 仅该 acp-worker 写：`events(created_seq, updated_seq, id, kind, body)`（`id` 唯一，`updated_seq` 索引）、`approvals`、`meta(fence_epoch, next_seq, turn)`。
-  - `index.db` —— 仅 cockpitd 写，**可重建的派生索引**：sessions 元数据、全局 FTS5（cockpitd 在收到 `TurnEnded` 时从分库读终态文本写入，删旧词条再插入）、blob 索引、push 注册、证书/CRL 缓存。cockpitd 启动或连上存活 worker 时按各分库 `max(updated_seq)` 做 reconcile，漂移即重建该会话条目。
+  - 分库的 `info` 表记录会话来源 `SessionOrigin{session, agent, workspace, parent_session_id: Option<SessionId>, created_at}`，由 worker 建库时写入、此后不变。`workspace = {mode: Worktree | Snapshot | Direct, path, repo?, branch?, base?}`，`base` 是建工作区时的基准提交，`session_read(diff)` 以它为准。协作树血缘只存在这里，`index.db` 重建后由 reconcile 恢复。
+  - `index.db` —— 仅 cockpitd 写，**100% 可删库重建的派生缓存**：sessions 元数据与血缘、全局 FTS5（cockpitd 在收到 `TurnEnded` 时从分库读终态文本写入，删旧词条再插入）、blob 索引、`coord_claims(resource PRIMARY KEY, session_id)`（存活 worker 所报持有关系的缓存，见 §6 Coordination）。证书、CRL 与推送注册**不在这里**。cockpitd 启动或连上存活 worker 时按各分库 `max(updated_seq)` 做 reconcile，漂移即重建该会话条目。
+  - `host_trust.db` —— 仅 cockpitd 写，**权威数据，不可重建**（与 Android `trust.db` 对称）：本机 `HostCert`、签发它的 `AdminCert`、已知 AdminCert、最新 CRL、全部客户端推送注册（`device_id`、FCM token、推送公钥、绑定签名）。
   - 跨进程读：一律 `SQLITE_OPEN_READWRITE` + `PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;`，不使用 `mode=ro`。
   - 防膨胀：`LiveDelta` 只实时转发；worker 按 250 ms / 4 KiB 微批对同一 `id` 执行 `UPDATE … SET body=?, updated_seq=?`（`created_seq` 不动），`TurnEnded` 时最终合并。每消息一行，FTS 不跟随微批写。
   - Blob：>4 KiB 载荷 zstd(3) 写 `blobs/ab/cdef…`（tmp + fsync + rename）。GC 由 cockpitd 两阶段 mark-and-sweep：mark 遍历所有分库引用，sweep 仅删除未被标记且 mtime 超过 15 分钟的文件。拉取端流式解压，限额 = `BlobRef.size`，结束校验 BLAKE3，超限或不符即中止（防解压炸弹）。
@@ -106,6 +111,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
   | Blob | 按需短流 | 0 | blob 懒拉、附件上传 |
   | Ch3 | datagram / 短流 | — | 远程桌面（§8） |
 - Relay：私有 `iroh-relay`（部署文档 + systemd unit）+ n0 公共 relay 兜底；`PathInfo` 上报 UI。
+- **直连超时回落 Relay**（P3 真机发现，影响 Ch0–Ch3 全部连接，自 P8 前置到 P6）：UDP 只通一个方向时，打洞握手可能一直挂着。拨号逻辑给直连设上限，超时后由 Relay 路径完成握手，绝不无限等待；之后若直连打通，iroh 照常迁移。
 - **Trust Ring**：
   - Root seed：首次初始化时在手机上软件生成，立即 Argon2id(m=256 MiB, t=3, p=1) + XChaCha20-Poly1305 导出离线备份（文件 + 分片二维码），用 Root 签发本机 `AdminCert` 后内存 `zeroize`，**不在任何设备常驻**。之后签发新 Admin 或吊销 Admin 需导入离线备份（流程结束即清零）。
   - `AdminCert`：签名私钥在 Android Keystore 硬件内生成，经 `HardwareSigner` 回调给 Rust 请求签名，私钥永不进 JVM 或 Rust 内存。算法在 **P0 第一天**用目标真机 10 行测试确定：KeyMint 支持 `KEY_ALGORITHM_ED25519`（API 33+）则用 Ed25519，否则（部分 OEM/SoC 的 KeyMint HAL 只实现 P-256）定为 ECDSA P-256——只用于签证书/CRL，不影响 iroh 的 Ed25519 节点身份。**已定（2026-12-03，Pixel 10a 实测）：Ed25519，TEE 级（KeyMint 500）**。证书格式只支持 Ed25519；没有硬件 Ed25519 的设备不能做 Admin。StrongBox 只在算法为 P-256 时启用，因此不启用。Admin 可签发 Host/Client `DeviceCert`，可吊销自己签发的设备；只有 Root 能吊销 Admin。
@@ -113,7 +119,8 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
   - 证书标识：`CertId` = 128-bit 随机数（不用递增 serial），多 Admin 并存零碰撞。
   - **验链**（Hello 收到后严格按序）：`AdminCert` 由已知 Root 公钥签名且其 `CertId` 未吊销 → `DeviceCert`（若有）由该 AdminCert 签名且未吊销、`role` 与连接用途一致 → `conn.remote_id() == 叶证书.device_key`；任一步失败即关闭。链长只能是 1（Admin 自身）或 2。
   - `Crl{version, entries: [(cert_id, issuer_cert_id)], sigs}`：主机校验每条吊销由 Root 或该证书签发者签名；在 Ch0 gossip 取最高版本。
-  - 吊销即时生效：主机收到新 CRL → 写 index.db → 立即以 `Revoked` 关闭该设备全部连接 → 删除其推送注册 → 拒绝后续握手；同步转发给 Push Relay。
+  - 吊销即时生效：主机收到新 CRL → 写 `host_trust.db` → 立即以 `Revoked` 关闭该设备全部连接 → 删除其推送注册 → 拒绝后续握手；同步转发给 Push Relay。
+  - **有意识的安全边界**：AdminCert 被吊销时，它签发的全部 DeviceCert 级联失效，不设例外。丢失 Admin 手机后，不能留下它可能已经签出的后门证书；代价是这些设备需要由其他 Admin 重新签发。
   - 入网：`cockpit enroll` 显示 QR（EndpointAddr + 一次性 token，10 分钟）；Admin 手机扫码 → 连接 → 签发主机证书 → 下发 CRL。全局一次配对。
 - **本地 IPC**（ipc-local）：Linux Unix socket，目录 `0700`，`SO_PEERCRED` 校验 UID；Windows Named Pipe 显式 SDDL `D:P(A;;GA;;;OW)`，`PIPE_REJECT_REMOTE_CLIENTS`，并校验客户端 SID。
 
@@ -144,20 +151,41 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
     - 阻塞的 `session/prompt` 由适配层放进后台任务，对上表现为非阻塞 Prompt；它的返回值转成 `TurnEnded`。
     - v1 没有原生 steering，由适配层的 **Steering 状态机**模拟（见下条）。v1 没有 subagent 概念，因此不产生 `SubagentUpdate`。
     - “无损”的判定：v1 schema 中带 `#[non_exhaustive]` 的枚举，通配分支一律产生 `AdapterGap{raw}` 事件（记入诊断、UI 可见），**不静默丢弃**。v1 录制流量金样本经适配后不得出现任何 `AdapterGap`，且与等价 v2 流折叠出的物化状态逐字段相等。
-  - 只声明真正实现的客户端能力：`fs.readTextFile/writeTextFile`（路径 `realpath` 后必须位于会话 worktree 根内，拒绝符号链接逃逸）、`terminal`（由 TerminalRuntime 提供）；未实现的一律不声明。
+  - 只声明真正实现的客户端能力：`fs.readTextFile/writeTextFile`（路径 `realpath` 后必须位于会话 worktree 根内，拒绝符号链接逃逸）、`terminal`（v1 能力；v2 Agent 自带终端）；未实现的一律不声明。
+  - `terminal` 由 acp-worker（L3）**直接**依赖 term-herdr（L2）提供，绝不经 cockpitd 代理：cockpitd 崩溃重启时，存活 Agent 与它正在跑的终端工具都不受影响。
   - **Steering 状态机（仅 v1 适配层；v2 Agent 原生处理 steering，不经过它）**：`Idle → Running(turn) → Cancelling{pending} → Draining(超时 5 s) → Idle → Running(turn+1)`；任何时刻最多一个在途 `session/prompt`；Running 中的新 prompt 进 pending 队列（可配“排队”或“取消并合并”），Cancelling 未得到 `session/prompt` 返回前绝不发下一条；Draining 超时则杀适配器并以 `session/load` 恢复。
   - `fence_epoch` 持久化于 `meta`，worker 启动及每次 turn 切换 +1；决议必须匹配当前 epoch，否则 `Stale`。
   - Worktree：`git -c core.hooksPath=<cockpit 空目录> worktree add --no-checkout`，再以同样 hooksPath 并对 `.gitattributes` 中每个 filter driver 覆盖 `filter.<name>.process=` / `smudge=cat`、设 `GIT_LFS_SKIP_SMUDGE=1` 执行 checkout；检测到 `.jj` 用 `jj workspace add`。
-- **Coordination MCP**：acp-worker 向 Agent 暴露 stdio MCP 入口（claim/release/wait/notify），请求经 IPC 转发给 cockpitd；全局锁表与等待图在 cockpitd，成环的 wait 立即拒绝。cockpitd 不可用时返回可重试错误。
+- **Coordination MCP**：acp-worker 向 Agent 暴露 stdio MCP 入口，请求经 `WorkerIpc` 转发给 cockpitd；cockpitd 不可用时返回可重试错误。Agent ↔ Agent 协作只走这一条路（MCP → WorkerIpc → cockpitd），不退回 PTY / OSC；term-herdr 只管交互式 Shell 与进程。
+  - **资源**：`claim`（不阻塞）、`release`、`wait{resource | topic}`、`notify`。
+  - **会话协作**（同一协作树内，见下）：
+    - `session_spawn(agent, prompt, workspace_mode = Worktree, mode?)`：cockpitd 拉起新的无头 acp-worker，投递首条 prompt，立即返回 `{session_id, turn_id}`。`agent` 是 `<root>/agents.toml` 中登记的名字；`mode` 是该 Agent 的模式配置值，建会话后、首条 prompt 前设置。
+      - `Worktree`：既有的安全 git worktree / jj workspace 流程（禁 hooks 与 filter），基于父会话工作区的 HEAD。
+      - `Snapshot`：一次性 worktree，内容是父工作区的当前状态（HEAD 加全部未提交改动与未忽略的新文件）。做法是在父仓库上用临时索引（`GIT_INDEX_FILE`，同样禁 hooks 与 clean filter）`add -A` → `write-tree` → `commit-tree`，再以该提交建 worktree，父工作区与父索引都不受影响。子会话写什么都到不了父工作区，对任何 Agent、两个平台都成立。原 `ReadOnlyParent`（共享父目录、拒绝 `fs.writeTextFile`）挡不住 v2 Agent 自己的写工具和任何 Agent 的 shell，已由用户决定取消。
+      - 防进程炸弹配额：根会话之下最多 3 层；每棵协作树同时存活的会话（不含根）最多 8 个。超限即拒绝，不排队。
+    - `session_send(session_id, prompt, steering = false)`：`steering = true` 且目标有运行中的 turn 时发 `Steer`（v2 原生，v1 经 steering 状态机），否则发 `Prompt`。返回 worker 的回复（`PromptAccepted` / `PromptQueued` / `SteerAccepted` / `SteerQueued`）。
+    - `session_wait(session_id, until = Turn(t) | Idle, wake_on_blocked = false)`：`Turn(t)` 等第 t 个 turn 结束（缺省为调用方最近一次投递所得的 turn），`Idle` 等目标没有运行中的 turn 且队列为空。返回 `Ended{turn, stop}`。`wake_on_blocked = true` 时，目标发起人工审批即返回 `Blocked{request_id, title}`；否则静默等人类批复后继续等。
+    - `session_read(session_id, view)`：cockpitd 以 `query_only` 只读目标分库。`final_reply`：最后一个已结束 turn 的 Agent 终态文本，原样无损；`diff`：目标工作区相对 `workspace.base` 的结构化改动（含未提交与未跟踪文件；用临时索引计算，不碰目标的索引）；`events{last: N}`：最近 N 个实体的归一化摘要。
+    - `session_list()`：调用方所在协作树的全部会话及状态（存活 / 无响应 / 已死、运行中的 turn、待审批数）。`session_cancel(session_id)`：取消目标运行中的 turn 并清空其队列，会话保留。
+    - 协作树：根会话及其全部后代。所有 `session_*` 只能作用于调用方自己的树，Agent 碰不到用户的其他会话。
+  - **统一等待图**：边有两种，`wait{resource}` 等待资源持有者，`session_wait` 等待目标会话。任何一次 `wait` 或 `session_wait` 若会闭合环路，立即返回 `Deadlock{cycle}`，不入图。`claim` 不阻塞，但如果持有者经等待链已在等调用方（例如 A 持有 R1 并 `session_wait` B，B 再 `claim(R1)`），返回 `Deadlock{cycle}` 而不是 `Busy`：调用方再怎么重试也拿不到。
+  - **持有关系持久化与重启屏障**（用户 2026-12-03 决定）：
+    - 仲裁者在回复 `Held` 之前把持有关系写入 `index.db` 的 `coord_claims`；`release` 或该 worker 的锁被发现 `Dead` 时删除；worker 每次重连并报 `FromWorker::Holding` 时，以它报的为准整体替换它的行。
+    - cockpitd 启动后等待首次扫描中全部存活 worker 报 `Holding` 的屏障有 **5 s 硬超时**。超时后：放弃未响应的 IPC 尝试，把该 worker 标为 `Unresponsive`，屏障放行，健康 worker 的协调立即恢复。`Unresponsive` worker 在 `coord_claims` 中的持有**冻结为仍被持有**，绝不静默重复授予；它和它持有的资源出现在 UI / CLI 诊断中，由用户决定是否结束它。cockpitd 不结束它（cockpitd 不持有 worker 的生命周期）。
+    - 自愈：对 `Unresponsive` worker 按慢速退避持续探测。锁释放（`Dead`）→ 清理并释放冻结的持有，唤醒等待者；它恢复响应 → 完成 `Holding` 握手、对账 `coord_claims`，回到健康，turn 不丢。
+    - 只有 `index.db` 恰在某 worker 无响应时被外部删掉，它的持有才变成未知：此时视为不持有，并给出诊断警告。
 - **推送**：
   - 主机 `push-client`（`PushSink`）把 `SealedPush` 经 iroh（ALPN `cockpit-push`，同样走 Hello + 证书校验）交给 **push-relay**。
   - `push-relay`：部署在与 iroh-relay 同一台小 VPS，唯一持有 FCM 服务账号；只缓存最新 CRL，其余无状态；校验调用方 HostCert 未吊销后调用 FCM HTTP v1。APNs / UnifiedPush 作为 relay 内 `PushSink` 的后续实现位，不写空壳。
-  - 载荷：data-only，`data = {kid, ct}`，`ct` 为 HPKE（X25519-HKDF-SHA256 / ChaCha20Poly1305）密文，明文 `{host_id, session_id, request_id, fence_epoch, title, summary, options, expires_at}`。客户端注册 FCM token 时附推送公钥并以设备密钥签名绑定。
+  - 载荷：data-only，`data = {kid, ct}`，`ct` 为 HPKE（X25519-HKDF-SHA256 / ChaCha20Poly1305）密文，明文 `{host_id, session_id, request_id, fence_epoch, title, summary, options, expires_at, ttl_secs}`。客户端注册 FCM token 时附推送公钥并以设备密钥签名绑定。
+  - **时钟漂移**：`ttl_secs` 是发送时刻的剩余秒数。手机以“收到时刻（单调时钟）+ `ttl_secs`”作为本地截止，不拿自己的墙钟比 `expires_at`（只用于显示），所以轻微跨机时钟漂移不会把合法审批判成过期。权威始终是主机：过期或 fence 不符的决议由 worker 判 `Stale`。
+  - **独立指纹**：ALPN `cockpit-push` 的 Hello 携带 `PUSH_SCHEMA_HASH`，仿 `SCHEMA_HASH` / `WORKER_SCHEMA_HASH` 由 `core-schema` 派生，只覆盖 `SealedPush`、`PushOutcome` 与 CRL 同步帧。改业务或终端字段不会打破与已部署 push-relay 的握手；推送线类型自身一变照样 Fail-Fast，没有兼容分支。
+  - `PushOutcome` 含 `TokenInvalidated`（FCM HTTP v1 返回 `UNREGISTERED`）。push-relay 原样回传，cockpitd 立即从 `host_trust.db` 删除该注册。
   - 优先级：`ApprovalRequested` → `HIGH`（每次必展示通知），TTL 10 分钟；`Cancel{host_id, request_id}` → **`NORMAL`**，TTL = 审批剩余时间（避免高优无通知消息导致限流）；App 回到前台同步时本地也会撤销过期通知。
   - 任一设备决议 → worker 发 `ApprovalResolved` → cockpitd 向其余设备发 Cancel。
 
 ## 7. cockpitd（主机守护）
-- 职责：Hello/证书/CRL、Ch0–Ch3 路由、发现并重连存活 worker、index.db reconcile、全局 FTS、blob GC、Coordination 仲裁、终端 VT、推送转发、屏幕生命周期、服务化（systemd user unit / Windows 计划任务）、自更新（GitHub release + SHA256SUMS + Ed25519 签名，移植 `host/src/update.ts`）。
+- 职责：Hello/证书/CRL（`host_trust.db`）、Ch0–Ch3 路由、拉起 worker（Agent 登记表 `<root>/agents.toml`，严格解析，未知键即报错）、发现并重连存活 worker、index.db reconcile、全局 FTS、blob GC、Coordination 仲裁（§6）、终端 VT、推送转发、屏幕生命周期、服务化（systemd user unit / Windows 计划任务）、自更新（GitHub release + SHA256SUMS + Ed25519 签名，移植 `host/src/update.ts`）。
 - **保留功能**：多主机 Inbox、会话新建/导入/删除、对话与审批、steering、并行运行（多 worktree 对比 + 合并/丢弃）、会话 diff 与 worktree 提交/合并、@文件提及与文本/代码/图片查看、附件上传、GPU 终端、远程桌面、设备与吊销管理、连接状态。
 - **不迁入**：Office→PDF、ADB 桥、音视频/归档/SVG/CSV/Notebook 查看器、剪贴板同步、Web 预览端口代理、额度探测、标题生成、完整 git 页面（branch/stash/log/PR）、分享入口与桌面快捷方式。
 
@@ -170,6 +198,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
      - **控制流（高优先级，永不丢）**：ENet 控制/输入包与音频 RTP，长度前缀封装；
      - **视频流（低优先级）**：长度前缀封装的原始 RTP 视频包（12B RTP 头 + `NV_VIDEO_PACKET` 头原样保留）。主机侧桥按 `NV_VIDEO_PACKET.frameIndex` 聚合整帧，发送积压时只在整帧边界丢弃过期的非关键帧；丢帧后客户端 moonlight 按正常丢包路径请求 IDR，Sunshine 响应——moonlight-common-c 内部逻辑零改动。
      - 两条流互不阻塞：视频积压绝不延迟键鼠输入。
+- **内层加密**：路径 2 与 3 中 Sunshine 只绑定本机 `127.0.0.1`，外层已有 iroh QUIC 端到端加密，主机桥显式关闭 Sunshine 的视频内层加密。这消除了 60 fps 下的双重加解密开销，也让主机桥能可靠解析 `NV_VIDEO_PACKET.frameIndex`，做整帧边界丢弃。只有路径 1（LAN 旁路）强制开启全链路加密。
 - 手机侧 Moonlight 桥（`:moonlight-bridge` + mobile-ffi）：路径 2/3 在 127.0.0.1 开本地端口供 moonlight-common-c 连接；路径 1 不启用。
 
 ## 9. mobile-ffi + Android
@@ -202,7 +231,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 | P3 | net-iroh + Trust Ring（证书链验证）+ ipc-local + **真机 spike**（Android bind/打洞/relay/Wi-Fi↔5G 迁移、UniFFI callback、HardwareSigner 用 P0 选定算法签发） | 切网不断流；冒用证书、链长非法、Admin 已吊销均被拒；吊销 1 s 内踢线；版本失配显示升级提示 |
 | P4 | term-herdr、term-vt | 快照/diff 黄金向量；积压丢帧后画面与权威屏幕逐格一致 |
 | P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、沙箱、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
-| P6 | cockpitd + push-client + push-relay，内存全链路 e2e | 双客户端同时审批仅一生效，另一收到 NORMAL Cancel |
+| P6 | cockpitd（host_trust.db、index.db reconcile、拉起 worker、扩展 Coordination 与统一等待图、持久化持有与重启屏障）+ push-client + push-relay（`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）+ acp-worker v1 `terminal`（直连 term-herdr）+ net-iroh 直连超时回落 Relay（自 P8 前置），内存全链路 e2e | 双客户端同时审批同一 `(request_id, fence_epoch)` 仅首个生效，另一端收到 NORMAL Cancel；收到 `TokenInvalidated` 时 `host_trust.db` 中的注册被删除；`index.db` 版本不符删库重建后 `host_trust.db` 完好，reconcile 完整恢复会话索引、FTS 与 `parent_session_id` 血缘；A 经 `session_spawn` 在独立 worktree 拉起 B → `session_send` 追发/steering → `session_wait` 等 B 完成 → `session_read` 无损读到结果与 diff；“A 持有 R1 并等 B、B `claim(R1)`”毫秒级返回 `Deadlock{cycle}`；1 个健康 + 1 个 IPC 僵死 worker 时 5 s 屏障超时后僵死者为 `Unresponsive` 且其持有冻结、健康者协调立即恢复；非对称 UDP 丢包下握手在直连超时后回落 Relay、不挂起 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
 | P8 | Ch3 三路径 | LAN 旁路 60 fps；iroh 直连无黑屏；relay 下人为限速制造视频积压时键鼠输入延迟不升高 |
 | P9 | desktop-tui | cockpitd 重启期间持续刷新 |
@@ -500,3 +529,24 @@ ACP 依据：`agent-client-protocol` 5.6.1（schema 1.22.0），特性 `unstable
   | dsh acp（deepseek-harness-acp） | 0.0.1 | v1 | 本机缺 DeepSeek 凭据，Agent 自己报错（`dsh headless` 同样失败）；worker 以 `TurnEnded(Error(原因))` 如实呈现 | 待配置凭据后补测 | 同左 |
 
   三个能跑的 Agent 均零 `AdapterGap`。
+
+P5 修正（Windows CI 暴露）：worktree 测试的仓库显式设 `core.autocrlf=false`。Windows runner 全局开启了它，checkout 会转换行尾；行尾属于用户的选择，该测试只验 hooks 与 filter。
+
+验收结论：GitHub CI 全绿（run 47087720353：rust Linux / rust windows-2022 / deny / android）。`cargo xtask e2e` 在两个平台都跑了真实进程：Linux 以 SIGKILL、Windows 以 `TerminateProcess` 结束 cockpitd 与一个 worker，重启后重连存活 worker、清理已死 worker。真实 Agent 中 claude、codex、pi 通过；dsh 待 DeepSeek 凭据后补测（不阻塞后续阶段）。
+
+### 2026-12-03 · 修订版 5（用户）
+
+用户在 P6 开始前给出的设计修订，已写入正文：§P1（派生库删库重建、`host_trust.db`）、§3（`SessionOrigin` 血缘与工作区、`index.db` 只放派生缓存、`host_trust.db`）、§4（直连超时回落 Relay、Admin 吊销级联是有意识的边界）、§6（v1 `terminal` 直连 term-herdr、会话协作原语、统一等待图、持有持久化与重启屏障、`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）、§7（拉起 worker、Agent 登记表）、§8（路径 2/3 关闭 Sunshine 内层加密）、阶段表 P6。
+
+用户当场裁决的两点：
+- `ReadOnlyParent` 改为 `Snapshot`：共享父目录、拒绝 `fs.writeTextFile` 挡不住 v2 Agent 自己的写工具和任何 Agent 的 shell（P5 实测）。
+- 重启屏障超时：不杀 worker，不静默重复授予，也不永久排除。持有持久化在 `coord_claims`，无响应者的持有冻结并出现在诊断中，慢速探测自愈。`coord_claims` 是存活 worker 所报持有的缓存，因此 `index.db` 仍是可删库重建的派生库。
+
+修订未写明、按“更严格、更简单”补定的：
+- 不阻塞的 `claim` 在持有者经等待链已在等调用方时返回 `Deadlock{cycle}` 而非 `Busy`，否则“A 持 R1 等 B，B claim R1”的混合环无从检测。
+- `session_*` 只能作用于调用方自己的协作树。
+- 配额：根之下最多 3 层；每棵树同时存活的会话（不含根）最多 8 个；超限拒绝而不排队。
+- `session_wait` 的 `until` = `Turn(t) | Idle`；`session_cancel` 取消运行中的 turn 并清空队列，不结束会话；`session_send` 缺省不 steer。
+- Agent 登记表 `<root>/agents.toml`，严格解析。
+- `ttl_secs` 的用法：手机以单调时钟的“收到时刻 + ttl_secs”为本地截止，主机仍是过期的权威。
+- `session_read(diff)` 以建工作区时记下的 `workspace.base` 为基准，用临时索引计算，不碰目标的索引。
