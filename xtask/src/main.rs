@@ -11,6 +11,7 @@ usage: cargo xtask <command>
 
 commands:
   check-layers             enforce the crate layering rules (design §P2)
+  e2e                      build the host binaries and run the tests that start them
   gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
 
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
+        ["e2e"] => e2e(),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
         ["android-build", "--release"] => android::build(true),
@@ -38,6 +40,56 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Builds the host's binaries, then runs the tests that start them as real
+/// processes (they are ignored by a plain `cargo test`).
+fn e2e() -> Result<(), String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let root = workspace_root();
+    let run = |args: &[&str], bins: Option<&Path>| {
+        let mut command = Command::new(&cargo);
+        command.current_dir(&root).args(args);
+        if let Some(bins) = bins {
+            command.env("COCKPIT_BIN_DIR", bins);
+        }
+        let status = command
+            .status()
+            .map_err(|e| format!("cannot run cargo: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("cargo {} failed", args.join(" ")))
+        }
+    };
+    run(
+        &[
+            "build",
+            "--locked",
+            "--bins",
+            "-p",
+            "acp-worker",
+            "-p",
+            "cockpitd",
+            "-p",
+            "testkit",
+        ],
+        None,
+    )?;
+    let bins = root.join("target").join("debug");
+    run(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "testkit",
+            "--test",
+            "workers",
+            "--",
+            "--ignored",
+        ],
+        Some(&bins),
+    )
 }
 
 fn check_layers() -> Result<(), String> {

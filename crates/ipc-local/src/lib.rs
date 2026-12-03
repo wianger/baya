@@ -19,8 +19,10 @@ use core_ports::{
     WorkerListener,
 };
 use core_schema::codec::{self, MAX_FRAME_LEN};
+use core_schema::worker::WorkerHello;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+pub mod presence;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -213,4 +215,27 @@ impl WorkerListener for LocalListener {
     async fn accept(&mut self) -> PortResult<LocalStream> {
         self.0.accept().await
     }
+}
+
+/// Exchanges [`WorkerHello`]s: both sides send theirs first, then read the
+/// other's. Each side checks the schema hash itself, so a mismatch is
+/// reported on both ends with the other's build.
+///
+/// # Errors
+/// [`PortError::Refused`] when the peer speaks another worker protocol;
+/// [`PortError::Corrupt`] when its hello does not decode.
+pub async fn hello<D: Duplex>(stream: &mut D, mine: &WorkerHello) -> PortResult<WorkerHello> {
+    stream.send(codec::encode(mine)).await?;
+    let frame = stream.recv().await?.ok_or(PortError::Closed)?;
+    let theirs: WorkerHello =
+        codec::decode(&frame).map_err(|e| PortError::Corrupt(format!("worker hello: {e}")))?;
+    if theirs.schema_hash != mine.schema_hash {
+        let _ = stream.finish().await;
+        return Err(PortError::Refused(format!(
+            "the other side runs build {}, which speaks another worker protocol; \
+             update both to the same build",
+            theirs.build_version
+        )));
+    }
+    Ok(theirs)
 }

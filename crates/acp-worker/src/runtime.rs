@@ -6,7 +6,7 @@
 //! Generic over the ports, so tests run it on in-memory stores and an agent
 //! in the same process.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use core_ports::{BlobStore, Clock, EventStore, PortError, PortResult, Rng};
@@ -69,6 +69,7 @@ struct Client {
 struct Asked {
     conn: ConnId,
     id: u32,
+    request: CoordRequest,
 }
 
 struct Runtime<S, B, C> {
@@ -79,6 +80,8 @@ struct Runtime<S, B, C> {
     arbiter: Option<ConnId>,
     asked: BTreeMap<u32, Asked>,
     next_ask: u32,
+    /// Resources the session holds, as the arbiter granted them.
+    holding: BTreeSet<String>,
     to_agent: Option<mpsc::UnboundedSender<ToAgent>>,
 }
 
@@ -126,6 +129,7 @@ where
         arbiter: None,
         asked: BTreeMap::new(),
         next_ask: 0,
+        holding: BTreeSet::new(),
         to_agent: Some(to_agent),
     };
     rt.settle().await?;
@@ -387,11 +391,14 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     if let Some(client) = self.clients.get_mut(&conn) {
                         client.subscribed = true;
                     }
+                    let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
+                    self.reply(conn, id, Ok(WorkerReply::CaughtUp { seq }));
                     if arbiter {
                         self.arbiter = Some(conn);
+                        let resources = self.holding.iter().cloned().collect();
+                        self.send(conn, FromWorker::Holding { resources });
                     }
-                    let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
-                    Ok(WorkerReply::CaughtUp { seq })
+                    return Ok(false);
                 }
             }
             WorkerRequest::Prompt {
@@ -419,6 +426,18 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             WorkerRequest::Coordinated { id: asked, outcome } => {
                 if self.arbiter == Some(conn) {
                     if let Some(asked) = self.asked.remove(&asked) {
+                        match (&asked.request, &outcome) {
+                            (
+                                CoordRequest::Claim { resource } | CoordRequest::Wait { resource },
+                                CoordOutcome::Held,
+                            ) => {
+                                self.holding.insert(resource.clone());
+                            }
+                            (CoordRequest::Release { resource }, CoordOutcome::Released) => {
+                                self.holding.remove(resource);
+                            }
+                            _ => {}
+                        }
                         self.reply(asked.conn, asked.id, Ok(WorkerReply::Coordination(outcome)));
                     }
                     Ok(WorkerReply::Done)
@@ -489,8 +508,14 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         };
         self.next_ask = self.next_ask.wrapping_add(1);
         let asked = self.next_ask;
-        self.asked.insert(asked, Asked { conn, id });
-        self.send(arbiter, FromWorker::Coordinate { id: asked, request });
+        self.send(
+            arbiter,
+            FromWorker::Coordinate {
+                id: asked,
+                request: request.clone(),
+            },
+        );
+        self.asked.insert(asked, Asked { conn, id, request });
     }
 }
 

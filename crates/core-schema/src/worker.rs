@@ -15,13 +15,28 @@ use postcard_schema::schema::NamedType;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Block, Decision};
-use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId};
+use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
 
-pub const WORKER_ROOTS: &[&NamedType] =
-    &[WorkerHello::SCHEMA, ToWorker::SCHEMA, FromWorker::SCHEMA];
+pub const WORKER_ROOTS: &[&NamedType] = &[
+    WorkerHello::SCHEMA,
+    ToWorker::SCHEMA,
+    FromWorker::SCHEMA,
+    WorkerRecord::SCHEMA,
+];
 
 pub const WORKER_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(WORKER_ROOTS);
+
+/// How a live worker is reached, as its presence file says (design §6).
+/// Readers find workers by their locks, never by this file alone: a worker
+/// that died may have left it behind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct WorkerRecord {
+    /// Its socket path or pipe name.
+    pub endpoint: String,
+    pub pid: u32,
+    pub started_at: UnixMillis,
+}
 
 /// The first frame each way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -34,7 +49,8 @@ pub struct WorkerHello {
 }
 
 /// A client's request, answered by a [`FromWorker::Reply`] with the same
-/// `id`. Requests on one connection are answered in order.
+/// `id`. Answers can come out of order: a coordination wait is answered
+/// when it is granted, an agent's configuration when the agent replies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct ToWorker {
     pub id: u32,
@@ -49,7 +65,8 @@ pub enum WorkerRequest {
     Subscribe {
         after: Seq,
         /// The subscriber arbitrates coordination (cockpitd): it is sent
-        /// [`FromWorker::Coordinate`]. At most one per worker.
+        /// [`FromWorker::Holding`] and [`FromWorker::Coordinate`]. At most
+        /// one per worker.
         arbiter: bool,
     },
     /// Starts a turn, or queues the prompt for the next one.
@@ -103,9 +120,13 @@ pub enum FromWorker {
     /// The session's events and live text, as Ch1-Live carries them.
     Live(LiveBody),
     /// The agent asks for coordination; answered with
-    /// [`WorkerRequest::Coordinated`]. Sent to the first subscriber that
-    /// declared itself the arbiter.
+    /// [`WorkerRequest::Coordinated`]. Sent to the subscriber that declared
+    /// itself the arbiter.
     Coordinate { id: u32, request: CoordRequest },
+    /// Sent to a new arbiter right after it caught up: what the session
+    /// holds already. An arbiter keeps its table in memory, so one that
+    /// restarted learns it again from the holders.
+    Holding { resources: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -165,10 +186,14 @@ pub enum CoordRequest {
     Wait {
         resource: String,
     },
-    /// Posts `message` on `topic` for sessions waiting there.
+    /// Posts `message` on `topic` to every session listening there.
     Notify {
         topic: String,
         message: String,
+    },
+    /// Waits for the next message posted on `topic`.
+    Listen {
+        topic: String,
     },
 }
 
@@ -178,6 +203,11 @@ pub enum CoordOutcome {
     Released,
     Notified {
         delivered: u32,
+    },
+    /// What a [`CoordRequest::Listen`] waited for.
+    Message {
+        from: SessionId,
+        message: String,
     },
     /// Held by another session.
     Busy {

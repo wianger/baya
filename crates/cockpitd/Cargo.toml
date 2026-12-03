@@ -7,5 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
+ipc-local = { path = "../ipc-local" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[dev-dependencies]
+testkit = { path = "../testkit" }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

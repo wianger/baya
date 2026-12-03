@@ -7,6 +7,7 @@
 pub mod codec;
 pub mod event;
 pub mod frozen;
+pub mod hex;
 pub mod ids;
 pub mod live;
 pub mod net;
@@ -36,11 +37,5 @@ pub const SCHEMA_HASH: [u8; 32] = schema_hash::hash_roots(WIRE_ROOTS);
 /// [`SCHEMA_HASH`] as lowercase hex.
 #[must_use]
 pub fn schema_hash_hex() -> String {
-    use core::fmt::Write as _;
-    SCHEMA_HASH
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
+    hex::hex(&SCHEMA_HASH)
 }

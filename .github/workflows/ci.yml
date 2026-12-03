@@ -76,6 +76,8 @@ jobs:
         run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Real worker, daemon and agent processes, killed and restarted.
+      - run: cargo xtask e2e
       - run: cargo xtask check-layers
 
   deny:

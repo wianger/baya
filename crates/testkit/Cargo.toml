@@ -16,10 +16,11 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+ipc-local = { path = "../ipc-local" }
 tempfile = { workspace = true }
 term-herdr = { path = "../term-herdr" }
 term-vt = { path = "../term-vt" }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [lints]
 workspace = true

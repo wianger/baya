@@ -12,8 +12,11 @@ dependencies = [
  "core-ports",
  "core-schema",
  "futures",
+ "getrandom 0.4.3",
  "imagesize",
+ "ipc-local",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "similar",
@@ -23,6 +26,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -595,6 +599,14 @@ version = "0.1.0"
 [[package]]
 name = "cockpitd"
 version = "0.1.0"
+dependencies = [
+ "core-ports",
+ "core-schema",
+ "ipc-local",
+ "tempfile",
+ "testkit",
+ "tokio",
+]
 
 [[package]]
 name = "codespan-reporting"
@@ -3813,6 +3825,7 @@ dependencies = [
  "core-schema",
  "ed25519-dalek",
  "futures",
+ "ipc-local",
  "serde_json",
  "tempfile",
  "term-herdr",

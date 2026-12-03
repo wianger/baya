@@ -77,6 +77,14 @@ pub enum Step {
     AwaitCancel,
     /// Ignores everything until the connection closes.
     Hang,
+    /// Calls `tool` on the first stdio MCP server the session was given and
+    /// says the result's text as `message`. Blocks the thread: only for the
+    /// fake agent's own process.
+    Mcp {
+        tool: String,
+        arguments: Value,
+        message: String,
+    },
 }
 
 /// What the client sent, for the test to check.
@@ -118,6 +126,7 @@ where
         next_id: 0,
         log: Log::default(),
         cwd: String::new(),
+        mcp: Vec::new(),
     };
     agent.run().await?;
     Ok(agent.log)
@@ -148,6 +157,8 @@ struct Agent<'a, R, W> {
     next_id: u64,
     log: Log,
     cwd: String,
+    /// The stdio MCP servers of the session: `(command, args)`.
+    mcp: Vec<(String, Vec<String>)>,
 }
 
 fn invalid(what: impl Into<String>) -> io::Error {
@@ -269,6 +280,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .clone_into(&mut self.cwd);
+                self.mcp = mcp_servers(&params);
                 let result = self.session_setup();
                 self.respond(id, result).await?;
                 self.v1_commands().await
@@ -285,6 +297,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .unwrap_or_default()
                     .to_owned();
                 self.log.resumed.push(session);
+                self.mcp = mcp_servers(&params);
                 let mut result = self.session_setup();
                 if let Some(o) = result.as_object_mut() {
                     o.remove("sessionId");
@@ -519,6 +532,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 while self.read_now().await?.is_some() {}
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            Step::Mcp {
+                tool,
+                arguments,
+                message,
+            } => {
+                let text = match self.mcp.first() {
+                    Some((command, args)) => call_tool(command, args, &tool, &arguments)?,
+                    None => "no MCP server".to_owned(),
+                };
+                self.update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
         }
         Ok(true)
     }
@@ -599,6 +628,78 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
         self.later = later;
         message
     }
+}
+
+fn mcp_servers(params: &Value) -> Vec<(String, Vec<String>)> {
+    params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|server| {
+            let command = server.get("command")?.as_str()?.to_owned();
+            let args = server
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect();
+            Some((command, args))
+        })
+        .collect()
+}
+
+/// Starts the MCP server, calls one tool, and returns the result's text
+/// (prefixed `error: ` when the tool failed).
+fn call_tool(command: &str, args: &[String], tool: &str, arguments: &Value) -> io::Result<String> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let mut server = std::process::Command::new(command)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = server.stdin.take().expect("piped");
+    let mut stdout = BufReader::new(server.stdout.take().expect("piped"));
+    let mut send = |message: Value| writeln!(stdin, "{message}");
+    let mut answer = |id: u64| -> io::Result<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stdout.read_line(&mut line)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let message: Value = serde_json::from_str(&line).map_err(|e| invalid(e.to_string()))?;
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                return Ok(message);
+            }
+        }
+    };
+    send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "fake-agent", "version": "1.0.0" },
+        },
+    }))?;
+    answer(1)?;
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+    send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    }))?;
+    let called = answer(2)?;
+    drop(send);
+    let result = &called["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    let _ = server.kill();
+    let _ = server.wait();
+    Ok(if result["isError"].as_bool() == Some(true) {
+        format!("error: {text}")
+    } else {
+        text.to_owned()
+    })
 }
 
 fn commands(commands: &[(String, String)], v2: bool) -> Value {

@@ -1,0 +1,248 @@
+//! `acp-worker`: one headless process per agent session (design §6).
+//!
+//! ```text
+//! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree>
+//!                [--v1-steering queue|merge] -- <agent program> [args…]
+//! acp-worker mcp <endpoint>
+//! acp-worker worktree --repo <repo> --path <path> --branch <name> [--base <rev>]
+//! ```
+//!
+//! `run` serves the session until a client shuts it down. `mcp` is the
+//! Coordination MCP server `run` gives the agent. `worktree` makes a
+//! session's worktree.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use acp_worker::core::SteerPolicy;
+use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio};
+use acp_worker::runtime::{self, Ports, Stopped};
+use acp_worker::system::{OsRng, SystemClock};
+use acp_worker::worktree;
+use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
+use core_schema::hex::{hex, unhex};
+use core_schema::ids::SessionId;
+use core_schema::worker::WorkerRecord;
+use ipc_local::LocalIpc;
+use ipc_local::presence::Presence;
+use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot};
+
+const USAGE: &str = "usage:
+  acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree> \
+[--v1-steering queue|merge] -- <agent program> [args...]
+  acp-worker mcp <endpoint>
+  acp-worker worktree --repo <repo> --path <path> --branch <name> [--base <rev>]";
+
+#[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
+fn fail(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("acp-worker: {message}");
+    ExitCode::FAILURE
+}
+
+/// `--name value` pairs, then what follows `--`.
+struct Args {
+    named: Vec<(String, String)>,
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn parse(args: &[String], known: &[&str]) -> Result<Self, String> {
+        let mut named = Vec::new();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if arg == "--" {
+                return Ok(Self {
+                    named,
+                    rest: it.cloned().collect(),
+                });
+            }
+            let Some(name) = arg.strip_prefix("--").filter(|n| known.contains(n)) else {
+                return Err(format!("unexpected argument {arg}"));
+            };
+            if named.iter().any(|(n, _)| n == name) {
+                return Err(format!("--{name} given twice"));
+            }
+            let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+            named.push((name.to_owned(), value.clone()));
+        }
+        Ok(Self {
+            named,
+            rest: Vec::new(),
+        })
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.named
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn need(&self, name: &str) -> Result<&str, String> {
+        self.get(name)
+            .ok_or_else(|| format!("--{name} is required"))
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, args)) = args.split_first() else {
+        return fail(USAGE);
+    };
+    let outcome = match command.as_str() {
+        "run" => run(args),
+        "mcp" => mcp(args),
+        "worktree" => make_worktree(args),
+        _ => Err(USAGE.to_owned()),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => fail(message),
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the async runtime: {e}"))
+}
+
+/// Where a session's worker listens.
+fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
+    #[cfg(unix)]
+    {
+        WorkerEndpoint(
+            workers
+                .join(format!("{}.sock", hex(&session.0)))
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = workers;
+        WorkerEndpoint(format!(r"\\.\pipe\cockpit-worker-{}", hex(&session.0)))
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(args, &["root", "session", "agent", "cwd", "v1-steering"])?;
+    let root = StoreRoot::new(PathBuf::from(args.need("root")?));
+    let session = unhex::<16>(args.need("session")?)
+        .map(SessionId)
+        .ok_or("--session must be 32 lowercase hex digits")?;
+    let agent = args.need("agent")?.to_owned();
+    let cwd = std::fs::canonicalize(args.need("cwd")?)
+        .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
+    let v1_steering = match args.get("v1-steering").unwrap_or("merge") {
+        "queue" => SteerPolicy::Queue,
+        "merge" => SteerPolicy::CancelAndMerge,
+        other => return Err(format!("--v1-steering {other}: expected queue or merge")),
+    };
+    let (program, agent_args) = args
+        .rest
+        .split_first()
+        .ok_or("the agent's command follows --")?;
+
+    acp_worker::detach::detach().map_err(|e| format!("cannot detach: {e}"))?;
+    let clock = SystemClock::default();
+    let store = match SqliteEventStore::open(&root, session, Access::Writer) {
+        Ok(store) => store,
+        Err(OpenError::Missing(_)) => SqliteEventStore::create(
+            &root,
+            &SessionOrigin {
+                session,
+                agent,
+                worktree: cwd.to_string_lossy().into_owned(),
+                created_at: clock.now(),
+            },
+        )
+        .map_err(|e| e.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
+    let workers = root.path().join("run").join("workers");
+    let endpoint = endpoint(&workers, session);
+    let presence = Presence::claim(
+        &workers,
+        session,
+        &WorkerRecord {
+            endpoint: endpoint.0.clone(),
+            pid: std::process::id(),
+            started_at: clock.now(),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let config = LinkConfig {
+        agent: AgentSpawn::Process(Launch {
+            program: PathBuf::from(program),
+            args: agent_args.to_vec(),
+            env: Vec::new(),
+        }),
+        cwd,
+        mcp: vec![McpStdio {
+            name: "cockpit".to_owned(),
+            command: exe,
+            args: vec!["mcp".to_owned(), endpoint.0.clone()],
+        }],
+        v1_steering,
+        client_name: "cockpit".to_owned(),
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let stopped = runtime()?.block_on(async move {
+        let listener = LocalIpc
+            .listen(&endpoint)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (inputs, rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(acp_worker::serve::serve(
+            listener,
+            runtime::hello(session),
+            inputs,
+        ));
+        let ports = Ports {
+            store,
+            blobs: FileBlobStore::new(root.blobs_dir()),
+            clock,
+            rng: Arc::new(OsRng),
+        };
+        let stopped = runtime::run(ports, config, rx).await;
+        server.abort();
+        stopped.map_err(|e| e.to_string())
+    })?;
+    drop(presence);
+    match stopped {
+        Stopped::Shutdown | Stopped::Orphaned => Ok(()),
+    }
+}
+
+fn mcp(args: &[String]) -> Result<(), String> {
+    let [endpoint] = args else {
+        return Err(USAGE.to_owned());
+    };
+    let endpoint = WorkerEndpoint(endpoint.clone());
+    runtime()?
+        .block_on(acp_worker::mcp::run(endpoint))
+        .map_err(|e| e.to_string())
+}
+
+fn make_worktree(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(args, &["repo", "path", "branch", "base"])?;
+    if !args.rest.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    let spec = worktree::Spec {
+        repo: PathBuf::from(args.need("repo")?),
+        path: PathBuf::from(args.need("path")?),
+        branch: args.need("branch")?.to_owned(),
+        base: args.get("base").map(str::to_owned),
+    };
+    // Never inside the repository: hooks must not see it.
+    let empty_hooks =
+        std::env::temp_dir().join(format!("cockpit-empty-hooks-{}", std::process::id()));
+    let made = worktree::create(&spec, &empty_hooks);
+    let _ = std::fs::remove_dir_all(&empty_hooks);
+    made.map(drop).map_err(|e| e.to_string())
+}

@@ -14,14 +14,27 @@ blake3 = { workspace = true }
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
 futures = { workspace = true }
+getrandom = { version = "0.4", features = ["std"] }
 imagesize = { workspace = true }
+ipc-local = { path = "../ipc-local" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["process", "io-util", "net", "fs"] }
+tokio = { workspace = true, features = ["process", "io-util", "io-std", "net", "fs", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

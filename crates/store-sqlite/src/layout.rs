@@ -108,33 +108,7 @@ impl StoreRoot {
     }
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
-/// Parses exactly `2 * N` lowercase hex digits.
-pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let digits = text.as_bytes();
-    if digits.len() != 2 * N {
-        return None;
-    }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0; N];
-    for (byte, pair) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(out)
-}
+pub(crate) use core_schema::hex::{hex, unhex};
 
 pub(crate) fn blob_path(blobs: &Path, hash: BlobHash) -> PathBuf {
     let name = hex(&hash.0);
@@ -144,16 +118,6 @@ pub(crate) fn blob_path(blobs: &Path, hash: BlobHash) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex_round_trips_and_rejects_noise() {
-        let bytes = [0x00, 0x9f, 0xa0, 0xff];
-        assert_eq!(hex(&bytes), "009fa0ff");
-        assert_eq!(unhex::<4>("009fa0ff"), Some(bytes));
-        assert_eq!(unhex::<4>("009FA0FF"), None, "lowercase only");
-        assert_eq!(unhex::<4>("009fa0f"), None);
-        assert_eq!(unhex::<4>("009fa0fg"), None);
-    }
 
     #[test]
     fn session_listing_ignores_other_files() {
