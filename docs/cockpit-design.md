@@ -591,3 +591,28 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 - worktree 检出还原为标准 `git worktree add -b`（`.jj` 下为标准 `jj workspace add`）：不再清空 `core.hooksPath`、不覆盖 filter driver、不设 `GIT_LFS_SKIP_SMUDGE`、不分步 `--no-checkout`，依赖 LFS 或正常钩子与过滤器的仓库不再被误伤。测试改为验证标准检出：新分支、基准提交、主检出不受影响。
 - `Snapshot`：目的限定为时间点一致性与工作区并发隔离；保留无侵入捕获（临时 `GIT_INDEX_FILE` + `write-tree` + `commit-tree -p HEAD`，不碰父工作树、索引与 refs，禁用 `git stash`），检出改为标准 `git worktree add --detach`。Cockpit 不再拦它的 `fs.writeTextFile`，只在 Agent 支持时透传只读或审查模式；不得合并或提交回分支，以及自动清理的规则保留。
 - 留下的 `setsid` / Job Object 只做进程树生命周期清理；`SO_PEERCRED` / SDDL、Trust Ring 与 E2EE 推送只保护 Cockpit 自身控制面与链路；`SpawnBudget` 只是防死循环的工程保险丝。
+
+### 2026-12-03 · P6 第一步：本机协作
+
+本机的会话协作、持有持久化与重启屏障已实现并有端到端测试（`cargo xtask e2e`：真实 cockpitd、acp-worker 与假 Agent 进程）。跨机部分（Host ↔ Host、探针、`PeerDirectory`）在后续步骤。
+
+实现：
+- 新 L2 crate `vcs`（git 与 jj 的工作区、快照、diff），cockpitd 与 acp-worker 共用，两者之间不产生依赖边；acp-worker 自己的 worktree 模块与子命令删除。CI 安装固定版本、校验 SHA-256 的 jj 0.47.1，jj 路径与 git 路径同样有测试。
+- `core-schema::collab`：`SessionRef`（文本形式 `<host hex>:<session hex>`，Agent 用它称呼会话）、`SpawnBudget`、`WorkspaceMode`、六个原语的请求与结果。`CoordRequest` 拆为 `Resource(ResourceRequest)` 与 `Session(SessionRequest)`，资源归仲裁者、会话归守护进程，两条路在类型上分开。`Deadlock.cycle` 改为 `Vec<SessionRef>`，为跨机环预留。
+- `SessionOrigin` 增加 `workspace`、`parent`、`budget`，分库 `info` 表与 `index.db` 的 `sessions` 表用同一组列存放（`store-sqlite::lineage`），reconcile 由分库恢复血缘。分库布局版本 3，索引版本 2。`index.db` 新增 `coord_claims`。
+- `host_trust.db` 先落地主机身份：Ed25519 私钥（主机的设备与 iroh 节点身份）。正文只说 `host_trust.db` 存 HostCert 等，没写主机私钥放哪；放在这里，因为它同样是不可重建的权威数据。Unix 上文件权限 0600；Windows 上继承用户配置目录的 ACL（只对本用户开放）。版本不符即报错，绝不重建。
+- worker 新增 `Status`（会话现状）与 `Abort`（取消运行中的 turn 并清空队列：队列等待的 turn 号以 `Cancelled` 记为结束，重启后不会复活）请求。`WORKER_SCHEMA_HASH` 改为 `static`：协议变大后，常量求值在每个使用方 crate 都触发 rustc 的 `long_running_const_eval`，`static` 只在 core-schema 内求值一次。
+- cockpitd 重写为 `daemon`：扫描与连接、仲裁、屏障、会话原语都在一个事件循环里，耗时工作（建工作区、查状态、读日志、算 diff）放到任务里，结果回到循环。
+
+正文未写明、按“更严格、更简单”补定的：
+- 工作区位置：`<root>/workspaces/worktrees/<session>` 与 `<root>/workspaces/snapshots/<session>`；分支名（jj 为工作区名）`cockpit-<session>`。`Direct` 子会话就在父会话的目录里工作，`base` 记派生时父目录的 `HEAD`（不是仓库则为空，`diff` 不可用）。
+- `repo`、`base` 只能配 `Worktree`；给 `Direct` 或 `Snapshot` 即拒绝。
+- 只读模式：`session_spawn` 显式给的 `mode` 是要求，Agent 没有模式即失败；`Snapshot` 用配置的 `read_only_mode` 只是提示，Agent 没有模式时跳过。
+- `session_wait` 缺省 `wake_on_blocked = false`，`session_spawn` 缺省 `Worktree`，与正文一致；`Turn(None)` 指调用方最近一次投递所得的 turn，从未投递则拒绝。`Idle` 而目标从未结束过 turn 时，返回 `Ended{turn: 0, stop: None}`。
+- `final_reply`：最后一个已结束 turn 中、在该 turn 开始与结束之间首次出现的最后一条 Agent 消息，取其文本块，以换行连接。`events{last}` 默认 20，上限 200，每个实体一行摘要。
+- `session_send` 投递的 prompt 在目标会话里与用户 prompt 无异。
+- 配额把正在启动的子会话也计入“同时存活”。
+- worker 的任何一次（重新）连接，握手与持有上报合计 5 s 内完成，否则按 Unresponsive 处理，与屏障同一个超时。已健康的 worker 断开连接时，它的持有同样冻结，并立即重连；只有扫描发现锁已释放（`Dead`）才删除，与“只在 release 或 Dead 时删除”一致。Unresponsive 的探测间隔从 1 s 起翻倍，最长 60 s。
+- `index.db` 在本次启动时新建（被删或版本不符）而又有 worker 无响应时，发诊断告警：它的持有未知，按不持有处理。
+- 派生的 worker 由 cockpitd 启动后自行脱离；cockpitd 只回收这个子进程（`wait`），不持有其生命周期。它的 stderr 写到 `<root>/logs/workers/<session>.log`；启动 30 s 内没连上，或进程先退出，`session_spawn` 回答失败并指向这个日志。
+- 测试中让 worker “挂死”：Linux 用 `SIGSTOP` / `SIGCONT`，Windows 逐个挂起 / 恢复它的线程。真实 worker 的锁与连接都还在，只是不再应答，两平台跑同一个测试。

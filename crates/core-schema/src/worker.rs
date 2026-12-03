@@ -14,7 +14,8 @@ use postcard_schema::Schema;
 use postcard_schema::schema::NamedType;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Block, Decision};
+use crate::collab::{Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, Waited};
+use crate::event::{Block, ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
 
@@ -25,7 +26,12 @@ pub const WORKER_ROOTS: &[&NamedType] = &[
     WorkerRecord::SCHEMA,
 ];
 
-pub const WORKER_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(WORKER_ROOTS);
+// Hashing the whole tree at compile time takes the interpreter a while.
+#[allow(
+    long_running_const_eval,
+    reason = "a bounded walk of the schema tree, not a loop"
+)]
+pub static WORKER_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(WORKER_ROOTS);
 
 /// How a live worker is reached, as its presence file says (design §6).
 /// Readers find workers by their locks, never by this file alone: a worker
@@ -83,6 +89,9 @@ pub enum WorkerRequest {
     Cancel {
         turn: TurnId,
     },
+    /// Stops the running turn, if any, and drops every queued prompt: the
+    /// turn they waited for ends `Cancelled` before it starts.
+    Abort,
     Resolve {
         request_id: RequestId,
         fence_epoch: FenceEpoch,
@@ -101,6 +110,9 @@ pub enum WorkerRequest {
         id: u32,
         outcome: CoordOutcome,
     },
+    /// Where the session stands now; answered with
+    /// [`WorkerReply::Status`].
+    Status,
     /// Ends the agent and the worker.
     Shutdown,
 }
@@ -151,6 +163,7 @@ pub enum WorkerReply {
     Resolved,
     ConfigSet,
     Coordination(CoordOutcome),
+    Status(SessionStatus),
     ShuttingDown,
     Done,
 }
@@ -170,9 +183,33 @@ pub enum WorkerError {
     Refused(String),
 }
 
-/// What the agent asks of the host's coordination arbiter (design §6).
+/// Where a session stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct SessionStatus {
+    /// Whether the agent is connected and ready.
+    pub ready: bool,
+    pub running: Option<TurnId>,
+    /// Prompts waiting for the next turn.
+    pub queued: u32,
+    /// The latest turn that ended.
+    pub last_ended: Option<TurnId>,
+    /// Open questions for a person: request and title.
+    pub approvals: Vec<(RequestId, String)>,
+    pub options: Vec<ConfigOption>,
+}
+
+/// What the agent asks through its Coordination MCP (design §6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum CoordRequest {
+    /// Resources and topics, scoped to the host.
+    Resource(ResourceRequest),
+    /// Sessions of the caller's collaboration tree, on any host.
+    Session(SessionRequest),
+}
+
+/// Resources and topics: the host's arbiter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ResourceRequest {
     /// Takes `resource` exclusively, or fails at once if another session
     /// holds it.
     Claim {
@@ -204,7 +241,7 @@ pub enum CoordOutcome {
     Notified {
         delivered: u32,
     },
-    /// What a [`CoordRequest::Listen`] waited for.
+    /// What a [`ResourceRequest::Listen`] waited for.
     Message {
         from: SessionId,
         message: String,
@@ -213,10 +250,20 @@ pub enum CoordOutcome {
     Busy {
         holder: SessionId,
     },
-    /// The wait would deadlock: the sessions in the cycle.
+    /// The wait would deadlock, or the claim could never succeed: the
+    /// sessions in the cycle, possibly on several hosts.
     Deadlock {
-        cycle: Vec<SessionId>,
+        cycle: Vec<SessionRef>,
     },
+    Spawned {
+        session: SessionRef,
+        turn: TurnId,
+    },
+    Sent(Delivery),
+    Waited(Waited),
+    Read(ReadOut),
+    Sessions(Vec<SessionSummary>),
+    Cancelled,
     /// No arbiter now (cockpitd is down); try again.
     Unavailable,
     Refused(String),

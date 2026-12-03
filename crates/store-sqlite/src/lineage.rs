@@ -1,0 +1,129 @@
+//! A session's workspace and place in its collaboration tree as SQL
+//! columns, the same in a session's `info` table and in the index.
+
+use core_ports::{PortError, PortResult};
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+use core_schema::ids::{DeviceId, SessionId};
+use rusqlite::Row;
+use rusqlite::types::Value;
+
+/// The column definitions, for a `CREATE TABLE`.
+pub(crate) const COLUMNS: &str = "
+    workspace_mode TEXT NOT NULL CHECK (workspace_mode IN ('direct', 'worktree', 'snapshot')),
+    workspace_path TEXT NOT NULL,
+    workspace_base TEXT,
+    parent_host BLOB CHECK (length(parent_host) = 32),
+    parent_session BLOB CHECK (length(parent_session) = 16),
+    budget_depth INTEGER CHECK (budget_depth BETWEEN 0 AND 255),
+    root_host BLOB CHECK (length(root_host) = 32),
+    root_session BLOB CHECK (length(root_session) = 16),
+    CHECK ((parent_host IS NULL) = (parent_session IS NULL)),
+    CHECK ((budget_depth IS NULL) = (root_host IS NULL)
+        AND (root_host IS NULL) = (root_session IS NULL))";
+
+/// The column names in [`values`] order.
+pub(crate) const NAMES: &str = "workspace_mode, workspace_path, workspace_base, parent_host, \
+    parent_session, budget_depth, root_host, root_session";
+
+/// How many columns.
+pub(crate) const COUNT: usize = 8;
+
+fn mode_text(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Direct => "direct",
+        WorkspaceMode::Worktree => "worktree",
+        WorkspaceMode::Snapshot => "snapshot",
+    }
+}
+
+/// The values for [`NAMES`].
+pub(crate) fn values(
+    workspace: &Workspace,
+    parent: Option<SessionRef>,
+    budget: Option<SpawnBudget>,
+) -> [Value; COUNT] {
+    let blob = |bytes: &[u8]| Value::Blob(bytes.to_vec());
+    let opt = |v: Option<Value>| v.unwrap_or(Value::Null);
+    [
+        Value::Text(mode_text(workspace.mode).to_owned()),
+        Value::Text(workspace.path.clone()),
+        opt(workspace.base.clone().map(Value::Text)),
+        opt(parent.map(|p| blob(&p.host.0))),
+        opt(parent.map(|p| blob(&p.session.0))),
+        opt(budget.map(|b| Value::Integer(i64::from(b.remaining_depth)))),
+        opt(budget.map(|b| blob(&b.root.host.0))),
+        opt(budget.map(|b| blob(&b.root.session.0))),
+    ]
+}
+
+/// A session's workspace, parent and budget.
+pub(crate) type Lineage = (Workspace, Option<SessionRef>, Option<SpawnBudget>);
+
+/// The raw columns, read inside a row closure.
+pub(crate) type Raw = (
+    String,
+    String,
+    Option<String>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+/// The columns starting at column `at` of `row`.
+pub(crate) fn raw(row: &Row<'_>, at: usize) -> rusqlite::Result<Raw> {
+    Ok((
+        row.get(at)?,
+        row.get(at + 1)?,
+        row.get(at + 2)?,
+        row.get(at + 3)?,
+        row.get(at + 4)?,
+        row.get(at + 5)?,
+        row.get(at + 6)?,
+        row.get(at + 7)?,
+    ))
+}
+
+pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
+    let (mode, path, base, parent_host, parent_session, depth, root_host, root_session) = raw;
+    let corrupt = |what: &str| PortError::Corrupt(format!("lineage: {what}"));
+    let mode = match mode.as_str() {
+        "direct" => WorkspaceMode::Direct,
+        "worktree" => WorkspaceMode::Worktree,
+        "snapshot" => WorkspaceMode::Snapshot,
+        _ => return Err(corrupt("unknown workspace mode")),
+    };
+    let session_ref = |host: Option<Vec<u8>>, session: Option<Vec<u8>>| -> PortResult<_> {
+        match (host, session) {
+            (None, None) => Ok(None),
+            (Some(host), Some(session)) => Ok(Some(SessionRef {
+                host: DeviceId(host.try_into().map_err(|_| corrupt("host id length"))?),
+                session: SessionId(
+                    session
+                        .try_into()
+                        .map_err(|_| corrupt("session id length"))?,
+                ),
+            })),
+            _ => Err(corrupt("half a session reference")),
+        }
+    };
+    let parent = session_ref(parent_host, parent_session)?;
+    let budget = match (depth, session_ref(root_host, root_session)?) {
+        (None, None) => None,
+        (Some(depth), Some(root)) => Some(SpawnBudget {
+            remaining_depth: u8::try_from(depth).map_err(|_| corrupt("budget depth"))?,
+            root,
+        }),
+        _ => return Err(corrupt("half a budget")),
+    };
+    Ok((Workspace { mode, path, base }, parent, budget))
+}
+
+/// `?1, ?2, …, ?n`.
+pub(crate) fn placeholders(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

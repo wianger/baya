@@ -81,3 +81,64 @@ async fn killed_daemons_and_workers_are_found_again() {
     client_c.shutdown().await;
     drop(daemon);
 }
+
+/// Has a `drive` agent call `claim {resource}` in `turn`; what it was told.
+async fn claim(client: &mut Client, turn: u8, resource: &str) -> String {
+    let call = serde_json::json!({ "tool": "claim", "arguments": { "resource": resource } });
+    client.prompt_text(turn, &call.to_string()).await;
+    client.said(TurnId(turn.into()), "reply-").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_hung_worker_keeps_its_claims_and_holds_up_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _logs = Logs(root.to_owned());
+    let cwd = tempfile::tempdir().unwrap();
+    let (h, g) = (session(0x1), session(0x2));
+
+    // H holds `shared`, recorded by the first daemon.
+    let mut daemon = Daemon::start(root);
+    let mut worker_h = start_worker(root, cwd.path(), h, &fake("v2", "claim"));
+    let mut client_h = Client::connect(root, h).await;
+    daemon.expect(&format!("live {}", hex(&h.0)));
+    client_h.prompt(1).await;
+    let said = client_h.coordination(TurnId(1)).await;
+    assert!(said.contains("now holds shared"), "{said}");
+    drop(client_h);
+
+    // The daemon restarts while H hangs, holding its lock.
+    daemon.process.kill();
+    worker_h.suspend();
+    let started = std::time::Instant::now();
+    let daemon = Daemon::start(root);
+    daemon.expect(&format!("unresponsive {} shared", hex(&h.0)));
+    let waited = started.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(15),
+        "the barrier took {waited:?}"
+    );
+
+    // The rest go on: what H holds stays held, everything else is granted.
+    let _worker_g = start_worker(root, cwd.path(), g, &fake("v1", "drive"));
+    let mut client_g = Client::connect(root, g).await;
+    daemon.expect(&format!("live {}", hex(&g.0)));
+    let held_by_h = format!("shared is held by session {}", hex(&h.0));
+    let said = claim(&mut client_g, 1, "shared").await;
+    assert!(said.contains(&held_by_h), "{said}");
+    let said = claim(&mut client_g, 2, "other").await;
+    assert!(said.contains("now holds other"), "{said}");
+
+    // H answers again: probed back to health, still holding `shared`.
+    worker_h.resume();
+    daemon.expect(&format!("live {}", hex(&h.0)));
+    let said = claim(&mut client_g, 3, "shared").await;
+    assert!(said.contains(&held_by_h), "{said}");
+
+    // H dies at last: `shared` is free.
+    worker_h.kill();
+    daemon.expect(&format!("dead {}", hex(&h.0)));
+    let said = claim(&mut client_g, 4, "shared").await;
+    assert!(said.contains("now holds shared"), "{said}");
+}

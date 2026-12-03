@@ -54,6 +54,65 @@ impl Process {
     }
 }
 
+impl Process {
+    /// Stops every thread of the process, which keeps its locks and
+    /// connections: a hung program.
+    pub(crate) fn suspend(&self) {
+        freeze(self.0.id(), true);
+    }
+
+    pub(crate) fn resume(&self) {
+        freeze(self.0.id(), false);
+    }
+}
+
+#[cfg(unix)]
+fn freeze(pid: u32, stop: bool) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    kill_process(pid, if stop { Signal::STOP } else { Signal::CONT }).unwrap();
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "suspending threads is only offered as Win32 calls"
+)]
+fn freeze(pid: u32, stop: bool) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
+    };
+    // SAFETY: plain Win32 calls on handles this function opens and closes.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        assert_ne!(snapshot, INVALID_HANDLE_VALUE, "no thread snapshot");
+        let mut entry = THREADENTRY32 {
+            dwSize: u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap(),
+            ..std::mem::zeroed()
+        };
+        let mut more = Thread32First(snapshot, &raw mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    if stop {
+                        SuspendThread(thread);
+                    } else {
+                        ResumeThread(thread);
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &raw mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -91,6 +150,26 @@ impl Daemon {
             process: Process(child),
             lines,
             seen: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Waits for a line starting with `prefix`; the rest of it.
+    pub(crate) fn line(&self, prefix: &str) -> String {
+        if let Some(line) = self.seen.borrow().iter().find(|l| l.starts_with(prefix)) {
+            return line[prefix.len()..].to_owned();
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let got = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("cockpitd never said `{prefix}…`: {e}"));
+            let rest = got.strip_prefix(prefix).map(str::to_owned);
+            self.seen.borrow_mut().push(got);
+            if let Some(rest) = rest {
+                return rest;
+            }
         }
     }
 
@@ -305,11 +384,17 @@ impl Client {
 
     /// The text the fake agent said about coordination in `turn`.
     pub(crate) async fn coordination(&mut self, turn: TurnId) -> String {
+        self.said(turn, "coordination").await
+    }
+
+    /// The text of the last message whose ID starts with `prefix`, said
+    /// before `turn` ended.
+    pub(crate) async fn said(&mut self, turn: TurnId, prefix: &str) -> String {
         let mut said = String::new();
         loop {
             let event = self
                 .event(|e| match e {
-                    Event::MessageUpsert(m) if m.id.0 == "coordination" => Some(e.clone()),
+                    Event::MessageUpsert(m) if m.id.0.starts_with(prefix) => Some(e.clone()),
                     Event::TurnEnded { turn: t, .. } if *t == turn => Some(e.clone()),
                     _ => None,
                 })

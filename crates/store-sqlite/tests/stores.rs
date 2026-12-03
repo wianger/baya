@@ -141,7 +141,13 @@ fn an_index_from_another_build_is_recreated_empty() {
                 id: ID,
                 title: "t".to_owned(),
                 agent: "a".to_owned(),
-                worktree: "w".to_owned(),
+                workspace: core_schema::collab::Workspace {
+                    mode: core_schema::collab::WorkspaceMode::Direct,
+                    path: "w".to_owned(),
+                    base: None,
+                },
+                parent: None,
+                budget: None,
                 max_updated_seq: Seq(1),
                 updated_at: UnixMillis(1),
             })
@@ -155,4 +161,31 @@ fn an_index_from_another_build_is_recreated_empty() {
         let index = SqliteIndexStore::open(&root).unwrap();
         assert_eq!(index.sessions().await.unwrap(), Vec::new());
     });
+}
+
+#[test]
+fn the_host_key_is_made_once_and_kept() {
+    let (_dir, root) = root();
+    let first = store_sqlite::HostTrust::open(&root, || [7; 32]).unwrap();
+    assert_eq!(first.secret_key().unwrap(), [7; 32]);
+    drop(first);
+    let again = store_sqlite::HostTrust::open(&root, || panic!("made a second key")).unwrap();
+    assert_eq!(again.secret_key().unwrap(), [7; 32]);
+    drop(again);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(root.trust_path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let conn = Connection::open(root.trust_path()).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    assert!(matches!(
+        store_sqlite::HostTrust::open(&root, || [1; 32]),
+        Err(OpenError::VersionMismatch { .. })
+    ));
 }

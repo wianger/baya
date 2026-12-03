@@ -602,10 +602,17 @@ version = "0.1.0"
 dependencies = [
  "core-ports",
  "core-schema",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
  "ipc-local",
+ "serde",
+ "store-sqlite",
  "tempfile",
  "testkit",
+ "thiserror 2.0.21",
  "tokio",
+ "toml",
+ "vcs",
 ]
 
 [[package]]
@@ -3826,11 +3833,13 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "ipc-local",
+ "rustix",
  "serde_json",
  "tempfile",
  "term-herdr",
  "term-vt",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

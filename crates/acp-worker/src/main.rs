@@ -1,7 +1,9 @@
 //! `acp-worker`: one headless process per agent session (design §6).
 //!
 //! ```text
-//! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree>
+//! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir>
+//!                [--workspace direct|worktree|snapshot] [--base <commit>]
+//!                [--parent <host>:<session>] [--budget <depth>:<host>:<session>]
 //!                [--v1-steering queue|merge] -- <agent program> [args…]
 //! acp-worker mcp <endpoint>
 //! ```
@@ -18,6 +20,7 @@ use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio};
 use acp_worker::runtime::{self, Ports, Stopped};
 use acp_worker::system::{OsRng, SystemClock};
 use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
 use core_schema::worker::WorkerRecord;
@@ -26,8 +29,9 @@ use ipc_local::presence::Presence;
 use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot};
 
 const USAGE: &str = "usage:
-  acp-worker run --root <data dir> --session <id> --agent <name> --cwd <worktree> \
-[--v1-steering queue|merge] -- <agent program> [args...]
+  acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir> \
+[--workspace direct|worktree|snapshot] [--base <commit>] [--parent <host>:<session>] \
+[--budget <depth>:<host>:<session>] [--v1-steering queue|merge] -- <agent program> [args...]
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -122,8 +126,60 @@ fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
     }
 }
 
+/// The session's workspace and place in its collaboration tree.
+fn lineage(
+    args: &Args,
+    cwd: &std::path::Path,
+) -> Result<(Workspace, Option<SessionRef>, Option<SpawnBudget>), String> {
+    let workspace = Workspace {
+        mode: match args.get("workspace").unwrap_or("direct") {
+            "direct" => WorkspaceMode::Direct,
+            "worktree" => WorkspaceMode::Worktree,
+            "snapshot" => WorkspaceMode::Snapshot,
+            other => {
+                return Err(format!(
+                    "--workspace {other}: expected direct, worktree or snapshot"
+                ));
+            }
+        },
+        path: cwd.to_string_lossy().into_owned(),
+        base: args.get("base").map(str::to_owned),
+    };
+    let parent = args
+        .get("parent")
+        .map(|text| {
+            SessionRef::parse(text).ok_or(format!("--parent {text}: expected <host>:<session>"))
+        })
+        .transpose()?;
+    let budget = args
+        .get("budget")
+        .map(|text| {
+            let bad = || format!("--budget {text}: expected <depth>:<host>:<session>");
+            let (depth, root) = text.split_once(':').ok_or_else(bad)?;
+            Ok::<_, String>(SpawnBudget {
+                remaining_depth: depth.parse().map_err(|_| bad())?,
+                root: SessionRef::parse(root).ok_or_else(bad)?,
+            })
+        })
+        .transpose()?;
+    Ok((workspace, parent, budget))
+}
+
+/// The named arguments of `run`.
+const RUN_ARGS: &[&str] = &[
+    "root",
+    "session",
+    "agent",
+    "cwd",
+    "workspace",
+    "base",
+    "parent",
+    "budget",
+    "v1-steering",
+];
+
 fn run(args: &[String]) -> Result<(), String> {
-    let args = Args::parse(args, &["root", "session", "agent", "cwd", "v1-steering"])?;
+    let args = Args::parse(args, RUN_ARGS)?;
     let root = StoreRoot::new(PathBuf::from(args.need("root")?));
     let session = unhex::<16>(args.need("session")?)
         .map(SessionId)
@@ -131,6 +187,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let agent = args.need("agent")?.to_owned();
     let cwd = std::fs::canonicalize(args.need("cwd")?)
         .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
+    let (workspace, parent, budget) = lineage(&args, &cwd)?;
     let v1_steering = match args.get("v1-steering").unwrap_or("merge") {
         "queue" => SteerPolicy::Queue,
         "merge" => SteerPolicy::CancelAndMerge,
@@ -150,7 +207,9 @@ fn run(args: &[String]) -> Result<(), String> {
             &SessionOrigin {
                 session,
                 agent,
-                worktree: cwd.to_string_lossy().into_owned(),
+                workspace,
+                parent,
+                budget,
                 created_at: clock.now(),
             },
         )

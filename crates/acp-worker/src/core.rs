@@ -24,7 +24,7 @@ use core_schema::ids::{
     DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
 };
 use core_schema::live::LiveBody;
-use core_schema::worker::{WorkerError, WorkerReply};
+use core_schema::worker::{SessionStatus, WorkerError, WorkerReply};
 
 use crate::fold::{Entities, Folded};
 use crate::patch::{AgentApproval, ApprovalPatch, Canonical};
@@ -518,7 +518,7 @@ impl Core {
             }
             Steering::Emulated(policy) => {
                 let id = PromptId(self.random());
-                let turn_target = TurnId(turn.0 + 1);
+                let turn_target = TurnId(self.turn.0 + 1);
                 self.write(Event::PromptQueued(PromptQueued {
                     id,
                     turn_target,
@@ -530,6 +530,54 @@ impl Core {
                 }
                 Ok(WorkerReply::SteerQueued { turn_target })
             }
+        }
+    }
+
+    /// Stops the running turn, if any, and drops the queue. The turn the
+    /// queued prompts waited for ends `Cancelled` without starting, so
+    /// they stay dropped across a restart.
+    pub fn abort(&mut self) -> WorkerReply {
+        if !self.queue.is_empty() {
+            self.queue.clear();
+            self.turn = TurnId(self.turn.0 + 1);
+            self.write(Event::TurnEnded {
+                turn: self.turn,
+                stop: Some(StopReason::Cancelled),
+            });
+        }
+        self.cancel_running();
+        WorkerReply::CancelSent
+    }
+
+    /// Where the session stands.
+    #[must_use]
+    pub fn status(&self) -> SessionStatus {
+        let mut last_ended = None;
+        let mut options = Vec::new();
+        for persisted in self.entities.iter() {
+            match &persisted.event {
+                Event::TurnEnded { turn, .. } => last_ended = last_ended.max(Some(*turn)),
+                Event::StateUpdate(StateField::ConfigOptions(o)) => options.clone_from(o),
+                _ => {}
+            }
+        }
+        let approvals = self
+            .approvals
+            .keys()
+            .filter_map(
+                |id| match self.entities.get(&EventKey::ApprovalRequest(*id)) {
+                    Some(Event::ApprovalRequested(r)) => Some((*id, r.context.title.clone())),
+                    _ => None,
+                },
+            )
+            .collect();
+        SessionStatus {
+            ready: self.ready,
+            running: self.running.map(|r| r.turn),
+            queued: u32::try_from(self.queue.len()).unwrap_or(u32::MAX),
+            last_ended,
+            approvals,
+            options,
         }
     }
 

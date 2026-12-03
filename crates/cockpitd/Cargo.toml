@@ -10,8 +10,15 @@ publish = false
 [dependencies]
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
+ed25519-dalek = { workspace = true }
+getrandom = { version = "0.4", features = ["std"] }
 ipc-local = { path = "../ipc-local" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde = { workspace = true }
+store-sqlite = { path = "../store-sqlite" }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+toml = { workspace = true }
+vcs = { path = "../vcs" }
 
 [dev-dependencies]
 testkit = { path = "../testkit" }

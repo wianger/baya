@@ -4,6 +4,7 @@
 //!   session's acp-worker and read by everyone else.
 //! - [`SqliteIndexStore`]: cockpitd's derived index with trigram FTS5,
 //!   rebuilt from the session files by [`reconcile`].
+//! - [`HostTrust`]: cockpitd's authoritative `host_trust.db`, never rebuilt.
 //! - [`FileBlobStore`]: zstd-compressed, content-addressed blob files with a
 //!   race-free sweep, driven by [`collect_garbage`].
 //! - [`WriteBatcher`]: the worker's 250 ms / 4 KiB micro-batching of
@@ -21,7 +22,9 @@ mod events;
 mod gc;
 mod index;
 mod layout;
+mod lineage;
 mod reconcile;
+mod trust;
 
 pub use batch::{MAX_BATCH_BYTES, MAX_BATCH_DELAY, WriteBatcher};
 pub use blobs::{FileBlobStore, decode_verified};
@@ -32,3 +35,4 @@ pub use layout::{OpenError, StoreRoot};
 pub use reconcile::{
     ReconcileError, ReconcileReport, index_entry, indexed_texts, rebuild_session, reconcile,
 };
+pub use trust::{HOST_TRUST_DB_VERSION, HostTrust};

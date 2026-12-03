@@ -22,5 +22,15 @@ term-herdr = { path = "../term-herdr" }
 term-vt = { path = "../term-vt" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

@@ -6,6 +6,7 @@ use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::StopReason;
+use crate::hex::{hex, unhex};
 use crate::ids::{DeviceId, RequestId, Seq, SessionId, TurnId};
 
 /// A session anywhere in the Trust Ring.
@@ -15,6 +16,24 @@ use crate::ids::{DeviceId, RequestId, Seq, SessionId, TurnId};
 pub struct SessionRef {
     pub host: DeviceId,
     pub session: SessionId,
+}
+
+impl SessionRef {
+    /// `<host hex>:<session hex>`, the form agents see and give back.
+    #[must_use]
+    pub fn text(&self) -> String {
+        format!("{}:{}", hex(&self.host.0), hex(&self.session.0))
+    }
+
+    /// Reads [`SessionRef::text`] back.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (host, session) = text.split_once(':')?;
+        Some(Self {
+            host: DeviceId(unhex(host)?),
+            session: SessionId(unhex(session)?),
+        })
+    }
 }
 
 /// Carried down a chain of spawns: a fuse against agents spawning each
@@ -68,6 +87,38 @@ pub struct Spawn {
     pub base: Option<String>,
     /// The agent's mode (a value of its mode option).
     pub mode: Option<String>,
+}
+
+/// The session primitives (design §6), each scoped to the caller's
+/// collaboration tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum SessionRequest {
+    Spawn(Spawn),
+    /// A prompt for the target; a steer when `steering` and a turn runs
+    /// there.
+    Send {
+        target: SessionRef,
+        prompt: String,
+        steering: bool,
+    },
+    Wait {
+        target: SessionRef,
+        until: WaitUntil,
+        wake_on_blocked: bool,
+    },
+    Read {
+        target: SessionRef,
+        view: ReadView,
+    },
+    /// The caller's tree on `host` (a host ID or label; this host if
+    /// `None`).
+    List {
+        host: Option<String>,
+    },
+    /// Cancels the target's running turn and drops its queue.
+    Cancel {
+        target: SessionRef,
+    },
 }
 
 /// What `session_wait` waits for.
@@ -173,4 +224,20 @@ pub enum Waited {
     },
     /// The session's worker died.
     Lost,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_refs_read_back_their_text() {
+        let r = SessionRef {
+            host: DeviceId([0xab; 32]),
+            session: SessionId([0x01; 16]),
+        };
+        assert_eq!(SessionRef::parse(&r.text()), Some(r));
+        assert_eq!(SessionRef::parse(&hex(&[0xab; 32])), None);
+        assert_eq!(SessionRef::parse(&r.text().to_uppercase()), None);
+    }
 }

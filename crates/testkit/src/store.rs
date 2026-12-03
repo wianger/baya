@@ -138,6 +138,7 @@ impl EventStore for MemEventStore {
 struct Index {
     sessions: BTreeMap<SessionId, SessionEntry>,
     text: BTreeMap<(SessionId, MessageId), String>,
+    claims: BTreeMap<String, SessionId>,
 }
 
 /// Index with ASCII-case-insensitive substring search, like the trigram
@@ -201,6 +202,36 @@ impl IndexStore for MemIndexStore {
             })
             .take(limit as usize)
             .collect())
+    }
+
+    async fn claims(&self) -> PortResult<Vec<(String, SessionId)>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .claims
+            .iter()
+            .map(|(r, s)| (r.clone(), *s))
+            .collect())
+    }
+
+    async fn grant_claim(&self, resource: String, session: SessionId) -> PortResult<()> {
+        self.0.lock().unwrap().claims.insert(resource, session);
+        Ok(())
+    }
+
+    async fn release_claim(&self, resource: String) -> PortResult<()> {
+        self.0.lock().unwrap().claims.remove(&resource);
+        Ok(())
+    }
+
+    async fn replace_claims(&self, session: SessionId, resources: Vec<String>) -> PortResult<()> {
+        let mut index = self.0.lock().unwrap();
+        index.claims.retain(|_, s| *s != session);
+        for resource in resources {
+            index.claims.insert(resource, session);
+        }
+        Ok(())
     }
 }
 

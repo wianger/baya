@@ -42,7 +42,9 @@ pub fn index_entry(
         id: store_origin.session,
         title,
         agent: store_origin.agent.clone(),
-        worktree: store_origin.worktree.clone(),
+        workspace: store_origin.workspace.clone(),
+        parent: store_origin.parent,
+        budget: store_origin.budget,
         max_updated_seq,
         updated_at,
     }

@@ -70,6 +70,12 @@ impl StoreRoot {
         self.root.join("index.db")
     }
 
+    /// The host's authoritative trust store.
+    #[must_use]
+    pub fn trust_path(&self) -> PathBuf {
+        self.root.join("host_trust.db")
+    }
+
     #[must_use]
     pub fn blobs_dir(&self) -> PathBuf {
         self.root.join("blobs")

@@ -85,6 +85,11 @@ pub enum Step {
         arguments: Value,
         message: String,
     },
+    /// Like [`Step::Mcp`], with the call read from the prompt's text as
+    /// `{"tool": …, "arguments": {…}}`; message IDs are numbered per turn.
+    McpFromPrompt,
+    /// Says `echo: <the prompt's text>`.
+    Echo,
 }
 
 /// What the client sent, for the test to check.
@@ -548,8 +553,48 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 }))
                 .await?;
             }
+            Step::McpFromPrompt => {
+                let call: Value = serde_json::from_str(&self.prompt_text())
+                    .map_err(|e| io::Error::other(format!("the prompt is no tool call: {e}")))?;
+                let tool = call.get("tool").and_then(Value::as_str).unwrap_or("");
+                let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+                let text = match self.mcp.first() {
+                    Some((command, args)) => call_tool(command, args, tool, &arguments)?,
+                    None => "no MCP server".to_owned(),
+                };
+                let message = format!("reply-{}", self.log.prompts.len());
+                self.update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
+            Step::Echo => {
+                let text = format!("echo: {}", self.prompt_text());
+                let message = format!("echo-{}", self.log.prompts.len());
+                self.update(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message,
+                    "content": { "type": "text", "text": text },
+                }))
+                .await?;
+            }
         }
         Ok(true)
+    }
+
+    /// The text of the latest prompt.
+    fn prompt_text(&self) -> String {
+        self.log
+            .prompts
+            .last()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn title_of(&self, tool: &str) -> String {

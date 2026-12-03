@@ -1,9 +1,12 @@
 //! The fake ACP agent as a process, for tests that run real workers:
-//! `fake-acp-agent <v1|v2> <claim|ask>`.
+//! `fake-acp-agent <v1|v2> <claim|ask|drive|echo>`.
 //!
 //! - `claim`: every turn claims the resource `shared` through the
 //!   Coordination MCP server and says what it was told.
 //! - `ask`: every turn asks permission, then says `done`.
+//! - `drive`: every prompt is a Coordination MCP call,
+//!   `{"tool": …, "arguments": {…}}`; the turn says what it was told.
+//! - `echo`: every turn says `echo: <the prompt>`.
 
 use std::process::ExitCode;
 
@@ -45,6 +48,8 @@ fn main() -> ExitCode {
                 text: "done".to_owned(),
             },
         ],
+        Some("drive") => vec![Step::McpFromPrompt],
+        Some("echo") => vec![Step::Echo],
         _ => return ExitCode::FAILURE,
     };
     let script = Script {

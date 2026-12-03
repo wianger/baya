@@ -14,7 +14,8 @@ use core_schema::event::{Block, BlockContent, ResourceBody, Severity};
 use core_schema::ids::SessionId;
 use core_schema::live::LiveBody;
 use core_schema::worker::{
-    CoordOutcome, CoordRequest, FromWorker, WorkerError, WorkerReply, WorkerRequest,
+    CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
+    WorkerRequest,
 };
 use store_sqlite::WriteBatcher;
 use tokio::sync::{mpsc, oneshot};
@@ -407,6 +408,8 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             } => self.core.prompt(prompt, content),
             WorkerRequest::Steer { turn, content } => self.core.steer(turn, content),
             WorkerRequest::Cancel { turn } => self.core.cancel(turn),
+            WorkerRequest::Abort => Ok(self.core.abort()),
+            WorkerRequest::Status => Ok(WorkerReply::Status(self.core.status())),
             WorkerRequest::Resolve {
                 request_id,
                 fence_epoch,
@@ -428,12 +431,18 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     if let Some(asked) = self.asked.remove(&asked) {
                         match (&asked.request, &outcome) {
                             (
-                                CoordRequest::Claim { resource } | CoordRequest::Wait { resource },
+                                CoordRequest::Resource(
+                                    ResourceRequest::Claim { resource }
+                                    | ResourceRequest::Wait { resource },
+                                ),
                                 CoordOutcome::Held,
                             ) => {
                                 self.holding.insert(resource.clone());
                             }
-                            (CoordRequest::Release { resource }, CoordOutcome::Released) => {
+                            (
+                                CoordRequest::Resource(ResourceRequest::Release { resource }),
+                                CoordOutcome::Released,
+                            ) => {
                                 self.holding.remove(resource);
                             }
                             _ => {}

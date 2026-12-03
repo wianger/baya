@@ -1,15 +1,21 @@
 //! The host's coordination arbiter (design §6): one lock table, one wait
-//! graph and the message topics, for every session on the host. A wait that
-//! would close a cycle in the graph is refused at once.
+//! graph and the message topics, for every session on the host.
+//!
+//! The wait graph has two kinds of edge: a `wait` for a resource points at
+//! its holder, a `session_wait` at its target. A wait that would close a
+//! cycle is refused at once, and so is a claim whose holder already waits,
+//! through the graph, for the claimant: retrying could never succeed.
 //!
 //! Pure: callers feed it requests and deliver the answers it returns, which
 //! may be for other sessions (a release grants a waiter; a notify wakes
-//! listeners).
+//! listeners). Every change to who holds what is also recorded, to be
+//! persisted before the answers go out ([`Arbiter::take_changes`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use core_schema::ids::SessionId;
-use core_schema::worker::{CoordOutcome, CoordRequest};
+use core_schema::collab::SessionRef;
+use core_schema::ids::{DeviceId, SessionId};
+use core_schema::worker::{CoordOutcome, ResourceRequest};
 
 /// A request waiting for its answer: the worker's ID for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,64 +31,104 @@ pub struct Answer {
     pub outcome: CoordOutcome,
 }
 
-#[derive(Debug, Default)]
+/// A change to the lock table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Granted { resource: String, to: SessionId },
+    Freed { resource: String },
+}
+
+#[derive(Debug)]
 pub struct Arbiter {
+    host: DeviceId,
     holders: BTreeMap<String, SessionId>,
     /// Waiters per resource, first come first served.
     queues: BTreeMap<String, VecDeque<Ticket>>,
     listeners: BTreeMap<String, Vec<Ticket>>,
+    /// `session_wait`s: who waits for which session.
+    session_waits: BTreeMap<Ticket, SessionId>,
+    changes: Vec<Change>,
 }
 
 impl Arbiter {
+    #[must_use]
+    pub fn new(host: DeviceId) -> Self {
+        Self {
+            host,
+            holders: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            session_waits: BTreeMap::new(),
+            changes: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn holder(&self, resource: &str) -> Option<SessionId> {
         self.holders.get(resource).copied()
     }
 
+    /// What `session` holds.
+    #[must_use]
+    pub fn held_by(&self, session: SessionId) -> Vec<String> {
+        self.holders
+            .iter()
+            .filter(|(_, holder)| **holder == session)
+            .map(|(resource, _)| resource.clone())
+            .collect()
+    }
+
+    /// The lock table's changes since the last call, in order.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.changes)
+    }
+
     /// Handles `request` from `from`; the answers to deliver, possibly none
     /// yet (a wait).
-    pub fn request(&mut self, from: Ticket, request: CoordRequest) -> Vec<Answer> {
+    pub fn request(&mut self, from: Ticket, request: ResourceRequest) -> Vec<Answer> {
         let now = |outcome| vec![Answer { to: from, outcome }];
         match request {
-            CoordRequest::Claim { resource } => match self.holders.get(&resource) {
-                Some(&holder) if holder != from.session => now(CoordOutcome::Busy { holder }),
+            ResourceRequest::Claim { resource } => match self.holders.get(&resource) {
+                Some(&holder) if holder != from.session => {
+                    now(match self.path(holder, from.session) {
+                        Some(path) => self.deadlock(from.session, &path),
+                        None => CoordOutcome::Busy { holder },
+                    })
+                }
                 _ => {
-                    self.holders.insert(resource, from.session);
+                    self.hold(resource, from.session);
                     now(CoordOutcome::Held)
                 }
             },
-            CoordRequest::Release { resource } => {
+            ResourceRequest::Release { resource } => {
                 if self.holders.get(&resource) != Some(&from.session) {
                     return now(CoordOutcome::Refused(format!(
                         "this session does not hold {resource}"
                     )));
                 }
-                self.holders.remove(&resource);
                 let mut answers = now(CoordOutcome::Released);
-                answers.extend(self.grant(&resource));
+                answers.extend(self.free(&resource));
                 answers
             }
-            CoordRequest::Wait { resource } => match self.holders.get(&resource) {
+            ResourceRequest::Wait { resource } => match self.holders.get(&resource) {
                 None => {
-                    self.holders.insert(resource, from.session);
+                    self.hold(resource, from.session);
                     now(CoordOutcome::Held)
                 }
                 Some(&holder) if holder == from.session => now(CoordOutcome::Held),
                 Some(&holder) => {
                     if let Some(path) = self.path(holder, from.session) {
-                        let mut cycle = vec![from.session];
-                        cycle.extend(path);
-                        return now(CoordOutcome::Deadlock { cycle });
+                        return now(self.deadlock(from.session, &path));
                     }
                     self.queues.entry(resource).or_default().push_back(from);
                     Vec::new()
                 }
             },
-            CoordRequest::Listen { topic } => {
+            ResourceRequest::Listen { topic } => {
                 self.listeners.entry(topic).or_default().push(from);
                 Vec::new()
             }
-            CoordRequest::Notify { topic, message } => {
+            ResourceRequest::Notify { topic, message } => {
                 let woken = self.listeners.remove(&topic).unwrap_or_default();
                 let delivered = u32::try_from(woken.len()).unwrap_or(u32::MAX);
                 let mut answers: Vec<Answer> = woken
@@ -104,17 +150,50 @@ impl Arbiter {
         }
     }
 
-    /// A worker told a new arbiter what its session holds.
-    pub fn holding(&mut self, session: SessionId, resources: Vec<String>) {
-        for resource in resources {
-            // Holders were exclusive before the arbiter restarted; the first
-            // to report a resource keeps it.
-            self.holders.entry(resource).or_insert(session);
+    /// Adds the edge of a `session_wait` from `from` to `target`, or the
+    /// cycle it would close.
+    ///
+    /// # Errors
+    /// The `Deadlock` outcome to answer with; nothing was added.
+    pub fn wait_for_session(
+        &mut self,
+        from: Ticket,
+        target: SessionId,
+    ) -> Result<(), CoordOutcome> {
+        if let Some(path) = self.path(target, from.session) {
+            return Err(self.deadlock(from.session, &path));
         }
+        self.session_waits.insert(from, target);
+        Ok(())
+    }
+
+    /// The `session_wait` behind `ticket` is over.
+    pub fn session_waited(&mut self, ticket: Ticket) {
+        self.session_waits.remove(&ticket);
+    }
+
+    /// A worker's account of what its session holds, authoritative: what
+    /// it no longer names is freed (and granted to waiters), what it names
+    /// is its own unless another session already holds it.
+    pub fn holding(&mut self, session: SessionId, resources: Vec<String>) -> Vec<Answer> {
+        let named: BTreeSet<String> = resources.into_iter().collect();
+        let mut answers = Vec::new();
+        for resource in self.held_by(session) {
+            if !named.contains(&resource) {
+                answers.extend(self.free(&resource));
+            }
+        }
+        for resource in named {
+            if !self.holders.contains_key(&resource) {
+                self.hold(resource, session);
+            }
+        }
+        answers
     }
 
     /// The session's worker is gone: what it held is free, what it waited
-    /// for is forgotten.
+    /// for is forgotten. Waits on the session itself are the caller's to
+    /// answer.
     pub fn gone(&mut self, session: SessionId) -> Vec<Answer> {
         for waiters in self.queues.values_mut() {
             waiters.retain(|t| t.session != session);
@@ -124,22 +203,39 @@ impl Arbiter {
             listeners.retain(|t| t.session != session);
         }
         self.listeners.retain(|_, listeners| !listeners.is_empty());
-        let freed: Vec<String> = self
-            .holders
-            .iter()
-            .filter(|(_, holder)| **holder == session)
-            .map(|(resource, _)| resource.clone())
-            .collect();
+        self.session_waits.retain(|t, _| t.session != session);
         let mut answers = Vec::new();
-        for resource in freed {
-            self.holders.remove(&resource);
-            answers.extend(self.grant(&resource));
+        for resource in self.held_by(session) {
+            answers.extend(self.free(&resource));
         }
         answers
     }
 
-    /// Gives a free resource to its first waiter.
-    fn grant(&mut self, resource: &str) -> Vec<Answer> {
+    /// The session is unresponsive: it keeps what it holds, frozen, but its
+    /// own waits are dropped with its connection.
+    pub fn frozen(&mut self, session: SessionId) {
+        for waiters in self.queues.values_mut() {
+            waiters.retain(|t| t.session != session);
+        }
+        self.queues.retain(|_, waiters| !waiters.is_empty());
+        for listeners in self.listeners.values_mut() {
+            listeners.retain(|t| t.session != session);
+        }
+        self.listeners.retain(|_, listeners| !listeners.is_empty());
+        self.session_waits.retain(|t, _| t.session != session);
+    }
+
+    fn hold(&mut self, resource: String, to: SessionId) {
+        self.holders.insert(resource.clone(), to);
+        self.changes.push(Change::Granted { resource, to });
+    }
+
+    /// Frees a resource and gives it to its first waiter.
+    fn free(&mut self, resource: &str) -> Vec<Answer> {
+        self.holders.remove(resource);
+        self.changes.push(Change::Freed {
+            resource: resource.to_owned(),
+        });
         let Some(waiters) = self.queues.get_mut(resource) else {
             return Vec::new();
         };
@@ -148,7 +244,7 @@ impl Arbiter {
             self.queues.remove(resource);
         }
         next.map(|to| {
-            self.holders.insert(resource.to_owned(), to.session);
+            self.hold(resource.to_owned(), to.session);
             Answer {
                 to,
                 outcome: CoordOutcome::Held,
@@ -158,13 +254,31 @@ impl Arbiter {
         .collect()
     }
 
-    /// Sessions `from` waits for, directly: holders of what it waits on.
+    fn deadlock(&self, from: SessionId, path: &[SessionId]) -> CoordOutcome {
+        let cycle = std::iter::once(from)
+            .chain(path.iter().copied())
+            .map(|session| SessionRef {
+                host: self.host,
+                session,
+            })
+            .collect();
+        CoordOutcome::Deadlock { cycle }
+    }
+
+    /// Sessions `from` waits for, directly: holders of what it waits on and
+    /// the sessions it waits for.
     fn waits_for(&self, from: SessionId) -> BTreeSet<SessionId> {
-        self.queues
+        let holders = self
+            .queues
             .iter()
             .filter(|(_, waiters)| waiters.iter().any(|t| t.session == from))
-            .filter_map(|(resource, _)| self.holders.get(resource).copied())
-            .collect()
+            .filter_map(|(resource, _)| self.holders.get(resource).copied());
+        let targets = self
+            .session_waits
+            .iter()
+            .filter(|(t, _)| t.session == from)
+            .map(|(_, target)| *target);
+        holders.chain(targets).collect()
     }
 
     /// A chain of waits from `from` to `to`, `from` first, if there is one.
@@ -193,6 +307,7 @@ impl Arbiter {
 mod tests {
     use super::*;
 
+    const HOST: DeviceId = DeviceId([0xf; 32]);
     const A: SessionId = SessionId([0xa; 16]);
     const B: SessionId = SessionId([0xb; 16]);
     const C: SessionId = SessionId([0xc; 16]);
@@ -201,20 +316,27 @@ mod tests {
         Ticket { session, id }
     }
 
-    fn claim(r: &str) -> CoordRequest {
-        CoordRequest::Claim {
+    fn r(session: SessionId) -> SessionRef {
+        SessionRef {
+            host: HOST,
+            session,
+        }
+    }
+
+    fn claim(r: &str) -> ResourceRequest {
+        ResourceRequest::Claim {
             resource: r.to_owned(),
         }
     }
 
-    fn wait(r: &str) -> CoordRequest {
-        CoordRequest::Wait {
+    fn wait(r: &str) -> ResourceRequest {
+        ResourceRequest::Wait {
             resource: r.to_owned(),
         }
     }
 
-    fn release(r: &str) -> CoordRequest {
-        CoordRequest::Release {
+    fn release(r: &str) -> ResourceRequest {
+        ResourceRequest::Release {
             resource: r.to_owned(),
         }
     }
@@ -225,7 +347,7 @@ mod tests {
 
     #[test]
     fn claims_are_exclusive_and_reentrant() {
-        let mut arb = Arbiter::default();
+        let mut arb = Arbiter::new(HOST);
         assert_eq!(
             arb.request(t(A, 1), claim("x")),
             vec![answer(t(A, 1), CoordOutcome::Held)]
@@ -246,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_release_grants_the_first_waiter() {
-        let mut arb = Arbiter::default();
+        let mut arb = Arbiter::new(HOST);
         arb.request(t(A, 1), claim("x"));
         assert_eq!(arb.request(t(B, 1), wait("x")), Vec::new());
         assert_eq!(arb.request(t(C, 1), wait("x")), Vec::new());
@@ -265,7 +387,7 @@ mod tests {
 
     #[test]
     fn a_wait_that_closes_a_cycle_is_refused() {
-        let mut arb = Arbiter::default();
+        let mut arb = Arbiter::new(HOST);
         arb.request(t(A, 1), claim("x"));
         arb.request(t(B, 1), claim("y"));
         arb.request(t(C, 1), claim("z"));
@@ -276,7 +398,7 @@ mod tests {
             vec![answer(
                 t(C, 2),
                 CoordOutcome::Deadlock {
-                    cycle: vec![C, A, B, C]
+                    cycle: vec![r(C), r(A), r(B), r(C)]
                 }
             )]
         );
@@ -292,13 +414,13 @@ mod tests {
 
     #[test]
     fn notify_wakes_every_listener_once() {
-        let mut arb = Arbiter::default();
-        let listen = CoordRequest::Listen {
+        let mut arb = Arbiter::new(HOST);
+        let listen = ResourceRequest::Listen {
             topic: "build".to_owned(),
         };
         assert_eq!(arb.request(t(A, 1), listen.clone()), Vec::new());
         assert_eq!(arb.request(t(B, 1), listen), Vec::new());
-        let notify = CoordRequest::Notify {
+        let notify = ResourceRequest::Notify {
             topic: "build".to_owned(),
             message: "green".to_owned(),
         };
@@ -321,11 +443,96 @@ mod tests {
     }
 
     #[test]
-    fn holdings_are_learned_again_after_a_restart() {
-        let mut arb = Arbiter::default();
-        arb.holding(A, vec!["x".to_owned()]);
-        arb.holding(B, vec!["x".to_owned(), "y".to_owned()]);
+    fn a_report_of_holdings_replaces_what_the_session_held() {
+        let mut arb = Arbiter::new(HOST);
+        assert_eq!(
+            arb.holding(A, vec!["x".to_owned(), "y".to_owned()]),
+            Vec::new()
+        );
+        // Another session cannot take what A reported first.
+        arb.holding(B, vec!["x".to_owned(), "z".to_owned()]);
         assert_eq!(arb.holder("x"), Some(A));
-        assert_eq!(arb.holder("y"), Some(B));
+        assert_eq!(arb.holder("z"), Some(B));
+        assert_eq!(arb.request(t(C, 1), wait("y")), Vec::new());
+        // A reconnects and no longer holds y: C gets it.
+        assert_eq!(
+            arb.holding(A, vec!["x".to_owned()]),
+            vec![answer(t(C, 1), CoordOutcome::Held)]
+        );
+        assert_eq!(arb.holder("y"), Some(C));
+    }
+
+    #[test]
+    fn every_change_to_the_table_is_recorded() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("x"));
+        arb.request(t(B, 1), wait("x"));
+        arb.request(t(A, 2), release("x"));
+        let granted = |to| Change::Granted {
+            resource: "x".to_owned(),
+            to,
+        };
+        let freed = Change::Freed {
+            resource: "x".to_owned(),
+        };
+        assert_eq!(arb.take_changes(), vec![granted(A), freed, granted(B)]);
+        assert_eq!(arb.take_changes(), Vec::new());
+    }
+
+    #[test]
+    fn session_waits_and_resource_waits_form_one_graph() {
+        let mut arb = Arbiter::new(HOST);
+        // A holds x and waits for session B.
+        arb.request(t(A, 1), claim("x"));
+        assert_eq!(arb.wait_for_session(t(A, 2), B), Ok(()));
+        // B claiming x could never succeed.
+        assert_eq!(
+            arb.request(t(B, 1), claim("x")),
+            vec![answer(
+                t(B, 1),
+                CoordOutcome::Deadlock {
+                    cycle: vec![r(B), r(A), r(B)]
+                }
+            )]
+        );
+        // Nor may B wait for it, or for A.
+        assert!(matches!(
+            arb.request(t(B, 2), wait("x"))[0].outcome,
+            CoordOutcome::Deadlock { .. }
+        ));
+        assert_eq!(
+            arb.wait_for_session(t(B, 3), A),
+            Err(CoordOutcome::Deadlock {
+                cycle: vec![r(B), r(A), r(B)]
+            })
+        );
+        // C is outside the cycle: it just finds x busy.
+        assert_eq!(
+            arb.request(t(C, 1), claim("x")),
+            vec![answer(t(C, 1), CoordOutcome::Busy { holder: A })]
+        );
+        // Once A's wait is over, B may wait for A.
+        arb.session_waited(t(A, 2));
+        assert_eq!(arb.wait_for_session(t(B, 3), A), Ok(()));
+        // A session never waits for itself.
+        assert!(arb.wait_for_session(t(C, 2), C).is_err());
+    }
+
+    #[test]
+    fn a_frozen_session_keeps_what_it_holds() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("x"));
+        arb.request(t(B, 1), claim("y"));
+        assert_eq!(arb.request(t(A, 2), wait("y")), Vec::new());
+        arb.frozen(A);
+        assert_eq!(arb.holder("x"), Some(A));
+        // A's own wait went with its connection.
+        assert_eq!(
+            arb.request(t(B, 2), release("y")),
+            vec![answer(t(B, 2), CoordOutcome::Released)]
+        );
+        // It dies at last: x is free.
+        assert_eq!(arb.gone(A), Vec::new());
+        assert_eq!(arb.holder("x"), None);
     }
 }

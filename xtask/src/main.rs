@@ -25,8 +25,8 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
-        ["e2e"] => e2e(None),
-        ["e2e", "--agent"] => e2e(Some("agents")),
+        ["e2e"] => e2e(&["workers", "sessions"]),
+        ["e2e", "--agent"] => e2e(&["agents"]),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
         ["android-build", "--release"] => android::build(true),
@@ -46,7 +46,8 @@ fn main() -> ExitCode {
 
 /// Builds the host's binaries, then runs the tests that start them as real
 /// processes (they are ignored by a plain `cargo test`).
-fn e2e(test: Option<&str>) -> Result<(), String> {
+/// Builds the binaries, then runs the ignored tests of the `tests` targets.
+fn e2e(tests: &[&str]) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let root = workspace_root();
     let run = |args: &[&str], bins: Option<&Path>| {
@@ -79,20 +80,12 @@ fn e2e(test: Option<&str>) -> Result<(), String> {
         None,
     )?;
     let bins = root.join("target").join("debug");
-    run(
-        &[
-            "test",
-            "--locked",
-            "-p",
-            "testkit",
-            "--test",
-            test.unwrap_or("workers"),
-            "--",
-            "--ignored",
-            "--nocapture",
-        ],
-        Some(&bins),
-    )
+    let mut args = vec!["test", "--locked", "-p", "testkit"];
+    for test in tests {
+        args.extend(["--test", test]);
+    }
+    args.extend(["--", "--ignored", "--nocapture"]);
+    run(&args, Some(&bins))
 }
 
 fn check_layers() -> Result<(), String> {

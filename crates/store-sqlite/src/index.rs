@@ -4,25 +4,38 @@ use std::path::Path;
 
 use core_ports::{IndexStore, PortError, PortResult, SearchHit, SessionEntry};
 use core_schema::ids::{MessageId, Seq, SessionId, UnixMillis};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::db::{Db, configure, from_sql, sql, to_sql};
 use crate::layout::{OpenError, StoreRoot};
+use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 1;
+pub const INDEX_DB_VERSION: i32 = 2;
+
+fn sessions_schema() -> String {
+    format!(
+        "CREATE TABLE sessions (
+            id BLOB PRIMARY KEY,
+            title TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            max_updated_seq INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,{}
+        ) STRICT, WITHOUT ROWID;",
+        lineage::COLUMNS
+    )
+}
 
 const SCHEMA: &str = "
-CREATE TABLE sessions (
-    id BLOB PRIMARY KEY,
-    title TEXT NOT NULL,
-    agent TEXT NOT NULL,
-    worktree TEXT NOT NULL,
-    max_updated_seq INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
 CREATE INDEX sessions_by_update ON sessions (updated_at DESC, id);
+-- What live workers hold (design §6): written before a claim is granted,
+-- replaced by each Holding report, deleted on release or death.
+CREATE TABLE coord_claims (
+    resource TEXT PRIMARY KEY,
+    session BLOB NOT NULL CHECK (length(session) = 16)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE message_text (
     id INTEGER PRIMARY KEY,
     session BLOB NOT NULL,
@@ -51,6 +64,7 @@ END;
 #[derive(Debug)]
 pub struct SqliteIndexStore {
     db: Db,
+    recreated: bool,
 }
 
 impl SqliteIndexStore {
@@ -73,7 +87,8 @@ impl SqliteIndexStore {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(err)?;
-        if version != INDEX_DB_VERSION {
+        let recreated = version != INDEX_DB_VERSION;
+        if recreated {
             if version != 0 {
                 drop(conn);
                 for suffix in ["", "-wal", "-shm"] {
@@ -88,6 +103,7 @@ impl SqliteIndexStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err)?;
+            tx.execute_batch(&sessions_schema()).map_err(err)?;
             tx.execute_batch(SCHEMA).map_err(err)?;
             tx.pragma_update(None, "user_version", INDEX_DB_VERSION)
                 .map_err(err)?;
@@ -97,7 +113,14 @@ impl SqliteIndexStore {
             path: path.clone(),
             source,
         })?;
-        Ok(Self { db })
+        Ok(Self { db, recreated })
+    }
+
+    /// Whether this open created the index empty: it was missing or from
+    /// another build, and everything only it recorded is gone.
+    #[must_use]
+    pub fn was_recreated(&self) -> bool {
+        self.recreated
     }
 
     fn connect(path: &Path) -> rusqlite::Result<Connection> {
@@ -111,6 +134,12 @@ impl SqliteIndexStore {
         configure(&conn, false)?;
         Ok(conn)
     }
+}
+
+fn session_id(bytes: Vec<u8>) -> PortResult<SessionId> {
+    Ok(SessionId(bytes.try_into().map_err(|_| {
+        PortError::Corrupt("session id is not 16 bytes".to_owned())
+    })?))
 }
 
 fn session_exists(conn: &Connection, id: SessionId) -> PortResult<bool> {
@@ -219,20 +248,32 @@ fn search(conn: &Connection, query: &str, limit: u32) -> PortResult<Vec<SearchHi
 impl IndexStore for SqliteIndexStore {
     fn upsert_session(&self, entry: SessionEntry) -> impl Future<Output = PortResult<()>> + Send {
         self.db.call(move |conn| {
+            let mut values = vec![
+                Value::Blob(entry.id.0.to_vec()),
+                Value::Text(entry.title),
+                Value::Text(entry.agent),
+                Value::Integer(to_sql(entry.max_updated_seq.0, "max_updated_seq")?),
+                Value::Integer(to_sql(entry.updated_at.0, "updated_at")?),
+            ];
+            values.extend(lineage::values(
+                &entry.workspace,
+                entry.parent,
+                entry.budget,
+            ));
+            let updates = ["title", "agent", "max_updated_seq", "updated_at"]
+                .into_iter()
+                .chain(lineage::NAMES.split(',').map(str::trim))
+                .map(|c| format!("{c} = excluded.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             conn.execute(
-                "INSERT INTO sessions (id, title, agent, worktree, max_updated_seq, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (id) DO UPDATE SET title = excluded.title, agent = excluded.agent,
-                 worktree = excluded.worktree, max_updated_seq = excluded.max_updated_seq,
-                 updated_at = excluded.updated_at",
-                params![
-                    &entry.id.0[..],
-                    entry.title,
-                    entry.agent,
-                    entry.worktree,
-                    to_sql(entry.max_updated_seq.0, "max_updated_seq")?,
-                    to_sql(entry.updated_at.0, "updated_at")?,
-                ],
+                &format!(
+                    "INSERT INTO sessions (id, title, agent, max_updated_seq, updated_at, {})
+                     VALUES ({}) ON CONFLICT (id) DO UPDATE SET {updates}",
+                    lineage::NAMES,
+                    lineage::placeholders(values.len())
+                ),
+                rusqlite::params_from_iter(values),
             )
             .map_err(sql)?;
             Ok(())
@@ -260,10 +301,11 @@ impl IndexStore for SqliteIndexStore {
     fn sessions(&self) -> impl Future<Output = PortResult<Vec<SessionEntry>>> + Send {
         self.db.call(|conn| {
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, title, agent, worktree, max_updated_seq, updated_at FROM sessions
+                .prepare_cached(&format!(
+                    "SELECT id, title, agent, max_updated_seq, updated_at, {} FROM sessions
                      ORDER BY updated_at DESC, id",
-                )
+                    lineage::NAMES
+                ))
                 .map_err(sql)?;
             let rows = stmt
                 .query_map([], |r| {
@@ -271,21 +313,22 @@ impl IndexStore for SqliteIndexStore {
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
+                        lineage::raw(r, 5)?,
                     ))
                 })
                 .map_err(sql)?;
             rows.map(|row| {
-                let (id, title, agent, worktree, max, updated) = row.map_err(sql)?;
+                let (id, title, agent, max, updated, raw) = row.map_err(sql)?;
+                let (workspace, parent, budget) = lineage::decode(raw)?;
                 Ok(SessionEntry {
-                    id: SessionId(id.try_into().map_err(|_| {
-                        PortError::Corrupt("session id is not 16 bytes".to_owned())
-                    })?),
+                    id: session_id(id)?,
                     title,
                     agent,
-                    worktree,
+                    workspace,
+                    parent,
+                    budget,
                     max_updated_seq: Seq(from_sql(max, "max_updated_seq")?),
                     updated_at: UnixMillis(from_sql(updated, "updated_at")?),
                 })
@@ -331,6 +374,79 @@ impl IndexStore for SqliteIndexStore {
     ) -> impl Future<Output = PortResult<Vec<SearchHit>>> + Send {
         let query = query.to_owned();
         self.db.call(move |conn| search(conn, &query, limit))
+    }
+
+    fn claims(&self) -> impl Future<Output = PortResult<Vec<(String, SessionId)>>> + Send {
+        self.db.call(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT resource, session FROM coord_claims ORDER BY resource")
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(sql)?;
+            rows.map(|row| {
+                let (resource, session) = row.map_err(sql)?;
+                Ok((resource, session_id(session)?))
+            })
+            .collect()
+        })
+    }
+
+    fn grant_claim(
+        &self,
+        resource: String,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send {
+        self.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO coord_claims (resource, session) VALUES (?1, ?2)
+                 ON CONFLICT (resource) DO UPDATE SET session = excluded.session",
+                params![resource, &session.0[..]],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    fn release_claim(&self, resource: String) -> impl Future<Output = PortResult<()>> + Send {
+        self.db.call(move |conn| {
+            conn.execute("DELETE FROM coord_claims WHERE resource = ?1", [resource])
+                .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    fn replace_claims(
+        &self,
+        session: SessionId,
+        resources: Vec<String>,
+    ) -> impl Future<Output = PortResult<()>> + Send {
+        self.db.call(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            tx.execute(
+                "DELETE FROM coord_claims WHERE session = ?1",
+                [&session.0[..]],
+            )
+            .map_err(sql)?;
+            {
+                let mut insert = tx
+                    .prepare_cached(
+                        "INSERT INTO coord_claims (resource, session) VALUES (?1, ?2)
+                         ON CONFLICT (resource) DO UPDATE SET session = excluded.session",
+                    )
+                    .map_err(sql)?;
+                for resource in resources {
+                    insert
+                        .execute(params![resource, &session.0[..]])
+                        .map_err(sql)?;
+                }
+            }
+            tx.commit().map_err(sql)
+        })
     }
 }
 

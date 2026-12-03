@@ -30,6 +30,7 @@ sha2 = "0.11"
 similar = "2.7"
 tempfile = "3.27"
 thiserror = { version = "2.0.21", default-features = false }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 tokio = { version = "1.52", features = ["rt", "time", "sync", "macros"] }
 uniffi = "0.33"
 zstd = "0.14"

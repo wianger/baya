@@ -13,6 +13,7 @@ use core_ports::{
     Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
 use core_schema::codec::MAX_FRAME_LEN;
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
 use core_schema::ids::{
     BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
@@ -21,10 +22,26 @@ use core_schema::term::{Row, TermFrame};
 
 #[must_use]
 pub fn origin(session: SessionId) -> SessionOrigin {
+    let root = SessionRef {
+        host: DeviceId([7; 32]),
+        session: SessionId([8; 16]),
+    };
     SessionOrigin {
         session,
         agent: "claude".to_owned(),
-        worktree: "/work/tree".to_owned(),
+        workspace: Workspace {
+            mode: WorkspaceMode::Snapshot,
+            path: "/work/tree".to_owned(),
+            base: Some("0123abcd".to_owned()),
+        },
+        parent: Some(SessionRef {
+            host: DeviceId([6; 32]),
+            session: SessionId([5; 16]),
+        }),
+        budget: Some(SpawnBudget {
+            remaining_depth: 1,
+            root,
+        }),
         created_at: UnixMillis(1_000),
     }
 }
@@ -216,11 +233,30 @@ pub async fn event_store<S: EventStore>(store: &S) {
 }
 
 fn entry(id: u8, updated_at: u64) -> SessionEntry {
+    // Odd sessions are roots in a plain directory; even ones are children.
+    let child = id.is_multiple_of(2);
+    let root = SessionRef {
+        host: DeviceId([id; 32]),
+        session: SessionId([id.wrapping_add(1); 16]),
+    };
     SessionEntry {
         id: SessionId([id; 16]),
         title: format!("session {id}"),
         agent: "codex".to_owned(),
-        worktree: "/w".to_owned(),
+        workspace: Workspace {
+            mode: if child {
+                WorkspaceMode::Worktree
+            } else {
+                WorkspaceMode::Direct
+            },
+            path: "/w".to_owned(),
+            base: child.then(|| "abc".to_owned()),
+        },
+        parent: child.then_some(root),
+        budget: child.then_some(SpawnBudget {
+            remaining_depth: 2,
+            root,
+        }),
         max_updated_seq: Seq(u64::from(id)),
         updated_at: UnixMillis(updated_at),
     }
@@ -338,6 +374,39 @@ pub async fn index_store<S: IndexStore>(store: &S) {
         store.remove_session(SessionId([1; 16])).await,
         Err(PortError::NotFound)
     );
+    claims(store).await;
+}
+
+/// The coordination claims of an [`IndexStore`].
+async fn claims<S: IndexStore>(store: &S) {
+    let (a, b) = (SessionId([1; 16]), SessionId([2; 16]));
+    let claims = |list: &[(&str, SessionId)]| {
+        list.iter()
+            .map(|(r, s)| ((*r).to_owned(), *s))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(store.claims().await.unwrap(), Vec::new());
+    store.grant_claim("r2".to_owned(), a).await.unwrap();
+    store.grant_claim("r1".to_owned(), a).await.unwrap();
+    store.grant_claim("r3".to_owned(), b).await.unwrap();
+    assert_eq!(
+        store.claims().await.unwrap(),
+        claims(&[("r1", a), ("r2", a), ("r3", b)]),
+        "ordered by resource"
+    );
+    store.release_claim("r2".to_owned()).await.unwrap();
+    store.release_claim("never".to_owned()).await.unwrap();
+    store
+        .replace_claims(b, vec!["r4".to_owned(), "r1".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.claims().await.unwrap(),
+        claims(&[("r1", b), ("r4", b)]),
+        "a report replaces the session's rows and takes over what it names"
+    );
+    store.replace_claims(b, Vec::new()).await.unwrap();
+    assert_eq!(store.claims().await.unwrap(), Vec::new());
 }
 
 /// # Panics

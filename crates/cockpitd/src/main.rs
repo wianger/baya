@@ -1,14 +1,17 @@
-//! `cockpitd --root <data dir>`: the host daemon. So far (P5) it finds the
-//! host's workers, reconnects to them after any restart of its own, and
-//! arbitrates their coordination. It prints what it sees, one line each:
-//! `live <session>`, `dead <session>`, `lost <session> <why>`.
+//! `cockpitd --root <data dir>`: the host daemon. So far (P6) it finds the
+//! host's workers, reconnects to them after any restart of its own,
+//! arbitrates their coordination and carries out the session primitives.
+//! It prints what it sees, one line each: `host <id>` first, then
+//! `live <session>`, `dead <session>`, `lost <session> <why>`,
+//! `unresponsive <session> <resources held, comma-separated>` and
+//! `warning <text>`.
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cockpitd::workers::{self, Report};
+use cockpitd::daemon::{self, Report, Settings};
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
 
@@ -20,6 +23,18 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn line(report: Report) -> String {
+    match report {
+        Report::Live(session) => format!("live {}", hex(&session.0)),
+        Report::Dead(session) => format!("dead {}", hex(&session.0)),
+        Report::Lost { session, why } => format!("lost {} {why}", hex(&session.0)),
+        Report::Unresponsive { session, holding } => {
+            format!("unresponsive {} {}", hex(&session.0), holding.join(","))
+        }
+        Report::Warning(text) => format!("warning {text}"),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [flag, root] = args.as_slice() else {
@@ -28,7 +43,6 @@ fn main() -> ExitCode {
     if flag != "--root" {
         return fail("usage: cockpitd --root <data dir>");
     }
-    let dir = PathBuf::from(root).join("run").join("workers");
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -36,23 +50,28 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(e) => return fail(&format!("cannot start the async runtime: {e}")),
     };
+    let settings = Settings {
+        root: PathBuf::from(root),
+        scan_every: SCAN_EVERY,
+    };
     runtime.block_on(async move {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(workers::supervise(LocalIpc, dir, reports, SCAN_EVERY));
+        let daemon = match daemon::open(LocalIpc, settings, reports).await {
+            Ok(daemon) => daemon,
+            Err(e) => return fail(&e),
+        };
         let mut stdout = std::io::stdout();
+        let host = format!("host {}", hex(&daemon.host().0));
+        tokio::spawn(daemon.run());
+        let mut print = |text: &str| writeln!(stdout, "{text}").and_then(|()| stdout.flush());
+        if print(&host).is_err() {
+            return ExitCode::SUCCESS;
+        }
         while let Some(report) = seen.recv().await {
-            let line = match report {
-                Report::Live(session) => format!("live {}", hex(&session.0)),
-                Report::Dead(session) => format!("dead {}", hex(&session.0)),
-                Report::Lost { session, why } => format!("lost {} {why}", hex(&session.0)),
-            };
-            if writeln!(stdout, "{line}")
-                .and_then(|()| stdout.flush())
-                .is_err()
-            {
+            if print(&line(report)).is_err() {
                 break;
             }
         }
-    });
-    ExitCode::SUCCESS
+        ExitCode::SUCCESS
+    })
 }

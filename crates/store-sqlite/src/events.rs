@@ -8,24 +8,32 @@ use core_ports::{EventStore, PortError, PortResult, SessionMeta, SessionOrigin};
 use core_schema::codec;
 use core_schema::event::{Event, Persisted};
 use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::db::{Db, configure, from_sql, sql, to_sql};
 use crate::layout::{OpenError, StoreRoot, hex};
+use crate::lineage;
 
 /// Layout version of a session file. Event bodies are postcard, so a file
 /// is also tied to `SCHEMA_HASH`, which it records.
-pub const SESSION_DB_VERSION: i32 = 2;
+pub const SESSION_DB_VERSION: i32 = 3;
+
+/// The `info` table: the session's origin, written once.
+fn info_schema() -> String {
+    format!(
+        "CREATE TABLE info (
+            id INTEGER PRIMARY KEY CHECK (id = 0),
+            schema_hash BLOB NOT NULL,
+            session BLOB NOT NULL,
+            agent TEXT NOT NULL,
+            created_at INTEGER NOT NULL,{}
+        ) STRICT;",
+        lineage::COLUMNS
+    )
+}
 
 const SCHEMA: &str = "
-CREATE TABLE info (
-    id INTEGER PRIMARY KEY CHECK (id = 0),
-    schema_hash BLOB NOT NULL,
-    session BLOB NOT NULL,
-    agent TEXT NOT NULL,
-    worktree TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-) STRICT;
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 0),
     fence_epoch INTEGER NOT NULL,
@@ -143,20 +151,31 @@ impl SqliteEventStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(&err)?;
+        tx.execute_batch(&info_schema()).map_err(&err)?;
         tx.execute_batch(SCHEMA).map_err(&err)?;
+        let created_at =
+            to_sql(origin.created_at.0, "created_at").map_err(|e| OpenError::Corrupt {
+                path: path.to_owned(),
+                reason: e.to_string(),
+            })?;
+        let mut values = vec![
+            Value::Blob(core_schema::SCHEMA_HASH.to_vec()),
+            Value::Blob(origin.session.0.to_vec()),
+            Value::Text(origin.agent.clone()),
+            Value::Integer(created_at),
+        ];
+        values.extend(lineage::values(
+            &origin.workspace,
+            origin.parent,
+            origin.budget,
+        ));
         tx.execute(
-            "INSERT INTO info (id, schema_hash, session, agent, worktree, created_at)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5)",
-            params![
-                &core_schema::SCHEMA_HASH[..],
-                &origin.session.0[..],
-                origin.agent,
-                origin.worktree,
-                to_sql(origin.created_at.0, "created_at").map_err(|e| OpenError::Corrupt {
-                    path: path.to_owned(),
-                    reason: e.to_string(),
-                })?,
-            ],
+            &format!(
+                "INSERT INTO info (id, schema_hash, session, agent, created_at, {}) VALUES (0, {})",
+                lineage::NAMES,
+                lineage::placeholders(values.len())
+            ),
+            rusqlite::params_from_iter(values),
         )
         .map_err(&err)?;
         tx.pragma_update(None, "user_version", SESSION_DB_VERSION)
@@ -197,17 +216,28 @@ impl SqliteEventStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(corrupt(format!("journal_mode is {mode}, WAL required")));
         }
-        let (schema_hash, session, agent, worktree, created_at): (
+        let (schema_hash, session, agent, created_at, raw): (
             Vec<u8>,
             Vec<u8>,
-            String,
             String,
             i64,
+            lineage::Raw,
         ) = conn
             .query_row(
-                "SELECT schema_hash, session, agent, worktree, created_at FROM info WHERE id = 0",
+                &format!(
+                    "SELECT schema_hash, session, agent, created_at, {} FROM info WHERE id = 0",
+                    lineage::NAMES
+                ),
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        lineage::raw(r, 4)?,
+                    ))
+                },
             )
             .map_err(&err)?;
         if schema_hash != core_schema::SCHEMA_HASH {
@@ -220,10 +250,14 @@ impl SqliteEventStore {
         if session != id.0 {
             return Err(corrupt(format!("holds session {}", hex(&session))));
         }
+        let (workspace, parent, budget) =
+            lineage::decode(raw).map_err(|e| corrupt(e.to_string()))?;
         let origin = SessionOrigin {
             session: id,
             agent,
-            worktree,
+            workspace,
+            parent,
+            budget,
             created_at: UnixMillis(
                 from_sql(created_at, "created_at").map_err(|e| corrupt(e.to_string()))?,
             ),

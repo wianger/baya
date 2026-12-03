@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace};
 use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
     BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
@@ -137,12 +138,18 @@ pub trait Transport: Send + Sync {
 // ---------------------------------------------------------------- storage
 
 /// What a session was started as. Written once when its log is created, so
-/// the log alone is enough to rebuild the host's index.
+/// the log alone is enough to rebuild the host's index, the collaboration
+/// tree's lineage included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionOrigin {
     pub session: SessionId,
     pub agent: String,
-    pub worktree: String,
+    pub workspace: Workspace,
+    /// The session that spawned it, possibly on another host.
+    pub parent: Option<SessionRef>,
+    /// `None` for a root session, whose own budget is
+    /// [`SpawnBudget::ROOT_DEPTH`] below itself.
+    pub budget: Option<SpawnBudget>,
     pub created_at: UnixMillis,
 }
 
@@ -192,7 +199,9 @@ pub struct SessionEntry {
     pub id: SessionId,
     pub title: String,
     pub agent: String,
-    pub worktree: String,
+    pub workspace: Workspace,
+    pub parent: Option<SessionRef>,
+    pub budget: Option<SpawnBudget>,
     pub max_updated_seq: Seq,
     pub updated_at: UnixMillis,
 }
@@ -220,6 +229,21 @@ pub trait IndexStore: Send + Sync {
         query: &str,
         limit: u32,
     ) -> impl Future<Output = PortResult<Vec<SearchHit>>> + Send;
+    /// Every recorded coordination claim: resource and holder.
+    fn claims(&self) -> impl Future<Output = PortResult<Vec<(String, SessionId)>>> + Send;
+    /// Records that `session` holds `resource`, replacing any holder.
+    fn grant_claim(
+        &self,
+        resource: String,
+        session: SessionId,
+    ) -> impl Future<Output = PortResult<()>> + Send;
+    fn release_claim(&self, resource: String) -> impl Future<Output = PortResult<()>> + Send;
+    /// Replaces everything recorded for `session` with `resources`.
+    fn replace_claims(
+        &self,
+        session: SessionId,
+        resources: Vec<String>,
+    ) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 /// Content-addressed blobs.
