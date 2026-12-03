@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="spike_ticket">入网票据</string>
+    <string name="spike_enroll">接入主机</string>
+    <string name="spike_connect">连接</string>
+    <string name="spike_disconnect">断开</string>
+    <string name="spike_host">主机：%1$s</string>
+    <string name="spike_path">路径：%1$s</string>
+    <string name="spike_ticks">第 %1$d 拍 · 丢失 %2$d · 最长停顿 %3$d ms</string>
+    <string name="spike_upgrade">主机 %1$s 运行 %2$s，协议版本不同，请同步升级两端。</string>
+</resources>

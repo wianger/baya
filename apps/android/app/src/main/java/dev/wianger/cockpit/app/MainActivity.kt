@@ -1,30 +1,44 @@
 package dev.wianger.cockpit.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import dev.wianger.cockpit.core.CoreInfo
+import dev.wianger.cockpit.core.SpikeController
+import dev.wianger.cockpit.feature.trust.SpikeScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val controller = SpikeController.get(this)
+        if (savedInstanceState == null) handle(intent, controller)
         setContent {
             MaterialTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text("Cockpit core ${CoreInfo.version}")
-                    }
-                }
+                Surface { SpikeScreen(controller) }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent, SpikeController.get(this))
+    }
+
+    /** `adb shell am start … --es ticket cockpit-enroll:…` enrolls, then connects. */
+    private fun handle(
+        intent: Intent,
+        controller: SpikeController,
+    ) {
+        intent.getStringExtra(EXTRA_TICKET)?.let { controller.enroll(it, thenConnect = true) }
+        if (intent.getBooleanExtra(EXTRA_CONNECT, false)) controller.connect()
+    }
+
+    private companion object {
+        const val EXTRA_TICKET = "ticket"
+        const val EXTRA_CONNECT = "connect"
     }
 }

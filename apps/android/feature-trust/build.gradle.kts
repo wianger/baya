@@ -9,4 +9,5 @@ android {
 
 dependencies {
     implementation(project(":core"))
+    implementation(libs.androidx.lifecycle.runtime.compose)
 }

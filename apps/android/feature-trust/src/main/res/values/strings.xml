@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="spike_ticket">Enrollment ticket</string>
+    <string name="spike_enroll">Enroll host</string>
+    <string name="spike_connect">Connect</string>
+    <string name="spike_disconnect">Disconnect</string>
+    <string name="spike_host">Host: %1$s</string>
+    <string name="spike_path">Path: %1$s</string>
+    <string name="spike_ticks">Tick %1$d · gaps %2$d · longest stall %3$d ms</string>
+    <string name="spike_upgrade">Host %1$s runs %2$s, which speaks another protocol version. Upgrade both sides to the same build.</string>
+</resources>

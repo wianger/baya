@@ -10,4 +10,5 @@ android {
 
 dependencies {
     implementation(project(":ffi"))
+    api(libs.kotlinx.coroutines.android)
 }
