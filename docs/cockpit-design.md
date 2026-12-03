@@ -394,7 +394,7 @@ contracts/      # hello.bin, schema_hash.txt, cert/crl/backup 向量, HPKE 推�
 遗留：
 - 已列入后续阶段：P7 前台服务与国内私有 relay，P8 非对称 UDP 下的直连超时。GitHub CI 全绿（run 47047316816：rust Linux / rust windows-2022 / deny / android），ipc-local 全部测试在 Windows 上通过。
 
-### 2026-12-03 · P4
+### 2026-12-03 · P4（完成）
 
 hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`、`events.rs`、`terminals.rs`、`addr.rs`），不移植旧 `core.ts`。
 
@@ -432,4 +432,6 @@ hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`
 - CI 安装固定版本 hc 0.1.23（releases.herdr.dev，sha256 校验），以 `COCKPIT_HC` 提供给测试；Linux 与 Windows 都跑真实 hc。本地 Windows（hc 0.1.23）上 term-herdr 全部测试通过。
 
 P3 修正（P4 的 Windows CI 暴露）：主机丢弃 `Enrolled`（持久化失败）时，被丢弃的 QUIC 发送流会正常 finish，Admin 可能先读到一个干净的空流尾（报 “truncated frame”），而不是连接错误。现在未回复的 `Enrolled` 在 drop 时 reset 回复流并关闭连接，Admin 只会看到连接错误。该测试在本地 Windows 上连跑 20 次通过。
+
+验收结论：GitHub CI 全绿（run 47066821454：rust Linux / rust windows-2022 / deny / android）。两个平台都对真实 hc 0.1.23 跑过运行时契约与端到端测试，包括 viewer 落后后的重绘收敛。
 
