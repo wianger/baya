@@ -88,6 +88,8 @@ fn gc_never_deletes_a_blob_it_must_keep() {
                 let blob = blobs.put(content(round), "x/ref".to_owned()).await.unwrap();
                 let meta = SessionMeta {
                     fence_epoch: FenceEpoch(1),
+                    acp_version: 2,
+                    agent_session: None,
                     next_seq: Seq(seq + 1),
                     turn: TurnId(0),
                     updated_at: UnixMillis(seq),

@@ -31,6 +31,8 @@ fn title(seq: u64) -> Persisted {
 fn meta(next: u64) -> SessionMeta {
     SessionMeta {
         fence_epoch: FenceEpoch(1),
+        acp_version: 2,
+        agent_session: None,
         next_seq: Seq(next),
         turn: TurnId(0),
         updated_at: UnixMillis(next),

@@ -39,6 +39,8 @@ fn worker(root: StoreRoot, id: SessionId) -> std::thread::JoinHandle<()> {
             for seq in 1..=WRITES {
                 let meta = SessionMeta {
                     fence_epoch: FenceEpoch(1),
+                    acp_version: 2,
+                    agent_session: None,
                     next_seq: Seq(seq + 1),
                     turn: TurnId(0),
                     updated_at: UnixMillis(seq),

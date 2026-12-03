@@ -124,9 +124,14 @@ pub struct SessionOrigin {
 }
 
 /// Per-session bookkeeping persisted next to the events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMeta {
     pub fence_epoch: FenceEpoch,
+    /// The ACP protocol version negotiated with the agent; 0 before the
+    /// first connection.
+    pub acp_version: u16,
+    /// The agent's own ID for the session, to resume it after a restart.
+    pub agent_session: Option<String>,
     /// Every stored `updated_seq` is below it.
     pub next_seq: Seq,
     pub turn: TurnId,
@@ -141,7 +146,7 @@ pub trait EventStore: Send + Sync {
     /// changes nothing. Refused unless `0 < created_seq <= updated_seq` for
     /// every event, every `updated_seq` is unused in the
     /// log, above the stored version of its entity and below
-    /// `meta.next_seq`; a stored `created_seq` never changes; no field of
+    /// `meta.next_seq`; a stored `created_seq` never changes; no counter in
     /// `meta` goes backwards.
     fn write(
         &self,

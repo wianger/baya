@@ -1,0 +1,370 @@
+//! The session core: turns, queue, steering, approvals and the fence.
+
+use std::sync::Arc;
+
+use acp_worker::core::{AgentCommand, Core, SteerPolicy, Steering};
+use acp_worker::patch::{AgentApproval, ApprovalChoice, ApprovalPatch, Canonical};
+use core_schema::event::{
+    Activity, AgentInfo, ApprovalKind, Block, BlockContent, Decision, Event, EventKey, Role,
+    StateField, StopReason,
+};
+use core_schema::ids::{DeviceId, FenceEpoch, MessageId, PromptId, RequestId, TurnId, UnixMillis};
+use core_schema::worker::{WorkerError, WorkerReply};
+use testkit::SeqRng;
+
+const NOW: UnixMillis = UnixMillis(1_000);
+
+fn core(steering: Steering) -> Core {
+    let mut core = Core::start(Vec::new(), None, steering, Arc::new(SeqRng::new(7)));
+    core.agent_ready(info(), "agent-1".to_owned(), steering);
+    core.take_effects();
+    core
+}
+
+fn info() -> AgentInfo {
+    AgentInfo {
+        name: "fake".to_owned(),
+        title: None,
+        version: "1".to_owned(),
+        protocol: 2,
+    }
+}
+
+fn text(s: &str) -> Vec<Block> {
+    vec![Block {
+        id: core_schema::ids::BlockId(0),
+        content: BlockContent::Text(s.to_owned()),
+    }]
+}
+
+fn pid(n: u8) -> PromptId {
+    PromptId([n; 16])
+}
+
+fn activity(core: &mut Core, a: Activity) {
+    core.apply(Canonical::Activity(a), NOW);
+}
+
+fn idle(core: &mut Core) {
+    activity(
+        core,
+        Activity::Idle {
+            stop: Some(StopReason::EndTurn),
+        },
+    );
+}
+
+fn events(core: &mut Core) -> Vec<Event> {
+    core.take_effects()
+        .persisted
+        .into_iter()
+        .map(|p| p.event)
+        .collect()
+}
+
+fn ask(core: &mut Core, handle: u64) -> (RequestId, FenceEpoch) {
+    core.apply(
+        Canonical::Approval(ApprovalPatch {
+            handle: AgentApproval(handle),
+            tool: None,
+            tool_call: None,
+            command: None,
+            title: "Run tests".to_owned(),
+            summary: None,
+            options: vec![ApprovalChoice {
+                id: "allow".to_owned(),
+                label: "Allow".to_owned(),
+                kind: ApprovalKind::AllowOnce,
+            }],
+        }),
+        NOW,
+    );
+    core.take_effects()
+        .persisted
+        .into_iter()
+        .find_map(|p| match p.event {
+            Event::ApprovalRequested(r) => Some((r.request_id, r.fence_epoch)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_prompt_starts_a_turn_that_ends_when_the_agent_goes_idle() {
+    let mut core = core(Steering::Native);
+    assert_eq!(
+        core.prompt(pid(1), text("hi")),
+        Ok(WorkerReply::PromptAccepted { turn: TurnId(1) })
+    );
+    let effects = core.take_effects();
+    assert_eq!(
+        effects.agent,
+        vec![AgentCommand::Prompt {
+            turn: TurnId(1),
+            prompts: vec![(pid(1), text("hi"))],
+        }]
+    );
+    assert!(
+        effects
+            .persisted
+            .iter()
+            .any(|p| p.event == Event::TurnStarted { turn: TurnId(1) })
+    );
+    // An idle report before the agent was active is a stale snapshot.
+    idle(&mut core);
+    assert_eq!(core.running_turn(), Some(TurnId(1)));
+    activity(&mut core, Activity::Running);
+    idle(&mut core);
+    assert_eq!(core.running_turn(), None);
+    assert!(events(&mut core).contains(&Event::TurnEnded {
+        turn: TurnId(1),
+        stop: Some(StopReason::EndTurn),
+    }));
+}
+
+#[test]
+fn prompts_during_a_turn_queue_and_start_the_next_together() {
+    let mut core = core(Steering::Native);
+    core.prompt(pid(1), text("one")).unwrap();
+    activity(&mut core, Activity::Running);
+    assert_eq!(
+        core.prompt(pid(2), text("two")),
+        Ok(WorkerReply::PromptQueued {
+            turn_target: TurnId(2)
+        })
+    );
+    assert_eq!(
+        core.prompt(pid(3), text("three")),
+        Ok(WorkerReply::PromptQueued {
+            turn_target: TurnId(2)
+        })
+    );
+    // A retried prompt is recognized.
+    assert_eq!(
+        core.prompt(pid(2), text("two")),
+        Ok(WorkerReply::PromptQueued {
+            turn_target: TurnId(2)
+        })
+    );
+    core.take_effects();
+    idle(&mut core);
+    let effects = core.take_effects();
+    assert_eq!(
+        effects.agent,
+        vec![AgentCommand::Prompt {
+            turn: TurnId(2),
+            prompts: vec![(pid(2), text("two")), (pid(3), text("three"))],
+        }]
+    );
+    assert_eq!(
+        core.prompt(pid(1), text("one")),
+        Ok(WorkerReply::PromptAccepted { turn: TurnId(1) })
+    );
+}
+
+#[test]
+fn native_steering_joins_the_running_turn() {
+    let mut core = core(Steering::Native);
+    core.prompt(pid(1), text("go")).unwrap();
+    assert_eq!(
+        core.steer(TurnId(2), text("x")),
+        Err(WorkerError::NotRunning)
+    );
+    assert_eq!(
+        core.steer(TurnId(1), text("faster")),
+        Ok(WorkerReply::SteerAccepted { turn: TurnId(1) })
+    );
+    assert!(core.take_effects().agent.contains(&AgentCommand::Steer {
+        turn: TurnId(1),
+        content: text("faster"),
+    }));
+}
+
+#[test]
+fn emulated_steering_cancels_once_and_merges_into_the_next_turn() {
+    let steering = Steering::Emulated(SteerPolicy::CancelAndMerge);
+    let mut core = core(steering);
+    core.prompt(pid(1), text("go")).unwrap();
+    activity(&mut core, Activity::Running);
+    core.take_effects();
+    assert_eq!(
+        core.steer(TurnId(1), text("a")),
+        Ok(WorkerReply::SteerQueued {
+            turn_target: TurnId(2)
+        })
+    );
+    assert_eq!(
+        core.steer(TurnId(1), text("b")),
+        Ok(WorkerReply::SteerQueued {
+            turn_target: TurnId(2)
+        })
+    );
+    let agent = core.take_effects().agent;
+    assert_eq!(agent, vec![AgentCommand::Cancel { turn: TurnId(1) }]);
+    activity(
+        &mut core,
+        Activity::Idle {
+            stop: Some(StopReason::Cancelled),
+        },
+    );
+    let agent = core.take_effects().agent;
+    let [AgentCommand::Prompt { turn, prompts }] = agent.as_slice() else {
+        panic!("{agent:?}");
+    };
+    assert_eq!(*turn, TurnId(2));
+    let merged: Vec<_> = prompts.iter().map(|(_, c)| c.clone()).collect();
+    assert_eq!(merged, vec![text("a"), text("b")]);
+}
+
+#[test]
+fn queue_policy_waits_for_the_turn_to_end() {
+    let steering = Steering::Emulated(SteerPolicy::Queue);
+    let mut core = core(steering);
+    core.prompt(pid(1), text("go")).unwrap();
+    core.take_effects();
+    core.steer(TurnId(1), text("later")).unwrap();
+    assert_eq!(core.take_effects().agent, Vec::new());
+}
+
+#[test]
+fn approvals_resolve_once_within_their_fence() {
+    let mut core = core(Steering::Native);
+    core.prompt(pid(1), text("go")).unwrap();
+    activity(&mut core, Activity::Running);
+    core.take_effects();
+    let (request, fence) = ask(&mut core, 9);
+    let device = DeviceId([1; 32]);
+    assert_eq!(
+        core.resolve(
+            request,
+            FenceEpoch(fence.0 - 1),
+            device,
+            Decision::Cancelled
+        ),
+        Err(WorkerError::Stale)
+    );
+    assert_eq!(
+        core.resolve(
+            request,
+            fence,
+            device,
+            Decision::Selected("nope".to_owned())
+        ),
+        Err(WorkerError::Refused("no option \"nope\"".to_owned()))
+    );
+    assert_eq!(
+        core.resolve(
+            request,
+            fence,
+            device,
+            Decision::Selected("allow".to_owned())
+        ),
+        Ok(WorkerReply::Resolved)
+    );
+    assert!(core.take_effects().agent.contains(&AgentCommand::Resolve {
+        handle: AgentApproval(9),
+        decision: Decision::Selected("allow".to_owned()),
+    }));
+    assert_eq!(
+        core.resolve(request, fence, device, Decision::Cancelled),
+        Err(WorkerError::AlreadyResolved)
+    );
+    assert_eq!(
+        core.resolve(RequestId([0; 16]), fence, device, Decision::Cancelled),
+        Err(WorkerError::NotFound)
+    );
+}
+
+#[test]
+fn a_turn_ending_withdraws_its_questions_and_moves_the_fence() {
+    let mut core = core(Steering::Native);
+    core.prompt(pid(1), text("go")).unwrap();
+    activity(&mut core, Activity::Running);
+    let (request, fence) = ask(&mut core, 3);
+    idle(&mut core);
+    let effects = core.take_effects();
+    assert!(effects.agent.contains(&AgentCommand::Resolve {
+        handle: AgentApproval(3),
+        decision: Decision::Cancelled,
+    }));
+    core.prompt(pid(2), text("again")).unwrap();
+    assert!(core.fence() > fence);
+    assert_eq!(
+        core.resolve(request, fence, DeviceId([1; 32]), Decision::Cancelled),
+        Err(WorkerError::Stale)
+    );
+}
+
+#[test]
+fn an_agent_asking_while_idle_starts_a_turn() {
+    let mut core = core(Steering::Native);
+    ask(&mut core, 1);
+    assert_eq!(core.running_turn(), Some(TurnId(1)));
+}
+
+#[test]
+fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
+    let rng = Arc::new(SeqRng::new(1));
+    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone());
+    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    first.prompt(pid(1), text("go")).unwrap();
+    activity(&mut first, Activity::Running);
+    first.prompt(pid(2), text("queued")).unwrap();
+    let (request, fence) = ask(&mut first, 1);
+    first.take_effects();
+    let log = first.entities().since(core_schema::ids::Seq(0));
+    let meta = first.meta(NOW);
+
+    let mut second = Core::start(log, Some(meta), Steering::Native, rng);
+    assert!(second.fence() > fence);
+    assert_eq!(second.agent_session(), Some("agent-1"));
+    let restarted = events(&mut second);
+    assert!(restarted.iter().any(|e| matches!(
+        e,
+        Event::TurnEnded {
+            turn: TurnId(1),
+            stop: Some(StopReason::Error(_))
+        }
+    )));
+    assert_eq!(
+        second.resolve(request, fence, DeviceId([1; 32]), Decision::Cancelled),
+        Err(WorkerError::Stale)
+    );
+    // The queued prompt starts once the agent is back.
+    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    let agent = second.take_effects().agent;
+    assert_eq!(
+        agent,
+        vec![AgentCommand::Prompt {
+            turn: TurnId(2),
+            prompts: vec![(pid(2), text("queued"))],
+        }]
+    );
+}
+
+#[test]
+fn unmapped_messages_become_visible_notices() {
+    let mut core = core(Steering::Native);
+    core.apply(
+        Canonical::Gap {
+            raw: "{\"sessionUpdate\":\"x\"}".to_owned(),
+        },
+        NOW,
+    );
+    assert_eq!(core.gaps(), 1);
+    let notice = events(&mut core)
+        .into_iter()
+        .find(|e| matches!(e, Event::Notice(_)))
+        .unwrap();
+    assert!(matches!(notice.key(), EventKey::Notice(_)));
+    core.apply(
+        Canonical::MessageChunk {
+            id: MessageId("m".to_owned()),
+            role: Role::Agent,
+            content: BlockContent::Text("x".to_owned()),
+        },
+        NOW,
+    );
+    core.apply(Canonical::State(StateField::Title("t".to_owned())), NOW);
+    assert_eq!(core.take_effects().persisted.len(), 2);
+}

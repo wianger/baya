@@ -1,0 +1,315 @@
+//! The worker's connection to its agent: starts the agent process,
+//! negotiates ACP v2 first and falls back to v1 (design §6), keeps the
+//! session going across agent restarts, and turns everything the agent
+//! says into [`FromAgent`] for the runtime.
+//!
+//! agent-client-protocol appears in this crate only, and the protocol
+//! versions only in [`crate::client_v1`] and [`crate::client_v2`].
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_client_protocol::{Client, ConnectTo};
+use core_schema::event::{AgentInfo, BlockContent, Decision, ResourceLink};
+use core_schema::ids::{PromptId, TurnId};
+use core_schema::worker::ConfigValue;
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+use crate::content::NewBlob;
+use crate::core::{SteerPolicy, Steering};
+use crate::patch::{AgentApproval, Canonical};
+
+/// How to start the agent.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Added to the worker's environment.
+    pub env: Vec<(String, String)>,
+    /// The session's worktree.
+    pub cwd: PathBuf,
+}
+
+/// An MCP server the agent is given for the session.
+#[derive(Clone, Debug)]
+pub struct McpStdio {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkConfig {
+    pub launch: Launch,
+    pub mcp: Vec<McpStdio>,
+    /// How a v1 agent takes input mid-turn.
+    pub v1_steering: SteerPolicy,
+    /// This client, as the agent sees it.
+    pub client_name: String,
+    pub client_version: String,
+}
+
+/// Prompt content with its payloads read back from the blob store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutBlock {
+    Text(String),
+    Image {
+        data: Vec<u8>,
+        mime: String,
+        uri: Option<String>,
+    },
+    Audio {
+        data: Vec<u8>,
+        mime: String,
+    },
+    Link(ResourceLink),
+    TextResource {
+        uri: String,
+        mime: Option<String>,
+        text: String,
+    },
+    BlobResource {
+        uri: String,
+        mime: Option<String>,
+        data: Vec<u8>,
+    },
+    Skill(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutPrompt {
+    pub id: PromptId,
+    /// What the agent is sent.
+    pub blocks: Vec<OutBlock>,
+    /// What the session shows (the user message a v1 agent does not write).
+    pub content: Vec<BlockContent>,
+}
+
+#[derive(Debug)]
+pub enum ToAgent {
+    Prompt {
+        turn: TurnId,
+        prompts: Vec<OutPrompt>,
+    },
+    Steer {
+        blocks: Vec<OutBlock>,
+    },
+    Cancel {
+        turn: TurnId,
+    },
+    Resolve {
+        handle: AgentApproval,
+        decision: Decision,
+    },
+    SetConfig {
+        id: String,
+        value: ConfigValue,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+#[derive(Debug)]
+pub enum FromAgent {
+    /// The session is open (again).
+    Ready {
+        info: AgentInfo,
+        agent_session: String,
+        steering: Steering,
+    },
+    /// What the agent said; store `blobs` before applying `events`.
+    Events {
+        events: Vec<Canonical>,
+        blobs: Vec<NewBlob>,
+    },
+    /// The agent is being replaced; nothing reaches it until `Ready`.
+    Restarting { why: String },
+}
+
+/// How a protocol client's session ended.
+#[derive(Debug)]
+pub enum Ended {
+    /// The worker is shutting down.
+    Shutdown,
+    /// A v1 agent did not drain a cancelled turn and must be replaced.
+    Replace,
+    /// The agent went away.
+    Lost(String),
+}
+
+/// State the protocol clients share across the agent's restarts.
+#[derive(Debug)]
+pub struct Shared {
+    pub config: LinkConfig,
+    /// The agent's session to resume, once it has one.
+    pub agent_session: Mutex<Option<String>>,
+    pub commands: tokio::sync::Mutex<mpsc::UnboundedReceiver<ToAgent>>,
+    pub events: mpsc::UnboundedSender<FromAgent>,
+    /// How the last session ended.
+    pub ended: Mutex<Option<Ended>>,
+    pub next_handle: std::sync::atomic::AtomicU64,
+    /// The tail of the agent's stderr, for the notice when it dies.
+    pub stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Shared {
+    pub fn send(&self, event: FromAgent) {
+        // The runtime outlives every link; a closed channel means it is
+        // shutting down and nothing is listening.
+        let _ = self.events.send(event);
+    }
+
+    pub fn emit(&self, events: Vec<Canonical>, blobs: Vec<NewBlob>) {
+        if !events.is_empty() {
+            self.send(FromAgent::Events { events, blobs });
+        }
+    }
+
+    pub fn handle(&self) -> AgentApproval {
+        AgentApproval(
+            self.next_handle
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub fn end(&self, how: Ended) {
+        let mut ended = self
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ended.get_or_insert(how);
+    }
+
+    fn stderr_tail(&self) -> String {
+        let tail = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        String::from_utf8_lossy(&tail).trim().to_owned()
+    }
+}
+
+/// How much of the agent's stderr is kept.
+const STDERR_TAIL: usize = 4 * 1024;
+/// Longest wait between restarts of an agent that keeps dying.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The agent's process as an ACP transport. Killed when dropped, so a
+/// fallback to v1 on a fresh connection does not leave the probe running.
+struct AgentProcess {
+    launch: Launch,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl ConnectTo<Client> for AgentProcess {
+    async fn connect_to(
+        self,
+        client: impl ConnectTo<agent_client_protocol::Agent>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let mut command = tokio::process::Command::new(&self.launch.program);
+        command
+            .args(&self.launch.args)
+            .envs(self.launch.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&self.launch.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| {
+            agent_client_protocol::Error::internal_error().data(format!(
+                "cannot start {}: {e}",
+                self.launch.program.display()
+            ))
+        })?;
+        let (Some(stdin), Some(stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            unreachable!("all three are piped");
+        };
+        let tail = self.stderr.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            while let Ok(n) = stderr.read(&mut buf).await
+                && n > 0
+            {
+                let mut tail = tail
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tail.extend_from_slice(&buf[..n]);
+                let excess = tail.len().saturating_sub(STDERR_TAIL);
+                tail.drain(..excess);
+            }
+        });
+        let transport =
+            agent_client_protocol::ByteStreams::new(stdin.compat_write(), stdout.compat());
+        let result = ConnectTo::<Client>::connect_to(transport, client).await;
+        drop(child);
+        result
+    }
+}
+
+/// Runs the agent until the worker shuts down: connects, and after the
+/// agent dies, starts it again (with growing pauses while it keeps dying)
+/// and resumes its session.
+pub async fn run(shared: Arc<Shared>) {
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        *shared
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        shared
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let started = tokio::time::Instant::now();
+        let v2 = shared.clone();
+        let v1 = shared.clone();
+        let agent = shared.clone();
+        let outcome = Client
+            .protocol_connector()
+            .with_v2(move || crate::client_v2::Session::new(v2.clone()))
+            .with_v1(move || crate::client_v1::Session::new(v1.clone()))
+            .connect_to(move || AgentProcess {
+                launch: agent.config.launch.clone(),
+                stderr: agent.stderr.clone(),
+            })
+            .await;
+        let ended = shared
+            .ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let why = match ended {
+            Some(Ended::Shutdown) => return,
+            Some(Ended::Replace) => {
+                shared.send(FromAgent::Restarting {
+                    why: "the agent did not stop the cancelled turn in time".to_owned(),
+                });
+                continue;
+            }
+            Some(Ended::Lost(why)) => why,
+            None => match outcome {
+                Ok(()) => "the agent closed the connection".to_owned(),
+                Err(e) => e.to_string(),
+            },
+        };
+        let stderr = shared.stderr_tail();
+        let why = if stderr.is_empty() {
+            why
+        } else {
+            format!("{why}\n{stderr}")
+        };
+        shared.send(FromAgent::Restarting { why });
+        // An agent that ran for a while gets a quick restart.
+        if started.elapsed() > MAX_BACKOFF {
+            backoff = Duration::from_millis(500);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}

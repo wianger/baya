@@ -1,0 +1,338 @@
+//! The worker's ACP v2 session. v2 needs no adaptation: prompts and
+//! steering are both `session/prompt`, the agent reports its own state, and
+//! every update maps one to one ([`crate::v2`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v2::{ConnectionTo, Responder, schema as v2};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
+use core_schema::event::{AgentInfo, Decision, Severity};
+use core_schema::worker::ConfigValue;
+use tokio::sync::mpsc;
+
+use crate::content::{Blobs, encode};
+use crate::core::Steering;
+use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::patch::{AgentApproval, Canonical};
+use crate::v1::prompt_message_id;
+use crate::v2::{Mapper, config_options};
+
+#[derive(Debug)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+impl Session {
+    #[must_use]
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
+
+enum Inbound {
+    Notification(UntypedMessage),
+    Permission(
+        Box<(
+            v2::RequestPermissionRequest,
+            Responder<v2::RequestPermissionResponse>,
+        )>,
+    ),
+    Withdrawn(AgentApproval),
+}
+
+impl ConnectTo<Agent> for Session {
+    async fn connect_to(self, agent: impl ConnectTo<Client>) -> Result<(), Error> {
+        let shared = self.shared;
+        let (inbound, inbox) = mpsc::unbounded_channel();
+        let notes = inbound.clone();
+        let asks = inbound.clone();
+        Client
+            .v2()
+            .name(shared.config.client_name.clone())
+            .on_receive_notification(
+                async move |n: UntypedMessage, _cx: ConnectionTo<Agent>| {
+                    // Never blocks: handlers run in the dispatch loop.
+                    let _ = notes.send(Inbound::Notification(n));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: v2::RequestPermissionRequest,
+                            responder: Responder<v2::RequestPermissionResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let _ = asks.send(Inbound::Permission(Box::new((request, responder))));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(agent, async move |cx| run(shared, cx, inbound, inbox).await)
+            .await
+    }
+}
+
+fn out_block(block: OutBlock) -> v2::ContentBlock {
+    match block {
+        OutBlock::Text(text) => v2::ContentBlock::Text(v2::TextContent::new(text)),
+        OutBlock::Image { data, mime, uri } => {
+            v2::ContentBlock::Image(v2::ImageContent::new(encode(&data), mime).uri(uri))
+        }
+        OutBlock::Audio { data, mime } => {
+            v2::ContentBlock::Audio(v2::AudioContent::new(encode(&data), mime))
+        }
+        OutBlock::Link(link) => v2::ContentBlock::ResourceLink(
+            v2::ResourceLink::new(link.name, link.uri)
+                .title(link.title)
+                .description(link.description)
+                .mime_type(link.mime.map(v2::MediaType::from))
+                .size(link.size),
+        ),
+        OutBlock::TextResource { uri, mime, text } => v2::ContentBlock::Resource(
+            v2::EmbeddedResource::new(v2::EmbeddedResourceResource::TextResourceContents(
+                v2::TextResourceContents::new(text, uri).mime_type(mime.map(v2::MediaType::from)),
+            )),
+        ),
+        OutBlock::BlobResource { uri, mime, data } => v2::ContentBlock::Resource(
+            v2::EmbeddedResource::new(v2::EmbeddedResourceResource::BlobResourceContents(
+                v2::BlobResourceContents::new(encode(&data), uri)
+                    .mime_type(mime.map(v2::MediaType::from)),
+            )),
+        ),
+        OutBlock::Skill(name) => v2::ContentBlock::Skill(v2::SkillReference::new(name)),
+    }
+}
+
+fn outcome(decision: Decision) -> v2::RequestPermissionResponse {
+    v2::RequestPermissionResponse::new(match decision {
+        Decision::Selected(option) => {
+            v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(option))
+        }
+        Decision::Cancelled => v2::CancelledPermissionOutcome::new().into(),
+    })
+}
+
+#[expect(clippy::too_many_lines, reason = "the session's whole event loop")]
+async fn run(
+    shared: Arc<Shared>,
+    cx: ConnectionTo<Agent>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    mut inbox: mpsc::UnboundedReceiver<Inbound>,
+) -> Result<(), Error> {
+    let config = &shared.config;
+    let initialized = cx
+        .send_request(
+            v2::InitializeRequest::new(
+                ProtocolVersion::V2,
+                v2::Implementation::new(config.client_name.clone(), config.client_version.clone()),
+            )
+            .capabilities(v2::ClientCapabilities::new().session(
+                v2::ClientSessionCapabilities::new().commands(v2::CommandsCapabilities::new()),
+            )),
+        )
+        .block_task()
+        .await?;
+    let cwd = config.launch.cwd.clone();
+    let mcp: Vec<v2::McpServer> = config
+        .mcp
+        .iter()
+        .map(|m| {
+            v2::McpServer::Stdio(
+                v2::McpServerStdio::new(m.name.clone(), m.command.clone()).args(m.args.clone()),
+            )
+        })
+        .collect();
+    let resume = shared
+        .agent_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut notices = Vec::new();
+    let resumed = match resume {
+        Some(id) => {
+            let request =
+                v2::ResumeSessionRequest::new(id.clone(), cwd.as_path()).mcp_servers(mcp.clone());
+            match cx
+                .resume_session_from(request)
+                .start_session()
+                .block_task()
+                .await
+            {
+                Ok(setup) => Some((
+                    setup.session,
+                    setup.response.config_options,
+                    setup.response.available_commands,
+                )),
+                Err(e) => {
+                    notices.push(Canonical::Notice {
+                        severity: Severity::Warning,
+                        title: "The agent could not resume the session; it starts afresh"
+                            .to_owned(),
+                        description: Some(e.to_string()),
+                    });
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let (session, options, commands) = if let Some(resumed) = resumed {
+        resumed
+    } else {
+        let setup = cx
+            .build_session_from(v2::NewSessionRequest::new(cwd.as_path()).mcp_servers(mcp))
+            .start_session()
+            .block_task()
+            .await?;
+        (
+            setup.session,
+            setup.response.config_options,
+            setup.response.available_commands,
+        )
+    };
+    let session_id = session.session_id().0.to_string();
+    *shared
+        .agent_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session_id.clone());
+    let mapper = Mapper::new(session.session_id().clone());
+    let mut setup = mapper.setup(options, commands);
+    setup.extend(notices);
+    shared.emit(setup, Vec::new());
+    shared.send(FromAgent::Ready {
+        info: AgentInfo {
+            name: initialized.info.name.clone(),
+            title: initialized.info.title.clone(),
+            version: initialized.info.version.clone(),
+            protocol: 2,
+        },
+        agent_session: session_id,
+        steering: Steering::Native,
+    });
+
+    let mut held: BTreeMap<AgentApproval, Responder<v2::RequestPermissionResponse>> =
+        BTreeMap::new();
+    let mut commands = shared.commands.lock().await;
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    shared.end(Ended::Shutdown);
+                    let _ = session.close().block_task().await;
+                    return Ok(());
+                };
+                match command {
+                    ToAgent::Prompt { prompts, .. } => {
+                        for OutPrompt { id, blocks, .. } in prompts {
+                            let blocks = blocks.into_iter().map(out_block).collect();
+                            // A UUID is always a valid key.
+                            let sent = match v2::IdempotencyKey::new(prompt_message_id(id).0) {
+                                Ok(key) => session.send_prompt_blocks_with_key(blocks, key),
+                                Err(_) => session.send_prompt_blocks(blocks),
+                            };
+                            let shared = shared.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = sent.block_task().await {
+                                    shared.emit(vec![Canonical::TurnFailed { message: e.to_string() }], Vec::new());
+                                }
+                            });
+                        }
+                    }
+                    ToAgent::Steer { blocks } => {
+                        let sent = session.send_prompt_blocks(blocks.into_iter().map(out_block).collect());
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = sent.block_task().await {
+                                shared.emit(vec![Canonical::Notice {
+                                    severity: Severity::Warning,
+                                    title: "The agent refused the steering input".to_owned(),
+                                    description: Some(e.to_string()),
+                                }], Vec::new());
+                            }
+                        });
+                    }
+                    ToAgent::Cancel { .. } => {
+                        session.cancel_active_work()?;
+                    }
+                    ToAgent::Resolve { handle, decision } => {
+                        if let Some(responder) = held.remove(&handle) {
+                            // The agent may have stopped waiting meanwhile.
+                            let _ = responder.respond(outcome(decision));
+                        }
+                    }
+                    ToAgent::SetConfig { id, value, reply } => {
+                        let value = match value {
+                            ConfigValue::Choice(choice) => v2::SessionConfigOptionValue::Id {
+                                value: v2::SessionConfigValueId::new(choice),
+                            },
+                            ConfigValue::Boolean(b) => v2::SessionConfigOptionValue::Boolean { value: b },
+                        };
+                        let sent = session.set_config_option(id, value);
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            match sent.block_task().await {
+                                Ok(response) => {
+                                    let (options, gaps) = config_options(response.config_options);
+                                    let mut events = vec![Canonical::State(
+                                        core_schema::event::StateField::ConfigOptions(options),
+                                    )];
+                                    events.extend(gaps.into_iter().map(|raw| Canonical::Gap { raw }));
+                                    shared.emit(events, Vec::new());
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err(e.to_string()));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            message = inbox.recv() => {
+                let Some(message) = message else { continue };
+                let mut blobs = Blobs::default();
+                let events = match message {
+                    Inbound::Notification(n) => notification(&mapper, &n, &mut blobs),
+                    Inbound::Permission(asked) => {
+                        let (request, responder) = *asked;
+                        let handle = shared.handle();
+                        let cancellation = responder.cancellation();
+                        let withdrawn = inbound.clone();
+                        tokio::spawn(async move {
+                            cancellation.cancelled().await;
+                            let _ = withdrawn.send(Inbound::Withdrawn(handle));
+                        });
+                        held.insert(handle, responder);
+                        mapper.permission(request, handle, &mut blobs)
+                    }
+                    Inbound::Withdrawn(handle) => match held.remove(&handle) {
+                        Some(responder) => {
+                            let _ = responder.respond(outcome(Decision::Cancelled));
+                            vec![Canonical::ApprovalWithdrawn(handle)]
+                        }
+                        None => Vec::new(),
+                    },
+                };
+                shared.emit(events, blobs.take());
+            }
+            () = cx.incoming_closed() => {
+                shared.end(Ended::Lost("the agent exited".to_owned()));
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn notification(mapper: &Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<Canonical> {
+    let raw = || serde_json::json!({ "method": n.method, "params": n.params }).to_string();
+    if n.method != "session/update" {
+        return vec![Canonical::Gap { raw: raw() }];
+    }
+    match serde_json::from_value::<v2::UpdateSessionNotification>(n.params.clone()) {
+        Ok(update) => mapper.update(update, blobs),
+        Err(e) => vec![Canonical::Gap {
+            raw: format!("{e}: {}", raw()),
+        }],
+    }
+}

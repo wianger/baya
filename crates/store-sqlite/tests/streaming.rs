@@ -43,6 +43,8 @@ impl Worker {
         }
         let meta = SessionMeta {
             fence_epoch: FenceEpoch(1),
+            acp_version: 2,
+            agent_session: None,
             next_seq: Seq(self.next_seq),
             turn: TurnId(self.turn),
             updated_at: UnixMillis(u64::try_from(self.now.as_millis()).unwrap()),
@@ -138,7 +140,7 @@ fn a_long_stream_is_one_row_per_message_in_order() {
             other_events += 1;
             if m % 10 == 9 {
                 let turn = TurnId(worker.turn);
-                let stop = StopReason::EndTurn;
+                let stop = Some(StopReason::EndTurn);
                 worker.emit_new(Event::TurnEnded { turn, stop }).await;
                 other_events += 1;
             }

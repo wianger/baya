@@ -35,8 +35,14 @@ pub enum Event {
     TerminalUpsert(TerminalUpsert),
     CompactionUpsert(CompactionUpsert),
     StateUpdate(StateField),
-    TurnStarted { turn: TurnId },
-    TurnEnded { turn: TurnId, stop: StopReason },
+    TurnStarted {
+        turn: TurnId,
+    },
+    /// `stop` is `None` when the agent did not say why.
+    TurnEnded {
+        turn: TurnId,
+        stop: Option<StopReason>,
+    },
     PromptQueued(PromptQueued),
     ApprovalRequested(ApprovalRequested),
     ApprovalResolved(ApprovalResolved),
@@ -656,7 +662,9 @@ pub enum ApprovalKind {
 pub struct ApprovalResolved {
     pub request_id: RequestId,
     pub fence_epoch: FenceEpoch,
-    pub by_device: DeviceId,
+    /// `None` when no device answered: the agent withdrew the question or
+    /// its turn ended first.
+    pub by_device: Option<DeviceId>,
     pub decision: Decision,
 }
 

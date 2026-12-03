@@ -10,6 +10,8 @@ use store_sqlite::{ReconcileError, SqliteEventStore, SqliteIndexStore, StoreRoot
 fn meta(next: u64) -> SessionMeta {
     SessionMeta {
         fence_epoch: FenceEpoch(1),
+        acp_version: 2,
+        agent_session: None,
         next_seq: Seq(next),
         turn: TurnId(1),
         updated_at: UnixMillis(10 * next),

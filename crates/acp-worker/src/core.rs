@@ -1,0 +1,708 @@
+//! The session's control state (design §6): turns, the prompt queue,
+//! steering, the approval fence. Pure: the runtime feeds it requests and
+//! agent patches, and carries out the [`Effects`] it returns.
+//!
+//! Turns are the worker's. A turn starts when a prompt is delivered (or
+//! the agent starts work on its own) and ends when the agent goes idle
+//! after having been active, which in ACP v2 is the agent's
+//! `state_update` and in v1 the adapter's rendering of `session/prompt`
+//! returning. Every prompt is recorded as a [`PromptQueued`] for the turn
+//! it is delivered in, so a retried prompt is recognized and a queue
+//! survives a restart.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_ports::{Rng, SessionMeta};
+use core_schema::event::{
+    Activity, AgentInfo, ApprovalContext, ApprovalOption, ApprovalRequested, ApprovalResolved,
+    Block, Decision, Event, EventKey, Notice, NoticeSource, Persisted, PromptQueued, Severity,
+    StateField, StopReason,
+};
+use core_schema::ids::{
+    DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
+};
+use core_schema::live::LiveBody;
+use core_schema::worker::{WorkerError, WorkerReply};
+
+use crate::fold::{Entities, Folded};
+use crate::patch::{AgentApproval, ApprovalPatch, Canonical};
+
+/// How long a device has to answer an approval (the push TTL, design §6).
+pub const APPROVAL_TTL: Duration = Duration::from_mins(10);
+
+/// How the agent takes input while a turn runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steering {
+    /// ACP v2: input sent while running joins the running turn.
+    Native,
+    /// ACP v1: input waits for the next turn, which the policy may bring
+    /// forward by cancelling the running one.
+    Emulated(SteerPolicy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerPolicy {
+    /// Steering input waits for the running turn to end.
+    Queue,
+    /// Steering input cancels the running turn and starts the next with it.
+    CancelAndMerge,
+}
+
+/// What the adapter must tell the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentCommand {
+    /// Starts `turn` with these prompts, in order.
+    Prompt {
+        turn: TurnId,
+        prompts: Vec<(PromptId, Vec<Block>)>,
+    },
+    /// Adds to the running turn (native steering only).
+    Steer {
+        turn: TurnId,
+        content: Vec<Block>,
+    },
+    Cancel {
+        turn: TurnId,
+    },
+    Resolve {
+        handle: AgentApproval,
+        decision: Decision,
+    },
+}
+
+/// Everything a call produced, in order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// To persist and to send to subscribers.
+    pub persisted: Vec<Persisted>,
+    /// To send to subscribers only.
+    pub live: Vec<LiveBody>,
+    pub agent: Vec<AgentCommand>,
+}
+
+impl Effects {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.persisted.is_empty() && self.live.is_empty() && self.agent.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Running {
+    turn: TurnId,
+    /// The agent reported work since the turn started: only then does an
+    /// idle report end it.
+    active: bool,
+    cancelling: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    handle: AgentApproval,
+    fence: FenceEpoch,
+}
+
+pub struct Core {
+    entities: Entities,
+    fence: FenceEpoch,
+    /// The last turn started.
+    turn: TurnId,
+    acp_version: u16,
+    agent_session: Option<String>,
+    steering: Steering,
+    ready: bool,
+    running: Option<Running>,
+    /// Prompts waiting for the next turn, in arrival order.
+    queue: Vec<PromptId>,
+    approvals: BTreeMap<RequestId, Pending>,
+    handles: BTreeMap<AgentApproval, RequestId>,
+    next_notice: u64,
+    gaps: u64,
+    rng: Arc<dyn Rng>,
+    effects: Effects,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Core")
+            .field("fence", &self.fence)
+            .field("turn", &self.turn)
+            .field("running", &self.running)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Core {
+    /// Takes over a session from its log, as the worker does each time it
+    /// starts: the fence moves, so every decision made against the previous
+    /// worker is stale; a turn the previous worker left running ended with
+    /// it; queued prompts wait for the agent.
+    #[must_use]
+    pub fn start(
+        log: Vec<Persisted>,
+        meta: Option<SessionMeta>,
+        steering: Steering,
+        rng: Arc<dyn Rng>,
+    ) -> Self {
+        let meta = meta.unwrap_or(SessionMeta {
+            fence_epoch: FenceEpoch(0),
+            acp_version: 0,
+            agent_session: None,
+            next_seq: Seq(1),
+            turn: TurnId(0),
+            updated_at: UnixMillis(0),
+        });
+        let entities = Entities::load(log, meta.next_seq);
+        let mut started = None;
+        let mut ended = None;
+        let mut notices = 0;
+        let mut requests = Vec::new();
+        let mut queued = Vec::new();
+        for event in entities.iter() {
+            match event {
+                Event::TurnStarted { turn } => started = started.max(Some(*turn)),
+                Event::TurnEnded { turn, .. } => ended = ended.max(Some(*turn)),
+                Event::Notice(n) => notices = notices.max(n.id.0 + 1),
+                Event::ApprovalRequested(r) => requests.push((r.request_id, r.fence_epoch)),
+                Event::PromptQueued(p) => queued.push(p.clone()),
+                _ => {}
+            }
+        }
+        let mut core = Self {
+            entities,
+            fence: meta.fence_epoch,
+            turn: meta.turn.max(started.unwrap_or(TurnId(0))),
+            acp_version: meta.acp_version,
+            agent_session: meta.agent_session,
+            steering,
+            ready: false,
+            running: None,
+            queue: Vec::new(),
+            approvals: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            next_notice: notices,
+            gaps: 0,
+            rng,
+            effects: Effects::default(),
+        };
+        core.bump_fence();
+        if let Some(turn) = started.filter(|s| ended.is_none_or(|e| *s > e)) {
+            core.running = Some(Running {
+                turn,
+                active: true,
+                cancelling: false,
+            });
+            core.end_turn(Some(StopReason::Error(Some(
+                "the worker stopped during the turn".to_owned(),
+            ))));
+            core.state(StateField::Activity(Activity::Idle { stop: None }));
+        }
+        // Questions the previous worker asked can no longer be answered.
+        for (request_id, fence) in requests {
+            if core
+                .entities
+                .get(&EventKey::ApprovalResolution(request_id))
+                .is_none()
+            {
+                core.write(Event::ApprovalResolved(ApprovalResolved {
+                    request_id,
+                    fence_epoch: fence,
+                    by_device: None,
+                    decision: Decision::Cancelled,
+                }));
+            }
+        }
+        queued.sort_by_key(|p| p.id);
+        core.queue = queued
+            .into_iter()
+            .filter(|p| p.turn_target > core.turn)
+            .map(|p| p.id)
+            .collect();
+        core
+    }
+
+    /// What the runtime must store next to the events.
+    #[must_use]
+    pub fn meta(&self, now: UnixMillis) -> SessionMeta {
+        SessionMeta {
+            fence_epoch: self.fence,
+            acp_version: self.acp_version,
+            agent_session: self.agent_session.clone(),
+            next_seq: self.entities.next_seq(),
+            turn: self.turn,
+            updated_at: now,
+        }
+    }
+
+    #[must_use]
+    pub fn entities(&self) -> &Entities {
+        &self.entities
+    }
+
+    #[must_use]
+    pub fn agent_session(&self) -> Option<&str> {
+        self.agent_session.as_deref()
+    }
+
+    /// How many agent messages had no mapping so far.
+    #[must_use]
+    pub fn gaps(&self) -> u64 {
+        self.gaps
+    }
+
+    #[must_use]
+    pub fn running_turn(&self) -> Option<TurnId> {
+        self.running.map(|r| r.turn)
+    }
+
+    #[must_use]
+    pub fn fence(&self) -> FenceEpoch {
+        self.fence
+    }
+
+    pub fn take_effects(&mut self) -> Effects {
+        std::mem::take(&mut self.effects)
+    }
+
+    // ------------------------------------------------------------ agent
+
+    /// The agent is connected and has the session open.
+    pub fn agent_ready(&mut self, info: AgentInfo, agent_session: String, steering: Steering) {
+        self.acp_version = info.protocol;
+        self.agent_session = Some(agent_session);
+        self.steering = steering;
+        self.state(StateField::Agent(info));
+        self.ready = true;
+        self.start_queued();
+    }
+
+    /// The agent is gone; a running turn ends with it.
+    pub fn agent_lost(&mut self, why: &str) {
+        self.ready = false;
+        if self.running.is_some() {
+            self.end_turn(Some(StopReason::Error(Some(why.to_owned()))));
+            self.state(StateField::Activity(Activity::Idle { stop: None }));
+        }
+    }
+
+    pub fn apply(&mut self, canonical: Canonical, now: UnixMillis) {
+        match canonical {
+            Canonical::MessageChunk { id, role, content } => {
+                let folded = self.entities.message_chunk(id, role, content);
+                self.folded(folded);
+            }
+            Canonical::MessageContent {
+                id,
+                role,
+                part,
+                blocks,
+            } => {
+                let folded = self.entities.message_content(id, role, part, blocks);
+                self.folded(folded);
+            }
+            Canonical::ToolCall(patch) => {
+                let p = self.entities.tool_call_patch(patch);
+                self.persisted(p);
+            }
+            Canonical::ToolContentChunk { id, content } => {
+                let p = self.entities.tool_content_chunk(id, content);
+                self.persisted(p);
+            }
+            Canonical::Plan { id, body } => {
+                let p = self
+                    .entities
+                    .plan(core_schema::event::PlanUpsert { id, body });
+                self.persisted(p);
+            }
+            Canonical::Terminal(patch) => {
+                let p = self.entities.terminal_patch(patch);
+                self.persisted(p);
+            }
+            Canonical::TerminalOutput { id, data } => {
+                let p = self.entities.terminal_output(id, &data);
+                self.persisted(p);
+            }
+            Canonical::Compaction(patch) => {
+                let p = self.entities.compaction_patch(patch);
+                self.persisted(p);
+            }
+            Canonical::CompactionChunk { id, content } => {
+                let p = self.entities.compaction_chunk(id, content);
+                self.persisted(p);
+            }
+            Canonical::Subagent(patch) => {
+                let p = self.entities.subagent_patch(patch);
+                self.persisted(p);
+            }
+            Canonical::State(field) => self.state(field),
+            Canonical::Activity(activity) => self.activity(activity),
+            Canonical::Approval(approval) => self.approval(approval, now),
+            Canonical::ApprovalWithdrawn(handle) => {
+                if let Some(request_id) = self.handles.remove(&handle)
+                    && let Some(pending) = self.approvals.remove(&request_id)
+                {
+                    self.write(Event::ApprovalResolved(ApprovalResolved {
+                        request_id,
+                        fence_epoch: pending.fence,
+                        by_device: None,
+                        decision: Decision::Cancelled,
+                    }));
+                }
+            }
+            Canonical::TurnFailed { message } => {
+                if self.running.is_some() {
+                    self.end_turn(Some(StopReason::Error(Some(message))));
+                    self.state(StateField::Activity(Activity::Idle { stop: None }));
+                    self.start_queued();
+                }
+            }
+            Canonical::Notice {
+                severity,
+                title,
+                description,
+            } => self.notice(severity, title, description, NoticeSource::Agent),
+            Canonical::Gap { raw } => {
+                self.gaps += 1;
+                self.notice(
+                    Severity::Warning,
+                    "The agent sent something Cockpit cannot show".to_owned(),
+                    None,
+                    NoticeSource::AdapterGap { raw },
+                );
+            }
+        }
+    }
+
+    fn activity(&mut self, activity: Activity) {
+        self.state(StateField::Activity(activity.clone()));
+        match activity {
+            Activity::Idle { stop } => {
+                if self.running.is_some_and(|r| r.active) {
+                    self.end_turn(stop);
+                    self.start_queued();
+                }
+            }
+            Activity::Running
+            | Activity::RequiresAction
+            | Activity::Unknown
+            | Activity::Other(_) => {
+                match &mut self.running {
+                    Some(running) => running.active = true,
+                    // The agent started work on its own.
+                    None => self.start_turn(Vec::new(), true),
+                }
+            }
+        }
+    }
+
+    fn approval(&mut self, approval: ApprovalPatch, now: UnixMillis) {
+        let ApprovalPatch {
+            handle,
+            tool,
+            tool_call,
+            command,
+            title,
+            summary,
+            options,
+        } = approval;
+        // Every question belongs to a turn: one the agent asks while idle
+        // starts one.
+        if self.running.is_none() {
+            self.start_turn(Vec::new(), true);
+        }
+        let tool_call = tool_call.or_else(|| tool.as_ref().map(|t| t.id.clone()));
+        if let Some(tool) = tool {
+            let p = self.entities.tool_call_patch(tool);
+            self.persisted(p);
+        }
+        let request_id = RequestId(self.random());
+        let ttl = u64::try_from(APPROVAL_TTL.as_millis()).unwrap_or(u64::MAX);
+        self.write(Event::ApprovalRequested(ApprovalRequested {
+            request_id,
+            fence_epoch: self.fence,
+            context: ApprovalContext {
+                tool_call,
+                command,
+                title,
+                summary,
+                options: options
+                    .into_iter()
+                    .map(|o| ApprovalOption {
+                        id: o.id,
+                        label: o.label,
+                        kind: o.kind,
+                    })
+                    .collect(),
+                expires_at: UnixMillis(now.0.saturating_add(ttl)),
+            },
+        }));
+        self.approvals.insert(
+            request_id,
+            Pending {
+                handle,
+                fence: self.fence,
+            },
+        );
+        self.handles.insert(handle, request_id);
+    }
+
+    // ------------------------------------------------------------ requests
+
+    /// Starts a turn with the prompt, or queues it for the next one. The
+    /// same prompt again gets the same answer and changes nothing.
+    ///
+    /// # Errors
+    /// [`WorkerError::Refused`] for an empty prompt.
+    pub fn prompt(
+        &mut self,
+        id: PromptId,
+        content: Vec<Block>,
+    ) -> Result<WorkerReply, WorkerError> {
+        if let Some(Event::PromptQueued(known)) = self.entities.get(&EventKey::Prompt(id)) {
+            let target = known.turn_target;
+            return Ok(if target <= self.turn {
+                WorkerReply::PromptAccepted { turn: target }
+            } else {
+                WorkerReply::PromptQueued {
+                    turn_target: target,
+                }
+            });
+        }
+        if content.is_empty() {
+            return Err(WorkerError::Refused("the prompt is empty".to_owned()));
+        }
+        let turn_target = TurnId(self.turn.0 + 1);
+        self.write(Event::PromptQueued(PromptQueued {
+            id,
+            turn_target,
+            content: content.clone(),
+        }));
+        if self.ready && self.running.is_none() {
+            self.start_turn(vec![(id, content)], false);
+            Ok(WorkerReply::PromptAccepted { turn: turn_target })
+        } else {
+            self.queue.push(id);
+            Ok(WorkerReply::PromptQueued { turn_target })
+        }
+    }
+
+    /// Adds input to the running `turn`.
+    ///
+    /// # Errors
+    /// [`WorkerError::NotRunning`] unless `turn` is running;
+    /// [`WorkerError::Refused`] for empty input.
+    pub fn steer(&mut self, turn: TurnId, content: Vec<Block>) -> Result<WorkerReply, WorkerError> {
+        let Some(running) = self.running.filter(|r| r.turn == turn) else {
+            return Err(WorkerError::NotRunning);
+        };
+        if content.is_empty() {
+            return Err(WorkerError::Refused("the input is empty".to_owned()));
+        }
+        match self.steering {
+            Steering::Native => {
+                self.effects
+                    .agent
+                    .push(AgentCommand::Steer { turn, content });
+                Ok(WorkerReply::SteerAccepted { turn })
+            }
+            Steering::Emulated(policy) => {
+                let id = PromptId(self.random());
+                let turn_target = TurnId(turn.0 + 1);
+                self.write(Event::PromptQueued(PromptQueued {
+                    id,
+                    turn_target,
+                    content,
+                }));
+                self.queue.push(id);
+                if policy == SteerPolicy::CancelAndMerge && !running.cancelling {
+                    self.cancel_running();
+                }
+                Ok(WorkerReply::SteerQueued { turn_target })
+            }
+        }
+    }
+
+    /// Stops the running `turn`; queued prompts still start the next.
+    ///
+    /// # Errors
+    /// [`WorkerError::NotRunning`] unless `turn` is running.
+    pub fn cancel(&mut self, turn: TurnId) -> Result<WorkerReply, WorkerError> {
+        if self.running.is_none_or(|r| r.turn != turn) {
+            return Err(WorkerError::NotRunning);
+        }
+        self.cancel_running();
+        Ok(WorkerReply::CancelSent)
+    }
+
+    /// A device's answer to an approval.
+    ///
+    /// # Errors
+    /// [`WorkerError::NotFound`] for an unknown request;
+    /// [`WorkerError::Stale`] when it was asked under another fence or the
+    /// fence moved since; [`WorkerError::AlreadyResolved`];
+    /// [`WorkerError::Refused`] for an option the question did not offer.
+    pub fn resolve(
+        &mut self,
+        request_id: RequestId,
+        fence_epoch: FenceEpoch,
+        by_device: DeviceId,
+        decision: Decision,
+    ) -> Result<WorkerReply, WorkerError> {
+        let Some(Event::ApprovalRequested(request)) =
+            self.entities.get(&EventKey::ApprovalRequest(request_id))
+        else {
+            return Err(WorkerError::NotFound);
+        };
+        if request.fence_epoch != fence_epoch || fence_epoch != self.fence {
+            return Err(WorkerError::Stale);
+        }
+        if let Decision::Selected(option) = &decision
+            && !request.context.options.iter().any(|o| &o.id == option)
+        {
+            return Err(WorkerError::Refused(format!("no option {option:?}")));
+        }
+        let Some(pending) = self.approvals.remove(&request_id) else {
+            return Err(WorkerError::AlreadyResolved);
+        };
+        self.handles.remove(&pending.handle);
+        self.write(Event::ApprovalResolved(ApprovalResolved {
+            request_id,
+            fence_epoch,
+            by_device: Some(by_device),
+            decision: decision.clone(),
+        }));
+        self.effects.agent.push(AgentCommand::Resolve {
+            handle: pending.handle,
+            decision,
+        });
+        Ok(WorkerReply::Resolved)
+    }
+
+    // ------------------------------------------------------------ internals
+
+    fn random(&self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        self.rng.fill(&mut bytes);
+        bytes
+    }
+
+    fn cancel_running(&mut self) {
+        if let Some(running) = &mut self.running {
+            running.cancelling = true;
+            let turn = running.turn;
+            self.effects.agent.push(AgentCommand::Cancel { turn });
+        }
+    }
+
+    fn start_queued(&mut self) {
+        if !self.ready || self.running.is_some() || self.queue.is_empty() {
+            return;
+        }
+        let prompts = std::mem::take(&mut self.queue)
+            .into_iter()
+            .filter_map(|id| match self.entities.get(&EventKey::Prompt(id)) {
+                Some(Event::PromptQueued(p)) => Some((id, p.content.clone())),
+                _ => None,
+            })
+            .collect();
+        self.start_turn(prompts, false);
+    }
+
+    fn start_turn(&mut self, prompts: Vec<(PromptId, Vec<Block>)>, active: bool) {
+        self.turn = TurnId(self.turn.0 + 1);
+        let turn = self.turn;
+        self.bump_fence();
+        self.write(Event::TurnStarted { turn });
+        // Queued prompts now belong to this turn, whatever they targeted.
+        for (id, content) in &prompts {
+            if let Some(Event::PromptQueued(p)) = self.entities.get(&EventKey::Prompt(*id))
+                && p.turn_target != turn
+            {
+                self.write(Event::PromptQueued(PromptQueued {
+                    id: *id,
+                    turn_target: turn,
+                    content: content.clone(),
+                }));
+            }
+        }
+        self.running = Some(Running {
+            turn,
+            active,
+            cancelling: false,
+        });
+        if !prompts.is_empty() {
+            self.effects
+                .agent
+                .push(AgentCommand::Prompt { turn, prompts });
+        }
+    }
+
+    fn end_turn(&mut self, stop: Option<StopReason>) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        self.write(Event::TurnEnded {
+            turn: running.turn,
+            stop,
+        });
+        // A question outlives neither its turn nor its fence.
+        for (request_id, pending) in std::mem::take(&mut self.approvals) {
+            self.handles.remove(&pending.handle);
+            self.write(Event::ApprovalResolved(ApprovalResolved {
+                request_id,
+                fence_epoch: pending.fence,
+                by_device: None,
+                decision: Decision::Cancelled,
+            }));
+            self.effects.agent.push(AgentCommand::Resolve {
+                handle: pending.handle,
+                decision: Decision::Cancelled,
+            });
+        }
+        // Prompts queued for this turn's successor still target it.
+    }
+
+    fn bump_fence(&mut self) {
+        self.fence = FenceEpoch(self.fence.0 + 1);
+        self.state(StateField::FenceEpoch(self.fence));
+    }
+
+    fn notice(
+        &mut self,
+        severity: Severity,
+        title: String,
+        description: Option<String>,
+        source: NoticeSource,
+    ) {
+        let id = NoticeId(self.next_notice);
+        self.next_notice += 1;
+        self.write(Event::Notice(Notice {
+            id,
+            severity,
+            title,
+            description,
+            source,
+        }));
+    }
+
+    fn state(&mut self, field: StateField) {
+        self.write(Event::StateUpdate(field));
+    }
+
+    fn write(&mut self, event: Event) {
+        let p = self.entities.upsert(event);
+        self.persisted(p);
+    }
+
+    fn persisted(&mut self, persisted: Option<Persisted>) {
+        self.effects.persisted.extend(persisted);
+    }
+
+    fn folded(&mut self, folded: Folded) {
+        self.persisted(folded.persisted);
+        self.effects.live.extend(folded.live);
+    }
+}

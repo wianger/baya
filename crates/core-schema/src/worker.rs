@@ -48,6 +48,9 @@ pub enum WorkerRequest {
     /// everything live as it happens.
     Subscribe {
         after: Seq,
+        /// The subscriber arbitrates coordination (cockpitd): it is sent
+        /// [`FromWorker::Coordinate`]. At most one per worker.
+        arbiter: bool,
     },
     /// Starts a turn, or queues the prompt for the next one.
     Prompt {
@@ -73,7 +76,10 @@ pub enum WorkerRequest {
         id: String,
         value: ConfigValue,
     },
-    /// Answers a [`FromWorker::Coordinate`].
+    /// The agent's coordination request, from the worker's MCP shim;
+    /// answered with [`WorkerReply::Coordination`].
+    Coordinate(CoordRequest),
+    /// The arbiter's answer to a [`FromWorker::Coordinate`].
     Coordinated {
         id: u32,
         outcome: CoordOutcome,
@@ -123,6 +129,7 @@ pub enum WorkerReply {
     CancelSent,
     Resolved,
     ConfigSet,
+    Coordination(CoordOutcome),
     ShuttingDown,
     Done,
 }

@@ -119,7 +119,7 @@ impl EventStore for MemEventStore {
     }
 
     async fn meta(&self) -> PortResult<Option<SessionMeta>> {
-        Ok(self.log.lock().unwrap().meta)
+        Ok(self.log.lock().unwrap().meta.clone())
     }
 
     async fn max_updated_seq(&self) -> PortResult<Option<Seq>> {

@@ -15,7 +15,7 @@ use crate::layout::{OpenError, StoreRoot, hex};
 
 /// Layout version of a session file. Event bodies are postcard, so a file
 /// is also tied to `SCHEMA_HASH`, which it records.
-pub const SESSION_DB_VERSION: i32 = 1;
+pub const SESSION_DB_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE info (
@@ -29,6 +29,8 @@ CREATE TABLE info (
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 0),
     fence_epoch INTEGER NOT NULL,
+    acp_version INTEGER NOT NULL,
+    agent_session TEXT,
     next_seq INTEGER NOT NULL,
     turn INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -268,15 +270,26 @@ fn kind(event: &Event) -> &'static str {
 }
 
 fn read_meta(conn: &Connection) -> PortResult<Option<SessionMeta>> {
-    let row: Option<(i64, i64, i64, i64)> = conn
+    type Row = (i64, i64, Option<String>, i64, i64, i64);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT fence_epoch, next_seq, turn, updated_at FROM meta WHERE id = 0",
+            "SELECT fence_epoch, acp_version, agent_session, next_seq, turn, updated_at
+             FROM meta WHERE id = 0",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(sql)?;
-    let Some((fence, next, turn, updated)) = row else {
+    let Some((fence, acp_version, agent_session, next, turn, updated)) = row else {
         return Ok(None);
     };
     let small = |v: i64, what: &str| {
@@ -284,6 +297,9 @@ fn read_meta(conn: &Connection) -> PortResult<Option<SessionMeta>> {
     };
     Ok(Some(SessionMeta {
         fence_epoch: FenceEpoch(small(fence, "fence_epoch")?),
+        acp_version: u16::try_from(acp_version)
+            .map_err(|_| PortError::Corrupt(format!("acp_version out of range: {acp_version}")))?,
+        agent_session,
         next_seq: Seq(from_sql(next, "next_seq")?),
         turn: TurnId(small(turn, "turn")?),
         updated_at: UnixMillis(from_sql(updated, "updated_at")?),
@@ -294,7 +310,7 @@ fn refused(reason: String) -> PortError {
     PortError::Refused(reason)
 }
 
-fn write(conn: &mut Connection, events: &[Persisted], meta: SessionMeta) -> PortResult<()> {
+fn write(conn: &mut Connection, events: &[Persisted], meta: &SessionMeta) -> PortResult<()> {
     // IMMEDIATE takes the write lock up front: a deferred transaction that
     // upgrades later can fail with SQLITE_BUSY without waiting.
     let tx = conn
@@ -375,11 +391,15 @@ fn write(conn: &mut Connection, events: &[Persisted], meta: SessionMeta) -> Port
         }
     }
     tx.execute(
-        "INSERT INTO meta (id, fence_epoch, next_seq, turn, updated_at) VALUES (0, ?1, ?2, ?3, ?4)
-         ON CONFLICT (id) DO UPDATE SET fence_epoch = excluded.fence_epoch, next_seq = excluded.next_seq,
-         turn = excluded.turn, updated_at = excluded.updated_at",
+        "INSERT INTO meta (id, fence_epoch, acp_version, agent_session, next_seq, turn, updated_at)
+         VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO UPDATE SET fence_epoch = excluded.fence_epoch,
+         acp_version = excluded.acp_version, agent_session = excluded.agent_session,
+         next_seq = excluded.next_seq, turn = excluded.turn, updated_at = excluded.updated_at",
         params![
             meta.fence_epoch.0,
+            meta.acp_version,
+            meta.agent_session,
             to_sql(meta.next_seq.0, "next_seq")?,
             meta.turn.0,
             to_sql(meta.updated_at.0, "updated_at")?,
@@ -432,7 +452,7 @@ impl EventStore for SqliteEventStore {
         meta: SessionMeta,
     ) -> impl Future<Output = PortResult<()>> + Send {
         let writable = self.access == Access::Writer;
-        let call = self.db.call(move |conn| write(conn, &events, meta));
+        let call = self.db.call(move |conn| write(conn, &events, &meta));
         async move {
             if !writable {
                 return Err(PortError::Refused("opened as a reader".to_owned()));

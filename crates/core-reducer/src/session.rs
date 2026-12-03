@@ -32,7 +32,7 @@ struct Entry {
 pub struct Session {
     entities: BTreeMap<EventKey, Entry>,
     started: Option<TurnId>,
-    ended: Option<(TurnId, StopReason)>,
+    ended: Option<(TurnId, Option<StopReason>)>,
     /// In-flight blocks per message, ahead of what has been persisted.
     live: BTreeMap<MessageId, BTreeMap<BlockId, BlockContent>>,
 }
@@ -251,14 +251,14 @@ impl Session {
                     }
                     timeline.push(TimelineItem::Event(entry.event.clone()));
                 }
-                // A prompt whose target turn has ended is consumed. Its entry
-                // stays as a tombstone: dropping it would let an older version
-                // of the same prompt, arriving late, come back.
+                // A prompt is delivered when its target turn starts (or, seen
+                // out of order, ends). Its entry stays as a tombstone:
+                // dropping it would let an older version of the same prompt,
+                // arriving late, come back.
                 Event::PromptQueued(prompt)
                     if self
-                        .ended
-                        .as_ref()
-                        .is_none_or(|(ended, _)| prompt.turn_target > *ended) =>
+                        .latest_turn()
+                        .is_none_or(|latest| prompt.turn_target > latest) =>
                 {
                     queued_prompts.push(prompt.clone());
                 }
@@ -291,6 +291,11 @@ impl Session {
             queued_prompts,
             state,
         }
+    }
+
+    /// The newest turn known to have started or ended.
+    fn latest_turn(&self) -> Option<TurnId> {
+        self.started.max(self.ended.as_ref().map(|(turn, _)| *turn))
     }
 
     fn turn(&self) -> TurnStatus {
@@ -378,7 +383,10 @@ pub struct RenderedMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnStatus {
     Running(TurnId),
-    Idle { last: Option<(TurnId, StopReason)> },
+    /// The last turn that ended and why, if the agent said.
+    Idle {
+        last: Option<(TurnId, Option<StopReason>)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

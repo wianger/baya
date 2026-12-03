@@ -101,7 +101,7 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
                 emit(Event::ApprovalResolved(ApprovalResolved {
                     request_id: rid(*k),
                     fence_epoch: requests[k],
-                    by_device: DeviceId([7; 32]),
+                    by_device: Some(DeviceId([7; 32])),
                     decision: Decision::Selected("allow".to_owned()),
                 }));
             }
@@ -114,7 +114,7 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
                 running = false;
                 emit(Event::TurnEnded {
                     turn: TurnId(turn),
-                    stop: StopReason::EndTurn,
+                    stop: Some(StopReason::EndTurn),
                 });
             }
             Op::Queue(k, offset) => emit(Event::PromptQueued(PromptQueued {
@@ -222,7 +222,7 @@ proptest! {
     }
 
     #[test]
-    fn turns_and_queue_respect_ended_turns((history, stream) in delivery()) {
+    fn turns_and_queue_respect_known_turns((history, stream) in delivery()) {
         let view = fold(stream).view();
         let ended = history.iter().filter_map(|p| match p.event {
             Event::TurnEnded { turn, .. } => Some(turn),
@@ -232,8 +232,9 @@ proptest! {
             Event::TurnStarted { turn } => Some(turn),
             _ => None,
         }).max();
+        // A prompt is delivered once its target turn has started or ended.
         for prompt in &view.queued_prompts {
-            prop_assert!(ended.is_none_or(|e| prompt.turn_target > e));
+            prop_assert!(started.max(ended).is_none_or(|t| prompt.turn_target > t));
         }
         match view.turn {
             TurnStatus::Running(t) => {

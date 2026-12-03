@@ -7,5 +7,24 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+agent-client-protocol = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
+imagesize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["process", "io-util", "net", "fs"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }
+testkit = { path = "../testkit" }
+
 [lints]
 workspace = true

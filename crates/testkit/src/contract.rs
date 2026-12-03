@@ -55,6 +55,8 @@ fn message(id: &str, created: u64, updated: u64, text: &str) -> Persisted {
 fn meta(next_seq: u64) -> SessionMeta {
     SessionMeta {
         fence_epoch: FenceEpoch(1),
+        acp_version: 2,
+        agent_session: Some("agent-session".to_owned()),
         next_seq: Seq(next_seq),
         turn: TurnId(1),
         updated_at: UnixMillis(2_000),

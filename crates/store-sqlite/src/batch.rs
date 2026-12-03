@@ -132,7 +132,7 @@ mod tests {
             updated_seq: Seq(2),
             event: Event::TurnEnded {
                 turn: TurnId(1),
-                stop: StopReason::EndTurn,
+                stop: Some(StopReason::EndTurn),
             },
         };
         assert!(batcher.push(ended.clone(), Duration::ZERO));

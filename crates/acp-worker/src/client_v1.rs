@@ -1,0 +1,465 @@
+//! The worker's ACP v1 session: the upgrade layer's I/O. The blocking
+//! `session/prompt` runs beside the event loop, at most one at a time
+//! under the steering state machine ([`crate::steer`]); `session/load`
+//! replays history the worker already has, so it is dropped; the `fs`
+//! capability is served within the worktree ([`crate::fs`]).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
+use core_schema::event::{Activity, AgentInfo, Decision, Severity, StopReason};
+use core_schema::worker::ConfigValue;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::content::{Blobs, encode};
+use crate::core::Steering;
+use crate::fs::Workspace;
+use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::patch::{AgentApproval, Canonical};
+use crate::steer::{self, Action};
+use crate::v1::Mapper;
+
+#[derive(Debug)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+impl Session {
+    #[must_use]
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
+
+enum Inbound {
+    Notification {
+        message: UntypedMessage,
+        replay: bool,
+    },
+    Permission(
+        Box<(
+            v1::RequestPermissionRequest,
+            Responder<v1::RequestPermissionResponse>,
+        )>,
+    ),
+    Withdrawn(AgentApproval),
+    ConfigOptions(Vec<v1::SessionConfigOption>),
+    ModeSet(String),
+}
+
+impl ConnectTo<Agent> for Session {
+    async fn connect_to(self, agent: impl ConnectTo<Client>) -> Result<(), Error> {
+        let shared = self.shared;
+        let workspace = Arc::new(
+            Workspace::new(&shared.config.launch.cwd)
+                .map_err(|e| Error::internal_error().data(format!("worktree: {e}")))?,
+        );
+        let replaying = Arc::new(AtomicBool::new(false));
+        let (inbound, inbox) = mpsc::unbounded_channel();
+        let notes = inbound.clone();
+        let asks = inbound.clone();
+        let tagged = replaying.clone();
+        let reads = workspace.clone();
+        let writes = workspace.clone();
+        Client
+            .v1()
+            .name(shared.config.client_name.clone())
+            .on_receive_notification(
+                async move |message: UntypedMessage, _cx: ConnectionTo<Agent>| {
+                    let replay = tagged.load(Ordering::SeqCst);
+                    let _ = notes.send(Inbound::Notification { message, replay });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: v1::RequestPermissionRequest,
+                            responder: Responder<v1::RequestPermissionResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let _ = asks.send(Inbound::Permission(Box::new((request, responder))));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::ReadTextFileRequest,
+                            responder: Responder<v1::ReadTextFileResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let ws = reads.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = match ws.read(&request.path, request.line, request.limit) {
+                            Ok(text) => responder.respond(v1::ReadTextFileResponse::new(text)),
+                            Err(e) => responder
+                                .respond_with_error(Error::invalid_params().data(e.to_string())),
+                        };
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: v1::WriteTextFileRequest,
+                            responder: Responder<v1::WriteTextFileResponse>,
+                            _cx: ConnectionTo<Agent>| {
+                    let ws = writes.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = match ws.write(&request.path, &request.content) {
+                            Ok(()) => responder.respond(v1::WriteTextFileResponse::new()),
+                            Err(e) => responder
+                                .respond_with_error(Error::invalid_params().data(e.to_string())),
+                        };
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(agent, async move |cx| {
+                run(shared, cx, replaying, inbound, inbox).await
+            })
+            .await
+    }
+}
+
+fn out_block(block: OutBlock) -> v1::ContentBlock {
+    match block {
+        OutBlock::Text(text) => v1::ContentBlock::Text(v1::TextContent::new(text)),
+        OutBlock::Image { data, mime, uri } => {
+            v1::ContentBlock::Image(v1::ImageContent::new(encode(&data), mime).uri(uri))
+        }
+        OutBlock::Audio { data, mime } => {
+            v1::ContentBlock::Audio(v1::AudioContent::new(encode(&data), mime))
+        }
+        OutBlock::Link(link) => v1::ContentBlock::ResourceLink(
+            v1::ResourceLink::new(link.name, link.uri)
+                .title(link.title)
+                .description(link.description)
+                .mime_type(link.mime)
+                .size(link.size.and_then(|s| i64::try_from(s).ok())),
+        ),
+        OutBlock::TextResource { uri, mime, text } => v1::ContentBlock::Resource(
+            v1::EmbeddedResource::new(v1::EmbeddedResourceResource::TextResourceContents(
+                v1::TextResourceContents::new(text, uri).mime_type(mime),
+            )),
+        ),
+        OutBlock::BlobResource { uri, mime, data } => v1::ContentBlock::Resource(
+            v1::EmbeddedResource::new(v1::EmbeddedResourceResource::BlobResourceContents(
+                v1::BlobResourceContents::new(encode(&data), uri).mime_type(mime),
+            )),
+        ),
+        // v1 has no skill content: a skill is invoked as its slash command.
+        OutBlock::Skill(name) => v1::ContentBlock::Text(v1::TextContent::new(format!("/{name}"))),
+    }
+}
+
+fn outcome(decision: Decision) -> v1::RequestPermissionResponse {
+    v1::RequestPermissionResponse::new(match decision {
+        Decision::Selected(option) => {
+            v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(option))
+        }
+        Decision::Cancelled => v1::RequestPermissionOutcome::Cancelled,
+    })
+}
+
+type InFlight = Pin<Box<dyn Future<Output = Result<v1::PromptResponse, Error>> + Send>>;
+
+fn capabilities() -> v1::ClientCapabilities {
+    v1::ClientCapabilities::new()
+        .fs(v1::FileSystemCapabilities::new()
+            .read_text_file(true)
+            .write_text_file(true))
+        .subagents(v1::SubagentCapabilities::new())
+        .plan(v1::PlanCapabilities::new())
+        .session(
+            v1::ClientSessionCapabilities::new()
+                .compaction(v1::CompactionCapabilities::new())
+                .config_options(v1::SessionConfigOptionsCapabilities::new())
+                .notices(v1::NoticeCapabilities::new()),
+        )
+}
+
+#[expect(clippy::too_many_lines, reason = "the session's whole event loop")]
+async fn run(
+    shared: Arc<Shared>,
+    cx: ConnectionTo<Agent>,
+    replaying: Arc<AtomicBool>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    mut inbox: mpsc::UnboundedReceiver<Inbound>,
+) -> Result<(), Error> {
+    let config = &shared.config;
+    let initialized = cx
+        .send_request(
+            v1::InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(v1::Implementation::new(
+                    config.client_name.clone(),
+                    config.client_version.clone(),
+                ))
+                .client_capabilities(capabilities()),
+        )
+        .block_task()
+        .await?;
+    let cwd: PathBuf = config.launch.cwd.clone();
+    let mcp: Vec<v1::McpServer> = config
+        .mcp
+        .iter()
+        .map(|m| {
+            v1::McpServer::Stdio(
+                v1::McpServerStdio::new(m.name.clone(), m.command.clone()).args(m.args.clone()),
+            )
+        })
+        .collect();
+    let resume = shared
+        .agent_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut notices = Vec::new();
+    let mut opened = None;
+    if let Some(id) = resume {
+        if initialized.agent_capabilities.load_session {
+            replaying.store(true, Ordering::SeqCst);
+            let loaded = cx
+                .send_request(
+                    v1::LoadSessionRequest::new(id.clone(), cwd.clone()).mcp_servers(mcp.clone()),
+                )
+                .block_task()
+                .await;
+            replaying.store(false, Ordering::SeqCst);
+            match loaded {
+                Ok(response) => {
+                    opened = Some((
+                        v1::SessionId::new(id),
+                        response.modes,
+                        response.config_options,
+                    ));
+                }
+                Err(e) => notices.push(Canonical::Notice {
+                    severity: Severity::Warning,
+                    title: "The agent could not load the session; it starts afresh".to_owned(),
+                    description: Some(e.to_string()),
+                }),
+            }
+        } else {
+            notices.push(Canonical::Notice {
+                severity: Severity::Warning,
+                title: "The agent cannot load sessions; it starts afresh".to_owned(),
+                description: None,
+            });
+        }
+    }
+    let (session, modes, options) = if let Some(opened) = opened {
+        opened
+    } else {
+        let created = cx
+            .send_request(v1::NewSessionRequest::new(cwd.clone()).mcp_servers(mcp))
+            .block_task()
+            .await?;
+        (created.session_id, created.modes, created.config_options)
+    };
+    *shared
+        .agent_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session.0.to_string());
+    let mut mapper = Mapper::new(session.clone(), cwd);
+    let mut setup = mapper.setup(modes, options);
+    setup.extend(notices);
+    shared.emit(setup, Vec::new());
+    let info = initialized.agent_info.as_ref();
+    shared.send(FromAgent::Ready {
+        info: AgentInfo {
+            name: info.map_or_else(|| "unknown".to_owned(), |i| i.name.clone()),
+            title: info.and_then(|i| i.title.clone()),
+            version: info.map_or_else(String::new, |i| i.version.clone()),
+            protocol: 1,
+        },
+        agent_session: session.0.to_string(),
+        steering: Steering::Emulated(config.v1_steering),
+    });
+
+    let epoch = Instant::now();
+    let mut steering: steer::Steering<Vec<OutPrompt>> = steer::Steering::default();
+    let mut in_flight: Option<InFlight> = None;
+    let mut held: BTreeMap<AgentApproval, Responder<v1::RequestPermissionResponse>> =
+        BTreeMap::new();
+    let mut commands = shared.commands.lock().await;
+    loop {
+        let mut actions = Vec::new();
+        let deadline = steering.deadline().map(|d| epoch + d);
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    shared.end(Ended::Shutdown);
+                    return Ok(());
+                };
+                match command {
+                    ToAgent::Prompt { turn, prompts } => actions = steering.prompt(turn, prompts),
+                    ToAgent::Cancel { turn } => actions = steering.cancel(turn),
+                    // The core emulates steering for v1: it never steers.
+                    ToAgent::Steer { .. } => {}
+                    ToAgent::Resolve { handle, decision } => {
+                        if let Some(responder) = held.remove(&handle) {
+                            let _ = responder.respond(outcome(decision));
+                            if steering.in_flight().is_some() {
+                                shared.emit(mapper.permission_settled(), Vec::new());
+                            }
+                        }
+                    }
+                    ToAgent::SetConfig { id, value, reply } => {
+                        set_config(&cx, &mapper, &session, id, value, reply, inbound.clone());
+                    }
+                }
+            }
+            result = async { in_flight.as_mut().expect("guarded").await }, if in_flight.is_some() => {
+                in_flight = None;
+                let result = result.map_err(|e| e.to_string());
+                shared.emit(mapper.prompt_returned(result), Vec::new());
+                actions = steering.returned();
+            }
+            () = async { tokio::time::sleep_until(deadline.expect("guarded")).await }, if deadline.is_some() => {
+                if steering.tick(epoch.elapsed()).contains(&Action::Restart) {
+                    shared.emit(vec![Canonical::Activity(Activity::Idle {
+                        stop: Some(StopReason::Cancelled),
+                    })], Vec::new());
+                    shared.end(Ended::Replace);
+                    return Ok(());
+                }
+            }
+            message = inbox.recv() => {
+                let Some(message) = message else { continue };
+                let mut blobs = Blobs::default();
+                let events = match message {
+                    // History the worker already has.
+                    Inbound::Notification { replay: true, .. } => Vec::new(),
+                    Inbound::Notification { message, replay: false } => {
+                        notification(&mut mapper, &message, &mut blobs)
+                    }
+                    Inbound::Permission(asked) => {
+                        let (request, responder) = *asked;
+                        let handle = shared.handle();
+                        let cancellation = responder.cancellation();
+                        let withdrawn = inbound.clone();
+                        tokio::spawn(async move {
+                            cancellation.cancelled().await;
+                            let _ = withdrawn.send(Inbound::Withdrawn(handle));
+                        });
+                        held.insert(handle, responder);
+                        mapper.permission(request, handle, &mut blobs)
+                    }
+                    Inbound::Withdrawn(handle) => match held.remove(&handle) {
+                        Some(responder) => {
+                            let _ = responder.respond(outcome(Decision::Cancelled));
+                            let mut events = vec![Canonical::ApprovalWithdrawn(handle)];
+                            if steering.in_flight().is_some() {
+                                events.extend(mapper.permission_settled());
+                            }
+                            events
+                        }
+                        None => Vec::new(),
+                    },
+                    Inbound::ConfigOptions(options) => mapper.config_options_set(options),
+                    Inbound::ModeSet(mode) => mapper.mode_set(mode),
+                };
+                shared.emit(events, blobs.take());
+            }
+            () = cx.incoming_closed() => {
+                shared.end(Ended::Lost("the agent exited".to_owned()));
+                return Ok(());
+            }
+        }
+        for action in actions {
+            match action {
+                Action::SendPrompt { turn, prompt } => {
+                    let shown: Vec<_> = prompt.iter().map(|p| (p.id, p.content.clone())).collect();
+                    shared.emit(mapper.prompt_sent(turn, &shown), Vec::new());
+                    let blocks = prompt
+                        .into_iter()
+                        .flat_map(|p| p.blocks)
+                        .map(out_block)
+                        .collect();
+                    let sent = cx.send_request(v1::PromptRequest::new(session.clone(), blocks));
+                    in_flight = Some(Box::pin(sent.block_task()));
+                }
+                Action::SendCancel => {
+                    cx.send_notification(v1::CancelNotification::new(session.clone()))?;
+                    steering.cancel_sent(epoch.elapsed());
+                }
+                Action::Restart => unreachable!("only a tick restarts"),
+            }
+        }
+    }
+}
+
+fn set_config(
+    cx: &ConnectionTo<Agent>,
+    mapper: &Mapper,
+    session: &v1::SessionId,
+    id: String,
+    value: ConfigValue,
+    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    loopback: mpsc::UnboundedSender<Inbound>,
+) {
+    if mapper.is_mode_option(&id) {
+        let ConfigValue::Choice(mode) = value else {
+            let _ = reply.send(Err("modes are chosen, not switched".to_owned()));
+            return;
+        };
+        let sent = cx.send_request(v1::SetSessionModeRequest::new(
+            session.clone(),
+            mode.clone(),
+        ));
+        tokio::spawn(async move {
+            match sent.block_task().await {
+                Ok(_) => {
+                    let _ = loopback.send(Inbound::ModeSet(mode));
+                    let _ = reply.send(Ok(()));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e.to_string()));
+                }
+            }
+        });
+        return;
+    }
+    let value = match value {
+        ConfigValue::Choice(choice) => {
+            v1::SessionConfigOptionValue::from(v1::SessionConfigValueId::new(choice))
+        }
+        ConfigValue::Boolean(b) => v1::SessionConfigOptionValue::from(b),
+    };
+    let sent = cx.send_request(v1::SetSessionConfigOptionRequest::new(
+        session.clone(),
+        id,
+        value,
+    ));
+    tokio::spawn(async move {
+        match sent.block_task().await {
+            Ok(response) => {
+                let _ = loopback.send(Inbound::ConfigOptions(response.config_options));
+                let _ = reply.send(Ok(()));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e.to_string()));
+            }
+        }
+    });
+}
+
+fn notification(mapper: &mut Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<Canonical> {
+    let raw = || serde_json::json!({ "method": n.method, "params": n.params }).to_string();
+    if n.method != "session/update" {
+        return vec![Canonical::Gap { raw: raw() }];
+    }
+    match serde_json::from_value::<v1::SessionNotification>(n.params.clone()) {
+        Ok(update) => mapper.update(update, blobs),
+        Err(e) => vec![Canonical::Gap {
+            raw: format!("{e}: {}", raw()),
+        }],
+    }
+}
