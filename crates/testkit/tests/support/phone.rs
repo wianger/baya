@@ -222,7 +222,7 @@ impl Phone {
         loop {
             match self.frame().await {
                 Control::Reply { id: got, body } if got == id => return body,
-                Control::Notice(notice) => self.notices.push(notice),
+                Control::Notice(notice) => self.keep(notice),
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -234,20 +234,41 @@ impl Phone {
         self.reply(id).await
     }
 
-    /// The first notice `pick` takes, kept or new.
+    /// The first notice `pick` takes, kept or new. A session's notice is
+    /// its whole state, so a newer one replaces any kept for it: a wait
+    /// never wakes on a state the session has since left.
     pub(crate) async fn notice<T>(&mut self, mut pick: impl FnMut(&Notice) -> Option<T>) -> T {
         if let Some(i) = self.notices.iter().position(|n| pick(n).is_some()) {
             return pick(&self.notices.remove(i)).unwrap();
         }
         loop {
             match self.frame().await {
-                Control::Notice(notice) => match pick(&notice) {
-                    Some(found) => return found,
-                    None => self.notices.push(notice),
-                },
+                Control::Notice(notice) => {
+                    self.forget_older(&notice);
+                    match pick(&notice) {
+                        Some(found) => return found,
+                        None => self.notices.push(notice),
+                    }
+                }
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    fn keep(&mut self, notice: Notice) {
+        self.forget_older(&notice);
+        self.notices.push(notice);
+    }
+
+    /// Drops the kept states of the session `notice` tells of.
+    fn forget_older(&mut self, notice: &Notice) {
+        let id = match notice {
+            Notice::Session(s) => s.id,
+            Notice::SessionGone(id) => *id,
+            _ => return,
+        };
+        self.notices
+            .retain(|n| !matches!(n, Notice::Session(s) if s.id == id));
     }
 
     pub(crate) async fn register(&mut self, token: &str) {
