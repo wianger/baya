@@ -863,3 +863,16 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **Android**：`:core` 的 `LiveTerminal` 包装视图（feature 仍看不到 FFI）；`:feature-terminal` 新增终端页，终端列表与新建后直接进入。`TerminalHostView`：`SurfaceView` 交给渲染器，降级到 CPU 时移除 `SurfaceView` 改画图片；自定义 `BaseInputConnection`（组合文本只显示为预编辑，提交才发送，编辑区只保存组合文本，无组合时的删除映射为退格 / Delete，硬件键经 `onKeyDown`），点按弹出键盘，双指缩放，拖动平移。键条：Esc、Tab、粘滞的 Ctrl / Alt / Shift（作用于下一个键）、方向键、Home / End / PgUp / PgDn、常用符号、粘贴。顶栏“接管”。“渲染”面板：后端、适配器、各后端失败原因、网格、单元格、图集与帧统计，字号（8–24 sp，持久化）与关闭 Vulkan / GLES 的开关（持久化，下次显示终端时生效）。主机解除附着的原因显示在终端上方。终端视图存放在 ViewModel 里，旋转不重新附着。`windowSoftInputMode=adjustResize`，键盘把键条顶起。
 - **依赖**：`deny.toml` 为 gpu-allocator 的 `hashbrown` 0.16、naga 的 `rustc-hash` 1 与 `jni-sys` 0.3（只是转发到 0.4 的语义化版本兼容壳）加了带理由的跳过项；`flate2` 锁在 1.1.9，与 `png` 共用 `miniz_oxide` 0.8。
 - **验证**：`term-render` 24 个测试、`mobile-ffi` 按键测试、workspace clippy（`-D warnings`）、`check-layers`、`cargo deny`、Android `assembleDebug ktlintCheck test`。真机验收见第六步。
+
+### 2026-12-04 · P7 第六步：真机验收（Pixel 10a，Mali-G715，WSL 主机）
+
+- **修复一：EGL surface 尺寸滞后**。GLES 上 EGL surface 要到下一次 swap 才采用新尺寸，附着或改尺寸后画的那一帧按旧尺寸上屏：键盘弹出时顶部出现 2 px 黑带，切换后端后终端空白。渲染器在附着与改尺寸后再补两帧（间隔 16 ms，`SETTLE_FRAMES`），补帧期间仍按需响应其他消息。Vulkan 与 CPU 不受影响，补帧只是多画两次。
+- **修复二：键盘不请自来**。`TerminalHostView` 声明自己是文本编辑器，`adjustResize` 窗口每次重新获得焦点（关闭“渲染”面板、从后台回来）系统都会弹出键盘。现在只在用户点按终端或按 ⌨ 之后才算编辑器；窗口失去焦点时记下键盘当时是否开着，回来时照旧。
+- **已验证**：
+  - 混排：用户的 Powerline 提示符与 Nerd 图标、中文、Emoji（含国旗、`❤️`、ZWJ 家庭）、框线、块元素、粗体 / 斜体 / 波浪下划线 / 反色 / 暗淡 / 删除线、256 色与真彩色在 Vulkan、GLES、CPU 三种后端下画面一致。ZWJ 家庭显示为灰色剪影：与无头 Edge 用同一个 `NotoColorEmoji.ttf` 渲染的结果相同，是设备字体本身的设计。
+  - 降级：关闭 Vulkan 后落到 GLES，两者都关闭后落到 CPU；“渲染”面板逐项写明原因；重新打开后回到 Vulkan。帧耗时（release 原生库）：Vulkan 约 1.7 ms，CPU 约 24.5 ms；debug 原生库的 CPU 帧约 165 ms，验收一律用 release 原生库。
+  - 旋转与后台：在终端页旋转 12 次、切后台 8 次，进程不变，logcat 无崩溃；横屏布局正确。
+  - 接管：网格按视图改为 63×50，字号随之放大，主机收到 SIGWINCH。
+  - 输入（用户手动，adb 注入会被拼音输入法截走）：搜狗与 Gboard 中英混输、组合中与提交后的退格、粘滞 Ctrl + c 发出 `^C`、↑ 取历史、Esc / Tab、双指缩放与拖动平移，均正常。
+- **观察**：主机上 herdr TUI 的镜像标签以 200×120 附着每个终端，手机新建的 80×24 终端随后显示为 200 列，手机自动缩小字号以放下整行。这是多客户端共享网格的预期行为，需要时用“接管”。
+- **P7 遗留**：前台服务与国内私有 relay（见 P5/P6 记录）尚未实现；Firebase 锁屏推送待用户配置后验证；`cockpit reset-store` 尚无实现。
