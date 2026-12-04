@@ -14,6 +14,7 @@ android {
 
 dependencies {
     implementation(project(":core"))
+    implementation(project(":ui"))
     implementation(project(":feature-inbox"))
     implementation(project(":feature-session"))
     implementation(project(":feature-terminal"))
@@ -21,4 +22,5 @@ dependencies {
     implementation(project(":feature-hosts"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.navigation.compose)
 }

@@ -20,6 +20,7 @@ rootProject.name = "cockpit"
 include(
     ":ffi",
     ":core",
+    ":ui",
     ":feature-inbox",
     ":feature-session",
     ":feature-terminal",

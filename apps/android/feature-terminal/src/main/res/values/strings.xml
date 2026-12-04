@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminals_title">Terminals</string>
+    <string name="terminals_no_host">No host is linked.</string>
+    <string name="terminals_empty">No terminals on this host.</string>
+    <string name="terminals_unavailable">Terminals cannot be listed: %1$s</string>
+    <string name="terminals_run">New terminal</string>
+    <string name="terminals_kill">Kill</string>
+    <string name="terminals_cwd">Directory on the host</string>
+    <string name="terminals_command">Command</string>
+    <string name="terminals_command_hint">Split on spaces, run without a shell.</string>
+    <string name="terminals_start">Start</string>
+    <string name="terminals_cancel">Cancel</string>
+</resources>

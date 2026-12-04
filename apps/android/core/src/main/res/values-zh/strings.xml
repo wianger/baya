@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_approvals">审批</string>
+    <string name="channel_approvals_description">Agent 行动前的询问</string>
+    <string name="channel_turns">进行中的轮次</string>
+    <string name="approval_deciding">正在发送“%1$s”…</string>
+    <string name="approval_sent">已发送：%1$s</string>
+    <string name="approval_stale">已在别处决定</string>
+    <string name="approval_expired">发送前已过期</string>
+    <string name="approval_failed">未发送：%1$s</string>
+    <string name="turn_running">第 %1$d 轮 · %2$s</string>
+    <plurals name="turn_waiting">
+        <item quantity="other">等待 %1$d 个审批</item>
+    </plurals>
+</resources>

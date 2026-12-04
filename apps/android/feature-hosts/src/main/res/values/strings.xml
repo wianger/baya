@@ -14,4 +14,7 @@
     <string name="hosts_push_registered">Pushes: registered</string>
     <string name="hosts_push_refused">Pushes refused: %1$s</string>
     <string name="hosts_upgrade">The host speaks another protocol version. Upgrade both sides to the same build.</string>
+    <string name="hosts_title">Hosts</string>
+    <string name="hosts_repos">Repositories: %1$s</string>
+    <string name="hosts_push_unconfigured">This build has no Firebase configuration: approvals reach the phone only while the app is open.</string>
 </resources>

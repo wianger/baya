@@ -1,0 +1,336 @@
+package dev.wianger.cockpit.core
+
+/** A host of the Tailnet as the phone sees it. */
+data class Host(
+    val id: String,
+    val label: String,
+    val address: String,
+    val linked: Boolean,
+    /** `null` until the host says; a DERP region when relayed. */
+    val path: Path?,
+    val rttMs: Int?,
+    val agents: List<String>,
+    val repos: List<String>,
+    val push: Push,
+)
+
+/** An address the user added that has not linked yet. */
+data class Unreached(
+    val address: String,
+    val problem: String?,
+    /** The host speaks another protocol: one side needs updating. */
+    val versionMismatch: Boolean,
+)
+
+data class HostsState(
+    val core: String = "core ${CoreInfo.version}",
+    val hosts: List<Host> = emptyList(),
+    val unreached: List<Unreached> = emptyList(),
+    /** This build can receive pushes (Firebase is configured). */
+    val pushAvailable: Boolean = false,
+)
+
+sealed interface Path {
+    data object Direct : Path
+
+    data class Relayed(
+        val region: String,
+    ) : Path
+}
+
+sealed interface Push {
+    data object None : Push
+
+    data object Registered : Push
+
+    data class Refused(
+        val reason: String,
+    ) : Push
+}
+
+enum class Liveness { Live, Unresponsive, Dead }
+
+/** A session of a host as the Inbox lists it. */
+data class SessionSummary(
+    val host: String,
+    val id: String,
+    val title: String,
+    val agent: String,
+    val workspace: String,
+    val workspaceMode: String,
+    /** `host/session` of the session that spawned it. */
+    val parent: String?,
+    val liveness: Liveness,
+    val runningTurn: Int?,
+    val endedTurn: Int?,
+    val queued: Int,
+    val approvals: Int,
+    val updatedAtMs: Long,
+)
+
+enum class ChoiceKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Other }
+
+data class Choice(
+    val id: String,
+    val label: String,
+    val kind: ChoiceKind,
+)
+
+/** An approval an agent waits for. */
+data class Approval(
+    val host: String,
+    val session: String,
+    val requestId: String,
+    val fenceEpoch: Int,
+    val title: String,
+    val summary: String?,
+    val command: String?,
+    val cwd: String?,
+    val choices: List<Choice>,
+    val expiresAtMs: Long,
+)
+
+data class Terminal(
+    val id: Int,
+    val name: String?,
+    val title: String,
+    val argv: List<String>,
+    val cwd: String,
+    val cols: Int,
+    val rows: Int,
+    val status: String?,
+    /** How it ended, once it did. */
+    val ended: String?,
+)
+
+/** A host's terminals, or why they cannot be listed now. */
+data class HostTerminals(
+    val terminals: List<Terminal> = emptyList(),
+    val unavailable: String? = null,
+)
+
+/** A blob a view names: pull it with its size. */
+data class BlobRef(
+    val host: String,
+    val blob: String,
+    val size: Long,
+)
+
+sealed interface Block {
+    data class Text(
+        val text: String,
+    ) : Block
+
+    data class Thinking(
+        val text: String,
+    ) : Block
+
+    data class Image(
+        val ref: BlobRef,
+        val mime: String,
+        val width: Int?,
+        val height: Int?,
+    ) : Block
+
+    data class Audio(
+        val ref: BlobRef,
+        val mime: String,
+    ) : Block
+
+    data class Link(
+        val uri: String,
+        val name: String,
+    ) : Block
+
+    data class Resource(
+        val uri: String,
+        val mime: String?,
+        val text: String?,
+        val ref: BlobRef?,
+    ) : Block
+
+    data class Skill(
+        val name: String,
+    ) : Block
+}
+
+sealed interface ToolOutput {
+    data class Content(
+        val block: Block,
+    ) : ToolOutput
+
+    /** Changed files, `op path` each, and the patch when there is one. */
+    data class Diff(
+        val files: List<String>,
+        val patch: String?,
+    ) : ToolOutput
+
+    data class Terminal(
+        val id: String,
+    ) : ToolOutput
+
+    data class Session(
+        val id: String,
+    ) : ToolOutput
+}
+
+data class PlanItem(
+    val content: String,
+    /** `pending`, `in_progress`, `completed` or the agent's word. */
+    val status: String,
+    val priority: String,
+)
+
+enum class Role { User, Agent, Session }
+
+sealed interface Entry {
+    data class Message(
+        val role: Role,
+        val from: String?,
+        val blocks: List<Block>,
+    ) : Entry
+
+    data class ToolCall(
+        val title: String,
+        val kind: String,
+        /** `pending`, `in_progress`, `completed`, `failed` or the agent's word. */
+        val status: String,
+        val input: String?,
+        val locations: List<String>,
+        val output: List<ToolOutput>,
+    ) : Entry
+
+    data class Plan(
+        val items: List<PlanItem>,
+        val markdown: String?,
+    ) : Entry
+
+    data class Command(
+        val command: String?,
+        val cwd: String?,
+        val output: String,
+        val truncated: Boolean,
+        val exit: String?,
+    ) : Entry
+
+    data class Compaction(
+        val status: String,
+        val summary: List<Block>,
+        val error: String?,
+    ) : Entry
+
+    data class Asked(
+        val title: String,
+        val summary: String?,
+    ) : Entry
+
+    data class Decided(
+        val decision: String,
+        val byDevice: String?,
+    ) : Entry
+
+    data class Subagent(
+        val title: String?,
+        val description: String?,
+        val activity: String?,
+    ) : Entry
+
+    data class Notice(
+        val severity: String,
+        val title: String,
+        val description: String?,
+    ) : Entry
+
+    data class Attachment(
+        val ref: BlobRef,
+        val mime: String,
+    ) : Entry
+}
+
+data class TimelineRow(
+    val key: String,
+    val entry: Entry,
+)
+
+sealed interface Phase {
+    /** Reading what the phone kept. */
+    data object Loading : Phase
+
+    /** Fetching what happened since. */
+    data object Syncing : Phase
+
+    data object Live : Phase
+
+    /** The agent is not running; the session can be resumed. */
+    data object Settled : Phase
+
+    /** The host is out of reach: what the phone kept. */
+    data object Offline : Phase
+
+    /** Deleted on the host. */
+    data object Gone : Phase
+
+    data class Failed(
+        val why: String,
+    ) : Phase
+}
+
+data class QueuedPrompt(
+    val id: String,
+    val turn: Int,
+    val blocks: List<Block>,
+)
+
+/** An open session, whole. */
+data class SessionState(
+    val host: String,
+    val id: String,
+    val phase: Phase = Phase.Loading,
+    val title: String? = null,
+    /** `running`, `idle`, `requires_action` or the agent's word. */
+    val activity: String? = null,
+    val runningTurn: Int? = null,
+    val lastStop: String? = null,
+    val timeline: List<TimelineRow> = emptyList(),
+    val approvals: List<Approval> = emptyList(),
+    val queued: List<QueuedPrompt> = emptyList(),
+)
+
+/** A file to send with a prompt, uploaded already. */
+data class Attachment(
+    val blob: String,
+    val size: Long,
+    val mime: String,
+    val name: String,
+)
+
+data class SearchHit(
+    val session: String,
+    val message: String,
+    val snippet: String,
+)
+
+/** A host's answer to a call. */
+sealed interface Outcome {
+    data object Done : Outcome
+
+    data class Created(
+        val session: String,
+    ) : Outcome
+
+    data class Turn(
+        val turn: Int,
+        val queued: Boolean,
+    ) : Outcome
+
+    data class Hits(
+        val hits: List<SearchHit>,
+    ) : Outcome
+
+    /** Decided elsewhere, or superseded. */
+    data object Stale : Outcome
+
+    data class Refused(
+        val reason: String,
+    ) : Outcome
+}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_title">收件箱</string>
+    <string name="inbox_search">搜索</string>
+    <string name="inbox_search_hint">搜索会话里说过的话</string>
+    <string name="inbox_no_hits">没有匹配。</string>
+    <string name="inbox_new">新会话</string>
+    <string name="inbox_no_hosts">还没有主机，请在“主机”页添加。</string>
+    <string name="inbox_empty">还没有会话。</string>
+    <string name="inbox_untitled">未命名会话</string>
+    <string name="inbox_running">第 %1$d 轮进行中</string>
+    <string name="inbox_idle">空闲</string>
+    <string name="inbox_ended">已结束</string>
+    <string name="inbox_queued">%1$d 条排队</string>
+    <string name="inbox_stale">已在别处决定。</string>
+    <string name="inbox_refused">未决定：%1$s</string>
+    <string name="new_title">新会话</string>
+    <string name="new_host">主机</string>
+    <string name="new_agent">Agent</string>
+    <string name="new_directory">目录</string>
+    <string name="new_worktree">新工作树</string>
+    <string name="new_path">主机上的目录</string>
+    <string name="new_repo">仓库（别名或路径）</string>
+    <string name="new_base">基准修订（默认 HEAD）</string>
+    <string name="new_prompt">第一条提示（可选）</string>
+    <string name="new_start">开始</string>
+</resources>

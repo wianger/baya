@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_title">Inbox</string>
+    <string name="inbox_search">Search</string>
+    <string name="inbox_search_hint">Search what sessions said</string>
+    <string name="inbox_no_hits">Nothing matches.</string>
+    <string name="inbox_new">New session</string>
+    <string name="inbox_no_hosts">No hosts yet. Add one under Hosts.</string>
+    <string name="inbox_empty">No sessions yet.</string>
+    <string name="inbox_untitled">Untitled session</string>
+    <string name="inbox_running">Turn %1$d running</string>
+    <string name="inbox_idle">Idle</string>
+    <string name="inbox_ended">Ended</string>
+    <string name="inbox_queued">%1$d queued</string>
+    <string name="inbox_stale">Already decided elsewhere.</string>
+    <string name="inbox_refused">Not decided: %1$s</string>
+    <string name="new_title">New session</string>
+    <string name="new_host">Host</string>
+    <string name="new_agent">Agent</string>
+    <string name="new_directory">Directory</string>
+    <string name="new_worktree">New worktree</string>
+    <string name="new_path">Directory on the host</string>
+    <string name="new_repo">Repository (alias or path)</string>
+    <string name="new_base">Base revision (default HEAD)</string>
+    <string name="new_prompt">First prompt (optional)</string>
+    <string name="new_start">Start</string>
+</resources>

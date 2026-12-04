@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_approvals">Approvals</string>
+    <string name="channel_approvals_description">Agents asking before they act</string>
+    <string name="channel_turns">Running turns</string>
+    <string name="approval_deciding">Sending “%1$s”…</string>
+    <string name="approval_sent">Sent: %1$s</string>
+    <string name="approval_stale">Already decided elsewhere</string>
+    <string name="approval_expired">Expired before it could be sent</string>
+    <string name="approval_failed">Not sent: %1$s</string>
+    <string name="turn_running">Turn %1$d · %2$s</string>
+    <plurals name="turn_waiting">
+        <item quantity="one">Waiting for an approval</item>
+        <item quantity="other">Waiting for %1$d approvals</item>
+    </plurals>
+</resources>

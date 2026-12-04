@@ -2,179 +2,420 @@ package dev.wianger.cockpit.core
 
 import android.content.Context
 import android.util.Log
+import android.util.LruCache
+import dev.wianger.cockpit.core.push.Firebase
+import dev.wianger.cockpit.core.push.Turns
 import dev.wianger.cockpit.ffi.Answer
 import dev.wianger.cockpit.ffi.ApprovalView
 import dev.wianger.cockpit.ffi.CockpitCore
+import dev.wianger.cockpit.ffi.CoreException
 import dev.wianger.cockpit.ffi.CoreListener
 import dev.wianger.cockpit.ffi.HostView
-import dev.wianger.cockpit.ffi.PushView
 import dev.wianger.cockpit.ffi.SessionPatch
 import dev.wianger.cockpit.ffi.SessionRow
 import dev.wianger.cockpit.ffi.TermView
 import dev.wianger.cockpit.ffi.UnreachedView
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
 
-/** A host of the Tailnet as the phone sees it. */
-data class Host(
-    val id: String,
-    val label: String,
-    val address: String,
-    val linked: Boolean,
-    /** `null` until the host says; a DERP region when relayed. */
-    val path: Path?,
-    val rttMs: Int?,
-    val agents: List<String>,
-    val push: Push,
-)
+/** What a call that waits on the host can come to. */
+sealed interface Got<out T> {
+    data class Ok<T>(
+        val value: T,
+    ) : Got<T>
 
-/** An address the user added that has not linked yet. */
-data class Unreached(
-    val address: String,
-    val problem: String?,
-    /** The host speaks another protocol: one side needs updating. */
-    val versionMismatch: Boolean,
-)
-
-data class HostsState(
-    val core: String = "core ${CoreInfo.version}",
-    val hosts: List<Host> = emptyList(),
-    val unreached: List<Unreached> = emptyList(),
-)
-
-sealed interface Path {
-    data object Direct : Path
-
-    data class Relayed(
-        val region: String,
-    ) : Path
-}
-
-sealed interface Push {
-    data object None : Push
-
-    data object Registered : Push
-
-    data class Refused(
-        val reason: String,
-    ) : Push
+    data class Failed(
+        val why: String,
+    ) : Got<Nothing>
 }
 
 /**
  * The process's one Rust core: every host of the Tailnet and what they
- * say, as `StateFlow`s. Started on first use with the app's files.
+ * say, as `StateFlow`s, and every call the app makes of them. Started on
+ * first use with the app's files.
  */
 class Cockpit private constructor(
-    dataDir: String,
+    app: Context,
+    pushAvailable: Boolean,
 ) {
-    private val hostsState = MutableStateFlow(HostsState())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val hostsState = MutableStateFlow(HostsState(pushAvailable = pushAvailable))
     val hosts: StateFlow<HostsState> = hostsState.asStateFlow()
 
-    private val core = CockpitCore.start(dataDir, Listener())
+    private val byHost = MutableStateFlow<Map<String, Map<String, SessionSummary>>>(emptyMap())
+    private val inboxState = MutableStateFlow<List<SessionSummary>>(emptyList())
+
+    /** Every host's sessions, the latest first. */
+    val inbox: StateFlow<List<SessionSummary>> = inboxState.asStateFlow()
+
+    private val approvalsState = MutableStateFlow<List<Approval>>(emptyList())
+
+    /** Every approval waiting, on every host, the soonest to expire first. */
+    val approvals: StateFlow<List<Approval>> = approvalsState.asStateFlow()
+
+    private val terminalsState = MutableStateFlow<Map<String, HostTerminals>>(emptyMap())
+
+    /** The terminals of each host whose list is followed. */
+    val terminals: StateFlow<Map<String, HostTerminals>> = terminalsState.asStateFlow()
+
+    private val answers = Waiters<Outcome>()
+    private val uploads = Waiters<Got<String>>()
+    private val blobs = Waiters<Got<ByteArray>>()
+    private val started = Waiters<Got<Int>>()
+
+    private val open = HashMap<Pair<String, String>, OpenSession>()
+
+    private val cache =
+        object : LruCache<String, ByteArray>(BLOB_CACHE_BYTES) {
+            override fun sizeOf(
+                key: String,
+                value: ByteArray,
+            ) = value.size
+        }
+
+    private val core = CockpitCore.start(app.filesDir.absolutePath, Listener())
+
+    init {
+        val turns = Turns(app)
+        scope.launch { inbox.collect { turns.show(it) } }
+    }
 
     /** Links to [address], an IP address or MagicDNS name, from now on. */
     fun addHost(address: String) = core.addHost(address)
 
     fun removeHost(address: String) = core.removeHost(address)
 
+    /** The FCM token hosts push approvals to; `null` stops pushes. */
     fun setPushToken(token: String?) = core.setPushToken(token)
+
+    /** Shows a session until every [close]: what the phone kept, then live. */
+    fun open(
+        host: String,
+        session: String,
+    ): StateFlow<SessionState> {
+        val key = host to session
+        val (flow, first) =
+            synchronized(open) {
+                val held = open.getOrPut(key) { OpenSession(MutableStateFlow(SessionState(host, session))) }
+                held.holders += 1
+                held.state to (held.holders == 1)
+            }
+        if (first) call { core.openSession(host, session) }
+        return flow.asStateFlow()
+    }
+
+    fun close(
+        host: String,
+        session: String,
+    ) {
+        val key = host to session
+        val last =
+            synchronized(open) {
+                val held = open[key] ?: return
+                held.holders -= 1
+                (held.holders == 0).also { if (it) open.remove(key) }
+            }
+        if (last) call { core.closeSession(host, session) }
+    }
+
+    suspend fun createSession(
+        host: String,
+        agent: String,
+        directory: String?,
+        repo: String?,
+        base: String?,
+        mode: String?,
+        prompt: String,
+        attachments: List<Attachment> = emptyList(),
+    ) = ask {
+        core.createSession(host, agent, directory, repo, base, mode, prompt, attachments.map { it.toFfi() })
+    }
+
+    suspend fun prompt(
+        host: String,
+        session: String,
+        text: String,
+        attachments: List<Attachment> = emptyList(),
+    ) = ask { core.prompt(host, session, text, attachments.map { it.toFfi() }) }
+
+    suspend fun steer(
+        host: String,
+        session: String,
+        turn: Int,
+        text: String,
+        attachments: List<Attachment> = emptyList(),
+    ) = ask { core.steer(host, session, turn.toUInt(), text, attachments.map { it.toFfi() }) }
+
+    suspend fun cancel(
+        host: String,
+        session: String,
+        turn: Int,
+    ) = ask { core.cancel(host, session, turn.toUInt()) }
+
+    suspend fun abort(
+        host: String,
+        session: String,
+    ) = ask { core.abort(host, session) }
+
+    suspend fun setChoice(
+        host: String,
+        session: String,
+        option: String,
+        value: String,
+    ) = ask { core.setChoice(host, session, option, value) }
+
+    suspend fun setSwitch(
+        host: String,
+        session: String,
+        option: String,
+        value: Boolean,
+    ) = ask { core.setSwitch(host, session, option, value) }
+
+    suspend fun shutDown(
+        host: String,
+        session: String,
+    ) = ask { core.shutDown(host, session) }
+
+    suspend fun resume(
+        host: String,
+        session: String,
+    ) = ask { core.resume(host, session) }
+
+    suspend fun delete(
+        host: String,
+        session: String,
+    ) = ask { core.delete(host, session) }
+
+    suspend fun search(
+        host: String,
+        query: String,
+        limit: Int = SEARCH_LIMIT,
+    ) = ask { core.search(host, query, limit.toUInt()) }
+
+    /** Decides [approval]: [choice] is one of its choices' IDs, `null` cancels it. */
+    suspend fun resolve(
+        approval: Approval,
+        choice: String?,
+    ) = ask {
+        core.resolve(approval.host, approval.session, approval.requestId, approval.fenceEpoch.toUInt(), choice)
+    }
+
+    /** Stores [bytes] on [host]; the blob's ID, to attach to a prompt. */
+    suspend fun upload(
+        host: String,
+        mime: String,
+        bytes: ByteArray,
+    ): Got<String> =
+        try {
+            uploads.await { core.upload(host, mime, bytes) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
+
+    /** A blob's bytes, from the cache or pulled from its host. */
+    suspend fun blob(ref: BlobRef): Got<ByteArray> {
+        cache.get(ref.blob)?.let { return Got.Ok(it) }
+        val pulled =
+            try {
+                blobs.await { core.fetchBlob(ref.host, ref.blob, ref.size.toULong()) }
+            } catch (e: CoreException) {
+                Got.Failed(e.message.orEmpty())
+            }
+        if (pulled is Got.Ok) cache.put(ref.blob, pulled.value)
+        return pulled
+    }
+
+    /** Follows [host]'s terminal list into [terminals]. */
+    fun followTerminals(host: String) = call { core.listTerminals(host) }
+
+    /** Starts a terminal on [host]; its ID once it runs. */
+    suspend fun runTerminal(
+        host: String,
+        cwd: String,
+        argv: List<String>,
+        cols: Int,
+        rows: Int,
+    ): Got<Int> =
+        try {
+            started.await { core.runTerminal(host, cwd, argv, cols.toUShort(), rows.toUShort()) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
+
+    fun killTerminal(
+        host: String,
+        terminal: Int,
+    ) = call { core.killTerminal(host, terminal.toUInt()) }
+
+    private suspend fun ask(call: () -> ULong): Outcome =
+        try {
+            answers.await(call)
+        } catch (e: CoreException) {
+            Outcome.Refused(e.message.orEmpty())
+        }
+
+    /** A call that only fails on malformed input, which is a bug here. */
+    private fun call(call: () -> Unit) {
+        try {
+            call()
+        } catch (e: CoreException) {
+            Log.e(TAG, "the core refused a call", e)
+        }
+    }
+
+    private class OpenSession(
+        val state: MutableStateFlow<SessionState>,
+    ) {
+        var holders = 0
+        var order: List<String> = emptyList()
+        val entries = HashMap<String, Entry>()
+    }
+
+    private fun apply(patch: SessionPatch) {
+        val held = synchronized(open) { open[patch.host to patch.session] } ?: return
+        val host = patch.host
+        synchronized(held) {
+            patch.order?.let { order ->
+                held.order = order
+                held.entries.keys.retainAll(order.toSet())
+            }
+            for (changed in patch.changed) held.entries[changed.key] = changed.entry.toEntry(host)
+            held.state.value =
+                SessionState(
+                    host = host,
+                    id = patch.session,
+                    phase = patch.phase.toPhase(),
+                    title = patch.title,
+                    activity = patch.activity,
+                    runningTurn = patch.runningTurn?.toInt(),
+                    lastStop = patch.lastStop,
+                    timeline = held.order.mapNotNull { key -> held.entries[key]?.let { TimelineRow(key, it) } },
+                    approvals = patch.approvals.map { it.toApproval() },
+                    queued = patch.queued.map { it.toQueued(host) },
+                )
+        }
+    }
 
     private inner class Listener : CoreListener {
         override fun onHosts(
             hosts: List<HostView>,
             unreached: List<UnreachedView>,
-        ) {
-            hostsState.value =
-                hostsState.value.copy(
-                    hosts = hosts.map(::host),
-                    unreached = unreached.map { Unreached(it.address, it.problem, it.versionMismatch) },
-                )
+        ) = hostsState.update { state ->
+            state.copy(hosts = hosts.map { it.toHost() }, unreached = unreached.map { it.toUnreached() })
         }
 
-        // The Inbox, sessions and terminals take these in the views of P7
-        // step 4; until then they are logged.
         override fun onSessions(
             host: String,
             upserted: List<SessionRow>,
             removed: List<String>,
-        ) = log("sessions of $host: ${upserted.size} changed, ${removed.size} gone")
+        ) {
+            val all =
+                byHost.updateAndGet { hosts ->
+                    val sessions =
+                        hosts[host].orEmpty() - removed.toSet() + upserted.associate { it.id to it.toSummary() }
+                    hosts + (host to sessions)
+                }
+            inboxState.value = all.values.flatMap { it.values }.sortedByDescending { it.updatedAtMs }
+        }
 
-        override fun onApprovals(approvals: List<ApprovalView>) = log("${approvals.size} approvals waiting")
+        override fun onApprovals(approvals: List<ApprovalView>) {
+            approvalsState.value = approvals.map { it.toApproval() }.sortedBy { it.expiresAtMs }
+        }
 
         override fun onAnswer(
             ticket: ULong,
             answer: Answer,
-        ) = log("answer $ticket: $answer")
+        ) = answers.settle(ticket, answer.toOutcome())
 
-        override fun onSession(patch: SessionPatch) = log("session ${patch.session}: ${patch.changed.size} changed")
+        override fun onSession(patch: SessionPatch) = apply(patch)
 
         override fun onTerms(
             host: String,
             terms: List<TermView>,
             unavailable: String?,
-        ) = log("terminals of $host: ${terms.size} ${unavailable.orEmpty()}")
+        ) = terminalsState.update { it + (host to HostTerminals(terms.map { t -> t.toTerminal() }, unavailable)) }
 
         override fun onTermStarted(
             ticket: ULong,
             term: UInt?,
             error: String?,
-        ) = log("terminal $ticket: $term ${error.orEmpty()}")
+        ) = started.settle(ticket, term?.let { Got.Ok(it.toInt()) } ?: Got.Failed(error.orEmpty()))
 
         override fun onTermDetached(
             host: String,
             term: UInt,
             why: String,
-        ) = log("terminal $term of $host detached: $why")
+        ) = Log.i(TAG, "terminal $term of $host detached: $why").let { }
 
         override fun onUploaded(
             ticket: ULong,
             blob: String?,
             error: String?,
-        ) = log("upload $ticket: $blob ${error.orEmpty()}")
+        ) = uploads.settle(ticket, blob?.let { Got.Ok(it) } ?: Got.Failed(error.orEmpty()))
 
         override fun onBlob(
             ticket: ULong,
             bytes: ByteArray?,
             error: String?,
-        ) = log("blob $ticket: ${bytes?.size} ${error.orEmpty()}")
+        ) = blobs.settle(ticket, bytes?.let { Got.Ok(it) } ?: Got.Failed(error.orEmpty()))
     }
 
     companion object {
         private const val TAG = "Cockpit"
+        private const val SEARCH_LIMIT = 50
+        private const val BLOB_CACHE_BYTES = 32 * 1024 * 1024
 
         @Volatile
         private var instance: Cockpit? = null
 
         fun get(context: Context): Cockpit =
             instance ?: synchronized(this) {
-                instance ?: Cockpit(context.applicationContext.filesDir.absolutePath).also { instance = it }
+                instance ?: run {
+                    val app = context.applicationContext
+                    val firebase = Firebase.start(app)
+                    Cockpit(app, firebase).also {
+                        instance = it
+                        if (firebase) Firebase.followToken(app, it)
+                    }
+                }
             }
 
-        private fun log(message: String) {
-            Log.i(TAG, message)
-        }
+        /** The core, if this process started it. */
+        internal fun running(): Cockpit? = instance
+    }
+}
 
-        private fun host(view: HostView) =
-            Host(
-                id = view.id,
-                label = view.label,
-                address = view.address,
-                linked = view.linked,
-                path =
-                    when (view.direct) {
-                        null -> null
-                        true -> Path.Direct
-                        false -> Path.Relayed(view.relayRegion.orEmpty())
-                    },
-                rttMs = view.rttMs?.toInt(),
-                agents = view.agents,
-                push =
-                    when (val push = view.push) {
-                        PushView.Unknown -> Push.None
-                        PushView.Registered -> Push.Registered
-                        is PushView.Refused -> Push.Refused(push.reason)
-                    },
-            )
+/** Calls whose answers come later, by ticket. An answer may beat its waiter. */
+private class Waiters<T> {
+    private val waiting = HashMap<ULong, CompletableDeferred<T>>()
+    private val early = HashMap<ULong, T>()
+
+    suspend fun await(call: () -> ULong): T {
+        val deferred = CompletableDeferred<T>()
+        synchronized(this) {
+            val ticket = call()
+            early.remove(ticket)?.let { return it }
+            waiting[ticket] = deferred
+        }
+        return deferred.await()
+    }
+
+    fun settle(
+        ticket: ULong,
+        value: T,
+    ) {
+        synchronized(this) {
+            val waiter = waiting.remove(ticket)
+            if (waiter == null) early[ticket] = value else waiter.complete(value)
+        }
     }
 }

@@ -14,4 +14,7 @@
     <string name="hosts_push_registered">推送：已注册</string>
     <string name="hosts_push_refused">推送被拒：%1$s</string>
     <string name="hosts_upgrade">主机的协议版本不同，请同步升级两端。</string>
+    <string name="hosts_title">主机</string>
+    <string name="hosts_repos">仓库：%1$s</string>
+    <string name="hosts_push_unconfigured">此构建未配置 Firebase：只有应用打开时才能收到审批。</string>
 </resources>

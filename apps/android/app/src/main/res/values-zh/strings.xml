@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tab_inbox">收件箱</string>
+    <string name="tab_terminals">终端</string>
+    <string name="tab_hosts">主机</string>
+</resources>

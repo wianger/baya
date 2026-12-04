@@ -812,3 +812,21 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **修法**（零兼容，契约已刷新）：三者都带 `size: u64`（解压后字节数，与 `BlobRef.size` 同名）；`ImageRef` 原来表示像素的 `size` 改名 `pixels`。worker 生成引用时记下字节数，读回附件时按引用的 `size` 精确取，超过 `MAX_ATTACHMENT` 直接拒绝而不读。
 - **引擎**：新增 `fetch(host, ticket, hash, size)` → `Update::Fetched`：经 Bulk `Blob` 分块收齐，超出宣告大小即失败，收完核对大小与哈希；手机单个 blob 上限 64 MiB；链路断开时与上传一样回失败。UniFFI 面：`fetch_blob` / `on_blob`；`BlockView` 的图片、音频、内嵌资源带上 blob 与大小；`prompt` / `steer` / `create_session` 接受 `Attachment{blob, size, mime, name}`，按 MIME 成为图片、音频或内嵌文件块。
 - **测试**：假 Agent 的 `echo` 把提示里的图片原样回显；e2e `engine` 上传 3 MiB → 以图片块提示 → Agent 收到并回显 → 会话里出现同一哈希与大小的图片 → 拉回的字节与上传的一致；以错误大小拉取被拒。
+
+### 2026-12-04 · P7 第四步：Android 核心视图与锁屏审批
+
+- **模块**：新增 `:ui`（设计系统，不依赖任何模块，也不做 I/O）：自有色彩 tokens（明暗两套，外加 Material 没有槽位的 live / dead / warning / diff 颜色）、Inter 与 JetBrains Mono（可变字体随包，OFL）、Lucide 图标（ISC，SVG 转 vector drawable，许可证随包于 `assets/licenses/`）、CommonMark（含 GFM 表格与删除线）渲染、代码块、审批卡片。根 `build.gradle.kts` 的模块图加入 `:ui`：feature 与 app 可依赖它。Compose 自带图标库已弃用，不引入。
+- **`:core`**：仍是唯一接触 FFI 的模块，把 UniFFI 记录全部转成自己的 Kotlin 类型（`Host`、`SessionSummary`、`Approval`、`SessionState`、`Entry`、`Block`…），feature 看不到 FFI。`Cockpit` 进程单例：`hosts` / `inbox`（各主机会话按更新时间合并）/ `approvals` / `terminals` 为 `StateFlow`；发起请求的调用是挂起函数，按票据等待回答（回答先于登记到达时暂存，不丢）；打开的会话按引用计数，补丁按 key 折叠成整份 `SessionState`；blob 拉取带 32 MiB LRU 缓存。
+- **视图**：底部导航三页（收件箱 / 终端 / 主机），会话页由收件箱或通知进入。
+  - 收件箱：审批置顶（直接决定，Stale / 拒绝原因以 snackbar 告知），会话按存活、运行中、排队与待审批标注；跨所有已连主机搜索；新会话面板（主机、Agent、目录或新工作树 + 基准、首条提示）。
+  - 会话：时间线倒序锚定底部；消息（用户气泡、Agent Markdown、来自其他会话）、思考折叠、工具调用（状态、输入、位置、内容、diff 着色）、计划清单、命令输出（只显示末 12 行，点开看全）、压缩、子 Agent、通知、图片（经 `fetch_blob` 拉取解码）与附件；阶段横幅（离线显示镜像、未运行可恢复、已删除、失败）。审批固定在输入框上方。输入框：图片 / 文件附件（先上传，全部完成才可发送，单个 32 MiB 上限）；运行中默认“引导”本轮，另有“排队为下一条”，并可停止本轮；菜单含中止、关闭 Agent、恢复、删除（二次确认）。
+  - 终端：按主机列出、显示结束原因、新建与结束；打开终端的视图属第五步（GPU 终端），此步不放没有去处的入口。
+  - 主机：添加 / 移除地址、路径与 RTT、Agent 与仓库、推送登记状态、未连上的地址与原因（版本不符提示两端升级）。
+- **推送与锁屏审批**（全部在 `:core`）：
+  - **偏差**：不用 google-services 插件与 `google-services.json`。Firebase 选项来自 Gradle 属性 `cockpit.firebase.{projectId, appId, apiKey, senderId}`（例如写在 `~/.gradle/gradle.properties`），编进 `BuildConfig`；四项缺任一即视为未配置：不初始化 Firebase、不登记推送，主机页说明此构建只能在应用打开时收到审批。理由：配置不进仓库，未配置的构建行为明确。
+  - Firebase Messaging 26 弃用了 `getToken` / `onNewToken`，改用 `register()` 与 `onRegistered`：服务把最新 token 存在应用私有偏好里，`Cockpit` 启动时先交出已存的 token 再 `register()`；`onUnregistered` 清除并停止推送。
+  - `PushService`：`kid` / `ct` 经 `PushCore.open_push` 打开（打不开只记日志）；审批推送首次出现才发通知（`setTimeoutAfter(ttl)`，锁屏仅显示私密版本），取消推送撤下对应通知。
+  - 通知动作最多三个，按“允许一次、拒绝一次、总是允许、总是拒绝、其他”的顺序取；点击后 `DecisionReceiver` 立即把通知改为“正在发送”，并以唯一任务（同一请求重复点击保留先到的）入队 WorkManager Expedited 任务（`RUN_AS_NON_EXPEDITED_WORK_REQUEST`，需联网，指数退避 10 s 起）。`DecideWorker` 调 `PushCore.resolve_approval`：主机暂不可达则重试，过了 `expires_at` 即放弃并告知；成功、已在别处决定、被拒各自改写通知，10 s 后撤下。
+  - 进行中的轮次：`Cockpit` 跟随收件箱，为每个运行中的会话发 promoted ongoing 通知（Android 16 起为 `ProgressStyle` Live Update），轮次结束即撤下；每条 10 分钟不刷新即超时，进程死后不会残留。
+  - 首次启动请求通知权限；通知点开直达对应会话。
+- **验证**：`assembleDebug ktlintCheck test`（含 Konsist 架构测试：feature 不碰存储、socket、HTTP）通过；警告即错误。真机验证见第六步。

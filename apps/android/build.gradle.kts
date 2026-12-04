@@ -1,16 +1,18 @@
-// Module graph (design §P2): ffi -> core -> feature-* -> app. Moonlight stays
-// behind :moonlight-bridge, which only :feature-screen may use. Any other
-// project dependency fails configuration.
+// Module graph (design §P2): ffi -> core -> feature-* -> app; :ui, the
+// design system, depends on nothing and serves features and the app.
+// Moonlight stays behind :moonlight-bridge, which only :feature-screen may
+// use. Any other project dependency fails configuration.
 val features = listOf("inbox", "session", "terminal", "screen", "hosts").map { ":feature-$it" }
 
 val allowedProjectDependencies: Map<String, Set<String>> =
     mapOf(
         ":ffi" to emptySet(),
         ":core" to setOf(":ffi"),
+        ":ui" to emptySet(),
         ":moonlight-bridge" to emptySet(),
-        ":app" to setOf(":core") + features,
+        ":app" to setOf(":core", ":ui") + features,
         ":architecture-tests" to emptySet(),
-    ) + features.associateWith { if (it == ":feature-screen") setOf(":core", ":moonlight-bridge") else setOf(":core") }
+    ) + features.associateWith { if (it == ":feature-screen") setOf(":core", ":ui", ":moonlight-bridge") else setOf(":core", ":ui") }
 
 subprojects {
     val allowed =

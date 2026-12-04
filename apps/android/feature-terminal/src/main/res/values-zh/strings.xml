@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminals_title">终端</string>
+    <string name="terminals_no_host">没有已连接的主机。</string>
+    <string name="terminals_empty">这台主机上没有终端。</string>
+    <string name="terminals_unavailable">无法列出终端：%1$s</string>
+    <string name="terminals_run">新终端</string>
+    <string name="terminals_kill">结束</string>
+    <string name="terminals_cwd">主机上的目录</string>
+    <string name="terminals_command">命令</string>
+    <string name="terminals_command_hint">按空格切分，不经 shell 运行。</string>
+    <string name="terminals_start">启动</string>
+    <string name="terminals_cancel">取消</string>
+</resources>
