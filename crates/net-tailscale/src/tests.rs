@@ -541,3 +541,63 @@ async fn the_http_client_reads_a_served_localapi() {
     assert_eq!(phone.unwrap().remote().as_str(), "H14");
     assert_eq!(accepted.unwrap().1.id.as_str(), "P14");
 }
+
+/// Against this machine's real tailscaled (run on purpose:
+/// `cargo test -p net-tailscale real_localapi -- --ignored --nocapture`):
+/// `Status` names this node and its peers, `WhoIs` answers for this
+/// node's own address and not for an address outside the Tailnet, and
+/// the IPN bus delivers its first change at once.
+#[tokio::test]
+#[ignore = "needs a running tailscaled"]
+#[expect(
+    clippy::print_stdout,
+    reason = "what the real Tailnet looks like is the evidence"
+)]
+async fn real_localapi() {
+    use crate::localapi::http::{HttpApi, default_endpoint};
+    use crate::localapi::{Bus as _, LocalApi as _};
+
+    let api = HttpApi::new(default_endpoint());
+    let status = within("status", api.status()).await.unwrap();
+    assert_eq!(status.backend_state, "Running");
+    let me = status.self_.expect("Status has Self");
+    let peers = status.peer.unwrap_or_default();
+    let my_ip = *me
+        .tailscale_ips
+        .as_ref()
+        .and_then(|ips| ips.iter().find(|ip| ip.is_ipv4()))
+        .expect("this node has a Tailscale IPv4 address");
+    println!(
+        "self {} ({}) at {my_ip}; {} peers",
+        me.id,
+        me.host_name,
+        peers.len()
+    );
+    for peer in peers.values() {
+        let path = if peer.cur_addr.is_empty() {
+            format!("relay {:?}", peer.relay)
+        } else {
+            "direct".to_owned()
+        };
+        println!(
+            "peer {} ({}) tags {:?} shared {} {path}",
+            peer.id, peer.host_name, peer.tags, peer.sharee_node
+        );
+    }
+
+    let mine = within("whois", api.whois(SocketAddr::new(my_ip, 1)))
+        .await
+        .unwrap()
+        .expect("WhoIs knows this node");
+    assert_eq!(mine.node.stable_id, me.id);
+    let outside = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1);
+    assert!(
+        within("whois outside", api.whois(outside))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut bus = within("watch", api.watch()).await.unwrap();
+    within("first change", bus.changed()).await.unwrap();
+}
