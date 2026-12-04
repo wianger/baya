@@ -891,4 +891,4 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **`cockpit reset-store --root <dir> [--yes]`**（`cockpit-cli` 的第一个命令，二进制名 `cockpit`）：持有 `RootLock` 期间只读地找出本构建打不开的权威库（`StoreRoot::stale_stores`：版本或 schema 不符的 `sessions/<id>.db` 与 `host_push.db`），有 worker 仍在跑其中的会话则列出 pid 并拒绝；列出要删的库与原因，以及保留的工作区（worktree / snapshot 可能有未提交的工作），确认后（无终端时必须 `--yes`）连同 WAL 文件删除。`index.db` 是派生缓存，下次启动由 reconcile 去掉已删会话。没有过期库时什么都不做。会话日志的版本检查抽成 `check_build`，打开与只读探测共用。
 - **手机端对应**：`hosts.db` 版本不符时 core 报 `CoreError::StaleHosts`，应用显示“数据来自另一个版本”页，说明会丢失的（已添加的主机、本机推送密钥）与不受影响的（主机上的会话与终端），用户点“重置并继续”才调用 `reset_hosts` 删除并重启 core。镜像库与推送去重库本就是派生数据，自动重建。
 - **已验证**：真机上打开会话后服务启动，离开应用后通知显示倒计时；强制深度 Doze（`deviceidle force-idle`，模拟拔电）10 分钟，主机未见连接断开，服务仍在前台；“断开”立即停止服务并撤下通知，回到应用后重新启动；植入版本不符的 `hosts.db` 后显示重置页，重置后空白启动（测试前备份、测试后恢复了用户的主机列表）。测试：`HoldTest`、`RootLock` 互斥、`stale_stores` 只读列出与整体删除、`reset-store` 的删除 / 保留工作区 / cockpitd 运行时拒绝 / worker 运行时拒绝、`StaleHosts` 识别与重置。
-- **待用户验证**：未配置 Firebase 时，应用在后台由连接送达的审批通知（需要一个真实的 Manual 模式轮次）。
+- **用户已验证**：未配置 Firebase 的构建，Manual 模式下 claude 写文件的审批在应用退到后台后经连接送达，锁屏弹出带“允许 / 拒绝”的通知。
