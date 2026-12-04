@@ -11,4 +11,24 @@
     <string name="terminals_command_hint">按空格切分，不经 shell 运行。</string>
     <string name="terminals_start">启动</string>
     <string name="terminals_cancel">取消</string>
+    <string name="terminal_title">终端 %1$d</string>
+    <string name="terminal_back">返回</string>
+    <string name="terminal_take_over">接管</string>
+    <string name="terminal_paste">粘贴</string>
+    <string name="terminal_diagnostics">渲染</string>
+    <string name="terminal_backend">后端</string>
+    <string name="terminal_backend_canvas">Canvas（CPU）</string>
+    <string name="terminal_backend_choosing">选择中…</string>
+    <string name="terminal_adapter">适配器</string>
+    <string name="terminal_grid">网格</string>
+    <string name="terminal_cell">单元格</string>
+    <string name="terminal_surface">表面</string>
+    <string name="terminal_atlas">图集</string>
+    <string name="terminal_atlas_value">%1$d 个字形 · %2$d 灰度页 + %3$d 彩色页 · 淘汰 %4$d · 溢出 %5$d</string>
+    <string name="terminal_frames">帧</string>
+    <string name="terminal_frames_value">%1$d · 上一帧 %2$d µs</string>
+    <string name="terminal_font_size">字号：%1$d sp</string>
+    <string name="terminal_disable_vulkan">关闭 Vulkan</string>
+    <string name="terminal_disable_gles">关闭 OpenGL ES</string>
+    <string name="terminal_backend_hint">关闭的后端在下次显示终端时跳过；两者都关闭时由 CPU 绘制。</string>
 </resources>

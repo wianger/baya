@@ -1,0 +1,30 @@
+[package]
+name = "term-render"
+description = "Draws a terminal screen: shaping, glyph atlases, and a GPU or CPU picture."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+core-reducer = { path = "../core-reducer" }
+core-schema = { path = "../core-schema" }
+# 0.15 is the release on read-fonts 0.46, the one glifo (vello_cpu's glyph
+# renderer) reads fonts with: one font parser for shaping and raster.
+glifo = "0.5"
+harfrust = "=0.15.0"
+read-fonts = "=0.46.0"
+pollster = "1.0"
+thiserror = { workspace = true, features = ["std"] }
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+
+[dev-dependencies]
+png = "0.18"
+
+[lints]
+workspace = true

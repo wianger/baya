@@ -33,6 +33,7 @@ import dev.wianger.cockpit.core.Launch
 import dev.wianger.cockpit.feature.hosts.HostsScreen
 import dev.wianger.cockpit.feature.inbox.InboxScreen
 import dev.wianger.cockpit.feature.session.SessionScreen
+import dev.wianger.cockpit.feature.terminal.TerminalScreen
 import dev.wianger.cockpit.feature.terminal.TerminalsScreen
 import dev.wianger.cockpit.ui.CockpitTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -142,7 +143,18 @@ private fun App(
             composable(Tab.Inbox.route) {
                 InboxScreen(cockpit, onOpen = { host, session -> navigator.navigate(sessionRoute(host, session)) })
             }
-            composable(Tab.Terminals.route) { TerminalsScreen(cockpit) }
+            composable(Tab.Terminals.route) {
+                TerminalsScreen(cockpit, onOpen = { host, terminal -> navigator.navigate("terminal/$host/$terminal") })
+            }
+            composable("terminal/{host}/{terminal}") { back ->
+                val args = back.arguments
+                TerminalScreen(
+                    cockpit,
+                    host = args?.getString("host").orEmpty(),
+                    terminal = args?.getString("terminal")?.toIntOrNull() ?: 0,
+                    onBack = { navigator.popBackStack() },
+                )
+            }
             composable(Tab.Hosts.route) { HostsScreen(cockpit) }
             composable("session/{host}/{session}") { back ->
                 val args = back.arguments

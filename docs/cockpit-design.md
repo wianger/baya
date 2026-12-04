@@ -51,7 +51,7 @@
 |---|---|---|---|
 | L0 纯模型 | `core-schema`, `core-reducer` | serde、postcard、postcard-schema、thiserror | tokio、任何 I/O、SQLite、网络、时钟/随机（由调用方传入） |
 | L1 端口 | `core-ports` | L0、futures | 具体实现 |
-| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `push-client`, `push-seal`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
+| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `push-client`, `push-seal`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
 | L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
 - `core-ports` traits：`Transport`（一个对端的连接组：固定的 `Control` / `Live` / `Terminal` / `Bulk` 四条帧流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`、整组关闭）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
@@ -846,3 +846,20 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **e2e 不再遗留进程**：Worker 按设计脱离 cockpitd 存活，测试结束时没有人关掉它们。本机累计了 570 个 `acp-worker` 与同数的假 Agent（约 185 MiB）。testkit 新增 `Scratch` 测试目录：析构时找出其下所有 `run/workers`，经 IPC 请每个存活 Worker 关闭并等到锁释放（Windows 上被锁的文件删不掉）；关不掉的 Worker 让测试失败。全部 e2e 用它；跑完一轮遗留为 0。
 - **真机已验证**（Pixel 10a ↔ WSL 主机，直连约 10 ms）：添加主机；从应用新建 claude 会话；工具调用与输出；会话内切换模式到 Manual 后的允许与拒绝；主机停止后显示离线镜像，重启后 Worker 被重新发现、会话自动恢复；12 次旋转与 8 次切后台零崩溃。Firebase 锁屏推送待用户配置后验证；中英混输需人工验证（adb 注入的按键会被拼音输入法截走）。
 - **待办**：存储 schema 不符时的提示 `cockpit reset-store` 尚无实现，`cockpit-cli` 仍是空壳。
+
+### 2026-12-04 · P7 第五步：GPU 终端
+
+- **新 L2 crate `term-render`**：把 `core_reducer::Screen` 画成像素，不知道 UniFFI 与 Android。`wgpu`、`vello_cpu`、`glifo`、`harfrust` 只许出现在它里面（`check-layers` 的受限表）。自带渲染线程 `term-render`：屏幕、预编辑、焦点、缩放与平移以消息进入，光标闪烁 600 ms，空闲时不出帧。
+- **偏差：字体栈改为 `harfrust` 整形 + `vello_cpu`/`glifo` 光栅化**，不用 `rustybuzz` + `swash`。`swash` 0.2 只支持 COLRv0，画不出 Noto Color Emoji 的 COLRv1；它依赖的 `skrifa` 0.44 与 `glifo` 的 0.49 并存又违反 `multiple-versions = "deny"`。`harfrust` 是 rustybuzz 的后继（同一作者群，基于 `read-fonts`），锁 `=0.15.0` 与 `read-fonts =0.46.0` 对齐。轮廓、COLRv1、sbix 位图全部经 `glifo`；COLRv1 输出与无头 Edge 渲染逐像素对照一致。回退链与正文一致：JetBrains Mono（正体 / 斜体可变字体，`wght` 实例化 400 / 700，缺斜体字形时合成倾斜，缺粗体时 `FontEmbolden`）→ Symbols Nerd Font Mono（MIT，随包，许可证在 `assets/licenses/`）→ 系统字体。`FE0F` 要求彩色呈现时跳过随包字体。
+- **系统字体**：Android 上 `AFontMatcher`（locale 取自 `LocaleList`，按粗细与斜体匹配 `monospace`），只接受能覆盖整个字素簇的结果；`AFont_getFontFilePath` + `AFont_getCollectionIndex` 交给 `read-fonts` 的 `from_index`，文件 `mmap`。整形与覆盖检查按字素簇进行，结果缓存。
+- **单元格**：宽度由主机 `Cell.width` 决定；墨迹超出槽位 1 px 以上时等比缩小居中，否则只做平移对齐。框线：轻 / 重线、圆角、斜线、块元素、象限与 Powerline 分隔符（E0B0–E0B7）按单元格程序化绘制，保证相邻单元格无缝；双线与虚线交给字体。闪烁文字不做动画。
+- **图集**：每种页面 `R8` 单色与 `RGBA` 彩色两类，按单元格宽度分档；空位 → 新页（上限取设备限制：边长至少 2048，单色 ≤ 4 页、彩色 ≤ 2 页）→ 淘汰本帧未用的最久未用槽位；本帧装不下的字形计为溢出并画成方框，诊断页显示统计。
+- **“仅重绘脏行”的落实**：布局按行缓存（行内容与其用到的样式未变则不重建）；GPU 实例缓冲为每行固定一段区域，只改写变化的行与覆盖层（光标、预编辑）；CPU 路径只重画变化行所在的像素带。整帧仍提交（swapchain 无部分呈现可依赖），代价是一次实例化绘制。
+- **视口**：矢量缩放时双指只改 GPU 变换，松手后按新字号重新光栅化；主机网格比视图宽时自动缩小字号直到放得下（最多放大到 3 倍、最小 4 px）；光标或预编辑移动时视口跟随。接管：`grid_for(视图尺寸)` 交给 `resize_terminal`（主机发 SIGWINCH）。
+- **降级**：Vulkan → GLES → CPU。设备或 surface 创建失败、校验错误、未捕获错误或设备丢失都记为该后端失败并换下一个；运行中失败的后端在此视图内不再尝试，与设置里关闭的后端分开记，改字号不会让它复活。两者都不可用时渲染线程宣布 `Canvas`，应用改为显示它画出的整帧图片（预乘 RGBA），图集与布局与 GPU 完全相同。**偏差**：正文写“Compose Canvas 渲染器（同一 cell 数据）”；实际由同一 Rust 代码在 CPU 上光栅化后交给 Android `View` 绘制，保证三种后端像素一致，而不是在 Kotlin 里另写一套排版。测试 `the_gpu_draws_what_the_cpu_draws` 用无头适配器把同一屏（样式、颜色、下划线、框线、块、Powerline、Nerd 图标、中文、Emoji 含 ZWJ 家庭与国旗、光标）分别画在 GPU 与 CPU 上，逐像素差不超过 2；CI 的 Linux 任务装 Mesa lavapipe 并设 `COCKPIT_REQUIRE_GPU=1`，没有适配器即失败。
+- **生命周期**：`detach_window` 阻塞到渲染线程丢弃 `wgpu::Surface`，`surfaceDestroyed` 里调用；回到前台只新建 surface，设备与图集页保留。`ANativeWindow` 经 JNI（`NativeWindows.acquire(Surface)`，mobile-ffi 唯一的 `unsafe`）取得，按 ID 交给 `TerminalView.attach_window`，未被接手的由 `release` 归还。
+- **mobile-ffi**：`CockpitCore.open_terminal(host, term, settings, locales, listener)` 返回 `TerminalView`，同时附着终端；引擎的 `Update::Screen` 按 (主机, 终端) 路由给视图（core 只持有 `Weak`），屏幕不经 Kotlin。视图被关闭（Kotlin `close()`）即解除附着。随包字体由应用经 `set_terminal_fonts` 交一次。
+- **按键**：`keys::encode` 按屏幕模式出字节：有传统序列的键用传统序列（应用光标键 SS3、带修饰的 `CSI 1;m X`、`CSI n ~`、F1–F12、Alt 前缀 ESC、Ctrl 控制字节）；开启 kitty“消歧”标志时，或传统序列表达不了的组合（Ctrl+Shift+字母、Ctrl+数字），改发 CSI u。**偏差**：正文写修饰键条“输出 CSI u”，实际仅在上述情况输出 CSI u，否则 bash / vim 等不认 kitty 协议的程序收不到 Ctrl+C。粘贴：换行转回车，去掉 ESC（粘贴内容无法提前结束括号），终端要求时加括号粘贴。
+- **Android**：`:core` 的 `LiveTerminal` 包装视图（feature 仍看不到 FFI）；`:feature-terminal` 新增终端页，终端列表与新建后直接进入。`TerminalHostView`：`SurfaceView` 交给渲染器，降级到 CPU 时移除 `SurfaceView` 改画图片；自定义 `BaseInputConnection`（组合文本只显示为预编辑，提交才发送，编辑区只保存组合文本，无组合时的删除映射为退格 / Delete，硬件键经 `onKeyDown`），点按弹出键盘，双指缩放，拖动平移。键条：Esc、Tab、粘滞的 Ctrl / Alt / Shift（作用于下一个键）、方向键、Home / End / PgUp / PgDn、常用符号、粘贴。顶栏“接管”。“渲染”面板：后端、适配器、各后端失败原因、网格、单元格、图集与帧统计，字号（8–24 sp，持久化）与关闭 Vulkan / GLES 的开关（持久化，下次显示终端时生效）。主机解除附着的原因显示在终端上方。终端视图存放在 ViewModel 里，旋转不重新附着。`windowSoftInputMode=adjustResize`，键盘把键条顶起。
+- **依赖**：`deny.toml` 为 gpu-allocator 的 `hashbrown` 0.16、naga 的 `rustc-hash` 1 与 `jni-sys` 0.3（只是转发到 0.4 的语义化版本兼容壳）加了带理由的跳过项；`flate2` 锁在 1.1.9，与 `png` 共用 `miniz_oxide` 0.8。
+- **验证**：`term-render` 24 个测试、`mobile-ffi` 按键测试、workspace clippy（`-D warnings`）、`check-layers`、`cargo deny`、Android `assembleDebug ktlintCheck test`。真机验收见第六步。

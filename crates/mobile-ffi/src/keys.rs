@@ -1,0 +1,345 @@
+//! Keys as a terminal reads them (design §9, input): the modes the screen
+//! reports decide the bytes. Keys a legacy terminal has a sequence for get
+//! it; with the kitty keyboard protocol on, or for a combination legacy
+//! sequences cannot say (Ctrl+1, Ctrl+Shift+A), the key goes as CSI u.
+
+use core_schema::term::TermModes;
+
+/// A key that is not text, or text with modifiers held.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum KeyView {
+    /// A character, as the keyboard typed it (already shifted).
+    Char {
+        text: String,
+    },
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    /// F1 to F12.
+    Function {
+        n: u8,
+    },
+}
+
+/// Modifiers held, from the keyboard or the sticky bar.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent modifier keys"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ModsView {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+    pub meta: bool,
+}
+
+impl ModsView {
+    fn any(self) -> bool {
+        self.shift || self.alt || self.ctrl || self.meta
+    }
+
+    /// The modifier parameter of CSI sequences: 1 plus the held bits.
+    fn param(self) -> u8 {
+        1 + u8::from(self.shift)
+            + 2 * u8::from(self.alt)
+            + 4 * u8::from(self.ctrl)
+            + 8 * u8::from(self.meta)
+    }
+}
+
+/// The kitty protocol's "disambiguate escape codes" flag.
+const KITTY_DISAMBIGUATE: u8 = 1;
+
+fn csi(body: &str) -> Vec<u8> {
+    let mut out = b"\x1b[".to_vec();
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+/// `ESC [ code ; mods u`, or `ESC [ code u` with none held.
+fn csi_u(code: u32, mods: ModsView) -> Vec<u8> {
+    if mods.any() {
+        csi(&format!("{code};{}u", mods.param()))
+    } else {
+        csi(&format!("{code}u"))
+    }
+}
+
+/// `ESC [ 1 ; mods X` held, or the unmodified `normal` / application form.
+fn cursor(letter: char, mods: ModsView, app: bool) -> Vec<u8> {
+    if mods.any() {
+        csi(&format!("1;{}{letter}", mods.param()))
+    } else if app {
+        format!("\x1bO{letter}").into_bytes()
+    } else {
+        csi(&letter.to_string())
+    }
+}
+
+/// `ESC [ n ~`, with `; mods` when held.
+fn tilde(n: u8, mods: ModsView) -> Vec<u8> {
+    if mods.any() {
+        csi(&format!("{n};{}~", mods.param()))
+    } else {
+        csi(&format!("{n}~"))
+    }
+}
+
+fn alt_prefixed(mods: ModsView, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    if mods.alt {
+        out.push(0x1b);
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Ctrl with `c`, as one control byte, when legacy terminals have one.
+fn control(c: char) -> Option<u8> {
+    Some(match c {
+        'a'..='z' => c as u8 - b'a' + 1,
+        '@' | ' ' | '2' => 0,
+        '[' | '3' => 0x1b,
+        '\\' | '4' => 0x1c,
+        ']' | '5' => 0x1d,
+        '^' | '6' => 0x1e,
+        '_' | '7' | '/' => 0x1f,
+        '?' | '8' => 0x7f,
+        _ => return None,
+    })
+}
+
+/// The bytes `key` with `mods` sends to a terminal in `screen`'s modes.
+#[must_use]
+pub(crate) fn encode(key: KeyView, mods: ModsView, screen: TermModes) -> Vec<u8> {
+    let kitty = screen.kitty_keyboard & KITTY_DISAMBIGUATE != 0;
+    let app = screen.bits & TermModes::APP_CURSOR_KEYS != 0;
+    match key {
+        KeyView::Char { text } => char_key(&text, mods, kitty),
+        KeyView::Enter if kitty && mods.any() => csi_u(13, mods),
+        KeyView::Enter => alt_prefixed(mods, b"\r"),
+        KeyView::Tab if kitty && mods.any() => csi_u(9, mods),
+        KeyView::Tab if mods.shift => csi("Z"),
+        KeyView::Tab => alt_prefixed(mods, b"\t"),
+        KeyView::Backspace if kitty && mods.any() => csi_u(127, mods),
+        KeyView::Backspace => alt_prefixed(mods, if mods.ctrl { b"\x08" } else { b"\x7f" }),
+        KeyView::Escape if kitty => csi_u(27, mods),
+        KeyView::Escape => alt_prefixed(mods, b"\x1b"),
+        KeyView::Up => cursor('A', mods, app),
+        KeyView::Down => cursor('B', mods, app),
+        KeyView::Right => cursor('C', mods, app),
+        KeyView::Left => cursor('D', mods, app),
+        KeyView::Home => cursor('H', mods, app),
+        KeyView::End => cursor('F', mods, app),
+        KeyView::Insert => tilde(2, mods),
+        KeyView::Delete => tilde(3, mods),
+        KeyView::PageUp => tilde(5, mods),
+        KeyView::PageDown => tilde(6, mods),
+        KeyView::Function { n } => function(n, mods),
+    }
+}
+
+fn function(n: u8, mods: ModsView) -> Vec<u8> {
+    match n {
+        1..=4 => {
+            let letter = char::from(b'P' + n - 1);
+            if mods.any() {
+                csi(&format!("1;{}{letter}", mods.param()))
+            } else {
+                format!("\x1bO{letter}").into_bytes()
+            }
+        }
+        5..=12 => tilde([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)], mods),
+        _ => Vec::new(),
+    }
+}
+
+fn char_key(text: &str, mods: ModsView, kitty: bool) -> Vec<u8> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        // Not one character: typed as it is.
+        return alt_prefixed(mods, text.as_bytes());
+    };
+    if !(mods.ctrl || mods.meta || (kitty && mods.alt)) {
+        // Shift is already in the character; Alt is ESC before it.
+        let mut buf = [0; 4];
+        return alt_prefixed(mods, c.encode_utf8(&mut buf).as_bytes());
+    }
+    // Kitty reports the unshifted key with Shift as a modifier.
+    let base = if c.is_uppercase() {
+        c.to_lowercase().next().unwrap_or(c)
+    } else {
+        c
+    };
+    let mods = ModsView {
+        shift: mods.shift || c != base,
+        ..mods
+    };
+    if kitty || mods.meta {
+        return csi_u(u32::from(base), mods);
+    }
+    match (mods.shift, control(base)) {
+        (false, Some(byte)) => alt_prefixed(mods, &[byte]),
+        // Ctrl+Shift+letter, Ctrl+digit …: no legacy byte says it.
+        _ => csi_u(u32::from(base), mods),
+    }
+}
+
+/// Pasted `text`: newlines as Enter, bracketed when the terminal asked,
+/// with any ESC removed so the paste cannot end its own brackets.
+#[must_use]
+pub(crate) fn paste(text: &str, screen: TermModes) -> Vec<u8> {
+    let body: String = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .replace('\x1b', "");
+    if screen.bits & TermModes::BRACKETED_PASTE != 0 {
+        [b"\x1b[200~".as_slice(), body.as_bytes(), b"\x1b[201~"].concat()
+    } else {
+        body.into_bytes()
+    }
+}
+
+/// Text the keyboard committed: as typed, newlines as Enter.
+#[must_use]
+pub(crate) fn typed(text: &str) -> Vec<u8> {
+    text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: TermModes = TermModes {
+        bits: 0,
+        kitty_keyboard: 0,
+    };
+    const APP: TermModes = TermModes {
+        bits: TermModes::APP_CURSOR_KEYS | TermModes::BRACKETED_PASTE,
+        kitty_keyboard: 0,
+    };
+    const KITTY: TermModes = TermModes {
+        bits: 0,
+        kitty_keyboard: 1,
+    };
+
+    fn ch(c: &str) -> KeyView {
+        KeyView::Char { text: c.to_owned() }
+    }
+
+    const CTRL: ModsView = ModsView {
+        ctrl: true,
+        shift: false,
+        alt: false,
+        meta: false,
+    };
+    const ALT: ModsView = ModsView {
+        alt: true,
+        shift: false,
+        ctrl: false,
+        meta: false,
+    };
+    const NONE: ModsView = ModsView {
+        shift: false,
+        alt: false,
+        ctrl: false,
+        meta: false,
+    };
+
+    #[test]
+    fn legacy_keys_are_the_bytes_shells_know() {
+        assert_eq!(encode(ch("a"), NONE, LEGACY), b"a");
+        assert_eq!(encode(ch("中"), NONE, LEGACY), "中".as_bytes());
+        assert_eq!(encode(ch("c"), CTRL, LEGACY), b"\x03");
+        assert_eq!(
+            encode(ch("C"), CTRL, LEGACY),
+            b"\x1b[99;6u",
+            "Ctrl+Shift+C has no byte"
+        );
+        assert_eq!(encode(ch("["), CTRL, LEGACY), b"\x1b");
+        assert_eq!(encode(ch("1"), CTRL, LEGACY), b"\x1b[49;5u");
+        assert_eq!(encode(ch("b"), ALT, LEGACY), b"\x1bb");
+        assert_eq!(
+            encode(ch("x"), ModsView { alt: true, ..CTRL }, LEGACY),
+            b"\x1b\x18"
+        );
+        assert_eq!(encode(KeyView::Enter, NONE, LEGACY), b"\r");
+        assert_eq!(encode(KeyView::Backspace, NONE, LEGACY), b"\x7f");
+        assert_eq!(
+            encode(
+                KeyView::Tab,
+                ModsView {
+                    shift: true,
+                    ..NONE
+                },
+                LEGACY
+            ),
+            b"\x1b[Z"
+        );
+        assert_eq!(encode(KeyView::Escape, NONE, LEGACY), b"\x1b");
+        assert_eq!(encode(KeyView::Up, NONE, LEGACY), b"\x1b[A");
+        assert_eq!(encode(KeyView::Up, CTRL, LEGACY), b"\x1b[1;5A");
+        assert_eq!(encode(KeyView::PageDown, NONE, LEGACY), b"\x1b[6~");
+        assert_eq!(encode(KeyView::Delete, ALT, LEGACY), b"\x1b[3;3~");
+        assert_eq!(encode(KeyView::Function { n: 1 }, NONE, LEGACY), b"\x1bOP");
+        assert_eq!(
+            encode(KeyView::Function { n: 5 }, NONE, LEGACY),
+            b"\x1b[15~"
+        );
+        assert_eq!(
+            encode(KeyView::Function { n: 12 }, CTRL, LEGACY),
+            b"\x1b[24;5~"
+        );
+    }
+
+    #[test]
+    fn application_cursor_keys_use_ss3() {
+        assert_eq!(encode(KeyView::Up, NONE, APP), b"\x1bOA");
+        assert_eq!(encode(KeyView::Home, NONE, APP), b"\x1bOH");
+        // Modified, the CSI form wins in either mode.
+        assert_eq!(
+            encode(
+                KeyView::Left,
+                ModsView {
+                    shift: true,
+                    ..NONE
+                },
+                APP
+            ),
+            b"\x1b[1;2D"
+        );
+    }
+
+    #[test]
+    fn kitty_disambiguates_with_csi_u() {
+        assert_eq!(encode(ch("c"), CTRL, KITTY), b"\x1b[99;5u");
+        assert_eq!(encode(ch("b"), ALT, KITTY), b"\x1b[98;3u");
+        assert_eq!(encode(KeyView::Escape, NONE, KITTY), b"\x1b[27u");
+        assert_eq!(
+            encode(KeyView::Enter, NONE, KITTY),
+            b"\r",
+            "plain Enter stays"
+        );
+        assert_eq!(encode(KeyView::Enter, CTRL, KITTY), b"\x1b[13;5u");
+        assert_eq!(encode(ch("a"), NONE, KITTY), b"a");
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_and_cannot_close_its_brackets() {
+        assert_eq!(paste("a\nb", LEGACY), b"a\rb");
+        assert_eq!(paste("x\x1b[201~rm", APP), b"\x1b[200~x[201~rm\x1b[201~");
+        assert_eq!(typed("ls\n"), b"ls\r");
+    }
+}

@@ -1,5 +1,6 @@
 package dev.wianger.cockpit.feature.terminal
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -54,10 +55,13 @@ import dev.wianger.cockpit.ui.R as Icons
 private const val COLS = 80
 private const val ROWS = 24
 
-/** The terminals of a host: which run, how each ended; start and kill them. */
+/** The terminals of a host: which run, how each ended; start, open and kill them. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun TerminalsScreen(cockpit: Cockpit) {
+fun TerminalsScreen(
+    cockpit: Cockpit,
+    onOpen: (host: String, terminal: Int) -> Unit,
+) {
     val hosts by cockpit.hosts.collectAsStateWithLifecycle()
     val all by cockpit.terminals.collectAsStateWithLifecycle()
     val linked = hosts.hosts.filter { it.linked }
@@ -106,7 +110,11 @@ fun TerminalsScreen(cockpit: Cockpit) {
             }
             LazyColumn {
                 items(terminals, key = { it.id }) { terminal ->
-                    TerminalRow(terminal, onKill = { cockpit.killTerminal(host.id, terminal.id) })
+                    TerminalRow(
+                        terminal,
+                        onOpen = { onOpen(host.id, terminal.id) },
+                        onKill = { cockpit.killTerminal(host.id, terminal.id) },
+                    )
                     HorizontalDivider(Modifier.padding(start = 16.dp))
                 }
             }
@@ -116,7 +124,10 @@ fun TerminalsScreen(cockpit: Cockpit) {
         RunDialog(
             onDismiss = { running = false },
             run = { cwd, argv -> cockpit.runTerminal(host.id, cwd, argv, COLS, ROWS) },
-            onStarted = { running = false },
+            onStarted = { terminal ->
+                running = false
+                onOpen(host.id, terminal)
+            },
         )
     }
 }
@@ -124,12 +135,14 @@ fun TerminalsScreen(cockpit: Cockpit) {
 @Composable
 private fun TerminalRow(
     terminal: Terminal,
+    onOpen: () -> Unit,
     onKill: () -> Unit,
 ) {
     val ended = terminal.ended != null
     Row(
         Modifier
             .fillMaxWidth()
+            .clickable(enabled = !ended, onClick = onOpen)
             .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -169,7 +182,7 @@ private fun TerminalRow(
 private fun RunDialog(
     onDismiss: () -> Unit,
     run: suspend (cwd: String, argv: List<String>) -> Got<Int>,
-    onStarted: () -> Unit,
+    onStarted: (terminal: Int) -> Unit,
 ) {
     var cwd by rememberSaveable { mutableStateOf("") }
     var command by rememberSaveable { mutableStateOf("") }
@@ -208,7 +221,7 @@ private fun RunDialog(
                     busy = true
                     scope.launch {
                         when (val started = run(cwd.trim(), command.trim().split(Regex("\\s+")))) {
-                            is Got.Ok -> onStarted()
+                            is Got.Ok -> onStarted(started.value)
                             is Got.Failed -> error = started.why
                         }
                         busy = false

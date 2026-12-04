@@ -11,4 +11,24 @@
     <string name="terminals_command_hint">Split on spaces, run without a shell.</string>
     <string name="terminals_start">Start</string>
     <string name="terminals_cancel">Cancel</string>
+    <string name="terminal_title">Terminal %1$d</string>
+    <string name="terminal_back">Back</string>
+    <string name="terminal_take_over">Take over</string>
+    <string name="terminal_paste">Paste</string>
+    <string name="terminal_diagnostics">Rendering</string>
+    <string name="terminal_backend">Backend</string>
+    <string name="terminal_backend_canvas">Canvas (CPU)</string>
+    <string name="terminal_backend_choosing">Choosing…</string>
+    <string name="terminal_adapter">Adapter</string>
+    <string name="terminal_grid">Grid</string>
+    <string name="terminal_cell">Cell</string>
+    <string name="terminal_surface">Surface</string>
+    <string name="terminal_atlas">Atlas</string>
+    <string name="terminal_atlas_value">%1$d glyphs · %2$d mask + %3$d colour pages · %4$d evicted · %5$d overflowed</string>
+    <string name="terminal_frames">Frames</string>
+    <string name="terminal_frames_value">%1$d · last %2$d µs</string>
+    <string name="terminal_font_size">Font size: %1$d sp</string>
+    <string name="terminal_disable_vulkan">Turn off Vulkan</string>
+    <string name="terminal_disable_gles">Turn off OpenGL ES</string>
+    <string name="terminal_backend_hint">A backend switched off is skipped the next time the terminal is shown; with both off it is drawn on the CPU.</string>
 </resources>

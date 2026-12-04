@@ -1,8 +1,10 @@
 package dev.wianger.cockpit.core
 
 import android.content.Context
+import android.os.LocaleList
 import android.util.Log
 import android.util.LruCache
+import androidx.core.content.edit
 import dev.wianger.cockpit.core.push.Firebase
 import dev.wianger.cockpit.core.push.Turns
 import dev.wianger.cockpit.ffi.Answer
@@ -14,7 +16,9 @@ import dev.wianger.cockpit.ffi.HostView
 import dev.wianger.cockpit.ffi.SessionPatch
 import dev.wianger.cockpit.ffi.SessionRow
 import dev.wianger.cockpit.ffi.TermView
+import dev.wianger.cockpit.ffi.TerminalException
 import dev.wianger.cockpit.ffi.UnreachedView
+import dev.wianger.cockpit.ffi.setTerminalFonts
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +70,20 @@ class Cockpit private constructor(
 
     /** The terminals of each host whose list is followed. */
     val terminals: StateFlow<Map<String, HostTerminals>> = terminalsState.asStateFlow()
+
+    private val detachedState = MutableStateFlow<Map<Pair<String, Int>, String>>(emptyMap())
+
+    /** Why a host detached this device from a terminal, by host and terminal, until it is opened again. */
+    val detached: StateFlow<Map<Pair<String, Int>, String>> = detachedState.asStateFlow()
+
+    private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val renderPrefsState = MutableStateFlow(readRenderPrefs())
+
+    /** How terminals are drawn, as the person set it. */
+    val renderPrefs: StateFlow<RenderPrefs> = renderPrefsState.asStateFlow()
+
+    @Volatile
+    private var fontsSet = false
 
     private val answers = Waiters<Outcome>()
     private val uploads = Waiters<Got<String>>()
@@ -256,6 +274,63 @@ class Cockpit private constructor(
         terminal: Int,
     ) = call { core.killTerminal(host, terminal.toUInt()) }
 
+    /**
+     * Opens terminal [terminal] of [host] for drawing and attaches it;
+     * [fonts] are read the first time. Close what it returns to detach.
+     */
+    fun openTerminal(
+        host: String,
+        terminal: Int,
+        fontPx: Int,
+        colors: TerminalColors,
+        fonts: () -> TerminalFonts,
+    ): Got<LiveTerminal> {
+        synchronized(this) {
+            if (!fontsSet) {
+                val bundled = fonts()
+                setTerminalFonts(bundled.regular, bundled.italic, bundled.symbols)
+                fontsSet = true
+            }
+        }
+        detachedState.update { it - (host to terminal) }
+        val settings = renderSettings(fontPx, colors, renderPrefs.value)
+        return try {
+            Got.Ok(
+                LiveTerminal { listener ->
+                    core.openTerminal(
+                        host,
+                        terminal.toUInt(),
+                        settings,
+                        LocaleList.getDefault().toLanguageTags(),
+                        listener,
+                    )
+                },
+            )
+        } catch (e: TerminalException) {
+            Got.Failed(e.message.orEmpty())
+        }
+    }
+
+    /** Keeps [prefs] for every terminal from now on. */
+    fun setRenderPrefs(prefs: RenderPrefs) {
+        renderPrefsState.value = prefs
+        this.prefs.edit {
+            putFloat(PREF_FONT_SP, prefs.fontSp)
+            putBoolean(PREF_NO_VULKAN, prefs.disableVulkan)
+            putBoolean(PREF_NO_GLES, prefs.disableGles)
+        }
+    }
+
+    private fun readRenderPrefs() =
+        RenderPrefs(
+            fontSp =
+                prefs
+                    .getFloat(PREF_FONT_SP, RenderPrefs.DEFAULT_FONT_SP)
+                    .coerceIn(RenderPrefs.MIN_FONT_SP, RenderPrefs.MAX_FONT_SP),
+            disableVulkan = prefs.getBoolean(PREF_NO_VULKAN, false),
+            disableGles = prefs.getBoolean(PREF_NO_GLES, false),
+        )
+
     private suspend fun ask(call: () -> ULong): Outcome =
         try {
             answers.await(call)
@@ -361,7 +436,7 @@ class Cockpit private constructor(
             host: String,
             term: UInt,
             why: String,
-        ) = Log.i(TAG, "terminal $term of $host detached: $why").let { }
+        ) = detachedState.update { it + ((host to term.toInt()) to why) }
 
         override fun onUploaded(
             ticket: ULong,
@@ -378,6 +453,10 @@ class Cockpit private constructor(
 
     companion object {
         private const val TAG = "Cockpit"
+        private const val PREFS = "terminal"
+        private const val PREF_FONT_SP = "font_sp"
+        private const val PREF_NO_VULKAN = "no_vulkan"
+        private const val PREF_NO_GLES = "no_gles"
         private const val SEARCH_LIMIT = 50
         private const val BLOB_CACHE_BYTES = 32 * 1024 * 1024
 

@@ -29,8 +29,8 @@ impl Layer {
         Some(match package {
             "core-schema" | "core-reducer" => Self::L0,
             "core-ports" => Self::L1,
-            "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "push-client"
-            | "push-seal" | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
+            "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "term-render"
+            | "push-client" | "push-seal" | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
             "acp-worker" | "cockpitd" | "cockpit-cli" | "push-relay" | "desktop-tui"
             | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,
@@ -50,6 +50,11 @@ const RESTRICTED: &[(&str, &str)] = &[
     ("agent-client-protocol", "acp-worker"),
     ("libghostty-vt", "term-vt"),
     ("libghostty-vt-sys", "term-vt"),
+    // Drawing: the GPU, glyph raster and shaping stay inside term-render.
+    ("wgpu", "term-render"),
+    ("vello_cpu", "term-render"),
+    ("glifo", "term-render"),
+    ("harfrust", "term-render"),
 ];
 /// Crates that must never be reachable from L0 or L1 through normal or build
 /// dependencies: runtimes, I/O, storage, entropy.

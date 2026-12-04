@@ -21,9 +21,14 @@ net-tailscale = { path = "../net-tailscale" }
 push-seal = { path = "../push-seal" }
 serde = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
+term-render = { path = "../term-render" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
 uniffi.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+memmap2 = "0.9"
+ndk-sys = "0.6"
 
 [dev-dependencies]
 tempfile = { workspace = true }

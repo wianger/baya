@@ -22,6 +22,7 @@ use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, RunTerm, Update};
+use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
 use crate::views::{
     self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
 };
@@ -245,10 +246,12 @@ impl Dialer for Tailnet {
     }
 }
 
-/// Turns the engine's updates into the listener's calls.
+/// Turns the engine's updates into the listener's calls, and screens into
+/// the terminal views showing them.
 struct Teller {
     listener: Box<dyn CoreListener>,
     told: Mutex<BTreeMap<(DeviceId, SessionId), Told>>,
+    views: Views,
 }
 
 impl Teller {
@@ -300,8 +303,7 @@ impl Teller {
                 Ok(term) => l.on_term_started(ticket, Some(term.0), None),
                 Err(why) => l.on_term_started(ticket, None, Some(why)),
             },
-            // The terminal renderer takes screens (P7 step 5).
-            Update::Screen { .. } => {}
+            Update::Screen { host, term, screen } => self.views.screen(host, term, screen),
             Update::Detached { host, term, why } => {
                 l.on_term_detached(host.to_string(), term.0, why);
             }
@@ -333,6 +335,16 @@ pub struct CockpitCore {
     tickets: AtomicU64,
     // Last: the engine's tasks stop before the runtime goes.
     _runtime: tokio::runtime::Runtime,
+}
+
+impl CockpitCore {
+    pub(crate) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub(crate) fn views(&self) -> &Views {
+        &self.teller.views
+    }
 }
 
 impl std::fmt::Debug for CockpitCore {
@@ -397,6 +409,7 @@ impl CockpitCore {
         let teller = Arc::new(Teller {
             listener,
             told: Mutex::new(BTreeMap::new()),
+            views: Views::default(),
         });
         let engine = {
             let _entered = runtime.enter();
@@ -751,5 +764,23 @@ impl CockpitCore {
     pub fn kill_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
         self.engine.kill(device(host)?, TermId(term));
         Ok(())
+    }
+
+    /// Opens `term` on `host` for drawing: it is attached, and every
+    /// screen goes to the view's renderer. `locales` (BCP 47, comma
+    /// separated) pick the system fonts for text the bundled ones lack.
+    ///
+    /// # Errors
+    /// An unknown host, or the bundled fonts not set or unreadable.
+    pub fn open_terminal(
+        self: Arc<Self>,
+        host: &str,
+        term: u32,
+        settings: RenderSettings,
+        locales: &str,
+        listener: Box<dyn TerminalListener>,
+    ) -> Result<Arc<TerminalView>, TerminalError> {
+        let host = device(host).map_err(|_| TerminalError::UnknownHost)?;
+        TerminalView::open(self, (host, TermId(term)), settings, locales, listener)
     }
 }
