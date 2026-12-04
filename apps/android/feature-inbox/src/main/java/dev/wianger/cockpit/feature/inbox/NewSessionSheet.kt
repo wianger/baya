@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Host
 import dev.wianger.cockpit.core.Outcome
+import dev.wianger.cockpit.ui.CodeKeyboard
 import dev.wianger.cockpit.ui.CodeStyle
 import kotlinx.coroutines.launch
 
@@ -117,6 +118,7 @@ internal fun NewSessionSheet(
                     label = { Text(stringResource(R.string.new_repo)) },
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -125,6 +127,7 @@ internal fun NewSessionSheet(
                     label = { Text(stringResource(R.string.new_base)) },
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
@@ -134,6 +137,7 @@ internal fun NewSessionSheet(
                     label = { Text(stringResource(R.string.new_path)) },
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

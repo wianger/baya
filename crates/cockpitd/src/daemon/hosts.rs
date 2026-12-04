@@ -73,6 +73,7 @@ where
     pub(super) fn welcome(&self) -> Control {
         Control::Notice(Notice::Welcome(PeerWelcome {
             device_id: self.host,
+            label: self.label.clone().unwrap_or_else(|| self.host.to_string()),
             hosts: self
                 .roster
                 .values()

@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
@@ -132,7 +133,11 @@ private fun App(
         NavHost(
             navigator,
             startDestination = Tab.Inbox.route,
-            modifier = Modifier.padding(bottom = padding.calculateBottomPadding()).consumeWindowInsets(padding),
+            // Only the bottom bar's inset is taken here; screens draw their own top bars.
+            modifier =
+                PaddingValues(bottom = padding.calculateBottomPadding()).let {
+                    Modifier.padding(it).consumeWindowInsets(it)
+                },
         ) {
             composable(Tab.Inbox.route) {
                 InboxScreen(cockpit, onOpen = { host, session -> navigator.navigate(sessionRoute(host, session)) })

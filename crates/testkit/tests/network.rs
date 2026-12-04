@@ -146,6 +146,8 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
             panic!("the first frame is no welcome");
         };
         assert_eq!(welcome.device_id, DeviceId::from_static("Hnet"));
+        // The host names itself as the Tailnet does.
+        assert_eq!(welcome.label, "hnet");
         let others: Vec<(String, PeerRole)> = welcome
             .hosts
             .iter()

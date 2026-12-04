@@ -613,8 +613,11 @@ impl<D: Dialer> State<D> {
     /// Dials every seed and every known host, and nothing else.
     fn retarget(&mut self) {
         let mut wanted: BTreeSet<Target> = self.seeds.iter().cloned().map(Target::Seed).collect();
+        // One link per host: a host reached through an address the user
+        // added is followed through that address alone.
         for peer in self.known.values() {
             if peer.role == PeerRole::Host
+                && !peer.addrs.iter().any(|a| self.seeds.contains(a))
                 && let Some(address) = peer.addrs.first()
             {
                 wanted.insert(Target::Known {
@@ -831,7 +834,7 @@ impl<D: Dialer> State<D> {
 
     fn notice(&mut self, host: DeviceId, notice: Notice) {
         match notice {
-            Notice::Welcome(welcome) => self.welcome(host, welcome.hosts),
+            Notice::Welcome(welcome) => self.welcome(host, welcome.label, welcome.hosts),
             Notice::Path(path) => {
                 if let Some(h) = self.hosts.get_mut(&host) {
                     h.path = Some(path);
@@ -918,22 +921,24 @@ impl<D: Dialer> State<D> {
 
     /// A host's word on the Tailnet: remembered, and every host in it
     /// dialed.
-    fn welcome(&mut self, host: DeviceId, others: Vec<KnownPeer>) {
+    fn welcome(&mut self, host: DeviceId, label: String, others: Vec<KnownPeer>) {
         let mut known: BTreeMap<DeviceId, KnownPeer> = others
             .into_iter()
             .filter(|p| p.role != PeerRole::Client && p.id != host)
             .map(|p| (p.id, p))
             .collect();
-        // The host does not list itself: it stays as known, or as reached.
-        let me = self.known.get(&host).cloned().unwrap_or_else(|| KnownPeer {
+        // The host does not list itself: its addresses stay as known, or
+        // as reached; its name is the one it gives.
+        let mut me = self.known.get(&host).cloned().unwrap_or_else(|| KnownPeer {
             id: host,
-            label: host.to_string(),
+            label: label.clone(),
             addrs: self
                 .hosts
                 .get(&host)
                 .map_or_else(Vec::new, |h| vec![h.address.clone()]),
             role: PeerRole::Host,
         });
+        me.label = label;
         known.insert(host, me);
         if known == self.known {
             return;

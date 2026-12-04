@@ -212,6 +212,8 @@ pub enum Notice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct PeerWelcome {
     pub device_id: DeviceId,
+    /// What the network calls this host.
+    pub label: String,
     /// Every other device of the network in a Cockpit role but `Client`.
     pub hosts: Vec<KnownPeer>,
 }

@@ -1,6 +1,7 @@
 package dev.wianger.cockpit.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -16,6 +17,8 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.sp
 
 private fun variable(
@@ -132,6 +135,17 @@ private fun typography(): Typography {
 
 /** Monospaced text for code and terminals. */
 val CodeStyle = TextStyle(fontFamily = JetBrainsMono, fontSize = 13.sp, lineHeight = 18.sp)
+
+/**
+ * The keyboard for paths, commands and addresses: ASCII, so a CJK
+ * keyboard opens in its Latin layout, with no autocorrect or capitals.
+ */
+val CodeKeyboard =
+    KeyboardOptions(
+        capitalization = KeyboardCapitalization.None,
+        autoCorrectEnabled = false,
+        keyboardType = KeyboardType.Ascii,
+    )
 
 private val LocalCockpitColors = staticCompositionLocalOf { LightCockpit }
 

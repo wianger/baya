@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Got
 import dev.wianger.cockpit.core.Terminal
+import dev.wianger.cockpit.ui.CodeKeyboard
 import dev.wianger.cockpit.ui.CodeStyle
 import dev.wianger.cockpit.ui.EmptyState
 import dev.wianger.cockpit.ui.JetBrainsMono
@@ -186,6 +187,7 @@ private fun RunDialog(
                     label = { Text(stringResource(R.string.terminals_cwd)) },
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                 )
                 OutlinedTextField(
                     value = command,
@@ -194,6 +196,7 @@ private fun RunDialog(
                     supportingText = { Text(stringResource(R.string.terminals_command_hint)) },
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                 )
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }

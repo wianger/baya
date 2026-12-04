@@ -32,6 +32,7 @@ import dev.wianger.cockpit.core.Host
 import dev.wianger.cockpit.core.Path
 import dev.wianger.cockpit.core.Push
 import dev.wianger.cockpit.core.Unreached
+import dev.wianger.cockpit.ui.CodeKeyboard
 import dev.wianger.cockpit.ui.CodeStyle
 import dev.wianger.cockpit.ui.JetBrainsMono
 
@@ -58,6 +59,7 @@ fun HostsScreen(cockpit: Cockpit) {
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                     textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
                 )
                 Button(
                     onClick = {

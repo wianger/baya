@@ -226,6 +226,17 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
         o.phase == Phase::Offline && says("echo: again")(o)
     })
     .await;
+
+    // Back up: the host is linked once, through the address the user
+    // added, with nothing left unreached.
+    up.store(true, Ordering::Release);
+    until(&mut updates, |u| match u {
+        Update::Hosts { hosts, unreached } => {
+            (hosts.len() == 1 && hosts[0].linked && unreached.is_empty()).then_some(())
+        }
+        _ => None,
+    })
+    .await;
 }
 
 /// A second turn shows up live; an upload is stored, sent to the agent
