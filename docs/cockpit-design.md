@@ -910,3 +910,19 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - “断开”立即停止服务；约 35 s 后 Android 冻结缓存进程，连接由手机一侧关闭（主机记“closed by the peer”）。core 不另行主动断开，依赖系统冻结。
   - 锁屏审批出现后重启 cockpitd：重连后通知仍是同一条记录、`when` 不变（未撤下、未再响铃）；从锁屏“允许”后通知显示“已发送”并消失，会话日志记有该设备的 `ApprovalResolved`（allow-once），命令执行完成。
   - 未验证：真实重启手机后的 `BOOT_COMPLETED`（shell 发不了受保护广播；与 `MY_PACKAGE_REPLACED` 走同一接收器与同一判断）。
+
+### 2026-12-05 · P8 第一步：屏幕协议、cockpitd 屏幕 actor、Sunshine 接入与 `cockpit screen setup`
+
+- **用户决定：Sunshine + Virtual Display Driver（VDD）**，不用 Apollo。本机装的是 Sunshine 2026.914；Apollo 能建虚拟屏，但自 2025-08 起没有发布；Sunshine 活跃但自己不能建虚拟屏。VDD（VirtualDrivers/Virtual-Display-Driver，MIT，持续发布）提供虚拟显示器，cockpitd 按手机的尺寸与刷新率建一块、只显示它，结束即移除。正文 §8 的“Apollo/Sunshine REST 建虚拟屏”随之改为“VDD 建虚拟屏 + Sunshine 串流”。
+- **偏差：远程桌面只在 Windows 主机**。Sunshine + VDD 只有 Windows 版；Linux 主机对屏幕请求回 `Refused`，说明原因。
+- **Ch0**：`ScreenStart{width, height, fps}` → `Reply::Screen{port}`（Sunshine 的 HTTP 端口）；`ScreenPair{pin}` → `Done`；`ScreenStop` → `Done`。同一时刻一块屏、属于启动它的客户端：别的客户端被拒、它的 `ScreenStop` 什么也不做；持有者再次 `ScreenStart` 即按新尺寸重建；持有者的连接断开即撤屏；cockpitd 启动时先撤掉上次留下的屏。PIN 由 cockpitd 先检查（四位数字）再交给 Sunshine。
+- **`ScreenBackend` 端口**改为 `start(ScreenRequest) -> Screen{port}`、`pair(pin, name, addrs)`、`stop()`；原先的 `ScreenSession{id, https_port, rtsp_port, udp_ports}` 删除（一次一块屏，端口由手机按 Sunshine 的规则从基端口推出）。cockpitd 只经 `screen::Screens`（一个串行执行调用的 actor）碰后端，`Daemon::with_screen` 注入，daemon 不随后端泛型化。
+- **配对按地址**：Sunshine 当前的 `POST /api/pin` 要求 `pairing_id`，`GET /api/pin` 列出待配对请求及其来源地址。cockpitd 只为来自请求手机 Tailscale 地址（含 IPv4 映射写法）的那条输入 PIN，最多等 20 s；不再取“最新一条”。程序发出的请求不带 `Origin` / `Referer`，Sunshine 不要求 CSRF 令牌。
+- **`screen-sunshine`**：
+  - HTTP/1.1 一次一连接，TLS **钉死 Sunshine 自己的证书**：Sunshine 的证书自签、不含主机名，任何 CA 或名称校验都过不了；这里只接受与 setup 复制来的证书逐字节相同、且能证明持有私钥的服务器，其余一律拒绝（不是关掉校验）。
+  - TLS 用 rustls + aws-lc-rs：rustls 0.23.48 起 ring 提供者被标为弃用（无后量子），aws-lc-rs 是维护中的提供者，在 Windows MSVC 上无需额外工具即可构建，`cargo deny` 通过。
+  - 虚拟屏抽象为 `VirtualScreen{show, hide}`；只有 Sunshine 以 Cockpit 的账户应答之后才建屏。
+- **Sunshine 的端口**：`SUNSHINE_PORT` 27340（HTTP；HTTPS −5、Web +1、RTSP +21、UDP +9..+11）。Sunshine 的默认 47984–48010 落在本机 WSL 镜像网络为自己保留、却不出现在 `netsh … excludedportrange` 里的 44620–48715 中：Sunshine 启动即报 “Couldn't bind RTSP server to port [48010]”，Web API 也不应答。
+- **`cockpit screen setup --root <dir>`**（Windows，管理员运行一次，重装 Sunshine 后再运行）：先写 `sunshine.conf`（`port`、`origin_web_ui_allowed = pc`；只替换这两个键、其余原样保留，无权限时在动任何东西之前失败）→ 停服务 → `sunshine --creds` 设一个随机密码的 `cockpit` 账户 → 把账户（Unix 下 0600）与 Sunshine 的公钥证书放进 `<root>/screen/` → 把 Sunshine 的两条防火墙规则收窄到 Tailnet（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）→ 启服务并等它以该账户应答（它会先花几分钟试编码器）。cockpitd 从不创建或改动 Sunshine 的账户与配置；没有 setup 留下的文件时，屏幕请求以“run `cockpit screen setup`”被拒。
+- **测试**：e2e `screen`（真 cockpitd + 假后端）：一台持有、另一台被拒且停不掉、断线撤屏后另一台可用、重建、PIN 格式、未配对失败、无后端的主机拒绝；删掉断线撤屏的那行时失败。`screen-sunshine` 对真 TLS 上的假 Sunshine：钉死证书（换证书即拒、不发任何请求）、401 / 307 提示 setup、未 setup 不尝试、按地址选中配对且请求体正确、等不到与被拒绝。另有 HTTP 解析（长度、分块、读到关闭、各种损坏）与配置改写（就地替换、幂等、保留注释）的单元测试。
+- **待做**：VDD 的 Windows 实现（等驱动装好后在真机上确认管道与显示拓扑的行为）、cockpitd 在 Windows 上装配后端、手机端 Moonlight 核心与界面、DERP 下的画质预设。

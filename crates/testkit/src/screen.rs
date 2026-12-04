@@ -1,44 +1,90 @@
 use std::sync::{Arc, Mutex};
 
-use core_ports::{PortError, PortResult, ScreenBackend, ScreenRequest, ScreenSession};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenRequest};
 
-/// Hands out fake streamer sessions and tracks which are running.
+/// The port the fake streamer says it serves at.
+pub const FAKE_SCREEN_PORT: u16 = 27_340;
+
+/// What a [`FakeScreenBackend`] was asked, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenCall {
+    Start(ScreenRequest),
+    Pair {
+        pin: String,
+        name: String,
+        addrs: Vec<String>,
+    },
+    Stop,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    calls: Vec<ScreenCall>,
+    up: Option<ScreenRequest>,
+    /// Pairing fails: nobody asked the streamer to pair.
+    unpaired: bool,
+}
+
+/// A remote desktop that only remembers: the virtual screen it would show
+/// and every call made to it.
 #[derive(Clone, Debug, Default)]
-pub struct FakeScreenBackend(Arc<Mutex<(u32, Vec<u32>)>>);
+pub struct FakeScreenBackend(Arc<Mutex<State>>);
 
 impl FakeScreenBackend {
-    /// IDs of sessions started and not yet stopped.
+    /// Every call so far.
     ///
     /// # Panics
     /// If the internal lock is poisoned.
     #[must_use]
-    pub fn running(&self) -> Vec<u32> {
-        self.0.lock().unwrap().1.clone()
+    pub fn calls(&self) -> Vec<ScreenCall> {
+        self.0.lock().unwrap().calls.clone()
+    }
+
+    /// The virtual screen that is up.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn up(&self) -> Option<ScreenRequest> {
+        self.0.lock().unwrap().up
+    }
+
+    /// Pairing fails from now on, as when no client asked the streamer.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    pub fn refuse_pairing(&self) {
+        self.0.lock().unwrap().unpaired = true;
     }
 }
 
 impl ScreenBackend for FakeScreenBackend {
-    async fn start(&self, _request: ScreenRequest) -> PortResult<ScreenSession> {
+    async fn start(&self, request: ScreenRequest) -> PortResult<Screen> {
         let mut state = self.0.lock().unwrap();
-        state.0 += 1;
-        let id = state.0;
-        state.1.push(id);
-        Ok(ScreenSession {
-            id,
-            https_port: 47_984,
-            rtsp_port: 48_010,
-            udp_ports: vec![47_998, 47_999, 48_000],
+        state.calls.push(ScreenCall::Start(request));
+        state.up = Some(request);
+        Ok(Screen {
+            port: FAKE_SCREEN_PORT,
         })
     }
 
-    async fn stop(&self, id: u32) -> PortResult<()> {
+    async fn pair(&self, pin: &str, name: &str, addrs: &[String]) -> PortResult<()> {
         let mut state = self.0.lock().unwrap();
-        let before = state.1.len();
-        state.1.retain(|running| *running != id);
-        if state.1.len() == before {
-            Err(PortError::NotFound)
-        } else {
-            Ok(())
+        state.calls.push(ScreenCall::Pair {
+            pin: pin.to_owned(),
+            name: name.to_owned(),
+            addrs: addrs.to_vec(),
+        });
+        if state.unpaired {
+            return Err(PortError::Refused("no client asked to pair".to_owned()));
         }
+        Ok(())
+    }
+
+    async fn stop(&self) -> PortResult<()> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(ScreenCall::Stop);
+        state.up = None;
+        Ok(())
     }
 }

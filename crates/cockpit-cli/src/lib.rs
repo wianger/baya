@@ -1,6 +1,9 @@
-//! cockpit command-line tool. So far: `reset-store`, which deletes the
-//! session logs another build wrote, so that cockpitd starts again
-//! (design: P1 fail-fast, zero compatibility).
+//! cockpit command-line tool:
+//! - `reset-store` deletes the session logs another build wrote, so that
+//!   cockpitd starts again (design: P1 fail-fast, zero compatibility);
+//! - `screen setup` readies Sunshine for the remote desktop (§8).
+
+pub mod screen;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

@@ -358,7 +358,7 @@ async fn the_engine_runs_and_watches_a_terminal() {
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());
-    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone(), None).await;
     let up = Arc::new(AtomicBool::new(true));
     let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
     engine.add_host("desk".to_owned());

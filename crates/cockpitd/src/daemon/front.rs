@@ -9,7 +9,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_ports::{
-    Channel, FrameSink as _, PortError, PortResult, SplitDuplex as _, Transport, WorkerIpc,
+    Channel, FrameSink as _, PortError, PortResult, ScreenRequest, SplitDuplex as _, Transport,
+    WorkerIpc,
 };
 use core_schema::codec;
 use core_schema::control::{Control, KnownPeer, Notice, PeerRole, PendingApproval, Reply, Request};
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 
 use super::{Daemon, Msg, log};
 use crate::link::CallError;
+use crate::screen::Screens;
 
 /// What a peer's connection reports to the daemon.
 #[derive(Debug)]
@@ -125,6 +127,9 @@ where
             PeerEvent::Frame(frame) => self.control(id, frame).await,
             PeerEvent::Gone(why) => {
                 self.host_gone(id);
+                if let Some(screens) = &self.screen {
+                    screens.gone(id);
+                }
                 if let Some(conn) = self.peers.remove(&id) {
                     log(&format!(
                         "{:?} {} ({}) left: {why}",
@@ -146,56 +151,76 @@ where
             return;
         };
         match frame {
-            Control::Request { id, body } => match body {
-                Request::Resolve {
-                    session,
-                    request_id,
-                    fence_epoch,
-                    decision,
-                } if conn.is_client() => {
-                    let device = conn.peer.id;
-                    self.resolve(
-                        peer,
-                        id,
-                        device,
+            Control::Request { id, body } => {
+                match body {
+                    Request::Resolve {
                         session,
-                        (request_id, fence_epoch),
+                        request_id,
+                        fence_epoch,
                         decision,
-                    );
-                }
-                Request::Command { session, command } if conn.is_client() => {
-                    self.command((peer, id), session, command);
-                }
-                Request::Create(new) if conn.is_client() => {
-                    if let Err(why) = self.create((peer, id), new) {
-                        self.reply(peer, id, Reply::Refused(why));
+                    } if conn.is_client() => {
+                        let device = conn.peer.id;
+                        self.resolve(
+                            peer,
+                            id,
+                            device,
+                            session,
+                            (request_id, fence_epoch),
+                            decision,
+                        );
                     }
-                }
-                Request::Resume { session } if conn.is_client() => {
-                    if let Err(why) = self.resume((peer, id), session) {
-                        self.reply(peer, id, Reply::Refused(why));
+                    Request::Command { session, command } if conn.is_client() => {
+                        self.command((peer, id), session, command);
                     }
+                    Request::Create(new) if conn.is_client() => {
+                        if let Err(why) = self.create((peer, id), new) {
+                            self.reply(peer, id, Reply::Refused(why));
+                        }
+                    }
+                    Request::Resume { session } if conn.is_client() => {
+                        if let Err(why) = self.resume((peer, id), session) {
+                            self.reply(peer, id, Reply::Refused(why));
+                        }
+                    }
+                    Request::Delete { session } if conn.is_client() => {
+                        let reply = self.delete(session).await;
+                        self.reply(peer, id, reply);
+                    }
+                    Request::Search { query, limit } if conn.is_client() => {
+                        self.search((peer, id), query, limit);
+                    }
+                    Request::ScreenStart { width, height, fps } if conn.is_client() => {
+                        self.screen_call(peer, id, move |screens| async move {
+                            screens
+                                .start(peer, ScreenRequest { width, height, fps })
+                                .await
+                        });
+                    }
+                    Request::ScreenPair { pin } if conn.is_client() => {
+                        let (name, addrs) = (conn.peer.label.clone(), conn.peer.addrs.clone());
+                        self.screen_call(peer, id, move |screens| async move {
+                            screens.pair(peer, pin, name, addrs).await
+                        });
+                    }
+                    Request::ScreenStop if conn.is_client() => {
+                        self.screen_call(peer, id, move |screens| async move {
+                            screens.stop(peer).await
+                        });
+                    }
+                    // A host speaks for its own sessions only.
+                    Request::Session {
+                        caller,
+                        budget,
+                        request,
+                    } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.id => {
+                        self.remote_session((peer, id), caller, budget, request);
+                    }
+                    Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
+                        self.probed((peer, id), &probe);
+                    }
+                    _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
                 }
-                Request::Delete { session } if conn.is_client() => {
-                    let reply = self.delete(session).await;
-                    self.reply(peer, id, reply);
-                }
-                Request::Search { query, limit } if conn.is_client() => {
-                    self.search((peer, id), query, limit);
-                }
-                // A host speaks for its own sessions only.
-                Request::Session {
-                    caller,
-                    budget,
-                    request,
-                } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.id => {
-                    self.remote_session((peer, id), caller, budget, request);
-                }
-                Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
-                    self.probed((peer, id), &probe);
-                }
-                _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
-            },
+            }
             Control::Reply { id, body } => self.call_replied(peer, id, body),
             Control::Notice(Notice::Repos(aliases)) if conn.peer.role == PeerRole::Host => {
                 let host = conn.peer.id;
@@ -255,6 +280,28 @@ where
 
     pub(super) fn replied(&self, peer: u64, id: u32, reply: Reply) {
         self.reply(peer, id, reply);
+    }
+
+    /// Asks the screen actor on a task of its own; a host without a
+    /// remote desktop refuses at once.
+    fn screen_call<F>(&self, peer: u64, id: u32, call: impl FnOnce(Screens) -> F)
+    where
+        F: Future<Output = Reply> + Send + 'static,
+    {
+        let Some(screens) = self.screen.clone() else {
+            self.reply(
+                peer,
+                id,
+                Reply::Refused("this host has no remote desktop".to_owned()),
+            );
+            return;
+        };
+        let msgs = self.msgs.clone();
+        let asked = call(screens);
+        tokio::spawn(async move {
+            let reply = asked.await;
+            let _ = msgs.send(Msg::Replied { peer, id, reply });
+        });
     }
 
     // ------------------------------------------------------------ approvals

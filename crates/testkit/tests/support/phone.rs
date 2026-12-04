@@ -33,13 +33,15 @@ pub(crate) async fn start_daemon(root: &std::path::Path) -> (DeviceId, daemon::H
         program: root.join("no-hc"),
         ..HcCommand::default()
     };
-    start_daemon_with(root, hc).await
+    start_daemon_with(root, hc, None).await
 }
 
-/// cockpitd on `root`, running, its terminals in `hc`.
+/// cockpitd on `root`, running, its terminals in `hc`, with a remote
+/// desktop if `screen` is one.
 pub(crate) async fn start_daemon_with(
     root: &std::path::Path,
     hc: HcCommand,
+    screen: Option<testkit::FakeScreenBackend>,
 ) -> (DeviceId, daemon::Handle, Reports) {
     let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
     let daemon = daemon::open(
@@ -54,6 +56,10 @@ pub(crate) async fn start_daemon_with(
     )
     .await
     .unwrap();
+    let daemon = match screen {
+        Some(backend) => daemon.with_screen(cockpitd::screen::Screens::spawn(backend)),
+        None => daemon,
+    };
     let host = daemon.host();
     let engines: Engines =
         Arc::new(|term, cols, rows| Box::new(GhosttyEngine::new(term, cols, rows)));
@@ -182,6 +188,11 @@ impl Phone {
         };
         assert_eq!(welcome.device_id, host);
         phone
+    }
+
+    /// The link drops.
+    pub(crate) fn lose(&self) {
+        self.link.lose();
     }
 
     /// Another channel of the link.

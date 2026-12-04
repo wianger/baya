@@ -25,7 +25,7 @@ pub use clock::ManualClock;
 pub use duplex::{MemDuplex, duplex_pair};
 pub use ipc::{MemListener, MemWorkerIpc};
 pub use rng::SeqRng;
-pub use screen::FakeScreenBackend;
+pub use screen::{FAKE_SCREEN_PORT, FakeScreenBackend, ScreenCall};
 pub use store::{MemBlobStore, MemEventStore, MemIndexStore};
 pub use term::{FakeTerminalRuntime, FakeVtEngine};
 pub use transport::{MemLinkSink, MemLinkSource, MemLinkStream, MemTransport};

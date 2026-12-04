@@ -451,7 +451,7 @@ async fn phones_run_share_and_kill_a_terminal() {
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());
-    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone(), None).await;
     let phone = Phone::connect(1, host, &peers).await;
     let mut ch2 = Ch2::of(&phone);
 

@@ -1,6 +1,6 @@
 [package]
 name = "cockpit-cli"
-description = "cockpit command-line tool: reset-store."
+description = "cockpit command-line tool: reset-store, screen setup."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,10 @@ path = "src/main.rs"
 core-schema = { path = "../core-schema" }
 ipc-local = { path = "../ipc-local" }
 store-sqlite = { path = "../store-sqlite" }
+
+[target.'cfg(windows)'.dependencies]
+screen-sunshine = { path = "../screen-sunshine" }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 rusqlite = { workspace = true }

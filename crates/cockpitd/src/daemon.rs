@@ -465,6 +465,8 @@ pub struct Daemon<I> {
     inbox: mpsc::UnboundedReceiver<Msg>,
     reports: mpsc::UnboundedSender<Report>,
     settings: Settings,
+    /// The remote desktop, on a host that has one.
+    screen: Option<crate::screen::Screens>,
 }
 
 pub(crate) fn random<const N: usize>() -> [u8; N] {
@@ -572,6 +574,7 @@ pub async fn open<I>(
         inbox,
         reports,
         settings,
+        screen: None,
     })
 }
 
@@ -617,6 +620,13 @@ where
     #[must_use]
     pub fn root(&self) -> &std::path::Path {
         self.root.path()
+    }
+
+    /// Serves clients the remote desktop through `screens`.
+    #[must_use]
+    pub fn with_screen(mut self, screens: crate::screen::Screens) -> Self {
+        self.screen = Some(screens);
+        self
     }
 
     /// Where peers' connections go.

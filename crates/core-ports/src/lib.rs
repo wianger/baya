@@ -414,6 +414,7 @@ pub trait VtEngine {
 
 // ---------------------------------------------------------------- remote desktop
 
+/// The virtual screen a client asks for: its size and refresh rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRequest {
     pub width: u16,
@@ -421,21 +422,30 @@ pub struct ScreenRequest {
     pub fps: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScreenSession {
-    pub id: u32,
-    /// Ports the streamer listens on: `GameStream` HTTPS, RTSP and UDP.
-    pub https_port: u16,
-    pub rtsp_port: u16,
-    pub udp_ports: Vec<u16>,
+/// A virtual screen that is up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    /// The streamer's HTTP port: a client pairs and streams through it.
+    pub port: u16,
 }
 
+/// The host's remote desktop (design §8): a virtual screen, the only one
+/// shown while it is up, served by a streamer the client speaks to
+/// directly. One at a time; calls never overlap.
 pub trait ScreenBackend: Send + Sync {
-    fn start(
+    /// Makes the virtual screen, replacing one that is up.
+    fn start(&self, request: ScreenRequest) -> impl Future<Output = PortResult<Screen>> + Send;
+    /// Enters `pin` for the pairing the client at one of `addrs` asked the
+    /// streamer for a moment ago, and keeps the client under `name`.
+    fn pair(
         &self,
-        request: ScreenRequest,
-    ) -> impl Future<Output = PortResult<ScreenSession>> + Send;
-    fn stop(&self, id: u32) -> impl Future<Output = PortResult<()>> + Send;
+        pin: &str,
+        name: &str,
+        addrs: &[String],
+    ) -> impl Future<Output = PortResult<()>> + Send;
+    /// Takes the virtual screen away, if there is one: the host's own
+    /// screens come back.
+    fn stop(&self) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 // ---------------------------------------------------------------- worker IPC

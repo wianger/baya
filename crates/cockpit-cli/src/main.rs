@@ -1,11 +1,13 @@
-//! `cockpit reset-store --root <data dir> [--yes]`: deletes the stores
-//! another build wrote, after showing them and asking.
+//! - `cockpit reset-store --root <data dir> [--yes]`: deletes the stores
+//!   another build wrote, after showing them and asking.
+//! - `cockpit screen setup --root <data dir>`: readies Sunshine for the
+//!   remote desktop; on Windows, as administrator.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cockpit reset-store --root <data dir> [--yes]";
+const USAGE: &str = "usage: cockpit reset-store --root <data dir> [--yes]\n       cockpit screen setup --root <data dir>";
 
 #[expect(clippy::print_stderr, reason = "a command-line tool reports on stderr")]
 fn fail(message: &str) -> ExitCode {
@@ -23,6 +25,12 @@ fn main() -> ExitCode {
     {
         ["reset-store", "--root", root] => (PathBuf::from(root), false),
         ["reset-store", "--root", root, "--yes"] => (PathBuf::from(root), true),
+        ["screen", "setup", "--root", root] => {
+            return match cockpit_cli::screen::setup(&PathBuf::from(root), &mut std::io::stdout()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            };
+        }
         _ => return fail(USAGE),
     };
     let plan = match cockpit_cli::plan(&root) {

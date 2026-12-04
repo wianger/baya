@@ -5,7 +5,8 @@
 //! - Between a host and its clients: the host's sessions as they change
 //!   (the Inbox), what a client asks of them (prompts, steering, new
 //!   sessions, search), approvals and their cancellation, resolutions,
-//!   the hosts the client can reach and the path to it.
+//!   the hosts the client can reach and the path to it, and the remote
+//!   desktop's virtual screen and pairing.
 //! - Between two hosts: session collaboration (§6) on behalf of an agent,
 //!   the probes of the edge-chasing deadlock detection, and each host's
 //!   repository aliases.
@@ -69,6 +70,17 @@ pub enum Request {
     },
     /// A host follows a wait edge into this host (design §6).
     Probe(Probe),
+    /// A client wants the host's desktop at its own size (design §8): the
+    /// host makes a virtual screen of it, the only one shown while the
+    /// client holds it. Answered with [`Reply::Screen`]; asked again by the
+    /// same client, the screen is made anew at the new size.
+    ScreenStart { width: u16, height: u16, fps: u8 },
+    /// The client asked the host's streamer to pair with this PIN, which
+    /// it made up: the host enters it there. Answered with [`Reply::Done`].
+    ScreenPair { pin: String },
+    /// The client is done with the screen; also when its link drops.
+    /// Answered with [`Reply::Done`].
+    ScreenStop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -88,6 +100,11 @@ pub enum Reply {
     },
     Done,
     Hits(Vec<SearchHit>),
+    /// The virtual screen is up: the host's streamer serves it at this
+    /// HTTP port of the host's network addresses.
+    Screen {
+        port: u16,
+    },
     /// The request cannot be carried out here, and why.
     Refused(String),
 }
