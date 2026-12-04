@@ -1,0 +1,344 @@
+//! The phone's engine against cockpitd (design §7, §9, P7): the engine of
+//! mobile-ffi, linked in memory to cockpitd in this process with its
+//! workers, the fake agent and a private hc core.
+//!
+//! - The host's greeting, a session started and driven from the engine,
+//!   opened: its history, then live; an upload; the push registration.
+//! - Started again without the host, the engine shows the open session
+//!   from `mirror.db`, and knows the host from `hosts.db`.
+//! - A terminal run, attached, typed into and killed.
+//!
+//! Needs the binaries and hc: run through `cargo xtask e2e`.
+
+mod support;
+
+#[path = "../../term-herdr/tests/common/isolated.rs"]
+mod isolated;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cockpitd::daemon::Handle;
+use core_reducer::TimelineItem;
+use core_schema::control::{NewSession, Place, Reply, SessionCommand};
+use core_schema::event::BlockContent;
+use core_schema::ids::{DeviceId, PromptId, SessionId};
+use core_schema::worker::WorkerReply;
+use isolated::Isolated;
+use mobile_ffi::engine::{
+    Ask, DialFailure, Dialer, Engine, OpenSession, Phase, RunTerm, Unreached, Update,
+};
+use store_sqlite::{Mirror, PhoneHosts};
+use support::phone::{Phone, configure_echo, start_daemon, start_daemon_with};
+use support::{Logs, WAIT, text};
+use testkit::MemTransport;
+use testkit::contract::row_text;
+use tokio::sync::mpsc;
+
+/// Reaches cockpitd at the address `desk`, while it is up.
+struct MemDialer {
+    host: DeviceId,
+    peers: Handle,
+    up: Arc<AtomicBool>,
+}
+
+impl Dialer for MemDialer {
+    type Link = MemTransport;
+
+    fn dial(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
+        let dialed = if address != "desk" || !self.up.load(Ordering::Acquire) {
+            Err(DialFailure::Failed(format!("{address} does not answer")))
+        } else {
+            let me = Phone::known(1);
+            let (mine, theirs) = MemTransport::pair(self.host, me.id);
+            self.peers.serve(mine, me);
+            Ok(theirs)
+        };
+        std::future::ready(dialed)
+    }
+}
+
+/// An engine on the stores under `dir`, and what it reports.
+fn start(dir: &Path, dialer: MemDialer) -> (Engine, mpsc::UnboundedReceiver<Update>) {
+    let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
+    let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let engine = Engine::start(dialer, hosts, mirror, move |u| {
+        let _ = tx.send(u);
+    })
+    .unwrap();
+    (engine, rx)
+}
+
+/// The next update `pick` takes.
+async fn until<T>(
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    mut pick: impl FnMut(&Update) -> Option<T>,
+) -> T {
+    let mut seen = Vec::new();
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            let update = updates.recv().await.expect("the engine stopped");
+            if let Some(found) = pick(&update) {
+                return found;
+            }
+            seen.push(update);
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| {
+        let last: Vec<_> = seen.iter().rev().take(6).collect();
+        panic!("timed out; the last updates: {last:#?}")
+    })
+}
+
+/// The open session once `wanted` accepts it.
+async fn session(
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    wanted: impl Fn(&OpenSession) -> bool,
+) -> Arc<OpenSession> {
+    until(updates, |u| match u {
+        Update::Session(open) if wanted(open) => Some(open.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// Every text block of an open session, in order.
+fn texts(open: &OpenSession) -> Vec<String> {
+    open.view
+        .timeline
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Message(m) => Some(m),
+            TimelineItem::Event(_) => None,
+        })
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match &b.content {
+            BlockContent::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn says(text: &'static str) -> impl Fn(&OpenSession) -> bool {
+    move |open| texts(open).iter().any(|t| t == text)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn the_engine_drives_mirrors_and_remembers_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let phone = dir.path().join("phone");
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, peers, _sink, _seen) = start_daemon(&root).await;
+    let up = Arc::new(AtomicBool::new(true));
+    let dialer = |up: &Arc<AtomicBool>| MemDialer {
+        host,
+        peers: peers.clone(),
+        up: up.clone(),
+    };
+
+    let (engine, mut updates) = start(&phone, dialer(&up));
+    engine.add_host("desk".to_owned());
+    until(&mut updates, |u| match u {
+        Update::Hosts { hosts, unreached } => (hosts.len() == 1
+            && hosts[0].id == host
+            && hosts[0].linked
+            && hosts[0].agents == ["echo"]
+            && unreached.is_empty())
+        .then_some(()),
+        _ => None,
+    })
+    .await;
+    engine.set_push_token(Some("token-1".to_owned()));
+    until(&mut updates, |u| match u {
+        Update::Hosts { hosts, .. } => (hosts[0].push == Some(Ok(()))).then_some(()),
+        _ => None,
+    })
+    .await;
+
+    // Started and opened: history, then live.
+    engine.ask(
+        host,
+        1,
+        Ask::Create(NewSession {
+            agent: "echo".to_owned(),
+            place: Place::Directory {
+                path: cwd.path().to_str().unwrap().to_owned(),
+            },
+            mode: None,
+            prompt: text("hello"),
+        }),
+    );
+    let id = until(&mut updates, |u| match u {
+        Update::Answer {
+            ticket: 1,
+            reply: Reply::Created { session },
+        } => Some(*session),
+        Update::Answer { ticket: 1, reply } => panic!("{reply:?}"),
+        _ => None,
+    })
+    .await;
+    engine.open(host, id);
+    session(&mut updates, |o| {
+        o.phase == Phase::Live && says("echo: hello")(o)
+    })
+    .await;
+    drive(&engine, &mut updates, host, id).await;
+
+    // Offline, started again: the mirror and the host it knew.
+    up.store(false, Ordering::Release);
+    engine.ask(
+        host,
+        3,
+        Ask::Command {
+            session: id,
+            command: SessionCommand::Shutdown,
+        },
+    );
+    session(&mut updates, |o| o.phase == Phase::Settled).await;
+    // Dropped, the engine lets go of every link.
+    drop(engine);
+    let (engine, mut updates) = start(&phone, dialer(&up));
+    until(&mut updates, |u| match u {
+        Update::Hosts { hosts, unreached } => (hosts.len() == 1
+            && hosts[0].id == host
+            && !hosts[0].linked
+            && unreached
+                == &[Unreached {
+                    address: "desk".to_owned(),
+                    problem: Some(DialFailure::Failed("desk does not answer".to_owned())),
+                }])
+            .then_some(()),
+        _ => None,
+    })
+    .await;
+    engine.open(host, id);
+    session(&mut updates, |o| {
+        o.phase == Phase::Offline && says("echo: again")(o)
+    })
+    .await;
+}
+
+/// A second turn shows up live; an upload is stored.
+async fn drive(
+    engine: &Engine,
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    host: DeviceId,
+    id: SessionId,
+) {
+    engine.ask(
+        host,
+        2,
+        Ask::Command {
+            session: id,
+            command: SessionCommand::Prompt {
+                id: PromptId([2; 16]),
+                content: text("again"),
+            },
+        },
+    );
+    until(updates, |u| match u {
+        Update::Answer {
+            ticket: 2,
+            reply: Reply::Worker(Ok(WorkerReply::PromptAccepted { .. })),
+        } => Some(()),
+        Update::Answer { ticket: 2, reply } => panic!("{reply:?}"),
+        _ => None,
+    })
+    .await;
+    session(updates, says("echo: again")).await;
+
+    let bytes = vec![7; 3 << 20];
+    engine.upload(host, 4, "image/png".to_owned(), bytes.clone());
+    let hash = until(updates, |u| match u {
+        Update::Uploaded { ticket: 4, result } => Some(result.clone().unwrap()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(hash.0, *blake3::hash(&bytes).as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn the_engine_runs_and_watches_a_terminal() {
+    let core = Isolated::start("engine");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let _logs = Logs(root.clone());
+    let (host, peers, _sink, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let up = Arc::new(AtomicBool::new(true));
+    let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
+    engine.add_host("desk".to_owned());
+    engine.list_terms(host);
+    until(&mut updates, |u| match u {
+        Update::Terms { terms: Ok(t), .. } => t.is_empty().then_some(()),
+        _ => None,
+    })
+    .await;
+
+    let argv = if cfg!(windows) {
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.Write(\"ready`r`n\"); \
+             while ($true) { $l = [Console]::ReadLine(); [Console]::Out.Write(\"got $l`r`n\") }",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        [
+            "sh",
+            "-c",
+            "printf 'ready\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    engine.run_term(
+        host,
+        1,
+        RunTerm {
+            cwd: core.root().to_string_lossy().into_owned(),
+            argv,
+            cols: 40,
+            rows: 10,
+        },
+    );
+    let term = until(&mut updates, |u| match u {
+        Update::Ran { ticket: 1, result } => Some(result.clone().unwrap()),
+        _ => None,
+    })
+    .await;
+    engine.attach(host, term);
+    let shows = |line: &'static str| {
+        move |u: &Update| match u {
+            Update::Screen { screen, .. }
+                if screen.lines.iter().any(|r| row_text(r).trim_end() == line) =>
+            {
+                Some((screen.cols, screen.rows))
+            }
+            _ => None,
+        }
+    };
+    assert_eq!(until(&mut updates, shows("ready")).await, (40, 10));
+    engine.input(host, term, b"typed\r".to_vec());
+    until(&mut updates, shows("got typed")).await;
+    engine.kill(host, term);
+    until(&mut updates, |u| match u {
+        Update::Detached { term: t, .. } => (*t == term).then_some(()),
+        _ => None,
+    })
+    .await;
+}

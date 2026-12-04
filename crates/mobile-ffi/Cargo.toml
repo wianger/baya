@@ -11,12 +11,21 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+base64 = { workspace = true }
 core-ports = { path = "../core-ports" }
+core-reducer = { path = "../core-reducer" }
 core-schema = { path = "../core-schema" }
+getrandom = { version = "0.4", features = ["std"] }
 net-tailscale = { path = "../net-tailscale" }
+push-seal = { path = "../push-seal" }
+serde = { workspace = true }
+store-sqlite = { path = "../store-sqlite" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
 uniffi.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

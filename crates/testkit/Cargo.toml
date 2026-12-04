@@ -20,6 +20,7 @@ base64 = { workspace = true }
 cockpitd = { path = "../cockpitd" }
 core-reducer = { path = "../core-reducer" }
 ipc-local = { path = "../ipc-local" }
+mobile-ffi = { path = "../mobile-ffi" }
 net-tailscale = { path = "../net-tailscale", features = ["fake"] }
 push-seal = { path = "../push-seal" }
 serde = { workspace = true }

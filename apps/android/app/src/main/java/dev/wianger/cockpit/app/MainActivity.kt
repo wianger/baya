@@ -7,7 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import dev.wianger.cockpit.core.HostsController
+import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.feature.hosts.HostsScreen
 
 class MainActivity : ComponentActivity() {
@@ -17,7 +17,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) handle(intent)
         setContent {
             MaterialTheme {
-                Surface { HostsScreen(HostsController.get()) }
+                Surface { HostsScreen(Cockpit.get(this)) }
             }
         }
     }
@@ -27,9 +27,9 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
-    /** `adb shell am start … --es host <address>` links to that host. */
+    /** `adb shell am start … --es host <address>` adds that host. */
     private fun handle(intent: Intent) {
-        intent.getStringExtra(EXTRA_HOST)?.let { HostsController.get().connect(it) }
+        intent.getStringExtra(EXTRA_HOST)?.let { Cockpit.get(this).addHost(it) }
     }
 
     private companion object {

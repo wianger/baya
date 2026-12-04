@@ -216,7 +216,7 @@ impl HostPush {
 
 /// Creates the file if it is missing, owner-only on Unix, before SQLite
 /// opens it (SQLite gives its `-wal` and `-shm` files the same mode).
-fn create_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]

@@ -13,24 +13,28 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.wianger.cockpit.core.HostsController
+import dev.wianger.cockpit.core.Cockpit
+import dev.wianger.cockpit.core.Host
 import dev.wianger.cockpit.core.Path
 import dev.wianger.cockpit.core.Push
+import dev.wianger.cockpit.core.Unreached
 
-/** One host of the Tailnet: link, path, the hosts it knows, pushes. */
+/** The Tailnet's hosts: add one by address, see how each is reached. */
 @Composable
-fun HostsScreen(controller: HostsController) {
-    val state by controller.state.collectAsStateWithLifecycle()
+fun HostsScreen(cockpit: Cockpit) {
+    val state by cockpit.hosts.collectAsStateWithLifecycle()
     var address by remember { mutableStateOf("") }
     Column(
         Modifier
@@ -41,51 +45,79 @@ fun HostsScreen(controller: HostsController) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(state.core, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-        OutlinedTextField(
-            value = address,
-            onValueChange = { address = it.trim() },
-            label = { Text(stringResource(R.string.hosts_address)) },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (state.hostId != null || state.connecting) {
-                Button(onClick = controller::disconnect) { Text(stringResource(R.string.hosts_disconnect)) }
-            } else {
-                Button(onClick = { controller.connect(address) }, enabled = address.isNotEmpty()) {
-                    Text(stringResource(R.string.hosts_connect))
-                }
-            }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = address,
+                onValueChange = { address = it.trim() },
+                label = { Text(stringResource(R.string.hosts_address)) },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            Button(
+                onClick = {
+                    cockpit.addHost(address)
+                    address = ""
+                },
+                enabled = address.isNotEmpty(),
+            ) { Text(stringResource(R.string.hosts_add)) }
         }
-        state.hostId?.let { Text(stringResource(R.string.hosts_host, it)) }
-        state.path?.let { path ->
-            val text =
+        for (host in state.hosts) HostCard(host) { cockpit.removeHost(host.address) }
+        for (unreached in state.unreached) UnreachedCard(unreached) { cockpit.removeHost(unreached.address) }
+    }
+}
+
+@Composable
+private fun HostCard(
+    host: Host,
+    remove: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(if (host.linked) R.string.hosts_linked else R.string.hosts_offline, host.label),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = remove) { Text(stringResource(R.string.hosts_remove)) }
+        }
+        Text(host.address, fontFamily = FontFamily.Monospace)
+        host.path?.let { path ->
+            Text(
                 when (path) {
                     Path.Direct -> stringResource(R.string.hosts_path_direct)
                     is Path.Relayed -> stringResource(R.string.hosts_path_relay, path.region)
-                }
-            Text(text)
+                },
+            )
         }
-        state.rttMs?.let { Text(stringResource(R.string.hosts_rtt, it)) }
+        host.rttMs?.let { Text(stringResource(R.string.hosts_rtt, it)) }
+        if (host.agents.isNotEmpty()) Text(stringResource(R.string.hosts_agents, host.agents.joinToString()))
         Text(
-            when (val push = state.push) {
+            when (val push = host.push) {
                 Push.None -> stringResource(R.string.hosts_push_none)
                 Push.Registered -> stringResource(R.string.hosts_push_registered)
                 is Push.Refused -> stringResource(R.string.hosts_push_refused, push.reason)
             },
         )
-        if (state.others.isNotEmpty()) {
-            Text(stringResource(R.string.hosts_others), style = MaterialTheme.typography.titleSmall)
-            for (other in state.others) {
-                Text(
-                    "${other.label} · ${other.role} · ${other.addrs.joinToString()}",
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
+    }
+}
+
+@Composable
+private fun UnreachedCard(
+    unreached: Unreached,
+    remove: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(R.string.hosts_connecting, unreached.address),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = remove) { Text(stringResource(R.string.hosts_remove)) }
         }
-        state.mismatch?.let {
-            Text(stringResource(R.string.hosts_upgrade, it), color = MaterialTheme.colorScheme.error)
+        if (unreached.versionMismatch) {
+            Text(stringResource(R.string.hosts_upgrade), color = MaterialTheme.colorScheme.error)
         }
-        state.lastError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        unreached.problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
 }

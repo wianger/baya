@@ -1597,9 +1597,16 @@ dependencies = [
 name = "mobile-ffi"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "core-ports",
+ "core-reducer",
  "core-schema",
+ "getrandom 0.4.3",
  "net-tailscale",
+ "push-seal",
+ "serde",
+ "store-sqlite",
+ "tempfile",
  "thiserror",
  "tokio",
  "uniffi",
@@ -2580,6 +2587,7 @@ dependencies = [
  "core-schema",
  "futures",
  "ipc-local",
+ "mobile-ffi",
  "net-tailscale",
  "push-seal",
  "rustix",

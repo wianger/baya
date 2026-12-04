@@ -785,3 +785,23 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - Bulk 以每页 2 条翻完整个日志且有序、末尾等于会话 `max_seq`，不存在的会话回 `Failed`；两块的 blob 上传、哈希一致、分两块读回、错误大小被拒；不存在的上传块使整条链路以 Protocol 关闭；
   - Ch2 在私有 hc 上列出、运行（含中文输出）、Attach 后用 core-reducer 应用每一帧（全部 `Applied`）并画出程序写的内容、输入回显；第二台手机共享当前画面，它的 Resize 两边都看到；它 Detach 后的输入被拒且未打进终端；Kill 后观看者收到 `Detached`、列表显示结束原因；尺寸为 0 使链路以 Protocol 关闭。
 - **修复：帧读取与发送赛跑导致流错位**（P6 起潜伏，第一步的 `ask_status` 使其在 CI 上显形）。`FrameSource::recv` 按端口约定不是 cancel-safe，而 daemon 与 worker 的仲裁连接、Ch0 泵、mobile-ffi 的主机链路三处都在 `select!` 里拿它与发送（或计时器）赛跑：发送分支先就绪时，读了一半的帧被丢弃，后续字节被当作帧头，表现为 `frame of 16782356 bytes exceeds MAX_FRAME_LEN`，daemon 放掉该 worker，其 Agent 的协作请求随即得到 “Coordination is unavailable”。第一步之后 daemon 在 TurnStarted / TurnEnded 时向 worker 发 `Status`，恰与事件流同时，CI 上 sessions / hosts e2e 因此失败；本机单核复现约 1/4。修法即端口约定的做法：三处都由独立任务读帧、经容量 1 的通道交给循环（通道的 `recv` 是 cancel-safe 的），循环结束即中止读任务。e2e 的 daemon 报告行同时写入 `cockpitd-reports.log`，测试失败时随其他日志打印。
+
+### 2026-12-04 · P7 第三步：mobile-ffi 的 `CockpitCore` 与 `PushCore`
+
+- **分层**：mobile-ffi 分成两层。`engine` 不知道 UniFFI：一个 actor 持有每个主机的链路、`hosts.db` 与 `mirror.db`，以 `Update` 报告变化；它对 `Dialer` 泛型，e2e 用内存传输驱动同一个引擎。其上 `core` / `views` / `push` 是 UniFFI 面：把 `Update` 转成不可变记录交给 `CoreListener`。P6 的轻链路 `HostLink` 删除，Android 的 `HostsController` 由 `core` 模块的 `Cockpit` 取代（多主机列表、移除、未连上的地址及原因）。
+- **手机三库**（store-sqlite `phone`）：
+  - `hosts.db` 为权威：用户加的地址（seed）、主机 welcome 里的 Tailnet 主机（替换式写入，客户端角色不存）、手机的推送密钥。版本不符拒绝打开。**偏差**：设计未说推送密钥放哪；放在 `hosts.db`，因为它与主机登记一同失效才有意义，且 `PushCore` 无需另开一库。
+  - `mirror.db` 为派生：版本或 `SCHEMA_HASH` 不符即重建；同一事件 `updated_seq` 大者胜，重复写入无害。
+  - `push_dedup.db` 为派生（**偏差**：设计只说去重，未说不符时怎么办；按派生库重建，代价只是一条推送可能再显示一次）。每条记录带过期时间，写入前先删过期的。
+- **引擎**：
+  - 每个目标（seed 地址，或 `hosts.db` 里已知主机的地址）一个拨号循环，失败按 1 s 起、60 s 封顶退避；同一主机已有链路时新链路挂起，等旧的结束再接管，不并存。版本不符单独报告（`VersionMismatch{peer_build}`），界面提示两端同步升级。
+  - 更新每 33 ms 合并一次推出，打开会话的视图与镜像写入（`spawn_blocking`）一起批处理。
+  - 打开会话：先从 `mirror.db` 载入（`Loading`），链路在时 Bulk 分页补齐（`Syncing`，每页 512），再 Ch1 `Watch{after}`（`Live`）；`NeedSnapshot` 重新 Watch；worker 结束为 `Settled`，Ch0 的会话通知显示其复活时重新同步；主机不在为 `Offline`，仍显示镜像。
+  - 终端：列表、运行票据、Attach 后由 core-reducer 的 `Terminal` 折叠帧；`NeedSnapshot` / `Rejected` 与重连后重新 Attach。画面交给第五步的 GPU 渲染器，此步 UniFFI 面不推送画面。
+  - 推送 token 变化时向每个已连主机登记（HPKE 公钥 + kid），结果显示在主机卡片上。
+- **UniFFI 面**：
+  - `CockpitCore::start(data_dir, listener)` 进程内唯一（第二次 `AlreadyRunning`），自带 2 线程 tokio 运行时；调用立即返回，发起请求的调用返回票据，回答经 `on_answer(ticket, Answer)` 到达。ID 以文本过界：设备 ID 原样，会话 / 请求 / blob 为十六进制，格式错误为 `CoreError::Invalid`。
+  - 打开的会话以差量 `SessionPatch` 告知：只带新增或变化的条目（以稳定 key 标识：消息 `m:<id>`，其他事件为其编码后的事件 key），顺序变了才带完整顺序；关闭后再打开从头完整告知。
+  - 真实拨号器走 Tailnet：手机的 VPN 承载普通 TCP，地址解析后连 `COCKPIT_PORT`。
+- **`PushCore`**（无需 `CockpitCore` 在跑）：`open_push(kid, ct)` 用 `hosts.db` 的密钥打开，kid 不符或解密失败为 `Sealed`；审批推送首次出现才显示，`ttl_secs = 0` 视为已过期；取消推送原样交出。`resolve_approval` 阻塞至多 20 s：有 `CockpitCore` 在跑就经它的链路（引擎新增 `ask_waiting`，回答直接交给等待者），主机未连则自己按 `hosts.db` 的地址逐个短连一次、只发这一个 Ch0 请求、得到回答即关闭；链路对端不是该主机即跳过。
+- **测试**：store-sqlite 五个单元测试（版本拒绝 / 重建、镜像取大、去重过期等）；mobile-ffi 单元测试覆盖推送开启、重复、他人密钥、畸形输入、密钥持久，以及会话差量只带变化；新 e2e `engine`：主机问候、推送登记、创建并打开会话（历史后实时）、第二轮实时到达、3 MiB 上传哈希一致、Shutdown 后 `Settled`；断开主机后重启引擎从 `hosts.db` 认得主机、从 `mirror.db` 显示会话为 `Offline`；另一用例在私有 hc 上运行、Attach、输入回显并 Kill 终端。

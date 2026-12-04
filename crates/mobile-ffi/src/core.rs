@@ -1,0 +1,671 @@
+//! `CockpitCore` (design §9): the app's one core, process-wide. It owns
+//! the async runtime, `hosts.db` and `mirror.db`, and the engine with every
+//! link to the Tailnet's hosts. Calls return at once; what follows comes
+//! through [`CoreListener`]. A call that starts something returns its
+//! ticket, which its answer carries.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use core_schema::control::{NewSession, Place, Reply, SessionCommand};
+use core_schema::event::{Block, BlockContent, Decision};
+use core_schema::hex::{hex, unhex};
+use core_schema::ids::{
+    BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
+};
+use core_schema::worker::{ConfigValue, WorkerError, WorkerReply};
+use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, TcpLink};
+use store_sqlite::{Mirror, PhoneHosts};
+
+use crate::engine::{Ask, DialFailure, Dialer, Engine, RunTerm, Update};
+use crate::views::{
+    self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
+};
+
+/// The core alive in this process, if any: what pushes reuse.
+static CORE: Mutex<Weak<CockpitCore>> = Mutex::new(Weak::new());
+
+/// The core while it runs, for [`crate::push`].
+pub(crate) fn running() -> Option<Arc<CockpitCore>> {
+    CORE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade()
+}
+
+#[uniffi::export(callback_interface)]
+pub trait CoreListener: Send + Sync {
+    /// Every host, and every address not reached yet.
+    fn on_hosts(&self, hosts: Vec<HostView>, unreached: Vec<UnreachedView>);
+    /// A host's sessions changed: `removed` are session IDs.
+    fn on_sessions(&self, host: String, upserted: Vec<SessionRow>, removed: Vec<String>);
+    /// Every approval waiting, on every host.
+    fn on_approvals(&self, approvals: Vec<ApprovalView>);
+    fn on_answer(&self, ticket: u64, answer: Answer);
+    fn on_session(&self, patch: SessionPatch);
+    /// A host's terminals, or why they cannot be listed now.
+    fn on_terms(&self, host: String, terms: Vec<TermView>, unavailable: Option<String>);
+    fn on_term_started(&self, ticket: u64, term: Option<u32>, error: Option<String>);
+    fn on_term_detached(&self, host: String, term: u32, why: String);
+    /// An upload stored as `blob`, or why not.
+    fn on_uploaded(&self, ticket: u64, blob: Option<String>, error: Option<String>);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SearchHitView {
+    pub session: String,
+    pub message: String,
+    pub snippet: String,
+}
+
+/// A host's answer to a call.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Answer {
+    /// Done as asked.
+    Done,
+    Created {
+        session: String,
+    },
+    /// A prompt or steer began turn `turn`, or waits for it.
+    Turn {
+        turn: u32,
+        queued: bool,
+    },
+    Hits {
+        hits: Vec<SearchHitView>,
+    },
+    /// An approval that moved on: decided elsewhere or superseded.
+    Stale,
+    Refused {
+        reason: String,
+    },
+}
+
+pub(crate) fn answer(reply: Reply) -> Answer {
+    match reply {
+        Reply::Resolved | Reply::Done | Reply::Registered => Answer::Done,
+        Reply::Created { session } => Answer::Created {
+            session: hex(&session.0),
+        },
+        Reply::Hits(hits) => Answer::Hits {
+            hits: hits
+                .into_iter()
+                .map(|h| SearchHitView {
+                    session: hex(&h.session.0),
+                    message: h.message.0,
+                    snippet: h.snippet,
+                })
+                .collect(),
+        },
+        Reply::Stale => Answer::Stale,
+        Reply::Worker(Ok(reply)) => match reply {
+            WorkerReply::PromptAccepted { turn } | WorkerReply::SteerAccepted { turn } => {
+                Answer::Turn {
+                    turn: turn.0,
+                    queued: false,
+                }
+            }
+            WorkerReply::PromptQueued { turn_target }
+            | WorkerReply::SteerQueued { turn_target } => Answer::Turn {
+                turn: turn_target.0,
+                queued: true,
+            },
+            _ => Answer::Done,
+        },
+        Reply::Worker(Err(e)) => match e {
+            WorkerError::Stale | WorkerError::AlreadyResolved => Answer::Stale,
+            WorkerError::NotFound => Answer::Refused {
+                reason: "not found".to_owned(),
+            },
+            WorkerError::NotRunning => Answer::Refused {
+                reason: "that turn is not running".to_owned(),
+            },
+            WorkerError::Agent(reason) | WorkerError::Refused(reason) => Answer::Refused { reason },
+        },
+        Reply::Refused(reason) => Answer::Refused { reason },
+        other => Answer::Refused {
+            reason: format!("unexpected answer {other:?}"),
+        },
+    }
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum CoreError {
+    #[error("a core runs already")]
+    AlreadyRunning,
+    #[error("the core cannot start: {reason}")]
+    Start { reason: String },
+    #[error("{what} is not valid: {value}")]
+    Invalid { what: String, value: String },
+}
+
+fn invalid(what: &str, value: &str) -> CoreError {
+    CoreError::Invalid {
+        what: what.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn device(id: &str) -> Result<DeviceId, CoreError> {
+    DeviceId::new(id).map_err(|_| invalid("host", id))
+}
+
+fn session(id: &str) -> Result<SessionId, CoreError> {
+    unhex(id)
+        .map(SessionId)
+        .ok_or_else(|| invalid("session", id))
+}
+
+fn text(prompt: String) -> Vec<Block> {
+    vec![Block {
+        id: BlockId(0),
+        content: BlockContent::Text(prompt),
+    }]
+}
+
+/// Dials hosts over the Tailnet: the phone's VPN carries plain TCP.
+pub(crate) struct Tailnet;
+
+impl Dialer for Tailnet {
+    type Link = TcpLink;
+
+    async fn dial(&self, address: &str) -> Result<TcpLink, DialFailure> {
+        let addr = tokio::net::lookup_host((address, COCKPIT_PORT))
+            .await
+            .map_err(|e| DialFailure::Failed(format!("{address}: {e}")))?
+            .next()
+            .ok_or_else(|| DialFailure::Failed(format!("{address} has no address")))?;
+        let options = DialOptions {
+            bind: None,
+            link: LinkConfig::default(),
+        };
+        net_tailscale::dial(addr, &options)
+            .await
+            .map_err(|e| match e {
+                DialError::VersionMismatch { peer } => {
+                    DialFailure::VersionMismatch { peer_build: peer }
+                }
+                other => DialFailure::Failed(other.to_string()),
+            })
+    }
+}
+
+/// Turns the engine's updates into the listener's calls.
+struct Teller {
+    listener: Box<dyn CoreListener>,
+    told: Mutex<BTreeMap<(DeviceId, SessionId), Told>>,
+}
+
+impl Teller {
+    fn tell(&self, update: Update) {
+        let l = &self.listener;
+        match update {
+            Update::Hosts { hosts, unreached } => l.on_hosts(
+                hosts.iter().map(views::host).collect(),
+                unreached.iter().map(views::unreached).collect(),
+            ),
+            Update::Sessions {
+                host,
+                upserted,
+                removed,
+            } => {
+                let id = host.to_string();
+                l.on_sessions(
+                    id.clone(),
+                    upserted
+                        .iter()
+                        .map(|s| views::session_row(&id, s))
+                        .collect(),
+                    removed.iter().map(|s| hex(&s.0)).collect(),
+                );
+            }
+            Update::Approvals(all) => l.on_approvals(all.iter().map(views::approval).collect()),
+            Update::Answer { ticket, reply } => l.on_answer(ticket, answer(reply)),
+            Update::Session(open) => {
+                let patch = {
+                    let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+                    views::patch(told.entry((open.host, open.session)).or_default(), &open)
+                };
+                l.on_session(patch);
+            }
+            Update::Terms { host, terms } => match terms {
+                Ok(terms) => l.on_terms(
+                    host.to_string(),
+                    terms.iter().map(views::term).collect(),
+                    None,
+                ),
+                Err(why) => l.on_terms(host.to_string(), Vec::new(), Some(why)),
+            },
+            Update::Ran { ticket, result } => match result {
+                Ok(term) => l.on_term_started(ticket, Some(term.0), None),
+                Err(why) => l.on_term_started(ticket, None, Some(why)),
+            },
+            // The terminal renderer takes screens (P7 step 5).
+            Update::Screen { .. } => {}
+            Update::Detached { host, term, why } => {
+                l.on_term_detached(host.to_string(), term.0, why);
+            }
+            Update::Uploaded { ticket, result } => match result {
+                Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
+                Err(why) => l.on_uploaded(ticket, None, Some(why)),
+            },
+        }
+    }
+
+    /// Forgets what was told of a closed session: opening it again tells
+    /// it whole.
+    fn forget(&self, host: DeviceId, session: SessionId) {
+        self.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(host, session));
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct CockpitCore {
+    engine: Engine,
+    teller: Arc<Teller>,
+    tickets: AtomicU64,
+    // Last: the engine's tasks stop before the runtime goes.
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl std::fmt::Debug for CockpitCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CockpitCore").finish_non_exhaustive()
+    }
+}
+
+impl CockpitCore {
+    fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn ask(&self, host: &str, ask: Ask) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let ticket = self.ticket();
+        self.engine.ask(host, ticket, ask);
+        Ok(ticket)
+    }
+
+    fn command(&self, host: &str, id: &str, command: SessionCommand) -> Result<u64, CoreError> {
+        let session = session(id)?;
+        self.ask(host, Ask::Command { session, command })
+    }
+
+    /// Asks `host`, waiting for the answer itself (for [`crate::push`]).
+    pub(crate) fn ask_waiting(
+        &self,
+        host: DeviceId,
+        ask: Ask,
+    ) -> tokio::sync::oneshot::Receiver<Reply> {
+        self.engine.ask_waiting(host, ask)
+    }
+}
+
+#[uniffi::export]
+impl CockpitCore {
+    /// Starts the process's core on the stores in `data_dir`.
+    ///
+    /// # Errors
+    /// A core runs already, or the stores or the runtime cannot be opened.
+    #[uniffi::constructor]
+    pub fn start(
+        data_dir: String,
+        listener: Box<dyn CoreListener>,
+    ) -> Result<Arc<Self>, CoreError> {
+        let mut slot = CORE.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.upgrade().is_some() {
+            return Err(CoreError::AlreadyRunning);
+        }
+        let start = |reason: String| CoreError::Start { reason };
+        let dir = PathBuf::from(data_dir);
+        let hosts = PhoneHosts::open(&dir.join("hosts.db")).map_err(|e| start(e.to_string()))?;
+        let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH)
+            .map_err(|e| start(e.to_string()))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("cockpit-core")
+            .enable_all()
+            .build()
+            .map_err(|e| start(e.to_string()))?;
+        let teller = Arc::new(Teller {
+            listener,
+            told: Mutex::new(BTreeMap::new()),
+        });
+        let engine = {
+            let _entered = runtime.enter();
+            let teller = teller.clone();
+            Engine::start(Tailnet, hosts, mirror, move |u| teller.tell(u)).map_err(start)?
+        };
+        let core = Arc::new(Self {
+            engine,
+            teller,
+            tickets: AtomicU64::new(0),
+            _runtime: runtime,
+        });
+        *slot = Arc::downgrade(&core);
+        Ok(core)
+    }
+
+    /// Links to `address`, an IP address or a MagicDNS name, from now on.
+    pub fn add_host(&self, address: String) {
+        self.engine.add_host(address);
+    }
+
+    pub fn remove_host(&self, address: String) {
+        self.engine.remove_host(address);
+    }
+
+    /// The FCM token hosts push approvals to; `None` stops pushes.
+    pub fn set_push_token(&self, token: Option<String>) {
+        self.engine.set_push_token(token);
+    }
+
+    /// Starts a session on `host`: in `directory` as it is, or in a
+    /// worktree of `repo` (an alias or a path) from `base`.
+    ///
+    /// # Errors
+    /// Neither or both of `directory` and `repo`, or an unknown host.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a UniFFI call takes no records it needn't"
+    )]
+    pub fn create_session(
+        &self,
+        host: &str,
+        agent: String,
+        directory: Option<String>,
+        repo: Option<String>,
+        base: Option<String>,
+        mode: Option<String>,
+        prompt: String,
+    ) -> Result<u64, CoreError> {
+        let place = match (directory, repo) {
+            (Some(path), None) => Place::Directory { path },
+            (None, Some(repo)) => Place::Worktree { repo, base },
+            _ => return Err(invalid("place", "give a directory or a repository")),
+        };
+        let prompt = if prompt.trim().is_empty() {
+            Vec::new()
+        } else {
+            text(prompt)
+        };
+        self.ask(
+            host,
+            Ask::Create(NewSession {
+                agent,
+                place,
+                mode,
+                prompt,
+            }),
+        )
+    }
+
+    /// Prompts a live session: a turn, or queued behind the running one.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    ///
+    /// # Panics
+    /// The OS has no randomness.
+    pub fn prompt(&self, host: &str, session: &str, text: String) -> Result<u64, CoreError> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).expect("the OS provides randomness");
+        self.command(
+            host,
+            session,
+            SessionCommand::Prompt {
+                id: PromptId(id),
+                content: self::text(text),
+            },
+        )
+    }
+
+    /// Adds to the running turn `turn`.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn steer(
+        &self,
+        host: &str,
+        session: &str,
+        turn: u32,
+        text: String,
+    ) -> Result<u64, CoreError> {
+        self.command(
+            host,
+            session,
+            SessionCommand::Steer {
+                turn: TurnId(turn),
+                content: self::text(text),
+            },
+        )
+    }
+
+    /// Cancels the running turn `turn`.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn cancel(&self, host: &str, session: &str, turn: u32) -> Result<u64, CoreError> {
+        self.command(host, session, SessionCommand::Cancel { turn: TurnId(turn) })
+    }
+
+    /// Cancels whatever runs and drops the queue.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn abort(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        self.command(host, session, SessionCommand::Abort)
+    }
+
+    /// Sets a choice of the agent's configuration.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn set_choice(
+        &self,
+        host: &str,
+        session: &str,
+        option: String,
+        value: String,
+    ) -> Result<u64, CoreError> {
+        self.command(
+            host,
+            session,
+            SessionCommand::SetConfig {
+                id: option,
+                value: ConfigValue::Choice(value),
+            },
+        )
+    }
+
+    /// Sets a switch of the agent's configuration.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn set_switch(
+        &self,
+        host: &str,
+        session: &str,
+        option: String,
+        value: bool,
+    ) -> Result<u64, CoreError> {
+        self.command(
+            host,
+            session,
+            SessionCommand::SetConfig {
+                id: option,
+                value: ConfigValue::Boolean(value),
+            },
+        )
+    }
+
+    /// Ends the session's agent; the session stays, to resume or delete.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn shut_down(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        self.command(host, session, SessionCommand::Shutdown)
+    }
+
+    /// # Errors
+    /// An unknown host or session.
+    pub fn resume(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(host, Ask::Resume { session })
+    }
+
+    /// Deletes a session that is not running, for good.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn delete(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(host, Ask::Delete { session })
+    }
+
+    /// Searches `host`'s sessions' text.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn search(&self, host: &str, query: String, limit: u32) -> Result<u64, CoreError> {
+        self.ask(host, Ask::Search { query, limit })
+    }
+
+    /// Decides an approval: `option` is one of its options' IDs, `None`
+    /// cancels it.
+    ///
+    /// # Errors
+    /// An unknown host, session or request.
+    pub fn resolve(
+        &self,
+        host: &str,
+        session: &str,
+        request_id: &str,
+        fence_epoch: u32,
+        option: Option<String>,
+    ) -> Result<u64, CoreError> {
+        let ask = Ask::Resolve {
+            session: self::session(session)?,
+            request_id: unhex(request_id)
+                .map(RequestId)
+                .ok_or_else(|| invalid("request", request_id))?,
+            fence_epoch: FenceEpoch(fence_epoch),
+            decision: option.map_or(Decision::Cancelled, Decision::Selected),
+        };
+        self.ask(host, ask)
+    }
+
+    /// Shows a session: [`CoreListener::on_session`] until closed.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn open_session(&self, host: &str, session: &str) -> Result<(), CoreError> {
+        self.engine.open(device(host)?, self::session(session)?);
+        Ok(())
+    }
+
+    /// # Errors
+    /// An unknown host or session.
+    pub fn close_session(&self, host: &str, session: &str) -> Result<(), CoreError> {
+        let (host, session) = (device(host)?, self::session(session)?);
+        self.engine.close(host, session);
+        self.teller.forget(host, session);
+        Ok(())
+    }
+
+    /// Stores an attachment on `host`.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn upload(&self, host: &str, mime: String, bytes: Vec<u8>) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let ticket = self.ticket();
+        self.engine.upload(host, ticket, mime, bytes);
+        Ok(ticket)
+    }
+
+    /// Follows `host`'s terminal list.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn list_terminals(&self, host: &str) -> Result<(), CoreError> {
+        self.engine.list_terms(device(host)?);
+        Ok(())
+    }
+
+    /// Starts a terminal on `host`.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn run_terminal(
+        &self,
+        host: &str,
+        cwd: String,
+        argv: Vec<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let ticket = self.ticket();
+        self.engine.run_term(
+            host,
+            ticket,
+            RunTerm {
+                cwd,
+                argv,
+                cols,
+                rows,
+            },
+        );
+        Ok(ticket)
+    }
+
+    /// # Errors
+    /// An unknown host.
+    pub fn attach_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
+        self.engine.attach(device(host)?, TermId(term));
+        Ok(())
+    }
+
+    /// # Errors
+    /// An unknown host.
+    pub fn detach_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
+        self.engine.detach(device(host)?, TermId(term));
+        Ok(())
+    }
+
+    /// Types into an attached terminal.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn type_into(&self, host: &str, term: u32, bytes: Vec<u8>) -> Result<(), CoreError> {
+        self.engine.input(device(host)?, TermId(term), bytes);
+        Ok(())
+    }
+
+    /// Takes an attached terminal over at this size.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn resize_terminal(
+        &self,
+        host: &str,
+        term: u32,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), CoreError> {
+        self.engine.resize(device(host)?, TermId(term), cols, rows);
+        Ok(())
+    }
+
+    /// # Errors
+    /// An unknown host.
+    pub fn kill_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
+        self.engine.kill(device(host)?, TermId(term));
+        Ok(())
+    }
+}
