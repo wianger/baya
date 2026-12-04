@@ -278,6 +278,10 @@ enum Target {
 
 /// Blink phase length.
 const BLINK: Duration = Duration::from_millis(600);
+/// Between the frames drawn after a window appears or changes size.
+const SETTLE: Duration = Duration::from_millis(16);
+/// How many: the swap that resizes, and one more to be sure it is shown.
+const SETTLE_FRAMES: u8 = 2;
 
 struct Worker {
     fonts: Fonts,
@@ -295,6 +299,10 @@ struct Worker {
     size: (u32, u32),
     blink_since: Instant,
     dirty: bool,
+    /// Frames still to draw after a new or resized window, a frame apart:
+    /// an EGL surface takes its new size only at the next swap, so the
+    /// first frame can reach the screen at the old size, or not at all.
+    settle: u8,
     /// The whole picture must be drawn again (another size, place, target).
     all: bool,
     follow: bool,
@@ -345,6 +353,7 @@ impl Worker {
             size: (0, 0),
             blink_since: Instant::now(),
             dirty: false,
+            settle: 0,
             all: true,
             follow: false,
             failures: Vec::new(),
@@ -356,7 +365,12 @@ impl Worker {
 
     fn run(mut self, rx: &mpsc::Receiver<Cmd>) {
         loop {
-            let first = match self.blink_due() {
+            let due = if self.settle > 0 {
+                Some(Instant::now() + SETTLE)
+            } else {
+                self.blink_due()
+            };
+            let first = match due {
                 Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                     Ok(cmd) => Some(cmd),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -372,6 +386,11 @@ impl Worker {
                     if !self.handle(cmd) {
                         return;
                     }
+                }
+                None if self.settle > 0 => {
+                    self.settle -= 1;
+                    self.all = true;
+                    self.dirty = true;
                 }
                 None => self.blink(),
             }
@@ -417,6 +436,7 @@ impl Worker {
         match cmd {
             Cmd::Attach { window, size } => {
                 self.size = size;
+                self.settle = SETTLE_FRAMES;
                 self.window = Some(window);
                 if !self.reattach() {
                     self.target = Target::None;
@@ -433,6 +453,7 @@ impl Worker {
             }
             Cmd::Resize { size } => {
                 self.size = size;
+                self.settle = SETTLE_FRAMES;
                 match &mut self.target {
                     Target::Gpu(gpu) => {
                         if let Some((surface, config)) = &mut gpu.surface {

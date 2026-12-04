@@ -14,6 +14,7 @@ import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -175,7 +176,16 @@ internal class TerminalHostView(
 
     override fun onInterceptTouchEvent(ev: MotionEvent) = true
 
+    /**
+     * Whether the person wants the keyboard: set by a tap, kept from when
+     * the window last lost focus. Android shows the keyboard by itself for a
+     * focused text editor whenever the window regains focus; this keeps it
+     * hidden when the person had put it away.
+     */
+    private var keyboardWanted = false
+
     fun showKeyboard() {
+        keyboardWanted = true
         requestFocus()
         context.getSystemService(InputMethodManager::class.java).showSoftInput(this, 0)
     }
@@ -190,6 +200,7 @@ internal class TerminalHostView(
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (!hasWindowFocus) keyboardWanted = rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
         super.onWindowFocusChanged(hasWindowFocus)
         terminal.focus(hasWindowFocus && isFocused)
     }
@@ -216,7 +227,7 @@ internal class TerminalHostView(
         used()
     }
 
-    override fun onCheckIsTextEditor() = true
+    override fun onCheckIsTextEditor() = keyboardWanted
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
