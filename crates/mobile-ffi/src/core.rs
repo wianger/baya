@@ -39,7 +39,8 @@ pub(crate) fn running() -> Option<Arc<CockpitCore>> {
 #[uniffi::export(callback_interface)]
 pub trait CoreListener: Send + Sync {
     /// Every host, and every address not reached yet.
-    fn on_hosts(&self, hosts: Vec<HostView>, unreached: Vec<UnreachedView>);
+    /// `me` is this device, once a host has said who it is.
+    fn on_hosts(&self, hosts: Vec<HostView>, unreached: Vec<UnreachedView>, me: Option<String>);
     /// A host's sessions changed: `removed` are session IDs.
     fn on_sessions(&self, host: String, upserted: Vec<SessionRow>, removed: Vec<String>);
     /// Every approval waiting, on every host.
@@ -254,9 +255,14 @@ impl Teller {
     fn tell(&self, update: Update) {
         let l = &self.listener;
         match update {
-            Update::Hosts { hosts, unreached } => l.on_hosts(
+            Update::Hosts {
+                hosts,
+                unreached,
+                me,
+            } => l.on_hosts(
                 hosts.iter().map(views::host).collect(),
                 unreached.iter().map(views::unreached).collect(),
+                me.map(|d| d.to_string()),
             ),
             Update::Sessions {
                 host,

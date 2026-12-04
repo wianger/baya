@@ -278,6 +278,7 @@ class Cockpit private constructor(
         var holders = 0
         var order: List<String> = emptyList()
         val entries = HashMap<String, Entry>()
+        var config: List<ConfigOption> = emptyList()
     }
 
     private fun apply(patch: SessionPatch) {
@@ -289,6 +290,9 @@ class Cockpit private constructor(
                 held.entries.keys.retainAll(order.toSet())
             }
             for (changed in patch.changed) held.entries[changed.key] = changed.entry.toEntry(host)
+            patch.config?.let { config -> held.config = config.map { it.toConfig() } }
+            val (timeline, terminals) =
+                foldTerminals(held.order.mapNotNull { key -> held.entries[key]?.let { TimelineRow(key, it) } })
             held.state.value =
                 SessionState(
                     host = host,
@@ -297,8 +301,10 @@ class Cockpit private constructor(
                     title = patch.title,
                     activity = patch.activity,
                     runningTurn = patch.runningTurn?.toInt(),
-                    lastStop = patch.lastStop,
-                    timeline = held.order.mapNotNull { key -> held.entries[key]?.let { TimelineRow(key, it) } },
+                    lastStop = patch.lastStop?.toStop(),
+                    timeline = timeline,
+                    terminals = terminals,
+                    config = held.config,
                     approvals = patch.approvals.map { it.toApproval() },
                     queued = patch.queued.map { it.toQueued(host) },
                 )
@@ -309,8 +315,9 @@ class Cockpit private constructor(
         override fun onHosts(
             hosts: List<HostView>,
             unreached: List<UnreachedView>,
+            me: String?,
         ) = hostsState.update { state ->
-            state.copy(hosts = hosts.map { it.toHost() }, unreached = unreached.map { it.toUnreached() })
+            state.copy(hosts = hosts.map { it.toHost() }, unreached = unreached.map { it.toUnreached() }, me = me)
         }
 
         override fun onSessions(

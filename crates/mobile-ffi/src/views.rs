@@ -9,11 +9,12 @@ use core_reducer::{SessionView, TimelineItem, TurnStatus};
 use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{HostSession, PathKind, PendingApproval};
 use core_schema::event::{
-    Activity, ApprovalKind, Block, BlockContent, CompactionStatus, Event, FileOp, PlanBody,
-    PlanStatus, ResourceBody, Role, Severity, StateField, StateKey, StopReason, ToolContent,
-    ToolKind, ToolStatus,
+    Activity, ApprovalKind, ApprovalOption, Block, BlockContent, CompactionStatus, ConfigCategory,
+    ConfigKind, Event, FileOp, PlanBody, PlanStatus, ResourceBody, Role, Severity, StateField,
+    StateKey, StopReason, ToolContent, ToolKind, ToolStatus,
 };
 use core_schema::hex::hex;
+use core_schema::ids::RequestId;
 use core_schema::term::TermEntry;
 
 use crate::engine::{self, DialFailure, OpenSession, Phase};
@@ -240,6 +241,23 @@ pub(crate) fn term(t: &TermEntry) -> TermView {
 
 // ---------------------------------------------------------------- sessions
 
+/// Why a turn ended.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum StopView {
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+    /// The turn failed; the agent's message, if any.
+    Error {
+        why: Option<String>,
+    },
+    Other {
+        reason: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PhaseView {
     Loading,
@@ -336,7 +354,9 @@ pub enum EntryView {
         items: Vec<PlanItemView>,
         markdown: Option<String>,
     },
+    /// A terminal the agent ran; tool calls refer to it by `id`.
     Terminal {
+        id: String,
         command: Option<String>,
         cwd: Option<String>,
         output: String,
@@ -352,8 +372,13 @@ pub enum EntryView {
         title: String,
         summary: Option<String>,
     },
+    /// How a question was settled.
     Decided {
-        decision: String,
+        /// The option chosen, by the agent's label; `None` when no one
+        /// chose: the agent withdrew the question or its turn ended.
+        choice: Option<String>,
+        /// The chosen option's kind, as for [`ApprovalOptionView`].
+        kind: Option<String>,
         by_device: Option<String>,
     },
     Subagent {
@@ -387,6 +412,47 @@ pub struct QueuedPromptView {
     pub blocks: Vec<BlockView>,
 }
 
+/// What a setting is about, as the agent files it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ConfigCategoryView {
+    Mode,
+    Model,
+    ModelConfig,
+    Speed,
+    ThoughtLevel,
+    Other { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ConfigChoiceView {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// The agent's name for the group the choice is in, if it groups.
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ConfigKindView {
+    Select {
+        current: String,
+        choices: Vec<ConfigChoiceView>,
+    },
+    Switch {
+        on: bool,
+    },
+}
+
+/// One of the agent's settings: its mode, its model and the like.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ConfigView {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<ConfigCategoryView>,
+    pub kind: ConfigKindView,
+}
+
 /// An open session's change since the last one told.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SessionPatch {
@@ -398,11 +464,13 @@ pub struct SessionPatch {
     pub activity: Option<String>,
     pub running_turn: Option<u32>,
     /// Why the last turn ended, if it did and the agent said.
-    pub last_stop: Option<String>,
+    pub last_stop: Option<StopView>,
     /// Every key in order, when the order changed; otherwise `None`.
     pub order: Option<Vec<String>>,
     /// Entries new or changed.
     pub changed: Vec<TimelineEntry>,
+    /// Every setting, when they changed; otherwise `None`.
+    pub config: Option<Vec<ConfigView>>,
     pub approvals: Vec<ApprovalView>,
     pub queued: Vec<QueuedPromptView>,
 }
@@ -448,17 +516,17 @@ fn blocks(blocks: &[Block]) -> Vec<BlockView> {
     blocks.iter().map(|b| block(&b.content)).collect()
 }
 
-fn stop(stop: &StopReason) -> String {
+fn stop(stop: &StopReason) -> StopView {
     match stop {
-        StopReason::EndTurn => "end_turn".to_owned(),
-        StopReason::MaxTokens => "max_tokens".to_owned(),
-        StopReason::MaxTurnRequests => "max_turn_requests".to_owned(),
-        StopReason::Refusal => "refusal".to_owned(),
-        StopReason::Cancelled => "cancelled".to_owned(),
-        StopReason::Error(why) => why
-            .as_ref()
-            .map_or_else(|| "error".to_owned(), |w| format!("error: {w}")),
-        StopReason::Other(other) => other.clone(),
+        StopReason::EndTurn => StopView::EndTurn,
+        StopReason::MaxTokens => StopView::MaxTokens,
+        StopReason::MaxTurnRequests => StopView::MaxTurnRequests,
+        StopReason::Refusal => StopView::Refusal,
+        StopReason::Cancelled => StopView::Cancelled,
+        StopReason::Error(why) => StopView::Error { why: why.clone() },
+        StopReason::Other(reason) => StopView::Other {
+            reason: reason.clone(),
+        },
     }
 }
 
@@ -507,7 +575,22 @@ fn file(op: &FileOp, path: &str) -> String {
 }
 
 /// The key and view of a timeline item.
-fn entry(item: &TimelineItem) -> TimelineEntry {
+/// The options each question of the session offered, by request.
+type Asked<'a> = BTreeMap<RequestId, &'a [ApprovalOption]>;
+
+fn asked(view: &SessionView) -> Asked<'_> {
+    view.timeline
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Event(Event::ApprovalRequested(r)) => {
+                Some((r.request_id, r.context.options.as_slice()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn entry(item: &TimelineItem, asked: &Asked<'_>) -> TimelineEntry {
     match item {
         TimelineItem::Message(m) => TimelineEntry {
             key: format!("m:{}", m.id.0),
@@ -527,7 +610,7 @@ fn entry(item: &TimelineItem) -> TimelineEntry {
         },
         TimelineItem::Event(event) => TimelineEntry {
             key: format!("e:{}", hex(&core_schema::codec::encode(&event.key()))),
-            entry: event_entry(event),
+            entry: event_entry(event, asked),
         },
     }
 }
@@ -564,7 +647,7 @@ fn tool_call(t: &core_schema::event::ToolCallUpsert) -> EntryView {
     }
 }
 
-fn event_entry(event: &Event) -> EntryView {
+fn event_entry(event: &Event, asked: &Asked<'_>) -> EntryView {
     match event {
         Event::ToolCallUpsert(t) => tool_call(t),
         Event::PlanUpsert(p) => match &p.body {
@@ -589,6 +672,7 @@ fn event_entry(event: &Event) -> EntryView {
             },
         },
         Event::TerminalUpsert(t) => EntryView::Terminal {
+            id: t.id.0.clone(),
             command: t.command.clone(),
             cwd: t.cwd.clone(),
             output: t.output.clone(),
@@ -611,13 +695,25 @@ fn event_entry(event: &Event) -> EntryView {
             title: a.context.title.clone(),
             summary: a.context.summary.clone(),
         },
-        Event::ApprovalResolved(r) => EntryView::Decided {
-            decision: match &r.decision {
-                core_schema::event::Decision::Selected(option) => option.clone(),
-                core_schema::event::Decision::Cancelled => "cancelled".to_owned(),
-            },
-            by_device: r.by_device.map(|d| d.to_string()),
-        },
+        Event::ApprovalResolved(r) => {
+            let chosen = match &r.decision {
+                core_schema::event::Decision::Selected(id) => Some(
+                    asked
+                        .get(&r.request_id)
+                        .and_then(|options| options.iter().find(|o| &o.id == id))
+                        .map_or_else(
+                            || (id.clone(), None),
+                            |o| (o.label.clone(), Some(option_kind(&o.kind))),
+                        ),
+                ),
+                core_schema::event::Decision::Cancelled => None,
+            };
+            EntryView::Decided {
+                kind: chosen.as_ref().and_then(|(_, kind)| kind.clone()),
+                choice: chosen.map(|(label, _)| label),
+                by_device: r.by_device.map(|d| d.to_string()),
+            }
+        }
         Event::SubagentUpdate(s) => EntryView::Subagent {
             title: s.title.clone(),
             description: s.description.clone(),
@@ -664,12 +760,54 @@ fn activity(activity: &Activity) -> String {
 pub(crate) struct Told {
     order: Vec<String>,
     entries: BTreeMap<String, TimelineEntry>,
+    /// `None` until first told.
+    config: Option<Vec<ConfigView>>,
+}
+
+fn config(view: &SessionView) -> Vec<ConfigView> {
+    let Some(StateField::ConfigOptions(options)) = view.state.get(&StateKey::ConfigOptions) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .map(|o| ConfigView {
+            id: o.id.clone(),
+            name: o.name.clone(),
+            description: o.description.clone(),
+            category: o.category.as_ref().map(|c| match c {
+                ConfigCategory::Mode => ConfigCategoryView::Mode,
+                ConfigCategory::Model => ConfigCategoryView::Model,
+                ConfigCategory::ModelConfig => ConfigCategoryView::ModelConfig,
+                ConfigCategory::Speed => ConfigCategoryView::Speed,
+                ConfigCategory::ThoughtLevel => ConfigCategoryView::ThoughtLevel,
+                ConfigCategory::Other(name) => ConfigCategoryView::Other { name: name.clone() },
+            }),
+            kind: match &o.kind {
+                ConfigKind::Select { current, groups } => ConfigKindView::Select {
+                    current: current.clone(),
+                    choices: groups
+                        .iter()
+                        .flat_map(|g| {
+                            g.choices.iter().map(|c| ConfigChoiceView {
+                                value: c.value.clone(),
+                                name: c.name.clone(),
+                                description: c.description.clone(),
+                                group: g.name.clone(),
+                            })
+                        })
+                        .collect(),
+                },
+                ConfigKind::Boolean(on) => ConfigKindView::Switch { on: *on },
+            },
+        })
+        .collect()
 }
 
 /// The patch that brings the app from `told` to `open`, remembering it.
 pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
     let view: &SessionView = &open.view;
-    let entries: Vec<TimelineEntry> = view.timeline.iter().map(entry).collect();
+    let asked = asked(view);
+    let entries: Vec<TimelineEntry> = view.timeline.iter().map(|i| entry(i, &asked)).collect();
     let order: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
     let mut changed = Vec::new();
     let mut now = BTreeMap::new();
@@ -678,6 +816,11 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
             changed.push(e.clone());
         }
         now.insert(e.key.clone(), e);
+    }
+    let settings = config(view);
+    let reconfigured = told.config.as_ref() != Some(&settings);
+    if reconfigured {
+        told.config = Some(settings.clone());
     }
     let reordered = order != told.order;
     told.entries = now;
@@ -717,6 +860,7 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
         last_stop,
         order: reordered.then_some(order),
         changed,
+        config: reconfigured.then_some(settings),
         approvals: view
             .pending_approvals
             .iter()
@@ -804,6 +948,123 @@ mod tests {
                 .map(|e| e.key.as_str())
                 .collect::<Vec<_>>(),
             ["m:a", "m:b"]
+        );
+    }
+
+    fn mode(seq: u64, current: &str) -> Persisted {
+        use core_schema::event::{ConfigChoice, ConfigGroup, ConfigOption};
+        Persisted {
+            created_seq: Seq(seq),
+            updated_seq: Seq(seq),
+            event: Event::StateUpdate(StateField::ConfigOptions(vec![ConfigOption {
+                id: "mode".to_owned(),
+                name: "Mode".to_owned(),
+                description: None,
+                category: Some(ConfigCategory::Mode),
+                kind: ConfigKind::Select {
+                    current: current.to_owned(),
+                    groups: vec![ConfigGroup {
+                        id: None,
+                        name: None,
+                        choices: ["auto", "default"]
+                            .map(|v| ConfigChoice {
+                                value: v.to_owned(),
+                                name: v.to_owned(),
+                                description: None,
+                            })
+                            .to_vec(),
+                    }],
+                },
+            }])),
+        }
+    }
+
+    #[test]
+    fn settings_are_told_once_and_again_when_they_change() {
+        let mut told = Told::default();
+        // A session without settings still says so once.
+        assert_eq!(patch(&mut told, &open(&[])).config, Some(Vec::new()));
+        let first = patch(&mut told, &open(&[mode(1, "auto")]));
+        let Some([setting]) = first.config.as_deref() else {
+            panic!("one setting: {:?}", first.config);
+        };
+        assert_eq!(setting.category, Some(ConfigCategoryView::Mode));
+        assert!(matches!(
+            &setting.kind,
+            ConfigKindView::Select { current, choices } if current == "auto" && choices.len() == 2
+        ));
+        assert_eq!(patch(&mut told, &open(&[mode(1, "auto")])).config, None);
+        let changed = patch(&mut told, &open(&[mode(2, "default")])).config;
+        assert!(matches!(
+            changed.as_deref(),
+            Some([ConfigView { kind: ConfigKindView::Select { current, .. }, .. }]) if current == "default"
+        ));
+    }
+
+    #[test]
+    fn a_decision_names_the_option_chosen() {
+        use core_schema::event::{ApprovalContext, ApprovalRequested, ApprovalResolved, Decision};
+        use core_schema::ids::{FenceEpoch, RequestId, UnixMillis};
+        let request = RequestId([7; 16]);
+        let at = |seq, event| Persisted {
+            created_seq: Seq(seq),
+            updated_seq: Seq(seq),
+            event,
+        };
+        let asked = at(
+            1,
+            Event::ApprovalRequested(ApprovalRequested {
+                request_id: request,
+                fence_epoch: FenceEpoch(0),
+                context: ApprovalContext {
+                    tool_call: None,
+                    command: None,
+                    title: "Write hello.txt".to_owned(),
+                    summary: None,
+                    options: vec![ApprovalOption {
+                        id: "allow-once".to_owned(),
+                        label: "Yes".to_owned(),
+                        kind: ApprovalKind::AllowOnce,
+                    }],
+                    expires_at: UnixMillis(0),
+                },
+            }),
+        );
+        let decided = |decision| {
+            at(
+                2,
+                Event::ApprovalResolved(ApprovalResolved {
+                    request_id: request,
+                    fence_epoch: FenceEpoch(0),
+                    by_device: None,
+                    decision,
+                }),
+            )
+        };
+        let last = |events: &[Persisted]| {
+            patch(&mut Told::default(), &open(events))
+                .changed
+                .pop()
+                .map(|e| e.entry)
+        };
+        assert_eq!(
+            last(&[
+                asked.clone(),
+                decided(Decision::Selected("allow-once".to_owned()))
+            ]),
+            Some(EntryView::Decided {
+                choice: Some("Yes".to_owned()),
+                kind: Some("allow_once".to_owned()),
+                by_device: None,
+            })
+        );
+        assert_eq!(
+            last(&[asked, decided(Decision::Cancelled)]),
+            Some(EntryView::Decided {
+                choice: None,
+                kind: None,
+                by_device: None,
+            })
         );
     }
 }

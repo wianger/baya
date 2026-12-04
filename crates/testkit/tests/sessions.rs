@@ -104,7 +104,7 @@ fn started(said: &str) -> SessionRef {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn sessions_spawn_send_wait_read_and_deadlock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     configure(&root);
     let _logs = Logs(root.clone());
@@ -271,7 +271,7 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_spawn_chain_stops_at_the_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     configure(&root);
     let _logs = Logs(root.clone());

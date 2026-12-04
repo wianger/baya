@@ -129,10 +129,31 @@ fn says(text: &'static str) -> impl Fn(&OpenSession) -> bool {
     move |open| texts(open).iter().any(|t| t == text)
 }
 
+/// Waits until the engine is linked to `host` alone, sees its agent, and
+/// has been told who this phone is.
+async fn linked(updates: &mut mpsc::UnboundedReceiver<Update>, host: DeviceId) {
+    until(updates, |u| match u {
+        // The host also says who this phone is.
+        Update::Hosts {
+            hosts,
+            unreached,
+            me,
+        } => (hosts.len() == 1
+            && hosts[0].id == host
+            && hosts[0].linked
+            && hosts[0].agents == ["echo"]
+            && unreached.is_empty()
+            && *me == Some(Phone::known(1).id))
+        .then_some(()),
+        _ => None,
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn the_engine_drives_mirrors_and_remembers_a_session() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     configure_echo(&root);
     let _logs = Logs(root.clone());
@@ -148,16 +169,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
 
     let (engine, mut updates) = start(&phone, dialer(&up));
     engine.add_host("desk".to_owned());
-    until(&mut updates, |u| match u {
-        Update::Hosts { hosts, unreached } => (hosts.len() == 1
-            && hosts[0].id == host
-            && hosts[0].linked
-            && hosts[0].agents == ["echo"]
-            && unreached.is_empty())
-        .then_some(()),
-        _ => None,
-    })
-    .await;
+    linked(&mut updates, host).await;
     engine.set_push_token(Some("token-1".to_owned()));
     until(&mut updates, |u| match u {
         Update::Hosts { hosts, .. } => (hosts[0].push == Some(Ok(()))).then_some(()),
@@ -209,7 +221,9 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     drop(engine);
     let (engine, mut updates) = start(&phone, dialer(&up));
     until(&mut updates, |u| match u {
-        Update::Hosts { hosts, unreached } => (hosts.len() == 1
+        Update::Hosts {
+            hosts, unreached, ..
+        } => (hosts.len() == 1
             && hosts[0].id == host
             && !hosts[0].linked
             && unreached
@@ -231,9 +245,9 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     // added, with nothing left unreached.
     up.store(true, Ordering::Release);
     until(&mut updates, |u| match u {
-        Update::Hosts { hosts, unreached } => {
-            (hosts.len() == 1 && hosts[0].linked && unreached.is_empty()).then_some(())
-        }
+        Update::Hosts {
+            hosts, unreached, ..
+        } => (hosts.len() == 1 && hosts[0].linked && unreached.is_empty()).then_some(()),
         _ => None,
     })
     .await;
@@ -346,7 +360,7 @@ fn images(open: &OpenSession) -> Vec<ImageRef> {
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn the_engine_runs_and_watches_a_terminal() {
     let core = Isolated::start("engine");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());

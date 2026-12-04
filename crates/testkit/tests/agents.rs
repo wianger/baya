@@ -75,7 +75,7 @@ async fn a_real_agent_turns_asks_and_is_steered() {
         .split_whitespace()
         .map(OsString::from)
         .collect();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("root");
     let _logs = Logs(root.clone());
     let repo = dir.path().join("repo");

@@ -135,6 +135,16 @@ class SessionViewModel(
 
     fun shutDown() = run("shutdown") { cockpit.shutDown(host, session) }
 
+    fun setChoice(
+        option: String,
+        value: String,
+    ) = run("config:$option") { cockpit.setChoice(host, session, option, value) }
+
+    fun setSwitch(
+        option: String,
+        on: Boolean,
+    ) = run("config:$option") { cockpit.setSwitch(host, session, option, on) }
+
     fun resume() = run("resume") { cockpit.resume(host, session) }
 
     fun delete() =

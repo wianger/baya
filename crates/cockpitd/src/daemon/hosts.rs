@@ -70,9 +70,10 @@ where
 
     /// What every peer is told first: this host, and the other hosts and
     /// the push relay of the Tailnet.
-    pub(super) fn welcome(&self) -> Control {
+    pub(super) fn welcome(&self, you: DeviceId) -> Control {
         Control::Notice(Notice::Welcome(PeerWelcome {
             device_id: self.host,
+            you,
             label: self.label.clone().unwrap_or_else(|| self.host.to_string()),
             hosts: self
                 .roster
@@ -134,9 +135,8 @@ where
         }
         let roster = &self.roster;
         self.repos.retain(|host, _| roster.contains_key(host));
-        let welcome = self.welcome();
         for conn in self.peers.values() {
-            conn.send(welcome.clone());
+            conn.send(self.welcome(conn.peer.id));
         }
         let gone: Vec<DeviceId> = self
             .queued
@@ -152,7 +152,7 @@ where
     /// What a peer hears right after the welcome: how it is reached and,
     /// for a host, this host's repository aliases.
     pub(super) fn greet(&self, conn: &super::front::PeerConn) {
-        conn.send(self.welcome());
+        conn.send(self.welcome(conn.peer.id));
         if let Some(kind) = self.paths.get(&conn.peer.id) {
             conn.send(Control::Notice(Notice::Path(kind.clone())));
         }

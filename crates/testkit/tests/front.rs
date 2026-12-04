@@ -37,7 +37,7 @@ use testkit::contract::row_text;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_phone_tails_pages_and_moves_blobs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     configure_echo(&root);
     let _logs = Logs(root.clone());
@@ -447,7 +447,7 @@ async fn share(drawn: &mut Drawn, ch2: &mut Ch2, host: DeviceId, peers: &Handle)
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn phones_run_share_and_kill_a_terminal() {
     let core = Isolated::start("front");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());

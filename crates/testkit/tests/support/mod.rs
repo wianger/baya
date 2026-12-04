@@ -338,6 +338,124 @@ pub(crate) fn workers_dir(root: &Path) -> PathBuf {
     root.join("run").join("workers")
 }
 
+/// A test's directory. Workers outlive cockpitd by design, so when it goes,
+/// every worker still running under it is asked to shut down and waited
+/// for: a test leaves no process behind, and no locked file to delete.
+pub(crate) struct Scratch(tempfile::TempDir);
+
+pub(crate) fn scratch() -> Scratch {
+    Scratch(tempfile::tempdir().unwrap())
+}
+
+impl Scratch {
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let mut dirs = Vec::new();
+        find_workers(self.0.path(), 0, &mut dirs);
+        if dirs.is_empty() {
+            return;
+        }
+        // Drop may run on a runtime's thread, which cannot block on another.
+        let stuck = std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(reap(&dirs))
+            })
+            .join()
+            .unwrap()
+        });
+        if !std::thread::panicking() {
+            assert!(stuck.is_empty(), "workers that would not stop: {stuck:?}");
+        }
+    }
+}
+
+/// Every `run/workers` directory under `dir`, a few levels down.
+fn find_workers(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
+    let workers = workers_dir(dir);
+    if workers.is_dir() {
+        found.push(workers);
+    }
+    if depth == 3 {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            find_workers(&entry.path(), depth + 1, found);
+        }
+    }
+}
+
+/// Stops every live worker in `dirs`; returns those that would not stop.
+async fn reap(dirs: &[PathBuf]) -> Vec<SessionId> {
+    let mut stuck = Vec::new();
+    for dir in dirs {
+        for found in presence::scan(dir).unwrap_or_default() {
+            let Found::Live { session, record } = found else {
+                continue;
+            };
+            let endpoint = WorkerEndpoint(record.endpoint);
+            if tokio::time::timeout(Duration::from_secs(2), stop(&endpoint))
+                .await
+                .is_err()
+            {
+                stuck.push(session);
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if !matches!(presence::probe(dir, session), Ok(Found::Live { .. })) {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    stuck.push(session);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    stuck
+}
+
+async fn stop(endpoint: &WorkerEndpoint) {
+    let Ok(mut stream) = LocalIpc.connect(endpoint).await else {
+        return;
+    };
+    let hello = WorkerHello {
+        schema_hash: WORKER_SCHEMA_HASH,
+        build_version: "e2e".to_owned(),
+        session: None,
+    };
+    if ipc_local::hello(&mut stream, &hello).await.is_err() {
+        return;
+    }
+    let (mut sink, mut source) = stream.split();
+    let request = ToWorker {
+        id: 1,
+        request: WorkerRequest::Shutdown,
+    };
+    if sink.send(codec::encode(&request)).await.is_err() {
+        return;
+    }
+    while let Ok(Some(frame)) = source.recv().await {
+        if matches!(
+            codec::decode::<FromWorker>(&frame),
+            Ok(FromWorker::Reply { id: 1, .. })
+        ) {
+            return;
+        }
+    }
+}
+
 pub(crate) fn text(s: &str) -> Vec<core_schema::event::Block> {
     vec![core_schema::event::Block {
         id: core_schema::ids::BlockId(0),

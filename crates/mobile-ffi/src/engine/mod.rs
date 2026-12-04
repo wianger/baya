@@ -117,6 +117,8 @@ pub enum Update {
     Hosts {
         hosts: Vec<HostState>,
         unreached: Vec<Unreached>,
+        /// This device, once a host has said who it is.
+        me: Option<DeviceId>,
     },
     /// A host's sessions changed.
     Sessions {
@@ -436,6 +438,8 @@ struct State<D: Dialer> {
     seeds: BTreeSet<String>,
     /// Hosts and relays the Tailnet's hosts told about.
     known: BTreeMap<DeviceId, KnownPeer>,
+    /// This device, as the hosts know it.
+    me: Option<DeviceId>,
     targets: BTreeMap<Target, AbortHandle>,
     /// The host each linked target reached.
     reached: BTreeMap<Target, DeviceId>,
@@ -494,6 +498,7 @@ impl<D: Dialer> State<D> {
             push_token: None,
             seeds,
             known,
+            me: None,
             targets: BTreeMap::new(),
             reached: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -834,7 +839,13 @@ impl<D: Dialer> State<D> {
 
     fn notice(&mut self, host: DeviceId, notice: Notice) {
         match notice {
-            Notice::Welcome(welcome) => self.welcome(host, welcome.label, welcome.hosts),
+            Notice::Welcome(welcome) => {
+                if self.me != Some(welcome.you) {
+                    self.me = Some(welcome.you);
+                    self.dirty_hosts();
+                }
+                self.welcome(host, welcome.label, welcome.hosts);
+            }
             Notice::Path(path) => {
                 if let Some(h) = self.hosts.get_mut(&host) {
                     h.path = Some(path);
@@ -1050,6 +1061,7 @@ impl<D: Dialer> State<D> {
         Update::Hosts {
             hosts: hosts.into_values().collect(),
             unreached,
+            me: self.me,
         }
     }
 }

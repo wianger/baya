@@ -173,10 +173,12 @@ fun InboxScreen(
             }
         }
     }
-    if (creating) {
+    // The sheet needs a host to start on; it goes if the last one does.
+    val ready = hosts.hosts.filter { it.linked && it.agents.isNotEmpty() }
+    if (creating && ready.isNotEmpty()) {
         NewSessionSheet(
             cockpit = cockpit,
-            hosts = hosts.hosts.filter { it.linked && it.agents.isNotEmpty() },
+            hosts = ready,
             onDismiss = { creating = false },
             onCreated = { host, session ->
                 creating = false

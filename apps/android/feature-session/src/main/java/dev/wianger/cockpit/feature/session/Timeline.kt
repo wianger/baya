@@ -50,6 +50,7 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import dev.wianger.cockpit.core.BlobRef
 import dev.wianger.cockpit.core.Block
+import dev.wianger.cockpit.core.ChoiceKind
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Entry
 import dev.wianger.cockpit.core.Got
@@ -70,11 +71,13 @@ private const val TAIL_LINES = 12
 internal fun TimelineEntry(
     entry: Entry,
     cockpit: Cockpit,
+    terminals: Map<String, Entry.Command>,
+    devices: Devices,
     modifier: Modifier = Modifier,
 ) {
     when (entry) {
         is Entry.Message -> Message(entry, cockpit, modifier)
-        is Entry.ToolCall -> ToolCall(entry, cockpit, modifier)
+        is Entry.ToolCall -> ToolCall(entry, cockpit, terminals, modifier)
         is Entry.Plan -> Plan(entry, modifier)
         is Entry.Command -> Command(entry, modifier)
         is Entry.Compaction ->
@@ -88,13 +91,7 @@ internal fun TimelineEntry(
             }
         is Entry.Asked ->
             Quiet(stringResource(R.string.entry_asked, entry.title), Icons.drawable.ic_triangle_alert, modifier)
-        is Entry.Decided ->
-            Quiet(
-                entry.byDevice?.let { stringResource(R.string.entry_decided_by, entry.decision, it) }
-                    ?: stringResource(R.string.entry_decided, entry.decision),
-                Icons.drawable.ic_check,
-                modifier,
-            )
+        is Entry.Decided -> Decided(entry, devices, modifier)
         is Entry.Subagent ->
             Foldable(entry.title ?: stringResource(R.string.entry_subagent), Icons.drawable.ic_bot, modifier) {
                 entry.description?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -264,7 +261,22 @@ private fun Attachment(
 private fun ToolCall(
     call: Entry.ToolCall,
     cockpit: Cockpit,
+    terminals: Map<String, Entry.Command>,
     modifier: Modifier,
+) {
+    // The terminals it ran stay in sight under it; the rest folds away.
+    val ran = call.output.mapNotNull { (it as? ToolOutput.Terminal)?.let { t -> terminals[t.id] } }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ToolCard(call, cockpit, terminals)
+        for (command in ran) Command(command, Modifier, echo = command.command?.trim() != call.title.trim())
+    }
+}
+
+@Composable
+private fun ToolCard(
+    call: Entry.ToolCall,
+    cockpit: Cockpit,
+    terminals: Map<String, Entry.Command>,
 ) {
     val colors = Tokens.colors
     val (tint, status) =
@@ -275,7 +287,7 @@ private fun ToolCall(
             "pending" -> colors.idle to stringResource(R.string.tool_pending)
             else -> colors.idle to call.status
         }
-    Foldable(call.title, Icons.drawable.ic_wrench, modifier, trailing = status, trailingColor = tint) {
+    Foldable(call.title, Icons.drawable.ic_wrench, Modifier, trailing = status, trailingColor = tint) {
         if (call.locations.isNotEmpty()) {
             Text(
                 call.locations.joinToString("\n"),
@@ -289,11 +301,13 @@ private fun ToolCall(
                 is ToolOutput.Content -> BlockView(output.block, cockpit)
                 is ToolOutput.Diff -> Diff(output.files, output.patch)
                 is ToolOutput.Terminal ->
-                    Quiet(
-                        stringResource(R.string.tool_terminal, output.id),
-                        Icons.drawable.ic_square_terminal,
-                        Modifier,
-                    )
+                    if (output.id !in terminals) {
+                        Quiet(
+                            stringResource(R.string.tool_terminal, output.id),
+                            Icons.drawable.ic_square_terminal,
+                            Modifier,
+                        )
+                    }
                 is ToolOutput.Session ->
                     Quiet(
                         stringResource(R.string.tool_session, output.id),
@@ -385,6 +399,7 @@ private fun Plan(
 private fun Command(
     command: Entry.Command,
     modifier: Modifier,
+    echo: Boolean = true,
 ) {
     var whole by rememberSaveable { mutableStateOf(false) }
     val lines = command.output.trimEnd().lines()
@@ -392,8 +407,10 @@ private fun Command(
     Column(modifier.fillMaxWidth().animateContentSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         CodeBlock(
             buildString {
-                command.cwd?.let { appendLine(it) }
-                command.command?.let { appendLine("$ $it") }
+                if (echo) {
+                    command.cwd?.let { appendLine(it) }
+                    command.command?.let { appendLine("$ $it") }
+                }
                 if (shown.size < lines.size) appendLine("…")
                 append(shown.joinToString("\n"))
                 if (command.truncated) append("\n…")
@@ -500,4 +517,45 @@ private fun Foldable(
             }
         }
     }
+}
+
+/** Names devices: this one, the hosts by their labels. */
+internal data class Devices(
+    val me: String?,
+    val labels: Map<String, String>,
+)
+
+@Composable
+private fun Decided(
+    decided: Entry.Decided,
+    devices: Devices,
+    modifier: Modifier,
+) {
+    val choice = decided.choice
+    if (choice == null) {
+        Quiet(stringResource(R.string.entry_withdrawn), Icons.drawable.ic_triangle_alert, modifier)
+        return
+    }
+    val rejected = decided.kind == ChoiceKind.RejectOnce || decided.kind == ChoiceKind.RejectAlways
+    val what =
+        stringResource(
+            when (decided.kind) {
+                ChoiceKind.AllowOnce, ChoiceKind.AllowAlways -> R.string.entry_allowed
+                ChoiceKind.RejectOnce, ChoiceKind.RejectAlways -> R.string.entry_rejected
+                ChoiceKind.Other, null -> R.string.entry_chose
+            },
+            choice,
+        )
+    val by =
+        decided.byDevice?.let {
+            when (it) {
+                devices.me -> stringResource(R.string.entry_by_me)
+                else -> devices.labels[it] ?: stringResource(R.string.entry_by_other)
+            }
+        }
+    Quiet(
+        by?.let { stringResource(R.string.entry_decided_by, what, it) } ?: what,
+        if (rejected) Icons.drawable.ic_x else Icons.drawable.ic_check,
+        modifier,
+    )
 }

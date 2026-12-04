@@ -81,7 +81,7 @@ async fn token_invalidated(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn one_decision_wins_and_the_other_device_lets_go() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path();
     let _logs = Logs(root.to_owned());
     let cwd = tempfile::tempdir().unwrap();

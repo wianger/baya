@@ -7,14 +7,22 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -38,8 +46,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -53,8 +63,11 @@ import dev.wianger.cockpit.core.ChoiceKind
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Phase
 import dev.wianger.cockpit.core.SessionState
+import dev.wianger.cockpit.core.Stop
 import dev.wianger.cockpit.ui.ApprovalCard
 import dev.wianger.cockpit.ui.ChoiceButton
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.launch
 import dev.wianger.cockpit.ui.R as Icons
 
 /** One session: its timeline, what it asks, and the composer. */
@@ -73,6 +86,7 @@ fun SessionScreen(
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
     val messages = noticeTexts()
     LaunchedEffect(model) {
         model.notice.collect { notice ->
@@ -92,7 +106,7 @@ fun SessionScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            phase(state),
+                            listOfNotNull(phase(state), modeName(state.config)).joinToString(" · "),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -112,6 +126,12 @@ fun SessionScreen(
                     }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         val live = state.phase == Phase.Live
+                        if (live && state.config.isNotEmpty()) {
+                            DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
+                                menu = false
+                                settings = true
+                            })
+                        }
                         if (live) {
                             DropdownMenuItem(text = { Text(stringResource(R.string.session_abort)) }, onClick = {
                                 menu = false
@@ -138,7 +158,30 @@ fun SessionScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize().imePadding()) {
+        // Index 0 is the newest entry (the list is reversed). The list keeps
+        // whatever item is in view when entries arrive, so while the user is
+        // at the newest one it is followed by hand; scrolling away stops that
+        // until they come back or send.
+        val hosts by cockpit.hosts.collectAsStateWithLifecycle()
+        val devices = remember(hosts) { Devices(hosts.me, hosts.hosts.associate { it.id to it.label }) }
+        val list = rememberLazyListState()
+        val scope = rememberCoroutineScope()
+        var follow by remember { mutableStateOf(true) }
+        LaunchedEffect(list) {
+            snapshotFlow { list.isScrollInProgress }.filter { !it }.collect {
+                follow = list.firstVisibleItemIndex == 0
+            }
+        }
+        val newest = state.queued.lastOrNull()?.id to state.timeline.lastOrNull()?.key
+        LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
+        // Backgrounds reach both edges; content keeps clear of a side
+        // cutout or navigation bar, as in landscape.
+        Column(
+            Modifier
+                .padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding())
+                .fillMaxSize()
+                .imePadding(),
+        ) {
             if (state.phase == Phase.Loading ||
                 state.phase == Phase.Syncing
             ) {
@@ -146,7 +189,8 @@ fun SessionScreen(
             }
             Banner(state, onResume = model::resume)
             LazyColumn(
-                Modifier.weight(1f),
+                Modifier.weight(1f).windowInsetsPadding(sides()),
+                state = list,
                 reverseLayout = true,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -165,7 +209,9 @@ fun SessionScreen(
                         }
                     }
                 }
-                items(state.timeline.asReversed(), key = { it.key }) { row -> TimelineEntry(row.entry, cockpit) }
+                items(state.timeline.asReversed(), key = { it.key }) { row ->
+                    TimelineEntry(row.entry, cockpit, state.terminals, devices)
+                }
             }
             for (approval in state.approvals) {
                 ApprovalCard(
@@ -184,11 +230,25 @@ fun SessionScreen(
                         },
                     busy = approval.requestId in busy,
                     onChoose = { model.resolve(approval, it) },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.windowInsetsPadding(sides()).padding(horizontal = 12.dp, vertical = 4.dp),
                 )
             }
-            if (state.phase == Phase.Live) Composer(model, state, pending, SessionViewModel.SEND in busy)
+            if (state.phase == Phase.Live) {
+                Composer(model, state, pending, SessionViewModel.SEND in busy) {
+                    follow = true
+                    scope.launch { list.animateScrollToItem(0) }
+                }
+            }
         }
+    }
+    if (settings && state.phase == Phase.Live) {
+        SettingsSheet(
+            config = state.config,
+            busy = busy,
+            onChoice = model::setChoice,
+            onSwitch = model::setSwitch,
+            onDismiss = { settings = false },
+        )
     }
     if (confirmDelete) {
         AlertDialog(
@@ -232,7 +292,7 @@ private fun phase(state: SessionState): String =
         Phase.Syncing -> stringResource(R.string.phase_syncing)
         Phase.Live ->
             state.runningTurn?.let { stringResource(R.string.phase_running, it) }
-                ?: state.lastStop?.let { stringResource(R.string.phase_stopped, it) }
+                ?: stop(state.lastStop)?.let { stringResource(R.string.phase_stopped, it) }
                 ?: stringResource(R.string.phase_idle)
         Phase.Settled -> stringResource(R.string.phase_settled)
         Phase.Offline -> stringResource(R.string.phase_offline)
@@ -254,7 +314,10 @@ private fun Banner(
             else -> return
         }
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.windowInsetsPadding(sides()).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
             action?.let { TextButton(onClick = onResume) { Text(it) } }
         }
@@ -267,6 +330,7 @@ private fun Composer(
     state: SessionState,
     pending: List<Pending>,
     sending: Boolean,
+    onSent: () -> Unit,
 ) {
     val resolver = LocalContext.current.contentResolver
     var text by rememberSaveable { mutableStateOf("") }
@@ -283,10 +347,13 @@ private fun Composer(
     val ready = pending.all { it.uploaded != null } && (text.isNotBlank() || pending.isNotEmpty()) && !sending
 
     fun send(steer: Boolean) {
-        if (model.send(text, steer)) text = ""
+        if (model.send(text, steer)) {
+            text = ""
+            onSent()
+        }
     }
     Surface(tonalElevation = 2.dp) {
-        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+        Column(Modifier.windowInsetsPadding(sides()).padding(horizontal = 8.dp, vertical = 6.dp)) {
             if (pending.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -370,3 +437,23 @@ private fun Composer(
         }
     }
 }
+
+/** Why the last turn ended, when that is worth saying: not for an ordinary end. */
+@Composable
+private fun stop(stop: Stop?): String? =
+    when (stop) {
+        null, Stop.EndTurn -> null
+        Stop.MaxTokens -> stringResource(R.string.stop_max_tokens)
+        Stop.MaxTurnRequests -> stringResource(R.string.stop_max_turn_requests)
+        Stop.Refusal -> stringResource(R.string.stop_refusal)
+        Stop.Cancelled -> stringResource(R.string.stop_cancelled)
+        is Stop.Error ->
+            stop.why?.let { stringResource(R.string.stop_error_why, it) }
+                ?: stringResource(R.string.stop_error)
+        is Stop.Other -> stop.reason
+    }
+
+/** The side insets content keeps clear of: a cutout or navigation bar. */
+@Composable
+private fun sides(): WindowInsets =
+    WindowInsets.displayCutout.union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal)

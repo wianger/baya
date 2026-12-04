@@ -105,7 +105,7 @@ async fn registered(root: &std::path::Path, expected: &[&str]) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("host");
     let _logs = Logs(root.clone());
     let mut net = FakeNet::new(210, dir.path());
@@ -224,7 +224,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn another_node_never_serves_this_hosts_data() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("host");
     let _logs = Logs(root.clone());
     let mut net = FakeNet::new(211, dir.path());

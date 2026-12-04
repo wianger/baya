@@ -156,7 +156,7 @@ fn registrations_gone(root: &Path) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn an_approval_is_pushed_through_the_relay_to_the_phone() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("host");
     let relay_dir = dir.path().join("relay");
     std::fs::create_dir_all(&root).unwrap();

@@ -19,7 +19,7 @@ use support::{Logs, text};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_phone_starts_drives_finds_and_deletes_a_session() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path().join("data");
     configure_echo(&root);
     let _logs = Logs(root.clone());

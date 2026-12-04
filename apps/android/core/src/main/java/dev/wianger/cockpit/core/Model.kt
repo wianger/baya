@@ -26,6 +26,8 @@ data class HostsState(
     val core: String = "core ${CoreInfo.version}",
     val hosts: List<Host> = emptyList(),
     val unreached: List<Unreached> = emptyList(),
+    /** This device, once a host has said who it is. */
+    val me: String? = null,
     /** This build can receive pushes (Firebase is configured). */
     val pushAvailable: Boolean = false,
 )
@@ -205,7 +207,9 @@ sealed interface Entry {
         val markdown: String?,
     ) : Entry
 
+    /** A terminal the agent ran; a tool call may show it by [id]. */
     data class Command(
+        val id: String,
         val command: String?,
         val cwd: String?,
         val output: String,
@@ -224,8 +228,10 @@ sealed interface Entry {
         val summary: String?,
     ) : Entry
 
+    /** How a question was settled; no [choice] when no one chose. */
     data class Decided(
-        val decision: String,
+        val choice: String?,
+        val kind: ChoiceKind?,
         val byDevice: String?,
     ) : Entry
 
@@ -281,6 +287,80 @@ data class QueuedPrompt(
     val blocks: List<Block>,
 )
 
+enum class ConfigCategory { Mode, Model, ModelConfig, Speed, ThoughtLevel, Other }
+
+data class ConfigChoice(
+    val value: String,
+    val name: String,
+    val description: String?,
+    /** The agent's name for the group it is in, if it groups. */
+    val group: String?,
+)
+
+sealed interface ConfigKind {
+    data class Select(
+        val current: String,
+        val choices: List<ConfigChoice>,
+    ) : ConfigKind
+
+    data class Switch(
+        val on: Boolean,
+    ) : ConfigKind
+}
+
+/** One of the agent's settings: its mode, its model and the like. */
+data class ConfigOption(
+    val id: String,
+    val name: String,
+    val description: String?,
+    val category: ConfigCategory?,
+    val kind: ConfigKind,
+)
+
+/** Why a turn ended. */
+sealed interface Stop {
+    data object EndTurn : Stop
+
+    data object MaxTokens : Stop
+
+    data object MaxTurnRequests : Stop
+
+    data object Refusal : Stop
+
+    data object Cancelled : Stop
+
+    data class Error(
+        val why: String?,
+    ) : Stop
+
+    data class Other(
+        val reason: String,
+    ) : Stop
+}
+
+/**
+ * Folds terminals into the tool calls that show them: those leave the
+ * rows and come back keyed by ID. A terminal no tool call names stays.
+ */
+fun foldTerminals(rows: List<TimelineRow>): Pair<List<TimelineRow>, Map<String, Entry.Command>> {
+    val named =
+        rows.flatMapTo(HashSet()) { row ->
+            (row.entry as? Entry.ToolCall)
+                ?.output
+                .orEmpty()
+                .filterIsInstance<ToolOutput.Terminal>()
+                .map { it.id }
+        }
+    val terminals =
+        rows
+            .mapNotNull {
+                (it.entry as? Entry.Command)?.takeIf { command ->
+                    command.id in named
+                }
+            }.associateBy { it.id }
+    return rows.filterNot { (it.entry as? Entry.Command)?.id in terminals } to terminals
+}
+
 /** An open session, whole. */
 data class SessionState(
     val host: String,
@@ -290,8 +370,12 @@ data class SessionState(
     /** `running`, `idle`, `requires_action` or the agent's word. */
     val activity: String? = null,
     val runningTurn: Int? = null,
-    val lastStop: String? = null,
+    val lastStop: Stop? = null,
+    /** In order; terminals a tool call shows are left out, see [terminals]. */
     val timeline: List<TimelineRow> = emptyList(),
+    /** The terminals tool calls show, by ID. */
+    val terminals: Map<String, Entry.Command> = emptyMap(),
+    val config: List<ConfigOption> = emptyList(),
     val approvals: List<Approval> = emptyList(),
     val queued: List<QueuedPrompt> = emptyList(),
 )

@@ -16,7 +16,7 @@ use support::{Client, Daemon, Logs, fake, session, start_worker};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn killed_daemons_and_workers_are_found_again() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path();
     let _logs = Logs(root.to_owned());
     let cwd = tempfile::tempdir().unwrap();
@@ -92,7 +92,7 @@ async fn claim(client: &mut Client, turn: u8, resource: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_hung_worker_keeps_its_claims_and_holds_up_nobody() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let root = dir.path();
     let _logs = Logs(root.to_owned());
     let cwd = tempfile::tempdir().unwrap();

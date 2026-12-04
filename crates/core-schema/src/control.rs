@@ -214,6 +214,8 @@ pub struct PeerWelcome {
     pub device_id: DeviceId,
     /// What the network calls this host.
     pub label: String,
+    /// The device welcomed, as this host knows it.
+    pub you: DeviceId,
     /// Every other device of the network in a Cockpit role but `Client`.
     pub hosts: Vec<KnownPeer>,
 }

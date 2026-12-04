@@ -218,7 +218,7 @@ fn spawn_on(host: &str, agent: &str, prompt: &str) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn two_hosts_work_together() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::scratch();
     let hosts = Hosts::default();
     let mut a = Host::start(dir.path(), "alpha", &hosts).await;
     let b = Host::start(dir.path(), "beta", &hosts).await;

@@ -3,6 +3,9 @@ package dev.wianger.cockpit.core
 import dev.wianger.cockpit.ffi.Answer
 import dev.wianger.cockpit.ffi.ApprovalView
 import dev.wianger.cockpit.ffi.BlockView
+import dev.wianger.cockpit.ffi.ConfigCategoryView
+import dev.wianger.cockpit.ffi.ConfigKindView
+import dev.wianger.cockpit.ffi.ConfigView
 import dev.wianger.cockpit.ffi.EntryView
 import dev.wianger.cockpit.ffi.HostView
 import dev.wianger.cockpit.ffi.LivenessView
@@ -10,6 +13,7 @@ import dev.wianger.cockpit.ffi.PhaseView
 import dev.wianger.cockpit.ffi.PushView
 import dev.wianger.cockpit.ffi.QueuedPromptView
 import dev.wianger.cockpit.ffi.SessionRow
+import dev.wianger.cockpit.ffi.StopView
 import dev.wianger.cockpit.ffi.TermView
 import dev.wianger.cockpit.ffi.ToolOutputView
 import dev.wianger.cockpit.ffi.UnreachedView
@@ -79,13 +83,7 @@ internal fun ApprovalView.toApproval() =
                 Choice(
                     it.id,
                     it.label,
-                    when (it.kind) {
-                        "allow_once" -> ChoiceKind.AllowOnce
-                        "allow_always" -> ChoiceKind.AllowAlways
-                        "reject_once" -> ChoiceKind.RejectOnce
-                        "reject_always" -> ChoiceKind.RejectAlways
-                        else -> ChoiceKind.Other
-                    },
+                    choiceKind(it.kind),
                 )
             },
         expiresAtMs = expiresAtMs.toLong(),
@@ -143,13 +141,59 @@ internal fun EntryView.toEntry(host: String): Entry =
             )
         is EntryView.ToolCall -> Entry.ToolCall(title, kind, status, input, locations, output.map { it.toOutput(host) })
         is EntryView.Plan -> Entry.Plan(items.map { PlanItem(it.content, it.status, it.priority) }, markdown)
-        is EntryView.Terminal -> Entry.Command(command, cwd, output, truncated, exit)
+        is EntryView.Terminal -> Entry.Command(id, command, cwd, output, truncated, exit)
         is EntryView.Compaction -> Entry.Compaction(status, summary.map { it.toBlock(host) }, error)
         is EntryView.Approval -> Entry.Asked(title, summary)
-        is EntryView.Decided -> Entry.Decided(decision, byDevice)
+        is EntryView.Decided -> Entry.Decided(choice, kind?.let(::choiceKind), byDevice)
         is EntryView.Subagent -> Entry.Subagent(title, description, activity)
         is EntryView.Notice -> Entry.Notice(severity, title, description)
         is EntryView.Attachment -> Entry.Attachment(BlobRef(host, blob, size.toLong()), mime)
+    }
+
+internal fun ConfigView.toConfig(): ConfigOption =
+    ConfigOption(
+        id = id,
+        name = name,
+        description = description,
+        category =
+            when (category) {
+                null -> null
+                ConfigCategoryView.Mode -> ConfigCategory.Mode
+                ConfigCategoryView.Model -> ConfigCategory.Model
+                ConfigCategoryView.ModelConfig -> ConfigCategory.ModelConfig
+                ConfigCategoryView.Speed -> ConfigCategory.Speed
+                ConfigCategoryView.ThoughtLevel -> ConfigCategory.ThoughtLevel
+                is ConfigCategoryView.Other -> ConfigCategory.Other
+            },
+        kind =
+            when (val k = kind) {
+                is ConfigKindView.Select ->
+                    ConfigKind.Select(
+                        k.current,
+                        k.choices.map { ConfigChoice(it.value, it.name, it.description, it.group) },
+                    )
+                is ConfigKindView.Switch -> ConfigKind.Switch(k.on)
+            },
+    )
+
+private fun choiceKind(kind: String): ChoiceKind =
+    when (kind) {
+        "allow_once" -> ChoiceKind.AllowOnce
+        "allow_always" -> ChoiceKind.AllowAlways
+        "reject_once" -> ChoiceKind.RejectOnce
+        "reject_always" -> ChoiceKind.RejectAlways
+        else -> ChoiceKind.Other
+    }
+
+internal fun StopView.toStop(): Stop =
+    when (this) {
+        StopView.EndTurn -> Stop.EndTurn
+        StopView.MaxTokens -> Stop.MaxTokens
+        StopView.MaxTurnRequests -> Stop.MaxTurnRequests
+        StopView.Refusal -> Stop.Refusal
+        StopView.Cancelled -> Stop.Cancelled
+        is StopView.Error -> Stop.Error(why)
+        is StopView.Other -> Stop.Other(reason)
     }
 
 internal fun PhaseView.toPhase(): Phase =
