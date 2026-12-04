@@ -349,7 +349,10 @@ mod tests {
         assert_eq!(approval.title, "rm -rf build");
         assert_eq!(approval.options[0].kind, "allow_once");
         // The same push again, say redelivered: nothing to show.
-        assert_eq!(core.open_push(kid, ct.clone()).unwrap(), PushNotice::Nothing);
+        assert_eq!(
+            core.open_push(kid, ct.clone()).unwrap(),
+            PushNotice::Nothing
+        );
 
         // Another phone's key, and garbage.
         let other = tempfile::tempdir().unwrap();

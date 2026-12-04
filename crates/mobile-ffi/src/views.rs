@@ -780,7 +780,10 @@ mod tests {
             Some(&["m:a".to_owned(), "m:b".to_owned()][..])
         );
         assert_eq!(
-            next.changed.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            next.changed
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
             ["m:a", "m:b"]
         );
     }
