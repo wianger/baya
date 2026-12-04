@@ -745,4 +745,8 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
   - 起初本机跑不了 Windows 与 Android（VS Build Tools 与 WSL 内的 Android SDK 都不在），工具链补装后两者都已在本机跑通，见下。
   - 真实 Windows LocalAPI 冒烟（`net-tailscale` 的 `real_localapi`，`--ignored` 手动跑）：通过本仓库的 HTTP 客户端走命名管道，`Status` 返回 Running 与 4 个对端（含 Pixel 10a），本节点地址的 `WhoIs` 返回本节点的 `StableID`，Tailnet 外地址的 `WhoIs` 为 `None`，IPN 总线立即收到第一条变化。实测时所有对端都经 DERP（`nue` / `sfo`）。
   - 本机工具链补装（用户要求）：Windows 用 winget 装 VS 2022 Build Tools（C++ 工作负载与 Windows 11 SDK）；按 CI 的 SHA-256 校验后，Zig 0.15.2 与 jj 0.47.1 放进 `%LOCALAPPDATA%\Programs`，不改全局 PATH，只在测试脚本里加入。WSL 用 Google 仓库清单里 SHA-1 校验过的 cmdline-tools 24.0 装到 `~/Android/Sdk`，再装 NDK 28.2 与 android-37.2。装好后本地 Android `assembleDebug ktlintCheck test` 通过，并据此修正了根 `build.gradle.kts` 模块图里遗留的 `:feature-trust`，以及 feature 模块误用 FFI 类型（改为 core 的 `TailnetDevice`）。
-  - Linux LocalAPI 冒烟与 WSL 独立 `tailscaled` 的三端互通，仍待用户在 WSL 装好 `tailscaled` 后补记。
+  - WSL 独立 `tailscaled`（用户执行，官方 apt 源，1.106.4，`--operator` 免 sudo、`--accept-dns=false` 保留 WSL DNS 隧道）：WSL 成为独立节点 `wsl`，`StableID` 与 Windows 不同。Linux `real_localapi` 冒烟通过（`Status` 5 个对端，`WhoIs` 自身与 Tailnet 外地址，IPN 总线）。
+  - 三端实测（TCP 绑定各自 Tailscale 地址，接收端 `WhoIs` 来源 `ip:port`）：Windows → WSL、WSL → Windows、手机 → Windows、手机 → WSL 均连通，且每端 `WhoIs` 都认出对方节点。WSL ↔ Windows 只能走 DERP（两节点同机同出口，打洞不成），手机到两台主机均为局域网直连。
+  - 实测发现两处环境问题，均不改代码：
+    - WSL 镜像网络把 Windows 节点的 Tailscale 地址挂在 WSL 的 `eth5` 上，WSL 内核视其为本机地址：发往它的包走 `lo`，从 `tailscale0` 进来的同源包被当作 martian 丢弃，两向 TCP 都不通（`tailscale ping` 却正常）。修法是 systemd 单元 `wsl-tailnet-routes`（随 `tailscaled` 启停）：`ip rule pref 1 to 100.64.0.0/10 iif lo lookup 52`，并开启 `tailscale0` 的 `accept_local`。未改 NAT 模式，以免影响 WSL 其余网络。
+    - 手机端的 Tailscale 节点是 FlClash 内 Mihomo 的 `tailscale` 出站，原配置只把 Windows 一个 `/32` 导入 Tailnet，新主机不可达。客户端前提因此写明：手机侧代理必须把 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 与 Tailnet 域名后缀整体交给 Tailscale。
