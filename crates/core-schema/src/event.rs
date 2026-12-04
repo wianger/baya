@@ -186,9 +186,9 @@ impl BlockContent {
             Self::Image(image) => out.push(image.blob),
             Self::Audio(audio) => out.push(audio.blob),
             Self::Resource(Resource {
-                body: ResourceBody::Blob(blob),
+                body: ResourceBody::Blob { hash, .. },
                 ..
-            }) => out.push(*blob),
+            }) => out.push(*hash),
             Self::Thinking(_)
             | Self::Text(_)
             | Self::ResourceLink(_)
@@ -201,9 +201,11 @@ impl BlockContent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct ImageRef {
     pub blob: BlobHash,
+    /// Uncompressed size in bytes: what pulling the blob must yield.
+    pub size: u64,
     pub mime: String,
-    /// Pixel size, when the image could be measured.
-    pub size: Option<(u32, u32)>,
+    /// Width and height, when the image could be measured.
+    pub pixels: Option<(u32, u32)>,
     /// Where the agent says the image came from.
     pub uri: Option<String>,
 }
@@ -211,6 +213,8 @@ pub struct ImageRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct MediaRef {
     pub blob: BlobHash,
+    /// Uncompressed size in bytes: what pulling the blob must yield.
+    pub size: u64,
     pub mime: String,
 }
 
@@ -235,7 +239,11 @@ pub struct Resource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum ResourceBody {
     Text(String),
-    Blob(BlobHash),
+    /// Stored apart; `size` is its uncompressed size in bytes.
+    Blob {
+        hash: BlobHash,
+        size: u64,
+    },
 }
 
 // ---------------------------------------------------------------- tool calls
@@ -736,8 +744,9 @@ mod tests {
     fn image(byte: u8) -> BlockContent {
         BlockContent::Image(ImageRef {
             blob: BlobHash([byte; 32]),
+            size: 1,
             mime: "image/png".to_owned(),
-            size: Some((1, 1)),
+            pixels: Some((1, 1)),
             uri: None,
         })
     }
@@ -795,7 +804,10 @@ mod tests {
                 content: BlockContent::Resource(Resource {
                     uri: "file:///a".to_owned(),
                     mime: None,
-                    body: ResourceBody::Blob(BlobHash([5; 32])),
+                    body: ResourceBody::Blob {
+                        hash: BlobHash([5; 32]),
+                        size: 1,
+                    },
                 }),
             }],
             error: None,
@@ -807,6 +819,7 @@ mod tests {
                 id: BlockId(0),
                 content: BlockContent::Audio(MediaRef {
                     blob: BlobHash([6; 32]),
+                    size: 1,
                     mime: "audio/wav".to_owned(),
                 }),
             }],

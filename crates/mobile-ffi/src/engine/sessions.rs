@@ -10,7 +10,7 @@ use core_reducer::{LiveOutcome, Session, SessionView};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_UPLOAD};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
-use core_schema::ids::{DeviceId, Seq, SessionId};
+use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId};
 use core_schema::live::{LiveBody, LiveDown, LiveUp};
 
 use super::{Dialer, Msg, State, Update, log};
@@ -64,10 +64,19 @@ struct Open {
     unsaved: Vec<Persisted>,
 }
 
+/// The largest blob the phone pulls.
+const MAX_FETCH: u64 = 64 * 1024 * 1024;
+
 /// What a Bulk request was for.
 enum Bulk {
     Sync(SessionId),
     Upload(u64),
+    Fetch {
+        ticket: u64,
+        hash: BlobHash,
+        size: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Default)]
@@ -221,15 +230,73 @@ impl<D: Dialer> State<D> {
                 ticket,
                 result: Err(why),
             }),
-            (purpose, body) => {
-                if let Bulk::Upload(ticket) = purpose {
-                    self.tell(Update::Uploaded {
+            (
+                Bulk::Fetch {
+                    ticket,
+                    hash,
+                    size,
+                    mut bytes,
+                },
+                BulkBody::Chunk(chunk),
+            ) => {
+                if bytes.len() as u64 + chunk.len() as u64 > size {
+                    return self.tell(Update::Fetched {
                         ticket,
-                        result: Err("the host answered something else".to_owned()),
+                        result: Err(format!("the host sent more than {size} bytes")),
                     });
                 }
-                log(&format!("{host} answered a Bulk request with {body:?}"));
+                bytes.extend_from_slice(&chunk);
+                self.sessions.bulk.insert(
+                    (host, down.id),
+                    Bulk::Fetch {
+                        ticket,
+                        hash,
+                        size,
+                        bytes,
+                    },
+                );
             }
+            (
+                Bulk::Fetch {
+                    ticket,
+                    hash,
+                    size,
+                    bytes,
+                },
+                BulkBody::BlobEnd,
+            ) => {
+                let result = if bytes.len() as u64 != size {
+                    Err(format!("the host sent {} of {size} bytes", bytes.len()))
+                } else if blake3::hash(&bytes).as_bytes() != &hash.0 {
+                    Err("the blob does not match its hash".to_owned())
+                } else {
+                    Ok(bytes)
+                };
+                self.tell(Update::Fetched { ticket, result });
+            }
+            (Bulk::Fetch { ticket, .. }, BulkBody::Failed(why)) => self.tell(Update::Fetched {
+                ticket,
+                result: Err(why),
+            }),
+            (purpose, body) => {
+                log(&format!("{host} answered a Bulk request with {body:?}"));
+                self.fail_bulk(&purpose, "the host answered something else");
+            }
+        }
+    }
+
+    /// Tells whoever waits for `purpose` that it failed.
+    fn fail_bulk(&self, purpose: &Bulk, why: &str) {
+        match purpose {
+            Bulk::Sync(_) => {}
+            Bulk::Upload(ticket) => self.tell(Update::Uploaded {
+                ticket: *ticket,
+                result: Err(why.to_owned()),
+            }),
+            Bulk::Fetch { ticket, .. } => self.tell(Update::Fetched {
+                ticket: *ticket,
+                result: Err(why.to_owned()),
+            }),
         }
     }
 
@@ -331,11 +398,8 @@ impl<D: Dialer> State<D> {
             .copied()
             .collect();
         for key in gone {
-            if let Some(Bulk::Upload(ticket)) = self.sessions.bulk.remove(&key) {
-                self.tell(Update::Uploaded {
-                    ticket,
-                    result: Err("the link to the host ended".to_owned()),
-                });
+            if let Some(purpose) = self.sessions.bulk.remove(&key) {
+                self.fail_bulk(&purpose, "the link to the host ended");
             }
         }
         self.schedule_flush();
@@ -371,6 +435,40 @@ impl<D: Dialer> State<D> {
             self.sessions.bulk.insert((host, id), Bulk::Upload(ticket));
         } else {
             self.tell(Update::Uploaded {
+                ticket,
+                result: Err("the link to the host ended".to_owned()),
+            });
+        }
+    }
+
+    pub(super) fn fetch(&mut self, host: DeviceId, ticket: u64, hash: BlobHash, size: u64) {
+        if size > MAX_FETCH {
+            return self.tell(Update::Fetched {
+                ticket,
+                result: Err(format!("{size} bytes is more than {MAX_FETCH}")),
+            });
+        }
+        let Some(link) = self.hosts.get(&host).and_then(|h| h.link.as_ref()) else {
+            return self.tell(Update::Fetched {
+                ticket,
+                result: Err(format!("{host} is not linked")),
+            });
+        };
+        self.sessions.next = self.sessions.next.wrapping_add(1);
+        let id = self.sessions.next;
+        if link.bulk.send(BulkUp::Blob { id, hash, size }).is_ok() {
+            let bytes = Vec::with_capacity(usize::try_from(size.min(1 << 20)).unwrap_or(0));
+            self.sessions.bulk.insert(
+                (host, id),
+                Bulk::Fetch {
+                    ticket,
+                    hash,
+                    size,
+                    bytes,
+                },
+            );
+        } else {
+            self.tell(Update::Fetched {
                 ticket,
                 result: Err("the link to the host ended".to_owned()),
             });

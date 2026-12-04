@@ -80,20 +80,24 @@ pub fn content(wire: Wire<'_>, blobs: &mut Blobs) -> Result<BlockContent, Unmapp
         Wire::Text(text) => BlockContent::Text(text.to_owned()),
         Wire::Image { data, mime, uri } => {
             let bytes = decode(data, "image")?;
-            let size = imagesize::blob_size(&bytes)
+            let pixels = imagesize::blob_size(&bytes)
                 .ok()
                 .and_then(|s| Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?)));
+            let size = bytes.len() as u64;
             BlockContent::Image(ImageRef {
                 blob: blobs.put(bytes, mime),
-                mime: mime.to_owned(),
                 size,
+                mime: mime.to_owned(),
+                pixels,
                 uri: uri.map(str::to_owned),
             })
         }
         Wire::Audio { data, mime } => {
             let bytes = decode(data, "audio")?;
+            let size = bytes.len() as u64;
             BlockContent::Audio(MediaRef {
                 blob: blobs.put(bytes, mime),
+                size,
                 mime: mime.to_owned(),
             })
         }
@@ -102,21 +106,24 @@ pub fn content(wire: Wire<'_>, blobs: &mut Blobs) -> Result<BlockContent, Unmapp
             uri: uri.to_owned(),
             mime: mime.map(str::to_owned),
             body: if text.len() > INLINE_LIMIT {
-                ResourceBody::Blob(
-                    blobs.put(text.as_bytes().to_vec(), mime.unwrap_or("text/plain")),
-                )
+                ResourceBody::Blob {
+                    hash: blobs.put(text.as_bytes().to_vec(), mime.unwrap_or("text/plain")),
+                    size: text.len() as u64,
+                }
             } else {
                 ResourceBody::Text(text.to_owned())
             },
         }),
         Wire::BlobResource { uri, mime, blob } => {
             let bytes = decode(blob, "resource")?;
+            let size = bytes.len() as u64;
             BlockContent::Resource(Resource {
                 uri: uri.to_owned(),
                 mime: mime.map(str::to_owned),
-                body: ResourceBody::Blob(
-                    blobs.put(bytes, mime.unwrap_or("application/octet-stream")),
-                ),
+                body: ResourceBody::Blob {
+                    hash: blobs.put(bytes, mime.unwrap_or("application/octet-stream")),
+                    size,
+                },
             })
         }
         Wire::Skill(name) => BlockContent::Skill(name.to_owned()),
@@ -172,7 +179,8 @@ mod tests {
         let BlockContent::Image(image) = image else {
             panic!()
         };
-        assert_eq!(image.size, Some((1, 2)));
+        assert_eq!(image.pixels, Some((1, 2)));
+        assert_eq!(image.size, png.len() as u64);
         let stored = blobs.take();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].hash, image.blob);
@@ -221,7 +229,7 @@ mod tests {
         assert!(matches!(
             large,
             BlockContent::Resource(Resource {
-                body: ResourceBody::Blob(_),
+                body: ResourceBody::Blob { .. },
                 ..
             })
         ));

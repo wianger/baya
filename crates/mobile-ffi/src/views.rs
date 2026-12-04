@@ -10,8 +10,8 @@ use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{HostSession, PathKind, PendingApproval};
 use core_schema::event::{
     Activity, ApprovalKind, Block, BlockContent, CompactionStatus, Event, FileOp, PlanBody,
-    PlanStatus, Role, Severity, StateField, StateKey, StopReason, ToolContent, ToolKind,
-    ToolStatus,
+    PlanStatus, ResourceBody, Role, Severity, StateField, StateKey, StopReason, ToolContent,
+    ToolKind, ToolStatus,
 };
 use core_schema::hex::hex;
 use core_schema::term::TermEntry;
@@ -259,21 +259,30 @@ pub enum BlockView {
     Thinking {
         text: String,
     },
+    /// Pull `blob` with its `size` to show it.
     Image {
         blob: String,
+        size: u64,
         mime: String,
+        width: Option<u32>,
+        height: Option<u32>,
     },
     Audio {
         blob: String,
+        size: u64,
         mime: String,
     },
     Link {
         uri: String,
         name: String,
     },
+    /// Embedded contents: `text` inline, or a `blob` of `size` bytes.
     Resource {
         uri: String,
+        mime: Option<String>,
         text: Option<String>,
+        blob: Option<String>,
+        size: Option<u64>,
     },
     /// A skill the user invoked.
     Skill {
@@ -404,10 +413,14 @@ fn block(content: &BlockContent) -> BlockView {
         BlockContent::Thinking(text) => BlockView::Thinking { text: text.clone() },
         BlockContent::Image(image) => BlockView::Image {
             blob: hex(&image.blob.0),
+            size: image.size,
             mime: image.mime.clone(),
+            width: image.pixels.map(|(w, _)| w),
+            height: image.pixels.map(|(_, h)| h),
         },
         BlockContent::Audio(audio) => BlockView::Audio {
             blob: hex(&audio.blob.0),
+            size: audio.size,
             mime: audio.mime.clone(),
         },
         BlockContent::ResourceLink(link) => BlockView::Link {
@@ -415,13 +428,19 @@ fn block(content: &BlockContent) -> BlockView {
             name: link.title.clone().unwrap_or_else(|| link.name.clone()),
         },
         BlockContent::Skill(name) => BlockView::Skill { name: name.clone() },
-        BlockContent::Resource(resource) => BlockView::Resource {
-            uri: resource.uri.clone(),
-            text: match &resource.body {
-                core_schema::event::ResourceBody::Text(text) => Some(text.clone()),
-                core_schema::event::ResourceBody::Blob(_) => None,
-            },
-        },
+        BlockContent::Resource(resource) => {
+            let (text, blob, size) = match &resource.body {
+                ResourceBody::Text(text) => (Some(text.clone()), None, None),
+                ResourceBody::Blob { hash, size } => (None, Some(hex(&hash.0)), Some(*size)),
+            };
+            BlockView::Resource {
+                uri: resource.uri.clone(),
+                mime: resource.mime.clone(),
+                text,
+                blob,
+                size,
+            }
+        }
     }
 }
 

@@ -132,6 +132,12 @@ class Cockpit private constructor(
             blob: String?,
             error: String?,
         ) = log("upload $ticket: $blob ${error.orEmpty()}")
+
+        override fun onBlob(
+            ticket: ULong,
+            bytes: ByteArray?,
+            error: String?,
+        ) = log("blob $ticket: ${bytes?.size} ${error.orEmpty()}")
     }
 
     companion object {

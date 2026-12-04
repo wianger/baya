@@ -9,7 +9,7 @@ pub mod engine;
 mod push;
 mod views;
 
-pub use core::{Answer, CockpitCore, CoreError, CoreListener, SearchHitView};
+pub use core::{Answer, Attachment, CockpitCore, CoreError, CoreListener, SearchHitView};
 pub use push::{PushCore, PushError, PushNotice};
 pub use views::{
     ApprovalOptionView, ApprovalView, BlockView, EntryView, HostView, LivenessView, PhaseView,

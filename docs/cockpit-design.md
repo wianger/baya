@@ -805,3 +805,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - 真实拨号器走 Tailnet：手机的 VPN 承载普通 TCP，地址解析后连 `COCKPIT_PORT`。
 - **`PushCore`**（无需 `CockpitCore` 在跑）：`open_push(kid, ct)` 用 `hosts.db` 的密钥打开，kid 不符或解密失败为 `Sealed`；审批推送首次出现才显示，`ttl_secs = 0` 视为已过期；取消推送原样交出。`resolve_approval` 阻塞至多 20 s：有 `CockpitCore` 在跑就经它的链路（引擎新增 `ask_waiting`，回答直接交给等待者），主机未连则自己按 `hosts.db` 的地址逐个短连一次、只发这一个 Ch0 请求、得到回答即关闭；链路对端不是该主机即跳过。
 - **测试**：store-sqlite 五个单元测试（版本拒绝 / 重建、镜像取大、去重过期等）；mobile-ffi 单元测试覆盖推送开启、重复、他人密钥、畸形输入、密钥持久，以及会话差量只带变化；新 e2e `engine`：主机问候、推送登记、创建并打开会话（历史后实时）、第二轮实时到达、3 MiB 上传哈希一致、Shutdown 后 `Settled`；断开主机后重启引擎从 `hosts.db` 认得主机、从 `mirror.db` 显示会话为 `Offline`；另一用例在私有 hc 上运行、Attach、输入回显并 Kill 终端。
+
+### 2026-12-04 · 修复：块里的 blob 引用带上字节数；手机拉取 blob
+
+- **问题**（P5 起潜伏）：`ImageRef`、`MediaRef` 与 `ResourceBody::Blob` 只有哈希，没有字节数。而 blob 存储按约定只交出与宣告大小完全一致的内容（炸弹防护），于是：worker 把提示里的附件读回给 Agent 时以上限 `MAX_ATTACHMENT` 作“大小”去取，必然失败，带图片的提示从未能送达 Agent；客户端也无从经 Bulk `Blob` 拉取 Agent 给的图片。没有测试走过这条路。
+- **修法**（零兼容，契约已刷新）：三者都带 `size: u64`（解压后字节数，与 `BlobRef.size` 同名）；`ImageRef` 原来表示像素的 `size` 改名 `pixels`。worker 生成引用时记下字节数，读回附件时按引用的 `size` 精确取，超过 `MAX_ATTACHMENT` 直接拒绝而不读。
+- **引擎**：新增 `fetch(host, ticket, hash, size)` → `Update::Fetched`：经 Bulk `Blob` 分块收齐，超出宣告大小即失败，收完核对大小与哈希；手机单个 blob 上限 64 MiB；链路断开时与上传一样回失败。UniFFI 面：`fetch_blob` / `on_blob`；`BlockView` 的图片、音频、内嵌资源带上 blob 与大小；`prompt` / `steer` / `create_session` 接受 `Attachment{blob, size, mime, name}`，按 MIME 成为图片、音频或内嵌文件块。
+- **测试**：假 Agent 的 `echo` 把提示里的图片原样回显；e2e `engine` 上传 3 MiB → 以图片块提示 → Agent 收到并回显 → 会话里出现同一哈希与大小的图片 → 拉回的字节与上传的一致；以错误大小拉取被拒。

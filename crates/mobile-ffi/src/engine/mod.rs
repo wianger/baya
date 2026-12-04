@@ -157,6 +157,11 @@ pub enum Update {
         ticket: u64,
         result: Result<BlobHash, String>,
     },
+    /// A blob's bytes, checked against its hash, or why not.
+    Fetched {
+        ticket: u64,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// What the engine is told.
@@ -188,6 +193,12 @@ pub(crate) enum Msg {
         ticket: u64,
         mime: String,
         bytes: Vec<u8>,
+    },
+    Fetch {
+        host: DeviceId,
+        ticket: u64,
+        hash: BlobHash,
+        size: u64,
     },
     Term(terms::TermMsg),
     // From links.
@@ -315,6 +326,17 @@ impl Engine {
             ticket,
             mime,
             bytes,
+        });
+    }
+
+    /// Pulls the blob `hash` of `size` bytes from `host`; it comes as
+    /// [`Update::Fetched`] with `ticket`.
+    pub fn fetch(&self, host: DeviceId, ticket: u64, hash: BlobHash, size: u64) {
+        self.send(Msg::Fetch {
+            host,
+            ticket,
+            hash,
+            size,
         });
     }
 
@@ -549,6 +571,12 @@ impl<D: Dialer> State<D> {
                 mime,
                 bytes,
             } => self.upload(host, ticket, mime, &bytes),
+            Msg::Fetch {
+                host,
+                ticket,
+                hash,
+                size,
+            } => self.fetch(host, ticket, hash, size),
             Msg::Term(msg) => self.term(msg),
             Msg::DialFailed { target, failure } => {
                 if let Target::Seed(address) = target {

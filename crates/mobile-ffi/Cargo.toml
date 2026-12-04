@@ -12,6 +12,7 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 base64 = { workspace = true }
+blake3 = { workspace = true }
 core-ports = { path = "../core-ports" }
 core-reducer = { path = "../core-reducer" }
 core-schema = { path = "../core-schema" }

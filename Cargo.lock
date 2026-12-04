@@ -1598,6 +1598,7 @@ name = "mobile-ffi"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "core-ports",
  "core-reducer",
  "core-schema",

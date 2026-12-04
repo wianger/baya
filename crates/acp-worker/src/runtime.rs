@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use core_ports::{BlobStore, Clock, EventStore, PortError, PortResult, Rng};
 use core_schema::event::{Block, BlockContent, ResourceBody, Severity};
-use core_schema::ids::SessionId;
+use core_schema::ids::{BlobHash, SessionId};
 use core_schema::live::LiveBody;
 use core_schema::worker::{
     CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
@@ -26,6 +26,16 @@ use crate::patch::Canonical;
 
 /// No prompt attachment is read back larger than this.
 const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
+
+/// A prompt attachment's bytes, refused when it says it is too large.
+async fn attachment<B: BlobStore>(blobs: &B, hash: BlobHash, size: u64) -> PortResult<Vec<u8>> {
+    if size > MAX_ATTACHMENT {
+        return Err(PortError::Refused(format!(
+            "an attachment of {size} bytes is over {MAX_ATTACHMENT}"
+        )));
+    }
+    blobs.get(hash, size).await
+}
 
 /// What the runtime needs from the host.
 pub struct Ports<S, B, C> {
@@ -274,12 +284,12 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             // A prompt has no thinking of its own.
             BlockContent::Thinking(_) => return Ok(None),
             BlockContent::Image(image) => OutBlock::Image {
-                data: blobs.get(image.blob, MAX_ATTACHMENT).await?,
+                data: attachment(blobs, image.blob, image.size).await?,
                 mime: image.mime.clone(),
                 uri: image.uri.clone(),
             },
             BlockContent::Audio(audio) => OutBlock::Audio {
-                data: blobs.get(audio.blob, MAX_ATTACHMENT).await?,
+                data: attachment(blobs, audio.blob, audio.size).await?,
                 mime: audio.mime.clone(),
             },
             BlockContent::ResourceLink(link) => OutBlock::Link(link.clone()),
@@ -289,8 +299,8 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     mime: resource.mime.clone(),
                     text: text.clone(),
                 },
-                ResourceBody::Blob(hash) => {
-                    let data = blobs.get(*hash, MAX_ATTACHMENT).await?;
+                ResourceBody::Blob { hash, size } => {
+                    let data = attachment(blobs, *hash, *size).await?;
                     let textual = resource
                         .mime
                         .as_deref()

@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cockpitd::daemon::Handle;
 use core_reducer::TimelineItem;
 use core_schema::control::{NewSession, Place, Reply, SessionCommand};
-use core_schema::event::BlockContent;
-use core_schema::ids::{DeviceId, PromptId, SessionId};
+use core_schema::event::{Block, BlockContent, ImageRef, Role};
+use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId};
 use core_schema::worker::WorkerReply;
 use isolated::Isolated;
 use mobile_ffi::engine::{
@@ -228,7 +228,8 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     .await;
 }
 
-/// A second turn shows up live; an upload is stored.
+/// A second turn shows up live; an upload is stored, sent to the agent
+/// in a prompt, and the image the agent shows back pulled again.
 async fn drive(
     engine: &Engine,
     updates: &mut mpsc::UnboundedReceiver<Update>,
@@ -265,6 +266,69 @@ async fn drive(
     })
     .await;
     assert_eq!(hash.0, *blake3::hash(&bytes).as_bytes());
+
+    engine.ask(
+        host,
+        5,
+        Ask::Command {
+            session: id,
+            command: SessionCommand::Prompt {
+                id: PromptId([5; 16]),
+                content: vec![
+                    Block {
+                        id: BlockId(0),
+                        content: BlockContent::Text("look".to_owned()),
+                    },
+                    Block {
+                        id: BlockId(1),
+                        content: BlockContent::Image(ImageRef {
+                            blob: hash,
+                            size: bytes.len() as u64,
+                            mime: "image/png".to_owned(),
+                            pixels: None,
+                            uri: None,
+                        }),
+                    },
+                ],
+            },
+        },
+    );
+    let shown = session(updates, says("echo: look")).await;
+    let image = images(&shown);
+    assert_eq!(image.len(), 1, "the agent shows the image back");
+    assert_eq!((image[0].blob, image[0].size), (hash, bytes.len() as u64));
+    engine.fetch(host, 6, image[0].blob, image[0].size);
+    let pulled = until(updates, |u| match u {
+        Update::Fetched { ticket: 6, result } => Some(result.clone().unwrap()),
+        _ => None,
+    })
+    .await;
+    assert!(pulled == bytes, "the pulled blob is the uploaded one");
+    // A wrong size is refused rather than trusted.
+    engine.fetch(host, 7, hash, 5);
+    let refused = until(updates, |u| match u {
+        Update::Fetched { ticket: 7, result } => Some(result.is_err()),
+        _ => None,
+    })
+    .await;
+    assert!(refused, "a wrong size is refused");
+}
+
+/// The images agents said in an open session.
+fn images(open: &OpenSession) -> Vec<ImageRef> {
+    open.view
+        .timeline
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::Message(m) if m.role == Role::Agent => Some(m),
+            _ => None,
+        })
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match &b.content {
+            BlockContent::Image(image) => Some(image.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_schema::control::{NewSession, Place, Reply, SessionCommand};
-use core_schema::event::{Block, BlockContent, Decision};
+use core_schema::event::{
+    Block, BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody,
+};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
-    BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
+    BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
 };
 use core_schema::worker::{ConfigValue, WorkerError, WorkerReply};
 use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, TcpLink};
@@ -50,6 +52,8 @@ pub trait CoreListener: Send + Sync {
     fn on_term_detached(&self, host: String, term: u32, why: String);
     /// An upload stored as `blob`, or why not.
     fn on_uploaded(&self, ticket: u64, blob: Option<String>, error: Option<String>);
+    /// A blob's bytes, checked against its hash, or why not.
+    fn on_blob(&self, ticket: u64, bytes: Option<Vec<u8>>, error: Option<String>);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -157,11 +161,60 @@ fn session(id: &str) -> Result<SessionId, CoreError> {
         .ok_or_else(|| invalid("session", id))
 }
 
-fn text(prompt: String) -> Vec<Block> {
-    vec![Block {
-        id: BlockId(0),
-        content: BlockContent::Text(prompt),
-    }]
+/// A blob uploaded with [`CockpitCore::upload`], to send with a prompt.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Attachment {
+    pub blob: String,
+    pub size: u64,
+    pub mime: String,
+    /// What the user called it: a file name, say.
+    pub name: String,
+}
+
+/// A prompt's blocks: its text, if any, then each attachment, an image,
+/// audio or an embedded file by its MIME type.
+fn blocks(text: String, attachments: Vec<Attachment>) -> Result<Vec<Block>, CoreError> {
+    let mut contents = Vec::new();
+    if !text.trim().is_empty() {
+        contents.push(BlockContent::Text(text));
+    }
+    for a in attachments {
+        let blob = unhex(&a.blob)
+            .map(BlobHash)
+            .ok_or_else(|| invalid("blob", &a.blob))?;
+        contents.push(if a.mime.starts_with("image/") {
+            BlockContent::Image(ImageRef {
+                blob,
+                size: a.size,
+                mime: a.mime,
+                pixels: None,
+                uri: None,
+            })
+        } else if a.mime.starts_with("audio/") {
+            BlockContent::Audio(MediaRef {
+                blob,
+                size: a.size,
+                mime: a.mime,
+            })
+        } else {
+            BlockContent::Resource(Resource {
+                uri: a.name,
+                mime: Some(a.mime),
+                body: ResourceBody::Blob {
+                    hash: blob,
+                    size: a.size,
+                },
+            })
+        });
+    }
+    Ok(contents
+        .into_iter()
+        .zip(0..)
+        .map(|(content, id)| Block {
+            id: BlockId(id),
+            content,
+        })
+        .collect())
 }
 
 /// Dials hosts over the Tailnet: the phone's VPN carries plain TCP.
@@ -246,6 +299,10 @@ impl Teller {
             Update::Detached { host, term, why } => {
                 l.on_term_detached(host.to_string(), term.0, why);
             }
+            Update::Fetched { ticket, result } => match result {
+                Ok(bytes) => l.on_blob(ticket, Some(bytes), None),
+                Err(why) => l.on_blob(ticket, None, Some(why)),
+            },
             Update::Uploaded { ticket, result } => match result {
                 Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
                 Err(why) => l.on_uploaded(ticket, None, Some(why)),
@@ -382,17 +439,14 @@ impl CockpitCore {
         base: Option<String>,
         mode: Option<String>,
         prompt: String,
+        attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
         let place = match (directory, repo) {
             (Some(path), None) => Place::Directory { path },
             (None, Some(repo)) => Place::Worktree { repo, base },
             _ => return Err(invalid("place", "give a directory or a repository")),
         };
-        let prompt = if prompt.trim().is_empty() {
-            Vec::new()
-        } else {
-            text(prompt)
-        };
+        let prompt = blocks(prompt, attachments)?;
         self.ask(
             host,
             Ask::Create(NewSession {
@@ -411,7 +465,14 @@ impl CockpitCore {
     ///
     /// # Panics
     /// The OS has no randomness.
-    pub fn prompt(&self, host: &str, session: &str, text: String) -> Result<u64, CoreError> {
+    pub fn prompt(
+        &self,
+        host: &str,
+        session: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<u64, CoreError> {
+        let content = blocks(text, attachments)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).expect("the OS provides randomness");
         self.command(
@@ -419,7 +480,7 @@ impl CockpitCore {
             session,
             SessionCommand::Prompt {
                 id: PromptId(id),
-                content: self::text(text),
+                content,
             },
         )
     }
@@ -434,13 +495,15 @@ impl CockpitCore {
         session: &str,
         turn: u32,
         text: String,
+        attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
+        let content = blocks(text, attachments)?;
         self.command(
             host,
             session,
             SessionCommand::Steer {
                 turn: TurnId(turn),
-                content: self::text(text),
+                content,
             },
         )
     }
@@ -585,6 +648,21 @@ impl CockpitCore {
         let host = device(host)?;
         let ticket = self.ticket();
         self.engine.upload(host, ticket, mime, bytes);
+        Ok(ticket)
+    }
+
+    /// Pulls a blob a view names, with its size; it comes through
+    /// [`CoreListener::on_blob`] with the ticket returned.
+    ///
+    /// # Errors
+    /// An unknown host or a malformed blob ID.
+    pub fn fetch_blob(&self, host: &str, blob: &str, size: u64) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let hash = unhex(blob)
+            .map(BlobHash)
+            .ok_or_else(|| invalid("blob", blob))?;
+        let ticket = self.ticket();
+        self.engine.fetch(host, ticket, hash, size);
         Ok(ticket)
     }
 

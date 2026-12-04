@@ -88,7 +88,8 @@ pub enum Step {
     /// Like [`Step::Mcp`], with the call read from the prompt's text as
     /// `{"tool": …, "arguments": {…}}`; message IDs are numbered per turn.
     McpFromPrompt,
-    /// Says `echo: <the prompt's text>`.
+    /// Says `echo: <the prompt's text>`, then shows back each image of
+    /// the prompt.
     Echo,
     /// Runs `argv` in a client terminal (v1 `terminal/*`): creates it,
     /// waits for the exit, reads the output and releases it, then says
@@ -597,9 +598,30 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     "content": { "type": "text", "text": text },
                 }))
                 .await?;
+                for image in self.prompt_images() {
+                    self.update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": message,
+                        "content": image,
+                    }))
+                    .await?;
+                }
             }
         }
         Ok(true)
+    }
+
+    /// The image blocks of the latest prompt, as sent.
+    fn prompt_images(&self) -> Vec<Value> {
+        self.log
+            .prompts
+            .last()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+            .cloned()
+            .collect()
     }
 
     /// The text of the latest prompt.
