@@ -108,6 +108,8 @@ jobs:
       - run: cargo test --workspace --locked
       # Real worker, daemon and agent processes, killed and restarted.
       - run: cargo xtask e2e
+        env:
+          RUST_BACKTRACE: "1"
       - run: cargo xtask check-layers
 
   deny:

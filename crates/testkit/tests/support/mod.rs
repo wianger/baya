@@ -423,11 +423,33 @@ impl Client {
         client
     }
 
-    pub(crate) async fn until<T>(&mut self, mut pick: impl FnMut(&FromWorker) -> Option<T>) -> T {
+    /// The first frame `pick` takes. A timeout names the caller and the
+    /// last frames that came instead.
+    #[track_caller]
+    pub(crate) fn until<T>(
+        &mut self,
+        pick: impl FnMut(&FromWorker) -> Option<T>,
+    ) -> impl Future<Output = T> {
+        let caller = std::panic::Location::caller();
+        self.until_from(caller, pick)
+    }
+
+    async fn until_from<T>(
+        &mut self,
+        caller: &'static std::panic::Location<'static>,
+        mut pick: impl FnMut(&FromWorker) -> Option<T>,
+    ) -> T {
         let (frames, gaps) = (&mut self.frames, &mut self.gaps);
-        tokio::time::timeout(self.wait, async {
+        let mut recent: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let waited = tokio::time::timeout(self.wait, async {
             loop {
                 let frame = frames.recv().await.expect("the worker went away");
+                if recent.len() == 8 {
+                    recent.pop_front();
+                }
+                let mut shown = format!("{frame:?}");
+                shown.truncate(300);
+                recent.push_back(shown);
                 if let FromWorker::Live(LiveBody::Event(p)) = &frame
                     && let Event::Notice(n) = &p.event
                     && let core_schema::event::NoticeSource::AdapterGap { raw } = &n.source
@@ -439,8 +461,13 @@ impl Client {
                 }
             }
         })
-        .await
-        .expect("timed out")
+        .await;
+        waited.unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting at {caller}; the last frames:\n{}",
+                Vec::from(recent).join("\n")
+            )
+        })
     }
 
     pub(crate) async fn ask(&mut self, request: WorkerRequest) -> Result<WorkerReply, WorkerError> {
