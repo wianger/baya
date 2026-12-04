@@ -901,3 +901,12 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **心跳节奏**（选定方案时一并说定的“延长后台心跳”）：新保留长度字 `0xFFFF_FFFB` + u32 BE 毫秒（0 = 各用自己的），`Transport::pace(Option<Duration>)`。监督者收到本侧或对端的节奏后改用它，范围夹在本侧默认心跳与 `PACE_MAX`（300 s）之间：对端只能让本侧放慢，不能加快。引擎 `set_away`：应用不在前台时全部连接用 `AWAY_PACE`（120 s），之后新建的连接一建立就用；回到前台恢复默认。Kotlin 侧由 `Presences.visible` 驱动 `CockpitCore.set_foreground`。内存传输记录最近一次节奏供测试断言。
 - **测试**：net-tailscale 新增节奏双向生效、上下限与恢复默认，wire 往返覆盖 pace（含超出 u32 毫秒）；新 testkit 测试 `phone_engine`（脚本化主机）：断线重连期间审批不变、重连后按主机清单替换（把旧逻辑放回时失败）；离开前台时现有与新建连接都被放慢、回来后恢复。删除推送相关测试：store 的推送注册与去重、net 的 relay、e2e `push`，approvals 与 network e2e 去掉推送断言。`HoldTest` 改为两例。
 - **Android lint**：`app_name` 标为不翻译（品牌名），lint 由此无错误；缺应用图标与 `dataExtractionRules` 两条警告照旧。
+- **真机已验证**（Pixel 10a ↔ WSL 主机）：
+  - 旧版 `hosts.db` 显示重置页（重置前已备份），重置后重新添加主机，直连。
+  - 静默常驻通知“保持与 1 台主机的连接”。
+  - 后台 4 分钟以上连接不断，主机侧 `ss` 显示约每 120 s 才收到一次；回到前台恢复 15 s。
+  - `kill -9` 进程后服务 5 s 内由 `START_STICKY` 重启，连接恢复，并沿用 120 s 节奏。
+  - 应用关闭时覆盖安装，`MY_PACKAGE_REPLACED` 恢复服务与连接；点了“断开”后再覆盖安装则不恢复，打开应用即重连。
+  - “断开”立即停止服务；约 35 s 后 Android 冻结缓存进程，连接由手机一侧关闭（主机记“closed by the peer”）。core 不另行主动断开，依赖系统冻结。
+  - 锁屏审批出现后重启 cockpitd：重连后通知仍是同一条记录、`when` 不变（未撤下、未再响铃）；从锁屏“允许”后通知显示“已发送”并消失，会话日志记有该设备的 `ApprovalResolved`（allow-once），命令执行完成。
+  - 未验证：真实重启手机后的 `BOOT_COMPLETED`（shell 发不了受保护广播；与 `MY_PACKAGE_REPLACED` 走同一接收器与同一判断）。
