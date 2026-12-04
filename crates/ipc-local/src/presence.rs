@@ -24,6 +24,7 @@ use core_schema::worker::WorkerRecord;
 
 const LOCK: &str = "lock";
 const RECORD: &str = "worker";
+const ROOT_LOCK: &str = "cockpitd.lock";
 /// A claim waits this long for a scan to let go: 1 s in all.
 const CLAIM_TRIES: u32 = 50;
 const CLAIM_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
@@ -61,6 +62,34 @@ fn remove(path: &Path) -> PortResult<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(path, &e)),
+    }
+}
+
+/// Exclusive use of a host's data directory: cockpitd holds it for as long
+/// as it runs, `cockpit reset-store` while it deletes. The lock file is
+/// `<run dir>/cockpitd.lock`, released by the OS however the holder dies.
+#[derive(Debug)]
+pub struct RootLock {
+    _lock: File,
+}
+
+impl RootLock {
+    /// Takes the data directory whose run directory is `run_dir`.
+    ///
+    /// # Errors
+    /// [`PortError::Refused`] while another process holds it.
+    pub fn claim(run_dir: &Path) -> PortResult<Self> {
+        create_dir(run_dir)?;
+        let path = run_dir.join(ROOT_LOCK);
+        let lock = open_lock(&path, true).map_err(|e| io_error(&path, &e))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Self { _lock: lock }),
+            Err(TryLockError::WouldBlock) => Err(PortError::Refused(format!(
+                "{} is held: cockpitd runs, or a reset is under way",
+                path.display()
+            ))),
+            Err(TryLockError::Error(e)) => Err(io_error(&path, &e)),
+        }
     }
 }
 

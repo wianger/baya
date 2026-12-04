@@ -7,8 +7,8 @@ use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
 use futures::executor::block_on;
 use rusqlite::Connection;
 use store_sqlite::{
-    Access, FileBlobStore, INDEX_DB_VERSION, OpenError, SqliteEventStore, SqliteIndexStore,
-    StoreRoot,
+    Access, FileBlobStore, HostPush, INDEX_DB_VERSION, OpenError, SqliteEventStore,
+    SqliteIndexStore, StaleStore, StoreRoot,
 };
 use testkit::contract;
 
@@ -117,6 +117,42 @@ fn logs_from_another_build_are_refused() {
         SqliteEventStore::open(&root, ID, Access::Reader),
         Err(OpenError::VersionMismatch { .. })
     ));
+}
+
+#[test]
+fn stale_stores_are_listed_without_touching_them_and_removed_whole() {
+    let (_dir, root) = root();
+    assert_eq!(root.stale_stores().unwrap(), []);
+    let old = SessionId([0x01; 16]);
+    drop(SqliteEventStore::create(&root, &contract::origin(old)).unwrap());
+    drop(SqliteEventStore::create(&root, &contract::origin(ID)).unwrap());
+    drop(HostPush::open(&root).unwrap());
+    assert_eq!(root.stale_stores().unwrap(), []);
+
+    let conn = Connection::open(root.session_path(old)).unwrap();
+    conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+        .unwrap();
+    drop(conn);
+    let conn = Connection::open(root.push_path()).unwrap();
+    conn.pragma_update(None, "user_version", 99).unwrap();
+    drop(conn);
+    let bytes = std::fs::read(root.session_path(old)).unwrap();
+
+    let stale = root.stale_stores().unwrap();
+    let stores: Vec<_> = stale.iter().map(|s| s.store).collect();
+    assert_eq!(stores, [StaleStore::Session(old), StaleStore::Push]);
+    assert_eq!(stale[1].mismatch.found, "layout 99");
+    // Looking changed nothing.
+    assert_eq!(std::fs::read(root.session_path(old)).unwrap(), bytes);
+
+    for store in &stale {
+        store.remove().unwrap();
+    }
+    assert!(!root.session_path(old).exists());
+    assert!(!root.push_path().exists());
+    assert_eq!(root.session_ids().unwrap(), [ID]);
+    assert_eq!(root.stale_stores().unwrap(), []);
+    SqliteEventStore::open(&root, ID, Access::Reader).unwrap();
 }
 
 #[test]

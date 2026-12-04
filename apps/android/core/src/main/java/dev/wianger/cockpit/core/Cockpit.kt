@@ -5,7 +5,9 @@ import android.os.LocaleList
 import android.util.Log
 import android.util.LruCache
 import androidx.core.content.edit
+import dev.wianger.cockpit.core.link.Links
 import dev.wianger.cockpit.core.push.Firebase
+import dev.wianger.cockpit.core.push.LiveApprovals
 import dev.wianger.cockpit.core.push.Turns
 import dev.wianger.cockpit.ffi.Answer
 import dev.wianger.cockpit.ffi.ApprovalView
@@ -18,6 +20,7 @@ import dev.wianger.cockpit.ffi.SessionRow
 import dev.wianger.cockpit.ffi.TermView
 import dev.wianger.cockpit.ffi.TerminalException
 import dev.wianger.cockpit.ffi.UnreachedView
+import dev.wianger.cockpit.ffi.resetHosts
 import dev.wianger.cockpit.ffi.setTerminalFonts
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -85,6 +88,11 @@ class Cockpit private constructor(
     @Volatile
     private var fontsSet = false
 
+    private val viewsState = MutableStateFlow(Views(sessions = 0, terminals = 0))
+
+    /** How many sessions and terminals the app is showing. */
+    internal val views: StateFlow<Views> = viewsState.asStateFlow()
+
     private val answers = Waiters<Outcome>()
     private val uploads = Waiters<Got<String>>()
     private val blobs = Waiters<Got<ByteArray>>()
@@ -105,6 +113,8 @@ class Cockpit private constructor(
     init {
         val turns = Turns(app)
         scope.launch { inbox.collect { turns.show(it) } }
+        Links.start(app, this)
+        LiveApprovals.start(app, this)
     }
 
     /** Links to [address], an IP address or MagicDNS name, from now on. */
@@ -127,7 +137,10 @@ class Cockpit private constructor(
                 held.holders += 1
                 held.state to (held.holders == 1)
             }
-        if (first) call { core.openSession(host, session) }
+        if (first) {
+            viewsState.update { it.copy(sessions = it.sessions + 1) }
+            call { core.openSession(host, session) }
+        }
         return flow.asStateFlow()
     }
 
@@ -142,7 +155,10 @@ class Cockpit private constructor(
                 held.holders -= 1
                 (held.holders == 0).also { if (it) open.remove(key) }
             }
-        if (last) call { core.closeSession(host, session) }
+        if (last) {
+            viewsState.update { it.copy(sessions = it.sessions - 1) }
+            call { core.closeSession(host, session) }
+        }
     }
 
     suspend fun createSession(
@@ -295,17 +311,21 @@ class Cockpit private constructor(
         detachedState.update { it - (host to terminal) }
         val settings = renderSettings(fontPx, colors, renderPrefs.value)
         return try {
-            Got.Ok(
-                LiveTerminal { listener ->
-                    core.openTerminal(
-                        host,
-                        terminal.toUInt(),
-                        settings,
-                        LocaleList.getDefault().toLanguageTags(),
-                        listener,
-                    )
-                },
-            )
+            val live =
+                LiveTerminal(
+                    open = { listener ->
+                        core.openTerminal(
+                            host,
+                            terminal.toUInt(),
+                            settings,
+                            LocaleList.getDefault().toLanguageTags(),
+                            listener,
+                        )
+                    },
+                    onClose = { viewsState.update { it.copy(terminals = it.terminals - 1) } },
+                )
+            viewsState.update { it.copy(terminals = it.terminals + 1) }
+            Got.Ok(live)
         } catch (e: TerminalException) {
             Got.Failed(e.message.orEmpty())
         }
@@ -475,10 +495,49 @@ class Cockpit private constructor(
                 }
             }
 
+        /**
+         * The core, or why it cannot start: hosts stored by another build,
+         * which only [resetHosts] gets past.
+         */
+        fun boot(context: Context): Boot =
+            try {
+                Boot.Ready(get(context))
+            } catch (e: CoreException.StaleHosts) {
+                Boot.StaleHosts(found = e.found, expected = e.expected)
+            }
+
+        /** Deletes the hosts the phone stored, and its push key; see [boot]. */
+        fun resetHosts(context: Context): Got<Unit> =
+            try {
+                resetHosts(context.applicationContext.filesDir.absolutePath)
+                Got.Ok(Unit)
+            } catch (e: CoreException) {
+                Got.Failed(e.message.orEmpty())
+            }
+
         /** The core, if this process started it. */
         internal fun running(): Cockpit? = instance
     }
 }
+
+/** How starting the core went. */
+sealed interface Boot {
+    data class Ready(
+        val cockpit: Cockpit,
+    ) : Boot
+
+    /** The hosts were stored by another build of the app. */
+    data class StaleHosts(
+        val found: String,
+        val expected: String,
+    ) : Boot
+}
+
+/** What the app is showing, open until closed. */
+internal data class Views(
+    val sessions: Int,
+    val terminals: Int,
+)
 
 /** Calls whose answers come later, by ticket. An answer may beat its waiter. */
 private class Waiters<T> {

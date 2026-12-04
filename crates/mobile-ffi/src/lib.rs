@@ -13,7 +13,9 @@ mod push;
 mod terminal;
 mod views;
 
-pub use core::{Answer, Attachment, CockpitCore, CoreError, CoreListener, SearchHitView};
+pub use core::{
+    Answer, Attachment, CockpitCore, CoreError, CoreListener, SearchHitView, reset_hosts,
+};
 pub use keys::{KeyView, ModsView};
 pub use push::{PushCore, PushError, PushNotice};
 pub use terminal::{

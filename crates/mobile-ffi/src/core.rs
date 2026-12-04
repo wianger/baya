@@ -5,7 +5,7 @@
 //! ticket, which its answer carries.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -19,7 +19,7 @@ use core_schema::ids::{
 };
 use core_schema::worker::{ConfigValue, WorkerError, WorkerReply};
 use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, TcpLink};
-use store_sqlite::{Mirror, PhoneHosts};
+use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, RunTerm, Update};
 use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
@@ -142,6 +142,10 @@ pub enum CoreError {
     AlreadyRunning,
     #[error("the core cannot start: {reason}")]
     Start { reason: String },
+    /// The phone's hosts were stored by another build of the app, which
+    /// this one refuses to read; [`reset_hosts`] deletes them.
+    #[error("the hosts were stored by another build ({found}; this build uses {expected})")]
+    StaleHosts { found: String, expected: String },
     #[error("{what} is not valid: {value}")]
     Invalid { what: String, value: String },
 }
@@ -380,6 +384,35 @@ impl CockpitCore {
     }
 }
 
+pub(crate) const HOSTS_DB: &str = "hosts.db";
+
+fn open_hosts(dir: &Path) -> Result<PhoneHosts, CoreError> {
+    PhoneHosts::open(&dir.join(HOSTS_DB)).map_err(|e| match e {
+        OpenError::VersionMismatch {
+            found, expected, ..
+        } => CoreError::StaleHosts { found, expected },
+        e => CoreError::Start {
+            reason: e.to_string(),
+        },
+    })
+}
+
+/// Deletes the hosts the phone stored, and its push key with them: what
+/// [`CoreError::StaleHosts`] asks for. Hosts are added again by hand.
+///
+/// # Errors
+/// A core runs, or the store cannot be deleted.
+#[uniffi::export]
+pub fn reset_hosts(data_dir: String) -> Result<(), CoreError> {
+    let slot = CORE.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.upgrade().is_some() {
+        return Err(CoreError::AlreadyRunning);
+    }
+    PhoneHosts::remove(&PathBuf::from(data_dir).join(HOSTS_DB)).map_err(|e| CoreError::Start {
+        reason: e.to_string(),
+    })
+}
+
 #[uniffi::export]
 impl CockpitCore {
     /// Starts the process's core on the stores in `data_dir`.
@@ -397,7 +430,7 @@ impl CockpitCore {
         }
         let start = |reason: String| CoreError::Start { reason };
         let dir = PathBuf::from(data_dir);
-        let hosts = PhoneHosts::open(&dir.join("hosts.db")).map_err(|e| start(e.to_string()))?;
+        let hosts = open_hosts(&dir)?;
         let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH)
             .map_err(|e| start(e.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -782,5 +815,25 @@ impl CockpitCore {
     ) -> Result<Arc<TerminalView>, TerminalError> {
         let host = device(host).map_err(|_| TerminalError::UnknownHost)?;
         TerminalView::open(self, (host, TermId(term)), settings, locales, listener)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_from_another_build_are_reported_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open_hosts(dir.path()).unwrap());
+        let conn = rusqlite::Connection::open(dir.path().join(HOSTS_DB)).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+        drop(conn);
+        assert!(matches!(
+            open_hosts(dir.path()),
+            Err(CoreError::StaleHosts { found, .. }) if found == "layout 99"
+        ));
+        reset_hosts(dir.path().to_string_lossy().into_owned()).unwrap();
+        open_hosts(dir.path()).unwrap();
     }
 }

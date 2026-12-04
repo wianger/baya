@@ -1,11 +1,25 @@
 [package]
 name = "cockpit-cli"
-description = "cockpit command-line tool: attach, reset-store, service."
+description = "cockpit command-line tool: reset-store."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+
+[[bin]]
+name = "cockpit"
+path = "src/main.rs"
+
+[dependencies]
+core-schema = { path = "../core-schema" }
+ipc-local = { path = "../ipc-local" }
+store-sqlite = { path = "../store-sqlite" }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+testkit = { path = "../testkit" }
 
 [lints]
 workspace = true

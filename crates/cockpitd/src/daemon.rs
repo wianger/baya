@@ -36,7 +36,7 @@ use core_schema::event::Event;
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
-use ipc_local::presence::{self, Found};
+use ipc_local::presence::{self, Found, RootLock};
 use store_sqlite::{Access, HostPush, SqliteEventStore, SqliteIndexStore, StoreRoot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -409,6 +409,8 @@ fn pipe<S: core_ports::SplitDuplex + 'static>(stream: S) -> crate::front::Pipe {
     reason = "holds channels and tasks; nothing to show"
 )]
 pub struct Daemon<I, P> {
+    /// The data directory is this daemon's alone while it runs.
+    _held: RootLock,
     ipc: I,
     push_sink: P,
     host: DeviceId,
@@ -496,6 +498,9 @@ pub async fn open<I, P>(
     reports: mpsc::UnboundedSender<Report>,
 ) -> Result<Daemon<I, P>, String> {
     let root = StoreRoot::new(settings.root.clone());
+    // Before any store is touched: a second daemon, or a reset under way,
+    // must not share them.
+    let held = RootLock::claim(&root.path().join("run")).map_err(|e| e.to_string())?;
     let config = Config::load(root.path()).map_err(|e| e.to_string())?;
     let push = HostPush::open(&root).map_err(|e| e.to_string())?;
     let host = settings.host;
@@ -537,6 +542,7 @@ pub async fn open<I, P>(
     clean_snapshots(&root);
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
+        _held: held,
         ipc,
         push_sink,
         host,

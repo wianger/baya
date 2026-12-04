@@ -11,7 +11,7 @@ use core_schema::ids::{DeviceId, UnixMillis};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::db::configure;
-use crate::layout::{OpenError, StoreRoot};
+use crate::layout::{Mismatch, OpenError, StoreRoot};
 
 /// Layout version of `host_push.db`.
 pub const HOST_PUSH_DB_VERSION: i32 = 1;
@@ -128,6 +128,38 @@ impl HostPush {
             }
         }
         Ok(Self { conn })
+    }
+
+    /// Whether `host_push.db` is from another build, read-only; `None`
+    /// also when there is none yet.
+    ///
+    /// # Errors
+    /// It exists but cannot be read.
+    pub(crate) fn probe(root: &StoreRoot) -> Result<Option<Mismatch>, OpenError> {
+        let path = root.push_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|source| OpenError::Sqlite {
+            path: path.clone(),
+            source,
+        })?;
+        let found: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|source| OpenError::Sqlite {
+                path: path.clone(),
+                source,
+            })?;
+        Ok(
+            (found != 0 && found != HOST_PUSH_DB_VERSION).then(|| Mismatch {
+                found: format!("layout {found}"),
+                expected: format!("layout {HOST_PUSH_DB_VERSION}"),
+            }),
+        )
     }
 
     /// Every registration, by device.

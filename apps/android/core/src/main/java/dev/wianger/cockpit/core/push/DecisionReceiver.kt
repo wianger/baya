@@ -96,6 +96,7 @@ class DecisionReceiver : BroadcastReceiver() {
         intent: Intent,
     ) {
         val decision = Decision.from(intent) ?: return
+        LiveApprovals.taken(decision.host, decision.requestId)
         ApprovalNotifications.deciding(context, decision)
         val work =
             OneTimeWorkRequestBuilder<DecideWorker>()

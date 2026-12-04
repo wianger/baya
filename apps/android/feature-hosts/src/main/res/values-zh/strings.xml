@@ -16,5 +16,5 @@
     <string name="hosts_upgrade">主机的协议版本不同，请同步升级两端。</string>
     <string name="hosts_title">主机</string>
     <string name="hosts_repos">仓库：%1$s</string>
-    <string name="hosts_push_unconfigured">此构建未配置 Firebase：只有应用打开时才能收到审批。</string>
+    <string name="hosts_push_unconfigured">此构建未配置 Firebase：只有保持着与主机的连接时才能收到审批，即应用在前台，或有轮次进行中、审批等待中，或离开时打开着会话或终端（30 分钟内）。</string>
 </resources>

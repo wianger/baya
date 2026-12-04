@@ -12,7 +12,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::db::{Db, configure, from_sql, sql, to_sql};
-use crate::layout::{OpenError, StoreRoot, hex};
+use crate::layout::{Mismatch, OpenError, StoreRoot, hex};
 use crate::lineage;
 
 /// Layout version of a session file. Event bodies are postcard, so a file
@@ -74,6 +74,55 @@ fn sqlite_err(path: &Path) -> impl Fn(rusqlite::Error) -> OpenError + '_ {
     move |source| OpenError::Sqlite {
         path: path.to_owned(),
         source,
+    }
+}
+
+/// Refuses a log another build wrote: another table layout, or events
+/// encoded for another wire schema.
+fn check_build(conn: &Connection, path: &Path) -> Result<(), OpenError> {
+    let err = sqlite_err(path);
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(&err)?;
+    if version != SESSION_DB_VERSION {
+        return Err(OpenError::VersionMismatch {
+            path: path.to_owned(),
+            found: format!("layout {version}"),
+            expected: format!("layout {SESSION_DB_VERSION}"),
+        });
+    }
+    let schema_hash: Vec<u8> = conn
+        .query_row("SELECT schema_hash FROM info WHERE id = 0", [], |r| {
+            r.get(0)
+        })
+        .map_err(&err)?;
+    if schema_hash != core_schema::SCHEMA_HASH {
+        return Err(OpenError::VersionMismatch {
+            path: path.to_owned(),
+            found: format!("schema {}", hex(&schema_hash)),
+            expected: format!("schema {}", core_schema::schema_hash_hex()),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the log at `path` is from another build, opening it read-only
+/// and changing nothing.
+///
+/// # Errors
+/// It cannot be read, or is not a session log.
+pub(crate) fn probe(path: &Path) -> Result<Option<Mismatch>, OpenError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_err(path))?;
+    match check_build(&conn, path) {
+        Ok(()) => Ok(None),
+        Err(OpenError::VersionMismatch {
+            found, expected, ..
+        }) => Ok(Some(Mismatch { found, expected })),
+        Err(e) => Err(e),
     }
 }
 
@@ -200,53 +249,23 @@ impl SqliteEventStore {
             path: path.clone(),
             reason,
         };
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(&err)?;
-        if version != SESSION_DB_VERSION {
-            return Err(OpenError::VersionMismatch {
-                path: path.clone(),
-                found: format!("layout {version}"),
-                expected: format!("layout {SESSION_DB_VERSION}"),
-            });
-        }
+        check_build(&conn, &path)?;
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .map_err(&err)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(corrupt(format!("journal_mode is {mode}, WAL required")));
         }
-        let (schema_hash, session, agent, created_at, raw): (
-            Vec<u8>,
-            Vec<u8>,
-            String,
-            i64,
-            lineage::Raw,
-        ) = conn
+        let (session, agent, created_at, raw): (Vec<u8>, String, i64, lineage::Raw) = conn
             .query_row(
                 &format!(
-                    "SELECT schema_hash, session, agent, created_at, {} FROM info WHERE id = 0",
+                    "SELECT session, agent, created_at, {} FROM info WHERE id = 0",
                     lineage::NAMES
                 ),
                 [],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        lineage::raw(r, 4)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, lineage::raw(r, 3)?)),
             )
             .map_err(&err)?;
-        if schema_hash != core_schema::SCHEMA_HASH {
-            return Err(OpenError::VersionMismatch {
-                path: path.clone(),
-                found: format!("schema {}", hex(&schema_hash)),
-                expected: format!("schema {}", core_schema::schema_hash_hex()),
-            });
-        }
         if session != id.0 {
             return Err(corrupt(format!("holds session {}", hex(&session))));
         }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use core_ports::PortError;
 use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRecord;
-use ipc_local::presence::{self, Found, Presence};
+use ipc_local::presence::{self, Found, Presence, RootLock};
 
 const CHILD_DIR: &str = "COCKPIT_PRESENCE_CHILD_DIR";
 
@@ -149,4 +149,14 @@ fn a_killed_worker_is_found_dead() {
             .exists(),
         "the dead worker's record is cleaned up"
     );
+}
+
+#[test]
+fn a_data_directory_has_one_holder_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let held = RootLock::claim(&run).unwrap();
+    assert!(matches!(RootLock::claim(&run), Err(PortError::Refused(_))));
+    drop(held);
+    RootLock::claim(&run).unwrap();
 }

@@ -18,6 +18,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -28,7 +31,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.wianger.cockpit.R
+import dev.wianger.cockpit.core.Boot
 import dev.wianger.cockpit.core.Cockpit
+import dev.wianger.cockpit.core.Got
 import dev.wianger.cockpit.core.Launch
 import dev.wianger.cockpit.feature.hosts.HostsScreen
 import dev.wianger.cockpit.feature.inbox.InboxScreen
@@ -52,18 +57,26 @@ class MainActivity : ComponentActivity() {
             handle(intent)
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val cockpit = Cockpit.get(this)
         setContent {
             CockpitTheme {
-                val navigator = rememberNavController()
-                LaunchedEffect(navigator) {
-                    launches.collect { launch ->
-                        launch ?: return@collect
-                        navigator.navigate(sessionRoute(launch.host, launch.session))
-                        launches.value = null
+                var boot by remember { mutableStateOf(Cockpit.boot(this)) }
+                when (val booted = boot) {
+                    is Boot.Ready -> {
+                        val navigator = rememberNavController()
+                        LaunchedEffect(navigator) {
+                            launches.collect { launch ->
+                                launch ?: return@collect
+                                navigator.navigate(sessionRoute(launch.host, launch.session))
+                                launches.value = null
+                            }
+                        }
+                        App(booted.cockpit, navigator)
                     }
+                    is Boot.StaleHosts ->
+                        StaleHostsScreen(booted, reset = {
+                            Cockpit.resetHosts(this).also { if (it is Got.Ok) boot = Cockpit.boot(this) }
+                        })
                 }
-                App(cockpit, navigator)
             }
         }
     }
@@ -79,7 +92,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun handle(intent: Intent) {
         Launch.from(intent)?.let { launches.value = it }
-        intent.getStringExtra(EXTRA_HOST)?.let { Cockpit.get(this).addHost(it) }
+        intent.getStringExtra(EXTRA_HOST)?.let { (Cockpit.boot(this) as? Boot.Ready)?.cockpit?.addHost(it) }
     }
 
     private companion object {

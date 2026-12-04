@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use core_schema::codec;
 use core_schema::control::{KnownPeer, PeerRole};
@@ -24,7 +24,7 @@ use core_schema::ids::{DeviceId, RequestId, Seq, SessionId, UnixMillis};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::db::configure;
-use crate::layout::OpenError;
+use crate::layout::{OpenError, remove_db};
 
 /// Layout version of `hosts.db`.
 pub const HOSTS_DB_VERSION: i32 = 1;
@@ -131,7 +131,7 @@ fn open_versioned(
             });
         }
         drop(conn);
-        remove(path)?;
+        remove_db(path)?;
         return open_versioned(path, schema, version, Mismatch::Refuse);
     }
     let tx = conn
@@ -145,20 +145,6 @@ fn open_versioned(
 }
 
 /// Deletes a database and its journal files.
-fn remove(path: &Path) -> Result<(), OpenError> {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut file = path.as_os_str().to_owned();
-        file.push(suffix);
-        let file = PathBuf::from(file);
-        match fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(OpenError::Io { path: file, source }),
-        }
-    }
-    Ok(())
-}
-
 fn millis(ms: UnixMillis) -> rusqlite::Result<i64> {
     i64::try_from(ms.0).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
@@ -206,6 +192,15 @@ impl PhoneHosts {
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         open_versioned(path, HOSTS_SCHEMA, HOSTS_DB_VERSION, Mismatch::Refuse)
             .map(|conn| Self { conn })
+    }
+
+    /// Deletes the store at `path`: every host added and the push key go.
+    /// Nothing may have it open.
+    ///
+    /// # Errors
+    /// A file exists and cannot be removed.
+    pub fn remove(path: &Path) -> Result<(), OpenError> {
+        remove_db(path)
     }
 
     /// The addresses the user added, oldest first.
@@ -357,7 +352,7 @@ impl Mirror {
             Some(hash) if hash == schema_hash => Ok(Self { conn }),
             Some(_) => {
                 drop(conn);
-                remove(path)?;
+                remove_db(path)?;
                 Self::open(path, schema_hash)
             }
             None => {

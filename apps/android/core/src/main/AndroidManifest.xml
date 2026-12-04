@@ -6,6 +6,9 @@
     <!-- Approvals and running turns. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- Keeping the links up while the app is away and work needs them. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application>
         <service
@@ -17,6 +20,17 @@
         </service>
         <receiver
             android:name=".push.DecisionReceiver"
+            android:exported="false" />
+        <service
+            android:name=".link.LinkService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the person's own links to their development hosts open while an agent turn runs, an approval waits or a session or terminal is open, so the app neither misses nor delays them." />
+        </service>
+        <receiver
+            android:name=".link.DisconnectReceiver"
             android:exported="false" />
     </application>
 </manifest>

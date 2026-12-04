@@ -9,6 +9,25 @@
     <string name="approval_expired">发送前已过期</string>
     <string name="approval_failed">未发送：%1$s</string>
     <string name="turn_running">第 %1$d 轮 · %2$s</string>
+    <string name="channel_links">主机连接</string>
+    <string name="channel_links_description">应用不在前台时保持与主机的连接</string>
+    <string name="links_until">计时结束后断开</string>
+    <string name="links_disconnect">断开</string>
+    <plurals name="links_title">
+        <item quantity="other">保持与 %1$d 台主机的连接</item>
+    </plurals>
+    <plurals name="links_turns">
+        <item quantity="other">%1$d 个轮次进行中</item>
+    </plurals>
+    <plurals name="links_approvals">
+        <item quantity="other">%1$d 个审批等待中</item>
+    </plurals>
+    <plurals name="links_sessions">
+        <item quantity="other">%1$d 个会话打开着</item>
+    </plurals>
+    <plurals name="links_terminals">
+        <item quantity="other">%1$d 个终端打开着</item>
+    </plurals>
     <plurals name="turn_waiting">
         <item quantity="other">等待 %1$d 个审批</item>
     </plurals>

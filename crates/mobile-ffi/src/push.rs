@@ -96,7 +96,7 @@ impl PushCore {
     #[uniffi::constructor]
     pub fn open(data_dir: String) -> Result<Arc<Self>, PushError> {
         let dir = PathBuf::from(data_dir);
-        let hosts = dir.join("hosts.db");
+        let hosts = dir.join(crate::core::HOSTS_DB);
         let key = PhoneHosts::open(&hosts)
             .map_err(store)?
             .push_key(crate::engine::make_push_key)

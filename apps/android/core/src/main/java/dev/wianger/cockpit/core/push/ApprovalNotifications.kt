@@ -94,6 +94,8 @@ internal object ApprovalNotifications {
                     ),
                 ).setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                // The same request over the link and as a push alerts once.
+                .setOnlyAlertOnce(true)
                 .setTimeoutAfter(ttlSecs * 1000)
         for (choice in choices) {
             val decision =

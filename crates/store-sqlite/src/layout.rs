@@ -45,6 +45,58 @@ pub enum OpenError {
     Io { path: PathBuf, source: io::Error },
 }
 
+/// How a store differs from what this build writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub found: String,
+    pub expected: String,
+}
+
+/// Which authoritative store is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleStore {
+    /// A session's log, and with it the session.
+    Session(SessionId),
+    /// The clients' push registrations: they register again on their
+    /// next link.
+    Push,
+}
+
+/// An authoritative store another build wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stale {
+    pub store: StaleStore,
+    pub path: PathBuf,
+    pub mismatch: Mismatch,
+}
+
+impl Stale {
+    /// Deletes the store with its write-ahead files, the database first.
+    /// Nothing may have it open.
+    ///
+    /// # Errors
+    /// A file exists and cannot be removed.
+    pub fn remove(&self) -> Result<(), OpenError> {
+        remove_db(&self.path)
+    }
+}
+
+/// Deletes a database and its write-ahead files, the database first, so a
+/// crash part way leaves nothing that looks whole. Missing files are no error.
+pub(crate) fn remove_db(path: &Path) -> Result<(), OpenError> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        let file = PathBuf::from(file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(OpenError::Io { path: file, source }),
+        }
+    }
+    Ok(())
+}
+
 impl StoreRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -71,16 +123,39 @@ impl StoreRoot {
     ///
     /// # Errors
     /// A file exists and cannot be removed.
-    pub fn remove_session(&self, id: SessionId) -> io::Result<()> {
-        let db = self.session_path(id);
-        for suffix in ["", "-wal", "-shm"] {
-            match fs::remove_file(format!("{}{suffix}", db.display())) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+    pub fn remove_session(&self, id: SessionId) -> Result<(), OpenError> {
+        remove_db(&self.session_path(id))
+    }
+
+    /// The authoritative stores another build wrote, which this build
+    /// refuses to open: session logs and `host_push.db`. Reads only.
+    ///
+    /// # Errors
+    /// A store cannot be read at all, or is not what its name says.
+    pub fn stale_stores(&self) -> Result<Vec<Stale>, OpenError> {
+        let mut stale = Vec::new();
+        let ids = self.session_ids().map_err(|source| OpenError::Io {
+            path: self.sessions_dir(),
+            source,
+        })?;
+        for id in ids {
+            let path = self.session_path(id);
+            if let Some(mismatch) = crate::events::probe(&path)? {
+                stale.push(Stale {
+                    store: StaleStore::Session(id),
+                    path,
+                    mismatch,
+                });
             }
         }
-        Ok(())
+        if let Some(mismatch) = crate::push::HostPush::probe(self)? {
+            stale.push(Stale {
+                store: StaleStore::Push,
+                path: self.push_path(),
+                mismatch,
+            });
+        }
+        Ok(stale)
     }
 
     #[must_use]

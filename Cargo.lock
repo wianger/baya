@@ -511,6 +511,14 @@ dependencies = [
 [[package]]
 name = "cockpit-cli"
 version = "0.1.0"
+dependencies = [
+ "core-schema",
+ "ipc-local",
+ "rusqlite",
+ "store-sqlite",
+ "tempfile",
+ "testkit",
+]
 
 [[package]]
 name = "cockpitd"
@@ -1970,6 +1978,7 @@ dependencies = [
  "ndk-sys",
  "net-tailscale",
  "push-seal",
+ "rusqlite",
  "serde",
  "store-sqlite",
  "tempfile",

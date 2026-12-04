@@ -34,7 +34,7 @@ pub use blobs::{FileBlobStore, decode_verified};
 pub use events::{Access, SESSION_DB_VERSION, SqliteEventStore, read_all};
 pub use gc::{GcError, collect_garbage};
 pub use index::{INDEX_DB_VERSION, SqliteIndexStore};
-pub use layout::{OpenError, StoreRoot};
+pub use layout::{Mismatch, OpenError, Stale, StaleStore, StoreRoot};
 pub use phone::{
     HOSTS_DB_VERSION, MIRROR_DB_VERSION, Mirror, PUSH_DEDUP_DB_VERSION, PhoneHosts, PushDedup,
     PushKey,
