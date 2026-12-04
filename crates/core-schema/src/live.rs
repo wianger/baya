@@ -1,11 +1,47 @@
 //! Ch1-Live frames: the persisted tail of subscribed sessions plus transient
 //! in-flight text that is never stored.
+//!
+//! A client watches a live session from the last `updated_seq` its mirror
+//! holds: the events after it come first, then [`LiveDown::CaughtUp`],
+//! then everything as it happens. History of a session that is not live
+//! comes from Bulk. Watching again resynchronizes, with a fresh
+//! [`LiveSnapshot`] of the message in flight.
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Block, Persisted};
 use crate::ids::{BlockId, MessageId, Seq, SessionId};
+
+/// What a client sends on Ch1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum LiveUp {
+    /// Replaces any earlier watch of the session.
+    Watch {
+        session: SessionId,
+        after: Seq,
+    },
+    Unwatch {
+        session: SessionId,
+    },
+}
+
+/// What a host sends on Ch1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum LiveDown {
+    Frame(Box<LiveFrame>),
+    /// Every event up to `seq` was sent; live ones follow.
+    CaughtUp {
+        session: SessionId,
+        seq: Seq,
+    },
+    /// The watch ended: the session is not live, or its worker went away.
+    /// Nothing more comes for it until it is watched again.
+    Ended {
+        session: SessionId,
+        why: String,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct LiveFrame {

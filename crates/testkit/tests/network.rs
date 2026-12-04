@@ -1,7 +1,8 @@
 //! A host on the Tailnet (design §4, §7): a real cockpitd on a fake
 //! LocalAPI, phones on real TCP links over loopback. The first start takes
 //! the host's ID from the Tailnet and keeps it; every phone hears the
-//! host's welcome first; a phone that leaves the Tailnet is cut off at once
+//! host's welcome first, then its path, agents, repositories and sessions;
+//! a phone that leaves the Tailnet is cut off at once
 //! and its push registration goes; a node with another ID never serves the
 //! data of this host.
 //!
@@ -61,21 +62,6 @@ impl Phone {
         codec::decode(&frame).unwrap()
     }
 
-    async fn notice<T>(&mut self, mut pick: impl FnMut(&Notice) -> Option<T>) -> T {
-        if let Some(i) = self.notices.iter().position(|n| pick(n).is_some()) {
-            return pick(&self.notices.remove(i)).unwrap();
-        }
-        loop {
-            match self.frame().await {
-                Control::Notice(notice) => match pick(&notice) {
-                    Some(found) => return found,
-                    None => self.notices.push(notice),
-                },
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
     async fn register(&mut self, token: &str) {
         let request = Control::Request {
             id: 1,
@@ -129,6 +115,14 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     let kept_node = net.phone("Pkept", 4);
     let gone_node = net.phone("Pgone", 5);
     configure(&root, &net.serve("Hnet"));
+    let repo = dir.path().join("repo");
+    configure(
+        &root,
+        &format!(
+            "[agents.echo]\ncommand = [\"echo\"]\n[repos]\nmain = {:?}\n",
+            repo.to_str().unwrap()
+        ),
+    );
 
     // The first start waits for the Tailnet, which names the host.
     let mut daemon = Daemon::start(&root);
@@ -164,13 +158,24 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
                 ("Rnet".to_owned(), PeerRole::Relay)
             ]
         );
-        let path = phone
-            .notice(|n| match n {
-                Notice::Path(kind) => Some(kind.clone()),
-                _ => None,
-            })
-            .await;
-        assert_eq!(path, PathKind::Direct);
+        // Then how it is reached, what the host can start, where, and the
+        // sessions it has: none yet.
+        assert_eq!(
+            phone.frame().await,
+            Control::Notice(Notice::Path(PathKind::Direct))
+        );
+        assert_eq!(
+            phone.frame().await,
+            Control::Notice(Notice::Agents(vec!["echo".to_owned()]))
+        );
+        assert_eq!(
+            phone.frame().await,
+            Control::Notice(Notice::Repos(vec!["main".to_owned()]))
+        );
+        assert_eq!(
+            phone.frame().await,
+            Control::Notice(Notice::Sessions(Vec::new()))
+        );
     }
     kept.register("token-kept").await;
     gone.register("token-gone").await;

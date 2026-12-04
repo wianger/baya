@@ -11,7 +11,6 @@
 //! sends [`FromWorker`] frames, both postcard.
 
 use postcard_schema::Schema;
-use postcard_schema::schema::NamedType;
 use serde::{Deserialize, Serialize};
 
 use crate::collab::{Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, Waited};
@@ -19,19 +18,8 @@ use crate::event::{Block, ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
 
-pub const WORKER_ROOTS: &[&NamedType] = &[
-    WorkerHello::SCHEMA,
-    ToWorker::SCHEMA,
-    FromWorker::SCHEMA,
-    WorkerRecord::SCHEMA,
-];
-
-// Hashing the whole tree at compile time takes the interpreter a while.
-#[allow(
-    long_running_const_eval,
-    reason = "a bounded walk of the schema tree, not a loop"
-)]
-pub static WORKER_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(WORKER_ROOTS);
+pub static WORKER_SCHEMA_HASH: [u8; 32] =
+    crate::schema_hash!(WorkerHello, ToWorker, FromWorker, WorkerRecord);
 
 /// How a live worker is reached, as its presence file says (design §6).
 /// Readers find workers by their locks, never by this file alone: a worker

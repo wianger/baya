@@ -3,6 +3,8 @@
 
 #![allow(dead_code, reason = "each test uses part of the support")]
 
+pub(crate) mod phone;
+
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::net::{IpAddr, Ipv4Addr};

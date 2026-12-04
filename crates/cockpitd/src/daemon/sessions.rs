@@ -62,6 +62,16 @@ where
                 outcome,
             }]),
             To::Peer { peer, id } => self.replied(peer, id, Reply::Session(outcome)),
+            // Only a failure to start comes this way; a start is answered in
+            // `started`.
+            To::Client { peer, id, .. } => self.replied(
+                peer,
+                id,
+                Reply::Refused(match outcome {
+                    CoordOutcome::Refused(why) => why,
+                    other => format!("unexpected {other:?}"),
+                }),
+            ),
         }
     }
 
@@ -243,7 +253,7 @@ where
     /// Carries out a primitive on this host.
     fn serve(&mut self, caller: Caller, request: SessionRequest) -> Result<(), String> {
         match request {
-            SessionRequest::Spawn(spawn) => self.spawn(caller, spawn),
+            SessionRequest::Spawn(spawn) => self.spawn(caller, &spawn),
             SessionRequest::Send {
                 target,
                 prompt,
@@ -318,7 +328,7 @@ where
         members.count() + unknown.count()
     }
 
-    fn spawn(&mut self, caller: Caller, spawn: Spawn) -> Result<(), String> {
+    fn spawn(&mut self, caller: Caller, spawn: &Spawn) -> Result<(), String> {
         let remaining = caller.budget.remaining_depth;
         if remaining == 0 {
             return Err(format!(
@@ -340,7 +350,7 @@ where
                 known.join(", ")
             )
         })?;
-        let source = self.source(caller, &spawn)?;
+        let source = self.source(caller, spawn)?;
         let mode = match (&spawn.mode, spawn.workspace) {
             (Some(mode), _) => Some(collab::Mode::Required(mode.clone())),
             (None, WorkspaceMode::Snapshot) => agent.read_only_mode.clone().map(collab::Mode::Hint),
@@ -360,11 +370,11 @@ where
             session,
             agent: spawn.agent.clone(),
             command: agent.command.clone(),
-            parent: caller.who,
-            budget: SpawnBudget {
+            parent: Some(caller.who),
+            budget: Some(SpawnBudget {
                 remaining_depth: remaining - 1,
                 root,
-            },
+            }),
             hc: self.config.terminal.hc.clone(),
         };
         let plan = Plan {
@@ -378,14 +388,14 @@ where
             Spawning {
                 to: caller.to,
                 caller: caller.who,
-                prompt: spawn.prompt,
+                prompt: collab::text(&spawn.prompt),
                 mode,
                 prompt_id: PromptId(random()),
                 root,
                 deadline: Instant::now() + LAUNCH_TIMEOUT,
             },
         );
-        self.launch(launch, plan);
+        self.launch(launch, super::Where::Plan(plan));
         Ok(())
     }
 
@@ -435,11 +445,29 @@ where
             return;
         };
         let me = self.me(session);
+        if let To::Client { peer, id, resume } = spawning.to {
+            let msgs = self.msgs.clone();
+            tokio::spawn(async move {
+                let started =
+                    collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await;
+                let reply = match started {
+                    Ok(_) if resume => Reply::Done,
+                    Ok(_) => Reply::Created { session },
+                    Err(why) => Reply::Refused(format!("{} started, but {why}", me.text())),
+                };
+                let _ = msgs.send(Msg::Replied { peer, id, reply });
+            });
+            return;
+        }
         self.task(spawning.to, spawning.caller, async move {
-            match collab::start(&link, spawning.mode, &spawning.prompt, spawning.prompt_id).await {
-                Ok(turn) => (
+            match collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await {
+                Ok(Some(turn)) => (
                     CoordOutcome::Spawned { session: me, turn },
                     Some((session, turn)),
+                ),
+                Ok(None) => (
+                    CoordOutcome::Refused(format!("{} started without a prompt", me.text())),
+                    None,
                 ),
                 Err(why) => (
                     CoordOutcome::Refused(format!("{} started, but {why}", me.text())),
@@ -463,7 +491,7 @@ where
             .ok_or("the session is not running")?;
         let id = PromptId(random());
         self.task(caller.to, caller.who, async move {
-            match collab::send(&link, &prompt, steering, id).await {
+            match collab::send(&link, collab::text(&prompt), steering, id).await {
                 Ok(delivery) => {
                     let turn = match delivery {
                         Delivery::Started(t)

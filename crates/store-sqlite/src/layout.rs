@@ -65,6 +65,24 @@ impl StoreRoot {
         self.sessions_dir().join(format!("{}.db", hex(&id.0)))
     }
 
+    /// Deletes a session's log and its write-ahead files: the database
+    /// goes first, so a crash part way leaves no log to list.
+    /// Missing files are no error. Nothing may have the log open.
+    ///
+    /// # Errors
+    /// A file exists and cannot be removed.
+    pub fn remove_session(&self, id: SessionId) -> io::Result<()> {
+        let db = self.session_path(id);
+        for suffix in ["", "-wal", "-shm"] {
+            match fs::remove_file(format!("{}{suffix}", db.display())) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
@@ -142,5 +160,23 @@ mod tests {
             fs::write(path, b"").unwrap();
         }
         assert_eq!(root.session_ids().unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn a_removed_session_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoreRoot::new(dir.path());
+        fs::create_dir_all(root.sessions_dir()).unwrap();
+        let (gone, kept) = (SessionId([1; 16]), SessionId([2; 16]));
+        for id in [gone, kept] {
+            for suffix in ["", "-wal", "-shm"] {
+                fs::write(format!("{}{suffix}", root.session_path(id).display()), b"").unwrap();
+            }
+        }
+        root.remove_session(gone).unwrap();
+        // Again: nothing left to remove is no error.
+        root.remove_session(gone).unwrap();
+        assert_eq!(root.session_ids().unwrap(), vec![kept]);
+        assert_eq!(fs::read_dir(root.sessions_dir()).unwrap().count(), 3);
     }
 }

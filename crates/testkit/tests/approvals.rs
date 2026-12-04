@@ -9,124 +9,13 @@ mod support;
 
 use std::time::Duration;
 
-use cockpitd::daemon::{self, Report, Settings};
-use core_ports::{Channel, Duplex as _, PushPriority, Transport as _};
-use core_schema::codec;
-use core_schema::control::{
-    Control, KnownPeer, Notice, PeerRole, PendingApproval, PushMessage, PushRegistration, Reply,
-    Request,
-};
+use cockpitd::daemon::Report;
+use core_ports::PushPriority;
+use core_schema::control::{Notice, PendingApproval, PushMessage, Reply, Request};
 use core_schema::event::Decision;
-use core_schema::ids::DeviceId;
-use ipc_local::LocalIpc;
+use support::phone::{Phone, reported, start_daemon};
 use support::{Client, Logs, WAIT, fake, session, start_worker};
-use testkit::{MemLinkStream, MemPushSink, MemTransport};
-
-/// A phone connected to the host over Ch0.
-struct Phone {
-    device: DeviceId,
-    push_secret: [u8; 32],
-    kid: [u8; 8],
-    ch0: MemLinkStream,
-    /// Holds the link open.
-    _link: MemTransport,
-    next: u32,
-    /// Notices that arrived while waiting for something else.
-    notices: Vec<Notice>,
-}
-
-impl Phone {
-    /// The phone as the Tailnet knows it.
-    fn known(n: u8) -> KnownPeer {
-        KnownPeer {
-            id: DeviceId::new(&format!("phone{n}")).unwrap(),
-            label: format!("phone {n}"),
-            addrs: vec![format!("100.64.0.{n}")],
-            role: PeerRole::Client,
-        }
-    }
-
-    /// Links to the host and takes its welcome.
-    async fn connect(n: u8, host: DeviceId, peers: &daemon::Handle) -> Self {
-        let device = Self::known(n).id;
-        let (mine, theirs) = MemTransport::pair(host, device);
-        peers.serve(mine, Self::known(n));
-        let mut ch0 = theirs.take(Channel::Control).unwrap();
-        let first = tokio::time::timeout(WAIT, ch0.recv()).await.unwrap();
-        let first: Control = codec::decode(&first.unwrap().unwrap()).unwrap();
-        let Control::Notice(Notice::Welcome(welcome)) = first else {
-            panic!("the first frame is {first:?}");
-        };
-        assert_eq!(welcome.device_id, host);
-        Self {
-            device,
-            push_secret: [n.wrapping_add(100); 32],
-            kid: [n; 8],
-            ch0,
-            _link: theirs,
-            next: 0,
-            notices: Vec::new(),
-        }
-    }
-
-    async fn frame(&mut self) -> Control {
-        let frame = tokio::time::timeout(WAIT, self.ch0.recv())
-            .await
-            .expect("the host went quiet")
-            .unwrap()
-            .expect("the host closed Ch0");
-        codec::decode(&frame).unwrap()
-    }
-
-    async fn send(&mut self, body: Request) -> u32 {
-        self.next += 1;
-        let frame = Control::Request {
-            id: self.next,
-            body,
-        };
-        self.ch0.send(codec::encode(&frame)).await.unwrap();
-        self.next
-    }
-
-    async fn reply(&mut self, id: u32) -> Reply {
-        loop {
-            match self.frame().await {
-                Control::Reply { id: got, body } if got == id => return body,
-                Control::Notice(notice) => self.notices.push(notice),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
-    async fn notice<T>(&mut self, mut pick: impl FnMut(&Notice) -> Option<T>) -> T {
-        if let Some(i) = self.notices.iter().position(|n| pick(n).is_some()) {
-            return pick(&self.notices.remove(i)).unwrap();
-        }
-        loop {
-            match self.frame().await {
-                Control::Notice(notice) => match pick(&notice) {
-                    Some(found) => return found,
-                    None => self.notices.push(notice),
-                },
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
-    async fn register(&mut self, token: &str) {
-        let registration = PushRegistration {
-            token: token.to_owned(),
-            push_key: push_seal::public_key(&self.push_secret),
-            kid: self.kid,
-        };
-        let id = self.send(Request::RegisterPush(registration)).await;
-        assert_eq!(self.reply(id).await, Reply::Registered);
-    }
-
-    fn open(&self, ct: &[u8]) -> PushMessage {
-        push_seal::open(&self.push_secret, &self.kid, ct).unwrap()
-    }
-}
+use testkit::MemPushSink;
 
 fn approval(notice: &Notice) -> Option<PendingApproval> {
     match notice {
@@ -150,32 +39,6 @@ async fn pushes(sink: &MemPushSink, n: usize) -> Vec<core_ports::SealedPush> {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-}
-
-type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
-
-/// cockpitd on `root`, running: its ID, where peers go, its fake relay and
-/// what it reports.
-async fn start(root: &std::path::Path) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
-    let sink = MemPushSink::default();
-    let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
-    let daemon = daemon::open(
-        LocalIpc,
-        sink.clone(),
-        Settings {
-            host: DeviceId::from_static("host1"),
-            root: root.to_owned(),
-            scan_every: Duration::from_millis(200),
-            worker: support::bin("acp-worker"),
-        },
-        reports,
-    )
-    .await
-    .unwrap();
-    let host = daemon.host();
-    let peers = daemon.peers();
-    tokio::spawn(daemon.run());
-    (host, peers, sink, seen)
 }
 
 /// The tokens `host_push.db` keeps, once they are `expected`.
@@ -222,7 +85,7 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
     let root = dir.path();
     let _logs = Logs(root.to_owned());
     let cwd = tempfile::tempdir().unwrap();
-    let (host, peers, sink, mut seen) = start(root).await;
+    let (host, peers, sink, mut seen) = start_daemon(root).await;
     let roster = |phones: &[u8]| {
         peers.roster(
             phones.iter().map(|n| Phone::known(*n)).collect(),
@@ -239,15 +102,7 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
     let s = session(7);
     let _worker = start_worker(root, cwd.path(), s, &fake("v2", "ask"));
     let mut client = Client::connect(root, s).await;
-    loop {
-        let report = tokio::time::timeout(WAIT, seen.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        if report == Report::Live(s) {
-            break;
-        }
-    }
+    reported(&mut seen, &Report::Live(s)).await;
 
     // Asked: both phones are told, each gets a HIGH push.
     client.prompt(1).await;

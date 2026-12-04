@@ -11,10 +11,21 @@ usage: cargo xtask <command>
 
 commands:
   check-layers             enforce the crate layering rules (design §P2)
-  e2e                      build the host binaries and run the tests that start them
+  e2e [<test>…]            build the host binaries and run the tests that start them
   e2e --agent              the same with the real agent in COCKPIT_AGENT
   gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
+
+/// The test targets `cargo xtask e2e` runs.
+const E2E: &[&str] = &[
+    "workers",
+    "sessions",
+    "approvals",
+    "network",
+    "push",
+    "hosts",
+    "inbox",
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,15 +36,9 @@ fn main() -> ExitCode {
         .as_slice()
     {
         ["check-layers"] => check_layers(),
-        ["e2e"] => e2e(&[
-            "workers",
-            "sessions",
-            "approvals",
-            "network",
-            "push",
-            "hosts",
-        ]),
+        ["e2e"] => e2e(E2E),
         ["e2e", "--agent"] => e2e(&["agents"]),
+        ["e2e", tests @ ..] if tests.iter().all(|t| E2E.contains(t)) => e2e(tests),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
         ["android-build", "--release"] => android::build(true),
@@ -51,9 +56,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Builds the host's binaries, then runs the tests that start them as real
-/// processes (they are ignored by a plain `cargo test`).
-/// Builds the binaries, then runs the ignored tests of the `tests` targets.
+/// Builds the host's binaries, then runs the ignored tests of the `tests`
+/// targets, which start them as real processes.
 fn e2e(tests: &[&str]) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let root = workspace_root();

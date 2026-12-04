@@ -6,6 +6,82 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{BlobHash, StyleId, TermId};
 
+/// What a client sends on Ch2.
+///
+/// Watching a terminal does not change its size: frames come at the size
+/// it has, which the client scales. [`TermUp::Resize`] takes it over and
+/// the program redraws at the client's size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum TermUp {
+    /// The host's terminals now, as [`TermDown::Terms`], and again on
+    /// every change.
+    List,
+    /// Starts a terminal; `argv` empty runs the host's shell. Answered with
+    /// [`TermDown::Ran`] carrying the same `id`.
+    Run {
+        id: u32,
+        cwd: String,
+        argv: Vec<String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Frames of the terminal from a [`TermSnapshot`] on; again
+    /// resynchronizes.
+    Attach {
+        term: TermId,
+    },
+    Detach {
+        term: TermId,
+    },
+    /// Bytes for the program, already encoded for the terminal's modes.
+    Input {
+        term: TermId,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        term: TermId,
+        cols: u16,
+        rows: u16,
+    },
+    Kill {
+        term: TermId,
+    },
+}
+
+/// What a host sends on Ch2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum TermDown {
+    Terms(Vec<TermEntry>),
+    Ran {
+        id: u32,
+        result: Result<TermId, String>,
+    },
+    Frame(TermFrame),
+    /// No more frames of an attached terminal: it ended, or it cannot be
+    /// attached.
+    Detached {
+        term: TermId,
+        why: String,
+    },
+}
+
+/// A terminal of the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermEntry {
+    pub id: TermId,
+    pub name: Option<String>,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    /// Set by the program (OSC 0/2).
+    pub title: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// The program's own word for what it is doing, if it reports one.
+    pub status: Option<String>,
+    /// How it ended; `None` while it runs.
+    pub ended: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum TermFrame {
     Snapshot(TermSnapshot),

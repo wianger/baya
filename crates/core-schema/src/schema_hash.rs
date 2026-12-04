@@ -1,19 +1,21 @@
 //! Compile-time hash of the wire schema.
 //!
-//! The walker folds a canonical encoding of every node of the postcard-schema
-//! tree (type names, field and variant names, kind tags, order) into a
-//! streaming [`Sha256`]. Nothing is buffered, so the cost is linear in the
-//! tree. Nesting deeper than [`MAX_DEPTH`] fails const evaluation and with it
-//! the build. Self-referential types never get this far: their `SCHEMA` const
-//! refers to itself and rustc rejects the cycle.
+//! The walker folds a canonical encoding of every node of a root's
+//! postcard-schema tree (type names, field and variant names, kind tags,
+//! order) into a streaming [`Sha256`]. Nothing is buffered, so the cost is
+//! linear in the tree. [`schema_hash!`](crate::schema_hash!) hashes each
+//! root in a `const` block of its own, so no single evaluation walks every
+//! tree, and folds the roots' digests in order. Nesting deeper than
+//! [`MAX_DEPTH`] fails const evaluation and with it the build.
+//! Self-referential types never get this far: their `SCHEMA` const refers to
+//! itself and rustc rejects the cycle.
 //!
 //! ```compile_fail
 //! #[derive(postcard_schema::Schema)]
 //! struct Node {
 //!     next: Option<Box<Node>>,
 //! }
-//! const HASH: [u8; 32] =
-//!     core_schema::schema_hash::hash_roots(&[<Node as postcard_schema::Schema>::SCHEMA]);
+//! const HASH: [u8; 32] = core_schema::schema_hash!(Node);
 //! ```
 //!
 //! Thirty-two levels of nesting are accepted:
@@ -23,8 +25,7 @@
 //!     Option<Option<Option<Option<Option<Option<Option<Option<
 //!     Option<Option<Option<Option<Option<Option<Option<Option<
 //!     Option<Option<Option<Option<Option<Option<Option<Option<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
-//! const HASH: [u8; 32] =
-//!     core_schema::schema_hash::hash_roots(&[<Deep as postcard_schema::Schema>::SCHEMA]);
+//! const HASH: [u8; 32] = core_schema::schema_hash!(Deep);
 //! ```
 //!
 //! and thirty-three are not:
@@ -34,8 +35,7 @@
 //!     Option<Option<Option<Option<Option<Option<Option<Option<
 //!     Option<Option<Option<Option<Option<Option<Option<Option<
 //!     Option<Option<Option<Option<Option<Option<Option<Option<Option<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
-//! const HASH: [u8; 32] =
-//!     core_schema::schema_hash::hash_roots(&[<Deep as postcard_schema::Schema>::SCHEMA]);
+//! const HASH: [u8; 32] = core_schema::schema_hash!(Deep);
 //! ```
 
 use postcard_schema::schema::{
@@ -47,17 +47,42 @@ use crate::sha256::Sha256;
 /// Deepest nesting a wire type may have.
 pub const MAX_DEPTH: usize = 32;
 
-/// Domain separation prefix, so the hash cannot collide with another use of
-/// SHA-256 over similar bytes.
+/// Domain separation prefixes, so neither hash can collide with another
+/// use of SHA-256 over similar bytes, nor with each other.
+const ROOT_DOMAIN: &[u8] = b"cockpit/schema-root\0";
 const DOMAIN: &[u8] = b"cockpit/schema-hash\0";
 
-/// Hashes the given root types in order.
+/// The schema hash of root types, in the order given:
+/// `schema_hash!(A, B)` differs from `schema_hash!(B, A)`.
+#[macro_export]
+macro_rules! schema_hash {
+    ($($root:ty),+ $(,)?) => {
+        $crate::schema_hash::combine(&[$(
+            const {
+                $crate::schema_hash::hash_root(
+                    <$root as $crate::schema_hash::Schema>::SCHEMA,
+                )
+            }
+        ),+])
+    };
+}
+
+#[doc(hidden)]
+pub use postcard_schema::Schema;
+
+/// Hashes one root type's tree: a digest for [`combine`].
 #[must_use]
-pub const fn hash_roots(roots: &[&NamedType]) -> [u8; 32] {
-    let mut state = count(Sha256::new().update(DOMAIN), roots.len());
+pub const fn hash_root(root: &NamedType) -> [u8; 32] {
+    named_type(Sha256::new().update(ROOT_DOMAIN), root, 0).finalize()
+}
+
+/// Folds the digests of root types, in order, into a schema hash.
+#[must_use]
+pub const fn combine(digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut state = count(Sha256::new().update(DOMAIN), digests.len());
     let mut i = 0;
-    while i < roots.len() {
-        state = named_type(state, roots[i], 0);
+    while i < digests.len() {
+        state = state.update(&digests[i]);
         i += 1;
     }
     state.finalize()
@@ -166,10 +191,6 @@ const fn data_model(state: Sha256, ty: &DataModelType, depth: usize) -> Sha256 {
 mod tests {
     #![expect(dead_code, reason = "only the schemas are used")]
 
-    use postcard_schema::Schema;
-
-    use super::hash_roots;
-
     // Every variant is named `T`, so only the field-level change differs.
     mod base {
         #[derive(postcard_schema::Schema)]
@@ -221,35 +242,28 @@ mod tests {
                 y: String,
             }
         }
-        assert_eq!(
-            hash_roots(&[base::T::SCHEMA]),
-            hash_roots(&[again::T::SCHEMA])
-        );
+        assert_eq!(schema_hash!(base::T), schema_hash!(again::T));
     }
 
     #[test]
     fn every_kind_of_change_moves_the_hash() {
-        let original = hash_roots(&[base::T::SCHEMA]);
+        let original = schema_hash!(base::T);
         for (what, changed) in [
-            ("field renamed", renamed_field::T::SCHEMA),
-            ("fields reordered", reordered::T::SCHEMA),
-            ("field retyped", retyped::T::SCHEMA),
+            ("field renamed", schema_hash!(renamed_field::T)),
+            ("fields reordered", schema_hash!(reordered::T)),
+            ("field retyped", schema_hash!(retyped::T)),
         ] {
-            assert_ne!(original, hash_roots(&[changed]), "{what}");
+            assert_ne!(original, changed, "{what}");
         }
         assert_ne!(
-            hash_roots(&[unit_variant::T::SCHEMA]),
-            hash_roots(&[unit_to_newtype::T::SCHEMA])
+            schema_hash!(unit_variant::T),
+            schema_hash!(unit_to_newtype::T)
         );
         assert_ne!(
-            hash_roots(&[base::T::SCHEMA, u8::SCHEMA]),
-            hash_roots(&[u8::SCHEMA, base::T::SCHEMA]),
+            schema_hash!(base::T, u8),
+            schema_hash!(u8, base::T),
             "root order"
         );
-        assert_ne!(
-            original,
-            hash_roots(&[base::T::SCHEMA, base::T::SCHEMA]),
-            "root count"
-        );
+        assert_ne!(original, schema_hash!(base::T, base::T), "root count");
     }
 }

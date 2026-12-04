@@ -2580,6 +2580,7 @@ dependencies = [
  "net-tailscale",
  "push-seal",
  "rustix",
+ "serde",
  "serde_json",
  "store-sqlite",
  "tempfile",

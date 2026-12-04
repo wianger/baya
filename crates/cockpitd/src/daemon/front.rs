@@ -45,7 +45,7 @@ pub(crate) struct PeerConn {
 }
 
 impl PeerConn {
-    fn is_client(&self) -> bool {
+    pub(super) fn is_client(&self) -> bool {
         self.peer.role == PeerRole::Client
     }
 
@@ -87,7 +87,7 @@ pub(crate) async fn pump<T: Transport>(
 }
 
 /// Milliseconds since the Unix epoch.
-pub(crate) fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -123,12 +123,13 @@ where
     I::Stream: 'static,
     P: PushSink + Clone + 'static,
 {
-    pub(super) fn peer_event(&mut self, id: u64, event: PeerEvent) {
+    pub(super) async fn peer_event(&mut self, id: u64, event: PeerEvent) {
         match event {
             PeerEvent::Connected { peer, tx } => {
                 let conn = PeerConn { peer, tx };
                 self.greet(&conn);
                 if conn.is_client() {
+                    self.greet_client(&conn);
                     for approval in self.pending.values() {
                         conn.send(Control::Notice(Notice::Approval(approval.clone())));
                     }
@@ -139,7 +140,7 @@ where
                     self.host_connected(id, host);
                 }
             }
-            PeerEvent::Frame(frame) => self.control(id, frame),
+            PeerEvent::Frame(frame) => self.control(id, frame).await,
             PeerEvent::Gone(why) => {
                 self.host_gone(id);
                 if let Some(conn) = self.peers.remove(&id) {
@@ -158,7 +159,7 @@ where
         }
     }
 
-    fn control(&mut self, peer: u64, frame: Control) {
+    async fn control(&mut self, peer: u64, frame: Control) {
         let Some(conn) = self.peers.get(&peer) else {
             return;
         };
@@ -185,6 +186,26 @@ where
                     let reply = self.register_push(device, &registration);
                     self.reply(peer, id, reply);
                 }
+                Request::Command { session, command } if conn.is_client() => {
+                    self.command((peer, id), session, command);
+                }
+                Request::Create(new) if conn.is_client() => {
+                    if let Err(why) = self.create((peer, id), new) {
+                        self.reply(peer, id, Reply::Refused(why));
+                    }
+                }
+                Request::Resume { session } if conn.is_client() => {
+                    if let Err(why) = self.resume((peer, id), session) {
+                        self.reply(peer, id, Reply::Refused(why));
+                    }
+                }
+                Request::Delete { session } if conn.is_client() => {
+                    let reply = self.delete(session).await;
+                    self.reply(peer, id, reply);
+                }
+                Request::Search { query, limit } if conn.is_client() => {
+                    self.search((peer, id), query, limit);
+                }
                 // A host speaks for its own sessions only.
                 Request::Session {
                     caller,
@@ -210,7 +231,11 @@ where
                 | Notice::Path(_)
                 | Notice::Repos(_)
                 | Notice::Approval(_)
-                | Notice::Cancel { .. },
+                | Notice::Cancel { .. }
+                | Notice::Sessions(_)
+                | Notice::Session(_)
+                | Notice::SessionGone(_)
+                | Notice::Agents(_),
             ) => {}
         }
     }
@@ -310,6 +335,7 @@ where
             };
             self.push(&message, PushPriority::High, left, None);
         }
+        self.touch(approval.session);
         self.pending.insert(key, approval);
     }
 
@@ -320,6 +346,7 @@ where
             self.settled.insert((session, request_id));
             return;
         };
+        self.touch(session);
         let notice = Notice::Cancel {
             host: self.host,
             request_id,
@@ -360,6 +387,7 @@ where
                 for conn in self.peers.values().filter(|c| c.is_client()) {
                     conn.send(Control::Notice(Notice::Approval(approval.clone())));
                 }
+                self.touch(session);
                 self.pending.insert(key, approval);
             }
         }

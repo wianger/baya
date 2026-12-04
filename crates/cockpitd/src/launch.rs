@@ -73,8 +73,9 @@ pub struct Launch {
     pub session: SessionId,
     pub agent: String,
     pub command: Vec<String>,
-    pub parent: SessionRef,
-    pub budget: SpawnBudget,
+    /// `None` for a session a person started: the root of its own tree.
+    pub parent: Option<SessionRef>,
+    pub budget: Option<SpawnBudget>,
     /// The herdr core serving the agent's terminals.
     pub hc: PathBuf,
 }
@@ -110,16 +111,16 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
     if let Some(base) = &workspace.base {
         command.args(["--base", base]);
     }
-    command
-        .args(["--parent", &launch.parent.text()])
-        .args([
+    if let Some(parent) = launch.parent {
+        command.args(["--parent", &parent.text()]);
+    }
+    if let Some(budget) = launch.budget {
+        command.args([
             "--budget",
-            &format!(
-                "{}:{}",
-                launch.budget.remaining_depth,
-                launch.budget.root.text()
-            ),
-        ])
+            &format!("{}:{}", budget.remaining_depth, budget.root.text()),
+        ]);
+    }
+    command
         .arg("--hc")
         .arg(&launch.hc)
         .arg("--")

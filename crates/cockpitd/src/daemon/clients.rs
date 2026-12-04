@@ -1,0 +1,469 @@
+//! What the daemon does for clients over Ch0 (design §7).
+//!
+//! - The Inbox: every session of the host, whole when a client connects
+//!   and then each one again as it changes, at most every
+//!   [`INBOX_SETTLE`]. A session's liveness is the daemon's own view of its
+//!   worker; its running turn and queue are what the worker reports when
+//!   asked; its title and how far its log goes come from its events.
+//! - What a person asks of the host: drive a live session, start one,
+//!   resume a dead one, delete one that is not live, search every
+//!   session's text.
+//!
+//! A session a person starts is the root of its own collaboration tree:
+//! it has no parent and the whole spawn budget below it.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use core_ports::{IndexStore as _, PortError, PushSink, SessionEntry, WorkerIpc};
+use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
+use core_schema::control::{
+    Control, HostSession, NewSession, Notice, Place, Reply, SearchHit, SessionCommand,
+};
+use core_schema::event::{Event, Persisted, StateField};
+use core_schema::hex::hex;
+use core_schema::ids::{PromptId, Seq, SessionId, TurnId, UnixMillis};
+use core_schema::worker::{SessionStatus, WorkerRequest};
+use tokio::time::Instant;
+
+use super::front::{PeerConn, now_ms};
+use super::{Daemon, LAUNCH_TIMEOUT, Msg, Spawning, To, Where, log, random};
+use crate::collab;
+use crate::launch::{Launch, Plan};
+use crate::link::CallError;
+
+/// How long a change waits for others before the Inbox goes out: a
+/// session streaming its reply changes many times a second.
+pub(super) const INBOX_SETTLE: Duration = Duration::from_millis(250);
+
+/// What the Inbox shows of a session beyond its origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    title: String,
+    max_seq: Seq,
+    updated_at: UnixMillis,
+    running: Option<TurnId>,
+    ended: Option<TurnId>,
+    queued: u32,
+}
+
+impl Row {
+    pub(super) fn from_entry(entry: &SessionEntry) -> Self {
+        Self {
+            title: entry.title.clone(),
+            max_seq: entry.max_updated_seq,
+            updated_at: entry.updated_at,
+            running: None,
+            ended: None,
+            queued: 0,
+        }
+    }
+
+    pub(super) fn new(created_at: UnixMillis) -> Self {
+        Self {
+            title: String::new(),
+            max_seq: Seq(0),
+            updated_at: created_at,
+            running: None,
+            ended: None,
+            queued: 0,
+        }
+    }
+}
+
+impl<I, P> Daemon<I, P>
+where
+    I: WorkerIpc + Clone + Send + Sync + 'static,
+    I::Stream: 'static,
+    P: PushSink + Clone + 'static,
+{
+    fn clients(&self) -> impl Iterator<Item = &PeerConn> {
+        self.peers.values().filter(|c| c.is_client())
+    }
+
+    fn liveness(&self, session: SessionId) -> Liveness {
+        if self.link(session).is_some() {
+            Liveness::Live
+        } else if self.unresponsive.contains_key(&session) {
+            Liveness::Unresponsive
+        } else {
+            Liveness::Dead
+        }
+    }
+
+    fn host_session(&self, session: SessionId) -> Option<HostSession> {
+        let member = self.members.get(&session)?;
+        let row = self.rows.get(&session)?;
+        let approvals = self.pending.keys().filter(|(s, _)| *s == session).count();
+        Some(HostSession {
+            id: session,
+            title: row.title.clone(),
+            agent: member.agent.clone(),
+            workspace: member.workspace.clone(),
+            parent: member.parent,
+            liveness: self.liveness(session),
+            running: row.running,
+            ended: row.ended,
+            queued: row.queued,
+            approvals: u32::try_from(approvals).unwrap_or(u32::MAX),
+            max_seq: row.max_seq,
+            updated_at: row.updated_at,
+        })
+    }
+
+    /// What a client hears after the welcome and the path: what the host
+    /// can start, where, and every session it has.
+    pub(super) fn greet_client(&self, conn: &PeerConn) {
+        conn.send(Control::Notice(Notice::Agents(
+            self.config.agents.keys().cloned().collect(),
+        )));
+        conn.send(Control::Notice(Notice::Repos(
+            self.config.repos.keys().cloned().collect(),
+        )));
+        let sessions = self
+            .members
+            .keys()
+            .filter_map(|s| self.host_session(*s))
+            .collect();
+        conn.send(Control::Notice(Notice::Sessions(sessions)));
+    }
+
+    /// `session` may look different now: the clients hear of it once
+    /// changes settle.
+    pub(super) fn touch(&mut self, session: SessionId) {
+        self.dirty.insert(session);
+        if !std::mem::replace(&mut self.flushing, true) {
+            let msgs = self.msgs.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(INBOX_SETTLE).await;
+                let _ = msgs.send(Msg::FlushInbox);
+            });
+        }
+    }
+
+    /// Tells the clients of every session that changed since they last
+    /// heard, and of every one that is gone.
+    pub(super) fn flush_inbox(&mut self) {
+        self.flushing = false;
+        for session in std::mem::take(&mut self.dirty) {
+            let notice = match self.host_session(session) {
+                Some(now) if self.sent.get(&session) != Some(&now) => {
+                    self.sent.insert(session, now.clone());
+                    Notice::Session(now)
+                }
+                None if self.sent.remove(&session).is_some() => Notice::SessionGone(session),
+                // As the clients last heard.
+                Some(_) | None => continue,
+            };
+            for conn in self.clients() {
+                conn.send(Control::Notice(notice.clone()));
+            }
+        }
+    }
+
+    /// A session appeared: started here, found alive, or read at start.
+    pub(super) fn appeared(&mut self, session: SessionId, created_at: UnixMillis) {
+        self.rows
+            .entry(session)
+            .or_insert_with(|| Row::new(created_at));
+        self.touch(session);
+    }
+
+    /// One of `session`'s events, as it was persisted.
+    pub(super) fn inbox_event(&mut self, session: SessionId, persisted: &Persisted) {
+        let Some(row) = self.rows.get_mut(&session) else {
+            return;
+        };
+        row.max_seq = row.max_seq.max(persisted.updated_seq);
+        row.updated_at = UnixMillis(now_ms());
+        match &persisted.event {
+            Event::StateUpdate(StateField::Title(title)) => row.title.clone_from(title),
+            Event::TurnStarted { .. } | Event::TurnEnded { .. } | Event::PromptQueued(_) => {
+                self.ask_status(session);
+            }
+            _ => {}
+        }
+        if let Event::TurnEnded { .. } = persisted.event {
+            self.index_session(session);
+        }
+        self.touch(session);
+    }
+
+    /// Asks `session`'s worker where it stands; [`Msg::Status`] answers.
+    pub(super) fn ask_status(&self, session: SessionId) {
+        let Some(link) = self.link(session).cloned() else {
+            return;
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            if let Ok(status) = collab::status(&link).await {
+                let _ = msgs.send(Msg::Status { session, status });
+            }
+        });
+    }
+
+    pub(super) fn status_heard(&mut self, session: SessionId, status: &SessionStatus) {
+        if let Some(row) = self.rows.get_mut(&session) {
+            row.running = status.running;
+            row.ended = status.last_ended;
+            row.queued = status.queued;
+            self.touch(session);
+        }
+    }
+
+    /// `session`'s worker is gone: nothing runs or waits in it any more.
+    pub(super) fn stopped(&mut self, session: SessionId) {
+        if let Some(row) = self.rows.get_mut(&session) {
+            row.running = None;
+            row.queued = 0;
+        }
+        self.touch(session);
+    }
+
+    /// Brings `session`'s index entry and searchable text up to its log.
+    pub(super) fn index_session(&self, session: SessionId) {
+        let (root, index) = (self.root.clone(), self.index.clone());
+        tokio::spawn(async move {
+            let rebuilt = async {
+                let store = store_sqlite::SqliteEventStore::open(
+                    &root,
+                    session,
+                    store_sqlite::Access::Reader,
+                )
+                .map_err(|e| e.to_string())?;
+                store_sqlite::rebuild_session(&store, &*index)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = rebuilt.await {
+                log(&format!("indexing {}: {e}", hex(&session.0)));
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ requests
+
+    /// A client drives a live session.
+    pub(super) fn command(
+        &self,
+        (peer, id): (u64, u32),
+        session: SessionId,
+        command: SessionCommand,
+    ) {
+        let Some(link) = self.link(session).cloned() else {
+            return self.replied(
+                peer,
+                id,
+                Reply::Refused("the session is not live".to_owned()),
+            );
+        };
+        let request = match command {
+            SessionCommand::Prompt { id, content } => WorkerRequest::Prompt { id, content },
+            SessionCommand::Steer { turn, content } => WorkerRequest::Steer { turn, content },
+            SessionCommand::Cancel { turn } => WorkerRequest::Cancel { turn },
+            SessionCommand::Abort => WorkerRequest::Abort,
+            SessionCommand::SetConfig { id, value } => WorkerRequest::SetConfig { id, value },
+            SessionCommand::Shutdown => WorkerRequest::Shutdown,
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let reply = match link.call(request).await {
+                Ok(reply) => Reply::Worker(Ok(reply)),
+                Err(CallError::Worker(e)) => Reply::Worker(Err(e)),
+                Err(CallError::Gone) => Reply::Refused("the session's worker is gone".to_owned()),
+            };
+            let _ = msgs.send(Msg::Replied { peer, id, reply });
+        });
+    }
+
+    /// A client starts a session: [`Reply::Created`] once it is live and
+    /// its prompt sent.
+    ///
+    /// Unlike an agent's spawn it need not wait for the start's barrier: a
+    /// root session holds nothing and counts against no tree.
+    pub(super) fn create(&mut self, (peer, id): (u64, u32), new: NewSession) -> Result<(), String> {
+        let agent = self.config.agents.get(&new.agent).ok_or_else(|| {
+            let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
+            format!(
+                "no agent {}; this host has: {}",
+                new.agent,
+                known.join(", ")
+            )
+        })?;
+        let (mode, source, base) = match new.place {
+            Place::Directory { path } => {
+                let dir = PathBuf::from(&path);
+                if !dir.is_absolute() || !dir.is_dir() {
+                    return Err(format!("{path} is not a directory of this host"));
+                }
+                (WorkspaceMode::Direct, dir, None)
+            }
+            Place::Worktree { repo, base } => {
+                let source = self.config.repo(&repo).ok_or_else(|| {
+                    format!("no repository {repo}: not an alias here, nor an absolute path")
+                })?;
+                (WorkspaceMode::Worktree, source, base)
+            }
+        };
+        let session = SessionId::from_v7(now_ms(), random());
+        let launch = Launch {
+            root: self.root.path().to_owned(),
+            worker: self.settings.worker.clone(),
+            session,
+            agent: new.agent,
+            command: agent.command.clone(),
+            parent: None,
+            budget: None,
+            hc: self.config.terminal.hc.clone(),
+        };
+        let me = self.me(session);
+        self.spawning.insert(
+            session,
+            Spawning {
+                to: To::Client {
+                    peer,
+                    id,
+                    resume: false,
+                },
+                caller: me,
+                prompt: new.prompt,
+                mode: new.mode.map(collab::Mode::Required),
+                prompt_id: PromptId(random()),
+                root: me,
+                deadline: Instant::now() + LAUNCH_TIMEOUT,
+            },
+        );
+        self.launch(
+            launch,
+            Where::Plan(Plan {
+                session,
+                mode,
+                source,
+                base,
+            }),
+        );
+        Ok(())
+    }
+
+    /// A client starts a dead session's worker again, in the workspace it
+    /// had: [`Reply::Done`] once it is live.
+    pub(super) fn resume(
+        &mut self,
+        (peer, id): (u64, u32),
+        session: SessionId,
+    ) -> Result<(), String> {
+        if !self.scanned {
+            return Err("the host is still looking for its live workers; retry".to_owned());
+        }
+        let member = self.members.get(&session).ok_or("no such session")?;
+        if self.spawning.contains_key(&session) {
+            return Err("it is starting already".to_owned());
+        }
+        if self.liveness(session) != Liveness::Dead || self.conns.contains_key(&session) {
+            return Err("its worker is alive".to_owned());
+        }
+        let agent =
+            self.config.agents.get(&member.agent).ok_or_else(|| {
+                format!("its agent {} is no longer configured here", member.agent)
+            })?;
+        let launch = Launch {
+            root: self.root.path().to_owned(),
+            worker: self.settings.worker.clone(),
+            session,
+            agent: member.agent.clone(),
+            command: agent.command.clone(),
+            parent: member.parent,
+            budget: member.budget,
+            hc: self.config.terminal.hc.clone(),
+        };
+        let workspace = member.workspace.clone();
+        let root = self.root_of(session).unwrap_or(self.me(session));
+        self.spawning.insert(
+            session,
+            Spawning {
+                to: To::Client {
+                    peer,
+                    id,
+                    resume: true,
+                },
+                caller: self.me(session),
+                prompt: Vec::new(),
+                mode: None,
+                prompt_id: PromptId(random()),
+                root,
+                deadline: Instant::now() + LAUNCH_TIMEOUT,
+            },
+        );
+        self.launch(launch, Where::Ready(workspace));
+        Ok(())
+    }
+
+    /// A client deletes a session whose worker is dead: its log, its
+    /// worker's log and a snapshot's directory. A worktree may hold the
+    /// user's work and stays. Its blobs go with the next collection.
+    pub(super) async fn delete(&mut self, session: SessionId) -> Reply {
+        let Some(member) = self.members.get(&session) else {
+            return Reply::Refused("no such session".to_owned());
+        };
+        if self.liveness(session) != Liveness::Dead
+            || self.conns.contains_key(&session)
+            || self.spawning.contains_key(&session)
+        {
+            return Reply::Refused("it is live: shut it down first".to_owned());
+        }
+        if let Err(e) = self.root.remove_session(session) {
+            return Reply::Refused(format!("its log cannot be removed: {e}"));
+        }
+        let workspace: Workspace = member.workspace.clone();
+        if workspace.mode == WorkspaceMode::Snapshot {
+            remove_snapshot(&PathBuf::from(&workspace.path));
+        }
+        let worker_log = self
+            .root
+            .path()
+            .join("logs")
+            .join("workers")
+            .join(format!("{}.log", hex(&session.0)));
+        let _ = std::fs::remove_file(worker_log);
+        match self.index.remove_session(session).await {
+            Ok(()) | Err(PortError::NotFound) => {}
+            Err(e) => log(&format!("removing {} from the index: {e}", hex(&session.0))),
+        }
+        self.members.remove(&session);
+        self.rows.remove(&session);
+        self.dead.remove(&session);
+        self.touch(session);
+        self.collect_garbage();
+        Reply::Done
+    }
+
+    /// A client searches the host's sessions.
+    pub(super) fn search(&self, (peer, id): (u64, u32), query: String, limit: u32) {
+        let (index, msgs) = (self.index.clone(), self.msgs.clone());
+        tokio::spawn(async move {
+            let reply = match index.search(&query, limit.min(200)).await {
+                Ok(hits) => Reply::Hits(
+                    hits.into_iter()
+                        .map(|h| SearchHit {
+                            session: h.session,
+                            message: h.message,
+                            snippet: h.snippet,
+                        })
+                        .collect(),
+                ),
+                Err(e) => Reply::Refused(format!("the search failed: {e}")),
+            };
+            let _ = msgs.send(Msg::Replied { peer, id, reply });
+        });
+    }
+}
+
+/// Removes a snapshot's worktree, or at least its directory.
+pub(super) fn remove_snapshot(path: &std::path::Path) {
+    if let Err(e) = vcs::remove(path) {
+        log(&format!("removing snapshot {}: {e}", path.display()));
+        if let Err(e) = std::fs::remove_dir_all(path) {
+            log(&format!("removing {}: {e}", path.display()));
+        }
+    }
+}

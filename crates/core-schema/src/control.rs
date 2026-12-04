@@ -2,9 +2,11 @@
 //! both ways. A host's first frame on it is always
 //! [`Notice::Welcome`].
 //!
-//! - Between a host and its clients: approvals and their cancellation,
-//!   resolutions, push registrations, the hosts the client can reach and
-//!   the path to it.
+//! - Between a host and its clients: the host's sessions as they change
+//!   (the Inbox), what a client asks of them (prompts, steering, new
+//!   sessions, search), approvals and their cancellation, resolutions,
+//!   push registrations, the hosts the client can reach and the path to
+//!   it.
 //! - Between two hosts: session collaboration (§6) on behalf of an agent,
 //!   the probes of the edge-chasing deadlock detection, and each host's
 //!   repository aliases.
@@ -15,10 +17,12 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::collab::{SessionRef, SessionRequest, SpawnBudget};
-use crate::event::{ApprovalContext, Decision};
-use crate::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
-use crate::worker::CoordOutcome;
+use crate::collab::{Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
+use crate::event::{ApprovalContext, Block, Decision};
+use crate::ids::{
+    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis,
+};
+use crate::worker::{ConfigValue, CoordOutcome, WorkerError, WorkerReply};
 
 /// Most hops a probe travels before it is taken for "no cycle".
 pub const PROBE_HOPS: u8 = 16;
@@ -42,6 +46,23 @@ pub enum Request {
     },
     /// A client asks for pushes; replaces its earlier registration.
     RegisterPush(PushRegistration),
+    /// A client drives one of the host's live sessions; answered with
+    /// [`Reply::Worker`].
+    Command {
+        session: SessionId,
+        command: SessionCommand,
+    },
+    /// A client starts a session; answered with [`Reply::Created`].
+    Create(NewSession),
+    /// A client starts the worker of a dead session again; answered with
+    /// [`Reply::Done`] once it is live.
+    Resume { session: SessionId },
+    /// A client deletes a session that is not live: its log, its blobs'
+    /// references and, for a snapshot, its directory. A worktree is the
+    /// user's and stays.
+    Delete { session: SessionId },
+    /// A client searches the text of every session of the host.
+    Search { query: String, limit: u32 },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names.
     Session {
@@ -63,8 +84,96 @@ pub enum Reply {
     /// What the session primitive came to.
     Session(CoordOutcome),
     Probed(Probed),
+    /// What the session's worker answered a [`Request::Command`].
+    Worker(Result<WorkerReply, WorkerError>),
+    /// The session [`Request::Create`] started, live, its prompt sent.
+    Created {
+        session: SessionId,
+    },
+    Done,
+    Hits(Vec<SearchHit>),
     /// The request cannot be carried out here, and why.
     Refused(String),
+}
+
+/// What a client may ask of a live session: the worker requests a person
+/// drives, nothing a session's own machinery uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum SessionCommand {
+    Prompt {
+        id: PromptId,
+        content: Vec<Block>,
+    },
+    Steer {
+        turn: TurnId,
+        content: Vec<Block>,
+    },
+    Cancel {
+        turn: TurnId,
+    },
+    Abort,
+    SetConfig {
+        id: String,
+        value: ConfigValue,
+    },
+    /// Ends the agent and its worker; the session stays, to resume or
+    /// delete.
+    Shutdown,
+}
+
+/// A session a client starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct NewSession {
+    /// One of the agents in the host's [`Notice::Agents`].
+    pub agent: String,
+    pub place: Place,
+    /// The agent's mode to set before the prompt, a value of its mode
+    /// option.
+    pub mode: Option<String>,
+    /// The first prompt; empty starts the session idle.
+    pub prompt: Vec<Block>,
+}
+
+/// Where a new session works.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Place {
+    /// An existing directory of the host, as it is.
+    Directory { path: String },
+    /// A worktree of its own on a new branch: `repo` is one of the host's
+    /// [`Notice::Repos`] aliases or an absolute path, `base` a revision the
+    /// repository resolves (its `HEAD` when `None`).
+    Worktree { repo: String, base: Option<String> },
+}
+
+/// A message whose text matched a [`Request::Search`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct SearchHit {
+    pub session: SessionId,
+    pub message: MessageId,
+    pub snippet: String,
+}
+
+/// A session of the host as the Inbox shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct HostSession {
+    pub id: SessionId,
+    pub title: String,
+    pub agent: String,
+    pub workspace: Workspace,
+    /// The session that spawned it, possibly on another host.
+    pub parent: Option<SessionRef>,
+    pub liveness: Liveness,
+    pub running: Option<TurnId>,
+    /// The latest turn that ended.
+    pub ended: Option<TurnId>,
+    /// Prompts waiting for the next turn.
+    pub queued: u32,
+    /// Approvals waiting for a person.
+    pub approvals: u32,
+    /// The highest `updated_seq` of its log: a client's mirror is current
+    /// when it holds this much.
+    pub max_seq: Seq,
+    pub updated_at: UnixMillis,
 }
 
 /// What a host tells its peers without being asked.
@@ -82,12 +191,21 @@ pub enum Notice {
     /// A host's first frame on every Ch0, and again whenever the hosts it
     /// knows change.
     Welcome(PeerWelcome),
-    /// A host's repository aliases, after its first [`Notice::Welcome`]
-    /// to another host: the names only, never their paths.
+    /// A host's repository aliases, after its first [`Notice::Welcome`]:
+    /// the names only, never their paths.
     Repos(Vec<String>),
     /// How the network reaches the receiver from the sending host, after
     /// the first [`Notice::Welcome`] and on every change.
     Path(PathKind),
+    /// Every session of the host, to a client after its first
+    /// [`Notice::Welcome`]; [`Notice::Session`] and
+    /// [`Notice::SessionGone`] follow each change.
+    Sessions(Vec<HostSession>),
+    Session(HostSession),
+    SessionGone(SessionId),
+    /// The agents the host can start, to a client after its first
+    /// [`Notice::Welcome`]. [`Notice::Repos`] follows it too.
+    Agents(Vec<String>),
 }
 
 /// Who the sending host is and which other hosts the receiver can reach.

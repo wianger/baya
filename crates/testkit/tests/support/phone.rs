@@ -1,0 +1,195 @@
+//! A phone linked to a cockpitd running in the test's process, over an
+//! in-memory link with all four channels, and the daemon it talks to.
+
+use std::time::Duration;
+
+use cockpitd::daemon::{self, Report, Settings};
+use core_ports::{Channel, Duplex as _, Transport as _};
+use core_schema::codec;
+use core_schema::control::{
+    Control, KnownPeer, Notice, PeerRole, PushRegistration, Reply, Request,
+};
+use core_schema::ids::DeviceId;
+use ipc_local::LocalIpc;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use testkit::{MemLinkStream, MemPushSink, MemTransport};
+
+use super::WAIT;
+
+pub(crate) type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
+
+/// cockpitd on `root`, running: its ID, where peers go, its fake relay and
+/// what it reports.
+pub(crate) async fn start_daemon(
+    root: &std::path::Path,
+) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
+    let sink = MemPushSink::default();
+    let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
+    let daemon = daemon::open(
+        LocalIpc,
+        sink.clone(),
+        Settings {
+            host: DeviceId::from_static("host1"),
+            root: root.to_owned(),
+            scan_every: Duration::from_millis(200),
+            worker: super::bin("acp-worker"),
+        },
+        reports,
+    )
+    .await
+    .unwrap();
+    let host = daemon.host();
+    let peers = daemon.peers();
+    tokio::spawn(daemon.run());
+    (host, peers, sink, seen)
+}
+
+/// Waits for `report`.
+pub(crate) async fn reported(seen: &mut Reports, report: &Report) {
+    loop {
+        let next = tokio::time::timeout(WAIT, seen.recv())
+            .await
+            .expect("cockpitd went quiet")
+            .expect("cockpitd stopped");
+        if &next == report {
+            return;
+        }
+    }
+}
+
+/// One channel of a phone's link, framed in `Up` and `Down`.
+pub(crate) struct Stream(MemLinkStream);
+
+impl Stream {
+    pub(crate) async fn send(&mut self, frame: &impl Serialize) {
+        self.0.send(codec::encode(frame)).await.unwrap();
+    }
+
+    pub(crate) async fn recv<T: DeserializeOwned>(&mut self) -> T {
+        let frame = tokio::time::timeout(WAIT, self.0.recv())
+            .await
+            .expect("the host went quiet")
+            .unwrap()
+            .expect("the host closed the channel");
+        codec::decode(&frame).unwrap()
+    }
+}
+
+/// A phone connected to the host.
+pub(crate) struct Phone {
+    pub(crate) device: DeviceId,
+    pub(crate) push_secret: [u8; 32],
+    pub(crate) kid: [u8; 8],
+    ch0: MemLinkStream,
+    link: MemTransport,
+    next: u32,
+    /// Notices that arrived while waiting for something else.
+    pub(crate) notices: Vec<Notice>,
+}
+
+impl Phone {
+    /// The phone as the Tailnet knows it.
+    pub(crate) fn known(n: u8) -> KnownPeer {
+        KnownPeer {
+            id: DeviceId::new(&format!("phone{n}")).unwrap(),
+            label: format!("phone {n}"),
+            addrs: vec![format!("100.64.0.{n}")],
+            role: PeerRole::Client,
+        }
+    }
+
+    /// Links to the host and takes its welcome.
+    pub(crate) async fn connect(n: u8, host: DeviceId, peers: &daemon::Handle) -> Self {
+        let device = Self::known(n).id;
+        let (mine, theirs) = MemTransport::pair(host, device);
+        peers.serve(mine, Self::known(n));
+        let ch0 = theirs.take(Channel::Control).unwrap();
+        let mut phone = Self {
+            device,
+            push_secret: [n.wrapping_add(100); 32],
+            kid: [n; 8],
+            ch0,
+            link: theirs,
+            next: 0,
+            notices: Vec::new(),
+        };
+        let Control::Notice(Notice::Welcome(welcome)) = phone.frame().await else {
+            panic!("the first frame is no welcome");
+        };
+        assert_eq!(welcome.device_id, host);
+        phone
+    }
+
+    /// Another channel of the link.
+    pub(crate) fn channel(&self, channel: Channel) -> Stream {
+        Stream(self.link.take(channel).unwrap())
+    }
+
+    pub(crate) async fn frame(&mut self) -> Control {
+        let frame = tokio::time::timeout(WAIT, self.ch0.recv())
+            .await
+            .expect("the host went quiet")
+            .unwrap()
+            .expect("the host closed Ch0");
+        codec::decode(&frame).unwrap()
+    }
+
+    pub(crate) async fn send(&mut self, body: Request) -> u32 {
+        self.next += 1;
+        let frame = Control::Request {
+            id: self.next,
+            body,
+        };
+        self.ch0.send(codec::encode(&frame)).await.unwrap();
+        self.next
+    }
+
+    pub(crate) async fn reply(&mut self, id: u32) -> Reply {
+        loop {
+            match self.frame().await {
+                Control::Reply { id: got, body } if got == id => return body,
+                Control::Notice(notice) => self.notices.push(notice),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// Sends a request and waits for its reply.
+    pub(crate) async fn ask(&mut self, body: Request) -> Reply {
+        let id = self.send(body).await;
+        self.reply(id).await
+    }
+
+    /// The first notice `pick` takes, kept or new.
+    pub(crate) async fn notice<T>(&mut self, mut pick: impl FnMut(&Notice) -> Option<T>) -> T {
+        if let Some(i) = self.notices.iter().position(|n| pick(n).is_some()) {
+            return pick(&self.notices.remove(i)).unwrap();
+        }
+        loop {
+            match self.frame().await {
+                Control::Notice(notice) => match pick(&notice) {
+                    Some(found) => return found,
+                    None => self.notices.push(notice),
+                },
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    pub(crate) async fn register(&mut self, token: &str) {
+        let registration = PushRegistration {
+            token: token.to_owned(),
+            push_key: push_seal::public_key(&self.push_secret),
+            kid: self.kid,
+        };
+        assert_eq!(
+            self.ask(Request::RegisterPush(registration)).await,
+            Reply::Registered
+        );
+    }
+
+    pub(crate) fn open(&self, ct: &[u8]) -> core_schema::control::PushMessage {
+        push_seal::open(&self.push_secret, &self.kid, ct).unwrap()
+    }
+}

@@ -750,3 +750,21 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
   - 实测发现两处环境问题，均不改代码：
     - WSL 镜像网络把 Windows 节点的 Tailscale 地址挂在 WSL 的 `eth5` 上，WSL 内核视其为本机地址：发往它的包走 `lo`，从 `tailscale0` 进来的同源包被当作 martian 丢弃，两向 TCP 都不通（`tailscale ping` 却正常）。修法是 systemd 单元 `wsl-tailnet-routes`（随 `tailscaled` 启停）：`ip rule pref 1 to 100.64.0.0/10 iif lo lookup 52`，并开启 `tailscale0` 的 `accept_local`。未改 NAT 模式，以免影响 WSL 其余网络。
     - 手机端的 Tailscale 节点是 FlClash 内 Mihomo 的 `tailscale` 出站，原配置只把 Windows 一个 `/32` 导入 Tailnet，新主机不可达。客户端前提因此写明：手机侧代理必须把 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 与 Tailnet 域名后缀整体交给 Tailscale。
+
+### 2026-12-04 · P7 第一步：客户端数据面协议与 cockpitd 的 Ch0 客户端部分
+
+P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、会话详情与终端所需的数据面（会话清单、Ch1 订阅、Ch2 终端、Bulk 同步）在 schema 与 cockpitd 中都不存在。正文 §4/§7/§9 只定了通道用途，未定消息，因此 P7 先补这一层，再做 mobile-ffi、Android 视图与 GPU 终端。拆分：① 协议 + cockpitd Ch0 客户端部分（本节）；② cockpitd 的 Ch1 / Bulk / Ch2；③ mobile-ffi `CockpitCore`；④ Android 核心视图与锁屏审批；⑤ GPU 终端；⑥ 真机验收。
+
+- **协议**（全部进 `SCHEMA_HASH`）：
+  - Ch0（`Control`）：主机对客户端在 `Welcome`、`Path` 之后依次发 `Agents`、`Repos`、`Sessions(全部 HostSession)`，之后每次变化发 `Session` / `SessionGone`。客户端请求 `Command{session, SessionCommand}`（Prompt / Steer / Cancel / Abort / SetConfig / Shutdown，回 `Reply::Worker(Result<WorkerReply, WorkerError>)`）、`Create(NewSession)`（回 `Created`）、`Resume`、`Delete`（回 `Done`）、`Search`（回 `Hits`）。
+  - Ch1：`LiveUp::{Watch{session, after}, Unwatch}`；`LiveDown::{Frame, CaughtUp{seq}, Ended{why}}`。只能订阅存活会话，历史一律走 Bulk；重新 Watch 即重新同步。
+  - Ch2：`TermUp::{List, Run{id,…}, Attach, Detach, Input, Resize, Kill}`；`TermDown::{Terms, Ran{id, result}, Frame, Detached}`。Attach 不改尺寸（客户端缩放），Resize 才是接管重排。
+  - Bulk：`BulkUp::{Sync{after, limit}, Blob{hash, size}, Put{mime, size}, PutChunk}`；`BulkDown{id, body: Page{events, more} | Chunk | BlobEnd | Stored | Failed}`。分块 1 MiB，单页 4 MiB 封顶。
+- **`SCHEMA_HASH` 计算方式**：根类型增加后，单次常量求值走完整棵树会触发“常量求值耗时过长”。改为 `schema_hash!` 宏：每个根在各自的 inline `const` 块里求摘要（独立域前缀），再按顺序折叠。三个哈希（wire / worker / push）统一用它，`WIRE_ROOTS` 等常量删除。哈希定义变化，三份契约全部重新生成；push 哈希随之变化（尚无已部署的 push-relay）。
+- 正文未定、取更严格或更简单一侧的地方：
+  - Inbox 推送式：变化合并 250 ms 后发出，与上次发出的值相同则不发。存活状态取 daemon 自己对 worker 的判断；`running` / `ended` / `queued` 在 TurnStarted / TurnEnded / PromptQueued 时向 worker 取 `Status`，不靠事件推算；审批数取主机的待决集合。死会话在重启后不知道 `ended`（索引里没有），显示为空。
+  - 客户端新建的会话是自己协作树的根：无父会话、整份预算。工作区只有 `Directory`（现有目录，原样）与 `Worktree`（仓库别名或绝对路径），`Snapshot` 只供 Agent 派生（它依附父会话）。新建不等启动屏障（根会话不持有资源、不计入任何树的配额）；恢复要等首次扫描（之前分不清死活）。
+  - 删除只对已死会话：删日志、worker 日志与快照目录；`Worktree` 目录可能有用户的工作，不删；blob 交给下一次 GC。存活会话先 `Shutdown`。`StoreRoot::remove_session` 先删库文件再删 `-wal` / `-shm`。
+  - `collab::start` / `send` 改为接收 `Vec<Block>`，空 prompt 不开 turn（`start` 返回 `Option<TurnId>`）；`Launch` 的父会话与预算改为可选。
+- **补齐 cockpitd 原本缺的两项职责**（§3、§7 早有规定，此前未实现）：TurnEnded 时从分库重建该会话的索引条目与全文（`rebuild_session`），搜索才能找到新内容；blob GC 每小时一次、宽限 15 分钟，删除会话后也触发一次，同一时刻只跑一个。
+- 测试：`support/phone.rs` 是共享的内存链路手机（四个通道）与进程内 daemon 启动器，审批测试改用它。新 e2e `inbox`：问候序列、未知 Agent / 不存在目录被拒、新建并跑完首轮、发第二轮、全文搜到、第二台手机拿到当前快照、存活时不可恢复或删除、Shutdown 后为 Dead、Resume 后日志完整、再次 Shutdown 后删除，两台手机都收到 `SessionGone`、库文件消失、用户目录保留。network e2e 改为逐帧断言完整的客户端问候序列。`cargo xtask e2e <测试名…>` 可只跑其中几个。

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod clients;
 mod front;
 mod hosts;
 mod sessions;
@@ -60,6 +61,10 @@ pub const TREE_QUOTA: usize = 8;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often to look for a spawned worker while one is coming up.
 const LAUNCH_SCAN: Duration = Duration::from_millis(100);
+/// How often unreferenced blobs are collected, and how old one must be:
+/// a worker stores a blob before it writes the event that references it.
+const GC_EVERY: Duration = Duration::from_hours(1);
+const GC_GRACE: Duration = Duration::from_mins(15);
 
 /// What the daemon saw happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,11 +141,21 @@ struct Wait {
 }
 
 /// Where the answer to a session primitive goes: the worker of one of
-/// this host's sessions, or a host's request.
+/// this host's sessions, a host's request, or a client's request to start
+/// or resume a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum To {
     Worker(Ticket),
     Peer { peer: u64, id: u32 },
+    Client { peer: u64, id: u32, resume: bool },
+}
+
+/// Where a starting worker works: a workspace to make, or the one a dead
+/// session had.
+#[derive(Clone, Debug)]
+enum Where {
+    Plan(Plan),
+    Ready(Workspace),
 }
 
 impl To {
@@ -168,7 +183,7 @@ struct Spawning {
     to: To,
     /// Who asked for it.
     caller: SessionRef,
-    prompt: String,
+    prompt: Vec<core_schema::event::Block>,
     mode: Option<collab::Mode>,
     prompt_id: PromptId,
     root: SessionRef,
@@ -256,6 +271,13 @@ enum Msg {
     Joined {
         label: String,
         net: Arc<dyn Net>,
+    },
+    /// Changes to the Inbox have settled: the clients hear of them.
+    FlushInbox,
+    /// Where a session stands, as its worker answered.
+    Status {
+        session: SessionId,
+        status: core_schema::worker::SessionStatus,
     },
 }
 
@@ -346,7 +368,7 @@ pub struct Daemon<I, P> {
     root: StoreRoot,
     workers_dir: PathBuf,
     config: Config,
-    index: SqliteIndexStore,
+    index: Arc<SqliteIndexStore>,
     /// `index.db` was created empty at this start: claims recorded before
     /// it was lost are unknown.
     index_fresh: bool,
@@ -363,6 +385,16 @@ pub struct Daemon<I, P> {
     /// The last turn each caller's prompt reached each target in.
     delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
+    /// What the Inbox shows of each session beyond its origin.
+    rows: BTreeMap<SessionId, clients::Row>,
+    /// What the clients were last told of each session.
+    sent: BTreeMap<SessionId, core_schema::control::HostSession>,
+    /// Sessions changed since the clients last heard.
+    dirty: BTreeSet<SessionId>,
+    /// A flush of the Inbox is on its way.
+    flushing: bool,
+    /// A blob collection is running.
+    collecting: Arc<std::sync::atomic::AtomicBool>,
     msgs: mpsc::UnboundedSender<Msg>,
     inbox: mpsc::UnboundedReceiver<Msg>,
     reports: mpsc::UnboundedSender<Report>,
@@ -400,10 +432,12 @@ pub async fn open<I, P>(
     store_sqlite::reconcile(&root, &index)
         .await
         .map_err(|e| e.to_string())?;
-    let members = index
-        .sessions()
-        .await
-        .map_err(|e| e.to_string())?
+    let entries = index.sessions().await.map_err(|e| e.to_string())?;
+    let rows = entries
+        .iter()
+        .map(|e| (e.id, clients::Row::from_entry(e)))
+        .collect();
+    let members = entries
         .into_iter()
         .map(|e| {
             (
@@ -450,7 +484,7 @@ pub async fn open<I, P>(
         workers_dir: root.path().join("run").join("workers"),
         root,
         config,
-        index,
+        index: Arc::new(index),
         index_fresh,
         arbiter,
         conns: BTreeMap::new(),
@@ -463,6 +497,11 @@ pub async fn open<I, P>(
         waits: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
+        rows,
+        sent: BTreeMap::new(),
+        dirty: BTreeSet::new(),
+        flushing: false,
+        collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
         inbox,
         reports,
@@ -487,12 +526,7 @@ fn clean_snapshots(root: &StoreRoot) {
         if session.is_some_and(|s| root.session_path(s).exists()) {
             continue;
         }
-        if let Err(e) = vcs::remove(&path) {
-            log(&format!("removing snapshot {}: {e}", path.display()));
-            if let Err(e) = std::fs::remove_dir_all(&path) {
-                log(&format!("removing {}: {e}", path.display()));
-            }
-        }
+        clients::remove_snapshot(&path);
     }
 }
 
@@ -533,6 +567,7 @@ where
     pub async fn run(mut self) {
         let mut scans = tokio::time::interval(self.settings.scan_every);
         let mut launches = tokio::time::interval(LAUNCH_SCAN);
+        let mut collections = tokio::time::interval(GC_EVERY);
         loop {
             let barrier = self.barrier.as_ref().map(|(_, deadline)| *deadline);
             tokio::select! {
@@ -543,6 +578,7 @@ where
                     self.scan().await;
                 }
                 _ = launches.tick(), if !self.spawning.is_empty() => self.scan().await,
+                _ = collections.tick() => self.collect_garbage(),
                 () = sleep_until(barrier), if barrier.is_some() => self.barrier_expired(),
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else { return };
@@ -552,8 +588,38 @@ where
         }
     }
 
-    fn report(&self, report: Report) {
+    /// Tells the daemon's owner, and the Inbox, what happened.
+    fn report(&mut self, report: Report) {
+        match &report {
+            Report::Live(session) => {
+                self.ask_status(*session);
+                self.touch(*session);
+            }
+            Report::Dead(session) => self.stopped(*session),
+            Report::Lost { session, .. } | Report::Unresponsive { session, .. } => {
+                self.touch(*session);
+            }
+            Report::Warning(_) | Report::Online(_) => {}
+        }
         let _ = self.reports.send(report);
+    }
+
+    /// Deletes blobs no session references any more, unless a collection
+    /// is running already.
+    fn collect_garbage(&self) {
+        if self.collecting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (root, collecting) = (self.root.clone(), self.collecting.clone());
+        tokio::spawn(async move {
+            let blobs = store_sqlite::FileBlobStore::new(root.blobs_dir());
+            match store_sqlite::collect_garbage(&root, &blobs, GC_GRACE).await {
+                Ok(0) => {}
+                Ok(n) => log(&format!("collected {n} unreferenced blobs")),
+                Err(e) => log(&format!("collecting blobs: {e}")),
+            }
+            collecting.store(false, Ordering::Release);
+        });
     }
 
     fn me(&self, session: SessionId) -> SessionRef {
@@ -804,6 +870,7 @@ where
             }
             Msg::Origin { session, origin } => {
                 self.members.insert(session, Member::from_origin(&origin));
+                self.appeared(session, origin.created_at);
             }
             Msg::Launched { session, result } => {
                 if let Err(why) = result {
@@ -844,7 +911,7 @@ where
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
             Msg::Roster { peers, paths } => self.roster_changed(peers, paths),
-            Msg::Peer { id, event } => self.peer_event(id, event),
+            Msg::Peer { id, event } => self.peer_event(id, event).await,
             Msg::Joined { label, net } => {
                 self.label = Some(label);
                 self.net = Some(net);
@@ -868,6 +935,8 @@ where
                     self.wait_checked(to, waited);
                 }
             }
+            Msg::FlushInbox => self.flush_inbox(),
+            Msg::Status { session, status } => self.status_heard(session, &status),
         }
     }
 
@@ -916,6 +985,7 @@ where
             }
             Heard::Event(persisted) => {
                 self.approval_event(session, &persisted.event);
+                self.inbox_event(session, &persisted);
                 if matches!(
                     persisted.event,
                     Event::TurnEnded { .. } | Event::ApprovalRequested(_)
@@ -991,12 +1061,15 @@ where
     }
 
     /// Makes the workspace and starts the worker, off the daemon's loop.
-    fn launch(&self, launch: Launch, plan: Plan) {
-        let session = plan.session;
+    fn launch(&self, launch: Launch, place: Where) {
+        let session = launch.session;
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let started = tokio::task::spawn_blocking(move || {
-                let workspace = launch::prepare(&launch.root, &plan)?;
+                let workspace = match place {
+                    Where::Plan(plan) => launch::prepare(&launch.root, &plan)?,
+                    Where::Ready(workspace) => workspace,
+                };
                 launch::start(&launch, &workspace)
             })
             .await

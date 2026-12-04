@@ -11,16 +11,9 @@
 //! to each other never breaks the handshake with a deployed relay.
 
 use postcard_schema::Schema;
-use postcard_schema::schema::NamedType;
 use serde::{Deserialize, Serialize};
 
-pub const PUSH_ROOTS: &[&NamedType] = &[SealedPush::SCHEMA, PushOutcome::SCHEMA];
-
-#[allow(
-    long_running_const_eval,
-    reason = "a bounded walk of the schema tree, not a loop"
-)]
-pub static PUSH_SCHEMA_HASH: [u8; 32] = crate::schema_hash::hash_roots(PUSH_ROOTS);
+pub static PUSH_SCHEMA_HASH: [u8; 32] = crate::schema_hash!(SealedPush, PushOutcome);
 
 /// How a push is delivered: `High` shows a notification at once, `Normal`
 /// may wait for the device to wake.

@@ -51,7 +51,7 @@ pub enum Mode {
 }
 
 /// A new session's first turn: once its agent is ready, its mode, then the
-/// prompt.
+/// prompt, if there is one; the turn it started or was queued for.
 ///
 /// # Errors
 /// The agent never became ready, has no modes for a required one, refused
@@ -59,9 +59,9 @@ pub enum Mode {
 pub async fn start(
     link: &Link,
     mode: Option<Mode>,
-    prompt: &str,
+    prompt: Vec<Block>,
     id: PromptId,
-) -> Result<TurnId, String> {
+) -> Result<Option<TurnId>, String> {
     let ready = async {
         loop {
             let status = status(link).await?;
@@ -98,8 +98,11 @@ pub async fn start(
         .await
         .map_err(|e| format!("cannot set mode {mode}: {e}"))?;
     }
+    if prompt.is_empty() {
+        return Ok(None);
+    }
     match send(link, prompt, false, id).await? {
-        Delivery::Started(turn) | Delivery::Queued(turn) => Ok(turn),
+        Delivery::Started(turn) | Delivery::Queued(turn) => Ok(Some(turn)),
         other => Err(format!("unexpected delivery {other:?}")),
     }
 }
@@ -110,7 +113,7 @@ pub async fn start(
 /// The worker is gone or refused.
 pub async fn send(
     link: &Link,
-    prompt: &str,
+    prompt: Vec<Block>,
     steering: bool,
     id: PromptId,
 ) -> Result<Delivery, String> {
@@ -122,11 +125,11 @@ pub async fn send(
     let request = match running {
         Some(turn) => WorkerRequest::Steer {
             turn,
-            content: text(prompt),
+            content: prompt.clone(),
         },
         None => WorkerRequest::Prompt {
             id,
-            content: text(prompt),
+            content: prompt.clone(),
         },
     };
     match link.call(request).await {
