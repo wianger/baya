@@ -914,7 +914,7 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 ### 2026-12-05 · P8 第一步：屏幕协议、cockpitd 屏幕 actor、Sunshine 接入与 `cockpit screen setup`
 
 - **用户决定：Sunshine + Virtual Display Driver（VDD）**，不用 Apollo。本机装的是 Sunshine 2026.914；Apollo 能建虚拟屏，但自 2025-08 起没有发布；Sunshine 活跃但自己不能建虚拟屏。VDD（VirtualDrivers/Virtual-Display-Driver，MIT，持续发布）提供虚拟显示器，cockpitd 按手机的尺寸与刷新率建一块、只显示它，结束即移除。正文 §8 的“Apollo/Sunshine REST 建虚拟屏”随之改为“VDD 建虚拟屏 + Sunshine 串流”。
-- **偏差：远程桌面只在 Windows 主机**。Sunshine + VDD 只有 Windows 版；Linux 主机对屏幕请求回 `Refused`，说明原因。
+- **偏差：远程桌面只在 Windows 主机**。Sunshine + VDD 只有 Windows 版；Linux 主机对屏幕请求回 `Refused`，说明原因。用户确认 Linux 主机没有桌面，不做 Linux 的远程桌面（若以后有，可走 Sunshine + wlroots headless 输出，手机端与 Ch0 不变）。
 - **Ch0**：`ScreenStart{width, height, fps}` → `Reply::Screen{port}`（Sunshine 的 HTTP 端口）；`ScreenPair{pin}` → `Done`；`ScreenStop` → `Done`。同一时刻一块屏、属于启动它的客户端：别的客户端被拒、它的 `ScreenStop` 什么也不做；持有者再次 `ScreenStart` 即按新尺寸重建；持有者的连接断开即撤屏；cockpitd 启动时先撤掉上次留下的屏。PIN 由 cockpitd 先检查（四位数字）再交给 Sunshine。
 - **`ScreenBackend` 端口**改为 `start(ScreenRequest) -> Screen{port}`、`pair(pin, name, addrs)`、`stop()`；原先的 `ScreenSession{id, https_port, rtsp_port, udp_ports}` 删除（一次一块屏，端口由手机按 Sunshine 的规则从基端口推出）。cockpitd 只经 `screen::Screens`（一个串行执行调用的 actor）碰后端，`Daemon::with_screen` 注入，daemon 不随后端泛型化。
 - **配对按地址**：Sunshine 当前的 `POST /api/pin` 要求 `pairing_id`，`GET /api/pin` 列出待配对请求及其来源地址。cockpitd 只为来自请求手机 Tailscale 地址（含 IPv4 映射写法）的那条输入 PIN，最多等 20 s；不再取“最新一条”。程序发出的请求不带 `Origin` / `Referer`，Sunshine 不要求 CSRF 令牌。
