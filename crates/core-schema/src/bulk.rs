@@ -14,8 +14,13 @@ use crate::ids::{BlobHash, Seq, SessionId};
 
 /// The most bytes of one [`BulkBody::Chunk`] or [`BulkUp::PutChunk`].
 pub const CHUNK: usize = 1 << 20;
+/// The most events one page holds, whatever `limit` a client asks for.
+pub const MAX_PAGE: u32 = 4096;
 /// A page stops growing once its events take this much, `limit` or not.
 pub const PAGE_BYTES: usize = 4 << 20;
+/// The largest blob a client may store with [`BulkUp::Put`]: an
+/// attachment. Announcing more breaks the protocol.
+pub const MAX_UPLOAD: u64 = 32 << 20;
 
 /// What a client sends on Bulk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

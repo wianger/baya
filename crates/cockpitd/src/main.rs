@@ -11,9 +11,11 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cockpitd::daemon::{self, Report, Settings};
+use cockpitd::front::Front;
 use cockpitd::push::Pusher;
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
@@ -100,7 +102,19 @@ fn main() -> ExitCode {
         };
         let mut stdout = std::io::stdout();
         let host_line = format!("host {host}");
-        let peers = daemon.peers();
+        let runtime = term_herdr::HerdrRuntime::new(term_herdr::HcCommand {
+            program: daemon.config().terminal.hc.clone(),
+            ..term_herdr::HcCommand::default()
+        });
+        let engines: cockpitd::front::terms::Engines =
+            Arc::new(|term, cols, rows| Box::new(term_vt::GhosttyEngine::new(term, cols, rows)));
+        let front = Front::new(
+            LocalIpc,
+            store_sqlite::StoreRoot::new(daemon.root()),
+            runtime,
+            engines,
+        );
+        let peers = daemon.peers().with_front(front.serve());
         tokio::spawn(daemon.run());
         let warnings = reports.clone();
         tokio::spawn(async move {

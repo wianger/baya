@@ -768,3 +768,20 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - `collab::start` / `send` 改为接收 `Vec<Block>`，空 prompt 不开 turn（`start` 返回 `Option<TurnId>`）；`Launch` 的父会话与预算改为可选。
 - **补齐 cockpitd 原本缺的两项职责**（§3、§7 早有规定，此前未实现）：TurnEnded 时从分库重建该会话的索引条目与全文（`rebuild_session`），搜索才能找到新内容；blob GC 每小时一次、宽限 15 分钟，删除会话后也触发一次，同一时刻只跑一个。
 - 测试：`support/phone.rs` 是共享的内存链路手机（四个通道）与进程内 daemon 启动器，审批测试改用它。新 e2e `inbox`：问候序列、未知 Agent / 不存在目录被拒、新建并跑完首轮、发第二轮、全文搜到、第二台手机拿到当前快照、存活时不可恢复或删除、Shutdown 后为 Dead、Resume 后日志完整、再次 Shutdown 后删除，两台手机都收到 `SessionGone`、库文件消失、用户目录保留。network e2e 改为逐帧断言完整的客户端问候序列。`cargo xtask e2e <测试名…>` 可只跑其中几个。
+
+### 2026-12-04 · P7 第二步：cockpitd 的 Ch1 / Bulk / Ch2（front）
+
+- **分层**：daemon 只留 Ch0。客户端链路的另外三个通道由新组件 `cockpitd::front` 服务：它不持有 daemon 状态，直接找 worker、读分库、读写 blob、驱动终端运行时，慢客户端拖不住 daemon 这个 actor。`Handle::with_front` 安装它；`Handle::serve` 对客户端把 Ch1 / Ch2 / Bulk 各转成一对有界管道（每向 16 帧，客户端不读则上游停）交给 front，front 不知道传输层是什么。Ch0 结束时由 daemon 关闭整条链路；任一通道违反协议，front 以 `CloseReason::Protocol` 关闭整条链路。
+- **Ch1**：每个 Watch 是到该会话 worker 的独立连接，作为普通订阅者（非仲裁者）从客户端给的 `after` 订阅：先补日志里 `after` 之后的事件，再 `CaughtUp`，然后实时帧；worker 走了或不存活时发 `Ended{why}`。对同一会话再次 Watch 替换旧订阅。与 daemon 的仲裁连接共用 `link::open`（hello + 会话校验）。
+- **Bulk**：请求逐个处理。页按读者身份打开分库，条数取 `limit` 与新增常量 `MAX_PAGE = 4096` 的较小者，字节超过 `PAGE_BYTES` 即截断（至少一条，大事件也能走），多读一条判断 `more`。Blob 整体读出、校验哈希与大小后按 `CHUNK` 分块，末尾 `BlobEnd`。上传：`Put` 宣告大小，新增常量 `MAX_UPLOAD = 32 MiB`，超过即违反协议；其后只能是同一上传的 `PutChunk`（非空、不超过 `CHUNK`、不越过宣告大小），收满后入库回 `Stored(hash)`。存储或读取失败回 `Failed`，不断链。
+- **Ch2**：
+  - 每个有人看的终端一个 `Screen`：运行时的 attachment 加一个跑在独立线程上的 VT 引擎（引擎不是 `Send`）；所有观看者共享，最后一个观看者离开即释放（detach）。
+  - 每个观看者按客户端的接收速度、最快 60 Hz 发帧：取引擎 `frame_since(上次发出的帧号)`。客户端落后时中间帧被合并成一个 diff 或一个快照，不会收到无法应用的帧；客户端要重新同步就重新 Attach（从快照开始）。
+  - 终端列表在第一次有客户端 `List` 时才开始跟随运行时事件（没人问的主机不碰 herdr）；运行时不可达时发新增的 `TermDown::Unavailable{why}`，并以 1 s 起、60 s 封顶的退避重试。
+  - Input / Resize 需要先 Attach，否则回 `Detached`；尺寸 1–`MAX_DIM`(1000)、单帧输入至多 `MAX_INPUT`(1 MiB)，越界即违反协议。
+  - 运行时取配置的 `terminal.hc`（herdr），引擎为 libghostty-vt；二者都由 `main` 注入，front 只依赖端口。
+- **测试**：`support/phone.rs` 的进程内 daemon 现在带 front（终端指向一个不存在的 hc，绝不碰用户自己的）；`start_daemon_with` 可接私有 hc core。新 e2e `front`：
+  - Ch1 从 0 订阅拿到日志与 `CaughtUp`，第二轮的事件实时到达，Shutdown 后 `Ended`，会话死后再订阅被拒；
+  - Bulk 以每页 2 条翻完整个日志且有序、末尾等于会话 `max_seq`，不存在的会话回 `Failed`；两块的 blob 上传、哈希一致、分两块读回、错误大小被拒；不存在的上传块使整条链路以 Protocol 关闭；
+  - Ch2 在私有 hc 上列出、运行（含中文输出）、Attach 后用 core-reducer 应用每一帧（全部 `Applied`）并画出程序写的内容、输入回显；第二台手机共享当前画面，它的 Resize 两边都看到；它 Detach 后的输入被拒且未打进终端；Kill 后观看者收到 `Detached`、列表显示结束原因；尺寸为 0 使链路以 Protocol 关闭。
+- **修复：帧读取与发送赛跑导致流错位**（P6 起潜伏，第一步的 `ask_status` 使其在 CI 上显形）。`FrameSource::recv` 按端口约定不是 cancel-safe，而 daemon 与 worker 的仲裁连接、Ch0 泵、mobile-ffi 的主机链路三处都在 `select!` 里拿它与发送（或计时器）赛跑：发送分支先就绪时，读了一半的帧被丢弃，后续字节被当作帧头，表现为 `frame of 16782356 bytes exceeds MAX_FRAME_LEN`，daemon 放掉该 worker，其 Agent 的协作请求随即得到 “Coordination is unavailable”。第一步之后 daemon 在 TurnStarted / TurnEnded 时向 worker 发 `Status`，恰与事件流同时，CI 上 sessions / hosts e2e 因此失败；本机单核复现约 1/4。修法即端口约定的做法：三处都由独立任务读帧、经容量 1 的通道交给循环（通道的 `recv` 是 cancel-safe 的），循环结束即中止读任务。e2e 的 daemon 报告行同时写入 `cockpitd-reports.log`，测试失败时随其他日志打印。

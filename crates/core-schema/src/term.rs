@@ -6,11 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{BlobHash, StyleId, TermId};
 
+/// The most columns or rows a terminal may have.
+pub const MAX_DIM: u16 = 1000;
+/// The most bytes of one [`TermUp::Input`]: a paste.
+pub const MAX_INPUT: usize = 1 << 20;
+
 /// What a client sends on Ch2.
 ///
 /// Watching a terminal does not change its size: frames come at the size
 /// it has, which the client scales. [`TermUp::Resize`] takes it over and
-/// the program redraws at the client's size.
+/// the program redraws at the client's size. Input and resizing need the
+/// terminal attached. Sizes are 1 to [`MAX_DIM`] cells, input at most
+/// [`MAX_INPUT`] bytes a frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum TermUp {
     /// The host's terminals now, as [`TermDown::Terms`], and again on
@@ -52,6 +59,11 @@ pub enum TermUp {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum TermDown {
     Terms(Vec<TermEntry>),
+    /// The host's terminals cannot be reached now; [`TermDown::Terms`]
+    /// follows once they can.
+    Unavailable {
+        why: String,
+    },
     Ran {
         id: u32,
         result: Result<TermId, String>,

@@ -12,8 +12,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_ports::{
-    Channel, FrameSink as _, FrameSource as _, PortError, PortResult, PushOutcome, PushPriority,
-    PushSink, SealedPush, SplitDuplex as _, Transport, WorkerIpc,
+    Channel, FrameSink as _, PortError, PortResult, PushOutcome, PushPriority, PushSink,
+    SealedPush, SplitDuplex as _, Transport, WorkerIpc,
 };
 use core_schema::codec;
 use core_schema::control::{
@@ -63,12 +63,13 @@ impl PeerConn {
 /// The link failed, or the peer sent something that is not a control
 /// frame.
 pub(crate) async fn pump<T: Transport>(
-    transport: T,
+    transport: &T,
     mut outbox: mpsc::UnboundedReceiver<Control>,
     heard: impl Fn(Control) + Send,
 ) -> PortResult<()> {
     let stream = transport.take(Channel::Control)?;
-    let (mut sink, mut source) = stream.split();
+    let (mut sink, source) = stream.split();
+    let mut frames = crate::link::Frames::read(source);
     loop {
         tokio::select! {
             frame = outbox.recv() => {
@@ -76,7 +77,7 @@ pub(crate) async fn pump<T: Transport>(
                 let Some(frame) = frame else { return Ok(()) };
                 sink.send(codec::encode(&frame)).await?;
             }
-            frame = source.recv() => {
+            frame = frames.recv() => {
                 let Some(frame) = frame? else { return Ok(()) };
                 let frame = codec::decode::<Control>(&frame)
                     .map_err(|e| PortError::Corrupt(e.to_string()))?;

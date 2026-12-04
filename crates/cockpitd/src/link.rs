@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use core_ports::{
-    FrameSink as _, FrameSource as _, PortError, SplitDuplex as _, WorkerEndpoint, WorkerIpc,
+    FrameSink as _, FrameSource, PortError, PortResult, SplitDuplex, WorkerEndpoint, WorkerIpc,
 };
 use core_schema::codec;
 use core_schema::event::Persisted;
@@ -87,6 +87,77 @@ pub enum Heard {
     Event(Persisted),
 }
 
+/// A stream's frames, read by a task of their own: [`FrameSource::recv`]
+/// is not cancel-safe, a channel's is, so a loop that also sends races
+/// this instead. The reader stops once the stream ends or fails (that
+/// result is the last item) or when the frames are dropped.
+pub(crate) struct Frames {
+    rx: mpsc::Receiver<PortResult<Option<Vec<u8>>>>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Frames {
+    pub(crate) fn read<S: FrameSource + 'static>(mut source: S) -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            loop {
+                let next = source.recv().await;
+                let last = !matches!(next, Ok(Some(_)));
+                if tx.send(next).await.is_err() || last {
+                    return;
+                }
+            }
+        })
+        .abort_handle();
+        Self { rx, reader }
+    }
+
+    /// The next frame; `None` once the stream ended. Cancel-safe.
+    ///
+    /// # Errors
+    /// The stream failed.
+    pub(crate) async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.rx.recv().await.unwrap_or(Ok(None))
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// The two halves of a connection to a worker.
+pub type Halves<I> = (
+    <<I as WorkerIpc>::Stream as SplitDuplex>::Sink,
+    <<I as WorkerIpc>::Stream as SplitDuplex>::Source,
+);
+
+/// Connects to `session`'s worker at `endpoint` and exchanges hellos.
+///
+/// # Errors
+/// It cannot be reached, its schema differs, or it serves another session.
+pub async fn open<I: WorkerIpc>(
+    ipc: &I,
+    session: SessionId,
+    endpoint: &WorkerEndpoint,
+) -> Result<Halves<I>, PortError> {
+    let mut stream = ipc.connect(endpoint).await?;
+    let mine = WorkerHello {
+        schema_hash: WORKER_SCHEMA_HASH,
+        build_version: env!("CARGO_PKG_VERSION").to_owned(),
+        session: None,
+    };
+    let theirs = ipc_local::hello(&mut stream, &mine).await?;
+    if theirs.session != Some(session) {
+        return Err(PortError::Refused(format!(
+            "{} is served by another session's worker",
+            endpoint.0
+        )));
+    }
+    Ok(stream.split())
+}
+
 /// Connects to the worker of `session` and passes on what it hears until
 /// the connection ends.
 ///
@@ -103,20 +174,7 @@ where
     I::Stream: 'static,
 {
     let attach = async {
-        let mut stream = ipc.connect(endpoint).await?;
-        let mine = WorkerHello {
-            schema_hash: WORKER_SCHEMA_HASH,
-            build_version: env!("CARGO_PKG_VERSION").to_owned(),
-            session: None,
-        };
-        let theirs = ipc_local::hello(&mut stream, &mine).await?;
-        if theirs.session != Some(session) {
-            return Err(PortError::Refused(format!(
-                "{} is served by another session's worker",
-                endpoint.0
-            )));
-        }
-        let (mut sink, mut source) = stream.split();
+        let (mut sink, mut source) = open(ipc, session, endpoint).await?;
         // Only live updates: the index catches up from the logs themselves.
         let subscribe = ToWorker {
             id: 0,
@@ -141,11 +199,12 @@ where
             }
         }
     };
-    let (mut sink, mut source, resources) = tokio::time::timeout(ATTACH_TIMEOUT, attach)
+    let (mut sink, source, resources) = tokio::time::timeout(ATTACH_TIMEOUT, attach)
         .await
         .map_err(|_| {
-        PortError::Refused(format!("no answer within {} s", ATTACH_TIMEOUT.as_secs()))
-    })??;
+            PortError::Refused(format!("no answer within {} s", ATTACH_TIMEOUT.as_secs()))
+        })??;
+    let mut frames = Frames::read(source);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     heard(Heard::Connected(Link { tx }));
     heard(Heard::Holding(resources));
@@ -167,7 +226,7 @@ where
                 };
                 sink.send(codec::encode(&ToWorker { id: next_id, request })).await?;
             }
-            frame = source.recv() => {
+            frame = frames.recv() => {
                 let Some(frame) = frame? else { return Ok(()) };
                 match codec::decode::<FromWorker>(&frame)
                     .map_err(|e| PortError::Corrupt(e.to_string()))?

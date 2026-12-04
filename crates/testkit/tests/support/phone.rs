@@ -1,28 +1,49 @@
 //! A phone linked to a cockpitd running in the test's process, over an
 //! in-memory link with all four channels, and the daemon it talks to.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use cockpitd::daemon::{self, Report, Settings};
+use cockpitd::front::Front;
+use cockpitd::front::terms::Engines;
 use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::codec;
+use core_schema::collab::Liveness;
+use core_schema::control::HostSession;
 use core_schema::control::{
     Control, KnownPeer, Notice, PeerRole, PushRegistration, Reply, Request,
 };
-use core_schema::ids::DeviceId;
+use core_schema::ids::{DeviceId, SessionId, TurnId};
 use ipc_local::LocalIpc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use term_herdr::{HcCommand, HerdrRuntime};
+use term_vt::GhosttyEngine;
 use testkit::{MemLinkStream, MemPushSink, MemTransport};
 
 use super::WAIT;
 
 pub(crate) type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
 
-/// cockpitd on `root`, running: its ID, where peers go, its fake relay and
-/// what it reports.
+/// cockpitd on `root`, running, with no terminals: its ID, where peers go,
+/// its fake relay and what it reports.
 pub(crate) async fn start_daemon(
     root: &std::path::Path,
+) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
+    // An hc that is not there: terminals are unavailable, and never the
+    // user's own.
+    let hc = HcCommand {
+        program: root.join("no-hc"),
+        ..HcCommand::default()
+    };
+    start_daemon_with(root, hc).await
+}
+
+/// cockpitd on `root`, running, its terminals in `hc`.
+pub(crate) async fn start_daemon_with(
+    root: &std::path::Path,
+    hc: HcCommand,
 ) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
     let sink = MemPushSink::default();
     let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
@@ -40,9 +61,49 @@ pub(crate) async fn start_daemon(
     .await
     .unwrap();
     let host = daemon.host();
-    let peers = daemon.peers();
+    let engines: Engines =
+        Arc::new(|term, cols, rows| Box::new(GhosttyEngine::new(term, cols, rows)));
+    let front = Front::new(
+        LocalIpc,
+        store_sqlite::StoreRoot::new(root),
+        HerdrRuntime::new(hc),
+        engines,
+    );
+    let peers = daemon.peers().with_front(front.serve());
     tokio::spawn(daemon.run());
     (host, peers, sink, seen)
+}
+
+/// `cockpit.toml` under `root` with the fake agent as `echo`.
+pub(crate) fn configure_echo(root: &std::path::Path) {
+    let agent = super::bin("fake-acp-agent");
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("cockpit.toml"),
+        format!(
+            "[agents.echo]\ncommand = [{:?}, \"v2\", \"echo\"]\n",
+            agent.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+}
+
+/// The phone's next news of `session` that `wanted` accepts.
+pub(crate) async fn until(
+    phone: &mut Phone,
+    session: SessionId,
+    wanted: impl Fn(&HostSession) -> bool,
+) -> HostSession {
+    phone
+        .notice(|n| match n {
+            Notice::Session(s) if s.id == session && wanted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .await
+}
+
+pub(crate) fn ended(turn: u32) -> impl Fn(&HostSession) -> bool {
+    move |s| s.liveness == Liveness::Live && s.running.is_none() && s.ended == Some(TurnId(turn))
 }
 
 /// Waits for `report`.
@@ -64,6 +125,18 @@ pub(crate) struct Stream(MemLinkStream);
 impl Stream {
     pub(crate) async fn send(&mut self, frame: &impl Serialize) {
         self.0.send(codec::encode(frame)).await.unwrap();
+    }
+
+    /// The next frame `pick` takes; the rest are dropped.
+    pub(crate) async fn until<T: DeserializeOwned, U>(
+        &mut self,
+        mut pick: impl FnMut(T) -> Option<U>,
+    ) -> U {
+        loop {
+            if let Some(found) = pick(self.recv().await) {
+                return found;
+            }
+        }
     }
 
     pub(crate) async fn recv<T: DeserializeOwned>(&mut self) -> T {
@@ -187,6 +260,13 @@ impl Phone {
             self.ask(Request::RegisterPush(registration)).await,
             Reply::Registered
         );
+    }
+
+    /// How the link ended, waiting until it has.
+    pub(crate) async fn ended(&self) -> core_ports::LinkEnd {
+        tokio::time::timeout(WAIT, self.link.ended())
+            .await
+            .expect("the link is still up")
     }
 
     pub(crate) fn open(&self, ct: &[u8]) -> core_schema::control::PushMessage {

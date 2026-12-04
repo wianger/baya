@@ -11,49 +11,17 @@ use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{
     HostSession, NewSession, Notice, Place, Reply, Request, SessionCommand,
 };
-use core_schema::ids::{PromptId, SessionId, TurnId};
+use core_schema::ids::{PromptId, SessionId};
 use core_schema::worker::WorkerReply;
-use support::phone::{Phone, start_daemon};
-use support::{Logs, bin, text};
-
-/// `cockpit.toml` with the fake agent as `echo`.
-fn configure(root: &std::path::Path) {
-    let agent = bin("fake-acp-agent");
-    std::fs::create_dir_all(root).unwrap();
-    std::fs::write(
-        root.join("cockpit.toml"),
-        format!(
-            "[agents.echo]\ncommand = [{:?}, \"v2\", \"echo\"]\n",
-            agent.to_str().unwrap()
-        ),
-    )
-    .unwrap();
-}
-
-/// The phone's next news of `session` that `wanted` accepts.
-async fn until(
-    phone: &mut Phone,
-    session: SessionId,
-    wanted: impl Fn(&HostSession) -> bool,
-) -> HostSession {
-    phone
-        .notice(|n| match n {
-            Notice::Session(s) if s.id == session && wanted(s) => Some(s.clone()),
-            _ => None,
-        })
-        .await
-}
-
-fn ended(turn: u32) -> impl Fn(&HostSession) -> bool {
-    move |s| s.liveness == Liveness::Live && s.running.is_none() && s.ended == Some(TurnId(turn))
-}
+use support::phone::{Phone, configure_echo, ended, start_daemon, until};
+use support::{Logs, text};
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("data");
-    configure(&root);
+    configure_echo(&root);
     let _logs = Logs(root.clone());
     let cwd = tempfile::tempdir().unwrap();
     let (host, peers, _sink, _seen) = start_daemon(&root).await;

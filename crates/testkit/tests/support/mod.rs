@@ -6,7 +6,7 @@
 pub(crate) mod phone;
 
 use std::ffi::OsString;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -243,9 +243,12 @@ impl Daemon {
             .unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = std_mpsc::channel();
+        // What it reported, for the logs a failing test prints.
+        let mut reports = log_file(root, "cockpitd-reports");
         std::thread::spawn(move || {
             for line in stdout.lines() {
                 let Ok(line) = line else { return };
+                let _ = writeln!(reports, "{line}");
                 if tx.send(line).is_err() {
                     return;
                 }

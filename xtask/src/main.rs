@@ -25,6 +25,7 @@ const E2E: &[&str] = &[
     "push",
     "hosts",
     "inbox",
+    "front",
 ];
 
 fn main() -> ExitCode {

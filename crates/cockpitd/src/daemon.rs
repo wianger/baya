@@ -282,10 +282,20 @@ enum Msg {
 }
 
 /// Hands the daemon its peers' connections; made by [`Daemon::peers`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Handle {
     msgs: mpsc::UnboundedSender<Msg>,
     next_peer: Arc<AtomicU64>,
+    /// Serves clients' links past Ch0.
+    front: Option<crate::front::Serve>,
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handle")
+            .field("front", &self.front.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Handle {
@@ -300,8 +310,26 @@ impl Handle {
         let _ = self.msgs.send(Msg::Roster { peers, paths });
     }
 
-    /// Serves a verified peer's link over its Ch0 until it ends.
+    /// Clients' links are served past Ch0 by `front`.
+    #[must_use]
+    pub fn with_front(mut self, front: crate::front::Serve) -> Self {
+        self.front = Some(front);
+        self
+    }
+
+    /// Serves a verified peer's link until it ends: Ch0 here, a client's
+    /// other channels by the front. The link closes when the daemon lets
+    /// go of the peer.
     pub fn serve<T: Transport + 'static>(&self, transport: T, peer: KnownPeer) {
+        let transport = Arc::new(transport);
+        if peer.role == core_schema::control::PeerRole::Client
+            && let Some(front) = &self.front
+        {
+            match client_link(&transport, peer.id) {
+                Ok(link) => front(link),
+                Err(e) => log(&format!("serving {}: {e}", peer.id)),
+            }
+        }
         let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
         let (tx, outbox) = mpsc::unbounded_channel();
         let msgs = self.msgs.clone();
@@ -311,13 +339,14 @@ impl Handle {
         });
         tokio::spawn(async move {
             let frames = msgs.clone();
-            let ended = front::pump(transport, outbox, move |frame| {
+            let ended = front::pump(&*transport, outbox, move |frame| {
                 let _ = frames.send(Msg::Peer {
                     id,
                     event: front::PeerEvent::Frame(frame),
                 });
             })
             .await;
+            transport.close(core_schema::net::CloseReason::Normal);
             let why = match ended {
                 Ok(()) => "closed".to_owned(),
                 Err(e) => e.to_string(),
@@ -328,6 +357,50 @@ impl Handle {
             });
         });
     }
+}
+
+/// A client's Ch1, Ch2 and Bulk as pipes for the front.
+fn client_link<T: Transport + 'static>(
+    transport: &Arc<T>,
+    device: DeviceId,
+) -> PortResult<crate::front::ClientLink> {
+    use core_ports::Channel;
+    let close = {
+        let transport = transport.clone();
+        Box::new(move |reason| transport.close(reason))
+    };
+    Ok(crate::front::ClientLink {
+        device,
+        live: pipe(transport.take(Channel::Live)?),
+        terminal: pipe(transport.take(Channel::Terminal)?),
+        bulk: pipe(transport.take(Channel::Bulk)?),
+        close,
+    })
+}
+
+/// Carries a stream's frames through a [`Pipe`](crate::front::Pipe) each
+/// way, until either side ends.
+fn pipe<S: core_ports::SplitDuplex + 'static>(stream: S) -> crate::front::Pipe {
+    use core_ports::{FrameSink as _, FrameSource as _};
+    let (mut sink, mut source) = stream.split();
+    let (tx, mut outbound) = mpsc::channel::<Vec<u8>>(crate::front::PIPE_DEPTH);
+    let (inbound, rx) = mpsc::channel(crate::front::PIPE_DEPTH);
+    tokio::spawn(async move {
+        while let Some(frame) = outbound.recv().await {
+            if sink.send(frame).await.is_err() {
+                return;
+            }
+        }
+        let _ = sink.finish().await;
+    });
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = source.recv().await {
+            if inbound.send(frame).await.is_err() {
+                return;
+            }
+        }
+    });
+    crate::front::Pipe { tx, rx }
 }
 
 /// The pieces the daemon runs on, made by [`open`].
@@ -560,6 +633,7 @@ where
         Handle {
             msgs: self.msgs.clone(),
             next_peer: self.next_peer.clone(),
+            front: None,
         }
     }
 

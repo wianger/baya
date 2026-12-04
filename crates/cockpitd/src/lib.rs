@@ -1,13 +1,16 @@
 //! Host daemon: Tailnet peers, routing, index, terminals, push, screen.
 //!
-//! So far (P6): finding the host's workers, arbitrating their
-//! coordination, the session primitives across hosts, and serving the
-//! Tailnet's clients and hosts: approvals, pushes, the roster.
+//! The daemon finds the host's workers, arbitrates their coordination,
+//! carries out the session primitives across hosts and serves Ch0 to the
+//! Tailnet's clients and hosts: the Inbox, approvals, pushes, the roster.
+//! The front serves clients the rest of their links: live tails, history
+//! and blobs, terminals.
 
 pub mod arbiter;
 pub mod collab;
 pub mod config;
 pub mod daemon;
+pub mod front;
 pub mod launch;
 pub mod link;
 pub mod network;

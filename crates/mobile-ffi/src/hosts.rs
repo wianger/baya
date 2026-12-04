@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use core_ports::{Channel, FrameSink as _, FrameSource as _, SplitDuplex as _, Transport as _};
+use core_ports::{
+    Channel, FrameSink as _, FrameSource, PortResult, SplitDuplex as _, Transport as _,
+};
 use core_schema::codec;
 use core_schema::control::{
     Control, KnownPeer, Notice, PathKind, PeerRole, PushRegistration, Reply, Request,
@@ -173,16 +175,54 @@ async fn dial(address: &str) -> Result<TcpLink, HostEvent> {
         })
 }
 
+/// A stream's frames, read by a task of their own: [`FrameSource::recv`]
+/// is not cancel-safe, a channel's is, so a loop that also sends or ticks
+/// races this instead. The reader stops once the stream ends or fails
+/// (that result is the last item) or when the frames are dropped.
+struct Frames {
+    rx: mpsc::Receiver<PortResult<Option<Vec<u8>>>>,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Frames {
+    fn read<S: FrameSource + 'static>(mut source: S) -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            loop {
+                let next = source.recv().await;
+                let last = !matches!(next, Ok(Some(_)));
+                if tx.send(next).await.is_err() || last {
+                    return;
+                }
+            }
+        })
+        .abort_handle();
+        Self { rx, reader }
+    }
+
+    /// The next frame; `None` once the stream ended. Cancel-safe.
+    async fn recv(&mut self) -> PortResult<Option<Vec<u8>>> {
+        self.rx.recv().await.unwrap_or(Ok(None))
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// Carries the link until it ends; why it ended.
 async fn run(
     link: TcpLink,
     mut out: mpsc::UnboundedReceiver<Control>,
     listener: &dyn HostListener,
 ) -> String {
-    let (mut sink, mut source) = match link.take(Channel::Control) {
+    let (mut sink, source) = match link.take(Channel::Control) {
         Ok(stream) => stream.split(),
         Err(e) => return e.to_string(),
     };
+    let mut frames = Frames::read(source);
     let mut rtt = tokio::time::interval(RTT_EVERY);
     loop {
         tokio::select! {
@@ -192,7 +232,7 @@ async fn run(
                     return e.to_string();
                 }
             }
-            frame = source.recv() => {
+            frame = frames.recv() => {
                 let frame = match frame {
                     Ok(Some(frame)) => frame,
                     Ok(None) => return "the host ended the link".to_owned(),

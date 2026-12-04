@@ -1,0 +1,519 @@
+//! A phone's data plane (design §4, §5, P7): cockpitd in this process with
+//! its front, workers it starts, the fake agent, and a private hc core.
+//!
+//! - Ch1 tails a session from the phone's cursor: what the log holds, the
+//!   catch-up point, then each event as it happens, until the worker goes.
+//! - Bulk pages through the log and moves blobs both ways, in chunks.
+//! - Ch2 lists, runs, shares, types into, resizes and kills a terminal;
+//!   what the phone draws from its frames is what the program wrote.
+//! - A phone that breaks a channel's protocol loses its whole link.
+//!
+//! Needs the binaries and hc: run through `cargo xtask e2e`.
+
+mod support;
+
+#[path = "../../term-herdr/tests/common/isolated.rs"]
+mod isolated;
+
+use cockpitd::daemon::Handle;
+use core_ports::{Channel, LinkEnd};
+use core_reducer::{TermOutcome, Terminal};
+use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK};
+use core_schema::collab::Liveness;
+use core_schema::control::{NewSession, Place, Reply, Request, SessionCommand};
+use core_schema::event::Persisted;
+use core_schema::ids::{BlobHash, DeviceId, PromptId, Seq, SessionId, TermId};
+use core_schema::live::{LiveBody, LiveDown, LiveUp};
+use core_schema::net::CloseReason;
+use core_schema::term::{TermDown, TermEntry, TermUp};
+use core_schema::worker::WorkerReply;
+use isolated::Isolated;
+use support::phone::{
+    Phone, Stream, configure_echo, ended, start_daemon, start_daemon_with, until,
+};
+use support::{Logs, text};
+use testkit::contract::row_text;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_phone_tails_pages_and_moves_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, peers, _sink, _seen) = start_daemon(&root).await;
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let Reply::Created { session } = phone
+        .ask(Request::Create(NewSession {
+            agent: "echo".to_owned(),
+            place: Place::Directory {
+                path: cwd.path().to_str().unwrap().to_owned(),
+            },
+            mode: None,
+            prompt: text("hello"),
+        }))
+        .await
+    else {
+        panic!("the session did not start");
+    };
+    let first = until(&mut phone, session, ended(1)).await;
+
+    // The log up to now, then the catch-up point.
+    let mut live = phone.channel(Channel::Live);
+    live.send(&LiveUp::Watch {
+        session,
+        after: Seq(0),
+    })
+    .await;
+    let mut tailed = Vec::new();
+    let caught_up = live
+        .until(|down: LiveDown| match down {
+            LiveDown::Frame(frame) => {
+                assert_eq!(frame.session, session);
+                if let LiveBody::Event(event) = frame.body {
+                    tailed.push(event.updated_seq);
+                }
+                None
+            }
+            LiveDown::CaughtUp { session: s, seq } => {
+                assert_eq!(s, session);
+                Some(seq)
+            }
+            LiveDown::Ended { why, .. } => panic!("the watch ended: {why}"),
+        })
+        .await;
+    assert!(caught_up >= first.max_seq, "{caught_up:?} {first:?}");
+    assert!(!tailed.is_empty() && tailed.iter().all(|s| *s <= caught_up));
+
+    // Then each event as it happens.
+    let reply = phone
+        .ask(Request::Command {
+            session,
+            command: SessionCommand::Prompt {
+                id: PromptId([2; 16]),
+                content: text("needle"),
+            },
+        })
+        .await;
+    assert!(
+        matches!(reply, Reply::Worker(Ok(WorkerReply::PromptAccepted { .. }))),
+        "{reply:?}"
+    );
+    live.until(|down: LiveDown| match down {
+        LiveDown::Frame(frame) => match frame.body {
+            LiveBody::Event(e) if e.updated_seq > caught_up => Some(()),
+            _ => None,
+        },
+        other => panic!("{other:?}"),
+    })
+    .await;
+    let second = until(&mut phone, session, ended(2)).await;
+
+    let mut bulk = phone.channel(Channel::Bulk);
+    pages(&mut bulk, session, second.max_seq).await;
+    blobs(&mut bulk).await;
+
+    watch_ends(&mut phone, &mut live, session).await;
+
+    // A chunk of no upload breaks Bulk's protocol: the link goes.
+    let breaker = Phone::connect(2, host, &peers).await;
+    breaker
+        .channel(Channel::Bulk)
+        .send(&BulkUp::PutChunk {
+            id: 9,
+            bytes: vec![1],
+        })
+        .await;
+    assert_eq!(
+        breaker.ended().await,
+        LinkEnd::ClosedByPeer(CloseReason::Protocol)
+    );
+}
+
+/// The worker goes, and so does the watch; a dead session cannot be
+/// watched.
+async fn watch_ends(phone: &mut Phone, live: &mut Stream, session: SessionId) {
+    phone
+        .ask(Request::Command {
+            session,
+            command: SessionCommand::Shutdown,
+        })
+        .await;
+    live.until(|down: LiveDown| match down {
+        LiveDown::Ended { session: s, .. } if s == session => Some(()),
+        _ => None,
+    })
+    .await;
+    until(phone, session, |s| s.liveness == Liveness::Dead).await;
+    live.send(&LiveUp::Watch {
+        session,
+        after: Seq(0),
+    })
+    .await;
+    let LiveDown::Ended { why, .. } = live.recv().await else {
+        panic!("a dead session was watched");
+    };
+    assert!(why.contains("not live"), "{why}");
+}
+
+/// Pages through `session`'s log: small pages that say more follow, the
+/// whole log in order, and a refusal for a session that is not there.
+async fn pages(bulk: &mut Stream, session: SessionId, max_seq: Seq) {
+    let mut events: Vec<Persisted> = Vec::new();
+    let mut after = Seq(0);
+    for id in 1.. {
+        bulk.send(&BulkUp::Sync {
+            id,
+            session,
+            after,
+            limit: 2,
+        })
+        .await;
+        let BulkDown {
+            id: got,
+            body: BulkBody::Page { events: page, more },
+        } = bulk.recv().await
+        else {
+            panic!("no page");
+        };
+        assert_eq!(got, id);
+        assert!(page.len() <= 2);
+        assert!(page.iter().all(|e| e.updated_seq > after));
+        if let Some(last) = page.last() {
+            after = last.updated_seq;
+        }
+        events.extend(page);
+        if !more {
+            break;
+        }
+    }
+    assert!(events.len() > 2, "{events:?}");
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].updated_seq < w[1].updated_seq)
+    );
+    assert_eq!(after, max_seq);
+
+    bulk.send(&BulkUp::Sync {
+        id: 0,
+        session: SessionId([7; 16]),
+        after: Seq(0),
+        limit: 10,
+    })
+    .await;
+    let BulkDown {
+        body: BulkBody::Failed(why),
+        ..
+    } = bulk.recv().await
+    else {
+        panic!("a missing session was paged");
+    };
+    assert!(why.contains("no such session"), "{why}");
+}
+
+/// Stores a blob of more than one chunk, reads it back in chunks, and is
+/// refused it at the wrong size.
+async fn blobs(bulk: &mut Stream) {
+    let bytes: Vec<u8> = (0..CHUNK + 5)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    bulk.send(&BulkUp::Put {
+        id: 1,
+        mime: "application/octet-stream".to_owned(),
+        size: bytes.len() as u64,
+    })
+    .await;
+    for chunk in bytes.chunks(CHUNK) {
+        bulk.send(&BulkUp::PutChunk {
+            id: 1,
+            bytes: chunk.to_vec(),
+        })
+        .await;
+    }
+    let hash = BlobHash(*blake3::hash(&bytes).as_bytes());
+    assert_eq!(
+        bulk.recv::<BulkDown>().await,
+        BulkDown {
+            id: 1,
+            body: BulkBody::Stored(hash)
+        }
+    );
+
+    bulk.send(&BulkUp::Blob {
+        id: 2,
+        hash,
+        size: bytes.len() as u64,
+    })
+    .await;
+    let mut read = Vec::new();
+    let mut chunks = 0;
+    loop {
+        let down: BulkDown = bulk.recv().await;
+        assert_eq!(down.id, 2);
+        match down.body {
+            BulkBody::Chunk(chunk) => {
+                assert!(chunk.len() <= CHUNK);
+                chunks += 1;
+                read.extend(chunk);
+            }
+            BulkBody::BlobEnd => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(chunks, 2);
+    assert!(read == bytes, "the blob came back different");
+
+    bulk.send(&BulkUp::Blob {
+        id: 3,
+        hash,
+        size: 10,
+    })
+    .await;
+    assert!(matches!(
+        bulk.recv::<BulkDown>().await.body,
+        BulkBody::Failed(_)
+    ));
+}
+
+fn shell(unix: &str, windows: &str) -> Vec<String> {
+    if cfg!(windows) {
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            windows,
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        ["sh", "-c", unix].map(str::to_owned).to_vec()
+    }
+}
+
+/// A phone's Ch2, remembering the last terminal list it heard.
+struct Ch2 {
+    stream: Stream,
+    terms: Option<Vec<TermEntry>>,
+}
+
+impl Ch2 {
+    fn of(phone: &Phone) -> Self {
+        Self {
+            stream: phone.channel(Channel::Terminal),
+            terms: None,
+        }
+    }
+
+    async fn send(&mut self, up: &TermUp) {
+        self.stream.send(up).await;
+    }
+
+    async fn next(&mut self) -> TermDown {
+        let down = self.stream.recv().await;
+        match &down {
+            TermDown::Terms(terms) => self.terms = Some(terms.clone()),
+            TermDown::Unavailable { why } => panic!("terminals unavailable: {why}"),
+            _ => {}
+        }
+        down
+    }
+
+    /// The next frame `pick` takes.
+    async fn until<U>(&mut self, mut pick: impl FnMut(TermDown) -> Option<U>) -> U {
+        loop {
+            if let Some(found) = pick(self.next().await) {
+                return found;
+            }
+        }
+    }
+
+    /// The list as soon as `wanted` accepts it.
+    async fn listed(&mut self, wanted: impl Fn(&[TermEntry]) -> bool) -> Vec<TermEntry> {
+        loop {
+            if let Some(terms) = &self.terms
+                && wanted(terms)
+            {
+                return terms.clone();
+            }
+            self.next().await;
+        }
+    }
+}
+
+/// What a phone draws of one terminal.
+struct Drawn {
+    term: TermId,
+    screen: Terminal,
+}
+
+impl Drawn {
+    fn new(term: TermId) -> Self {
+        Self {
+            term,
+            screen: Terminal::default(),
+        }
+    }
+
+    /// Applies frames until the screen is as `wanted` likes it.
+    async fn until(&mut self, ch2: &mut Ch2, wanted: impl Fn(&[String]) -> bool) -> Vec<String> {
+        loop {
+            let lines = self.lines();
+            if wanted(&lines) {
+                return lines;
+            }
+            match ch2.next().await {
+                TermDown::Frame(frame) => {
+                    let screen = std::mem::take(&mut self.screen);
+                    let (screen, outcome) = screen.apply(frame);
+                    assert_eq!(outcome, TermOutcome::Applied);
+                    self.screen = screen;
+                }
+                TermDown::Detached { term, why } if term == self.term => {
+                    panic!("detached: {why}; the screen showed {lines:#?}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Applies frames until a line reads `line`.
+    async fn shows(&mut self, ch2: &mut Ch2, line: &str) {
+        self.until(ch2, |l| l.iter().any(|l| l == line)).await;
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.screen.screen().map_or_else(Vec::new, |s| {
+            s.lines
+                .iter()
+                .map(|r| row_text(r).trim_end().to_owned())
+                .collect()
+        })
+    }
+
+    fn size(&self) -> Option<(u16, u16)> {
+        self.screen.screen().map(|s| (s.cols, s.rows))
+    }
+}
+
+/// A second phone shares the screen as it stands, and its resize reaches
+/// both; once it detached, its input is refused, not typed.
+async fn share(drawn: &mut Drawn, ch2: &mut Ch2, host: DeviceId, peers: &Handle) {
+    let term = drawn.term;
+    let other = Phone::connect(2, host, peers).await;
+    let mut ch2b = Ch2::of(&other);
+    ch2b.send(&TermUp::Attach { term }).await;
+    let mut seen = Drawn::new(term);
+    seen.shows(&mut ch2b, "got typed").await;
+    ch2b.send(&TermUp::Resize {
+        term,
+        cols: 30,
+        rows: 8,
+    })
+    .await;
+    for (drawn, ch2) in [(&mut *drawn, &mut *ch2), (&mut seen, &mut ch2b)] {
+        drawn.until(ch2, |l| l.len() == 8).await;
+        assert_eq!(drawn.size(), Some((30, 8)));
+    }
+
+    ch2b.send(&TermUp::Detach { term }).await;
+    ch2b.send(&TermUp::Input {
+        term,
+        bytes: b"lost\r".to_vec(),
+    })
+    .await;
+    ch2b.until(|down: TermDown| match down {
+        TermDown::Detached { term: t, .. } if t == term => Some(()),
+        _ => None,
+    })
+    .await;
+    ch2.send(&TermUp::Input {
+        term,
+        bytes: b"after\r".to_vec(),
+    })
+    .await;
+    let lines = drawn
+        .until(ch2, |l| l.iter().any(|l| l == "got after"))
+        .await;
+    assert!(
+        !lines.iter().any(|l| l.contains("lost")),
+        "a detached phone typed: {lines:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn phones_run_share_and_kill_a_terminal() {
+    let core = Isolated::start("front");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let _logs = Logs(root.clone());
+    let (host, peers, _sink, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let phone = Phone::connect(1, host, &peers).await;
+    let mut ch2 = Ch2::of(&phone);
+
+    ch2.send(&TermUp::List).await;
+    ch2.listed(<[TermEntry]>::is_empty).await;
+    let argv = shell(
+        "printf 'ready 中文\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         [Console]::Out.Write(\"ready 中文`r`n\"); \
+         while ($true) { $l = [Console]::ReadLine(); [Console]::Out.Write(\"got $l`r`n\") }",
+    );
+    ch2.send(&TermUp::Run {
+        id: 1,
+        cwd: core.root().to_string_lossy().into_owned(),
+        argv,
+        cols: 40,
+        rows: 10,
+    })
+    .await;
+    let term = ch2
+        .until(|down: TermDown| match down {
+            TermDown::Ran { id: 1, result } => Some(result.expect("it ran")),
+            _ => None,
+        })
+        .await;
+    let entry = ch2.listed(|t| t.iter().any(|e| e.id == term)).await;
+    assert_eq!(entry.len(), 1);
+    assert_eq!((entry[0].cols, entry[0].rows), (40, 10));
+
+    // Attached: a snapshot at the terminal's size, then what it writes.
+    ch2.send(&TermUp::Attach { term }).await;
+    let mut drawn = Drawn::new(term);
+    drawn.shows(&mut ch2, "ready 中文").await;
+    assert_eq!(drawn.size(), Some((40, 10)));
+    ch2.send(&TermUp::Input {
+        term,
+        bytes: b"typed\r".to_vec(),
+    })
+    .await;
+    drawn.shows(&mut ch2, "got typed").await;
+
+    share(&mut drawn, &mut ch2, host, &peers).await;
+
+    // Killed: the viewer hears it ended, the list says how.
+    ch2.send(&TermUp::Kill { term }).await;
+    ch2.until(|down: TermDown| match down {
+        TermDown::Detached { term: t, .. } if t == term => Some(()),
+        _ => None,
+    })
+    .await;
+    ch2.listed(|t| t.iter().any(|e| e.id == term && e.ended.is_some()))
+        .await;
+
+    // A size past the limit breaks Ch2's protocol: the link goes.
+    ch2.send(&TermUp::Resize {
+        term,
+        cols: 0,
+        rows: 8,
+    })
+    .await;
+    assert_eq!(
+        phone.ended().await,
+        LinkEnd::ClosedByPeer(CloseReason::Protocol)
+    );
+}
