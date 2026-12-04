@@ -6,9 +6,9 @@ import android.util.Log
 import android.util.LruCache
 import androidx.core.content.edit
 import dev.wianger.cockpit.core.link.Links
-import dev.wianger.cockpit.core.push.Firebase
-import dev.wianger.cockpit.core.push.LiveApprovals
-import dev.wianger.cockpit.core.push.Turns
+import dev.wianger.cockpit.core.link.Presences
+import dev.wianger.cockpit.core.notify.LiveApprovals
+import dev.wianger.cockpit.core.notify.Turns
 import dev.wianger.cockpit.ffi.Answer
 import dev.wianger.cockpit.ffi.ApprovalView
 import dev.wianger.cockpit.ffi.CockpitCore
@@ -51,11 +51,10 @@ sealed interface Got<out T> {
  */
 class Cockpit private constructor(
     app: Context,
-    pushAvailable: Boolean,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val hostsState = MutableStateFlow(HostsState(pushAvailable = pushAvailable))
+    private val hostsState = MutableStateFlow(HostsState())
     val hosts: StateFlow<HostsState> = hostsState.asStateFlow()
 
     private val byHost = MutableStateFlow<Map<String, Map<String, SessionSummary>>>(emptyMap())
@@ -88,11 +87,6 @@ class Cockpit private constructor(
     @Volatile
     private var fontsSet = false
 
-    private val viewsState = MutableStateFlow(Views(sessions = 0, terminals = 0))
-
-    /** How many sessions and terminals the app is showing. */
-    internal val views: StateFlow<Views> = viewsState.asStateFlow()
-
     private val answers = Waiters<Outcome>()
     private val uploads = Waiters<Got<String>>()
     private val blobs = Waiters<Got<ByteArray>>()
@@ -113,6 +107,8 @@ class Cockpit private constructor(
     init {
         val turns = Turns(app)
         scope.launch { inbox.collect { turns.show(it) } }
+        // Away, the links are checked less often and the phone sleeps.
+        scope.launch { Presences.visible.collect { core.setForeground(it) } }
         Links.start(app, this)
         LiveApprovals.start(app, this)
     }
@@ -121,9 +117,6 @@ class Cockpit private constructor(
     fun addHost(address: String) = core.addHost(address)
 
     fun removeHost(address: String) = core.removeHost(address)
-
-    /** The FCM token hosts push approvals to; `null` stops pushes. */
-    fun setPushToken(token: String?) = core.setPushToken(token)
 
     /** Shows a session until every [close]: what the phone kept, then live. */
     fun open(
@@ -137,10 +130,7 @@ class Cockpit private constructor(
                 held.holders += 1
                 held.state to (held.holders == 1)
             }
-        if (first) {
-            viewsState.update { it.copy(sessions = it.sessions + 1) }
-            call { core.openSession(host, session) }
-        }
+        if (first) call { core.openSession(host, session) }
         return flow.asStateFlow()
     }
 
@@ -155,10 +145,7 @@ class Cockpit private constructor(
                 held.holders -= 1
                 (held.holders == 0).also { if (it) open.remove(key) }
             }
-        if (last) {
-            viewsState.update { it.copy(sessions = it.sessions - 1) }
-            call { core.closeSession(host, session) }
-        }
+        if (last) call { core.closeSession(host, session) }
     }
 
     suspend fun createSession(
@@ -239,9 +226,16 @@ class Cockpit private constructor(
     suspend fun resolve(
         approval: Approval,
         choice: String?,
-    ) = ask {
-        core.resolve(approval.host, approval.session, approval.requestId, approval.fenceEpoch.toUInt(), choice)
-    }
+    ) = resolve(approval.host, approval.session, approval.requestId, approval.fenceEpoch, choice)
+
+    /** Decides request [requestId] of [session] on [host], asked at [fenceEpoch]; see the other [resolve]. */
+    suspend fun resolve(
+        host: String,
+        session: String,
+        requestId: String,
+        fenceEpoch: Int,
+        choice: String?,
+    ) = ask { core.resolve(host, session, requestId, fenceEpoch.toUInt(), choice) }
 
     /** Stores [bytes] on [host]; the blob's ID, to attach to a prompt. */
     suspend fun upload(
@@ -311,21 +305,17 @@ class Cockpit private constructor(
         detachedState.update { it - (host to terminal) }
         val settings = renderSettings(fontPx, colors, renderPrefs.value)
         return try {
-            val live =
-                LiveTerminal(
-                    open = { listener ->
-                        core.openTerminal(
-                            host,
-                            terminal.toUInt(),
-                            settings,
-                            LocaleList.getDefault().toLanguageTags(),
-                            listener,
-                        )
-                    },
-                    onClose = { viewsState.update { it.copy(terminals = it.terminals - 1) } },
-                )
-            viewsState.update { it.copy(terminals = it.terminals + 1) }
-            Got.Ok(live)
+            Got.Ok(
+                LiveTerminal { listener ->
+                    core.openTerminal(
+                        host,
+                        terminal.toUInt(),
+                        settings,
+                        LocaleList.getDefault().toLanguageTags(),
+                        listener,
+                    )
+                },
+            )
         } catch (e: TerminalException) {
             Got.Failed(e.message.orEmpty())
         }
@@ -412,7 +402,12 @@ class Cockpit private constructor(
             unreached: List<UnreachedView>,
             me: String?,
         ) = hostsState.update { state ->
-            state.copy(hosts = hosts.map { it.toHost() }, unreached = unreached.map { it.toUnreached() }, me = me)
+            state.copy(
+                hosts = hosts.map { it.toHost() },
+                unreached = unreached.map { it.toUnreached() },
+                me = me,
+                loaded = true,
+            )
         }
 
         override fun onSessions(
@@ -485,14 +480,7 @@ class Cockpit private constructor(
 
         fun get(context: Context): Cockpit =
             instance ?: synchronized(this) {
-                instance ?: run {
-                    val app = context.applicationContext
-                    val firebase = Firebase.start(app)
-                    Cockpit(app, firebase).also {
-                        instance = it
-                        if (firebase) Firebase.followToken(app, it)
-                    }
-                }
+                instance ?: Cockpit(context.applicationContext).also { instance = it }
             }
 
         /**
@@ -506,7 +494,7 @@ class Cockpit private constructor(
                 Boot.StaleHosts(found = e.found, expected = e.expected)
             }
 
-        /** Deletes the hosts the phone stored, and its push key; see [boot]. */
+        /** Deletes the hosts the phone stored; see [boot]. */
         fun resetHosts(context: Context): Got<Unit> =
             try {
                 resetHosts(context.applicationContext.filesDir.absolutePath)
@@ -514,9 +502,6 @@ class Cockpit private constructor(
             } catch (e: CoreException) {
                 Got.Failed(e.message.orEmpty())
             }
-
-        /** The core, if this process started it. */
-        internal fun running(): Cockpit? = instance
     }
 }
 
@@ -532,12 +517,6 @@ sealed interface Boot {
         val expected: String,
     ) : Boot
 }
-
-/** What the app is showing, open until closed. */
-internal data class Views(
-    val sessions: Int,
-    val terminals: Int,
-)
 
 /** Calls whose answers come later, by ticket. An answer may beat its waiter. */
 private class Waiters<T> {

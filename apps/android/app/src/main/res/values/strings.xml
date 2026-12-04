@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Cockpit</string>
+    <string name="app_name" translatable="false">Cockpit</string>
     <string name="tab_inbox">Inbox</string>
     <string name="tab_terminals">Terminals</string>
     <string name="tab_hosts">Hosts</string>
     <string name="stale_hosts_title">Stored by another version</string>
-    <string name="stale_hosts_body">This version of Cockpit cannot read the host list an earlier one stored. Resetting deletes the hosts you added and this phone\'s push key; add the hosts again afterwards. Sessions and terminals live on the hosts and are not touched.</string>
+    <string name="stale_hosts_body">This version of Cockpit cannot read the host list an earlier one stored. Resetting deletes the hosts you added; add them again afterwards. Sessions and terminals live on the hosts and are not touched.</string>
     <string name="stale_hosts_versions">Stored: %1$s · this version: %2$s</string>
     <string name="stale_hosts_reset">Reset and continue</string>
     <string name="stale_hosts_failed">Not reset: %1$s</string>

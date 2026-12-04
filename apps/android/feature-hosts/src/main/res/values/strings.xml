@@ -10,11 +10,7 @@
     <string name="hosts_path_relay">Path: DERP relay %1$s</string>
     <string name="hosts_rtt">Round trip: %1$d ms</string>
     <string name="hosts_agents">Agents: %1$s</string>
-    <string name="hosts_push_none">Pushes: not registered</string>
-    <string name="hosts_push_registered">Pushes: registered</string>
-    <string name="hosts_push_refused">Pushes refused: %1$s</string>
     <string name="hosts_upgrade">The host speaks another protocol version. Upgrade both sides to the same build.</string>
     <string name="hosts_title">Hosts</string>
     <string name="hosts_repos">Repositories: %1$s</string>
-    <string name="hosts_push_unconfigured">This build has no Firebase configuration: approvals reach the phone only while it keeps its links to the hosts: in the app, or while a turn runs, an approval waits or a session or terminal stays open (30 minutes after you leave).</string>
 </resources>

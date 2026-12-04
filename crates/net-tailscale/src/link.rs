@@ -2,7 +2,8 @@
 //! (design §4).
 //!
 //! Each connection has a reader and a writer task; a supervisor owns them
-//! all. The supervisor sends the heartbeat on [`Channel::Control`] and ends
+//! all. The supervisor sends the heartbeat on [`Channel::Control`], at the
+//! pace either side last asked for (see [`Transport::pace`]), and ends
 //! the link exactly once: on [`Transport::close`], on the peer's close
 //! marker, on any connection failing or ending without one, or on a ping
 //! going unanswered. Ending aborts every task, which drops (and so closes)
@@ -33,6 +34,9 @@ use crate::wire::{self, Wire};
 const QUEUE: usize = 2;
 /// How long a closing side waits for its close marker to go out.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+/// The slowest heartbeat a link keeps, whoever asks for a slower one: a
+/// peer that died is noticed within this and the ping timeout.
+pub(crate) const PACE_MAX: Duration = Duration::from_secs(300);
 
 /// Timings of links. The defaults are the design's; tests shorten them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,11 +84,13 @@ enum In {
 enum Ctl {
     Ping,
     Pong,
+    Pace(Option<Duration>),
     Close(CloseReason, oneshot::Sender<()>),
 }
 
 enum Event {
     Pong,
+    Paced(Option<Duration>),
     PeerClosed(CloseReason),
     Lost,
 }
@@ -97,8 +103,11 @@ pub(crate) struct Shared {
     streams: Mutex<[Option<LinkStream>; 4]>,
     kind: Mutex<Option<PathKind>>,
     rtt: Mutex<Option<Duration>>,
+    /// The heartbeat kept now.
+    heartbeat: Mutex<Duration>,
     end: watch::Receiver<Option<LinkEnd>>,
     close: mpsc::UnboundedSender<CloseReason>,
+    pace: mpsc::UnboundedSender<Option<Duration>>,
 }
 
 impl Shared {
@@ -116,6 +125,14 @@ impl Shared {
 
     pub(crate) fn remote(&self) -> DeviceId {
         self.remote
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heartbeat(&self) -> Duration {
+        *self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -136,6 +153,7 @@ impl TcpLink {
         config: LinkConfig,
     ) -> Self {
         let (close_tx, close_rx) = mpsc::unbounded_channel();
+        let (pace_tx, pace_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
         let mut ctls = Vec::with_capacity(4);
@@ -178,16 +196,21 @@ impl TcpLink {
             streams: Mutex::new(streams),
             kind: Mutex::new(None),
             rtt: Mutex::new(None),
+            heartbeat: Mutex::new(config.heartbeat),
             end: end_rx,
             close: close_tx,
+            pace: pace_tx,
         });
         tokio::spawn(supervise(
             Arc::downgrade(&shared),
             end_tx,
             tasks,
             ctls,
-            close_rx,
-            events_rx,
+            Inbox {
+                close: close_rx,
+                pace: pace_rx,
+                events: events_rx,
+            },
             config,
         ));
         Self { shared }
@@ -246,6 +269,10 @@ impl Transport for TcpLink {
         self.shared.close(reason);
     }
 
+    fn pace(&self, every: Option<Duration>) {
+        let _ = self.shared.pace.send(every);
+    }
+
     async fn ended(&self) -> LinkEnd {
         let mut end = self.shared.end.clone();
         let Ok(value) = end.wait_for(Option::is_some).await else {
@@ -278,6 +305,10 @@ async fn reader(
                 let _ = events.send(Event::Pong);
                 continue;
             }
+            Ok(Some(Wire::Pace(every))) => {
+                let _ = events.send(Event::Paced(every));
+                continue;
+            }
             // The control stream lives as long as the link.
             Ok(Some(Wire::Fin)) if channel != Channel::Control => {
                 let _ = frames.send(In::Finished).await;
@@ -305,6 +336,7 @@ async fn writer(
             command = ctl.recv() => match command {
                 Some(Ctl::Ping) => wire::write_ping(&mut write).await,
                 Some(Ctl::Pong) => wire::write_pong(&mut write).await,
+                Some(Ctl::Pace(every)) => wire::write_pace(&mut write, every).await,
                 Some(Ctl::Close(reason, done)) => {
                     let _ = wire::write_close(&mut write, reason).await;
                     let _ = done.send(());
@@ -331,21 +363,67 @@ async fn writer(
     }
 }
 
+/// What a supervisor hears: its handles closing or pacing the link, and
+/// its tasks' events.
+struct Inbox {
+    close: mpsc::UnboundedReceiver<CloseReason>,
+    pace: mpsc::UnboundedReceiver<Option<Duration>>,
+    events: mpsc::UnboundedReceiver<Event>,
+}
+
+/// When the next ping goes out.
+struct Beat {
+    own: Duration,
+    every: Duration,
+    /// The last ping; `None` before the first, which goes out at once.
+    last: Option<Instant>,
+}
+
+impl Beat {
+    fn new(own: Duration) -> Self {
+        Self {
+            own,
+            every: own,
+            last: None,
+        }
+    }
+
+    fn next(&self) -> Instant {
+        self.last
+            .map_or_else(Instant::now, |last| last + self.every)
+    }
+
+    /// Keeps the pace asked for: never faster than this side's own, never
+    /// slower than [`PACE_MAX`]. What it came to.
+    fn pace(&mut self, asked: Option<Duration>) -> Duration {
+        self.every = asked.map_or(self.own, |e| e.clamp(self.own, PACE_MAX.max(self.own)));
+        self.every
+    }
+}
+
 async fn supervise(
     shared: std::sync::Weak<Shared>,
     end: watch::Sender<Option<LinkEnd>>,
     tasks: JoinSet<()>,
     ctls: Vec<mpsc::UnboundedSender<Ctl>>,
-    mut close: mpsc::UnboundedReceiver<CloseReason>,
-    mut events: mpsc::UnboundedReceiver<Event>,
+    mut inbox: Inbox,
     config: LinkConfig,
 ) {
-    let mut next_ping = Instant::now();
+    let mut beat = Beat::new(config.heartbeat);
     let mut outstanding: Option<Instant> = None;
+    let repace = |beat: &mut Beat, asked| {
+        let every = beat.pace(asked);
+        if let Some(shared) = shared.upgrade() {
+            *shared
+                .heartbeat
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = every;
+        }
+    };
     let outcome = loop {
-        let deadline = outstanding.map_or(next_ping, |sent| sent + config.heartbeat_timeout);
+        let deadline = outstanding.map_or(beat.next(), |sent| sent + config.heartbeat_timeout);
         tokio::select! {
-            reason = close.recv() => {
+            reason = inbox.close.recv() => {
                 // Every handle is gone when `None`: nobody can use the link.
                 let reason = reason.unwrap_or(CloseReason::Normal);
                 let mut sent = Vec::with_capacity(ctls.len());
@@ -363,7 +441,14 @@ async fn supervise(
                 .await;
                 break LinkEnd::Closed(reason);
             }
-            event = events.recv() => match event {
+            Some(asked) = inbox.pace.recv() => {
+                // The peer keeps the same pace, within its own bounds.
+                if ctls[0].send(Ctl::Pace(asked)).is_err() {
+                    break LinkEnd::Lost;
+                }
+                repace(&mut beat, asked);
+            }
+            event = inbox.events.recv() => match event {
                 Some(Event::Pong) => {
                     if let Some(sent) = outstanding.take()
                         && let Some(shared) = shared.upgrade()
@@ -372,6 +457,7 @@ async fn supervise(
                             Some(sent.elapsed());
                     }
                 }
+                Some(Event::Paced(asked)) => repace(&mut beat, asked),
                 Some(Event::PeerClosed(reason)) => break LinkEnd::ClosedByPeer(reason),
                 Some(Event::Lost) | None => break LinkEnd::Lost,
             },
@@ -383,8 +469,8 @@ async fn supervise(
                     break LinkEnd::Lost;
                 }
                 let now = Instant::now();
+                beat.last = Some(now);
                 outstanding = Some(now);
-                next_ping = now + config.heartbeat;
             }
         }
     };

@@ -22,7 +22,6 @@ const E2E: &[&str] = &[
     "sessions",
     "approvals",
     "network",
-    "push",
     "hosts",
     "inbox",
     "front",
@@ -89,8 +88,6 @@ fn e2e(tests: &[&str]) -> Result<(), String> {
             "cockpitd",
             "-p",
             "testkit",
-            "-p",
-            "push-relay",
         ],
         None,
     )?;

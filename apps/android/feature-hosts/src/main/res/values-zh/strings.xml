@@ -10,11 +10,7 @@
     <string name="hosts_path_relay">路径：DERP 中继 %1$s</string>
     <string name="hosts_rtt">往返：%1$d ms</string>
     <string name="hosts_agents">Agent：%1$s</string>
-    <string name="hosts_push_none">推送：未注册</string>
-    <string name="hosts_push_registered">推送：已注册</string>
-    <string name="hosts_push_refused">推送被拒：%1$s</string>
     <string name="hosts_upgrade">主机的协议版本不同，请同步升级两端。</string>
     <string name="hosts_title">主机</string>
     <string name="hosts_repos">仓库：%1$s</string>
-    <string name="hosts_push_unconfigured">此构建未配置 Firebase：只有保持着与主机的连接时才能收到审批，即应用在前台，或有轮次进行中、审批等待中，或离开时打开着会话或终端（30 分钟内）。</string>
 </resources>

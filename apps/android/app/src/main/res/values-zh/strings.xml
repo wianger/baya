@@ -4,7 +4,7 @@
     <string name="tab_terminals">终端</string>
     <string name="tab_hosts">主机</string>
     <string name="stale_hosts_title">数据来自另一个版本</string>
-    <string name="stale_hosts_body">这个版本的 Cockpit 读不了之前版本保存的主机列表。重置会删除已添加的主机和本机的推送密钥，之后需要重新添加主机。会话和终端保存在主机上，不受影响。</string>
+    <string name="stale_hosts_body">这个版本的 Cockpit 读不了之前版本保存的主机列表。重置会删除已添加的主机，之后需要重新添加。会话和终端保存在主机上，不受影响。</string>
     <string name="stale_hosts_versions">已保存：%1$s · 本版本：%2$s</string>
     <string name="stale_hosts_reset">重置并继续</string>
     <string name="stale_hosts_failed">未能重置：%1$s</string>

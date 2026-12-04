@@ -1,14 +1,12 @@
-//! The phone's three stores (design §3), independent of each other, each
+//! The phone's two stores (design §3), independent of each other, each
 //! with its own layout version:
 //!
-//! - [`PhoneHosts`] (`hosts.db`): the addresses the user added, the hosts
-//!   the Tailnet's hosts told about, and the phone's push key. Authoritative:
-//!   a file from another build is refused.
+//! - [`PhoneHosts`] (`hosts.db`): the addresses the user added and the
+//!   hosts the Tailnet's hosts told about. Authoritative: a file from
+//!   another build is refused.
 //! - [`Mirror`] (`mirror.db`): each session's events as the phone last
 //!   synced them, by `(host, session)`. Derived: a file from another build,
 //!   or written under another wire schema, is deleted and synced again.
-//! - [`PushDedup`] (`push_dedup.db`): the approval pushes already shown, until
-//!   they expire. Derived too: losing it shows a push twice at worst.
 //!
 //! The phone's stores are small and touched by one process: plain
 //! connections, called synchronously.
@@ -20,18 +18,16 @@ use std::path::Path;
 use core_schema::codec;
 use core_schema::control::{KnownPeer, PeerRole};
 use core_schema::event::Persisted;
-use core_schema::ids::{DeviceId, RequestId, Seq, SessionId, UnixMillis};
+use core_schema::ids::{DeviceId, Seq, SessionId, UnixMillis};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::db::configure;
 use crate::layout::{OpenError, remove_db};
 
 /// Layout version of `hosts.db`.
-pub const HOSTS_DB_VERSION: i32 = 1;
+pub const HOSTS_DB_VERSION: i32 = 2;
 /// Layout version of `mirror.db`.
 pub const MIRROR_DB_VERSION: i32 = 1;
-/// Layout version of `push_dedup.db`.
-pub const PUSH_DEDUP_DB_VERSION: i32 = 1;
 
 const HOSTS_SCHEMA: &str = "
 CREATE TABLE seed (
@@ -43,13 +39,7 @@ CREATE TABLE host (
     label TEXT NOT NULL,
     -- One address a line.
     addrs TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('host', 'relay')),
     seen_at INTEGER NOT NULL
-) STRICT;
-CREATE TABLE push_key (
-    only INTEGER PRIMARY KEY CHECK (only = 1),
-    secret BLOB NOT NULL CHECK (length(secret) = 32),
-    kid BLOB NOT NULL CHECK (length(kid) = 8)
 ) STRICT;
 ";
 
@@ -67,16 +57,6 @@ CREATE TABLE event (
     PRIMARY KEY (host_id, session_id, key)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX event_seq ON event (host_id, session_id, updated_seq);
-";
-
-const DEDUP_SCHEMA: &str = "
-CREATE TABLE seen (
-    host_id TEXT NOT NULL,
-    request_id BLOB NOT NULL,
-    expires_at INTEGER NOT NULL,
-    PRIMARY KEY (host_id, request_id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX seen_expiry ON seen (expires_at);
 ";
 
 /// What to do with a file from another build.
@@ -104,7 +84,7 @@ fn open_versioned(
             source,
         })?;
     }
-    crate::push::create_private(path).map_err(|source| OpenError::Io {
+    crate::layout::create_private(path).map_err(|source| OpenError::Io {
         path: path.to_owned(),
         source,
     })?;
@@ -163,21 +143,6 @@ fn conversion(column: usize, why: impl std::fmt::Display) -> rusqlite::Error {
 
 // ---------------------------------------------------------------- hosts.db
 
-/// The phone's push key: an X25519 secret and the ID hosts seal to.
-#[derive(Clone, PartialEq, Eq)]
-pub struct PushKey {
-    pub secret: [u8; 32],
-    pub kid: [u8; 8],
-}
-
-impl std::fmt::Debug for PushKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PushKey")
-            .field("kid", &self.kid)
-            .finish_non_exhaustive()
-    }
-}
-
 /// `hosts.db`.
 #[derive(Debug)]
 pub struct PhoneHosts {
@@ -194,7 +159,7 @@ impl PhoneHosts {
             .map(|conn| Self { conn })
     }
 
-    /// Deletes the store at `path`: every host added and the push key go.
+    /// Deletes the store at `path`: every host added goes.
     /// Nothing may have it open.
     ///
     /// # Errors
@@ -238,31 +203,28 @@ impl PhoneHosts {
             .map(|n| n > 0)
     }
 
-    /// The hosts and relays hosts told about, by ID.
+    /// The hosts other hosts told about, by ID.
     ///
     /// # Errors
     /// The store is unreadable.
     pub fn hosts(&self) -> rusqlite::Result<Vec<KnownPeer>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, label, addrs, role FROM host ORDER BY id")?;
+            .prepare("SELECT id, label, addrs FROM host ORDER BY id")?;
         stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             Ok(KnownPeer {
                 id: DeviceId::new(&id).map_err(|e| conversion(0, e))?,
                 label: r.get(1)?,
                 addrs: r.get::<_, String>(2)?.lines().map(str::to_owned).collect(),
-                role: match r.get::<_, String>(3)?.as_str() {
-                    "host" => PeerRole::Host,
-                    _ => PeerRole::Relay,
-                },
+                role: PeerRole::Host,
             })
         })?
         .collect()
     }
 
     /// Replaces what is known with a host's latest word on the Tailnet's
-    /// hosts and relays; clients in it are left out.
+    /// hosts; clients in it are left out.
     ///
     /// # Errors
     /// The store is unwritable.
@@ -271,56 +233,18 @@ impl PhoneHosts {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM host", [])?;
-        for peer in peers {
-            let role = match peer.role {
-                PeerRole::Host => "host",
-                PeerRole::Relay => "relay",
-                PeerRole::Client => continue,
-            };
+        for peer in peers.iter().filter(|p| p.role == PeerRole::Host) {
             tx.execute(
-                "INSERT INTO host (id, label, addrs, role, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO host (id, label, addrs, seen_at) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     peer.id.as_str(),
                     peer.label,
                     peer.addrs.join("\n"),
-                    role,
                     millis(now)?
                 ],
             )?;
         }
         tx.commit()
-    }
-
-    /// The push key, made with `make` the first time.
-    ///
-    /// # Errors
-    /// The store is unreadable or unwritable.
-    pub fn push_key(&mut self, make: impl FnOnce() -> PushKey) -> rusqlite::Result<PushKey> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = tx
-            .query_row("SELECT secret, kid FROM push_key", [], |r| {
-                let secret: Vec<u8> = r.get(0)?;
-                let kid: Vec<u8> = r.get(1)?;
-                Ok(PushKey {
-                    secret: secret.try_into().map_err(|_| conversion(0, "length"))?,
-                    kid: kid.try_into().map_err(|_| conversion(1, "length"))?,
-                })
-            })
-            .optional()?;
-        let key = if let Some(key) = found {
-            key
-        } else {
-            let key = make();
-            tx.execute(
-                "INSERT INTO push_key (only, secret, kid) VALUES (1, ?1, ?2)",
-                params![&key.secret[..], &key.kid[..]],
-            )?;
-            key
-        };
-        tx.commit()?;
-        Ok(key)
     }
 }
 
@@ -463,56 +387,6 @@ impl Mirror {
                 params![host.as_str(), &session.0[..]],
             )
             .map(drop)
-    }
-}
-
-// ---------------------------------------------------------------- push_dedup.db
-
-/// `push_dedup.db`.
-#[derive(Debug)]
-pub struct PushDedup {
-    conn: Connection,
-}
-
-impl PushDedup {
-    /// Opens `path`, starting over when it is from another build.
-    ///
-    /// # Errors
-    /// The file cannot be created, opened or replaced.
-    pub fn open(path: &Path) -> Result<Self, OpenError> {
-        open_versioned(
-            path,
-            DEDUP_SCHEMA,
-            PUSH_DEDUP_DB_VERSION,
-            Mismatch::Recreate,
-        )
-        .map(|conn| Self { conn })
-    }
-
-    /// Whether this is the first time `host`'s request `request` is seen,
-    /// remembering it until `expires_at`. What expired by `now` is
-    /// forgotten first.
-    ///
-    /// # Errors
-    /// The store is unwritable.
-    pub fn first_time(
-        &mut self,
-        host: DeviceId,
-        request: RequestId,
-        expires_at: UnixMillis,
-        now: UnixMillis,
-    ) -> rusqlite::Result<bool> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM seen WHERE expires_at <= ?1", [millis(now)?])?;
-        let added = tx.execute(
-            "INSERT INTO seen (host_id, request_id, expires_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (host_id, request_id) DO NOTHING",
-            params![host.as_str(), &request.0[..], millis(expires_at)?],
-        )?;
-        tx.commit()?;
-        Ok(added > 0)
     }
 }
 

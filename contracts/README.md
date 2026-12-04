@@ -21,7 +21,6 @@ these bytes.
 |---|---|
 | `schema_hash.txt` | `SCHEMA_HASH` in lowercase hex |
 | `worker_schema_hash.txt` | `WORKER_SCHEMA_HASH` (worker IPC) in lowercase hex |
-| `push_schema_hash.txt` | `PUSH_SCHEMA_HASH` (host ↔ push relay) in lowercase hex |
 | `hello.bin` | Hello: magic, `SCHEMA_HASH`, build version |
 | `reject.bin` | Reject, reason version mismatch |
 

@@ -13,76 +13,69 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Liveness
 import dev.wianger.cockpit.core.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 
 /**
- * Keeps the process, and with it the links to the hosts, alive while the
- * app is away and something needs them: [LinkService] runs, with a quiet
- * notification saying why, for as long as [hold] says so.
+ * Keeps the process, and with it the links to the hosts, alive for as
+ * long as there are hosts: [LinkService] runs, with a quiet notification
+ * saying what the links serve, until the person disconnects there.
+ * Coming back to the app connects again.
  *
  * Android only lets an app start a foreground service while it is on
- * screen, so the service starts as soon as something worth keeping opens
- * and simply carries on when the app goes away. Everything here runs on
- * the main thread, as the service's callbacks do.
+ * screen, after a reboot or after an update, so the service starts as
+ * soon as a host is added and simply carries on when the app goes away.
+ * Everything here runs on the main thread, as the service's callbacks do.
  */
 internal object Links {
     private const val TAG = "CockpitLinks"
     private const val CHANNEL = "links"
+    private const val PREFS = "links"
+    private const val KEPT = "kept"
     const val NOTIFICATION = 1
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val dismissed = MutableStateFlow(false)
 
-    /** What the links are kept for now; `null` lets them go. */
+    /** What the links are kept for; `null` lets them go. */
     var current: Hold? = null
         private set
 
-    /** The hold the service was asked to start for, until it has. */
-    private var starting: Hold? = null
+    /** Whether [current] is known: the core has said which hosts there are. */
+    var settled = false
+        private set
+
     private var service: LinkService? = null
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun start(
         app: Context,
         cockpit: Cockpit,
     ) {
-        val activity =
-            combine(cockpit.hosts, cockpit.inbox, cockpit.approvals, cockpit.views) { hosts, inbox, approvals, views ->
-                Activity(
+        val going =
+            combine(cockpit.hosts.filter { it.loaded }, cockpit.inbox, cockpit.approvals) { hosts, inbox, approvals ->
+                Hold(
                     hosts = hosts.hosts.size + hosts.unreached.size,
                     turns = inbox.count { it.runningTurn != null && it.liveness == Liveness.Live },
                     approvals = approvals.size,
-                    sessions = views.sessions,
-                    terminals = views.terminals,
                 )
             }
         scope.launch {
             // Coming back undoes a "disconnect".
-            Presences.presence.collect { if (it == Presence.Visible) dismissed.value = false }
+            Presences.visible.collect { if (it) dismissed.value = false }
         }
         scope.launch {
-            combine(activity, Presences.presence, dismissed, ::Triple)
-                .transformLatest { (activity, presence, dismissed) ->
-                    while (true) {
-                        val now = System.currentTimeMillis()
-                        val hold = hold(activity, presence, dismissed, now)
-                        emit(hold)
-                        val until = (hold as? Hold.Viewing)?.untilMs ?: break
-                        delay(until - now)
-                    }
-                }.distinctUntilChanged()
+            combine(going, dismissed, ::hold)
+                .distinctUntilChanged()
                 .collect { keep(app, it) }
         }
     }
@@ -92,33 +85,41 @@ internal object Links {
         dismissed.value = true
     }
 
+    /** Whether the links were kept when the process last knew: what a reboot brings back. */
+    fun wanted(context: Context): Boolean = prefs(context).getBoolean(KEPT, false)
+
+    /** Nothing to bring back until the app runs again. */
+    fun unwanted(context: Context) = prefs(context).edit { putBoolean(KEPT, false) }
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
     private fun keep(
         app: Context,
         hold: Hold?,
     ) {
         current = hold
+        settled = true
+        prefs(app).edit { putBoolean(KEPT, hold != null) }
         val running = service
         when {
             hold == null -> running?.stop()
             running != null -> show(app, hold)
-            starting != null -> starting = hold
-            else -> {
-                starting = hold
-                try {
-                    ContextCompat.startForegroundService(app, Intent(app, LinkService::class.java))
-                } catch (e: ForegroundServiceStartNotAllowedException) {
-                    // Away already: the links last as long as Android lets the process.
-                    Log.w(TAG, "the link service could not start", e)
-                    starting = null
-                }
-            }
+            else -> startService(app)
         }
     }
 
-    /** The service is up: what its notification shows first. */
-    fun started(service: LinkService): Hold? {
+    /** Starts [LinkService], unless Android does not let the app now. */
+    fun startService(context: Context) {
+        try {
+            ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java))
+        } catch (e: ForegroundServiceStartNotAllowedException) {
+            // Away already: the links last as long as Android lets the process.
+            Log.w(TAG, "the link service could not start", e)
+        }
+    }
+
+    fun started(service: LinkService) {
         this.service = service
-        return (current ?: starting).also { starting = null }
     }
 
     fun stopped(service: LinkService) {
@@ -136,70 +137,37 @@ internal object Links {
         }
     }
 
+    /** The keeping notification; with no [hold] yet, it says the links are coming up. */
     fun notification(
         context: Context,
-        hold: Hold,
+        hold: Hold?,
     ): Notification {
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, context.getString(R.string.channel_links), NotificationManager.IMPORTANCE_MIN)
                 .apply { description = context.getString(R.string.channel_links_description) },
         )
         val res = context.resources
-        val text =
-            when (hold) {
-                is Hold.Busy ->
-                    listOfNotNull(
-                        hold.turns.takeIf { it > 0 }?.let { res.getQuantityString(R.plurals.links_turns, it, it) },
-                        hold.approvals.takeIf { it > 0 }?.let {
-                            res.getQuantityString(
-                                R.plurals.links_approvals,
-                                it,
-                                it,
-                            )
-                        },
-                    )
-                is Hold.Viewing ->
-                    listOfNotNull(
-                        hold.sessions.takeIf { it > 0 }?.let {
-                            res.getQuantityString(
-                                R.plurals.links_sessions,
-                                it,
-                                it,
-                            )
-                        },
-                        hold.terminals.takeIf { it > 0 }?.let {
-                            res.getQuantityString(
-                                R.plurals.links_terminals,
-                                it,
-                                it,
-                            )
-                        },
-                        hold.untilMs?.let { context.getString(R.string.links_until) },
-                    )
-            }.joinToString(" · ")
         val builder =
             NotificationCompat
                 .Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_cockpit)
-                .setContentTitle(res.getQuantityString(R.plurals.links_title, hold.hosts, hold.hosts))
-                .setContentText(text)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setOngoing(true)
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
+                .setShowWhen(false)
                 .setContentIntent(openApp(context))
                 .addAction(0, context.getString(R.string.links_disconnect), DisconnectReceiver.intent(context))
-        val until = (hold as? Hold.Viewing)?.untilMs
-        if (until != null) {
-            builder
-                .setWhen(until)
-                .setShowWhen(true)
-                .setUsesChronometer(true)
-                .setChronometerCountDown(true)
-        } else {
-            builder.setShowWhen(false)
-        }
-        return builder.build()
+        if (hold == null) return builder.setContentTitle(context.getString(R.string.links_connecting)).build()
+        val text =
+            listOfNotNull(
+                hold.turns.takeIf { it > 0 }?.let { res.getQuantityString(R.plurals.links_turns, it, it) },
+                hold.approvals.takeIf { it > 0 }?.let { res.getQuantityString(R.plurals.links_approvals, it, it) },
+            ).joinToString(" · ")
+        return builder
+            .setContentTitle(res.getQuantityString(R.plurals.links_title, hold.hosts, hold.hosts))
+            .setContentText(text.ifEmpty { null })
+            .build()
     }
 
     private fun openApp(context: Context): PendingIntent? {

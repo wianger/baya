@@ -29,8 +29,6 @@ allow = [
     "CC0-1.0",
     # UniFFI (mobile-ffi, xtask); file-level copyleft, compatible with distribution.
     "MPL-2.0",
-    # webpki-roots (push-relay's TLS to FCM): Mozilla's CA certificate data, permissive.
-    "CDLA-Permissive-2.0",
 ]
 
 [bans]
@@ -41,9 +39,7 @@ skip = [
     # syn 2 only reaches us through uniffi_parse_rs inside uniffi_bindgen,
     # a build-time binding generator that never ships in a binary.
     { crate = "syn@2", reason = "uniffi_bindgen (tooling only) via uniffi_parse_rs; everything else is on syn 3" },
-    { crate = "getrandom@0.2", reason = "ring 0.17 (rustls in push-relay's TLS to FCM); everything else is on getrandom 0.4" },
     { crate = "hashbrown@0.16", reason = "gpu-allocator 0.28 (wgpu-hal, term-render's Vulkan allocator) pins it; everything else is on hashbrown 0.17" },
-    { crate = "jni-sys@0.3", reason = "a shim re-exporting jni-sys 0.4 (the semver trick), reached through ndk-sys from wgpu-hal and the Android window" },
     { crate = "rustc-hash@1", reason = "naga 30 (wgpu's shader translator in term-render); everything else is on rustc-hash 2" },
 ]
 skip-tree = []

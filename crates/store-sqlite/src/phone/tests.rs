@@ -31,7 +31,7 @@ fn started(seq: u64) -> Persisted {
 }
 
 #[test]
-fn hosts_keep_seeds_peers_and_one_push_key() {
+fn hosts_keep_seeds_and_hosts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hosts.db");
     {
@@ -46,27 +46,18 @@ fn hosts_keep_seeds_peers_and_one_push_key() {
                 &[
                     peer("desk", PeerRole::Host),
                     peer("phone", PeerRole::Client),
-                    peer("relay", PeerRole::Relay),
+                    peer("lab", PeerRole::Host),
                 ],
                 UnixMillis(5),
             )
             .unwrap();
-        let made = hosts
-            .push_key(|| PushKey {
-                secret: [7; 32],
-                kid: [1; 8],
-            })
-            .unwrap();
-        assert_eq!(made.kid, [1; 8]);
     }
-    let mut hosts = PhoneHosts::open(&path).unwrap();
+    let hosts = PhoneHosts::open(&path).unwrap();
     assert_eq!(hosts.seeds().unwrap(), ["desk"]);
     assert_eq!(
         hosts.hosts().unwrap(),
-        [peer("desk", PeerRole::Host), peer("relay", PeerRole::Relay)]
+        [peer("desk", PeerRole::Host), peer("lab", PeerRole::Host)]
     );
-    let kept = hosts.push_key(|| panic!("made again")).unwrap();
-    assert_eq!(kept.secret, [7; 32]);
 }
 
 #[test]
@@ -145,33 +136,4 @@ fn a_mirror_of_another_schema_or_build_starts_over() {
         .unwrap();
     let mirror = Mirror::open(&path, &[2; 32]).unwrap();
     assert_eq!(mirror.events(host, session).unwrap(), []);
-}
-
-#[test]
-fn a_push_is_new_once_until_it_expires() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut dedup = PushDedup::open(&dir.path().join("push_dedup.db")).unwrap();
-    let (host, request) = (DeviceId::new("desk").unwrap(), RequestId([3; 16]));
-    let other = DeviceId::new("lap").unwrap();
-    assert!(
-        dedup
-            .first_time(host, request, UnixMillis(100), UnixMillis(10))
-            .unwrap()
-    );
-    assert!(
-        !dedup
-            .first_time(host, request, UnixMillis(100), UnixMillis(20))
-            .unwrap()
-    );
-    assert!(
-        dedup
-            .first_time(other, request, UnixMillis(100), UnixMillis(20))
-            .unwrap()
-    );
-    // Forgotten once expired.
-    assert!(
-        dedup
-            .first_time(host, request, UnixMillis(300), UnixMillis(100))
-            .unwrap()
-    );
 }

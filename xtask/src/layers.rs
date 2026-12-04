@@ -30,9 +30,8 @@ impl Layer {
             "core-schema" | "core-reducer" => Self::L0,
             "core-ports" => Self::L1,
             "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "term-render"
-            | "push-client" | "push-seal" | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
-            "acp-worker" | "cockpitd" | "cockpit-cli" | "push-relay" | "desktop-tui"
-            | "mobile-ffi" => Self::L3,
+            | "screen-sunshine" | "ipc-local" | "vcs" => Self::L2,
+            "acp-worker" | "cockpitd" | "cockpit-cli" | "desktop-tui" | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,
             "xtask" => Self::Tooling,
             _ => return None,

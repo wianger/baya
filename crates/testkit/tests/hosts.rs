@@ -23,7 +23,7 @@ use core_schema::ids::{DeviceId, SessionId, TurnId};
 use ipc_local::LocalIpc;
 use serde_json::{Value, json};
 use support::{Client, Logs, WAIT, bin, fake, session, start_worker};
-use testkit::{MemPushSink, MemTransport};
+use testkit::MemTransport;
 
 /// The daemons of the test, by host: where peers go, and who the host is
 /// to them.
@@ -87,7 +87,6 @@ impl Host {
         let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
         let daemon = daemon::open(
             LocalIpc,
-            MemPushSink::default(),
             Settings {
                 host: id,
                 root: root.clone(),

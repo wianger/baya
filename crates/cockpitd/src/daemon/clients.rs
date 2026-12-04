@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use core_ports::{IndexStore as _, PortError, PushSink, SessionEntry, WorkerIpc};
+use core_ports::{IndexStore as _, PortError, SessionEntry, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{
     Control, HostSession, NewSession, Notice, Place, Reply, SearchHit, SessionCommand,
@@ -71,11 +71,10 @@ impl Row {
     }
 }
 
-impl<I, P> Daemon<I, P>
+impl<I> Daemon<I>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
-    P: PushSink + Clone + 'static,
 {
     fn clients(&self) -> impl Iterator<Item = &PeerConn> {
         self.peers.values().filter(|c| c.is_client())

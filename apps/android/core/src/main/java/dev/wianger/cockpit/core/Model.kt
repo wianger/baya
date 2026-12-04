@@ -11,7 +11,6 @@ data class Host(
     val rttMs: Int?,
     val agents: List<String>,
     val repos: List<String>,
-    val push: Push,
 )
 
 /** An address the user added that has not linked yet. */
@@ -28,8 +27,8 @@ data class HostsState(
     val unreached: List<Unreached> = emptyList(),
     /** This device, once a host has said who it is. */
     val me: String? = null,
-    /** This build can receive pushes (Firebase is configured). */
-    val pushAvailable: Boolean = false,
+    /** Whether the core has said which hosts there are: until then the lists are empty for want of news. */
+    val loaded: Boolean = false,
 )
 
 sealed interface Path {
@@ -38,16 +37,6 @@ sealed interface Path {
     data class Relayed(
         val region: String,
     ) : Path
-}
-
-sealed interface Push {
-    data object None : Push
-
-    data object Registered : Push
-
-    data class Refused(
-        val reason: String,
-    ) : Push
 }
 
 enum class Liveness { Live, Unresponsive, Dead }

@@ -1,7 +1,7 @@
 package dev.wianger.cockpit.core
 
 import android.content.Intent
-import dev.wianger.cockpit.core.push.ApprovalNotifications
+import dev.wianger.cockpit.core.notify.ApprovalNotifications
 
 /** Where a notification asks the app to open. */
 data class Launch(

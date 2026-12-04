@@ -1,31 +1,24 @@
 //! The daemon's peers (design §4, §6): clients and other hosts, each on
 //! its own connection, spoken to over Ch0.
 //!
-//! - Approvals: every connected client is told of each one that waits,
-//!   and every registered device gets a sealed `HIGH` push. The first
-//!   decision that reaches the worker wins; the rest of the devices are
-//!   told to drop it, on Ch0 and with a `NORMAL` push.
-//! - Push registrations are kept in `host_push.db` under the device the
-//!   link's `WhoIs` names: no signature binds them, the Tailnet does. One
-//!   whose token the push service gave up on is dropped.
+//! - Approvals: every connected client is told of each one that waits.
+//!   The first decision that reaches the worker wins; the rest of the
+//!   clients are told to drop it. A phone hears of them only over its
+//!   links, which it keeps up in the background.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_ports::{
-    Channel, FrameSink as _, PortError, PortResult, PushOutcome, PushPriority, PushSink,
-    SealedPush, SplitDuplex as _, Transport, WorkerIpc,
+    Channel, FrameSink as _, PortError, PortResult, SplitDuplex as _, Transport, WorkerIpc,
 };
 use core_schema::codec;
-use core_schema::control::{
-    Control, KnownPeer, Notice, PeerRole, PendingApproval, PushMessage, PushRegistration, Reply,
-    Request,
-};
+use core_schema::control::{Control, KnownPeer, Notice, PeerRole, PendingApproval, Reply, Request};
 use core_schema::event::{ApprovalResolved, Decision, Event};
-use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId, UnixMillis};
+use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
 use tokio::sync::mpsc;
 
-use super::{Daemon, Msg, log, random};
+use super::{Daemon, Msg, log};
 use crate::link::CallError;
 
 /// What a peer's connection reports to the daemon.
@@ -94,17 +87,6 @@ pub(super) fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// What is left of an approval's time, if anything.
-fn remaining(approval: &PendingApproval) -> Option<Duration> {
-    approval
-        .context
-        .expires_at
-        .0
-        .checked_sub(now_ms())
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis)
-}
-
 fn resolve_reply(result: Result<WorkerReply, CallError>) -> Reply {
     match result {
         Ok(WorkerReply::Resolved) => Reply::Resolved,
@@ -118,11 +100,10 @@ fn resolve_reply(result: Result<WorkerReply, CallError>) -> Reply {
     }
 }
 
-impl<I, P> Daemon<I, P>
+impl<I> Daemon<I>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
-    P: PushSink + Clone + 'static,
 {
     pub(super) async fn peer_event(&mut self, id: u64, event: PeerEvent) {
         match event {
@@ -131,9 +112,9 @@ where
                 self.greet(&conn);
                 if conn.is_client() {
                     self.greet_client(&conn);
-                    for approval in self.pending.values() {
-                        conn.send(Control::Notice(Notice::Approval(approval.clone())));
-                    }
+                    conn.send(Control::Notice(Notice::Approvals(
+                        self.pending.values().cloned().collect(),
+                    )));
                 }
                 let host = (conn.peer.role == PeerRole::Host).then_some(conn.peer.id);
                 self.peers.insert(id, conn);
@@ -182,11 +163,6 @@ where
                         decision,
                     );
                 }
-                Request::RegisterPush(registration) if conn.is_client() => {
-                    let device = conn.peer.id;
-                    let reply = self.register_push(device, &registration);
-                    self.reply(peer, id, reply);
-                }
                 Request::Command { session, command } if conn.is_client() => {
                     self.command((peer, id), session, command);
                 }
@@ -231,6 +207,7 @@ where
                 Notice::Welcome(_)
                 | Notice::Path(_)
                 | Notice::Repos(_)
+                | Notice::Approvals(_)
                 | Notice::Approval(_)
                 | Notice::Cancel { .. }
                 | Notice::Sessions(_)
@@ -280,23 +257,6 @@ where
         self.reply(peer, id, reply);
     }
 
-    fn register_push(&mut self, device: DeviceId, registration: &PushRegistration) -> Reply {
-        let stored = store_sqlite::PushRegistration {
-            device,
-            token: registration.token.clone(),
-            push_key: registration.push_key,
-            kid: registration.kid,
-            updated_at: UnixMillis(now_ms()),
-        };
-        match self.push.register(&stored) {
-            Ok(()) => Reply::Registered,
-            Err(e) => {
-                log(&format!("recording a push registration: {e}"));
-                Reply::Refused("the registration could not be stored".to_owned())
-            }
-        }
-    }
-
     // ------------------------------------------------------------ approvals
 
     /// An event of `session`'s, as it was persisted.
@@ -329,13 +289,6 @@ where
         for conn in self.peers.values().filter(|c| c.is_client()) {
             conn.send(Control::Notice(Notice::Approval(approval.clone())));
         }
-        if let Some(left) = remaining(&approval) {
-            let message = PushMessage::Approval {
-                approval: approval.clone(),
-                ttl_secs: u32::try_from(left.as_secs()).unwrap_or(u32::MAX),
-            };
-            self.push(&message, PushPriority::High, left, None);
-        }
         self.touch(approval.session);
         self.pending.insert(key, approval);
     }
@@ -343,10 +296,10 @@ where
     /// The approval was decided (by `by`, unless it was withdrawn): the
     /// other devices drop it.
     fn cancel(&mut self, session: SessionId, request_id: RequestId, by: Option<DeviceId>) {
-        let Some(approval) = self.pending.remove(&(session, request_id)) else {
+        if self.pending.remove(&(session, request_id)).is_none() {
             self.settled.insert((session, request_id));
             return;
-        };
+        }
         self.touch(session);
         let notice = Notice::Cancel {
             host: self.host,
@@ -358,13 +311,6 @@ where
             .filter(|c| c.is_client() && Some(c.peer.id) != by)
         {
             conn.send(Control::Notice(notice.clone()));
-        }
-        if let Some(left) = remaining(&approval) {
-            let message = PushMessage::Cancel {
-                host: self.host,
-                request_id,
-            };
-            self.push(&message, PushPriority::Normal, left, by);
         }
     }
 
@@ -384,7 +330,7 @@ where
         for approval in approvals {
             let key = (approval.session, approval.request_id);
             if !self.pending.contains_key(&key) {
-                // Pushed when it was asked, before this daemon started.
+                // Asked before this daemon started.
                 for conn in self.peers.values().filter(|c| c.is_client()) {
                     conn.send(Control::Notice(Notice::Approval(approval.clone())));
                 }
@@ -404,80 +350,6 @@ where
             .collect();
         for request_id in gone {
             self.cancel(session, request_id, None);
-        }
-    }
-
-    // ------------------------------------------------------------ pushes
-
-    /// Seals `message` for every registered device but `except`.
-    fn push(
-        &self,
-        message: &PushMessage,
-        priority: PushPriority,
-        ttl: Duration,
-        except: Option<DeviceId>,
-    ) {
-        let registrations = match self.push.registrations() {
-            Ok(registrations) => registrations,
-            Err(e) => {
-                log(&format!("reading push registrations: {e}"));
-                return;
-            }
-        };
-        for registration in registrations {
-            let device = registration.device;
-            if Some(device) == except {
-                continue;
-            }
-            let ct = match push_seal::seal(
-                message,
-                &registration.push_key,
-                &registration.kid,
-                &random(),
-            ) {
-                Ok(ct) => ct,
-                Err(e) => {
-                    log(&format!("sealing a push: {e}"));
-                    continue;
-                }
-            };
-            let push = SealedPush {
-                device,
-                token: registration.token.clone(),
-                priority,
-                ttl,
-                kid: registration.kid,
-                ct,
-            };
-            let sink = self.push_sink.clone();
-            let msgs = self.msgs.clone();
-            tokio::spawn(async move {
-                let token = push.token.clone();
-                let outcome = sink.send(push).await;
-                let _ = msgs.send(Msg::Pushed {
-                    device,
-                    token,
-                    outcome,
-                });
-            });
-        }
-    }
-
-    pub(super) fn pushed(
-        &mut self,
-        device: DeviceId,
-        token: &str,
-        outcome: PortResult<PushOutcome>,
-    ) {
-        match outcome {
-            Ok(PushOutcome::Delivered) => {}
-            Ok(PushOutcome::TokenInvalidated) => {
-                if let Err(e) = self.push.token_invalidated(device, token) {
-                    log(&format!("dropping a dead push registration: {e}"));
-                }
-            }
-            Ok(PushOutcome::Failed(why)) => log(&format!("the push service refused a push: {why}")),
-            Err(e) => log(&format!("a push failed: {e}")),
         }
     }
 }

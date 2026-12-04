@@ -129,7 +129,7 @@ fn a_log_from_another_build_stops_reconcile() {
 }
 
 #[test]
-fn a_deleted_index_comes_back_with_the_lineage_and_leaves_push_alone() {
+fn a_deleted_index_comes_back_with_the_lineage() {
     use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
     use core_schema::ids::DeviceId;
     let dir = tempfile::tempdir().unwrap();
@@ -165,17 +165,6 @@ fn a_deleted_index_comes_back_with_the_lineage_and_leaves_push_alone() {
         }),
         created_at: UnixMillis(2),
     };
-    let mut push = store_sqlite::HostPush::open(&root).unwrap();
-    push.register(&store_sqlite::PushRegistration {
-        device: DeviceId::from_static("nPhone1CNTRL"),
-        token: "t".to_owned(),
-        push_key: [1; 32],
-        kid: [2; 8],
-        updated_at: UnixMillis(3),
-    })
-    .unwrap();
-    drop(push);
-    let push_bytes = std::fs::read(root.push_path()).unwrap();
     block_on(async {
         drop(SqliteEventStore::create(&root, &root_origin).unwrap());
         drop(SqliteEventStore::create(&root, &child_origin).unwrap());
@@ -220,17 +209,4 @@ fn a_deleted_index_comes_back_with_the_lineage_and_leaves_push_alone() {
         // again from the workers.
         assert_eq!(index.claims().await.unwrap(), Vec::new());
     });
-    assert_eq!(
-        std::fs::read(root.push_path()).unwrap(),
-        push_bytes,
-        "the rebuild touched host_push.db"
-    );
-    assert_eq!(
-        store_sqlite::HostPush::open(&root)
-            .unwrap()
-            .registrations()
-            .unwrap()
-            .len(),
-        1
-    );
 }

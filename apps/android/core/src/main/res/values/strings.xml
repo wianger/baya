@@ -8,10 +8,11 @@
     <string name="approval_stale">Already decided elsewhere</string>
     <string name="approval_expired">Expired before it could be sent</string>
     <string name="approval_failed">Not sent: %1$s</string>
+    <string name="approval_stale_hosts">open Cockpit first</string>
     <string name="turn_running">Turn %1$d · %2$s</string>
     <string name="channel_links">Host links</string>
     <string name="channel_links_description">Keeps the links to your hosts open while the app is away</string>
-    <string name="links_until">ends when the timer runs out</string>
+    <string name="links_connecting">Connecting to your hosts…</string>
     <string name="links_disconnect">Disconnect</string>
     <plurals name="links_title">
         <item quantity="one">Linked to a host</item>
@@ -24,14 +25,6 @@
     <plurals name="links_approvals">
         <item quantity="one">an approval waiting</item>
         <item quantity="other">%1$d approvals waiting</item>
-    </plurals>
-    <plurals name="links_sessions">
-        <item quantity="one">a session open</item>
-        <item quantity="other">%1$d sessions open</item>
-    </plurals>
-    <plurals name="links_terminals">
-        <item quantity="one">a terminal open</item>
-        <item quantity="other">%1$d terminals open</item>
     </plurals>
     <plurals name="turn_waiting">
         <item quantity="one">Waiting for an approval</item>

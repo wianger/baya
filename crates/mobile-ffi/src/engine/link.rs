@@ -43,6 +43,7 @@ pub(crate) struct Linked {
     pub(crate) term: mpsc::UnboundedSender<TermUp>,
     pub(crate) bulk: mpsc::UnboundedSender<BulkUp>,
     pub(crate) close: Box<dyn Fn(CloseReason) + Send + Sync>,
+    pub(crate) pace: Box<dyn Fn(Option<Duration>) + Send + Sync>,
 }
 
 impl std::fmt::Debug for Linked {
@@ -177,12 +178,17 @@ fn open<T: Transport + 'static>(
         close.clone(),
         Down::Bulk,
     );
+    let pace = {
+        let link = link.clone();
+        Box::new(move |every| link.pace(every))
+    };
     Ok(Linked {
         control,
         live,
         term,
         bulk,
         close: Box::new(move |reason| close(reason)),
+        pace,
     })
 }
 

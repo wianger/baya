@@ -129,6 +129,12 @@ pub trait Transport: Send + Sync {
     /// Ends the link: every stream, at once, the peer told `reason`.
     /// Does nothing once the link ended.
     fn close(&self, reason: CloseReason);
+    /// How often both sides check that the link is alive from now on;
+    /// `None` for each its own heartbeat. A side never checks more often
+    /// than its own heartbeat, nor less often than its implementation's
+    /// longest. Slower checks let a sleeping device sleep, and notice a
+    /// lost link later.
+    fn pace(&self, every: Option<Duration>);
     /// Resolves when the link ended, however it did.
     fn ended(&self) -> impl Future<Output = LinkEnd> + Send;
 }
@@ -404,28 +410,6 @@ pub trait VtEngine {
     /// when it is current, a diff while every change since `sent` is
     /// known, otherwise a snapshot.
     fn frame_since(&mut self, sent: u64) -> Option<TermFrame>;
-}
-
-// ---------------------------------------------------------------- push
-
-pub use core_schema::push::{PushOutcome, PushPriority};
-
-/// An end-to-end encrypted push for one registered device.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealedPush {
-    pub device: DeviceId,
-    /// The device's push-service token: where the push goes.
-    pub token: String,
-    pub priority: PushPriority,
-    pub ttl: Duration,
-    /// Identifies the device's push key.
-    pub kid: [u8; 8],
-    /// HPKE ciphertext.
-    pub ct: Vec<u8>,
-}
-
-pub trait PushSink: Send + Sync {
-    fn send(&self, push: SealedPush) -> impl Future<Output = PortResult<PushOutcome>> + Send;
 }
 
 // ---------------------------------------------------------------- remote desktop

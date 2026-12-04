@@ -30,7 +30,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.cockpit.core.Cockpit
 import dev.wianger.cockpit.core.Host
 import dev.wianger.cockpit.core.Path
-import dev.wianger.cockpit.core.Push
 import dev.wianger.cockpit.core.Unreached
 import dev.wianger.cockpit.ui.CodeKeyboard
 import dev.wianger.cockpit.ui.CodeStyle
@@ -69,14 +68,7 @@ fun HostsScreen(cockpit: Cockpit) {
                     enabled = address.isNotEmpty(),
                 ) { Text(stringResource(R.string.hosts_add)) }
             }
-            if (!state.pushAvailable) {
-                Text(
-                    stringResource(R.string.hosts_push_unconfigured),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            for (host in state.hosts) HostCard(host, state.pushAvailable) { cockpit.removeHost(host.address) }
+            for (host in state.hosts) HostCard(host) { cockpit.removeHost(host.address) }
             for (unreached in state.unreached) UnreachedCard(unreached) { cockpit.removeHost(unreached.address) }
             Text(
                 state.core,
@@ -91,7 +83,6 @@ fun HostsScreen(cockpit: Cockpit) {
 @Composable
 private fun HostCard(
     host: Host,
-    pushAvailable: Boolean,
     remove: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -116,15 +107,6 @@ private fun HostCard(
             host.rttMs?.let { Text(stringResource(R.string.hosts_rtt, it)) }
             if (host.agents.isNotEmpty()) Text(stringResource(R.string.hosts_agents, host.agents.joinToString()))
             if (host.repos.isNotEmpty()) Text(stringResource(R.string.hosts_repos, host.repos.joinToString()))
-            if (pushAvailable) {
-                Text(
-                    when (val push = host.push) {
-                        Push.None -> stringResource(R.string.hosts_push_none)
-                        Push.Registered -> stringResource(R.string.hosts_push_registered)
-                        is Push.Refused -> stringResource(R.string.hosts_push_refused, push.reason)
-                    },
-                )
-            }
         }
     }
 }

@@ -27,8 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_ports::{
-    EventStore as _, IndexStore as _, PortResult, PushOutcome, PushSink, Transport, WorkerEndpoint,
-    WorkerIpc,
+    EventStore as _, IndexStore as _, PortResult, Transport, WorkerEndpoint, WorkerIpc,
 };
 use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
@@ -37,7 +36,7 @@ use core_schema::hex::{hex, unhex};
 use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
-use store_sqlite::{Access, HostPush, SqliteEventStore, SqliteIndexStore, StoreRoot};
+use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, StoreRoot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -256,11 +255,6 @@ enum Msg {
         id: u32,
         reply: Reply,
     },
-    Pushed {
-        device: DeviceId,
-        token: String,
-        outcome: PortResult<PushOutcome>,
-    },
     /// The approvals a session's log shows waiting.
     Pending {
         session: SessionId,
@@ -408,16 +402,13 @@ fn pipe<S: core_ports::SplitDuplex + 'static>(stream: S) -> crate::front::Pipe {
     missing_debug_implementations,
     reason = "holds channels and tasks; nothing to show"
 )]
-pub struct Daemon<I, P> {
+pub struct Daemon<I> {
     /// The data directory is this daemon's alone while it runs.
     _held: RootLock,
     ipc: I,
-    push_sink: P,
     host: DeviceId,
     /// What the network calls this host, once it is on it.
     label: Option<String>,
-    /// The clients' push registrations, `host_push.db`.
-    push: HostPush,
     peers: BTreeMap<u64, front::PeerConn>,
     /// The devices of the network in a Cockpit role, this host left out.
     roster: BTreeMap<DeviceId, KnownPeer>,
@@ -491,18 +482,16 @@ pub(crate) fn log(message: &str) {
 ///
 /// # Errors
 /// The configuration is invalid or a store cannot be opened.
-pub async fn open<I, P>(
+pub async fn open<I>(
     ipc: I,
-    push_sink: P,
     settings: Settings,
     reports: mpsc::UnboundedSender<Report>,
-) -> Result<Daemon<I, P>, String> {
+) -> Result<Daemon<I>, String> {
     let root = StoreRoot::new(settings.root.clone());
     // Before any store is touched: a second daemon, or a reset under way,
     // must not share them.
     let held = RootLock::claim(&root.path().join("run")).map_err(|e| e.to_string())?;
     let config = Config::load(root.path()).map_err(|e| e.to_string())?;
-    let push = HostPush::open(&root).map_err(|e| e.to_string())?;
     let host = settings.host;
     let index_fresh = !root.index_path().exists();
     let index = SqliteIndexStore::open(&root).map_err(|e| e.to_string())?;
@@ -544,10 +533,8 @@ pub async fn open<I, P>(
     Ok(Daemon {
         _held: held,
         ipc,
-        push_sink,
         host,
         label: None,
-        push,
         peers: BTreeMap::new(),
         roster: BTreeMap::new(),
         paths: BTreeMap::new(),
@@ -609,11 +596,10 @@ fn clean_snapshots(root: &StoreRoot) {
     }
 }
 
-impl<I, P> Daemon<I, P>
+impl<I> Daemon<I>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
-    P: PushSink + Clone + 'static,
 {
     /// This host's ID.
     #[must_use]
@@ -997,11 +983,6 @@ where
                 self.net = Some(net);
             }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
-            Msg::Pushed {
-                device,
-                token,
-                outcome,
-            } => self.pushed(device, &token, outcome),
             Msg::Pending { session, approvals } => {
                 let settled = &self.settled;
                 let approvals = approvals

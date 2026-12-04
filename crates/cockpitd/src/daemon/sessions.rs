@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use core_ports::{PushSink, WorkerIpc};
+use core_ports::WorkerIpc;
 use core_schema::collab::{
     Delivery, Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil,
     WorkspaceMode,
@@ -48,11 +48,10 @@ impl Caller {
 /// A primitive's outcome, and the turn a prompt reached its target in.
 type Worked = (CoordOutcome, Option<(SessionId, TurnId)>);
 
-impl<I, P> Daemon<I, P>
+impl<I> Daemon<I>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
-    P: PushSink + Clone + 'static,
 {
     /// Answers whoever asked.
     pub(super) fn answer(&self, to: To, outcome: CoordOutcome) {

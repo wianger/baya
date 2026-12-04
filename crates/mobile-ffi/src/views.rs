@@ -33,14 +33,6 @@ pub struct HostView {
     pub rtt_ms: Option<u32>,
     pub agents: Vec<String>,
     pub repos: Vec<String>,
-    pub push: PushView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum PushView {
-    Unknown,
-    Registered,
-    Refused { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -70,13 +62,6 @@ pub(crate) fn host(state: &engine::HostState) -> HostView {
             .map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX)),
         agents: state.agents.clone(),
         repos: state.repos.clone(),
-        push: match &state.push {
-            None => PushView::Unknown,
-            Some(Ok(())) => PushView::Registered,
-            Some(Err(reason)) => PushView::Refused {
-                reason: reason.clone(),
-            },
-        },
     }
 }
 

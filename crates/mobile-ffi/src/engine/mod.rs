@@ -19,12 +19,12 @@ use std::time::Duration;
 use core_ports::{CloseReason, Transport};
 use core_schema::control::{
     Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole, PendingApproval,
-    PushRegistration, Reply, Request, SessionCommand,
+    Reply, Request, SessionCommand,
 };
 use core_schema::event::Decision;
 use core_schema::ids::{BlobHash, DeviceId, FenceEpoch, RequestId, SessionId, TermId, UnixMillis};
 use core_schema::term::TermEntry;
-use store_sqlite::{Mirror, PhoneHosts, PushKey};
+use store_sqlite::{Mirror, PhoneHosts};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -34,6 +34,9 @@ use link::{Down, Linked, Verdict};
 
 /// Changes are told at most this often.
 const FLUSH_EVERY: Duration = Duration::from_millis(33);
+/// How often links are checked while the app is away: the phone's radio
+/// sleeps between checks, and a lost link is noticed within this.
+pub const AWAY_PACE: Duration = Duration::from_secs(120);
 
 /// Makes links to hosts.
 pub trait Dialer: Send + Sync + 'static {
@@ -98,8 +101,6 @@ pub struct HostState {
     pub rtt: Option<Duration>,
     pub agents: Vec<String>,
     pub repos: Vec<String>,
-    /// Whether it took this phone's push registration, once it answered.
-    pub push: Option<Result<(), String>>,
 }
 
 /// An address the user added that has not linked yet.
@@ -171,16 +172,11 @@ pub(crate) enum Msg {
     // From the phone.
     AddHost(String),
     RemoveHost(String),
-    PushToken(Option<String>),
+    Away(bool),
     Ask {
         host: DeviceId,
         ticket: u64,
         ask: Ask,
-    },
-    AskWaiting {
-        host: DeviceId,
-        ask: Ask,
-        reply: oneshot::Sender<Reply>,
     },
     Open {
         host: DeviceId,
@@ -250,8 +246,8 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Starts linking to the hosts in `hosts`, reporting to `updates`. The
-    /// push key is made on first use. Needs a Tokio runtime.
+    /// Starts linking to the hosts in `hosts`, reporting to `updates`.
+    /// Needs a Tokio runtime.
     ///
     /// # Errors
     /// `hosts.db` cannot be read.
@@ -291,24 +287,15 @@ impl Engine {
         self.send(Msg::RemoveHost(address));
     }
 
-    /// The push token every host registers this phone with; `None` stops
-    /// registering.
-    pub fn set_push_token(&self, token: Option<String>) {
-        self.send(Msg::PushToken(token));
+    /// Whether the app is away: every link is checked at [`AWAY_PACE`]
+    /// then, and at its own heartbeat otherwise.
+    pub fn set_away(&self, away: bool) {
+        self.send(Msg::Away(away));
     }
 
     /// Asks `host`; the answer comes as [`Update::Answer`] with `ticket`.
     pub fn ask(&self, host: DeviceId, ticket: u64, ask: Ask) {
         self.send(Msg::Ask { host, ticket, ask });
-    }
-
-    /// Asks `host`; the answer comes back here rather than as an
-    /// [`Update`]. `Refused` when the host is not linked.
-    #[must_use]
-    pub fn ask_waiting(&self, host: DeviceId, ask: Ask) -> oneshot::Receiver<Reply> {
-        let (reply, answer) = oneshot::channel();
-        self.send(Msg::AskWaiting { host, ask, reply });
-        answer
     }
 
     /// Shows `session` of `host` until closed: its history, then live.
@@ -393,29 +380,7 @@ struct Host {
     rtt: Option<Duration>,
     agents: Vec<String>,
     repos: Vec<String>,
-    push: Option<Result<(), String>>,
     sessions: BTreeMap<SessionId, HostSession>,
-}
-
-/// What a Ch0 request was for.
-enum Pending {
-    Ask(u64),
-    /// Someone waits for the reply itself.
-    Wait(oneshot::Sender<Reply>),
-    Push,
-}
-
-/// A new push key: a random X25519 secret and ID.
-///
-/// # Panics
-/// The OS has no randomness.
-#[must_use]
-pub fn make_push_key() -> PushKey {
-    let mut secret = [0; 32];
-    let mut kid = [0; 8];
-    getrandom::fill(&mut secret).expect("the OS provides randomness");
-    getrandom::fill(&mut kid).expect("the OS provides randomness");
-    PushKey { secret, kid }
 }
 
 /// The milliseconds since the Unix epoch.
@@ -433,13 +398,14 @@ struct State<D: Dialer> {
     mirror: Arc<Mutex<Mirror>>,
     updates: Box<dyn Fn(Update) + Send + Sync>,
     msgs: mpsc::UnboundedSender<Msg>,
-    push_key: PushKey,
-    push_token: Option<String>,
     seeds: BTreeSet<String>,
-    /// Hosts and relays the Tailnet's hosts told about.
+    /// Hosts the Tailnet's hosts told about.
     known: BTreeMap<DeviceId, KnownPeer>,
     /// This device, as the hosts know it.
     me: Option<DeviceId>,
+    /// How often links are checked: [`AWAY_PACE`] while the app is away,
+    /// each link's own heartbeat otherwise.
+    pace: Option<Duration>,
     targets: BTreeMap<Target, AbortHandle>,
     /// The host each linked target reached.
     reached: BTreeMap<Target, DeviceId>,
@@ -449,7 +415,8 @@ struct State<D: Dialer> {
     waiting: BTreeMap<DeviceId, Vec<oneshot::Sender<()>>>,
     approvals: BTreeMap<(DeviceId, RequestId), PendingApproval>,
     next_request: u32,
-    pending: BTreeMap<(DeviceId, u32), Pending>,
+    /// The ticket each Ch0 request in flight answers.
+    pending: BTreeMap<(DeviceId, u32), u64>,
     sessions: sessions::Sessions,
     terms: terms::Terms,
     hosts_dirty: bool,
@@ -471,12 +438,11 @@ impl<D: Dialer> Drop for State<D> {
 impl<D: Dialer> State<D> {
     fn new(
         dialer: Arc<D>,
-        mut store: PhoneHosts,
+        store: PhoneHosts,
         mirror: Mirror,
         updates: Box<dyn Fn(Update) + Send + Sync>,
         msgs: mpsc::UnboundedSender<Msg>,
     ) -> Result<Self, String> {
-        let push_key = store.push_key(make_push_key).map_err(|e| e.to_string())?;
         let seeds = store
             .seeds()
             .map_err(|e| e.to_string())?
@@ -494,11 +460,10 @@ impl<D: Dialer> State<D> {
             mirror: Arc::new(Mutex::new(mirror)),
             updates,
             msgs,
-            push_key,
-            push_token: None,
             seeds,
             known,
             me: None,
+            pace: None,
             targets: BTreeMap::new(),
             reached: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -554,20 +519,15 @@ impl<D: Dialer> State<D> {
                 self.retarget();
                 self.dirty_hosts();
             }
-            Msg::PushToken(token) => {
-                self.push_token = token;
-                let linked: Vec<DeviceId> = self
-                    .hosts
-                    .iter()
-                    .filter(|(_, h)| h.link.is_some())
-                    .map(|(id, _)| *id)
-                    .collect();
-                for host in linked {
-                    self.register_push(host);
+            Msg::Away(away) => {
+                let pace = away.then_some(AWAY_PACE);
+                if std::mem::replace(&mut self.pace, pace) != pace {
+                    for link in self.hosts.values().filter_map(|h| h.link.as_ref()) {
+                        (link.pace)(pace);
+                    }
                 }
             }
-            Msg::Ask { host, ticket, ask } => self.ask(host, Pending::Ask(ticket), ask),
-            Msg::AskWaiting { host, ask, reply } => self.ask(host, Pending::Wait(reply), ask),
+            Msg::Ask { host, ticket, ask } => self.ask(host, ticket, ask),
             Msg::Open { host, session } => self.open(host, session),
             Msg::Close { host, session } => self.close_session(host, session),
             Msg::Upload {
@@ -643,6 +603,7 @@ impl<D: Dialer> State<D> {
             }
             if let Some(host) = self.reached.remove(&target) {
                 self.drop_link(host, "no longer wanted");
+                self.replace_approvals(host, Vec::new());
             }
         }
         for target in wanted {
@@ -684,13 +645,14 @@ impl<D: Dialer> State<D> {
             self.failures.remove(seed);
         }
         self.reached.insert(target, host);
+        if self.pace.is_some() {
+            (linked.pace)(self.pace);
+        }
         let entry = self.hosts.entry(host).or_default();
         entry.address = address;
         entry.link = Some(linked);
         entry.path = None;
         entry.rtt = None;
-        entry.push = None;
-        self.register_push(host);
         self.relinked(host);
         self.dirty_hosts();
     }
@@ -714,17 +676,15 @@ impl<D: Dialer> State<D> {
             .copied()
             .collect();
         for key in gone {
-            let pending = self.pending.remove(&key);
-            self.answer(
-                pending,
-                Reply::Refused("the link to the host ended".to_owned()),
-            );
+            if let Some(ticket) = self.pending.remove(&key) {
+                self.answer(
+                    ticket,
+                    Reply::Refused("the link to the host ended".to_owned()),
+                );
+            }
         }
-        let before = self.approvals.len();
-        self.approvals.retain(|(h, _), _| *h != host);
-        if self.approvals.len() != before {
-            self.dirty_approvals();
-        }
+        // Its approvals stay: they still wait on the host, which says
+        // which do when the link is back.
         self.sessions_unlinked(host);
         self.terms_unlinked(host);
         for free in self.waiting.remove(&host).unwrap_or_default() {
@@ -749,36 +709,25 @@ impl<D: Dialer> State<D> {
 
     /// Sends a request to `host`; what it was for comes back unless it was
     /// sent.
-    fn request(
-        &mut self,
-        host: DeviceId,
-        body: Request,
-        pending: Pending,
-    ) -> (bool, Option<Pending>) {
+    /// Sends `body` to `host`, answered later under `ticket`; false when
+    /// the host is not linked.
+    fn request(&mut self, host: DeviceId, body: Request, ticket: u64) -> bool {
         let id = self.next_request.wrapping_add(1).max(1);
         let sent = self
             .link(host)
             .is_some_and(|link| link.control.send(Control::Request { id, body }).is_ok());
-        if !sent {
-            return (false, Some(pending));
+        if sent {
+            self.next_request = id;
+            self.pending.insert((host, id), ticket);
         }
-        self.next_request = id;
-        self.pending.insert((host, id), pending);
-        (true, None)
+        sent
     }
 
-    /// Answers whoever waits for a reply.
-    fn answer(&self, pending: Option<Pending>, reply: Reply) {
-        match pending {
-            Some(Pending::Ask(ticket)) => self.tell(Update::Answer { ticket, reply }),
-            Some(Pending::Wait(waiting)) => {
-                let _ = waiting.send(reply);
-            }
-            Some(Pending::Push) | None => {}
-        }
+    fn answer(&self, ticket: u64, reply: Reply) {
+        self.tell(Update::Answer { ticket, reply });
     }
 
-    fn ask(&mut self, host: DeviceId, pending: Pending, ask: Ask) {
+    fn ask(&mut self, host: DeviceId, ticket: u64, ask: Ask) {
         let body = match ask {
             Ask::Create(new) => Request::Create(new),
             Ask::Command { session, command } => Request::Command { session, command },
@@ -797,40 +746,18 @@ impl<D: Dialer> State<D> {
                 decision,
             },
         };
-        let (sent, pending) = self.request(host, body, pending);
-        if !sent {
-            self.answer(pending, Reply::Refused(format!("{host} is not linked")));
+        if !self.request(host, body, ticket) {
+            self.answer(ticket, Reply::Refused(format!("{host} is not linked")));
         }
-    }
-
-    fn register_push(&mut self, host: DeviceId) {
-        let Some(token) = self.push_token.clone() else {
-            return;
-        };
-        let registration = PushRegistration {
-            token,
-            push_key: push_seal::public_key(&self.push_key.secret),
-            kid: self.push_key.kid,
-        };
-        let _ = self.request(host, Request::RegisterPush(registration), Pending::Push);
     }
 
     fn control(&mut self, host: DeviceId, frame: Control) {
         match frame {
-            Control::Reply { id, body } => match self.pending.remove(&(host, id)) {
-                pending @ Some(Pending::Ask(_) | Pending::Wait(_)) => self.answer(pending, body),
-                Some(Pending::Push) => {
-                    if let Some(h) = self.hosts.get_mut(&host) {
-                        h.push = Some(match body {
-                            Reply::Registered => Ok(()),
-                            Reply::Refused(why) => Err(why),
-                            other => Err(format!("unexpected answer {other:?}")),
-                        });
-                        self.dirty_hosts();
-                    }
+            Control::Reply { id, body } => {
+                if let Some(ticket) = self.pending.remove(&(host, id)) {
+                    self.answer(ticket, body);
                 }
-                None => {}
-            },
+            }
             Control::Notice(notice) => self.notice(host, notice),
             // A host asks a client nothing.
             Control::Request { .. } => self.drop_link(host, "it sent a request"),
@@ -912,6 +839,7 @@ impl<D: Dialer> State<D> {
                     removed: vec![session],
                 });
             }
+            Notice::Approvals(approvals) => self.replace_approvals(host, approvals),
             Notice::Approval(approval) => {
                 // A host speaks only for its own sessions.
                 if approval.host == host {
@@ -970,6 +898,24 @@ impl<D: Dialer> State<D> {
         self.schedule_flush();
     }
 
+    /// What waits on `host` is `approvals` now; a host speaks only for
+    /// its own sessions.
+    fn replace_approvals(&mut self, host: DeviceId, approvals: Vec<PendingApproval>) {
+        let fresh: BTreeMap<_, _> = approvals
+            .into_iter()
+            .filter(|a| a.host == host)
+            .map(|a| ((host, a.request_id), a))
+            .collect();
+        let old: BTreeMap<_, _> = self
+            .approvals
+            .extract_if(.., |(h, _), _| *h == host)
+            .collect();
+        if fresh != old {
+            self.dirty_approvals();
+        }
+        self.approvals.extend(fresh);
+    }
+
     fn dirty_approvals(&mut self) {
         self.approvals_dirty = true;
         self.schedule_flush();
@@ -1015,7 +961,6 @@ impl<D: Dialer> State<D> {
                     rtt: None,
                     agents: Vec::new(),
                     repos: Vec::new(),
-                    push: None,
                 },
             );
         }
@@ -1029,14 +974,12 @@ impl<D: Dialer> State<D> {
                 rtt: None,
                 agents: Vec::new(),
                 repos: Vec::new(),
-                push: None,
             });
             if h.link.is_some() {
                 state.address.clone_from(&h.address);
                 state.linked = true;
                 state.path.clone_from(&h.path);
                 state.rtt = h.rtt;
-                state.push.clone_from(&h.push);
             }
             state.agents.clone_from(&h.agents);
             state.repos.clone_from(&h.repos);

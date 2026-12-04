@@ -19,7 +19,6 @@ async fn a_tcp_link_meets_the_transport_contract() {
     let config = TailnetConfig {
         users: vec![1],
         host_tag: "tag:cockpit-host".to_owned(),
-        push_tag: "tag:cockpit-push".to_owned(),
         localapi: String::new(),
     };
     let host = Tailnet::start_fake(&net, "Hc", config, PeerRole::Host, LinkConfig::default())

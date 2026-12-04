@@ -52,20 +52,11 @@ pub struct Mismatch {
     pub expected: String,
 }
 
-/// Which authoritative store is stale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StaleStore {
-    /// A session's log, and with it the session.
-    Session(SessionId),
-    /// The clients' push registrations: they register again on their
-    /// next link.
-    Push,
-}
-
-/// An authoritative store another build wrote.
+/// A session log another build wrote: the host's only authoritative
+/// store, so deleting it deletes the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stale {
-    pub store: StaleStore,
+    pub session: SessionId,
     pub path: PathBuf,
     pub mismatch: Mismatch,
 }
@@ -79,6 +70,19 @@ impl Stale {
     pub fn remove(&self) -> Result<(), OpenError> {
         remove_db(&self.path)
     }
+}
+
+/// Creates the file if it is missing, owner-only on Unix, before SQLite
+/// opens it (SQLite gives its `-wal` and `-shm` files the same mode).
+pub(crate) fn create_private(path: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path).map(drop)
 }
 
 /// Deletes a database and its write-ahead files, the database first, so a
@@ -127,8 +131,8 @@ impl StoreRoot {
         remove_db(&self.session_path(id))
     }
 
-    /// The authoritative stores another build wrote, which this build
-    /// refuses to open: session logs and `host_push.db`. Reads only.
+    /// The session logs another build wrote, which this build refuses to
+    /// open. Reads only.
     ///
     /// # Errors
     /// A store cannot be read at all, or is not what its name says.
@@ -142,18 +146,11 @@ impl StoreRoot {
             let path = self.session_path(id);
             if let Some(mismatch) = crate::events::probe(&path)? {
                 stale.push(Stale {
-                    store: StaleStore::Session(id),
+                    session: id,
                     path,
                     mismatch,
                 });
             }
-        }
-        if let Some(mismatch) = crate::push::HostPush::probe(self)? {
-            stale.push(Stale {
-                store: StaleStore::Push,
-                path: self.push_path(),
-                mismatch,
-            });
         }
         Ok(stale)
     }
@@ -161,12 +158,6 @@ impl StoreRoot {
     #[must_use]
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
-    }
-
-    /// The host's authoritative push registrations.
-    #[must_use]
-    pub fn push_path(&self) -> PathBuf {
-        self.root.join("host_push.db")
     }
 
     #[must_use]

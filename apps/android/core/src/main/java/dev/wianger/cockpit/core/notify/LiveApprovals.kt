@@ -1,8 +1,7 @@
-package dev.wianger.cockpit.core.push
+package dev.wianger.cockpit.core.notify
 
 import android.content.Context
 import dev.wianger.cockpit.core.Cockpit
-import dev.wianger.cockpit.core.link.Presence
 import dev.wianger.cockpit.core.link.Presences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,10 +10,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
- * Approvals that reach the app over its own links, notified while the app
- * is away, as a push would: so a build without Firebase still asks on the
- * lock screen. A push for the same request replaces the notification
- * without alerting again; one decided anywhere is taken down.
+ * Approvals notified on the lock screen while the app is away. They reach
+ * the phone over its links, which stay up in the background; one decided
+ * anywhere, or no longer waiting on its host, is taken down. A link that
+ * drops and comes back changes nothing here: the core keeps a host's
+ * approvals until the host says otherwise.
  */
 internal object LiveApprovals {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -27,20 +27,14 @@ internal object LiveApprovals {
         cockpit: Cockpit,
     ) {
         scope.launch {
-            combine(cockpit.approvals, Presences.presence, ::Pair).collect { (approvals, presence) ->
+            combine(cockpit.approvals, Presences.visible, ::Pair).collect { (approvals, visible) ->
                 val pending = approvals.associateBy { it.host to it.requestId }
                 synchronized(shown) {
                     for ((host, request) in shown - pending.keys) ApprovalNotifications.withdraw(app, host, request)
                     shown.retainAll(pending.keys)
-                    if (presence !is Presence.Away) return@collect
-                    val now = System.currentTimeMillis()
+                    if (visible) return@collect
                     for ((key, approval) in pending) {
-                        if (!shown.add(key)) continue
-                        ApprovalNotifications.show(
-                            app,
-                            approval,
-                            ((approval.expiresAtMs - now) / 1000).coerceAtLeast(1),
-                        )
+                        if (shown.add(key)) ApprovalNotifications.show(app, approval)
                     }
                 }
             }

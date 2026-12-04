@@ -5,8 +5,7 @@
 //! - Between a host and its clients: the host's sessions as they change
 //!   (the Inbox), what a client asks of them (prompts, steering, new
 //!   sessions, search), approvals and their cancellation, resolutions,
-//!   push registrations, the hosts the client can reach and the path to
-//!   it.
+//!   the hosts the client can reach and the path to it.
 //! - Between two hosts: session collaboration (§6) on behalf of an agent,
 //!   the probes of the edge-chasing deadlock detection, and each host's
 //!   repository aliases.
@@ -44,8 +43,6 @@ pub enum Request {
         fence_epoch: FenceEpoch,
         decision: Decision,
     },
-    /// A client asks for pushes; replaces its earlier registration.
-    RegisterPush(PushRegistration),
     /// A client drives one of the host's live sessions; answered with
     /// [`Reply::Worker`].
     Command {
@@ -80,7 +77,6 @@ pub enum Reply {
     Resolved,
     /// The approval was decided already, or its fence epoch has passed.
     Stale,
-    Registered,
     /// What the session primitive came to.
     Session(CoordOutcome),
     Probed(Probed),
@@ -179,8 +175,11 @@ pub struct HostSession {
 /// What a host tells its peers without being asked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum Notice {
-    /// An approval waits for a decision, sent to every client when asked
-    /// and to each that connects while it waits.
+    /// Every approval waiting on the host, to a client after its first
+    /// [`Notice::Welcome`]: it replaces what the client knew of the host's.
+    /// [`Notice::Approval`] and [`Notice::Cancel`] follow each change.
+    Approvals(Vec<PendingApproval>),
+    /// An approval waits for a decision, sent to every client when asked.
     Approval(PendingApproval),
     /// An approval no longer needs deciding: decided elsewhere, expired or
     /// withdrawn.
@@ -235,8 +234,6 @@ pub struct KnownPeer {
 pub enum PeerRole {
     Host,
     Client,
-    /// The push relay.
-    Relay,
 }
 
 /// The network path between two devices.
@@ -256,18 +253,6 @@ pub struct PendingApproval {
     pub request_id: RequestId,
     pub fence_epoch: FenceEpoch,
     pub context: ApprovalContext,
-}
-
-/// A client's push registration (design §6). Whose it is comes from the
-/// connection it arrived on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct PushRegistration {
-    /// The FCM token.
-    pub token: String,
-    /// X25519 public key the pushes are sealed to.
-    pub push_key: [u8; 32],
-    /// Names `push_key` in each push.
-    pub kid: [u8; 8],
 }
 
 /// A probe of the edge-chasing deadlock detection: `origin` waits, and the
@@ -290,19 +275,4 @@ pub enum Probed {
     /// No cycle found, or the search gave up (hops, time): never a false
     /// deadlock.
     Clear,
-}
-
-/// The plaintext of a push (design §6), sealed to the device's push key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub enum PushMessage {
-    Approval {
-        approval: PendingApproval,
-        /// Seconds left when sent: the phone's deadline is its monotonic
-        /// clock at receipt plus these, never its wall clock.
-        ttl_secs: u32,
-    },
-    Cancel {
-        host: DeviceId,
-        request_id: RequestId,
-    },
 }

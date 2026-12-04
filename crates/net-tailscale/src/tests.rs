@@ -15,10 +15,9 @@ use crate::dial::connect;
 use crate::fake::{FakeNode, FakeTailnet};
 use crate::link::{LinkConfig, TcpLink};
 use crate::wire::{self, Wire};
-use crate::{COCKPIT_PORT, DialError, DialOptions, PUSH_PORT, Tailnet, TailnetConfig};
+use crate::{COCKPIT_PORT, DialError, DialOptions, Tailnet, TailnetConfig};
 
 const HOST_TAG: &str = "tag:cockpit-host";
-const PUSH_TAG: &str = "tag:cockpit-push";
 
 fn ip(net: u8, host: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, net, host))
@@ -28,7 +27,6 @@ fn config() -> TailnetConfig {
     TailnetConfig {
         users: vec![1],
         host_tag: HOST_TAG.to_owned(),
-        push_tag: PUSH_TAG.to_owned(),
         localapi: String::new(),
     }
 }
@@ -456,41 +454,46 @@ async fn bulk_traffic_does_not_hold_up_control_or_terminal() {
     assert_eq!(drain.await.unwrap(), 32 << 23);
 }
 
+/// Waits until both ends of a link keep `every`.
+async fn paced(a: &TcpLink, b: &TcpLink, every: Duration) {
+    within("pace", async {
+        while a.shared().heartbeat() != every || b.shared().heartbeat() != every {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
-async fn hosts_reach_the_push_relay_and_only_hosts_do() {
-    let net = FakeTailnet::new();
-    net.upsert(FakeNode::new("H13", ip(13, 1), 99).tagged(HOST_TAG));
-    net.upsert(FakeNode::new("R13", ip(13, 3), 99).tagged(PUSH_TAG));
-    net.upsert(FakeNode::new("C13", ip(13, 4), 99).tagged(HOST_TAG));
-    let relay = Tailnet::start_fake(&net, "R13", config(), PeerRole::Relay, quick())
+async fn a_pace_holds_on_both_sides_within_bounds() {
+    let w = World::new(13).await;
+    let mut listener = w
+        .host
+        .listen(COCKPIT_PORT, &[PeerRole::Client])
         .await
         .unwrap();
-    let host = Tailnet::start_fake(&net, "H13", config(), PeerRole::Host, quick())
-        .await
-        .unwrap();
-    let mut pushes = relay.listen_push(PUSH_PORT).await.unwrap();
-    let relay_addr = SocketAddr::new(ip(13, 3), PUSH_PORT);
-    let (dialed, accepted) = tokio::join!(host.dial_push(relay_addr), pushes.accept());
-    let mut to_relay = dialed.unwrap();
-    let (peer, mut from_host) = accepted.unwrap();
-    assert_eq!((peer.id.as_str(), peer.role), ("H13", PeerRole::Host));
-    to_relay.send(b"sealed".to_vec()).await.unwrap();
-    assert_eq!(from_host.recv().await.unwrap(), Some(b"sealed".to_vec()));
-    from_host.send(b"delivered".to_vec()).await.unwrap();
-    assert_eq!(to_relay.recv().await.unwrap(), Some(b"delivered".to_vec()));
+    let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
+    let phone = phone.unwrap();
+    let (host, _) = accepted.unwrap();
+    let own = quick().heartbeat;
+    paced(&phone, &host, own).await;
 
-    // The relay is not a host: a host will not link to it.
-    assert!(matches!(
-        host.dial(relay_addr).await,
-        Err(DialError::Unauthorized(_))
-    ));
+    // The phone slows the link down: the host follows, and the link lives
+    // on well past the pings it no longer sends.
+    phone.pace(Some(Duration::from_secs(2)));
+    paced(&phone, &host, Duration::from_secs(2)).await;
+    tokio::time::sleep(quick().heartbeat_timeout * 3).await;
+    assert!(!phone.shared().ended() && !host.shared().ended());
 
-    // The host loses its tag: the relay drops it.
-    net.update("H13", |n| n.tags.clear());
-    assert_eq!(
-        within("kick", from_host.recv()).await,
-        Err(PortError::Closed)
-    );
+    // Never faster than a side's own, never slower than the longest.
+    phone.pace(Some(Duration::from_millis(10)));
+    paced(&phone, &host, own).await;
+    phone.pace(Some(Duration::from_hours(24)));
+    paced(&phone, &host, crate::link::PACE_MAX).await;
+
+    // Back to each its own; the host may pace too.
+    host.pace(None);
+    paced(&phone, &host, own).await;
 }
 
 /// The real LocalAPI client, against a served fake on this platform's

@@ -19,12 +19,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::dial::{DialError, connect};
+use crate::dial::DialError;
 use crate::identity::{Peer, TailnetConfig};
 use crate::link::{LinkConfig, Shared, TcpLink};
 use crate::localapi::http::HttpApi;
 use crate::localapi::{ApiError, Bus, LocalApi, Status};
-use crate::push::PushStream;
 use crate::wire::{self, Wire};
 
 /// Cockpit hosts listen here. Both ports sit below every ephemeral range
@@ -32,8 +31,6 @@ use crate::wire::{self, Wire};
 /// range WSL's mirrored networking reserves on Windows, 40000s), so an
 /// outgoing connection never takes them first.
 pub const COCKPIT_PORT: u16 = 27_310;
-/// The push relay listens here.
-pub const PUSH_PORT: u16 = 27_311;
 
 /// How often `status` is read even without a bus message: the path to a
 /// peer changes without one.
@@ -97,12 +94,6 @@ pub struct Roster {
     pub paths: BTreeMap<DeviceId, PathKind>,
 }
 
-/// Something live that ends when its peer loses its place.
-enum Live {
-    Link(Weak<Shared>),
-    Push(Weak<watch::Sender<bool>>),
-}
-
 struct Inner {
     api: Api,
     config: TailnetConfig,
@@ -110,7 +101,8 @@ struct Inner {
     me: Peer,
     roster: watch::Sender<Roster>,
     /// What is live per device, and the role it was admitted in.
-    live: Mutex<Vec<(DeviceId, PeerRole, Live)>>,
+    /// Every link, to end when its peer loses its place.
+    live: Mutex<Vec<(DeviceId, PeerRole, Weak<Shared>)>>,
     epochs: AtomicU64,
 }
 
@@ -320,77 +312,20 @@ impl Tailnet {
                 peer.id
             )));
         }
-        self.inner.register(
-            peer.id,
-            peer.role,
-            Live::Link(Arc::downgrade(link.shared())),
-        );
-        Ok((link, peer))
-    }
-
-    /// Dials the push relay at `addr`.
-    ///
-    /// # Errors
-    /// See [`DialError`].
-    pub async fn dial_push(&self, addr: SocketAddr) -> Result<PushStream, DialError> {
-        let peer = self.vet(addr, PeerRole::Relay).await?;
-        let stream = tokio::time::timeout(
-            self.inner.link.connect_timeout,
-            connect(
-                addr,
-                self.local_for(addr),
-                &core_schema::push::PUSH_SCHEMA_HASH,
-                true,
-            ),
-        )
-        .await
-        .map_err(|_| DialError::Timeout)??;
-        let (push, kill) = PushStream::new(stream);
         self.inner
-            .register(peer.id, peer.role, Live::Push(Arc::downgrade(&kill)));
-        Ok(push)
-    }
-
-    /// Listens for hosts' push connections on `port` of this device's
-    /// Tailscale addresses.
-    ///
-    /// # Errors
-    /// An address cannot be bound.
-    pub async fn listen_push(&self, port: u16) -> io::Result<PushListener> {
-        let (tx, rx) = mpsc::channel(16);
-        let mut tasks = JoinSet::new();
-        for listener in self.bind(port).await? {
-            let inner = Arc::clone(&self.inner);
-            let tx = tx.clone();
-            tasks.spawn(async move {
-                while let Ok((stream, from)) = listener.accept().await {
-                    let inner = Arc::clone(&inner);
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        if let Some(admitted) = admit_push(&inner, stream, from).await {
-                            let _ = tx.send(admitted).await;
-                        }
-                    });
-                }
-            });
-        }
-        Ok(PushListener { rx, _tasks: tasks })
+            .register(peer.id, peer.role, Arc::downgrade(link.shared()));
+        Ok((link, peer))
     }
 }
 
 impl Inner {
-    fn register(&self, id: DeviceId, role: PeerRole, live: Live) {
-        if let Live::Link(link) = &live
-            && let Some(shared) = link.upgrade()
-        {
+    fn register(&self, id: DeviceId, role: PeerRole, link: Weak<Shared>) {
+        if let Some(shared) = link.upgrade() {
             shared.set_kind(self.roster.borrow().paths.get(&id).cloned());
         }
         let mut all = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|(_, _, l)| match l {
-            Live::Link(w) => w.upgrade().is_some_and(|s| !s.ended()),
-            Live::Push(w) => w.strong_count() > 0,
-        });
-        all.push((id, role, live));
+        all.retain(|(_, _, l)| l.upgrade().is_some_and(|s| !s.ended()));
+        all.push((id, role, link));
     }
 
     /// Takes in a new `status`: the roster, the paths, and the end of
@@ -413,28 +348,15 @@ impl Inner {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         live.retain(|(id, role, l)| {
             let keep = roster.peers.get(id).is_some_and(|p| p.role == *role);
-            match l {
-                Live::Link(w) => {
-                    let Some(shared) = w.upgrade() else {
-                        return false;
-                    };
-                    if !keep {
-                        shared.close(CloseReason::Removed);
-                        return false;
-                    }
-                    shared.set_kind(roster.paths.get(id).cloned());
-                    !shared.ended()
-                }
-                Live::Push(w) => {
-                    let Some(kill) = w.upgrade() else {
-                        return false;
-                    };
-                    if !keep {
-                        kill.send_replace(true);
-                    }
-                    keep
-                }
+            let Some(shared) = l.upgrade() else {
+                return false;
+            };
+            if !keep {
+                shared.close(CloseReason::Removed);
+                return false;
             }
+            shared.set_kind(roster.paths.get(id).cloned());
+            !shared.ended()
         });
         drop(live);
         self.roster.send_if_modified(|current| {
@@ -528,7 +450,7 @@ async fn admit(
                 inner.register(
                     group.peer.id,
                     group.peer.role,
-                    Live::Link(Arc::downgrade(link.shared())),
+                    Arc::downgrade(link.shared()),
                 );
                 let _ = links.send((link, group.peer)).await;
             }
@@ -606,36 +528,6 @@ async fn join_group(
     }
 }
 
-async fn admit_push(
-    inner: &Arc<Inner>,
-    mut stream: TcpStream,
-    from: SocketAddr,
-) -> Option<(Peer, PushStream)> {
-    let hello = tokio::time::timeout(
-        inner.link.connect_timeout,
-        wire::exchange(&mut stream, &core_schema::push::PUSH_SCHEMA_HASH),
-    )
-    .await;
-    if !matches!(hello, Ok(Ok(()))) {
-        return None;
-    }
-    let peer = match inner.api.whois(from).await {
-        Ok(Some(node)) => inner
-            .config
-            .peer_of_whois(&node.node)
-            .filter(|p| p.role == PeerRole::Host),
-        _ => None,
-    };
-    let Some(peer) = peer else {
-        let _ = wire::write_close(&mut stream, CloseReason::Unauthorized).await;
-        return None;
-    };
-    stream.set_nodelay(true).ok()?;
-    let (push, kill) = PushStream::new(stream);
-    inner.register(peer.id, peer.role, Live::Push(Arc::downgrade(&kill)));
-    Some((peer, push))
-}
-
 /// Links as peers complete them.
 #[derive(Debug)]
 pub struct Listener {
@@ -649,21 +541,6 @@ impl Listener {
     /// # Errors
     /// [`PortError::Closed`] once the listener stopped.
     pub async fn accept(&mut self) -> PortResult<(TcpLink, Peer)> {
-        self.rx.recv().await.ok_or(PortError::Closed)
-    }
-}
-
-/// Hosts' push connections as they arrive.
-#[derive(Debug)]
-pub struct PushListener {
-    rx: mpsc::Receiver<(Peer, PushStream)>,
-    _tasks: JoinSet<()>,
-}
-
-impl PushListener {
-    /// # Errors
-    /// [`PortError::Closed`] once the listener stopped.
-    pub async fn accept(&mut self) -> PortResult<(Peer, PushStream)> {
         self.rx.recv().await.ok_or(PortError::Closed)
     }
 }

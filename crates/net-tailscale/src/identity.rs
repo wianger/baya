@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::localapi::{PeerStatus, WhoIsNode};
 
-/// The `[tailnet]` table of a host's or the push relay's configuration.
+/// The `[tailnet]` table of a host's configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TailnetConfig {
@@ -19,9 +19,6 @@ pub struct TailnetConfig {
     /// Marks the Cockpit hosts.
     #[serde(default = "default_host_tag")]
     pub host_tag: String,
-    /// Marks the push relay.
-    #[serde(default = "default_push_tag")]
-    pub push_tag: String,
     /// tailscaled's LocalAPI: a socket path on Unix, a pipe name on Windows.
     #[serde(default = "crate::localapi::http::default_endpoint")]
     pub localapi: String,
@@ -29,10 +26,6 @@ pub struct TailnetConfig {
 
 fn default_host_tag() -> String {
     "tag:cockpit-host".to_owned()
-}
-
-fn default_push_tag() -> String {
-    "tag:cockpit-push".to_owned()
 }
 
 /// A node of the Tailnet in a Cockpit role.
@@ -55,19 +48,18 @@ pub(crate) struct NodeFacts<'a> {
 
 impl TailnetConfig {
     /// The role `node` plays, or `None` when it plays none: shared in from
-    /// another Tailnet, expired, tagged both ways, tagged otherwise, or an
-    /// untagged device of a user not listed.
+    /// another Tailnet, expired, tagged but not as a host, or an untagged
+    /// device of a user not listed.
     pub(crate) fn role(&self, node: &NodeFacts<'_>) -> Option<PeerRole> {
         if node.shared_in || node.expired {
             return None;
         }
-        let host = node.tags.contains(&self.host_tag);
-        let relay = node.tags.contains(&self.push_tag);
-        match (host, relay, node.tags.is_empty()) {
-            (true, false, _) => Some(PeerRole::Host),
-            (false, true, _) => Some(PeerRole::Relay),
-            (false, false, true) if self.users.contains(&node.user) => Some(PeerRole::Client),
-            _ => None,
+        if node.tags.contains(&self.host_tag) {
+            Some(PeerRole::Host)
+        } else if node.tags.is_empty() && self.users.contains(&node.user) {
+            Some(PeerRole::Client)
+        } else {
+            None
         }
     }
 
@@ -127,8 +119,6 @@ mod tests {
         let c = config();
         assert_eq!(c.host_tag, "tag:cockpit-host");
         let host = ["tag:cockpit-host".to_owned()];
-        let push = ["tag:cockpit-push".to_owned()];
-        let both = ["tag:cockpit-host".to_owned(), "tag:cockpit-push".to_owned()];
         let other = ["tag:server".to_owned()];
         let facts = |tags, user, shared_in, expired| NodeFacts {
             tags,
@@ -140,13 +130,8 @@ mod tests {
             c.role(&facts(&host, 99, false, false)),
             Some(PeerRole::Host)
         );
-        assert_eq!(
-            c.role(&facts(&push, 99, false, false)),
-            Some(PeerRole::Relay)
-        );
         assert_eq!(c.role(&facts(&[], 1, false, false)), Some(PeerRole::Client));
         assert_eq!(c.role(&facts(&[], 2, false, false)), None, "another user");
-        assert_eq!(c.role(&facts(&both, 1, false, false)), None, "ambiguous");
         assert_eq!(c.role(&facts(&other, 1, false, false)), None, "other tag");
         assert_eq!(c.role(&facts(&host, 1, true, false)), None, "shared in");
         assert_eq!(c.role(&facts(&[], 1, true, false)), None, "shared in");

@@ -1,14 +1,17 @@
 //! What every connection carries after its TCP handshake (design §4): the
 //! frozen Hello both ways, then `[len u32 BE][payload]` frames.
 //!
-//! Four length words above [`MAX_FRAME_LEN`] are never lengths: a close
+//! Five length words above [`MAX_FRAME_LEN`] are never lengths: a close
 //! marker followed by one [`CloseReason`] byte, a heartbeat ping and its
-//! pong, and the end of the sender's stream. The transport consumes them;
+//! pong, the end of the sender's stream, and a pace marker followed by
+//! the heartbeat both sides should keep, in milliseconds as a `u32` BE
+//! (0: each its own). The transport consumes them;
 //! the application never sees them. Ends are explicit so that a peer that
 //! died (its sockets closed by the system) never looks like one that
 //! finished.
 
 use std::io;
+use std::time::Duration;
 
 use core_schema::codec::{MAX_FRAME_LEN, frame_header};
 use core_schema::frozen::hello::{
@@ -21,6 +24,7 @@ const CLOSE: u32 = 0xFFFF_FFFF;
 const PING: u32 = 0xFFFF_FFFE;
 const PONG: u32 = 0xFFFF_FFFD;
 const FIN: u32 = 0xFFFF_FFFC;
+const PACE: u32 = 0xFFFF_FFFB;
 
 /// Frames up to this size go out in one write, header included.
 const COALESCE: usize = 16 << 10;
@@ -36,6 +40,9 @@ pub(crate) enum Wire {
     Pong,
     /// The sender will send no more frames on this connection.
     Fin,
+    /// The heartbeat the sender keeps from now on, and asks the receiver
+    /// to keep; `None` for each its own.
+    Pace(Option<Duration>),
 }
 
 /// The next unit, or `None` when the byte stream ended at a unit
@@ -58,6 +65,10 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<W
         PING => Wire::Ping,
         PONG => Wire::Pong,
         FIN => Wire::Fin,
+        PACE => Wire::Pace(match r.read_u32().await? {
+            0 => None,
+            ms => Some(Duration::from_millis(u64::from(ms))),
+        }),
         len => {
             let len = len as usize;
             if len > MAX_FRAME_LEN {
@@ -107,6 +118,19 @@ pub(crate) async fn write_ping<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<(
 
 pub(crate) async fn write_pong<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
     w.write_all(&PONG.to_be_bytes()).await
+}
+
+/// Writes a pace marker; a heartbeat beyond `u32::MAX` ms is sent as that.
+pub(crate) async fn write_pace<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    every: Option<Duration>,
+) -> io::Result<()> {
+    let ms = every.map_or(0, |e| {
+        u32::try_from(e.as_millis()).unwrap_or(u32::MAX).max(1)
+    });
+    let mut buf = PACE.to_be_bytes().to_vec();
+    buf.extend_from_slice(&ms.to_be_bytes());
+    w.write_all(&buf).await
 }
 
 pub(crate) async fn write_fin<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
@@ -191,6 +215,13 @@ mod tests {
         write_ping(&mut a).await.unwrap();
         write_pong(&mut a).await.unwrap();
         write_fin(&mut a).await.unwrap();
+        write_pace(&mut a, Some(Duration::from_secs(120)))
+            .await
+            .unwrap();
+        write_pace(&mut a, None).await.unwrap();
+        write_pace(&mut a, Some(Duration::from_secs(u64::MAX)))
+            .await
+            .unwrap();
         write_close(&mut a, CloseReason::Removed).await.unwrap();
         drop(a);
         assert_eq!(
@@ -205,6 +236,15 @@ mod tests {
         assert_eq!(read(&mut b).await.unwrap(), Some(Wire::Ping));
         assert_eq!(read(&mut b).await.unwrap(), Some(Wire::Pong));
         assert_eq!(read(&mut b).await.unwrap(), Some(Wire::Fin));
+        assert_eq!(
+            read(&mut b).await.unwrap(),
+            Some(Wire::Pace(Some(Duration::from_secs(120))))
+        );
+        assert_eq!(read(&mut b).await.unwrap(), Some(Wire::Pace(None)));
+        assert_eq!(
+            read(&mut b).await.unwrap(),
+            Some(Wire::Pace(Some(Duration::from_millis(u64::from(u32::MAX)))))
+        );
         assert_eq!(
             read(&mut b).await.unwrap(),
             Some(Wire::Close(CloseReason::Removed))

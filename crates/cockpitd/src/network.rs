@@ -19,7 +19,6 @@ use net_tailscale::{COCKPIT_PORT, LinkConfig, Peer, Tailnet, TailnetConfig};
 use tokio::sync::mpsc;
 
 use crate::daemon::{Dialing, Handle, Net, Report};
-use crate::push::Pusher;
 
 /// Who may link to a host.
 const ACCEPT: [PeerRole; 2] = [PeerRole::Client, PeerRole::Host];
@@ -131,7 +130,6 @@ pub async fn run(
     tailnet: Tailnet,
     host: DeviceId,
     peers: Handle,
-    pusher: Pusher,
     reports: mpsc::UnboundedSender<Report>,
 ) -> Result<(), String> {
     let me = tailnet.me().clone();
@@ -147,7 +145,6 @@ pub async fn run(
         .listen(COCKPIT_PORT, &ACCEPT)
         .await
         .map_err(|e| format!("listening on port {COCKPIT_PORT}: {e}"))?;
-    pusher.joined(&tailnet);
     peers.joined(
         me.label.clone(),
         Arc::new(HostNet {

@@ -27,15 +27,8 @@ use crate::views::{
     self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
 };
 
-/// The core alive in this process, if any: what pushes reuse.
+/// The core alive in this process, if any: one at a time.
 static CORE: Mutex<Weak<CockpitCore>> = Mutex::new(Weak::new());
-
-/// The core while it runs, for [`crate::push`].
-pub(crate) fn running() -> Option<Arc<CockpitCore>> {
-    CORE.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .upgrade()
-}
 
 #[uniffi::export(callback_interface)]
 pub trait CoreListener: Send + Sync {
@@ -90,7 +83,7 @@ pub enum Answer {
 
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
-        Reply::Resolved | Reply::Done | Reply::Registered => Answer::Done,
+        Reply::Resolved | Reply::Done => Answer::Done,
         Reply::Created { session } => Answer::Created {
             session: hex(&session.0),
         },
@@ -373,15 +366,6 @@ impl CockpitCore {
         let session = session(id)?;
         self.ask(host, Ask::Command { session, command })
     }
-
-    /// Asks `host`, waiting for the answer itself (for [`crate::push`]).
-    pub(crate) fn ask_waiting(
-        &self,
-        host: DeviceId,
-        ask: Ask,
-    ) -> tokio::sync::oneshot::Receiver<Reply> {
-        self.engine.ask_waiting(host, ask)
-    }
 }
 
 pub(crate) const HOSTS_DB: &str = "hosts.db";
@@ -397,7 +381,7 @@ fn open_hosts(dir: &Path) -> Result<PhoneHosts, CoreError> {
     })
 }
 
-/// Deletes the hosts the phone stored, and its push key with them: what
+/// Deletes the hosts the phone stored: what
 /// [`CoreError::StaleHosts`] asks for. Hosts are added again by hand.
 ///
 /// # Errors
@@ -468,9 +452,10 @@ impl CockpitCore {
         self.engine.remove_host(address);
     }
 
-    /// The FCM token hosts push approvals to; `None` stops pushes.
-    pub fn set_push_token(&self, token: Option<String>) {
-        self.engine.set_push_token(token);
+    /// Whether the app is on screen: links are checked less often while
+    /// it is not, so the phone sleeps.
+    pub fn set_foreground(&self, foreground: bool) {
+        self.engine.set_away(!foreground);
     }
 
     /// Starts a session on `host`: in `directory` as it is, or in a

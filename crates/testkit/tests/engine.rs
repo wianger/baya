@@ -3,7 +3,7 @@
 //! workers, the fake agent and a private hc core.
 //!
 //! - The host's greeting, a session started and driven from the engine,
-//!   opened: its history, then live; an upload; the push registration.
+//!   opened: its history, then live; an upload.
 //! - Started again without the host, the engine shows the open session
 //!   from `mirror.db`, and knows the host from `hosts.db`.
 //! - A terminal run, attached, typed into and killed.
@@ -159,7 +159,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     let _logs = Logs(root.clone());
     let phone = dir.path().join("phone");
     let cwd = tempfile::tempdir().unwrap();
-    let (host, peers, _sink, _seen) = start_daemon(&root).await;
+    let (host, peers, _seen) = start_daemon(&root).await;
     let up = Arc::new(AtomicBool::new(true));
     let dialer = |up: &Arc<AtomicBool>| MemDialer {
         host,
@@ -170,12 +170,6 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     let (engine, mut updates) = start(&phone, dialer(&up));
     engine.add_host("desk".to_owned());
     linked(&mut updates, host).await;
-    engine.set_push_token(Some("token-1".to_owned()));
-    until(&mut updates, |u| match u {
-        Update::Hosts { hosts, .. } => (hosts[0].push == Some(Ok(()))).then_some(()),
-        _ => None,
-    })
-    .await;
 
     // Started and opened: history, then live.
     engine.ask(
@@ -364,7 +358,7 @@ async fn the_engine_runs_and_watches_a_terminal() {
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());
-    let (host, peers, _sink, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone()).await;
     let up = Arc::new(AtomicBool::new(true));
     let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
     engine.add_host("desk".to_owned());

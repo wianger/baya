@@ -11,26 +11,22 @@ use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::codec;
 use core_schema::collab::Liveness;
 use core_schema::control::HostSession;
-use core_schema::control::{
-    Control, KnownPeer, Notice, PeerRole, PushRegistration, Reply, Request,
-};
+use core_schema::control::{Control, KnownPeer, Notice, PeerRole, Reply, Request};
 use core_schema::ids::{DeviceId, SessionId, TurnId};
 use ipc_local::LocalIpc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use term_herdr::{HcCommand, HerdrRuntime};
 use term_vt::GhosttyEngine;
-use testkit::{MemLinkStream, MemPushSink, MemTransport};
+use testkit::{MemLinkStream, MemTransport};
 
 use super::WAIT;
 
 pub(crate) type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
 
-/// cockpitd on `root`, running, with no terminals: its ID, where peers go,
-/// its fake relay and what it reports.
-pub(crate) async fn start_daemon(
-    root: &std::path::Path,
-) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
+/// cockpitd on `root`, running, with no terminals: its ID, where peers go
+/// and what it reports.
+pub(crate) async fn start_daemon(root: &std::path::Path) -> (DeviceId, daemon::Handle, Reports) {
     // An hc that is not there: terminals are unavailable, and never the
     // user's own.
     let hc = HcCommand {
@@ -44,12 +40,10 @@ pub(crate) async fn start_daemon(
 pub(crate) async fn start_daemon_with(
     root: &std::path::Path,
     hc: HcCommand,
-) -> (DeviceId, daemon::Handle, MemPushSink, Reports) {
-    let sink = MemPushSink::default();
+) -> (DeviceId, daemon::Handle, Reports) {
     let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
     let daemon = daemon::open(
         LocalIpc,
-        sink.clone(),
         Settings {
             host: DeviceId::from_static("host1"),
             root: root.to_owned(),
@@ -71,7 +65,7 @@ pub(crate) async fn start_daemon_with(
     );
     let peers = daemon.peers().with_front(front.serve());
     tokio::spawn(daemon.run());
-    (host, peers, sink, seen)
+    (host, peers, seen)
 }
 
 /// `cockpit.toml` under `root` with the fake agent as `echo`.
@@ -152,8 +146,6 @@ impl Stream {
 /// A phone connected to the host.
 pub(crate) struct Phone {
     pub(crate) device: DeviceId,
-    pub(crate) push_secret: [u8; 32],
-    pub(crate) kid: [u8; 8],
     ch0: MemLinkStream,
     link: MemTransport,
     next: u32,
@@ -180,8 +172,6 @@ impl Phone {
         let ch0 = theirs.take(Channel::Control).unwrap();
         let mut phone = Self {
             device,
-            push_secret: [n.wrapping_add(100); 32],
-            kid: [n; 8],
             ch0,
             link: theirs,
             next: 0,
@@ -271,26 +261,10 @@ impl Phone {
             .retain(|n| !matches!(n, Notice::Session(s) if s.id == id));
     }
 
-    pub(crate) async fn register(&mut self, token: &str) {
-        let registration = PushRegistration {
-            token: token.to_owned(),
-            push_key: push_seal::public_key(&self.push_secret),
-            kid: self.kid,
-        };
-        assert_eq!(
-            self.ask(Request::RegisterPush(registration)).await,
-            Reply::Registered
-        );
-    }
-
     /// How the link ended, waiting until it has.
     pub(crate) async fn ended(&self) -> core_ports::LinkEnd {
         tokio::time::timeout(WAIT, self.link.ended())
             .await
             .expect("the link is still up")
-    }
-
-    pub(crate) fn open(&self, ct: &[u8]) -> core_schema::control::PushMessage {
-        push_seal::open(&self.push_secret, &self.kid, ct).unwrap()
     }
 }

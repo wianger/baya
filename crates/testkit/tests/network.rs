@@ -2,9 +2,8 @@
 //! LocalAPI, phones on real TCP links over loopback. The first start takes
 //! the host's ID from the Tailnet and keeps it; every phone hears the
 //! host's welcome first, then its path, agents, repositories and sessions;
-//! a phone that leaves the Tailnet is cut off at once
-//! and its push registration goes; a node with another ID never serves the
-//! data of this host.
+//! a phone that leaves the Tailnet is cut off at once; a node with another
+//! ID never serves the data of this host.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
@@ -15,20 +14,17 @@ use std::time::{Duration, Instant};
 
 use core_ports::{Channel, CloseReason, Duplex as _, LinkEnd, PathKind, Transport as _};
 use core_schema::codec;
-use core_schema::control::{Control, Notice, PeerRole, PushRegistration, Reply, Request};
+use core_schema::control::{Control, Notice, PeerRole};
 use core_schema::ids::DeviceId;
 use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, LinkStream, TcpLink};
-use store_sqlite::{HostPush, StoreRoot};
 use support::{Daemon, FakeNet, Logs, configure};
 
 const QUICK: Duration = Duration::from_secs(5);
 
-/// A phone linked to the host, past its welcome.
+/// A phone linked to the host.
 struct Phone {
     link: TcpLink,
     ch0: LinkStream,
-    /// Notices that arrived while waiting for something else.
-    notices: Vec<Notice>,
 }
 
 async fn dial(from: IpAddr, host: IpAddr) -> Result<TcpLink, DialError> {
@@ -46,11 +42,7 @@ impl Phone {
     async fn connect(from: IpAddr, host: IpAddr) -> Self {
         let link = dial(from, host).await.unwrap();
         let ch0 = link.take(Channel::Control).unwrap();
-        Self {
-            link,
-            ch0,
-            notices: Vec::new(),
-        }
+        Self { link, ch0 }
     }
 
     async fn frame(&mut self) -> Control {
@@ -62,43 +54,10 @@ impl Phone {
         codec::decode(&frame).unwrap()
     }
 
-    async fn register(&mut self, token: &str) {
-        let request = Control::Request {
-            id: 1,
-            body: Request::RegisterPush(PushRegistration {
-                token: token.to_owned(),
-                push_key: push_seal::public_key(&[5; 32]),
-                kid: [1; 8],
-            }),
-        };
-        self.ch0.send(codec::encode(&request)).await.unwrap();
-        loop {
-            match self.frame().await {
-                Control::Reply { id: 1, body } => return assert_eq!(body, Reply::Registered),
-                Control::Notice(notice) => self.notices.push(notice),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-}
-
-/// The tokens the host keeps, once they are `expected`.
-async fn registered(root: &std::path::Path, expected: &[&str]) {
-    let deadline = Instant::now() + QUICK;
-    loop {
-        let mut left: Vec<String> = HostPush::open(&StoreRoot::new(root))
-            .unwrap()
-            .registrations()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.token)
-            .collect();
-        left.sort();
-        if left == expected {
-            return;
-        }
-        assert!(Instant::now() < deadline, "registrations: {left:?}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    /// Nothing comes for a while.
+    async fn quiet(&mut self) {
+        let next = tokio::time::timeout(Duration::from_millis(300), self.ch0.recv()).await;
+        assert!(next.is_err(), "{next:?}");
     }
 }
 
@@ -111,7 +70,11 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     let mut net = FakeNet::new(210, dir.path());
     let host = net.host("Hnet", 1);
     net.host("Hother", 2);
-    net.relay("Rnet", 3);
+    // Tagged, but not as a host: no Cockpit role.
+    net.net.upsert(
+        net_tailscale::fake::FakeNode::new("Sother", net.ip(3), support::TAG_OWNER)
+            .tagged("tag:server"),
+    );
     let kept_node = net.phone("Pkept", 4);
     let gone_node = net.phone("Pgone", 5);
     configure(&root, &net.serve("Hnet"));
@@ -136,8 +99,8 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         "Hnet"
     );
 
-    // Each phone hears first who the host is and which other hosts and
-    // relay the Tailnet has, then how it is reached.
+    // Each phone hears first who the host is and which other hosts the
+    // Tailnet has, then how it is reached.
     let mut kept = Phone::connect(kept_node.ips[0], host.ips[0]).await;
     let mut gone = Phone::connect(gone_node.ips[0], host.ips[0]).await;
     assert_eq!(kept.link.remote(), DeviceId::from_static("Hnet"));
@@ -153,15 +116,9 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
             .iter()
             .map(|p| (p.id.to_string(), p.role))
             .collect();
-        assert_eq!(
-            others,
-            [
-                ("Hother".to_owned(), PeerRole::Host),
-                ("Rnet".to_owned(), PeerRole::Relay)
-            ]
-        );
+        assert_eq!(others, [("Hother".to_owned(), PeerRole::Host)]);
         // Then how it is reached, what the host can start, where, and the
-        // sessions it has: none yet.
+        // sessions and approvals it has: none yet.
         assert_eq!(
             phone.frame().await,
             Control::Notice(Notice::Path(PathKind::Direct))
@@ -178,13 +135,12 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
             phone.frame().await,
             Control::Notice(Notice::Sessions(Vec::new()))
         );
+        assert_eq!(
+            phone.frame().await,
+            Control::Notice(Notice::Approvals(Vec::new()))
+        );
     }
-    kept.register("token-kept").await;
-    gone.register("token-gone").await;
-    registered(&root, &["token-gone", "token-kept"]).await;
-
-    // A phone that leaves the Tailnet is cut off within a second, and its
-    // registration goes.
+    // A phone that leaves the Tailnet is cut off within a second.
     let left = Instant::now();
     net.net.remove("Pgone");
     let ended = tokio::time::timeout(QUICK, gone.link.ended())
@@ -196,9 +152,8 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         "{:?}",
         left.elapsed()
     );
-    registered(&root, &["token-kept"]).await;
     // The other phone hears of nothing: no host left or came.
-    assert!(kept.notices.is_empty(), "{:?}", kept.notices);
+    kept.quiet().await;
 
     // A device outside the Tailnet's Cockpit roles is refused.
     let refused = dial(gone_node.ips[0], host.ips[0]).await;
@@ -218,7 +173,6 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         again.frame().await,
         Control::Notice(Notice::Welcome(_))
     ));
-    registered(&root, &["token-kept"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

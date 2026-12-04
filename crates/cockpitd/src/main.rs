@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use cockpitd::daemon::{self, Report, Settings};
 use cockpitd::front::Front;
-use cockpitd::push::Pusher;
 use core_schema::hex::hex;
 use ipc_local::LocalIpc;
 
@@ -95,8 +94,7 @@ fn main() -> ExitCode {
             worker,
         };
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
-        let pusher = Pusher::new();
-        let daemon = match daemon::open(LocalIpc, pusher.clone(), settings, reports.clone()).await {
+        let daemon = match daemon::open(LocalIpc, settings, reports.clone()).await {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };
@@ -123,7 +121,7 @@ fn main() -> ExitCode {
                 None => cockpitd::network::join(config.tailnet).await,
             };
             let ran = match joined {
-                Ok(tailnet) => cockpitd::network::run(tailnet, host, peers, pusher, reports).await,
+                Ok(tailnet) => cockpitd::network::run(tailnet, host, peers, reports).await,
                 Err(e) => Err(e),
             };
             if let Err(e) = ran {

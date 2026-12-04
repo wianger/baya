@@ -1,4 +1,4 @@
-package dev.wianger.cockpit.core.push
+package dev.wianger.cockpit.core.notify
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver

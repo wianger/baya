@@ -24,7 +24,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     configure_echo(&root);
     let _logs = Logs(root.clone());
     let cwd = tempfile::tempdir().unwrap();
-    let (host, peers, _sink, _seen) = start_daemon(&root).await;
+    let (host, peers, _seen) = start_daemon(&root).await;
 
     // The greeting: what the host can start, where, and no sessions yet.
     let mut phone = Phone::connect(1, host, &peers).await;

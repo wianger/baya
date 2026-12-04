@@ -14,12 +14,11 @@
 //! [tailnet]
 //! users = [12345]              # Tailnet user IDs whose untagged devices are clients
 //! host_tag = "tag:cockpit-host"  # optional, this default
-//! push_tag = "tag:cockpit-push"  # optional, this default
 //! localapi = "/var/run/tailscale/tailscaled.sock"  # optional, the platform's
 //! ```
 //!
-//! What the host is called, where the push relay is and which hosts there
-//! are all come from the Tailnet; none of it is configured here.
+//! What the host is called and which hosts there are both come from the
+//! Tailnet; neither is configured here.
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
 
@@ -181,7 +180,6 @@ mod tests {
         let tailnet = config.tailnet.unwrap();
         assert_eq!(tailnet.users, [7]);
         assert_eq!(tailnet.host_tag, "tag:h");
-        assert_eq!(tailnet.push_tag, "tag:cockpit-push");
     }
 
     #[test]
@@ -198,6 +196,7 @@ mod tests {
             "[tailnet]\nusers = []\n",
             "[tailnet]\nhost_tag = \"tag:h\"\n",
             "[tailnet]\nusers = [1]\nport = 1\n",
+            "[tailnet]\nusers = [1]\npush_tag = \"tag:p\"\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }

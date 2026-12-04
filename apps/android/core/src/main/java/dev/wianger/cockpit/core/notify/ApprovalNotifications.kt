@@ -1,4 +1,4 @@
-package dev.wianger.cockpit.core.push
+package dev.wianger.cockpit.core.notify
 
 import android.Manifest
 import android.app.NotificationChannel
@@ -77,7 +77,6 @@ internal object ApprovalNotifications {
     fun show(
         context: Context,
         approval: Approval,
-        ttlSecs: Long,
     ) {
         val choices = approval.choices.sortedBy { order.indexOf(it.kind) }.take(MAX_ACTIONS)
         val builder =
@@ -94,9 +93,7 @@ internal object ApprovalNotifications {
                     ),
                 ).setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
-                // The same request over the link and as a push alerts once.
-                .setOnlyAlertOnce(true)
-                .setTimeoutAfter(ttlSecs * 1000)
+                .setTimeoutAfter((approval.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1000))
         for (choice in choices) {
             val decision =
                 Decision(

@@ -7,8 +7,8 @@ use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
 use futures::executor::block_on;
 use rusqlite::Connection;
 use store_sqlite::{
-    Access, FileBlobStore, HostPush, INDEX_DB_VERSION, OpenError, SqliteEventStore,
-    SqliteIndexStore, StaleStore, StoreRoot,
+    Access, FileBlobStore, INDEX_DB_VERSION, OpenError, SqliteEventStore, SqliteIndexStore,
+    StoreRoot,
 };
 use testkit::contract;
 
@@ -126,22 +126,22 @@ fn stale_stores_are_listed_without_touching_them_and_removed_whole() {
     let old = SessionId([0x01; 16]);
     drop(SqliteEventStore::create(&root, &contract::origin(old)).unwrap());
     drop(SqliteEventStore::create(&root, &contract::origin(ID)).unwrap());
-    drop(HostPush::open(&root).unwrap());
     assert_eq!(root.stale_stores().unwrap(), []);
 
     let conn = Connection::open(root.session_path(old)).unwrap();
     conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
         .unwrap();
     drop(conn);
-    let conn = Connection::open(root.push_path()).unwrap();
-    conn.pragma_update(None, "user_version", 99).unwrap();
-    drop(conn);
     let bytes = std::fs::read(root.session_path(old)).unwrap();
 
     let stale = root.stale_stores().unwrap();
-    let stores: Vec<_> = stale.iter().map(|s| s.store).collect();
-    assert_eq!(stores, [StaleStore::Session(old), StaleStore::Push]);
-    assert_eq!(stale[1].mismatch.found, "layout 99");
+    let sessions: Vec<_> = stale.iter().map(|s| s.session).collect();
+    assert_eq!(sessions, [old]);
+    assert!(
+        stale[0].mismatch.found.starts_with("schema 0000"),
+        "{:?}",
+        stale[0]
+    );
     // Looking changed nothing.
     assert_eq!(std::fs::read(root.session_path(old)).unwrap(), bytes);
 
@@ -149,7 +149,6 @@ fn stale_stores_are_listed_without_touching_them_and_removed_whole() {
         store.remove().unwrap();
     }
     assert!(!root.session_path(old).exists());
-    assert!(!root.push_path().exists());
     assert_eq!(root.session_ids().unwrap(), [ID]);
     assert_eq!(root.stale_stores().unwrap(), []);
     SqliteEventStore::open(&root, ID, Access::Reader).unwrap();
@@ -197,74 +196,4 @@ fn an_index_from_another_build_is_recreated_empty() {
         let index = SqliteIndexStore::open(&root).unwrap();
         assert_eq!(index.sessions().await.unwrap(), Vec::new());
     });
-}
-
-#[test]
-fn push_registrations_are_kept_apart_and_private() {
-    use core_schema::ids::{DeviceId, UnixMillis};
-    use store_sqlite::{HostPush, PushRegistration};
-    let (_dir, root) = root();
-    let mut push = HostPush::open(&root).unwrap();
-    let phone = DeviceId::from_static("nPhone1CNTRL");
-    let tablet = DeviceId::from_static("nTablet1CNTRL");
-    let registration = |device, token: &str, at| PushRegistration {
-        device,
-        token: token.to_owned(),
-        push_key: [7; 32],
-        kid: [8; 8],
-        updated_at: UnixMillis(at),
-    };
-    assert!(!format!("{:?}", registration(phone, "secret-token", 1)).contains("secret-token"));
-
-    // A token the push service dropped goes; a newer one stays.
-    push.register(&registration(phone, "old", 1)).unwrap();
-    push.register(&registration(phone, "new", 2)).unwrap();
-    assert_eq!(
-        push.registrations().unwrap(),
-        vec![registration(phone, "new", 2)]
-    );
-    assert!(!push.token_invalidated(phone, "old").unwrap());
-    assert!(push.token_invalidated(phone, "new").unwrap());
-    assert_eq!(push.registrations().unwrap(), Vec::new());
-
-    // Devices that left the network go.
-    push.register(&registration(phone, "p", 3)).unwrap();
-    push.register(&registration(tablet, "t", 3)).unwrap();
-    assert_eq!(push.retain(&[tablet].into()).unwrap(), vec![phone]);
-    assert_eq!(
-        push.registrations().unwrap(),
-        vec![registration(tablet, "t", 3)]
-    );
-
-    // It survives a reopen, and the index does not hold it.
-    drop(push);
-    let push = HostPush::open(&root).unwrap();
-    assert_eq!(push.registrations().unwrap().len(), 1);
-    drop(push);
-    std::fs::remove_file(root.index_path()).ok();
-    assert_eq!(
-        HostPush::open(&root)
-            .unwrap()
-            .registrations()
-            .unwrap()
-            .len(),
-        1
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(root.push_path())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    let conn = Connection::open(root.push_path()).unwrap();
-    conn.pragma_update(None, "user_version", 99).unwrap();
-    drop(conn);
-    assert!(matches!(
-        HostPush::open(&root),
-        Err(OpenError::VersionMismatch { .. })
-    ));
 }

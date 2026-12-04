@@ -1,4 +1,4 @@
-package dev.wianger.cockpit.core.push
+package dev.wianger.cockpit.core.notify
 
 import android.Manifest
 import android.app.NotificationChannel

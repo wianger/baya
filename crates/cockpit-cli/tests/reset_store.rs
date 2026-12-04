@@ -5,7 +5,7 @@ use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRecord;
 use ipc_local::presence::{Presence, RootLock};
 use rusqlite::Connection;
-use store_sqlite::{Access, SqliteEventStore, StaleStore, StoreRoot};
+use store_sqlite::{Access, SqliteEventStore, StoreRoot};
 use testkit::contract;
 
 const OLD: SessionId = SessionId([0x01; 16]);
@@ -34,8 +34,8 @@ fn deletes_what_another_build_wrote_and_keeps_workspaces() {
     std::fs::create_dir_all(&workspace).unwrap();
     let plan = cockpit_cli::plan(dir.path()).unwrap();
     assert_eq!(
-        plan.stale.iter().map(|s| s.store).collect::<Vec<_>>(),
-        [StaleStore::Session(OLD)]
+        plan.stale.iter().map(|s| s.session).collect::<Vec<_>>(),
+        [OLD]
     );
     assert_eq!(plan.kept, std::slice::from_ref(&workspace));
     assert!(

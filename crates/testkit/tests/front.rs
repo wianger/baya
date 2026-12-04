@@ -42,7 +42,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
     configure_echo(&root);
     let _logs = Logs(root.clone());
     let cwd = tempfile::tempdir().unwrap();
-    let (host, peers, _sink, _seen) = start_daemon(&root).await;
+    let (host, peers, _seen) = start_daemon(&root).await;
     let mut phone = Phone::connect(1, host, &peers).await;
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
@@ -451,7 +451,7 @@ async fn phones_run_share_and_kill_a_terminal() {
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).unwrap();
     let _logs = Logs(root.clone());
-    let (host, peers, _sink, _seen) = start_daemon_with(&root, core.command.clone()).await;
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone()).await;
     let phone = Phone::connect(1, host, &peers).await;
     let mut ch2 = Ch2::of(&phone);
 

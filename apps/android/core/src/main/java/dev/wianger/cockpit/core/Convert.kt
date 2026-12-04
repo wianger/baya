@@ -10,7 +10,6 @@ import dev.wianger.cockpit.ffi.EntryView
 import dev.wianger.cockpit.ffi.HostView
 import dev.wianger.cockpit.ffi.LivenessView
 import dev.wianger.cockpit.ffi.PhaseView
-import dev.wianger.cockpit.ffi.PushView
 import dev.wianger.cockpit.ffi.QueuedPromptView
 import dev.wianger.cockpit.ffi.SessionRow
 import dev.wianger.cockpit.ffi.StopView
@@ -36,12 +35,6 @@ internal fun HostView.toHost() =
         rttMs = rttMs?.toInt(),
         agents = agents,
         repos = repos,
-        push =
-            when (val push = push) {
-                PushView.Unknown -> Push.None
-                PushView.Registered -> Push.Registered
-                is PushView.Refused -> Push.Refused(push.reason)
-            },
     )
 
 internal fun UnreachedView.toUnreached() = Unreached(address, problem, versionMismatch)

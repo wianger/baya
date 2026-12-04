@@ -136,7 +136,6 @@ pub(crate) const CLIENT_USER: i64 = 1;
 /// The owner of the tagged devices.
 pub(crate) const TAG_OWNER: i64 = 99;
 pub(crate) const HOST_TAG: &str = "tag:cockpit-host";
-pub(crate) const PUSH_TAG: &str = "tag:cockpit-push";
 
 /// A LocalAPI endpoint of this test run named `name`: a socket in `dir` on
 /// Unix, a pipe on Windows (pipe names are global).
@@ -155,7 +154,7 @@ pub(crate) fn endpoint(dir: &Path, name: &str) -> String {
 /// The `[tailnet]` table of a process whose LocalAPI is at `endpoint`.
 pub(crate) fn tailnet_toml(endpoint: &str) -> String {
     format!(
-        "[tailnet]\nusers = [{CLIENT_USER}]\nhost_tag = {HOST_TAG:?}\npush_tag = {PUSH_TAG:?}\n\
+        "[tailnet]\nusers = [{CLIENT_USER}]\nhost_tag = {HOST_TAG:?}\n\
          localapi = {endpoint:?}\n"
     )
 }
@@ -187,13 +186,6 @@ impl FakeNet {
     /// A host `id` at `.n`.
     pub(crate) fn host(&self, id: &str, n: u8) -> FakeNode {
         let node = FakeNode::new(id, self.ip(n), TAG_OWNER).tagged(HOST_TAG);
-        self.net.upsert(node.clone());
-        node
-    }
-
-    /// The push relay `id` at `.n`.
-    pub(crate) fn relay(&self, id: &str, n: u8) -> FakeNode {
-        let node = FakeNode::new(id, self.ip(n), TAG_OWNER).tagged(PUSH_TAG);
         self.net.upsert(node.clone());
         node
     }

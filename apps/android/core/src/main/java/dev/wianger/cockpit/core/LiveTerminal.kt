@@ -16,7 +16,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** How a terminal is drawn. */
 enum class RenderBackend { Vulkan, Gles, Canvas }
@@ -143,10 +142,7 @@ data class Mods(
  */
 class LiveTerminal internal constructor(
     open: (TerminalListener) -> TerminalView,
-    private val onClose: () -> Unit,
 ) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
-
     private val infoState = MutableStateFlow<RenderInfo?>(null)
     private val pictureState = MutableStateFlow<Bitmap?>(null)
 
@@ -251,11 +247,7 @@ class LiveTerminal internal constructor(
 
     fun diagnostics(): RenderInfo = view.diagnostics().toInfo()
 
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        view.close()
-        onClose()
-    }
+    override fun close() = view.close()
 }
 
 internal fun renderSettings(

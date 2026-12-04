@@ -6,20 +6,14 @@
     <!-- Approvals and running turns. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
-    <!-- Keeping the links up while the app is away and work needs them. -->
+    <!-- Keeping the links up while the app is away, and again after a reboot. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application>
-        <service
-            android:name=".push.PushService"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.google.firebase.MESSAGING_EVENT" />
-            </intent-filter>
-        </service>
         <receiver
-            android:name=".push.DecisionReceiver"
+            android:name=".notify.DecisionReceiver"
             android:exported="false" />
         <service
             android:name=".link.LinkService"
@@ -27,10 +21,18 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps the person's own links to their development hosts open while an agent turn runs, an approval waits or a session or terminal is open, so the app neither misses nor delays them." />
+                android:value="Keeps the person's own links to their development hosts open, so that agents' approval requests and turns reach them without delay and without a third-party push service. The person can disconnect from the notification." />
         </service>
         <receiver
             android:name=".link.DisconnectReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".link.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

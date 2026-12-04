@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use core_ports::{
     Channel, CloseReason, Duplex, FrameSink, FrameSource, LinkEnd, PathInfo, PortError, PortResult,
@@ -29,6 +30,8 @@ struct Link {
     end: Mutex<Option<oneshot::Sender<End>>>,
     ended: Ended,
     path: Mutex<[PathInfo; 2]>,
+    /// The pace last asked for, by either side.
+    pace: Mutex<Option<Duration>>,
 }
 
 impl Link {
@@ -72,6 +75,7 @@ impl MemTransport {
                 kind: None,
                 rtt: None,
             })),
+            pace: Mutex::new(None),
         });
         let mut ours: [Option<MemLinkStream>; 4] = Default::default();
         let mut theirs: [Option<MemLinkStream>; 4] = Default::default();
@@ -117,6 +121,16 @@ impl MemTransport {
         self.link.path.lock().unwrap()[self.side] = path;
     }
 
+    /// The pace last asked for by either side; there is no heartbeat to
+    /// keep it.
+    ///
+    /// # Panics
+    /// If the internal lock is poisoned.
+    #[must_use]
+    pub fn paced(&self) -> Option<Duration> {
+        *self.link.pace.lock().unwrap()
+    }
+
     /// Ends the link as a network failure would: both sides see
     /// [`LinkEnd::Lost`].
     pub fn lose(&self) {
@@ -139,6 +153,10 @@ impl Transport for MemTransport {
 
     fn path(&self) -> PathInfo {
         self.link.path.lock().unwrap()[self.side].clone()
+    }
+
+    fn pace(&self, every: Option<Duration>) {
+        *self.link.pace.lock().unwrap() = every;
     }
 
     fn close(&self, reason: CloseReason) {

@@ -1,13 +1,13 @@
 //! cockpit command-line tool. So far: `reset-store`, which deletes the
-//! authoritative stores another build wrote, so that cockpitd starts
-//! again (design: P1 fail-fast, zero compatibility).
+//! session logs another build wrote, so that cockpitd starts again
+//! (design: P1 fail-fast, zero compatibility).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use core_schema::hex::hex;
 use ipc_local::presence::{self, Found, RootLock};
-use store_sqlite::{Stale, StaleStore, StoreRoot};
+use store_sqlite::{Stale, StoreRoot};
 
 /// What `reset-store` would delete under a data directory, found while
 /// holding it: no cockpitd starts until the plan is carried out or dropped.
@@ -34,10 +34,7 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
     let stale = store.stale_stores().map_err(|e| e.to_string())?;
     let workers = root.join("run").join("workers");
     let mut running = String::new();
-    for stale in &stale {
-        let StaleStore::Session(session) = stale.store else {
-            continue;
-        };
+    for session in stale.iter().map(|s| s.session) {
         match presence::probe(&workers, session).map_err(|e| e.to_string())? {
             Found::Live { record, .. } => {
                 let _ = write!(
@@ -60,13 +57,9 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
     }
     let kept = stale
         .iter()
-        .filter_map(|s| match s.store {
-            StaleStore::Session(session) => Some(session),
-            StaleStore::Push => None,
-        })
-        .flat_map(|session| {
+        .flat_map(|s| {
             ["worktrees", "snapshots"]
-                .map(|kind| root.join("workspaces").join(kind).join(hex(&session.0)))
+                .map(|kind| root.join("workspaces").join(kind).join(hex(&s.session.0)))
         })
         .filter(|dir| dir.exists())
         .collect();
@@ -78,20 +71,15 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
 }
 
 impl Plan {
-    /// What will go and what stays, one store per line.
+    /// What will go and what stays, one session per line.
     #[must_use]
     pub fn describe(&self) -> String {
         let mut text = String::from("Written by another build, to be deleted:\n");
         for stale in &self.stale {
-            let what = match stale.store {
-                StaleStore::Session(session) => format!("session {}", hex(&session.0)),
-                StaleStore::Push => {
-                    "push registrations (devices register again when they link)".to_owned()
-                }
-            };
             let _ = writeln!(
                 text,
-                "  {what}\n    {} ({}, this build: {})",
+                "  session {}\n    {} ({}, this build: {})",
+                hex(&stale.session.0),
                 stale.path.display(),
                 stale.mismatch.found,
                 stale.mismatch.expected

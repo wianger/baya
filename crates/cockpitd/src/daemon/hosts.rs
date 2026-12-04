@@ -3,9 +3,8 @@
 //! detection.
 //!
 //! - The network node reports every device in a Cockpit role: the roster.
-//!   Every peer hears of the hosts and the push relay in it
-//!   ([`Notice::Welcome`]) first thing and on every change, and only the
-//!   roster's clients keep push registrations.
+//!   Every peer hears of the hosts in it ([`Notice::Welcome`]) first
+//!   thing and on every change.
 //! - Hosts tell each other their repository aliases, so a spawn naming a
 //!   repository another host does not have is refused here.
 //! - A call to a host goes over a link with it, either one it opened or one
@@ -16,12 +15,12 @@
 //!   less and a deadline of 2 s for every hop it may still go. A branch
 //!   that runs out of hops or time is no cycle: never a false deadlock.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use core_ports::{PushSink, WorkerIpc};
+use core_ports::WorkerIpc;
 use core_schema::collab::SessionRef;
 use core_schema::control::{
     Control, KnownPeer, Notice, PathKind, PeerRole, PeerWelcome, Probe, Probed, Reply, Request,
@@ -30,7 +29,7 @@ use core_schema::ids::DeviceId;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::{Daemon, Msg, log};
+use super::{Daemon, Msg};
 use crate::arbiter::Chase;
 
 /// How long one hop of a probe may take.
@@ -60,27 +59,21 @@ fn absolute_anywhere(name: &str) -> bool {
             && matches!(bytes[2], b'\\' | b'/'))
 }
 
-impl<I, P> Daemon<I, P>
+impl<I> Daemon<I>
 where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
-    P: PushSink + Clone + 'static,
 {
     // ------------------------------------------------------------ roster
 
-    /// What every peer is told first: this host, and the other hosts and
-    /// the push relay of the Tailnet.
+    /// What every peer is told first: this host and the other hosts of the
+    /// Tailnet.
     pub(super) fn welcome(&self, you: DeviceId) -> Control {
         Control::Notice(Notice::Welcome(PeerWelcome {
             device_id: self.host,
             you,
             label: self.label.clone().unwrap_or_else(|| self.host.to_string()),
-            hosts: self
-                .roster
-                .values()
-                .filter(|p| p.role != PeerRole::Client)
-                .cloned()
-                .collect(),
+            hosts: hosts_in(&self.roster),
         }))
     }
 
@@ -97,8 +90,11 @@ where
             .map(|p| (p.id, p))
             .collect();
         if roster != self.roster {
+            let hosts_changed = hosts_in(&roster) != hosts_in(&self.roster);
             self.roster = roster;
-            self.members_changed();
+            if hosts_changed {
+                self.hosts_changed();
+            }
         }
         if paths != self.paths {
             for conn in self.peers.values() {
@@ -113,26 +109,10 @@ where
         }
     }
 
-    /// Who is in the Tailnet changed: registrations of devices that are no
-    /// longer clients go, every peer hears the new hosts, and calls queued
-    /// for hosts that left are refused.
-    fn members_changed(&mut self) {
-        let clients: BTreeSet<DeviceId> = self
-            .roster
-            .values()
-            .filter(|p| p.role == PeerRole::Client)
-            .map(|p| p.id)
-            .collect();
-        match self.push.retain(&clients) {
-            Ok(gone) => {
-                for device in gone {
-                    log(&format!(
-                        "dropped the push registration of {device}: no longer a client"
-                    ));
-                }
-            }
-            Err(e) => log(&format!("dropping push registrations: {e}")),
-        }
+    /// The Tailnet's hosts changed: every peer hears the new ones, and
+    /// calls queued for hosts that left are refused. Clients coming and
+    /// going concern no one.
+    fn hosts_changed(&mut self) {
         let roster = &self.roster;
         self.repos.retain(|host, _| roster.contains_key(host));
         for conn in self.peers.values() {
@@ -370,4 +350,13 @@ where
             Chase::Open(_) => self.replied(peer, id, Reply::Probed(Probed::Clear)),
         }
     }
+}
+
+/// The hosts of a roster, by ID.
+fn hosts_in(roster: &BTreeMap<DeviceId, KnownPeer>) -> Vec<KnownPeer> {
+    roster
+        .values()
+        .filter(|p| p.role == PeerRole::Host)
+        .cloned()
+        .collect()
 }

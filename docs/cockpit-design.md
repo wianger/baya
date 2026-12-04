@@ -16,22 +16,22 @@
 目标：重写为 **单一 Rust 核心 + 原生 Android Compose（UniFFI）+ 后期 ratatui 桌面外壳**，零兼容旧版本、只追求细节打磨。已确认的决策：
 - Agent 仅走 ACP，`acp-worker` 为独立无头进程；records/hooks/Codex app-server/屏幕镜像全部删除；外部会话经 ACP `session/list` + `session/resume`（v2）或 `session/load`（v1 Agent）导入。
 - desktop-tui 后期做，与 cockpitd 平级；此前用 `cockpit attach <id>` 连 worker IPC 看摘要。
-- 推送：FCM data-only E2EE，经无状态 Push Relay 发送（§6）。
+- 通知：不用任何第三方推送服务（2026-12-05 用户决定，取代 FCM + Push Relay）。手机在后台保持与主机的连接（前台服务），审批经这条连接到达并在本地发通知（§6、§9）。
 - 终端：**路线 A——VT 权威只在主机侧**（§5）。
 - 仓库：本仓库新分支 `rewrite/cockpit`，从 `origin/main` 在独立 worktree `../baya-cockpit` 开发，不动 `~/baya` 的未提交改动；切换时删除 `host/ app/ core/ .orchestration/`。
 - 主机仅 Windows + Linux；客户端仅 Android（minSdk 33）。
-- 网络（修订版 7，2026-12-04 用户决定）：**完全信任个人 Tailnet**。所有设备（主机、手机、push-relay）都在同一个 Tailscale Tailnet 内；设备身份、加密与 NAT 穿透全部由 Tailscale 提供，Cockpit 不做 P2P、不签证书、不维护信任环。
+- 网络（修订版 7，2026-12-04 用户决定）：**完全信任个人 Tailnet**。所有设备（主机、手机）都在同一个 Tailscale Tailnet 内；设备身份、加密与 NAT 穿透全部由 Tailscale 提供，Cockpit 不做 P2P、不签证书、不维护信任环。
 
 ## 设计原则（全局门禁）
 
 ### P1 Fail-Fast 零兼容
 - **冻结外层握手帧**（永不随 schema 变化，`contracts/hello.bin` 锁定）：`[magic "CKPT" 4B][schema_hash 32B][ver_len u16 BE][utf8 build_version]`，不带任何证书：对端是谁由 Tailscale 回答（§4）。每条 TCP 连接的双方先交换 Hello；`schema_hash` 不等 → 发冻结帧 `[magic "CKPX"][reason u8 = VersionMismatch][对端可读的 build_version]`（`contracts/reject.bin` 锁定）后关闭，UI 显示“主机 X 运行 vY，请同步升级”。通过后才进入 postcard 会话。代码中**不存在**任何协议版本分支、`V1/V2` 变体或兼容字段。
 - **SCHEMA_HASH 生成**：所有线类型 `#[derive(postcard_schema::Schema)]`，得到 `const SCHEMA: &'static NamedType`；在 `core-schema` 内实现一个流式 const fn SHA-256 状态机（`const fn update(state, bytes) -> state`），遍历 schema 树时边走边 update 规范编码（类型名、字段名、类型标签、顺序），不拼定长缓冲 → `pub const SCHEMA_HASH: [u8; 32]`。遍历带深度计数，编译期断言 `depth <= 32`；递归（自引用）线类型被禁止，出现即编译失败。无 build.rs、无重复定义；`contracts/schema_hash.txt` 黄金测试锁定，任何字段名/类型/顺序变化都会让测试失败并要求显式更新。
-- **三套独立的编译期指纹**，各由 `core-schema` 用同一个 const 遍历派生、各有黄金向量锁定：`SCHEMA_HASH`（主协议）、`WORKER_SCHEMA_HASH`（本机 WorkerIpc）、`PUSH_SCHEMA_HASH`（cockpitd → push-relay，只覆盖 `SealedPush` 与 `PushOutcome`）。改一侧的类型不会打破另两侧的握手。
+- **两套独立的编译期指纹**，由 `core-schema` 用同一个 const 遍历派生、各有黄金向量锁定：`SCHEMA_HASH`（主协议）、`WORKER_SCHEMA_HASH`（本机 WorkerIpc）。改一侧的类型不会打破另一侧的握手。
 - 本地库 `PRAGMA user_version = SCHEMA_DB_VERSION`，不写迁移：
   - 纯派生缓存不匹配即删库重建：手机 `mirror.db` 删库重拉，主机 `index.db` 删库后经 reconcile 重建。
-  - 权威数据不匹配则拒绝启动并提示 `cockpit reset-store`：主机 `sessions/<id>.db` 与 `host_push.db`，手机 `hosts.db`。
-  - `hosts.db` / `push_dedup.db` / `host_push.db` 用各自独立版本号。
+  - 权威数据不匹配则拒绝启动并提示 `cockpit reset-store`：主机 `sessions/<id>.db`，手机 `hosts.db`（应用内“重置并继续”）。
+  - `hosts.db` / `mirror.db` / `index.db` / 会话分库用各自独立版本号。
 - ACP 边界（2026-12-03 用户决定，取代原“只实现 v1”）：外部协议，全部封装在 acp-worker。使用 `agent-client-protocol = "=5.6.1"`（精确锁定，开启 `unstable_protocol_v2`；v2 仍是 Draft，SDK 声明该特性会在 minor 版本中变化，所以只能有意识地手动升级）。连接时经 `Client::protocol_connector()` **优先协商 v2**，对端只支持 v1 时由 SDK 回退到 v1，再由 acp-worker 的 **v1→v2 无损升维适配层**补齐差异。内部模型 `CanonicalEvent` 完全按 v2 思维定义（§6）。这是全系统唯一允许的“版本分支”，且只存在于 acp-worker 的两个适配器里：Cockpit 自己的线协议、存储、归约和 UI 都看不到 ACP 版本。等所有目标 Agent 都支持 v2 之后，直接删除 v1 适配器。
 
 ### 信任边界：Tailnet 与 Agent Harness
@@ -41,7 +41,7 @@
 - 威胁模型：执行安全交由 Agent Harness；网络身份交由 Tailnet。留下的机制各有唯一用途：
   - `setsid` / Windows Job Object（`KILL_ON_JOB_CLOSE`）：仅用于进程树的生命周期清理。
   - `SO_PEERCRED` / SDDL：仅保护本机控制面（WorkerIpc）。
-  - Tailscale `WhoIs` 角色校验与移出即踢线、E2EE 推送：保护 Cockpit 自身的网络控制面与推送链路。
+  - Tailscale `WhoIs` 角色校验与移出即踢线：保护 Cockpit 自身的网络控制面。
   - `SpawnBudget` 与会话配额：仅作防递归死循环的工程保险丝。
   - 工作区模式（Worktree / Snapshot）：多会话并发写的隔离与时间点一致性。
 
@@ -51,10 +51,10 @@
 |---|---|---|---|
 | L0 纯模型 | `core-schema`, `core-reducer` | serde、postcard、postcard-schema、thiserror | tokio、任何 I/O、SQLite、网络、时钟/随机（由调用方传入） |
 | L1 端口 | `core-ports` | L0、futures | 具体实现 |
-| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `push-client`, `push-seal`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
-| L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `push-relay`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
+| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
+| L3 进程 | `acp-worker`, `cockpitd`, `cockpit-cli`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
-- `core-ports` traits：`Transport`（一个对端的连接组：固定的 `Control` / `Live` / `Terminal` / `Bulk` 四条帧流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`、整组关闭）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`PushSink`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
+- `core-ports` traits：`Transport`（一个对端的连接组：固定的 `Control` / `Live` / `Terminal` / `Bulk` 四条帧流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`、`pace(Option<Duration>)` 双方心跳节奏、整组关闭）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
 - 每个 trait 有内存实现（`testkit`，仅 dev-dependency）；`tests/e2e` 用内存 Transport/Store + 假 TerminalRuntime + 假 ACP Agent（v1 与 v2 两种）跑满“手机 ↔ cockpitd ↔ acp-worker”全链路。
 - `xtask check-layers` 读 `cargo metadata`，按上表校验 workspace 依赖边与受限外部 crate 出现位置，并禁止 `iroh*`、`quinn*`、`noq*`、`yamux` 出现在解析出的依赖图中的任何位置（含 dev 依赖），L0 / L1 的源码不得出现 Tailscale 的类型或概念；`cargo deny` 管许可证与重复依赖。
 - Android Gradle 模块：`:ffi`（UniFFI 生成）→ `:core`（StateFlow 包装）→ `:feature-inbox` `:feature-session` `:feature-terminal` `:feature-screen` `:feature-hosts` → `:app`；Moonlight Java/JNI 隔离在 `:moonlight-bridge`（仅 `:feature-screen` 可依赖）。Konsist 断言 `:feature-*` 不 import `android.database.*`、`java.net.*`、`okhttp3.*`、`com.limelight.*`。
@@ -73,12 +73,12 @@
 ```
 crates/
   core-schema/ core-reducer/ core-ports/                                  # L0/L1
-  store-sqlite/ net-tailscale/ term-herdr/ term-vt/ push-client/ push-seal/ screen-sunshine/ ipc-local/ vcs/   # L2
-  acp-worker/ cockpitd/ cockpit-cli/ push-relay/ mobile-ffi/ desktop-tui/  # L3
+  store-sqlite/ net-tailscale/ term-herdr/ term-vt/ screen-sunshine/ ipc-local/ vcs/   # L2
+  acp-worker/ cockpitd/ cockpit-cli/ mobile-ffi/ desktop-tui/  # L3
   testkit/                                                                 # 内存实现 + 假 Agent + e2e
 xtask/          # check-layers, gen-contracts, android-build
 apps/android/
-contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量, 终端快照/diff 向量, 归约快照
+contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff 向量, 归约快照
 ```
 `edition = "2024"`，锁定 `rust-version`，`clippy::pedantic`，`unsafe_code = "deny"`（仅 term-vt、mobile-ffi 渲染与平台 FFI 局部 allow + SAFETY 注释）。
 
@@ -105,16 +105,15 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
     - `SessionRef{host_id: DeviceId, session_id: SessionId}` 是跨主机统一的会话引用。
     - `workspace = {mode: Direct | Worktree | Snapshot, path, base?}`：`Direct` 是用户在现有目录建的会话；`base` 是建工作区时的基准提交，`session_read(diff)` 以它为准。
     - 协作树血缘只存在这里（父会话可在另一台主机上），`index.db` 重建后由 reconcile 恢复。
-  - `index.db` —— 仅 cockpitd 写，**100% 可删库重建的派生缓存**：sessions 元数据与 `parent` 血缘、全局 FTS5（cockpitd 在收到 `TurnEnded` 时从分库读终态文本写入，删旧词条再插入）、blob 索引、`coord_claims(resource PRIMARY KEY, session_id)`（存活 worker 所报持有关系的缓存，见 §6 Coordination）。推送注册**不在这里**。cockpitd 启动或连上存活 worker 时按各分库 `max(updated_seq)` 做 reconcile，漂移即重建该会话条目。
-  - `host_push.db` —— 仅 cockpitd 写，**权威数据，不可重建**，独立 `PRAGMA user_version`：只存各客户端的推送注册 `(device_id, fcm_token, push_key, kid, updated_at)`，`device_id` 为主键。`index.db` 删库重建绝不影响它。
+  - `index.db` —— 仅 cockpitd 写，**100% 可删库重建的派生缓存**：sessions 元数据与 `parent` 血缘、全局 FTS5（cockpitd 在收到 `TurnEnded` 时从分库读终态文本写入，删旧词条再插入）、blob 索引、`coord_claims(resource PRIMARY KEY, session_id)`（存活 worker 所报持有关系的缓存，见 §6 Coordination）。cockpitd 启动或连上存活 worker 时按各分库 `max(updated_seq)` 做 reconcile，漂移即重建该会话条目。
   - 跨进程读：一律 `SQLITE_OPEN_READWRITE` + `PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;`，不使用 `mode=ro`。
   - 防膨胀：`LiveDelta` 只实时转发；worker 按 250 ms / 4 KiB 微批对同一 `id` 执行 `UPDATE … SET body=?, updated_seq=?`（`created_seq` 不动），`TurnEnded` 时最终合并。每消息一行，FTS 不跟随微批写。
   - Blob：>4 KiB 载荷 zstd(3) 写 `blobs/ab/cdef…`（tmp + fsync + rename）。GC 由 cockpitd 两阶段 mark-and-sweep：mark 遍历所有分库引用，sweep 仅删除未被标记且 mtime 超过 15 分钟的文件。拉取端流式解压，限额 = `BlobRef.size`，结束校验 BLAKE3，超限或不符即中止（防解压炸弹）。
-- **Android**（三库互相独立）：`hosts.db`（用户添加的主机地址与从 Ch0 学到的主机清单）、`mirror.db`（`(host_id, session_id)` 分区事件镜像，可随时删库重拉）、`push_dedup.db`（`(host_id, request_id, expires_at)`）。
+- **Android**（两库互相独立）：`hosts.db`（用户添加的主机地址与从 Ch0 学到的主机清单）、`mirror.db`（`(host_id, session_id)` 分区事件镜像，可随时删库重拉）。
 
 ## 4. 网络（net-tailscale）
 - **前提**：全部设备在同一个个人 Tailnet 内。Tailscale 负责设备身份、WireGuard 加密、NAT 穿透与 DERP 中继；net-tailscale 只在其上跑普通 TCP，零 `quinn`、零 `yamux`、零自研 P2P。
-- **端口**：主机固定监听 `COCKPIT_PORT`，push-relay 固定监听 `PUSH_PORT`（常量）。监听**只绑定本机的 Tailscale 地址**（LocalAPI `Status.Self.TailscaleIPs`），绝不绑定 `0.0.0.0` / `::`。Tailscale 未运行时等它进入 `Running` 再绑定。
+- **端口**：主机固定监听 `COCKPIT_PORT`（常量）。监听**只绑定本机的 Tailscale 地址**（LocalAPI `Status.Self.TailscaleIPs`），绝不绑定 `0.0.0.0` / `::`。Tailscale 未运行时等它进入 `Running` 再绑定。
 - **每条 TCP 的握手**：建立后双方交换冻结 Hello（P1），失配回 Reject 后关闭。之后统一为 `[len u32 BE][payload]` 帧，`len ≤ 8 MiB`。
 - **连接组：4 条常驻 TCP + `ConnEpoch` 原子归组**（零按需短连接）。每个已连对端在上层表现为一个逻辑连接组，固定由 4 条独立 TCP 长连接组成：
 
@@ -128,15 +127,15 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
   - 归组：拨号方先连 Ch0，通过 Hello 后发 postcard `ChannelBind::Primary`。接受方经 `WhoIs` 鉴权，分配本机唯一的 `ConnEpoch`，回 `PrimaryReady{conn_epoch}`。拨号方随即打开另外 3 条 TCP，各自通过 Hello 后发 `ChannelBind::Secondary{conn_epoch, channel}`。接受方核对每条都来自同一对端，5 s 内 4 条全部到齐才向上层报告连接，否则全部关闭。
   - 原子销毁：4 条中任一条断开、出错，或 Ch0 心跳超时，立即关闭该 `ConnEpoch` 下的全部 4 条连接，上层只看到一次结束。不会留下僵尸流，也不会在重连时串到别的连接组。
   - 只有拨号方开连接（手机只拨号、不监听）。
-  - 流尾：`finish` = TCP 半关闭（FIN），对端 `recv` 得到 `None`。带原因的关闭：长度字 `0xFFFF_FFFF` 后跟 1 字节 `CloseReason`。长度字 `0xFFFF_FFFE` / `0xFFFF_FFFD` 为心跳 ping / pong。保留字都大于 8 MiB，永远不是合法长度，由传输层吞掉，应用看不到。
-  - Ch0 心跳：空闲时每 15 s 发 ping，5 s 内收不到 pong 即判定半开死连接，以 `Lost` 原子关闭整组。移动网络切换、DERP 切换后留下的死连接由此在 20 s 内发现。最近一次心跳往返就是 `PathInfo.rtt`。
+  - 流尾：`finish` = TCP 半关闭（FIN），对端 `recv` 得到 `None`。带原因的关闭：长度字 `0xFFFF_FFFF` 后跟 1 字节 `CloseReason`。长度字 `0xFFFF_FFFE` / `0xFFFF_FFFD` 为心跳 ping / pong，`0xFFFF_FFFC` 为流尾，`0xFFFF_FFFB` 后跟 u32 BE 毫秒为心跳节奏（0 = 各用自己的）。保留字都大于 8 MiB，永远不是合法长度，由传输层吞掉，应用看不到。
+  - Ch0 心跳：双方各自每 15 s 发 ping，5 s 内收不到 pong 即判定半开死连接，以 `Lost` 原子关闭整组。移动网络切换、DERP 切换后留下的死连接由此在 20 s 内发现。最近一次心跳往返就是 `PathInfo.rtt`。
+  - 心跳节奏（`Transport::pace`）：一侧可要求双方改用更长的间隔，对端随之改用，范围限定在各自的默认间隔与 300 s 之间（只能放慢、不能加快对端）。手机在应用离开前台时把全部连接放慢到 120 s，让射频休眠；回到前台恢复默认。代价是后台时死连接最迟约 125 s 才被发现。
   - 大流量只走 Bulk：连续传输大 Blob 时，Ch0 与 Ch2 的帧延迟不受拖累。
-- **push 链路**：`push-client` ↔ `push-relay` 只需一条带帧 TCP 长连接（Hello 携带 `PUSH_SCHEMA_HASH`，接受方 `WhoIs` 校验），不建连接组。
-- **鉴权（LocalAPI `WhoIs`）**：接受每条 TCP 时，主机与 push-relay 以对端 `ip:port` 调 Tailscale LocalAPI `WhoIs`：
+- **鉴权（LocalAPI `WhoIs`）**：接受每条 TCP 时，主机以对端 `ip:port` 调 Tailscale LocalAPI `WhoIs`：
   - 必须是本 Tailnet 的节点；**外部共享进来的节点（`ShareeNode`）一律拒绝**，密钥已过期的节点同样拒绝。
-  - 角色按 Tailscale 身份判定（配置 `[tailnet]`）：带主机 Tag 的节点为 `Host`，带推送 Tag 的为 `Relay`，不带 Tag 且属于配置的 Tailnet 用户 ID 的节点为 `Client`；其余拒绝（`Unauthorized`）。cockpitd 接受 `Client` 与 `Host`，push-relay 只接受 `Host`。
-  - 主机拨出（Host ↔ Host、主机 → push-relay）时同样对目标地址 `WhoIs`，角色不符即断开。手机拿不到 LocalAPI，只拨号，信任 Tailnet 的路由。
-- **移出即踢线（`WatchIPNBus`）**：主机订阅 LocalAPI 的 IPN 总线，网络图每次变化都重新取 `Status` 与在线对端比对。对端被移出 Tailnet、变成共享节点、Tag 或用户授权失效时，1 s 内以 `Removed` 原子关闭它的全部连接组，并删除它在 `host_push.db` 里的推送注册。
+  - 角色按 Tailscale 身份判定（配置 `[tailnet]`）：带主机 Tag 的节点为 `Host`，不带 Tag 且属于配置的 Tailnet 用户 ID 的节点为 `Client`；其余拒绝（`Unauthorized`）。cockpitd 接受 `Client` 与 `Host`。
+  - 主机拨出（Host ↔ Host）时同样对目标地址 `WhoIs`，角色不符即断开。手机拿不到 LocalAPI，只拨号，信任 Tailnet 的路由。
+- **移出即踢线（`WatchIPNBus`）**：主机订阅 LocalAPI 的 IPN 总线，网络图每次变化都重新取 `Status` 与在线对端比对。对端被移出 Tailnet、变成共享节点、Tag 或用户授权失效时，1 s 内以 `Removed` 原子关闭它的全部连接组。主机清单变化时才向各对端重发 `PeerWelcome`，客户端进出不打扰其他对端。
 - **路径（LocalAPI `Status`）**：对端的 `CurAddr` 非空为 `Direct`，否则为 `Relay(derp_region)`，供 UI 与 Ch3 画质策略使用。
 - **Ch0 首条业务消息 `PeerWelcome`**：Android 拿不到 LocalAPI，所以主机在 Ch0 建立后先发 `PeerWelcome{device_id, hosts}`，告诉对端主机自己的 `DeviceId`，以及经 `Status` 查得的同 Tailnet 内其他 Cockpit 主机（地址 + 标签 + 角色，按主机 Tag 筛选）。Android 把主机清单持久化到 `hosts.db`，冷启动时并行直连全部已知主机，种子主机关机也不会失联。主机清单变化时重发。
 - **LocalAPI 适配**：Linux 经 `/var/run/tailscale/tailscaled.sock`；Windows 经命名管道 `\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled`（以 Identification 级打开，`unsafe` 局限在模块内，模块级 `#![expect(unsafe_code, reason)]`，逐块 `SAFETY` 说明）。请求为 HTTP/1.0。全部调用封装在 net-tailscale 内部的 trait 之后，单测与 e2e 注入内存假实现。
@@ -151,7 +150,7 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 - desktop-tui 进程内也可实例化 term-vt 直连 herdr，从而不依赖 cockpitd。
 - 手机：mobile-ffi 只做光栅化（§9），无 VT 状态机、无 Zig。
 
-## 6. acp-worker、协调与推送
+## 6. acp-worker、协调与审批送达
 - **acp-worker**：独立无头进程（Linux `systemd-run --user --scope` 或 `setsid` 脱离；Windows `DETACHED_PROCESS` + Job Object 绑定 Agent 与 worker 的生命周期、cockpitd 不持有其生命周期，仅用于进程树的生命周期清理，见“安全边界”），不进入任何 PTY，无 OSC。
   - 生命周期、状态、审批、实时流全部经 `WorkerIpc`（postcard 帧，与 Ch1 同构）；`cockpit attach <id>` 订阅同一 IPC 打印纯文本摘要。
   - **存活发现**：worker 启动即打开 `run/workers/<session_id>.lock` 并持有 OS 独占文件锁（Linux `flock(LOCK_EX)` / Windows `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)`），内容 `{endpoint: sock 路径 | pipe 名, pid, started_at}`。cockpitd / desktop-tui 启动时扫描目录：试锁失败 = worker 存活，读 endpoint 直连 IPC；试锁成功 = worker 已死（OS 在进程退出瞬间释放锁），清理残留并把会话标记为可恢复。两平台行为一致，不依赖 PID，也不需要枚举 Named Pipe。
@@ -200,20 +199,15 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
     - cockpitd 启动后等待首次扫描中全部存活 worker 报 `Holding` 的屏障有 **5 s 硬超时**。超时后：断开未响应的 IPC，把该 worker 标为 `Unresponsive`，屏障放行，健康 worker 立即恢复全部无关资源的协调。`Unresponsive` worker 在 `coord_claims` 中的持有**冻结为仍被持有**，绝不静默重复授予；它和它持有的资源出现在 UI / CLI 诊断中，是否结束它由用户手动决定。cockpitd 从不结束 worker（它不持有 worker 的生命周期）。
     - 自愈：对 `Unresponsive` worker 按慢速退避持续探测。锁释放（`Dead`）→ 清理并释放冻结的持有，唤醒等待者；它恢复响应 → 完成 `Holding` 对账，回到健康，turn 不丢。
     - 只有 `index.db` 被外部删空的同时恰有 worker 挂死，它的持有才变成未知：此时视为不持有，并上报诊断告警。
-- **推送**：
-  - 主机 `push-client`（`PushSink`）把 `SealedPush` 经 net-tailscale 交给 **push-relay**（`PUSH_PORT`，Hello 携带 `PUSH_SCHEMA_HASH`）。主机对 push-relay 的地址 `WhoIs`，必须是带推送 Tag 的节点。
-  - `push-relay`：部署在同一 Tailnet 内的一台机器上，**零公网入站监听**（只绑定自己的 Tailscale 地址），唯一持有 FCM 服务账号，完全无状态。每条入站连接经 `WhoIs` 校验调用方是带主机 Tag 的节点，再调用 FCM HTTP v1。APNs / UnifiedPush 作为 relay 内 `PushSink` 的后续实现位，不写空壳。
-  - 载荷：data-only，`data = {kid, ct}`，`ct` 为 HPKE（X25519-HKDF-SHA256 / ChaCha20Poly1305）密文，明文 `{host_id, session_id, request_id, fence_epoch, title, summary, options, expires_at, ttl_secs}`。
-  - 注册：客户端经已鉴权的 Ch0 发 `RegisterPush{fcm_token, push_key, kid}`，主机以该连接的 `DeviceId` 为键写入 `host_push.db`。身份来自 `WhoIs`，不需要另行签名绑定。
-  - **时钟漂移**：`ttl_secs` 是发送时刻的剩余秒数。手机以“收到时刻（单调时钟）+ `ttl_secs`”作为本地截止，不拿自己的墙钟比 `expires_at`（只用于显示），所以轻微跨机时钟漂移不会把合法审批判成过期。权威始终是主机：过期或 fence 不符的决议由 worker 判 `Stale`。
-  - **独立指纹**：`PUSH_SCHEMA_HASH` 只覆盖 `SealedPush` 与 `PushOutcome`。改业务或终端字段不会打破与已部署 push-relay 的握手；推送线类型自身一变照样 Fail-Fast，没有兼容分支。
-  - `PushOutcome` 含 `TokenInvalidated`（FCM HTTP v1 返回 `UNREGISTERED`）。push-relay 原样回传，cockpitd 立即从 `host_push.db` 删除该注册。
-  - 优先级：`ApprovalRequested` → `HIGH`（每次必展示通知），TTL 10 分钟；`Cancel{host_id, request_id}` → **`NORMAL`**，TTL = 审批剩余时间（避免高优无通知消息导致限流）；App 回到前台同步时本地也会撤销过期通知。
-  - 任一设备决议 → worker 发 `ApprovalResolved` → cockpitd 向其余设备发 Cancel。
+- **审批送达**（不经任何第三方推送服务）：
+  - 每个已连客户端在 Ch0 上收到主机的 `Approvals(全部待决)`（连接时，在 `Sessions` 之后），随后是逐条的 `Approval` 与 `Cancel`。客户端在连接断开期间保留该主机的待决审批，重连后的 `Approvals` 整体替换之：断线重连既不丢审批，也不重复提醒。客户端不再跟随某主机时才丢弃它的审批。
+  - 手机保持连接靠 §9 的前台服务；应用不在前台时，经连接到达的审批在本地发通知，决议从通知直接经同一条连接发出。
+  - 权威始终是主机：过期或 fence 不符的决议由 worker 判 `Stale`。
+  - 任一设备决议 → worker 发 `ApprovalResolved` → cockpitd 向其余客户端发 `Cancel`。
 
 ## 7. cockpitd（主机守护）
-- 职责：Hello 与 `WhoIs` 鉴权、移出即踢线、推送注册（`host_push.db`）、Ch0–Ch2 路由、拉起 worker（主机配置 `<root>/cockpit.toml`：`[tailnet]` 的用户 ID 与主机 / 推送 Tag，`[agents.<name>]` 的命令行与可选 `read_only_mode`，`[repos]` 的仓库别名 → 本地路径；严格解析，未知键即报错）、Host ↔ Host 连接与主机清单、发现并重连存活 worker、index.db reconcile、全局 FTS、blob GC、Coordination 仲裁（§6）、终端 VT、推送转发、屏幕生命周期、服务化（systemd user unit / Windows 计划任务）、自更新（GitHub release + SHA256SUMS + Ed25519 签名，移植 `host/src/update.ts`）。
-- **保留功能**：多主机 Inbox、会话新建/导入/删除、对话与审批、steering、并行运行（多 worktree 对比 + 合并/丢弃）、会话 diff 与 worktree 提交/合并、@文件提及与文本/代码/图片查看、附件上传、GPU 终端、远程桌面、主机与连接状态（含 Direct / DERP 路径）、推送状态。
+- 职责：Hello 与 `WhoIs` 鉴权、移出即踢线、Ch0–Ch2 路由、拉起 worker（主机配置 `<root>/cockpit.toml`：`[tailnet]` 的用户 ID 与主机 Tag，`[agents.<name>]` 的命令行与可选 `read_only_mode`，`[repos]` 的仓库别名 → 本地路径；严格解析，未知键即报错）、Host ↔ Host 连接与主机清单、发现并重连存活 worker、index.db reconcile、全局 FTS、blob GC、Coordination 仲裁（§6）、终端 VT、审批扇出、屏幕生命周期、服务化（systemd user unit / Windows 计划任务）、自更新（GitHub release + SHA256SUMS + Ed25519 签名，移植 `host/src/update.ts`）。
+- **保留功能**：多主机 Inbox、会话新建/导入/删除、对话与审批、steering、并行运行（多 worktree 对比 + 合并/丢弃）、会话 diff 与 worktree 提交/合并、@文件提及与文本/代码/图片查看、附件上传、GPU 终端、远程桌面、主机与连接状态（含 Direct / DERP 路径）。
 - **不迁入**：Office→PDF、ADB 桥、音视频/归档/SVG/CSV/Notebook 查看器、剪贴板同步、Web 预览端口代理、额度探测、标题生成、完整 git 页面（branch/stash/log/PR）、分享入口与桌面快捷方式。
 
 ## 8. Ch3 远程桌面（screen-sunshine，`ScreenBackend`）
@@ -226,8 +220,7 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 
 ## 9. mobile-ffi + Android
 - **mobile-ffi**（UniFFI proc-macro，cargo-ndk 构建 arm64-v8a + x86_64）：
-  - `CockpitCore` 进程级单例：tokio runtime、hosts/mirror/dedup 三库、全部主机连接；同步查询 + `CoreListener` callback 推送不可变 ViewModel diff；无 UniFFI async。
-  - `PushCore`：`decrypt_push` → 查/写 `push_dedup.db` 去重（过期即丢）→ 返回载荷；`resolve_approval` 先通过全局 `Weak<CockpitCore>` 复用现有 Ch0，仅当 Core 不存在时开一条一次性连接，发完即关。
+  - `CockpitCore` 进程级单例：tokio runtime、hosts/mirror 两库、全部主机连接；同步查询 + `CoreListener` callback 推送不可变 ViewModel diff；无 UniFFI async。`set_foreground(bool)` 设定全部连接的心跳节奏（§4）。
   - **终端光栅化**（wgpu → SurfaceView `ANativeWindow`）：
     - 字体：`rustybuzz` 整形（组合字符、ZWJ Emoji），`swash` 光栅化；回退链 JetBrains Mono → 随包 Symbols Nerd Font → 系统 CJK（NDK `AFontMatcher` 按 locale 匹配，`AFont_getFontFilePath` + **`AFont_getCollectionIndex` 传给 `swash::FontRef::from_index`**，避免中文落到日文字形）→ Noto Color Emoji（CBDT/COLRv1，独立 RGBA 图集页）。宽度由主机 `Cell.width` 决定，超宽字形缩放居中。
     - 图集：R8 单色 + RGBA 彩色，LRU 换页，仅重绘脏行。
@@ -236,8 +229,8 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
     - 视口：矢量缩放（光标跟随）/ 接管重排（resize → SIGWINCH）/ 独立 shell；粘滞修饰键条输出 CSI u。
     - **IME**：SurfaceView 子类覆写 `onCreateInputConnection`，自定义 `BaseInputConnection`：`setComposingText` 只更新预编辑层（光标处下划线绘制，不发 PTY），`commitText` 才把 UTF-8 发给终端，`deleteSurroundingText` 映射为退格，硬件键与修饰键走 CSI u 通道；预编辑与原始键码完全分离，覆盖 Gboard / 搜狗 / 微信输入法中英混输与联想。
 - **Android**（Kotlin 2.x, Compose, minSdk 33）：单 Activity + Navigation Compose；ViewModel 只把 `CoreListener` 转 `StateFlow`；Material 3 + 自有 tokens（Inter / JetBrains Mono），中英双语。
-  - 锁屏审批：通知 action → `BroadcastReceiver` 立即 enqueue WorkManager Expedited 任务（`OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`）→ Worker 调 `PushCore.resolve_approval` → 成功改通知为“已允许/已拒绝”，失败退避重试直至 `expires_at`。
-  - `FirebaseMessagingService`：解密 → 去重 → 发通知或执行 Cancel。Android 16 Live Update（`ProgressStyle`）显示进行中的 turn。
+  - **常驻连接**：只要添加了主机，前台服务（`specialUse`）就保持进程与全部连接，通知静默显示连接的主机数与进行中的轮次、待决审批；通知上的“断开”放手直到用户回到应用。进程被系统结束时服务以 `START_STICKY` 重启并自行启动 core；重启设备或更新应用后，若上次在保持，则经 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 恢复。
+  - 锁屏审批：应用不在前台时，经连接到达的审批发通知（每个请求一次，到期自动撤下，在任何地方决议或主机说它已不在等待时撤下）。通知 action → `BroadcastReceiver` 立即 enqueue WorkManager Expedited 任务（`OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`）→ Worker 经 core（必要时由它启动）等到该主机的连接后发出决议 → 成功改通知为“已允许/已拒绝”，失败退避重试直至 `expires_at`。Android 16 Live Update（`ProgressStyle`）显示进行中的 turn。
 
 ## 10. desktop-tui（后期，与 cockpitd 平级）
 - 历史：直接以 `query_only` 打开 `index.db` 与 `sessions/<id>.db`；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC；Shell 窗格：进程内 term-vt + term-herdr。不经过 cockpitd，cockpitd 重启零中断。
@@ -253,11 +246,11 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 | P3 | ipc-local + 网络层与 Android 真机 spike（UniFFI callback、切网）。网络层原为 net-iroh，修订版 7 起由 P6 的 net-tailscale 取代 | 本机 IPC 只放行同一 OS 用户；版本失配显示升级提示 |
 | P4 | term-herdr、term-vt | 快照/diff 黄金向量；积压丢帧后画面与权威屏幕逐格一致 |
 | P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、进程脱离、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
-| P6 | **net-tailscale**（冻结 Hello、4 通道 `ConnEpoch` 连接组、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径、`PeerWelcome` 主机清单、Ch0 心跳）+ cockpitd（`host_push.db`、index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ push-client + push-relay（`PUSH_SCHEMA_HASH`、`TokenInvalidated`、`ttl_secs`）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale（本机回环真实 TCP + 假 LocalAPI，另附真实 Windows / Linux LocalAPI 冒烟）：`WhoIs` 拒绝 `ShareeNode` 与未授权用户 / Tag；`VersionMismatch` 返回可读版本；4 通道归组正常，任一子流断开或 Ch0 心跳超时时其余连接被原子关闭；节点移出 1 s 内踢断全部连接并清理推送注册；Bulk 连续传输大 Blob 期间 Ch0 与 Ch2 帧延迟不受拖累。双客户端并发审批仅一生效、另一端收到 NORMAL Cancel；`TokenInvalidated` 清理 `host_push.db`；`index.db` 删库重建后推送注册完好，reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
+| P6 | **net-tailscale**（冻结 Hello、4 通道 `ConnEpoch` 连接组、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径、`PeerWelcome` 主机清单、Ch0 心跳）+ cockpitd（index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale（本机回环真实 TCP + 假 LocalAPI，另附真实 Windows / Linux LocalAPI 冒烟）：`WhoIs` 拒绝 `ShareeNode` 与未授权用户 / Tag；`VersionMismatch` 返回可读版本；4 通道归组正常，任一子流断开或 Ch0 心跳超时时其余连接被原子关闭；节点移出 1 s 内踢断全部连接；Bulk 连续传输大 Blob 期间 Ch0 与 Ch2 帧延迟不受拖累。双客户端并发审批仅一生效、另一端收到 Cancel；`index.db` 删库重建后 reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
 | P8 | Ch3（Sunshine 仅绑定 Tailscale 接口、Ch0 虚拟屏启停与 PIN 配对、DERP 反压底线） | Direct 下 60 fps 无黑屏；DERP 下自动切到无 FEC 低码率预设且文字可读，串流期间 Ch0 审批不受拖累；Ch0 断开后虚拟屏被销毁 |
 | P9 | desktop-tui | cockpitd 重启期间持续刷新 |
-| P10 | 切换：删除旧目录，重写 README/PROTOCOL.md、release workflow（acp-worker/cockpitd/cockpit × Win/Linux、push-relay Linux、签名 APK） | 全新机器从加入 Tailnet 到锁屏审批成功 |
+| P10 | 切换：删除旧目录，重写 README/PROTOCOL.md、release workflow（acp-worker/cockpitd/cockpit × Win/Linux、签名 APK） | 全新机器从加入 Tailnet 到锁屏审批成功 |
 
 ## 关键复用来源（只移植逻辑，不保留代码）
 - `host/src/herdr/core.ts` — hc 帧协议、credit 流控
@@ -272,7 +265,7 @@ contracts/      # hello.bin, reject.bin, 三套 schema 指纹, HPKE 推送向量
 ## 验证（端到端）
 1. `cargo test --workspace`（Linux）+ Windows 侧经 pwsh.exe `cargo test`；`xtask check-layers`；`cargo deny check`。
 2. `tests/e2e`（全内存）：建会话 → 流式输出（含中途 attach 走 LiveSnapshot）→ 审批竞争 → Cancel → 断线增量重连 → 版本失配断开 → 移出 Tailnet 踢线。
-3. `contracts/` 黄金向量：Rust 生成，Kotlin 单测校验 Hello / Reject、HPKE 解密、帧与终端快照解码。
+3. `contracts/` 黄金向量：Rust 生成，Kotlin 单测校验 Hello / Reject、帧与终端快照解码。
 4. 实机（需要用户配合）：WSL Linux + Windows 两台主机 + 一台 Android（同一 Tailnet）：添加主机 → 双主机进 Inbox → 各起 claude/codex 会话 → 锁屏审批 → 其他设备通知被撤销 → 切网后只拉增量 → 终端缩放/接管/中文 IME/Emoji → 远程桌面在 Direct 与 DERP 下各验收一次 → 把一台客户端移出 Tailnet 后立即被踢。
 
 ## 实现记录
@@ -892,3 +885,19 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **手机端对应**：`hosts.db` 版本不符时 core 报 `CoreError::StaleHosts`，应用显示“数据来自另一个版本”页，说明会丢失的（已添加的主机、本机推送密钥）与不受影响的（主机上的会话与终端），用户点“重置并继续”才调用 `reset_hosts` 删除并重启 core。镜像库与推送去重库本就是派生数据，自动重建。
 - **已验证**：真机上打开会话后服务启动，离开应用后通知显示倒计时；强制深度 Doze（`deviceidle force-idle`，模拟拔电）10 分钟，主机未见连接断开，服务仍在前台；“断开”立即停止服务并撤下通知，回到应用后重新启动；植入版本不符的 `hosts.db` 后显示重置页，重置后空白启动（测试前备份、测试后恢复了用户的主机列表）。测试：`HoldTest`、`RootLock` 互斥、`stale_stores` 只读列出与整体删除、`reset-store` 的删除 / 保留工作区 / cockpitd 运行时拒绝 / worker 运行时拒绝、`StaleHosts` 识别与重置。
 - **用户已验证**：未配置 Firebase 的构建，Manual 模式下 claude 写文件的审批在应用退到后台后经连接送达，锁屏弹出带“允许 / 拒绝”的通知。
+
+### 2026-12-05 · 去掉推送链路：常驻连接与心跳节奏
+
+- **用户决定**：不用 Firebase 或任何第三方推送服务。别人下载发布的 APK 不需要自己配置任何推送凭据，代价是手机常驻一个前台服务通知。FCM、push-relay 与整条推送链路删除，正文 §0、§1、§3、§4、§6、§7、§9 与阶段表随之改写；上面各条记录里关于推送的内容保留为历史。
+- **删除**：crate `push-relay`、`push-client`、`push-seal`；`core-schema::push`、`PUSH_SCHEMA_HASH` 与它的契约；`PushSink` 端口；`PeerRole::Relay`、`[tailnet] push_tag`（写了即按未知键报错）、`PUSH_PORT`；Ch0 的 `RegisterPush` 与 `Reply::Registered`；主机的 `host_push.db` 与 `StaleStore`（重置只剩会话分库，`Stale` 直接带 `session`）；手机的推送密钥、`push_dedup.db`、`PushCore`、引擎的 `ask_waiting`（只有推送用它）；Android 的 Firebase 依赖与 `BuildConfig` 字段、`PushService`、主机卡片的推送状态。`deny.toml` 去掉只因 FCM 的 TLS 栈存在的例外（`CDLA-Permissive-2.0`、`getrandom@0.2`、`jni-sys@0.3`），工作区去掉 `chacha20poly1305` 与 `curve25519-dalek`。`HOSTS_DB_VERSION` 升到 2（推送密钥表与主机清单的 `role` 列去掉），旧库走已有的“重置并继续”。
+- **角色**：只剩 `Host` 与 `Client`。带主机 Tag 即为主机，不再有“两个 Tag 都带则无角色”的判定；其他 Tag 仍无角色。
+- **常驻连接**（取代“有事才保持、离开 30 分钟后断开”）：`hold()` 只看有没有主机和用户是否点了“断开”。通知列出主机数，以及进行中的轮次与待决审批（有才显示）；没有倒计时。从最近任务划掉应用不再视同“断开”。
+  - 服务 `START_STICKY`：系统结束进程后重启服务，服务自己 `Cockpit.boot`；`hosts.db` 来自旧版本时只能由应用重置，服务停下且不再恢复。服务一启动就先以“正在连接主机…”进入前台（Android 要求立即给通知；原实现在 hold 已结束时不调用 `startForeground` 就停，存在超时崩溃的风险），core 报告主机清单之后（`HostsState.loaded`）才决定保持或停止。
+  - 重启设备与更新应用：`BootReceiver` 收 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`（Android 允许从这两个广播启动前台服务，`specialUse` 不在 Android 15 的启动限制类型里），按应用私有偏好 `links.kept`（每次决定时写入）恢复，用户“断开”过则不恢复。
+  - 应用显示的会话与终端计数（`Views`）只为旧的保持策略存在，随之删除；`LiveTerminal` 回到单参构造。
+- **锁屏决议**：`DecideWorker` 经 `Cockpit.boot` 取得 core（进程不在时由它启动），至多等 20 s 该主机连上，再经 core 发出决议；等不到即 WorkManager 退避重试，直至过期。
+- **偏差：待决审批随连接整体同步**。正文原先只有逐条的 `Approval` / `Cancel`，客户端连接断开即丢弃该主机的审批、重连后逐条重收。审批只经连接送达以后，这会让断线重连撤下锁屏通知再重新响铃。现在：主机在客户端连接时（`Sessions` 之后）发 `Notice::Approvals(全部待决)`；引擎断线时保留该主机的审批，收到 `Approvals` 时整体替换，只有不再跟随该主机时才丢弃。`LiveApprovals` 每个请求只发一次通知，到期由通知自己撤下，不再需要 `setOnlyAlertOnce`。
+- **偏差：主机清单不变不重发 welcome**。原实现 roster 每变一次就向所有对端重发 `PeerWelcome`，所以一台手机离开时其他手机都会收到一次。改为只在主机清单变化时重发。network e2e 原本断言“其他手机什么都没收到”，但只看推送登记时顺带收集的通知，实际没生效；改成在 300 ms 内读不到任何帧。
+- **心跳节奏**（选定方案时一并说定的“延长后台心跳”）：新保留长度字 `0xFFFF_FFFB` + u32 BE 毫秒（0 = 各用自己的），`Transport::pace(Option<Duration>)`。监督者收到本侧或对端的节奏后改用它，范围夹在本侧默认心跳与 `PACE_MAX`（300 s）之间：对端只能让本侧放慢，不能加快。引擎 `set_away`：应用不在前台时全部连接用 `AWAY_PACE`（120 s），之后新建的连接一建立就用；回到前台恢复默认。Kotlin 侧由 `Presences.visible` 驱动 `CockpitCore.set_foreground`。内存传输记录最近一次节奏供测试断言。
+- **测试**：net-tailscale 新增节奏双向生效、上下限与恢复默认，wire 往返覆盖 pace（含超出 u32 毫秒）；新 testkit 测试 `phone_engine`（脚本化主机）：断线重连期间审批不变、重连后按主机清单替换（把旧逻辑放回时失败）；离开前台时现有与新建连接都被放慢、回来后恢复。删除推送相关测试：store 的推送注册与去重、net 的 relay、e2e `push`，approvals 与 network e2e 去掉推送断言。`HoldTest` 改为两例。
+- **Android lint**：`app_name` 标为不翻译（品牌名），lint 由此无错误；缺应用图标与 `dataExtractionRules` 两条警告照旧。

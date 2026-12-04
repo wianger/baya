@@ -1,6 +1,6 @@
 [package]
 name = "cockpitd"
-description = "Host daemon: Tailnet peers, routing, index, terminals, push, screen."
+description = "Host daemon: Tailnet peers, routing, index, terminals, screen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,6 @@ core-schema = { path = "../core-schema" }
 getrandom = { version = "0.4", features = ["std"] }
 ipc-local = { path = "../ipc-local" }
 net-tailscale = { path = "../net-tailscale" }
-push-client = { path = "../push-client" }
-push-seal = { path = "../push-seal" }
 serde = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
 term-herdr = { path = "../term-herdr" }
