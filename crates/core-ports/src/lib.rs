@@ -429,9 +429,9 @@ pub struct Screen {
     pub port: u16,
 }
 
-/// The host's remote desktop (design §8): a virtual screen, the only one
-/// shown while it is up, served by a streamer the client speaks to
-/// directly. One at a time; calls never overlap.
+/// The host's remote desktop (design §8): a virtual screen beside the
+/// host's own, served by a streamer the client speaks to directly. One at
+/// a time; calls never overlap.
 pub trait ScreenBackend: Send + Sync {
     /// Makes the virtual screen, replacing one that is up.
     fn start(&self, request: ScreenRequest) -> impl Future<Output = PortResult<Screen>> + Send;
@@ -443,9 +443,17 @@ pub trait ScreenBackend: Send + Sync {
         name: &str,
         addrs: &[String],
     ) -> impl Future<Output = PortResult<()>> + Send;
-    /// Takes the virtual screen away, if there is one: the host's own
-    /// screens come back.
+    /// Takes the virtual screen away, if there is one.
     fn stop(&self) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+/// The screen a stream shows, beside the host's own screens, which it
+/// never changes. Calls never overlap.
+pub trait VirtualScreen: Send + Sync {
+    /// Shows it at `request`'s size and rate, or changes it to them.
+    fn show(&self, request: ScreenRequest) -> impl Future<Output = PortResult<()>> + Send;
+    /// Takes it off the desktop, if it is there.
+    fn hide(&self) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 // ---------------------------------------------------------------- worker IPC

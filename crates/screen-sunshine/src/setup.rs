@@ -16,14 +16,57 @@ pub const TAILNET_RANGES: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 /// The web account's name.
 pub const USERNAME: &str = "cockpit";
 
-/// Sunshine's settings Cockpit relies on: its ports, and its web API for
-/// this computer only.
+/// Sunshine's settings Cockpit relies on: its ports, its web API for this
+/// computer only, and the host's display layout left alone (Cockpit puts
+/// the virtual screen beside the host's own; Sunshine must not rearrange
+/// them).
 #[must_use]
 pub fn settings() -> Vec<(&'static str, String)> {
     vec![
         ("port", SUNSHINE_PORT.to_string()),
         ("origin_web_ui_allowed", "pc".to_owned()),
+        ("dd_configuration_option", "disabled".to_owned()),
     ]
+}
+
+/// The setting that has Sunshine capture the display `device_id` alone.
+#[must_use]
+pub fn capturing(device_id: &str) -> (&'static str, String) {
+    ("output_name", device_id.to_owned())
+}
+
+/// Sunshine's log (`config/sunshine.log`), which it starts afresh each
+/// time: the id Sunshine gives the display whose EDID names `manufacturer`,
+/// from the list of displays it writes as it starts.
+#[must_use]
+pub fn display_id(log: &str, manufacturer: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Display {
+        device_id: String,
+        edid: Option<Edid>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Edid {
+        manufacturer_id: String,
+    }
+    let start = log.rfind("Currently available display devices:")?;
+    let rest = &log[start..];
+    let json: String = rest
+        .lines()
+        .skip(1)
+        // Until Sunshine's next log line, `[2026-12-10 02:55:59.797]: …`.
+        .take_while(|line| !(line.starts_with("[2") && line.contains("]: ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str::<Vec<Display>>(&json)
+        .ok()?
+        .into_iter()
+        .find(|d| {
+            d.edid
+                .as_ref()
+                .is_some_and(|e| e.manufacturer_id == manufacturer)
+        })
+        .map(|d| d.device_id)
 }
 
 /// `conf` (Sunshine's `key = value` lines) with `settings` in force: an
@@ -102,7 +145,66 @@ pub async fn ready(files: &Files, port: u16, wait: Duration) -> PortResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Account, configured, settings};
+    use super::{Account, capturing, configured, display_id, settings};
+
+    const LOG: &str = r#"[2026-12-10 02:55:51.569]: Info: config: 'port' = 27340
+[2026-12-10 02:55:59.557]: Info: Currently available display devices:
+[
+  {
+    "device_id": "{167bd290-cc76-5bfa-a15a-fc816e56a034}",
+    "display_name": "\\\\.\\DISPLAY1",
+    "edid": {
+      "manufacturer_id": "BOE",
+      "product_code": "0B7D",
+      "serial_number": 0
+    },
+    "friendly_name": "",
+    "info": null
+  },
+  {
+    "device_id": "{00000000-1111-2222-3333-444444444444}",
+    "display_name": "",
+    "edid": {
+      "manufacturer_id": "MTT",
+      "product_code": "1337",
+      "serial_number": 0
+    },
+    "friendly_name": "VDD by MTT",
+    "info": null
+  }
+]
+[2026-12-10 02:55:59.797]: Info: nvprefs: No need to modify application profile settings
+"#;
+
+    #[test]
+    fn the_virtual_displays_id_comes_from_sunshines_list() {
+        assert_eq!(
+            display_id(LOG, "MTT").as_deref(),
+            Some("{00000000-1111-2222-3333-444444444444}")
+        );
+        assert_eq!(
+            display_id(LOG, "BOE").as_deref(),
+            Some("{167bd290-cc76-5bfa-a15a-fc816e56a034}")
+        );
+        assert_eq!(display_id(LOG, "XYZ"), None);
+        // Not written yet, or cut off mid-list.
+        assert_eq!(
+            display_id("[2026-12-10 02:55:51.569]: Info: starting\n", "MTT"),
+            None
+        );
+        assert_eq!(display_id(&LOG[..LOG.find("MTT").unwrap()], "MTT"), None);
+    }
+
+    #[test]
+    fn capturing_a_display_is_one_more_setting() {
+        let mut all = settings();
+        all.push(capturing("{x}"));
+        let out = configured("output_name = \\\\.\\DISPLAY1\n", &all);
+        assert_eq!(
+            out,
+            "output_name = {x}\nport = 27340\norigin_web_ui_allowed = pc\ndd_configuration_option = disabled\n"
+        );
+    }
 
     #[test]
     fn settings_replace_in_place_and_keep_the_rest() {
@@ -110,7 +212,7 @@ mod tests {
         let out = configured(conf, &settings());
         assert_eq!(
             out,
-            "# mine\nsunshine_name = Desk\nport = 27340\nencoder = quicksync\norigin_web_ui_allowed = pc\n"
+            "# mine\nsunshine_name = Desk\nport = 27340\nencoder = quicksync\norigin_web_ui_allowed = pc\ndd_configuration_option = disabled\n"
         );
         // Again: nothing more changes.
         assert_eq!(configured(&out, &settings()), out);
@@ -120,7 +222,7 @@ mod tests {
     fn an_empty_configuration_gets_the_settings() {
         assert_eq!(
             configured("", &settings()),
-            "port = 27340\norigin_web_ui_allowed = pc\n"
+            "port = 27340\norigin_web_ui_allowed = pc\ndd_configuration_option = disabled\n"
         );
     }
 

@@ -4,9 +4,9 @@
 //!   over the Tailnet. Cockpit only drives its web API on this computer,
 //!   over TLS pinned to Sunshine's own certificate.
 //! - The virtual screen (a [`VirtualScreen`], on Windows the Virtual
-//!   Display Driver) is made at the phone's size and refresh rate when a
-//!   stream is wanted, as the only screen shown, and taken away after:
-//!   the host's own screens come back.
+//!   Display Driver) is shown beside the host's own screens at the phone's
+//!   size and refresh rate when a stream is wanted, and taken off the
+//!   desktop after. Sunshine captures it alone (`output_name`).
 //! - `cockpit screen setup`, run once as administrator, moves Sunshine to
 //!   [`SUNSHINE_PORT`], sets its web account and leaves the account and
 //!   Sunshine's certificate in the host's data directory
@@ -19,7 +19,7 @@ pub mod setup;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenRequest};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenRequest, VirtualScreen};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
@@ -119,15 +119,6 @@ fn not_set_up(e: &std::io::Error) -> PortError {
     } else {
         PortError::Io(e.to_string())
     }
-}
-
-/// The screen a stream shows: made on demand, the only one shown while it
-/// is up.
-pub trait VirtualScreen: Send + Sync {
-    /// Makes it at `request`'s size and rate, or remakes it.
-    fn show(&self, request: ScreenRequest) -> impl Future<Output = PortResult<()>> + Send;
-    /// Takes it away, if it is there.
-    fn hide(&self) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 /// Sunshine at `port`, showing `screen`.

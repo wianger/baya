@@ -22,7 +22,7 @@ postcard-schema = { version = "0.2.6", features = ["derive", "alloc"] }
 proptest = "1.12"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.11"
 similar = "2.7"
 tempfile = "3.27"

@@ -17,7 +17,9 @@ ipc-local = { path = "../ipc-local" }
 store-sqlite = { path = "../store-sqlite" }
 
 [target.'cfg(windows)'.dependencies]
+core-ports = { path = "../core-ports" }
 screen-sunshine = { path = "../screen-sunshine" }
+screen-vdd = { path = "../screen-vdd" }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]

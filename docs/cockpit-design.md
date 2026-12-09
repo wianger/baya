@@ -65,7 +65,7 @@
 |---|---|---|
 | `agent-client-protocol` v5.x / v2 优先 | crate 最新 5.6.1（2026-11-25），含 `v1`/`v2` 两套 API 与 `protocol_connector` 自动回退；v2 在 `unstable_protocol_v2` 后；现有适配器多数只说 v1 | 精确锁定 5.6.1，优先 v2，v1 经升维适配层（§6） |
 | Android 上的 Tailscale | 官方 App 承载 VPN；其他 App 只能经 VPN 接口发普通 TCP，拿不到 LocalAPI | 手机只拨号、不监听；身份由主机侧 `WhoIs` 判定；主机清单与路径状态由主机经 Ch0 下发 |
-| Apollo 虚拟屏 | 仅 Windows、维护缓慢；Linux 无等价物 | Windows Apollo（无则 Sunshine 物理屏）；Linux Sunshine，仅在 wlroots/KWin headless output 可用时建虚拟屏 |
+| Apollo 虚拟屏 | 仅 Windows、维护缓慢；Linux 无等价物 | Windows：Sunshine + Virtual Display Driver 的虚拟显示器，放在主机屏幕旁边；Linux 主机（无桌面）不提供远程桌面（见实现记录 P8） |
 | 手机端 libghostty-vt | 与主机脏行 diff 冲突（见 §5） | VT 只在主机，手机纯光栅化，去掉 Android Zig 交叉编译 |
 
 ## 目标 Monorepo 布局
@@ -211,8 +211,10 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 - **不迁入**：Office→PDF、ADB 桥、音视频/归档/SVG/CSV/Notebook 查看器、剪贴板同步、Web 预览端口代理、额度探测、标题生成、完整 git 页面（branch/stash/log/PR）、分享入口与桌面快捷方式。
 
 ## 8. Ch3 远程桌面（screen-sunshine，`ScreenBackend`）
-- 数据面完全交给 Tailscale：Sunshine / Apollo **只绑定主机的 Tailscale 接口**（或只允许本机 Tailnet 访问），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Cockpit 不转发、不解析任何串流字节。
-- 控制走 Ch0：`ScreenStart{w,h,fps}` → Apollo/Sunshine REST 建虚拟屏，并完成一次性 PIN 配对（移植 `host/src/screen/sunshine.ts`）；`ScreenStop` 或 Ch0 断开即销毁虚拟屏。
+- 仅 Windows 主机：Sunshine 串流 + Virtual Display Driver（VDD）的一块虚拟显示器（`screen-sunshine` + `screen-vdd`，cockpitd 装配）；Linux 主机对屏幕请求回 `Refused`。
+- 数据面完全交给 Tailscale：Sunshine **只放行 Tailnet 地址**（防火墙规则限定 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Cockpit 不转发、不解析任何串流字节。
+- 控制走 Ch0：`ScreenStart{w,h,fps}` → 虚拟显示器以手机的尺寸与刷新率**放在主机自己的屏幕旁边**（主机的屏幕从不改动、始终亮着），Sunshine 只采集它（`output_name`）；`ScreenPair{pin}` 经 Sunshine 本机 Web API 完成一次性 PIN 配对；`ScreenStop` 或 Ch0 断开即把虚拟显示器移出桌面。
+- `cockpit screen setup`（管理员运行一次）准备 Sunshine：端口、Web 账户、只采集虚拟显示器、不改显示布局、防火墙只放行 Tailnet。
 - **DERP 反压底线**：
   - `Direct`（直连 UDP）：全画质，零干预。
   - 主机经 LocalAPI 发现对端走 DERP 时（该对端的全部 WireGuard 流量共用一条到 DERP 的 TCP），自动向 Apollo/Sunshine 下发无 FEC（`fec_percentage = 0`）+ 低帧率低码率、文字清晰的预设。
@@ -926,3 +928,21 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **`cockpit screen setup --root <dir>`**（Windows，管理员运行一次，重装 Sunshine 后再运行）：先写 `sunshine.conf`（`port`、`origin_web_ui_allowed = pc`；只替换这两个键、其余原样保留，无权限时在动任何东西之前失败）→ 停服务 → `sunshine --creds` 设一个随机密码的 `cockpit` 账户 → 把账户（Unix 下 0600）与 Sunshine 的公钥证书放进 `<root>/screen/` → 把 Sunshine 的两条防火墙规则收窄到 Tailnet（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）→ 启服务并等它以该账户应答（它会先花几分钟试编码器）。cockpitd 从不创建或改动 Sunshine 的账户与配置；没有 setup 留下的文件时，屏幕请求以“run `cockpit screen setup`”被拒。
 - **测试**：e2e `screen`（真 cockpitd + 假后端）：一台持有、另一台被拒且停不掉、断线撤屏后另一台可用、重建、PIN 格式、未配对失败、无后端的主机拒绝；删掉断线撤屏的那行时失败。`screen-sunshine` 对真 TLS 上的假 Sunshine：钉死证书（换证书即拒、不发任何请求）、401 / 307 提示 setup、未 setup 不尝试、按地址选中配对且请求体正确、等不到与被拒绝。另有 HTTP 解析（长度、分块、读到关闭、各种损坏）与配置改写（就地替换、幂等、保留注释）的单元测试。
 - **待做**：VDD 的 Windows 实现（等驱动装好后在真机上确认管道与显示拓扑的行为）、cockpitd 在 Windows 上装配后端、手机端 Moonlight 核心与界面、DERP 下的画质预设。
+
+### 2026-12-10 · P8 第二步：虚拟显示器放在主机屏幕旁边（screen-vdd）、setup 让 Sunshine 只采集它
+
+- **事故与教训**：第一版设想“虚拟屏成为唯一显示器”。在用户的笔记本（Intel UHD 驱动 2560x1440@240 内屏，RTX 4060 混合）上试 `SetDisplayConfig(SDC_TOPOLOGY_EXTERNAL)` 切到只有虚拟屏后，切回内屏的各种方式（`TOPOLOGY_INTERNAL`/`EXTEND`/`CLONE`/数据库当前）都返回 31，内屏黑屏；之后重启 Intel 适配器又使其停在 Code 43、内屏落到 Microsoft Basic Display（64 Hz），最终靠 Win+Ctrl+Shift+B 与重启恢复。
+- **用户决定：串流时主机屏幕保持点亮**，虚拟显示器放在旁边（扩展），手机只看到虚拟显示器；需要远程操作的窗口由用户移到虚拟屏上。正文 §8 随之改写。
+- **VDD 的实测行为**（驱动 26.12.3，24.12.24 同样）：
+  - 管道命令 `SETDISPLAYCOUNT` / `RELOAD_DRIVER` 的“重载”方式是让 UMDF 宿主进程崩溃重启（系统日志 10111）；短时间内约 6 次后 Windows 禁用设备（10112）。故**不能每次会话增删显示器**：虚拟显示器常驻连接，平时不在桌面上。
+  - 驱动只在启动时读 `C:\VirtualDisplayDriver\vdd_settings.xml` 的模式表（每个 `<resolution>` × 自身与全局刷新率）。手机尺寸不在表中时，cockpitd 在原文件上**只插入**这一项（注释与其余设置原样）并重载一次（崩溃一次，约 4 s 恢复）；之后同尺寸不再重载。
+  - 重载后虚拟显示器的 GDI 名会变（DISPLAY9 → DISPLAY10 → DISPLAY11），每次按显示器设备路径中的硬件 ID `MTT1337` 重新找。
+- **`screen-vdd`（L2）**：
+  - 上桌：`QueryDisplayConfig(QDC_ALL_PATHS)`，现有活动路径**原样**传回，再加一条虚拟显示器的路径（空闲源、模式索引置无效），先 `SDC_VALIDATE` 通过才 `SDC_APPLY | SDC_SAVE_TO_DATABASE`。`ChangeDisplaySettingsEx` 不能让此显示器上桌（返回 -1）。
+  - 尺寸、刷新率与下桌：只对虚拟显示器自己的 GDI 设备调用 `ChangeDisplaySettingsEx`。
+  - 每次改动前后比较主机自己的屏幕（适配器、目标、分辨率、位置、刷新率）；任何不同即把虚拟显示器撤下并报错。不触碰任何其他显示器、不重启任何适配器。
+  - `VirtualScreen` 端口移入 `core-ports`，`screen-sunshine` 与 `screen-vdd` 互不依赖，由 cockpitd（Windows）装配。
+- **Sunshine 只采集虚拟显示器**：Sunshine 以稳定的 `device_id`（由 EDID 与设备实例 ID 生成）识别显示器，不随 GDI 名变化。没有列出显示器的 API，但 Sunshine 启动约 10 s 内把显示器列表写入日志。`cockpit screen setup` 因此：虚拟显示器上桌 → 启动 Sunshine、从日志读出 EDID 厂商为 `MTT` 的那一项 → 停 Sunshine、写 `output_name = {id}` → 虚拟显示器下桌（无论成败）。另写 `dd_configuration_option = disabled`，Sunshine 自己不改显示布局。不自行复算 Sunshine 的 id 算法，以免与其内部实现耦合。
+- **真机验证**（用户笔记本，每一步后核对内屏仍为 2560x1440@240、缩放不变）：`screen-vdd` 的忽略测试（`cargo test -p screen-vdd -- --ignored`）在 1920x1080@60、2424x1080@60、新尺寸 2400x1080@120（触发一次重载）间切换后下桌，内屏全程不变；`cockpit screen setup` 全程通过，Sunshine 以 `output_name` 启动，在虚拟显示器不在桌面时仍找到 QSV 的 H.264/HEVC 编码器，约 30 s 就绪。
+- **依赖**：`serde_json` 升到 1.0.157（RUSTSEC-2026-0649），`serde` 1.0.229 被撤回，锁到 1.0.230。
+- **待做**：手机端 Moonlight 核心与界面；串流时 Sunshine 确实只采集虚拟显示器的端到端确认；DERP 下的画质预设。

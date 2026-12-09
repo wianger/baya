@@ -6,7 +6,8 @@
 //! `unresponsive <session> <resources held, comma-separated>`,
 //! `warning <text>`, and `online <addresses, space-separated>` once it is
 //! on the Tailnet. The first start waits for tailscaled, which names the
-//! host; later ones start at once and join the Tailnet beside.
+//! host; later ones start at once and join the Tailnet beside. On Windows
+//! it also serves the remote desktop, once `cockpit screen setup` has run.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -45,6 +46,25 @@ fn line(report: Report) -> String {
             text
         }
     }
+}
+
+/// The remote desktop: Sunshine and the Virtual Display Driver, on Windows
+/// alone; elsewhere a client asking for it is told so.
+#[cfg(windows)]
+fn with_remote_desktop(daemon: daemon::Daemon<LocalIpc>) -> daemon::Daemon<LocalIpc> {
+    let files = screen_sunshine::Files::new(daemon.root());
+    daemon.with_screen(cockpitd::screen::Screens::spawn(
+        screen_sunshine::SunshineScreen::new(
+            files,
+            screen_sunshine::SUNSHINE_PORT,
+            screen_vdd::Vdd::new(),
+        ),
+    ))
+}
+
+#[cfg(not(windows))]
+const fn with_remote_desktop(daemon: daemon::Daemon<LocalIpc>) -> daemon::Daemon<LocalIpc> {
+    daemon
 }
 
 fn main() -> ExitCode {
@@ -98,6 +118,7 @@ fn main() -> ExitCode {
             Ok(daemon) => daemon,
             Err(e) => return fail(&e),
         };
+        let daemon = with_remote_desktop(daemon);
         let mut stdout = std::io::stdout();
         let host_line = format!("host {host}");
         let runtime = term_herdr::HerdrRuntime::new(term_herdr::HcCommand {

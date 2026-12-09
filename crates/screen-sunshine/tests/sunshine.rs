@@ -5,10 +5,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_ports::{PortError, ScreenBackend as _, ScreenRequest};
+use core_ports::{PortError, ScreenBackend as _, ScreenRequest, VirtualScreen};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use screen_sunshine::{Account, Files, SunshineScreen, VirtualScreen};
+use screen_sunshine::{Account, Files, SunshineScreen};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const CERT: &[u8] = include_bytes!("fixtures/test-cert.pem");

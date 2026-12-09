@@ -22,6 +22,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sy
 toml = { workspace = true }
 vcs = { path = "../vcs" }
 
+[target.'cfg(windows)'.dependencies]
+screen-sunshine = { path = "../screen-sunshine" }
+screen-vdd = { path = "../screen-vdd" }
+
 [dev-dependencies]
 testkit = { path = "../testkit" }
 tempfile = { workspace = true }
