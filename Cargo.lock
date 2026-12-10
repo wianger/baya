@@ -1295,6 +1295,7 @@ dependencies = [
  "rustix",
  "tempfile",
  "testkit",
+ "thiserror",
  "tokio",
  "windows-sys 0.61.2",
 ]

@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 pub mod presence;
 #[cfg(unix)]
 mod unix;
+pub mod worker;
 #[cfg(unix)]
 use unix as platform;
 #[cfg(windows)]
