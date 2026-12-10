@@ -102,11 +102,16 @@ fn honest(version: &'static str) -> impl Fn(&str) -> String {
     move |program| format!("{program} {version}\n")
 }
 
+/// A program's file name on this platform.
+fn exe(program: &str) -> String {
+    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// A directory holding the 0.1.0 programs.
 fn installed() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for program in PROGRAMS {
-        std::fs::write(dir.path().join(program), format!("{program} 0.1.0\n")).unwrap();
+        std::fs::write(dir.path().join(exe(program)), format!("{program} 0.1.0\n")).unwrap();
     }
     dir
 }
@@ -141,9 +146,9 @@ fn a_signed_release_replaces_every_program_and_restarts_cockpitd() {
     );
     let now = files(dir.path());
     for program in PROGRAMS {
-        assert_eq!(now[program], format!("{program} 0.2.0\n"));
+        assert_eq!(now[&exe(program)], format!("{program} 0.2.0\n"));
         assert_eq!(
-            now[&format!("{program}.0.1.0.old")],
+            now[&format!("{}.0.1.0.old", exe(program))],
             format!("{program} 0.1.0\n")
         );
     }
@@ -161,7 +166,7 @@ fn a_signed_release_replaces_every_program_and_restarts_cockpitd() {
     update::update(&fake, dir.path(), Version(0, 2, 0), PLATFORM, &signer.key()).unwrap();
     let now = files(dir.path());
     assert_eq!(now.len(), 8, "{now:?}");
-    assert!(now.contains_key("cockpitd.0.2.0.old"));
+    assert!(now.contains_key(&format!("{}.0.2.0.old", exe("cockpitd"))));
 }
 
 #[test]
@@ -257,7 +262,7 @@ fn a_cockpitd_that_does_not_start_puts_the_old_programs_back() {
     assert!(error.contains("the old programs are back"), "{error}");
     let now = files(dir.path());
     for program in PROGRAMS {
-        assert_eq!(now[program], format!("{program} 0.1.0\n"));
+        assert_eq!(now[&exe(program)], format!("{program} 0.1.0\n"));
     }
     assert_eq!(now.len(), 4, "{now:?}");
 }
@@ -315,7 +320,7 @@ fn a_directory_with_cockpit_alone_gets_every_program() {
     );
     let now = files(dir.path());
     for program in PROGRAMS {
-        assert_eq!(now[program], format!("{program} 0.1.0\n"));
+        assert_eq!(now[&exe(program)], format!("{program} 0.1.0\n"));
     }
     // Complete now: the same release again changes nothing.
     assert_eq!(

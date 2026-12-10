@@ -1,121 +1,135 @@
 # Development
 
-Baya has two parts:
+Cockpit is one Rust workspace (`crates/`, `xtask/`) and one Android Gradle
+build (`apps/android/`), which reaches the Rust core through UniFFI. The
+design, and a record of each phase, is
+[cockpit-design.md](cockpit-design.md). The wire is in
+[PROTOCOL.md](../PROTOCOL.md).
 
-- `host/`: the `baya` command and resident host (TypeScript, Node.js 24.7+, Node.js 26+ for `build:binary`, pnpm 11 — 24.0–24.6 lack ML-KEM and cannot complete the phone handshake);
-- `app/`: the Android app (Flutter).
+## Layout
 
-`PROTOCOL.md` describes how they talk.
+The crates are in layers, and `cargo xtask check-layers` enforces them in CI:
 
-## Host
+| layer | crates | may use |
+|---|---|---|
+| L0 model | `core-schema`, `core-reducer` | serde, postcard; no I/O, clock or randomness |
+| L1 ports | `core-ports` | L0; the traits every adapter implements |
+| L2 adapters | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `screen-vdd`, `ipc-local`, `vcs` | L0, L1, their own libraries; not each other |
+| L3 programs | `cockpitd`, `acp-worker`, `cockpit-cli`, `desktop-tui`, `mobile-ffi` | L0–L2; not each other |
+
+The layer rules also pin some libraries to one crate each:
+
+- `agent-client-protocol` is used only in `acp-worker`;
+- `libghostty-vt` only in `term-vt`, built from `vendor/libghostty-vt-sys`
+  with Zig.
+
+`testkit` holds the in-memory implementations of the ports, a fake agent
+(ACP v1 and v2) and the end-to-end tests. It is a dev-dependency only.
+
+On Android, the module graph is checked when Gradle configures:
+
+- `:ffi` (the generated bindings) → `:core` → `:feature-*` → `:app`, with
+  `:ui` for every feature;
+- Moonlight's core sits in `:moonlight-bridge`, which only `:feature-screen`
+  may use.
+
+## Tools
+
+- **Rust**: the toolchain in `rust-toolchain.toml`, which rustup installs by
+  itself.
+- **Zig**: the version in `.zig-version`, on `PATH`, for libghostty-vt. On
+  Windows, build with the MSVC of Visual Studio 2022 (14.4x). Newer MSVC
+  STLs reject the Clang that this Zig bundles.
+- **For the tests**:
+  - [herdr-core](https://github.com/herdrdev/herdr-core)'s `hc`, given as
+    `COCKPIT_HC`;
+  - [jj](https://github.com/jj-vcs/jj) on `PATH`.
+
+  CI pins both versions and their SHA-256 (`.github/workflows/ci.yml`).
+- **A Vulkan device** for `term-render`'s GPU test. On a headless Linux
+  machine, Mesa's lavapipe (`mesa-vulkan-drivers`) is enough. With
+  `COCKPIT_REQUIRE_GPU=1`, as in CI, the test fails if there is no device
+  instead of skipping.
+- **For Android**:
+  - JDK 17;
+  - the Android SDK with the NDK in `.ndk-version`, CMake 4.1.2 and
+    platform `android-37.2`;
+  - `cargo-ndk`;
+  - the Rust targets `aarch64-linux-android` and `x86_64-linux-android`.
+
+## Rust
 
 ```sh
-cd host
-pnpm install --ignore-scripts
-pnpm dev -- status     # runs src/cli.ts directly
-pnpm lint              # Biome (pnpm format fixes)
-pnpm typecheck         # src and tests
-pnpm test              # Vitest
-pnpm build             # dist/, for running from source
-pnpm build:binary      # the single-file executable, build/bin/baya-<platform>-<arch>
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo xtask e2e            # real cockpitd, workers and agents, killed and restarted
+cargo xtask check-layers
+cargo deny --locked check  # licences, advisories, duplicate versions
 ```
 
-The pnpm setup skips install scripts; the prebuilt keyring and esbuild
-packages do not need them.
+`cargo xtask e2e` builds the programs, then runs the ignored tests that start
+them as real processes. Name tests to run only those
+(`cargo xtask e2e sessions approvals`).
 
-## App
+`cargo xtask e2e --agent` runs one session against a real agent:
 
-```powershell
-cd app
-flutter pub get
-flutter gen-l10n
-flutter analyze
-flutter test
+```sh
+COCKPIT_AGENT="claude-agent-acp" cargo xtask e2e --agent
 ```
 
-`flutter test` includes an accessibility check of the main screens (48 × 48
-touch areas, labels, WCAG AA contrast) in both themes. On a device or
-emulator:
+- `COCKPIT_AGENT_MODE`: the mode in which the agent asks before acting, if
+  it is not `default`.
+- `COCKPIT_AGENT_ASKS=no`: for an agent that never asks.
 
-```powershell
-flutter test integration_test
+### Wire changes
+
+Changing any wire type changes `SCHEMA_HASH`, and the `contracts` tests fail.
+Regenerate the golden vectors with `cargo xtask gen-contracts` and commit
+them with the change (`contracts/README.md`).
+
+### Running a host from source
+
+```sh
+cargo build -p cockpitd -p acp-worker -p cockpit-cli -p desktop-tui
+target/debug/cockpitd --root /tmp/cockpit-dev
 ```
 
-runs the real app; CI does this on an Android emulator for every push to
-`main`.
+cockpitd finds `acp-worker` beside itself. A data directory without
+`[tailnet]` in its `cockpit.toml` gives a host that runs sessions locally but
+stays off the network. `cockpit-desktop --root /tmp/cockpit-dev` shows them.
 
-Strings live in `lib/l10n/app_en.arb` and `app_zh.arb`. The brand artwork
-(launcher icons, the in-app mark, the banner) is generated by
-`python branding/generate.py`; see `branding/README.md`.
+## Android
 
-### Screenshots for review
+The Rust library and its Kotlin bindings are generated first. Gradle never
+runs cargo:
 
-```powershell
-.\scripts\preview-app-windows.ps1 -Theme dark   # or light
+```sh
+cargo xtask android-build             # debug; --release for a release library
+cd apps/android
+./gradlew assembleDebug ktlintCheck test
 ```
 
-renders the design gallery and a sample chat to
-`%USERPROFILE%\Downloads\Baya-UI-Preview`.
+A release build needs the release key, which it reads from the environment:
 
-### Release build
+- `COCKPIT_KEYSTORE`, the `.jks` file;
+- `COCKPIT_KEYSTORE_PASSWORD`;
+- `COCKPIT_KEY_ALIAS`;
+- `COCKPIT_KEY_PASSWORD`.
 
-Release builds are signed with the release key, which lives outside the
-checkout under `%LOCALAPPDATA%\RemotePiMobileBuild\signing` and is referenced
-by `app/android/key.properties`. Its certificate:
+Without them `assembleRelease` fails rather than produce an APK signed with
+something else. The release key's certificate:
 
 ```text
 SHA-256 bdaba7b38a226cf6bcf2673d24a8f56453ffdce66f3b3402e48e0bca7b884eaa
 ```
 
-```powershell
-$env:HTTPS_PROXY = 'http://127.0.0.1:7897'   # when the network needs it
-.\scripts\build-app-windows.ps1
-```
+The APK's version is the workspace's: `versionName` is `version` in
+`Cargo.toml`, and `versionCode` is `x·1000000 + y·1000 + z`.
 
-builds the ARM64 release APK to `%USERPROFILE%\Downloads\Baya-Android.apk`
-from a snapshot of the source and verifies its signature. Without the key,
-build with `flutter build apk --debug`.
+Moonlight's C core lives in `apps/android/moonlight-bridge/src/main/cpp`,
+copied from upstream file for file (`moonlight-common-c/UPSTREAM.md`).
+TF-PSA-Crypto and Opus are built from source tarballs, which CMake
+downloads and checks against their SHA-256.
 
-Check an APK:
-
-```powershell
-$tools = 'C:\Scoop\persist\android-clt\build-tools\36.0.0'
-& "$tools\aapt2.exe" dump badging "$env:USERPROFILE\Downloads\Baya-Android.apk"
-& "$tools\apksigner.bat" verify --print-certs "$env:USERPROFILE\Downloads\Baya-Android.apk"
-```
-
-Releasing is described in [releasing.md](releasing.md).
-
-### Syncing embedded Moonlight with upstream
-
-The embedded Moonlight streaming core (`app/android/app/src/main/java/com/limelight`
-and `app/android/app/src/main/jni/moonlight-core`) tracks upstream
-`moonlight-stream/moonlight-android` and `moonlight-stream/moonlight-common-c`
-with only a 1-line `R` import patch and two small Baya stubs. Sync to a newer
-upstream release or commit with:
-
-```sh
-./scripts/sync-moonlight.sh
-# Or override specific refs:
-MOONLIGHT_ANDROID_REF=<tag-or-sha> MOONLIGHT_COMMON_C_REF=<sha> ./scripts/sync-moonlight.sh
-```
-
-The pinned upstream commits are recorded in
-`app/android/app/src/main/jni/moonlight-core/UPSTREAM.json`.
-
-### Native Moonlight static libraries (GPL-3.0 Corresponding Source)
-
-The `arm64-v8a` static libraries (`libcrypto.a` from OpenSSL 4.0.2 and
-`libopus.a` from Opus 1.5.2) are kept out of git. During Android builds,
-Gradle's `ensureMoonlightDeps` task automatically downloads and SHA-256
-verifies them from the pinned GitHub Release built by
-`.github/workflows/moonlight-deps.yml`.
-
-To rebuild them locally from official upstream source tarballs (Android NDK r27+):
-
-```sh
-ANDROID_NDK_HOME=/path/to/android-ndk ./scripts/build-moonlight-deps.sh
-```
-
-Then pass `BAYA_MOONLIGHT_LOCAL_DEPS=1` when building with Gradle to keep your
-locally compiled archives.
+The app's own icon is `ic_cockpit` in `:core`.

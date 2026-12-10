@@ -1049,3 +1049,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **APK 签名**：发布构建从环境变量 `COCKPIT_KEYSTORE…` 取发布钥匙（workflow 由仓库密钥写出、用后删除）；没有钥匙时发布构建失败，不产出未签名或调试签名的 APK。workflow 核对证书 SHA-256 为旧应用的同一把（`bdaba7b3…`），同一把钥匙只为延续发布者身份；包名已改为 `dev.wianger.cockpit`，它与旧应用是两个应用，旧应用需手动卸载。R8 不开（UniFFI 经 JNA 反射调用）。
 - **新主机的安装**：`cockpit update` 在安装目录缺任何一个程序时不看版本，补齐全部四个；新主机只需下载 `cockpit` 运行 `cockpit update`，再 `cockpit service install --root <dir>`。
 - CI：Windows runner 不再带 `unzip`，hc 与 jj 的 zip 改用 7-Zip 解压。
+
+### 2026-12-10 · P10 第三步：删除旧代码、重写文档
+
+- **删除**：`host/`、`app/`、`core/`（BayaQUIC 的 `baya-transport`）、`.orchestration/`；旧 workflow `app-release.yml`、`host-binaries.yml`、`moonlight-deps.yml`（新 `:moonlight-bridge` 由 CMake 按 SHA-256 从源码构建 TF-PSA-Crypto 与 Opus，不再需要预编译库的发布）；`scripts/` 全部（Flutter 构建 / 预览 / 发布脚本与旧 Moonlight 同步脚本）。
+- **重写**：`README.md`（新主机从 Tailnet、Tag、`cockpit update`、`cockpit.toml`、`cockpit service install` 到手机与桌面的完整步骤）、`PROTOCOL.md`（信任模型、Hello / Reject、帧与保留长度字、四连接链路、各通道、远程桌面、主机内 IPC；以 `core-schema` 的类型为准，本页只作地图）、`docs/development.md`、`docs/releasing.md`（一个版本、标签 `cockpit-v`、资产表、密钥与 `cockpit update` 的信任规则）、根 `LICENSE` 的说明段（`apps/android/` 以外为 MIT）、`.gitignore`、`dependabot.yml`（cargo、`apps/android` 的 gradle、actions）。
+- **偏离**：旧发布流程有“离线签名”模式（私钥不进 Actions，草稿发布后在本机签名）。新流程只用仓库密钥签名：§“阶段与验收”写明由 workflow 签名，离线模式另需一套本机脚本，按“更简单”取舍不做。密钥被盗用的风险由 CI 通过检查、标签与版本一致检查和构建来源证明部分缓解，但不能消除。
+- **品牌图（用户决定：移植到 Cockpit）**：`branding/generate.py` 改为写入新应用：`:app` 的自适应启动图标（`mipmap-anydpi/ic_launcher.xml` 与前景、单色、白底三层），`:core` 的通知图标 `ic_cockpit` 由“驾驶舱窗口”换成单色织布鸟；清单加 `android:icon`，lint 的缺图标警告随之消失。几何不变。横幅（`banner.svg/png`，用随旧应用删除的 Pinyon Script 字体写 “Baya”）、启动屏的鸟与 Dart 几何不再生成，一并删除；SVG 去掉 `baya-` 前缀。

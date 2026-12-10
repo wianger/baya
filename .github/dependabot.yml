@@ -1,18 +1,15 @@
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /host
+  - package-ecosystem: cargo
+    directory: /
     schedule: { interval: weekly }
     groups:
-      host: { patterns: ["*"] }
-  - package-ecosystem: pub
-    directories: ["/app", "/app/packages/baya_identity"]
-    schedule: { interval: weekly }
-    groups:
-      app: { patterns: ["*"] }
+      rust: { patterns: ["*"] }
   - package-ecosystem: gradle
-    directory: /app/android
-    schedule: { interval: monthly }
+    directory: /apps/android
+    schedule: { interval: weekly }
+    groups:
+      android: { patterns: ["*"] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

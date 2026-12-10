@@ -1,10 +1,10 @@
 This repository contains components under different licenses:
 
-- `host/` and top-level tooling/documentation: MIT License (below; see `host/LICENSE`).
-- `app/`: GNU General Public License v3.0 (see `app/LICENSE` and `app/NOTICE`),
-  because it incorporates Moonlight components licensed under GPL-3.0.
+- Everything outside `apps/android/` (the Rust crates, tooling and
+  documentation): MIT License (below).
 - `apps/android/`: GNU General Public License v3.0 (see `apps/android/LICENSE`
-  and `apps/android/NOTICE`), for the same reason.
+  and `apps/android/NOTICE`), because it incorporates Moonlight components
+  licensed under GPL-3.0. The APK built from it is distributed under GPL-3.0.
 
 ---
 

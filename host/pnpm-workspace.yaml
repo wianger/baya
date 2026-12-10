@@ -1,3 +1,0 @@
-onlyBuiltDependencies:
-  - "@napi-rs/keyring"
-  - esbuild
