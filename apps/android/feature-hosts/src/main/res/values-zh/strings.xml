@@ -12,11 +12,22 @@
     <string name="hosts_offline">离线</string>
     <string name="hosts_connecting">连接中</string>
     <string name="hosts_path_direct">直连</string>
-    <string name="hosts_path_relay">经 DERP 中继 %1$s</string>
-    <string name="hosts_reach_rtt">%1$s · %2$d ms</string>
+    <string name="hosts_path_relay">中继 · %1$s</string>
     <string name="hosts_no_agents">没有配置 Agent：在这台主机的 collie.toml 中加入 [agents.&lt;名字&gt;]。</string>
     <string name="hosts_upgrade">主机运行的协议版本不同，请两端安装同一个版本。</string>
     <string name="hosts_desktop">桌面</string>
     <string name="hosts_desktop_direct_only">桌面需要直连路径。</string>
     <string name="hosts_version">Collie %1$s</string>
+    <plurals name="hosts_linked_of">
+        <item quantity="other">%2$d 台主机中 %1$d 台已连接</item>
+    </plurals>
+    <plurals name="hosts_repos">
+        <item quantity="other">%d 个仓库</item>
+    </plurals>
+    <plurals name="hosts_sessions">
+        <item quantity="other">%d 个会话</item>
+    </plurals>
+    <plurals name="hosts_running">
+        <item quantity="other">%d 个运行中</item>
+    </plurals>
 </resources>

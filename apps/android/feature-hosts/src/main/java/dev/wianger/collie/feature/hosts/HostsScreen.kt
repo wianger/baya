@@ -1,5 +1,10 @@
 package dev.wianger.collie.feature.hosts
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,14 +22,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,20 +48,28 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Path
 import dev.wianger.collie.core.Unreached
+import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeKeyboard
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.JetBrainsMono
+import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.StatusDot
+import kotlin.math.abs
 import dev.wianger.collie.ui.Collie as Palette
 import dev.wianger.collie.ui.R as Icons
 
@@ -71,12 +85,13 @@ fun HostsScreen(
     onDesktop: (host: String) -> Unit,
 ) {
     val state by collie.hosts.collectAsStateWithLifecycle()
+    val inbox by collie.inbox.collectAsStateWithLifecycle()
     var adding by rememberSaveable { mutableStateOf(false) }
     val empty = state.hosts.isEmpty() && state.unreached.isEmpty()
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.hosts_title)) },
+                title = { Text(stringResource(R.string.hosts_title), style = MaterialTheme.typography.headlineSmall) },
                 actions = {
                     if (!empty) {
                         IconButton(onClick = { adding = true }) {
@@ -96,11 +111,20 @@ fun HostsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item(key = "summary") { Summary(state.hosts.count { it.linked }, state.hosts.size + state.unreached.size) }
             items(state.hosts, key = { "host/" + it.id }) { host ->
-                HostCard(host, desktop = { onDesktop(host.id) }, remove = { collie.removeHost(host.address) })
+                val sessions = inbox.filter { it.host == host.id }
+                HostCard(
+                    host,
+                    sessions = sessions.size,
+                    running = sessions.count { it.runningTurn != null },
+                    desktop = { onDesktop(host.id) },
+                    remove = { collie.removeHost(host.address) },
+                    modifier = Modifier.animateItem(),
+                )
             }
             items(state.unreached, key = { "address/" + it.address }) { unreached ->
-                UnreachedCard(unreached) { collie.removeHost(unreached.address) }
+                UnreachedCard(unreached, Modifier.animateItem()) { collie.removeHost(unreached.address) }
             }
             item(key = "version") {
                 Text(
@@ -182,36 +206,81 @@ private fun AddHost(
     }
 }
 
+/** How many hosts answer, at a glance. */
+@Composable
+private fun Summary(
+    linked: Int,
+    known: Int,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(if (linked > 0) Palette.colors.live else Palette.colors.idle)
+            Spacer(Modifier.size(10.dp))
+            Text(
+                pluralStringResource(R.plurals.hosts_linked_of, known, linked, known),
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
+    }
+}
+
+/** A card that floats above the page. */
+@Composable
+private fun Raised(
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Palette.colors.raised,
+        shadowElevation = 1.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        modifier = modifier.fillMaxWidth(),
+        content = content,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HostCard(
     host: Host,
+    sessions: Int,
+    running: Int,
     desktop: () -> Unit,
     remove: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 14.dp)) {
+    val faded by animateFloatAsState(if (host.linked) 1f else 0.6f, tween(220), label = "faded")
+    Raised(modifier) {
+        Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 14.dp).alpha(faded)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(if (host.linked) Palette.colors.live else Palette.colors.idle)
+                val dot by animateColorAsState(
+                    if (host.linked) Palette.colors.live else Palette.colors.idle,
+                    tween(220),
+                    label = "dot",
+                )
+                StatusDot(dot)
                 Spacer(Modifier.size(10.dp))
-                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                    Text(host.label, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        reach(host),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    host.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 if (host.linked && host.desktop) {
                     // The desktop streams over a direct path only.
+                    val direct = host.path == Path.Direct
+                    val reachable by animateFloatAsState(if (direct) 1f else 0.45f, tween(180), label = "desktop")
                     FilledTonalButton(
                         onClick = desktop,
-                        enabled = host.path == Path.Direct,
+                        enabled = direct,
                         contentPadding = PaddingValues(horizontal = 14.dp),
+                        modifier = Modifier.alpha(reachable),
                     ) {
                         Icon(painterResource(Icons.drawable.ic_monitor), null, Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
@@ -220,28 +289,47 @@ private fun HostCard(
                 }
                 More(remove)
             }
-            Column(Modifier.padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.padding(start = 18.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Reach(host)
                 Text(
                     host.address,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = JetBrainsMono,
                     color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.padding(start = 18.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            Column(
+                Modifier.padding(end = 12.dp).animateContentSize(CollieMotion.StandardSize),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (host.linked && host.desktop && host.path != null && host.path != Path.Direct) {
+                    Spacer(Modifier.size(0.dp))
                     Note(stringResource(R.string.hosts_desktop_direct_only))
                 }
                 if (host.linked && host.agents.isEmpty()) {
+                    Spacer(Modifier.size(0.dp))
                     Note(stringResource(R.string.hosts_no_agents))
                 }
-                if (host.agents.isNotEmpty() || host.repos.isNotEmpty()) {
-                    FlowRow(
-                        Modifier.padding(start = 18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (agent in host.agents) Tag(agent, Icons.drawable.ic_bot)
-                        for (repo in host.repos) Tag(repo, Icons.drawable.ic_git_branch)
+                if (host.agents.isNotEmpty() || host.repos.isNotEmpty() || sessions > 0) {
+                    HorizontalDivider(
+                        Modifier.padding(start = 18.dp, top = 6.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                    )
+                    Row(Modifier.padding(start = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for (agent in host.agents) Tag(agent)
+                        }
+                        Counts(host.repos.size, sessions, running)
                     }
                 }
             }
@@ -249,17 +337,65 @@ private fun HostCard(
     }
 }
 
-/** How the host is reached, in a few words. */
+/** How the host is reached: a pill tinted by the path, its round trip rolling as it changes. */
 @Composable
-private fun reach(host: Host): String {
-    if (!host.linked) return stringResource(R.string.hosts_offline)
-    val path =
-        when (val path = host.path) {
-            null -> stringResource(R.string.hosts_linked)
-            Path.Direct -> stringResource(R.string.hosts_path_direct)
-            is Path.Relayed -> stringResource(R.string.hosts_path_relay, path.region)
+private fun Reach(host: Host) {
+    val colors = Palette.colors
+    val path = host.path
+    val (text, tint) =
+        when {
+            !host.linked -> stringResource(R.string.hosts_offline) to colors.idle
+            path == null -> stringResource(R.string.hosts_linked) to colors.live
+            path is Path.Relayed -> stringResource(R.string.hosts_path_relay, path.region) to colors.warning
+            else -> stringResource(R.string.hosts_path_direct) to colors.live
         }
-    return host.rttMs?.let { stringResource(R.string.hosts_reach_rtt, path, it) } ?: path
+    val wash by animateColorAsState(tint, tween(220), label = "wash")
+    // Jitter of a millisecond or two is not news.
+    val shown = remember { IntArray(1) { host.rttMs ?: 0 } }
+    host.rttMs?.let { if (abs(it - shown[0]) >= 2) shown[0] = it }
+    val rtt = shown[0]
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(wash.copy(alpha = 0.12f))
+            .animateContentSize(CollieMotion.snappy())
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val style = MaterialTheme.typography.labelMedium
+        Text(text, style = style, color = wash)
+        if (host.linked && host.rttMs != null) {
+            Text(" · ", style = style, color = wash)
+            RollingNumber(rtt, style = style, color = wash)
+            Text(" ms", style = style, color = wash)
+        }
+    }
+}
+
+/** "2 repos · 1 running": what the host holds, quietly. */
+@Composable
+private fun Counts(
+    repos: Int,
+    sessions: Int,
+    running: Int,
+) {
+    val parts =
+        listOfNotNull(
+            repos.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.hosts_repos, it, it) },
+            when {
+                running > 0 -> pluralStringResource(R.plurals.hosts_running, running, running)
+                sessions > 0 -> pluralStringResource(R.plurals.hosts_sessions, sessions, sessions)
+                else -> null
+            },
+        )
+    if (parts.isNotEmpty()) {
+        Text(
+            parts.joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+    }
 }
 
 @Composable
@@ -277,20 +413,16 @@ private fun Note(text: String) {
 }
 
 @Composable
-private fun Tag(
-    text: String,
-    icon: Int,
-) {
-    Row(
-        Modifier
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(painterResource(icon), null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.size(4.dp))
-        Text(text, style = MaterialTheme.typography.labelMedium, fontFamily = JetBrainsMono)
-    }
+private fun Tag(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        fontFamily = JetBrainsMono,
+        modifier =
+            Modifier
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+    )
 }
 
 @Composable
@@ -316,20 +448,17 @@ private fun More(remove: () -> Unit) {
 @Composable
 private fun UnreachedCard(
     unreached: Unreached,
+    modifier: Modifier,
     remove: () -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    Raised(modifier) {
         Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val failed = unreached.versionMismatch || unreached.problem != null
                 if (failed) {
                     StatusDot(Palette.colors.dead)
                 } else {
-                    CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.5.dp)
+                    BreathingDot(MaterialTheme.colorScheme.tertiary)
                 }
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
