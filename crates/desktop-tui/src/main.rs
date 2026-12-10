@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use base64::Engine as _;
+use core_ports::{RunSpec, VtEngine as _};
 use core_schema::event::{Block, BlockContent, Decision};
+use core_schema::ids::TermId;
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
 use desktop_tui::feed::{self, Feed, Update};
 use desktop_tui::model::{Desk, Effect};
+use desktop_tui::shells::{News, Shells};
 use desktop_tui::view;
 use ipc_local::LocalIpc;
 use ipc_local::worker::Link;
@@ -19,7 +22,10 @@ use ratatui::crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal};
+use std::time::Duration;
 use store_sqlite::StoreRoot;
+use term_herdr::{HcCommand, HerdrRuntime};
+use term_vt::GhosttyEngine;
 use tokio::sync::mpsc;
 
 const USAGE: &str = "usage: cockpit-desktop --root <data dir>";
@@ -43,6 +49,11 @@ fn main() -> ExitCode {
         Ok(host) => host,
         Err(e) => return fail(&e.to_string()),
     };
+    // The same terminals cockpitd uses, from the same configuration.
+    let hc = match desktop_tui::shells::hc(&root) {
+        Ok(hc) => hc,
+        Err(e) => return fail(&e),
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -60,7 +71,7 @@ fn main() -> ExitCode {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
     }
-    let result = runtime.block_on(run(&mut terminal, root, host));
+    let result = runtime.block_on(run(&mut terminal, root, host, hc));
     if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -83,14 +94,33 @@ fn now() -> UnixMillis {
 enum Happened {
     Terminal(Event),
     Fed(Update),
+    Terms(News),
     /// A call to a worker failed.
     Failed(String),
 }
 
+/// The fastest the desktop redraws: 60 times a second.
+const FRAME_EVERY: Duration = Duration::from_micros(16_667);
+
+/// The terminal being watched, and its engine once it has a size.
+struct Watched {
+    term: TermId,
+    engine: Option<GhosttyEngine>,
+    /// Output arrived since the model last saw the screen.
+    dirty: bool,
+    /// The pane size last asked of the terminal.
+    asked: Option<(u16, u16)>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the one loop every input goes through"
+)]
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     root: PathBuf,
     host: Option<DeviceId>,
+    hc: PathBuf,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Happened>();
     let keys = tx.clone();
@@ -111,26 +141,56 @@ async fn run(
             }
         }
     });
+    let (news_tx, mut news) = mpsc::unbounded_channel();
+    let forward = tx.clone();
+    tokio::spawn(async move {
+        while let Some(said) = news.recv().await {
+            if forward.send(Happened::Terms(said)).is_err() {
+                return;
+            }
+        }
+    });
+    let mut shells = Shells::start(
+        HerdrRuntime::new(HcCommand {
+            program: hc,
+            ..HcCommand::default()
+        }),
+        news_tx,
+    );
+    let mut watched: Option<Watched> = None;
     let mut desk = Desk::default();
     let mut painter = view::Painter::default();
     let mut links: std::collections::BTreeMap<SessionId, Link> = std::collections::BTreeMap::new();
     let outside = Outside { feed, host, tx };
     loop {
+        if let Some(w) = watched.as_mut().filter(|w| w.dirty)
+            && let Some(engine) = w.engine.as_mut()
+        {
+            desk.screen(w.term, engine.snapshot());
+            w.dirty = false;
+        }
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
+        let drawn = tokio::time::Instant::now();
+        // The terminal follows the pane, when the pane changes.
+        if let (Some(w), Some(size)) = (watched.as_mut(), painter.shell_size)
+            && w.engine.is_some()
+            && w.asked != Some(size)
+        {
+            shells.resize(size.0, size.1);
+            w.asked = Some(size);
+        }
         let Some(first) = rx.recv().await else {
             return Ok(());
         };
-        // Everything that already arrived, then one frame for it all.
+        // Everything that arrives until the next frame is due, then one
+        // frame for it all.
         let mut next = Some(first);
         while let Some(happened) = next {
             let effects = match happened {
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
-                Happened::Terminal(Event::Paste(text)) => {
-                    desk.paste(&text);
-                    Vec::new()
-                }
+                Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
                 Happened::Terminal(_) => Vec::new(),
                 Happened::Fed(update) => {
                     match &update {
@@ -144,18 +204,73 @@ async fn run(
                     }
                     desk.update(update, now())
                 }
+                Happened::Terms(said) => match said {
+                    News::Output(term, bytes) => {
+                        if let Some(w) = watched.as_mut().filter(|w| w.term == term)
+                            && let Some(engine) = w.engine.as_mut()
+                        {
+                            engine.feed(&bytes);
+                            w.dirty = true;
+                        }
+                        Vec::new()
+                    }
+                    News::Resized { term, cols, rows } => {
+                        if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
+                            match w.engine.as_mut() {
+                                Some(engine) => engine.resize(cols, rows),
+                                None => w.engine = Some(GhosttyEngine::new(term, cols, rows)),
+                            }
+                            w.dirty = true;
+                        }
+                        Vec::new()
+                    }
+                    said => desk.terms_news(said),
+                },
                 Happened::Failed(why) => {
                     desk.trouble(why);
                     Vec::new()
                 }
             };
             for effect in effects {
-                outside.carry_out(effect, &links, &mut desk);
+                match effect {
+                    Effect::Attach(term) => {
+                        shells.attach(term);
+                        watched = Some(Watched {
+                            term,
+                            engine: None,
+                            dirty: false,
+                            asked: None,
+                        });
+                    }
+                    Effect::RunShell => {
+                        let (cols, rows) = painter.shell_size.unwrap_or((80, 24));
+                        let cwd = std::env::current_dir()
+                            .map_or_else(|_| String::new(), |d| d.to_string_lossy().into_owned());
+                        shells.run(RunSpec {
+                            argv: Vec::new(),
+                            cwd,
+                            env: std::collections::BTreeMap::new(),
+                            labels: std::collections::BTreeMap::new(),
+                            cols,
+                            rows,
+                        });
+                    }
+                    Effect::ShellInput(bytes) => shells.input(bytes),
+                    effect => outside.carry_out(effect, &links, &mut desk),
+                }
             }
             if desk.quit {
                 return Ok(());
             }
-            next = rx.try_recv().ok();
+            next = if let Ok(happened) = rx.try_recv() {
+                Some(happened)
+            } else {
+                let due = drawn + FRAME_EVERY;
+                tokio::select! {
+                    happened = rx.recv(), if tokio::time::Instant::now() < due => happened,
+                    () = tokio::time::sleep_until(due) => None,
+                }
+            };
         }
     }
 }
@@ -182,6 +297,8 @@ impl Outside {
     ) {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
+            // The loop carries these out itself.
+            Effect::Attach(_) | Effect::RunShell | Effect::ShellInput(_) => return,
             Effect::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over SSH too.
                 let encoded = base64::engine::general_purpose::STANDARD.encode(text);

@@ -20,9 +20,13 @@ ipc-local = { path = "../ipc-local" }
 getrandom = { version = "0.4", features = ["std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
+serde = { workspace = true }
 similar = { version = "2.7", features = ["unicode"] }
 store-sqlite = { path = "../store-sqlite" }
 streaming-iterator = "0.1"
+term-herdr = { path = "../term-herdr" }
+toml = { workspace = true }
+term-vt = { path = "../term-vt" }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
@@ -42,6 +46,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macr
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 
+
+[dev-dependencies]
+tempfile = { workspace = true }
+testkit = { path = "../testkit" }
 
 [lints]
 workspace = true

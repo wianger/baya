@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::highlight::Highlighter;
-use crate::model::{Desk, Focus, Fold, Tab, Worker};
+use crate::model::{Desk, Focus, Fold, Pane, Tab, Worker};
 use crate::{diff, markdown, text};
 
 /// The session list's width, borders included.
@@ -32,6 +32,8 @@ pub struct Painter {
     items: std::collections::HashMap<String, Laid>,
     /// The items drawn this frame; the rest are forgotten after it.
     drawn: std::collections::HashSet<String>,
+    /// The cells the shell pane had for its terminal at the last frame.
+    pub shell_size: Option<(u16, u16)>,
 }
 
 #[derive(Debug)]
@@ -99,6 +101,14 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let [list, session] =
         Layout::horizontal([Constraint::Length(SESSIONS_WIDTH), Constraint::Fill(1)]).areas(main);
+    painter.shell_size = None;
+    if desk.pane == Pane::Terminals {
+        crate::terminal::list(frame, desk, list);
+        painter.shell_size = crate::terminal::pane(frame, desk, session);
+        self::footer(frame, desk, footer);
+        painter.sweep();
+        return;
+    }
     sessions(frame, desk, list);
     match desk.tab() {
         Some(tab) => self::session(frame, desk, tab, session, painter),
@@ -113,7 +123,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.sweep();
 }
 
-fn border(focused: bool) -> Style {
+pub(crate) fn border(focused: bool) -> Style {
     if focused {
         Style::new().fg(Color::Cyan)
     } else {
@@ -660,13 +670,22 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Sessions => "↑↓ choose · Enter write · Tab timeline",
         Focus::Timeline => "↑↓ move · Enter fold/unfold · y copy · Esc newest",
         Focus::Input => "Enter send · Shift+Enter or Ctrl+J new line · Esc timeline",
+        Focus::Terminals => "↑↓ choose · Enter watch or start · Tab terminal · Ctrl+T agents",
+        Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",
     };
+    if desk.focus == Focus::Shell {
+        frame.render_widget(Paragraph::new(Line::from(hints).dim()), area);
+        return;
+    }
     let mut spans = vec![Span::raw(hints)];
     if desk.tab().and_then(Tab::asking).is_some() {
         spans.push(Span::raw(" · Alt+1–9 decide").fg(Color::Yellow));
     }
     if desk.tab().and_then(Tab::running).is_some() {
         spans.push(Span::raw(" · Ctrl+C stop"));
+    }
+    if desk.pane == Pane::Agents {
+        spans.push(Span::raw(" · Ctrl+T terminals"));
     }
     spans.push(Span::raw(" · Ctrl+Q quit"));
     frame.render_widget(Paragraph::new(Line::from(spans).dim()), area);

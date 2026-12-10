@@ -13,6 +13,8 @@ pub mod highlight;
 pub mod input;
 pub mod markdown;
 pub mod model;
+pub mod shells;
+pub mod terminal;
 pub mod text;
 pub mod view;
 pub mod wrap;
