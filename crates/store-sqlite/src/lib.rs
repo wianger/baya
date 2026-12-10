@@ -30,7 +30,7 @@ pub use batch::{MAX_BATCH_BYTES, MAX_BATCH_DELAY, WriteBatcher};
 pub use blobs::{FileBlobStore, decode_verified};
 pub use events::{Access, SESSION_DB_VERSION, SqliteEventStore, read_all};
 pub use gc::{GcError, collect_garbage};
-pub use index::{INDEX_DB_VERSION, SqliteIndexStore};
+pub use index::{INDEX_DB_VERSION, SqliteIndexStore, search_index};
 pub use layout::{Mismatch, OpenError, Stale, StoreRoot};
 pub use phone::{HOSTS_DB_VERSION, MIRROR_DB_VERSION, Mirror, PhoneHosts};
 pub use reconcile::{

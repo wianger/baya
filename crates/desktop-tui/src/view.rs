@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::highlight::Highlighter;
-use crate::model::{Desk, Focus, Fold, Pane, Tab, Worker};
+use crate::model::{Desk, Focus, Fold, Pane, Search, Tab, Worker};
 use crate::{diff, markdown, text};
 
 /// The session list's width, borders included.
@@ -110,6 +110,12 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         return;
     }
     sessions(frame, desk, list);
+    if let Some(search) = &desk.search {
+        self::search(frame, desk, search, session);
+        self::footer(frame, desk, footer);
+        painter.sweep();
+        return;
+    }
     match desk.tab() {
         Some(tab) => self::session(frame, desk, tab, session, painter),
         None => frame.render_widget(
@@ -180,6 +186,93 @@ fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
         .highlight_symbol(Line::from("▌").fg(Color::Cyan));
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
+    let focused = desk.focus == Focus::Search;
+    let [query_area, hits_area] =
+        Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(area);
+    let width = usize::from(query_area.width.saturating_sub(2).max(1));
+    let query = search.query.layout(width);
+    // One row: the one the cursor is on.
+    let row = query.rows.get(query.cursor.0).cloned().unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(row).block(
+            Block::bordered()
+                .title(" Search ")
+                .border_style(border(focused)),
+        ),
+        query_area,
+    );
+    if focused {
+        let x = query_area.x + 1 + u16::try_from(query.cursor.1).unwrap_or(0);
+        frame.set_cursor_position(Position::new(x, query_area.y + 1));
+    }
+    let wanted = search.query.text().trim();
+    let block = Block::bordered().border_style(border(false));
+    if let Some(why) = &search.unavailable {
+        frame.render_widget(Paragraph::new(why.as_str()).dim().block(block), hits_area);
+        return;
+    }
+    if search.hits.is_empty() {
+        let text = if wanted.is_empty() {
+            ""
+        } else {
+            "Nothing found."
+        };
+        frame.render_widget(Paragraph::new(text).dim().block(block), hits_area);
+        return;
+    }
+    let room = usize::from(hits_area.width.saturating_sub(5));
+    let items: Vec<ListItem> = search
+        .hits
+        .iter()
+        .map(|hit| {
+            let title = desk.tabs.get(&hit.session).map_or_else(
+                || "(no longer on this host)".to_owned(),
+                |tab| {
+                    let title = tab.title();
+                    if title.is_empty() {
+                        "(untitled)".to_owned()
+                    } else {
+                        title
+                    }
+                },
+            );
+            let snippet: String = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            ListItem::new(vec![
+                Line::from(crate::wrap::tail(&title, room)).bold(),
+                Line::from(marked(&crate::wrap::tail(&snippet, room), wanted)),
+            ])
+        })
+        .collect();
+    let list = List::new(items)
+        .block(block.title(format!(" {} found ", search.hits.len())))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol(Line::from("▌").fg(Color::Cyan));
+    let mut state = ListState::default().with_selected(Some(search.cursor));
+    frame.render_stateful_widget(list, hits_area, &mut state);
+}
+
+/// `text` with each match of `wanted` (ASCII case folded, as the index
+/// matches) picked out.
+fn marked(text: &str, wanted: &str) -> Vec<Span<'static>> {
+    let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let folded = text.to_ascii_lowercase();
+    let needle = wanted.to_ascii_lowercase();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    if !needle.is_empty() {
+        while let Some(found) = folded[at..].find(&needle) {
+            let start = at + found;
+            let end = start + needle.len();
+            spans.push(Span::raw(text[at..start].to_owned()));
+            spans.push(Span::styled(text[start..end].to_owned(), mark));
+            at = end;
+        }
+    }
+    spans.push(Span::raw(text[at..].to_owned()));
+    spans
 }
 
 fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
@@ -672,6 +765,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Input => "Enter send · Shift+Enter or Ctrl+J new line · Esc timeline",
         Focus::Terminals => "↑↓ choose · Enter watch or start · Tab terminal · Ctrl+T agents",
         Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",
+        Focus::Search => "Type to search every session · ↑↓ choose · Enter open · Esc close",
     };
     if desk.focus == Focus::Shell {
         frame.render_widget(Paragraph::new(Line::from(hints).dim()), area);
@@ -685,7 +779,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         spans.push(Span::raw(" · Ctrl+C stop"));
     }
     if desk.pane == Pane::Agents {
-        spans.push(Span::raw(" · Ctrl+T terminals"));
+        spans.push(Span::raw(" · Ctrl+F search · Ctrl+T terminals"));
     }
     spans.push(Span::raw(" · Ctrl+Q quit"));
     frame.render_widget(Paragraph::new(Line::from(spans).dim()), area);

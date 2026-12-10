@@ -95,6 +95,8 @@ enum Happened {
     Terminal(Event),
     Fed(Update),
     Terms(News),
+    /// The answer to a search.
+    Found(u64, Result<Vec<core_ports::SearchHit>, String>),
     /// A call to a worker failed.
     Failed(String),
 }
@@ -132,7 +134,7 @@ async fn run(
             }
         }
     });
-    let (feed, mut updates) = Feed::start(root, LocalIpc);
+    let (feed, mut updates) = Feed::start(root.clone(), LocalIpc);
     let forward = tx.clone();
     tokio::spawn(async move {
         while let Some(update) = updates.recv().await {
@@ -226,6 +228,10 @@ async fn run(
                     }
                     said => desk.terms_news(said),
                 },
+                Happened::Found(asked, hits) => {
+                    desk.found(asked, hits);
+                    Vec::new()
+                }
                 Happened::Failed(why) => {
                     desk.trouble(why);
                     Vec::new()
@@ -256,6 +262,24 @@ async fn run(
                         });
                     }
                     Effect::ShellInput(bytes) => shells.input(bytes),
+                    Effect::Search { asked, query } => {
+                        let store = StoreRoot::new(&root);
+                        let tx = outside.tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let hits = store_sqlite::search_index(
+                                &store,
+                                &query,
+                                desktop_tui::model::SEARCH_LIMIT,
+                            )
+                            .map_err(|e| match e {
+                                core_ports::PortError::NotFound => {
+                                    "No search index yet: cockpitd builds it.".to_owned()
+                                }
+                                e => format!("The search index cannot be read: {e}"),
+                            });
+                            let _ = tx.send(Happened::Found(asked, hits));
+                        });
+                    }
                     effect => outside.carry_out(effect, &links, &mut desk),
                 }
             }
@@ -298,7 +322,10 @@ impl Outside {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
             // The loop carries these out itself.
-            Effect::Attach(_) | Effect::RunShell | Effect::ShellInput(_) => return,
+            Effect::Attach(_)
+            | Effect::RunShell
+            | Effect::ShellInput(_)
+            | Effect::Search { .. } => return,
             Effect::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over SSH too.
                 let encoded = base64::engine::general_purpose::STANDARD.encode(text);

@@ -346,3 +346,99 @@ fn long_wide_text_wraps_inside_the_timeline() {
     let drawn: String = rows.concat().chars().filter(|c| *c == '这').collect();
     assert_eq!(drawn.chars().count(), 6, "{rows:#?}");
 }
+
+fn press(desk: &mut Desk, code: KeyCode) -> Vec<Effect> {
+    desk.key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn hit(session: u8, message: &str, snippet: &str) -> core_ports::SearchHit {
+    core_ports::SearchHit {
+        session: id(session),
+        message: MessageId(message.to_owned()),
+        snippet: snippet.to_owned(),
+    }
+}
+
+#[test]
+fn a_search_finds_a_message_and_opens_it_in_its_session() {
+    let mut desk = Desk::default();
+    let now = UnixMillis(10);
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                message("u1", Role::User, "where is the parser"),
+                message("a1", Role::Agent, "in src/parse.rs"),
+                message("u2", Role::User, "thanks"),
+            ],
+        ),
+        now,
+    );
+    desk.update(loaded(2, 6, vec![asking()]), now);
+    desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert_eq!(desk.focus, Focus::Search);
+    // Every change asks again; digits are the query's, not a decision.
+    assert_eq!(
+        press(&mut desk, KeyCode::Char('1')),
+        [Effect::Search {
+            asked: 1,
+            query: "1".to_owned()
+        }]
+    );
+    press(&mut desk, KeyCode::Backspace);
+    assert_eq!(desk.search.as_ref().unwrap().asked, 2);
+    let mut asked = 2;
+    for c in "parse".chars() {
+        asked += 1;
+        assert_eq!(
+            press(&mut desk, KeyCode::Char(c)),
+            [Effect::Search {
+                asked,
+                query: "parse"
+                    .chars()
+                    .take(usize::try_from(asked - 2).unwrap())
+                    .collect()
+            }]
+        );
+    }
+    // An answer to an older query is dropped.
+    desk.found(asked - 1, Ok(vec![hit(2, "x", "stale")]));
+    assert_eq!(desk.search.as_ref().unwrap().hits, []);
+    desk.found(
+        asked,
+        Ok(vec![
+            hit(1, "u1", "where is the parser"),
+            hit(1, "a1", "in src/parse.rs"),
+        ]),
+    );
+    let shown = screen(&desk, 90, 12).join("\n");
+    assert!(shown.contains("2 found"), "{shown}");
+    assert!(shown.contains("in src/parse.rs"), "{shown}");
+    press(&mut desk, KeyCode::Down);
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    assert_eq!(desk.search, None);
+    assert_eq!(desk.focus, Focus::Timeline);
+    assert_eq!(desk.selected, Some(id(1)));
+    let tab = desk.tab().unwrap();
+    let at = tab.cursor.expect("the message is under the cursor");
+    assert!(matches!(
+        &tab.view.timeline[at],
+        core_reducer::TimelineItem::Message(m) if m.id.0 == "a1"
+    ));
+}
+
+#[test]
+fn a_search_without_an_index_says_why_and_esc_closes_it() {
+    let mut desk = Desk::default();
+    desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    press(&mut desk, KeyCode::Char('x'));
+    desk.found(
+        1,
+        Err("No search index yet: cockpitd builds it.".to_owned()),
+    );
+    let screen = screen(&desk, 80, 10).join("\n");
+    assert!(screen.contains("No search index yet"), "{screen}");
+    assert_eq!(press(&mut desk, KeyCode::Esc), NONE);
+    assert_eq!((desk.search.is_none(), desk.focus), (true, Focus::Sessions));
+}

@@ -242,7 +242,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
   - 锁屏审批：应用不在前台时，经连接到达的审批发通知（每个请求一次，到期自动撤下，在任何地方决议或主机说它已不在等待时撤下）。通知 action → `BroadcastReceiver` 立即 enqueue WorkManager Expedited 任务（`OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`）→ Worker 经 core（必要时由它启动）等到该主机的连接后发出决议 → 成功改通知为“已允许/已拒绝”，失败退避重试直至 `expires_at`。Android 16 Live Update（`ProgressStyle`）显示进行中的 turn。
 
 ## 10. desktop-tui（后期，与 cockpitd 平级）
-- 历史：直接以 `query_only` 打开 `sessions/<id>.db`，会话列表也由各会话日志归约而来（`index.db` 由 cockpitd 启动时可能删除重建，只用于搜索）；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC（非仲裁订阅，从已读到的最后一条持久事件续订）；Shell 窗格：进程内 term-vt + term-herdr。不经过 cockpitd，cockpitd 重启零中断。
+- 历史：直接以 `query_only` 打开 `sessions/<id>.db`，会话列表也由各会话日志归约而来（`index.db` 由 cockpitd 启动时可能删除重建，只用于搜索，每次搜索重新以 `query_only` 打开）；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC（非仲裁订阅，从已读到的最后一条持久事件续订）；Shell 窗格：进程内 term-vt + term-herdr。不经过 cockpitd，cockpitd 重启零中断。
 - 进程 `cockpit-desktop --root <数据目录>`；分层：`feed`（读主机、跟 worker）→ `model`（纯状态，按键与 feed 产出 Effect）→ `view`（只读 model 绘制）。审批以主机自己的 `DeviceId`（`<root>/host`）署名。
 - ratatui + crossterm（Kitty keyboard 增强标志）；Agent 窗格消费 core-reducer：Markdown、折叠 Tool Call、tree-sitter 增量高亮、并排/内联 diff、结构化复制；审批走 worker 的 `(request_id, fence_epoch)` 仲裁。
 
@@ -1018,3 +1018,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **分层**：`shells`（I/O）跟随 `TerminalRuntime::events`（断开后 1 s 起指数退避重试，最长 30 s），同一时刻附着一个终端，输入与改尺寸经其泵任务发出；`model` 只持有终端列表与当前屏幕的 `TermSnapshot`；`term-vt` 引擎不是 `Send`，留在主循环里，输出到达只喂给引擎，绘制前才取快照，主循环把事件合并到每帧（最多 60 帧/秒）。窗格尺寸变化时终端随之改尺寸。
 - **偏离：hc 路径由桌面自读**。L3 之间不得互相依赖，桌面不能复用 cockpitd 的 `Config`；它只读 `<root>/cockpit.toml` 的 `[terminal] hc`（缺省 `PATH` 上的 `hc`），其余键不检查，严格校验仍归 cockpitd。两者因此连到同一 herdr 会话。
 - **测试**：假运行时覆盖起 shell、输入、Ctrl+] 离开、终端结束；单元测试覆盖按屏幕模式编码与逐格绘制（宽字符、放不下即截断）；真 hc 测试从桌面的按键起 shell、输入命令、重新附着后画面完整。
+
+### 2026-12-10 · P9 第四步：搜索；P9 完成
+
+- **只读搜索 `index.db`**：`store_sqlite::search_index` 以读者身份（读写打开 + `query_only`，与 cockpitd 共享 WAL，不建文件）每次搜索重新打开索引：cockpitd 可能随时删库重建，常开的句柄会一直读到已删除的旧文件。没有索引或索引属于别的版本时如实说明“尚无索引，由 cockpitd 建立”，不自己建。语义与 cockpitd 的搜索相同（§附 FTS：trigram 缩小候选 + `LIKE` 落实字面、仅 ASCII 大小写不敏感）。
+- **界面**：Ctrl+F 在右侧打开搜索框与结果；每次改动查询即重搜（在阻塞线程上），旧查询的迟到结果丢弃；结果显示会话标题与片段并标出命中；Enter 打开所在会话并把时间线光标放在该消息上；Esc 关闭。查询只有一行，粘贴的换行折成空格。
+- **顺带修正**：终端窗格里 Ctrl+C 不再取消 Agent 会话的当前 turn（只在 Agent 窗格生效）。
+- **验收**：e2e 中 cockpitd 被杀、重启期间桌面持续刷新并审批（第一步起即通过）；重启后的 cockpitd 写入索引，桌面不经 cockpitd 即可搜到新回答。P9 全部条目完成。

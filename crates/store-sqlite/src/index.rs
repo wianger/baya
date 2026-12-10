@@ -136,6 +136,34 @@ impl SqliteIndexStore {
     }
 }
 
+/// Searches the index as a reader, without cockpitd (the desktop does).
+/// Opened afresh for each search, read-write with `query_only` so it shares
+/// cockpitd's WAL: cockpitd may delete and rebuild the file at any time,
+/// and a handle kept open would go on reading the deleted one.
+///
+/// # Errors
+/// [`PortError::NotFound`] while there is no index of this build (none yet,
+/// or one cockpitd has still to rebuild); otherwise it cannot be read.
+pub fn search_index(root: &StoreRoot, query: &str, limit: u32) -> PortResult<Vec<SearchHit>> {
+    let path = root.index_path();
+    if !path.exists() {
+        return Err(PortError::NotFound);
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sql)?;
+    configure(&conn, true).map_err(sql)?;
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(sql)?;
+    if version != INDEX_DB_VERSION {
+        return Err(PortError::NotFound);
+    }
+    search(&conn, query, limit)
+}
+
 fn session_id(bytes: Vec<u8>) -> PortResult<SessionId> {
     Ok(SessionId(bytes.try_into().map_err(|_| {
         PortError::Corrupt("session id is not 16 bytes".to_owned())

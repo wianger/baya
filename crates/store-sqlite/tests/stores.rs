@@ -197,3 +197,67 @@ fn an_index_from_another_build_is_recreated_empty() {
         assert_eq!(index.sessions().await.unwrap(), Vec::new());
     });
 }
+
+#[test]
+fn a_reader_searches_the_index_beside_cockpitd() {
+    let (_dir, root) = root();
+    // No index yet, then one from another build: both are "not there".
+    assert_eq!(
+        store_sqlite::search_index(&root, "anything", 10),
+        Err(PortError::NotFound)
+    );
+    block_on(async {
+        let index = SqliteIndexStore::open(&root).unwrap();
+        index
+            .upsert_session(core_ports::SessionEntry {
+                id: ID,
+                title: "t".to_owned(),
+                agent: "a".to_owned(),
+                workspace: core_schema::collab::Workspace {
+                    mode: core_schema::collab::WorkspaceMode::Direct,
+                    path: "w".to_owned(),
+                    base: None,
+                },
+                parent: None,
+                budget: None,
+                max_updated_seq: Seq(1),
+                updated_at: UnixMillis(1),
+            })
+            .await
+            .unwrap();
+        index
+            .index_text(
+                ID,
+                vec![(
+                    core_schema::ids::MessageId("m1".to_owned()),
+                    "the reader finds 中文 too".to_owned(),
+                )],
+            )
+            .await
+            .unwrap();
+        // cockpitd still has it open: the reader shares its WAL.
+        let hits = store_sqlite::search_index(&root, "中文", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session, ID);
+        assert_eq!(hits[0].message.0, "m1");
+        assert_eq!(
+            store_sqlite::search_index(&root, "READER", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store_sqlite::search_index(&root, "absent", 10).unwrap(),
+            Vec::new()
+        );
+        drop(index);
+    });
+    let conn = Connection::open(root.index_path()).unwrap();
+    conn.pragma_update(None, "user_version", INDEX_DB_VERSION + 1)
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        store_sqlite::search_index(&root, "reader", 10),
+        Err(PortError::NotFound)
+    );
+}

@@ -4,8 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use core_ports::SessionOrigin;
-use core_ports::{TermInfo, TermState};
+use core_ports::{SearchHit, SessionOrigin, TermInfo, TermState};
 use core_reducer::keys::{self, Key, Mods};
 use core_reducer::{LiveOutcome, PendingApproval, Session, SessionView, TimelineItem, TurnStatus};
 use core_schema::event::{Event, StateField, StateKey};
@@ -29,6 +28,23 @@ pub enum Focus {
     Terminals,
     /// The attached terminal: every key but Ctrl+] goes to it.
     Shell,
+    /// The search box and its hits.
+    Search,
+}
+
+/// The most hits a search shows.
+pub const SEARCH_LIMIT: u32 = 50;
+
+/// A search through every session's text (`index.db`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    pub query: Input,
+    /// Which search the hits answer; answers to older ones are dropped.
+    pub asked: u64,
+    pub hits: Vec<SearchHit>,
+    pub cursor: usize,
+    /// Why there are no hits to show, when it is not that none matched.
+    pub unavailable: Option<String>,
 }
 
 /// What the desktop shows beside its list.
@@ -91,6 +107,11 @@ pub enum Effect {
     RunShell,
     /// Types into the watched terminal.
     ShellInput(Vec<u8>),
+    /// Searches the index; the answer comes to [`Desk::found`].
+    Search {
+        asked: u64,
+        query: String,
+    },
 }
 
 /// One session as the desktop holds it.
@@ -219,6 +240,8 @@ pub struct Desk {
     /// The terminal list's cursor; one past the last is "new shell".
     pub term_cursor: usize,
     pub shell: Option<Shell>,
+    /// The search, while it is open.
+    pub search: Option<Search>,
     /// What went wrong lately, newest last.
     pub troubles: Vec<String>,
     pub quit: bool,
@@ -238,6 +261,7 @@ impl Default for Desk {
             terms_unavailable: None,
             term_cursor: 0,
             shell: None,
+            search: None,
             troubles: Vec::new(),
             quit: false,
         }
@@ -355,7 +379,15 @@ impl Desk {
         if self.focus == Focus::Shell {
             return self.shell_key(key);
         }
+        if self.focus == Focus::Search {
+            return self.search_key(key);
+        }
         match key.code {
+            KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
+                self.search.get_or_insert_with(Search::default);
+                self.focus = Focus::Search;
+                return Vec::new();
+            }
             KeyCode::Char('t') if ctrl => {
                 (self.pane, self.focus) = match self.pane {
                     Pane::Agents => (Pane::Terminals, Focus::Terminals),
@@ -367,7 +399,7 @@ impl Desk {
                 self.quit = true;
                 return Vec::new();
             }
-            KeyCode::Char('c') if ctrl => return self.cancel(),
+            KeyCode::Char('c') if ctrl && self.pane == Pane::Agents => return self.cancel(),
             KeyCode::Tab | KeyCode::BackTab if self.pane == Pane::Terminals => {
                 if self.shell.as_ref().is_some_and(|s| s.ended.is_none()) {
                     self.focus = Focus::Shell;
@@ -405,6 +437,7 @@ impl Desk {
             Focus::Input => self.input_key(key),
             Focus::Terminals => self.terminals_key(key),
             Focus::Shell => self.shell_key(key),
+            Focus::Search => self.search_key(key),
         }
     }
 
@@ -413,6 +446,15 @@ impl Desk {
         if self.focus == Focus::Shell {
             let modes = self.modes();
             return vec![Effect::ShellInput(keys::paste(text, modes))];
+        }
+        if self.focus == Focus::Search
+            && let Some(search) = &mut self.search
+        {
+            // A query is one line.
+            search
+                .query
+                .insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            return search.ask();
         }
         if let Some(tab) = self.tab_mut() {
             tab.input.insert_str(text);
@@ -539,6 +581,74 @@ impl Desk {
             _ => tab.input.key(key),
         }
         Vec::new()
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(search) = &mut self.search else {
+            self.focus = Focus::Sessions;
+            return Vec::new();
+        };
+        match key.code {
+            KeyCode::Char('q') if ctrl => self.quit = true,
+            KeyCode::Esc => {
+                self.search = None;
+                self.focus = Focus::Sessions;
+            }
+            KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
+            KeyCode::Down => {
+                search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let Some(hit) = search.hits.get(search.cursor).cloned() else {
+                    return Vec::new();
+                };
+                self.open_hit(&hit);
+            }
+            // A query is one line.
+            KeyCode::Char('j') if ctrl => {}
+            _ => {
+                let before = search.query.text().to_owned();
+                search.query.key(key);
+                if search.query.text() != before {
+                    return search.ask();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Shows the message `hit` found, in its session's timeline.
+    fn open_hit(&mut self, hit: &SearchHit) {
+        let Some(tab) = self.tabs.get_mut(&hit.session) else {
+            return self.trouble("that session is no longer on this host".to_owned());
+        };
+        tab.cursor = tab
+            .view
+            .timeline
+            .iter()
+            .position(|item| matches!(item, TimelineItem::Message(m) if m.id == hit.message));
+        self.selected = Some(hit.session);
+        self.focus = Focus::Timeline;
+        self.search = None;
+    }
+
+    /// The answer to search `asked`.
+    pub fn found(&mut self, asked: u64, hits: Result<Vec<SearchHit>, String>) {
+        let Some(search) = self.search.as_mut().filter(|s| s.asked == asked) else {
+            return;
+        };
+        match hits {
+            Ok(hits) => {
+                search.hits = hits;
+                search.unavailable = None;
+            }
+            Err(why) => {
+                search.hits.clear();
+                search.unavailable = Some(why);
+            }
+        }
+        search.cursor = search.cursor.min(search.hits.len().saturating_sub(1));
     }
 
     /// The modes of the watched terminal's screen.
@@ -701,4 +811,22 @@ fn terminal_key(key: KeyEvent) -> Option<(Key, Mods)> {
         _ => return None,
     };
     Some((key, mods))
+}
+
+impl Search {
+    /// A new search for the query as it is now.
+    fn ask(&mut self) -> Vec<Effect> {
+        self.asked += 1;
+        self.cursor = 0;
+        let query = self.query.text().trim().to_owned();
+        if query.is_empty() {
+            self.hits.clear();
+            self.unavailable = None;
+            return Vec::new();
+        }
+        vec![Effect::Search {
+            asked: self.asked,
+            query,
+        }]
+    }
 }

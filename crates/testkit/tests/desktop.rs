@@ -205,6 +205,23 @@ async fn the_desktop_carries_on_while_cockpitd_restarts() {
     daemon.expect(&format!("live {}", hex(&a.0)));
     daemon.expect(&format!("live {}", hex(&b.0)));
     desk.prompt_and_approve(a, 3).await;
+    // The desktop searches the index cockpitd keeps, without asking it.
+    let store = store_sqlite::StoreRoot::new(root);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let hits = store_sqlite::search_index(&store, "donedonedone", 10);
+        if hits
+            .as_ref()
+            .is_ok_and(|hits| hits.iter().any(|hit| hit.session == a))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the third answer was never found: {hits:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // A worker that dies leaves its history behind.
     worker_b.kill();
