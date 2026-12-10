@@ -2039,6 +2039,7 @@ dependencies = [
  "store-sqlite",
  "tempfile",
  "term-render",
+ "testkit",
  "thiserror 2.0.21",
  "tokio",
  "uniffi",

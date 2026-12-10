@@ -1,0 +1,80 @@
+# Deep polish
+
+The second pass over Collie, after the first version: nothing is aimed at
+"quickly usable", only at getting every detail right, with zero
+compatibility with older versions and the layers kept apart. Anything may be
+reconsidered, from the language and tools to the UI, the features and the
+architecture. **Every item is researched and discussed before it is
+changed**: Claude and Gemini (Antigravity, in a neighbouring herdr pane)
+audit independently, check each other's claims against the code, and agree
+on the change. Decisions that reverse something the user settled in
+`design.md` go back to the user before any code changes.
+
+The audits behind this list: Gemini's round-0 audit (about 120 findings),
+and Claude's own (8 findings). Claims are checked before they are acted on:
+some of the round-0 claims were wrong, for example that host databases are
+created world-readable (they are `0o600`).
+
+Status: ☐ open · ◐ in progress · ☑ done · ✗ rejected (with the reason).
+
+## Phase A — correctness (verified, unambiguous)
+
+| | Item | Where | Check |
+|---|---|---|---|
+| ☐ | A transient `accept()` error ends the accept loop for good: the host goes silently deaf | `net-tailscale/src/node.rs:241`, `collied/src/network.rs:135` | confirmed |
+| ☐ | The worker spins at 100% CPU once the agent link task is gone | `acp-worker/src/runtime.rs:161` | confirmed |
+| ☐ | The desktop's rotation recreates `MainActivity` (no `configChanges`) | `AndroidManifest.xml`, `DesktopScreen.kt:79-94` | confirmed |
+| ☐ | Diff parser: a removed `-- …` or added `++ …` line inside a hunk starts a new file | `desktop-tui/src/diff.rs:60-79` | confirmed |
+| ☐ | A panic leaves the outer terminal in Kitty keyboard and bracketed-paste mode | `desktop-tui/src/main.rs:69-84` | confirmed |
+| ☑ | The phone could drop a host's first frames (Welcome, Path, Agents, Sessions…): the link's readers ran before the engine knew the host. Seen as an e2e timeout on Linux CI; root cause found by Gemini. Readers now wait for the engine to keep the link; two tests fail without it | `mobile-ffi/src/engine/link.rs` | fixed |
+| ☐ | Host databases and blobs are created with the default umask (0o644), not owner-only like the phone's (Claude wrongly refuted this; Gemini showed `create_private` is only used for `mirror.db`) | `store-sqlite/src/{index,events,blobs,layout}.rs` | confirmed |
+| ☐ | The rest of round-0 §3.6, §6.1 and §10.2 (lock leaks, phantom `TurnEnded`, v1/v2 adapter bugs, `remove_host`, lock-screen approval races, the `approvals` test that cannot fail, …) | see the audit | each to be verified |
+
+## Phase B — performance of the streaming path
+
+Round-0 §5.1, §5.2 and §5.4: per-token clones and re-encoding in the worker,
+full messages broadcast on every flush, `synchronous = FULL`, a thread per
+store open, a full `view()` per frame in `mobile-ffi`, and a 5 s timer per
+host while the phone is away. These need measuring first: a reproducible
+benchmark of one long streamed reply, end to end.
+
+## Phase C — setup and operations
+
+Claude #1 and round-0 §2.3 and §9:
+- a shared config crate;
+- a default data directory;
+- `--help` everywhere;
+- `collie init` and `collie doctor`;
+- `service start|stop|logs`;
+- a readiness check before `collie update` declares success;
+- an empty state on the phone for a host without agents;
+- the first host added without typing an IP.
+
+## Phase D — Android and desktop UX
+
+Claude #2 and #3 and round-0 §6.2, §6.3 and §7:
+- a window theme that matches the UI, so there is no dark flash at launch;
+- the theme in Collie's own colours;
+- Android lint in CI;
+- Markdown defects;
+- copy, highlighting and jump-to-bottom;
+- terminal copy and scrollback;
+- desktop trackpad mode;
+- scrolling inside tall items in `collie-desktop`;
+- a licences screen.
+
+## Phase E — architecture (research, then the user decides)
+
+These would reverse decisions the user confirmed in `design.md`; each gets a
+written comparison (measured where possible) and a recommendation before
+anything changes:
+
+- **Terminal route A**: the VT on the host (libghostty-vt, Zig) and row
+  diffs, against a pure-Rust VT on the clients over hc's byte stream
+  (scrollback, selection and links come for free; Zig goes).
+- **The link**: four TCP connections per peer, against one connection with
+  a prioritised mux.
+- **Schema and storage**: one `SCHEMA_HASH` for the wire and the session
+  databases (a wire change empties every history), against separate wire
+  and storage versions, and how strict the wire should stay.
+- **Cross-host deadlock probing**: keep it, or replace it with bounded waits.

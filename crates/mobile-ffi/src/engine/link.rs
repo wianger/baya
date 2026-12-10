@@ -17,7 +17,7 @@ use core_schema::live::{LiveDown, LiveUp};
 use core_schema::term::{TermDown, TermUp};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Dialer, Msg, Target};
 
@@ -87,7 +87,7 @@ pub(crate) async fn follow<D: Dialer>(
         let link = Arc::new(link);
         let host = link.remote();
         let (decide, verdict) = oneshot::channel();
-        let Ok(linked) = open(&link, host, &msgs) else {
+        let Ok((linked, start)) = open(&link, host, &msgs) else {
             link.close(CloseReason::Protocol);
             tokio::time::sleep(retry).await;
             continue;
@@ -99,7 +99,11 @@ pub(crate) async fn follow<D: Dialer>(
             decide,
         });
         match verdict.await {
-            Ok(Verdict::Keep) => {}
+            // Only now does the host's first frame reach the engine: it has
+            // the host by now, so nothing the host says first is lost.
+            Ok(Verdict::Keep) => {
+                start.send_replace(true);
+            }
             Ok(Verdict::Duplicate(free)) => {
                 link.close(CloseReason::Normal);
                 // Woken when the other link ends; gone with the engine.
@@ -141,11 +145,17 @@ async fn watch<T: Transport>(
 }
 
 /// Starts the readers and writers of a new link's four channels.
+/// The link's four channels. Their readers hold every frame until the
+/// returned gate opens, which the caller does once the engine keeps the
+/// link: a host speaks first (Welcome, Path, Agents, …) and the engine must
+/// know the host before any of it arrives. A link that is not kept drops
+/// the gate unopened, and its readers end without a frame.
 fn open<T: Transport + 'static>(
     link: &Arc<T>,
     host: DeviceId,
     msgs: &mpsc::UnboundedSender<Msg>,
-) -> Result<Linked, core_ports::PortError> {
+) -> Result<(Linked, watch::Sender<bool>), core_ports::PortError> {
+    let (start, gate) = watch::channel(false);
     let close = {
         let link = link.clone();
         Arc::new(move |reason| link.close(reason))
@@ -155,6 +165,7 @@ fn open<T: Transport + 'static>(
         host,
         msgs.clone(),
         close.clone(),
+        gate.clone(),
         |c| Down::Control(Box::new(c)),
     );
     let live = duplex(
@@ -162,6 +173,7 @@ fn open<T: Transport + 'static>(
         host,
         msgs.clone(),
         close.clone(),
+        gate.clone(),
         Down::Live,
     );
     let term = duplex(
@@ -169,6 +181,7 @@ fn open<T: Transport + 'static>(
         host,
         msgs.clone(),
         close.clone(),
+        gate.clone(),
         Down::Term,
     );
     let bulk = duplex(
@@ -176,20 +189,24 @@ fn open<T: Transport + 'static>(
         host,
         msgs.clone(),
         close.clone(),
+        gate.clone(),
         Down::Bulk,
     );
     let pace = {
         let link = link.clone();
         Box::new(move |every| link.pace(every))
     };
-    Ok(Linked {
-        control,
-        live,
-        term,
-        bulk,
-        close: Box::new(move |reason| close(reason)),
-        pace,
-    })
+    Ok((
+        Linked {
+            control,
+            live,
+            term,
+            bulk,
+            close: Box::new(move |reason| close(reason)),
+            pace,
+        },
+        start,
+    ))
 }
 
 /// A channel's writer and reader: what the engine sends goes out, what
@@ -200,6 +217,7 @@ fn duplex<S, U, D>(
     host: DeviceId,
     msgs: mpsc::UnboundedSender<Msg>,
     close: Arc<dyn Fn(CloseReason) + Send + Sync>,
+    mut gate: watch::Receiver<bool>,
     down: fn(D) -> Down,
 ) -> mpsc::UnboundedSender<U>
 where
@@ -218,6 +236,9 @@ where
         let _ = sink.finish().await;
     });
     tokio::spawn(async move {
+        if gate.wait_for(|open| *open).await.is_err() {
+            return;
+        }
         while let Ok(Some(frame)) = source.recv().await {
             match codec::decode::<D>(&frame) {
                 Ok(frame) => {
@@ -243,5 +264,63 @@ impl Target {
         match self {
             Self::Seed(address) | Self::Known { address, .. } => address,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core_ports::Duplex as _;
+    use core_schema::control::Notice;
+    use testkit::MemTransport;
+
+    use super::*;
+
+    /// The host's side of a link whose host has already spoken on Ch0, as
+    /// collied does the moment a link is up.
+    async fn spoken() -> (Arc<MemTransport>, MemTransport, DeviceId) {
+        let phone = DeviceId::from_static("phone");
+        let host = DeviceId::from_static("host");
+        let (ours, theirs) = MemTransport::pair(phone, host);
+        let mut control = theirs.take(Channel::Control).unwrap();
+        let notice = Control::Notice(Notice::Agents(vec!["echo".to_owned()]));
+        control.send(codec::encode(&notice)).await.unwrap();
+        (Arc::new(ours), theirs, host)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_the_host_says_reaches_the_engine_before_the_link_is_kept() {
+        let (link, _theirs, host) = spoken().await;
+        let (msgs, mut inbox) = mpsc::unbounded_channel();
+        let (_linked, start) = open(&link, host, &msgs).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            inbox.try_recv().is_err(),
+            "a frame came before the engine knew the host"
+        );
+
+        start.send_replace(true);
+        let first = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+            .await
+            .expect("the frame once the link is kept")
+            .unwrap();
+        let Msg::Down {
+            host: from,
+            down: Down::Control(control),
+        } = first
+        else {
+            panic!("expected the host's Ch0 frame");
+        };
+        assert_eq!(from, host);
+        assert!(matches!(*control, Control::Notice(Notice::Agents(_))));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_that_is_not_kept_delivers_nothing() {
+        let (link, _theirs, host) = spoken().await;
+        let (msgs, mut inbox) = mpsc::unbounded_channel();
+        let (_linked, start) = open(&link, host, &msgs).unwrap();
+        drop(start);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(inbox.try_recv().is_err());
     }
 }
