@@ -67,24 +67,64 @@ fn main() -> ExitCode {
         Err(e) => return fail(&e.to_string()),
     };
     let mut terminal = ratatui::init();
-    let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let mut out = std::io::stdout();
-    let _ = execute!(out, EnableBracketedPaste);
-    if enhanced {
-        let _ = execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
-    }
+    let modes = Modes::enter();
     let result = runtime.block_on(run(&mut terminal, root, host, hc));
-    if enhanced {
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
-    }
-    let _ = execute!(out, DisableBracketedPaste);
+    drop(modes);
     ratatui::restore();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
+    }
+}
+
+/// The terminal modes the desktop turns on beyond ratatui's own: bracketed
+/// paste, and Kitty's disambiguated keys where the terminal has them. They
+/// are turned off once, however the desktop ends: when this is dropped, or
+/// first thing in a panic, before ratatui's hook leaves the alternate
+/// screen and the message is printed. Once only: popping the Kitty flags
+/// twice would pop the shell's own.
+struct Modes;
+
+static MODES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static KITTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Modes {
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering;
+        let mut out = std::io::stdout();
+        let _ = execute!(out, EnableBracketedPaste);
+        if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            let _ = execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            );
+            KITTY_ON.store(true, Ordering::SeqCst);
+        }
+        MODES_ON.store(true, Ordering::SeqCst);
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            Self::leave();
+            earlier(info);
+        }));
+        Self
+    }
+
+    fn leave() {
+        use std::sync::atomic::Ordering;
+        if !MODES_ON.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut out = std::io::stdout();
+        if KITTY_ON.swap(false, Ordering::SeqCst) {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(out, DisableBracketedPaste);
+    }
+}
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        Self::leave();
     }
 }
 

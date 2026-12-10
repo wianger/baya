@@ -261,3 +261,47 @@ fn a_reader_searches_the_index_beside_collied() {
         Err(PortError::NotFound)
     );
 }
+
+/// What a host keeps is its user's alone: the data directory, everything
+/// made in it, and every database and blob, whatever the umask, and even
+/// when the directory was made open beforehand.
+#[cfg(unix)]
+#[test]
+fn a_hosts_data_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (_dir, root) = root();
+    std::fs::create_dir_all(root.path()).unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let index = SqliteIndexStore::open(&root).unwrap();
+    drop(SqliteEventStore::create(&root, &contract::origin(ID)).unwrap());
+    let blob = block_on(core_ports::BlobStore::put(
+        &FileBlobStore::new(root.blobs_dir()),
+        b"secret".to_vec(),
+        "text/plain".to_owned(),
+    ))
+    .unwrap();
+    root.keep_host(core_schema::ids::DeviceId::from_static("h1"))
+        .unwrap();
+    drop(index);
+
+    for dir in [
+        root.path().to_owned(),
+        root.sessions_dir(),
+        root.blobs_dir(),
+    ] {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    let blob = root.blob_path(blob.hash);
+    for file in [
+        root.index_path(),
+        root.session_path(ID),
+        root.host_path(),
+        blob.clone(),
+    ] {
+        assert_eq!(mode(&file), 0o600, "{}", file.display());
+    }
+    assert_eq!(mode(blob.parent().unwrap()), 0o700);
+}

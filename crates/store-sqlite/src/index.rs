@@ -1,4 +1,3 @@
-use std::fs;
 use std::future::Future;
 use std::path::Path;
 
@@ -79,8 +78,12 @@ impl SqliteIndexStore {
             path: path.clone(),
             source,
         };
-        fs::create_dir_all(root.path()).map_err(|source| OpenError::Io {
+        crate::layout::make_private(root.path()).map_err(|source| OpenError::Io {
             path: root.path().to_owned(),
+            source,
+        })?;
+        crate::layout::create_private(&path).map_err(|source| OpenError::Io {
+            path: path.clone(),
             source,
         })?;
         let mut conn = Self::connect(&path).map_err(err)?;
@@ -91,13 +94,11 @@ impl SqliteIndexStore {
         if recreated {
             if version != 0 {
                 drop(conn);
-                for suffix in ["", "-wal", "-shm"] {
-                    match fs::remove_file(format!("{}{suffix}", path.display())) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(source) => return Err(OpenError::Io { path, source }),
-                    }
-                }
+                crate::layout::remove_db(&path)?;
+                crate::layout::create_private(&path).map_err(|source| OpenError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
                 conn = Self::connect(&path).map_err(err)?;
             }
             let tx = conn

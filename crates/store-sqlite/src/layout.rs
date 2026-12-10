@@ -88,6 +88,44 @@ pub(crate) fn create_private(path: &Path) -> io::Result<()> {
     options.open(path).map(drop)
 }
 
+/// Creates a directory and any missing parents, each owner-only on Unix
+/// (existing ones are left as they are).
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Makes the data directory owner-only on Unix, however it was made: its
+/// sessions, prompts, diffs and blobs are the user's alone. (On Windows the
+/// user's profile already is.)
+pub(crate) fn make_private(dir: &Path) -> io::Result<()> {
+    create_private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Opens a new file for writing, owner-only on Unix; fails if it exists.
+pub(crate) fn create_new_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// Deletes a database and its write-ahead files, the database first, so a
 /// crash part way leaves nothing that looks whole. Missing files are no error.
 pub(crate) fn remove_db(path: &Path) -> Result<(), OpenError> {
@@ -194,8 +232,12 @@ impl StoreRoot {
     pub fn keep_host(&self, host: DeviceId) -> Result<(), OpenError> {
         let path = self.host_path();
         let temp = self.root.join("host.new");
-        let written = fs::create_dir_all(&self.root)
-            .and_then(|()| fs::File::create(&temp))
+        let written = make_private(&self.root)
+            .and_then(|()| {
+                // A crash may have left it; it is replaced whole.
+                let _ = fs::remove_file(&temp);
+                create_new_private(&temp)
+            })
             .and_then(|mut file| {
                 writeln!(file, "{host}")?;
                 file.sync_all()

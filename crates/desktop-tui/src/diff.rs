@@ -41,17 +41,56 @@ struct File {
     hunks: Vec<Hunk>,
 }
 
-fn range_start(text: &str) -> u32 {
-    text.trim_start_matches(['-', '+'])
-        .split(',')
+/// A hunk range, `-a,b` or `+c,d`: where it starts and how many lines it
+/// covers (a missing count is one line).
+fn range(text: &str) -> (u32, u32) {
+    let mut parts = text.trim_start_matches(['-', '+']).split(',');
+    let start = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let count = parts
         .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(1)
+        .map_or(Some(1), |n| n.parse().ok())
+        .unwrap_or(1);
+    (start, count)
 }
 
+/// Inside a hunk every line belongs to it, whatever it starts with: a
+/// removed `-- comment` is `--- comment`, an added `++x` is `+++x`. Only the
+/// line counts in the `@@` header say where a hunk ends, so only past them
+/// can a line start a file.
 fn parse(patch: &str) -> Vec<File> {
     let mut files: Vec<File> = Vec::new();
+    // Lines the current hunk still has: old side, new side.
+    let mut left = (0u32, 0u32);
     for line in patch.lines() {
+        if left != (0, 0) {
+            let (kind, text) = match line.as_bytes().first() {
+                Some(b'+') => (Kind::Added, &line[1..]),
+                Some(b'-') => (Kind::Removed, &line[1..]),
+                Some(b' ') => (Kind::Context, &line[1..]),
+                // A context line whose space a tool trimmed.
+                None => (Kind::Context, ""),
+                // `\ No newline at end of file`: about the line before.
+                Some(b'\\') => continue,
+                // The hunk said more lines than it had: it is over.
+                Some(_) => {
+                    left = (0, 0);
+                    (Kind::Context, "")
+                }
+            };
+            if left != (0, 0) {
+                match kind {
+                    Kind::Added => left.1 = left.1.saturating_sub(1),
+                    Kind::Removed => left.0 = left.0.saturating_sub(1),
+                    Kind::Context => {
+                        left = (left.0.saturating_sub(1), left.1.saturating_sub(1));
+                    }
+                }
+                if let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
+                    hunk.lines.push((kind, text.to_owned()));
+                }
+                continue;
+            }
+        }
         if let Some(names) = line.strip_prefix("diff --git ") {
             files.push(File {
                 path: names.rsplit(" b/").next().unwrap_or(names).to_owned(),
@@ -80,8 +119,9 @@ fn parse(patch: &str) -> Vec<File> {
         } else if let Some(rest) = line.strip_prefix("@@ ") {
             let (ranges, heading) = rest.split_once(" @@").unwrap_or((rest, ""));
             let mut parts = ranges.split_whitespace();
-            let old_start = parts.next().map_or(1, range_start);
-            let new_start = parts.next().map_or(1, range_start);
+            let (old_start, old_count) = parts.next().map_or((1, 1), range);
+            let (new_start, new_count) = parts.next().map_or((1, 1), range);
+            left = (old_count, new_count);
             if files.is_empty() {
                 files.push(File {
                     path: String::new(),
@@ -96,15 +136,6 @@ fn parse(patch: &str) -> Vec<File> {
                     lines: Vec::new(),
                 });
             }
-        } else if let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
-            let (kind, text) = match line.chars().next() {
-                Some('+') => (Kind::Added, &line[1..]),
-                Some('-') => (Kind::Removed, &line[1..]),
-                Some(' ') => (Kind::Context, &line[1..]),
-                // `\ No newline at end of file` and stray lines.
-                _ => continue,
-            };
-            hunk.lines.push((kind, text.to_owned()));
         }
     }
     files
@@ -534,5 +565,60 @@ index 1..2 100644
         let patch = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n";
         let rows = text(&render(patch, 60, &mut Highlighter::default()));
         assert_eq!(rows, ["notes.txt  +1 -1", "1 - old", "1 + new"]);
+    }
+
+    /// Every line of every hunk, as (kind, text), file by file.
+    fn parsed(patch: &str) -> Vec<(String, Vec<(Kind, String)>)> {
+        parse(patch)
+            .into_iter()
+            .map(|f| (f.path, f.hunks.into_iter().flat_map(|h| h.lines).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn lines_that_look_like_headers_inside_a_hunk_stay_in_it() {
+        let patch = "\
+diff --git a/conf.yml b/conf.yml
+--- a/conf.yml
++++ b/conf.yml
+@@ -1,5 +1,4 @@
+---
+-- old comment
++++ new
+ keep
+
+-x
++y
+diff --git a/next.rs b/next.rs
+--- a/next.rs
++++ b/next.rs
+@@ -1 +1 @@
+-a
+\\ No newline at end of file
++b
+";
+        let files = parsed(patch);
+        assert_eq!(files.len(), 2, "{files:#?}");
+        assert_eq!(files[0].0, "conf.yml");
+        assert_eq!(
+            files[0].1,
+            [
+                (Kind::Removed, "--".to_owned()),
+                (Kind::Removed, "- old comment".to_owned()),
+                (Kind::Added, "++ new".to_owned()),
+                (Kind::Context, "keep".to_owned()),
+                (Kind::Context, String::new()),
+                (Kind::Removed, "x".to_owned()),
+                (Kind::Added, "y".to_owned()),
+            ]
+        );
+        assert_eq!(files[1].0, "next.rs");
+        assert_eq!(
+            files[1].1,
+            [
+                (Kind::Removed, "a".to_owned()),
+                (Kind::Added, "b".to_owned())
+            ]
+        );
     }
 }

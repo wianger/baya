@@ -142,7 +142,7 @@ impl SqliteEventStore {
             path: path.clone(),
             source,
         };
-        fs::create_dir_all(root.sessions_dir()).map_err(io_err)?;
+        crate::layout::create_private_dir(root.sessions_dir().as_ref()).map_err(io_err)?;
         if path.exists() {
             return Err(OpenError::Exists(path));
         }
@@ -185,6 +185,10 @@ impl SqliteEventStore {
 
     fn initialize(path: &Path, origin: &SessionOrigin) -> Result<Connection, OpenError> {
         let err = sqlite_err(path);
+        crate::layout::create_private(path).map_err(|source| OpenError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
         let mut conn = Connection::open_with_flags(path, flags() | OpenFlags::SQLITE_OPEN_CREATE)
             .map_err(&err)?;
         let mode: String = conn

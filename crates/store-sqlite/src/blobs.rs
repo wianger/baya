@@ -142,12 +142,10 @@ impl Inner {
     /// Each call opens its own handle, so locks taken by different threads
     /// are independent.
     fn lock(&self, kind: Lock) -> io::Result<File> {
-        fs::create_dir_all(&self.dir)?;
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(LOCK_FILE))?;
+        crate::layout::create_private_dir(&self.dir)?;
+        let path = self.dir.join(LOCK_FILE);
+        crate::layout::create_private(&path)?;
+        let file = File::options().write(true).open(path)?;
         match kind {
             Lock::Shared => file.lock_shared()?,
             Lock::Exclusive => file.lock()?,
@@ -162,14 +160,14 @@ impl Inner {
             return Ok(());
         }
         let tmp_dir = self.dir.join("tmp");
-        fs::create_dir_all(&tmp_dir)?;
+        crate::layout::create_private_dir(&tmp_dir)?;
         let tmp = tmp_dir.join(self.unique());
         let written = (|| {
-            let mut file = File::create_new(&tmp)?;
+            let mut file = crate::layout::create_new_private(&tmp)?;
             file.write_all(&zstd::bulk::compress(bytes, ZSTD_LEVEL)?)?;
             file.sync_all()?;
             let parent = path.parent().expect("blob paths have a parent");
-            fs::create_dir_all(parent)?;
+            crate::layout::create_private_dir(parent)?;
             fs::rename(&tmp, &path)?;
             sync_dir(parent)
         })();
