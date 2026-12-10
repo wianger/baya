@@ -7,7 +7,7 @@
     <string name="desktop_back">Back</string>
     <string name="desktop_retry">Try again</string>
     <string name="desktop_slow">Slow network</string>
-    <string name="desktop_relayed">Relayed: lower quality</string>
+    <string name="desktop_relayed">This phone reaches the host through a relay, which cannot carry the desktop. It opens once the two are connected directly.</string>
     <string name="desktop_keyboard_show">Show keyboard</string>
     <string name="desktop_keyboard_hide">Hide keyboard</string>
     <string name="desktop_close">Close desktop</string>

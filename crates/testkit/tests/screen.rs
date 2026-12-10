@@ -9,8 +9,11 @@ mod support;
 
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
 use core_ports::ScreenRequest;
-use core_schema::control::{Reply, Request};
+use core_schema::control::{PathKind, Reply, Request};
+use core_schema::ids::DeviceId;
 use support::phone::{Phone, start_daemon_with};
 use term_herdr::HcCommand;
 use testkit::{FAKE_SCREEN_PORT, FakeScreenBackend, ScreenCall};
@@ -27,6 +30,13 @@ fn wanted() -> ScreenRequest {
         height: 1080,
         fps: 60,
     }
+}
+
+/// Phones `ns`, each reached as `path`.
+fn paths(ns: &[u8], path: &PathKind) -> BTreeMap<DeviceId, PathKind> {
+    ns.iter()
+        .map(|&n| (Phone::known(n).id, path.clone()))
+        .collect()
 }
 
 fn no_hc(root: &std::path::Path) -> HcCommand {
@@ -56,7 +66,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
     peers.roster(
         [1, 2].map(Phone::known).into(),
-        std::collections::BTreeMap::new(),
+        paths(&[1, 2], &PathKind::Direct),
     );
     // A screen left from before the daemon goes first.
     calls_until(&backend, |c| c == [ScreenCall::Stop]).await;
@@ -147,7 +157,7 @@ async fn a_host_without_a_remote_desktop_says_so() {
     let dir = support::scratch();
     let root = dir.path();
     let (host, peers, _seen) = start_daemon_with(root, no_hc(root), None).await;
-    peers.roster([Phone::known(1)].into(), std::collections::BTreeMap::new());
+    peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
     let mut a = Phone::connect(1, host, &peers).await;
     let refused = a.ask(START).await;
     assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
@@ -161,7 +171,7 @@ async fn a_failed_pairing_is_reported() {
     let backend = FakeScreenBackend::default();
     backend.refuse_pairing();
     let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
-    peers.roster([Phone::known(1)].into(), std::collections::BTreeMap::new());
+    peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
     let mut a = Phone::connect(1, host, &peers).await;
     assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
     let refused = a
@@ -170,4 +180,40 @@ async fn a_failed_pairing_is_reported() {
         })
         .await;
     assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn the_screen_streams_over_a_direct_path_only() {
+    let dir = support::scratch();
+    let root = dir.path();
+    let backend = FakeScreenBackend::default();
+    let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
+    let relay = PathKind::Relay {
+        region: "nue".to_owned(),
+    };
+    peers.roster([Phone::known(1)].into(), paths(&[1], &relay));
+    calls_until(&backend, |c| c == [ScreenCall::Stop]).await;
+    let mut a = Phone::connect(1, host, &peers).await;
+
+    // Through a relay, or reached no one knows how: refused, the streamer
+    // untouched.
+    let refused = a.ask(START).await;
+    assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+    peers.roster([Phone::known(1)].into(), BTreeMap::new());
+    let unknown = a.ask(START).await;
+    assert!(matches!(unknown, Reply::Refused(_)), "{unknown:?}");
+    assert_eq!(backend.calls(), [ScreenCall::Stop]);
+
+    // Direct, it streams; the path turning to a relay takes the screen
+    // away, with the phone still linked.
+    peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
+    assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
+    peers.roster([Phone::known(1)].into(), paths(&[1], &relay));
+    calls_until(&backend, |c| {
+        c.last() == Some(&ScreenCall::Stop) && c.len() == 3
+    })
+    .await;
+    assert_eq!(backend.up(), None);
+    assert_eq!(a.ask(Request::ScreenStop).await, Reply::Done);
 }

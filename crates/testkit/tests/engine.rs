@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cockpitd::daemon::Handle;
 use core_ports::ScreenRequest;
 use core_reducer::TimelineItem;
-use core_schema::control::{NewSession, Place, Reply, SessionCommand};
+use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId};
 use core_schema::worker::WorkerReply;
@@ -443,6 +443,11 @@ async fn the_engine_asks_for_the_desktop() {
         ..term_herdr::HcCommand::default()
     };
     let (host, peers, _seen) = start_daemon_with(&root, hc, Some(backend.clone())).await;
+    // The desktop streams over a direct path only.
+    peers.roster(
+        vec![Phone::known(1)],
+        [(Phone::known(1).id, PathKind::Direct)].into(),
+    );
     let up = Arc::new(AtomicBool::new(true));
     let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
     engine.add_host("desk".to_owned());

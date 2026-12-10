@@ -14,4 +14,5 @@
     <string name="hosts_title">Hosts</string>
     <string name="hosts_repos">Repositories: %1$s</string>
     <string name="hosts_desktop">Desktop</string>
+    <string name="hosts_desktop_direct_only">The desktop opens over a direct path only</string>
 </resources>

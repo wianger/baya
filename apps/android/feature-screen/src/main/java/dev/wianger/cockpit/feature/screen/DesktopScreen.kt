@@ -48,7 +48,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.cockpit.core.Cockpit
-import dev.wianger.cockpit.core.Path
 import dev.wianger.cockpit.moonlight.Moonlight
 import dev.wianger.cockpit.ui.R as Icons
 
@@ -118,16 +117,11 @@ fun DesktopScreen(
             Desktop.Waiting -> Progress(stringResource(R.string.desktop_starting))
             is Desktop.Working -> Progress(stringResource(shown.step.label()))
             is Desktop.Stopped -> Stopped(shown.why, retry = model::retry, onBack = onBack)
+            Desktop.Relayed -> Stopped(stringResource(R.string.desktop_relayed), retry = model::retry, onBack = onBack)
             is Desktop.Streaming -> {
                 val slow = shown.poor || (target?.rttMs ?: 0) > SLOW_RTT_MS
-                val relayed = target?.path is Path.Relayed
                 Controls(
-                    notice =
-                        when {
-                            slow -> stringResource(R.string.desktop_slow)
-                            relayed -> stringResource(R.string.desktop_relayed)
-                            else -> null
-                        },
+                    notice = if (slow) stringResource(R.string.desktop_slow) else null,
                     typing = typing,
                     onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
                     onClose = onBack,

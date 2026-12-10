@@ -18,13 +18,13 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,28 +50,28 @@ internal sealed interface Desktop {
     data class Stopped(
         val why: String,
     ) : Desktop
+
+    /**
+     * The phone reaches the host through a relay, where a stream would show
+     * nothing and slow everything else down; it may be tried again once the
+     * path is direct.
+     */
+    data object Relayed : Desktop
 }
 
 internal enum class Step { Starting, Pairing, Launching, Connecting }
 
-/** How a stream looks on a path: all the phone shows when direct, less through a relay. */
+/** The stream: all the phone shows, as smooth as it shows it. Only ever direct (design §8). */
 internal fun settingsFor(
-    path: Path?,
     width: Int,
     height: Int,
-): StreamSettings =
-    if (path == Path.Direct) {
-        StreamSettings(width, height, DIRECT_FPS, DIRECT_KBPS)
-    } else {
-        // Relayed or not yet known: every packet shares one TCP stream to
-        // the relay, so few frames, and few bits for them.
-        StreamSettings(width, height, RELAY_FPS, RELAY_KBPS)
-    }
+) = StreamSettings(width, height, FPS, KBPS)
 
-private const val DIRECT_FPS = 60
-private const val DIRECT_KBPS = 20_000
-private const val RELAY_FPS = 30
-private const val RELAY_KBPS = 4_000
+private const val FPS = 60
+private const val KBPS = 20_000
+
+/** The host is no longer reached directly. */
+private class NotDirect : Exception()
 
 /** Cleanup on the host outlives the screen that started it. */
 private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -154,7 +154,8 @@ internal class DesktopModel(
                     .firstOrNull { it.id == host }
                     ?: throw MoonlightException(OFFLINE)
             if (!target.linked) throw MoonlightException(OFFLINE)
-            val settings = settingsFor(target.path, width, height)
+            if (target.path != Path.Direct) throw NotDirect()
+            val settings = settingsFor(width, height)
             // Seen through, or the host's screen could stay up unknown.
             val started =
                 withContext(NonCancellable) { cockpit.screenStart(host, settings.width, settings.height, settings.fps) }
@@ -184,10 +185,24 @@ internal class DesktopModel(
             launched.start(holder.surface, Listener(launched))
             connection.value = launched
             stateFlow.value = Desktop.Streaming(poor = false)
-            awaitCancellation()
+            // Until the link drops or turns to a relay; the host takes its
+            // screen away then too.
+            val left =
+                cockpit.hosts.first { now ->
+                    now.hosts.none {
+                        it.id == host &&
+                            it.linked &&
+                            it.path == Path.Direct
+                    }
+                }
+            if (left.hosts.any { it.id == host && it.linked }) throw NotDirect()
+            throw MoonlightException(OFFLINE)
         } catch (e: MoonlightException) {
             Log.w(TAG, "the desktop stopped", e)
-            stopped(e.message.orEmpty())
+            stopped(Desktop.Stopped(e.message.orEmpty()))
+        } catch (_: NotDirect) {
+            Log.i(TAG, "the host is reached through a relay")
+            stopped(Desktop.Relayed)
         } finally {
             connection.value = null
             withContext(NonCancellable) { cleanUp(prepared, screen) }
@@ -232,10 +247,10 @@ internal class DesktopModel(
         }
     }
 
-    private fun stopped(why: String) {
+    private fun stopped(why: Desktop) {
         synchronized(lock) {
             // Only a surface still there shows why; a new one starts afresh.
-            if (surface != null) stateFlow.value = Desktop.Stopped(why)
+            if (surface != null) stateFlow.value = why
         }
     }
 
@@ -248,7 +263,7 @@ internal class DesktopModel(
                 run?.cancel()
                 run = null
             }
-            stopped(why)
+            stopped(Desktop.Stopped(why))
         }
 
         override fun poor(poor: Boolean) {

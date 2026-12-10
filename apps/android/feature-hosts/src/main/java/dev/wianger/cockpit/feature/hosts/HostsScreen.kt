@@ -103,7 +103,8 @@ private fun HostCard(
                     modifier = Modifier.weight(1f),
                 )
                 if (host.linked && host.desktop) {
-                    TextButton(onClick = desktop) {
+                    // The desktop streams over a direct path only.
+                    TextButton(onClick = desktop, enabled = host.path == Path.Direct) {
                         Icon(painterResource(Icons.drawable.ic_monitor), null, Modifier.padding(end = 6.dp))
                         Text(stringResource(R.string.hosts_desktop))
                     }
@@ -118,6 +119,12 @@ private fun HostCard(
                         is Path.Relayed -> stringResource(R.string.hosts_path_relay, path.region)
                     },
                 )
+            }
+            if (host.linked &&
+                host.desktop &&
+                host.path != Path.Direct
+            ) {
+                Text(stringResource(R.string.hosts_desktop_direct_only))
             }
             host.rttMs?.let { Text(stringResource(R.string.hosts_rtt, it)) }
             if (host.agents.isNotEmpty()) Text(stringResource(R.string.hosts_agents, host.agents.joinToString()))

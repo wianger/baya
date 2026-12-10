@@ -6,6 +6,9 @@
 //! refused while one holds the screen. The holder's link dropping takes
 //! the screen away, as does the daemon starting: a screen left over from
 //! a daemon that died shows nobody anything.
+//!
+//! Each call reaches the actor when it is made, not when its answer is
+//! awaited: the actor sees calls in the daemon's order.
 
 use core_ports::{ScreenBackend, ScreenRequest};
 use core_schema::control::Reply;
@@ -49,52 +52,72 @@ impl Screens {
         Self { calls }
     }
 
-    async fn ask(&self, call: impl FnOnce(oneshot::Sender<Reply>) -> Call) -> Reply {
-        let (done, answer) = oneshot::channel();
-        if self.calls.send(call(done)).is_err() {
-            return Reply::Refused("the remote desktop is not running".to_owned());
+    /// Sends `call` now; the answer is awaited later.
+    fn ask(
+        &self,
+        call: Call,
+        answer: oneshot::Receiver<Reply>,
+    ) -> impl Future<Output = Reply> + use<> {
+        let sent = self.calls.send(call).is_ok();
+        async move {
+            if !sent {
+                return Reply::Refused("the remote desktop is not running".to_owned());
+            }
+            answer
+                .await
+                .unwrap_or_else(|_| Reply::Refused("the remote desktop is not running".to_owned()))
         }
-        answer
-            .await
-            .unwrap_or_else(|_| Reply::Refused("the remote desktop is not running".to_owned()))
     }
 
-    pub(crate) async fn start(&self, peer: Holder, request: ScreenRequest) -> Reply {
-        self.ask(|done| Call::Start {
-            peer,
-            request,
-            done,
-        })
-        .await
+    pub(crate) fn start(
+        &self,
+        peer: Holder,
+        request: ScreenRequest,
+    ) -> impl Future<Output = Reply> + use<> {
+        let (done, answer) = oneshot::channel();
+        self.ask(
+            Call::Start {
+                peer,
+                request,
+                done,
+            },
+            answer,
+        )
     }
 
     /// `peer`, known to the network as `name` at `addrs`, pairs with `pin`.
-    pub(crate) async fn pair(
+    pub(crate) fn pair(
         &self,
         peer: Holder,
         pin: String,
         name: String,
         addrs: Vec<String>,
-    ) -> Reply {
-        self.ask(|done| Call::Pair {
-            peer,
-            pin,
-            name,
-            addrs,
-            done,
-        })
-        .await
+    ) -> impl Future<Output = Reply> + use<> {
+        let (done, answer) = oneshot::channel();
+        self.ask(
+            Call::Pair {
+                peer,
+                pin,
+                name,
+                addrs,
+                done,
+            },
+            answer,
+        )
     }
 
-    pub(crate) async fn stop(&self, peer: Holder) -> Reply {
-        self.ask(|done| Call::Stop {
-            peer,
-            done: Some(done),
-        })
-        .await
+    pub(crate) fn stop(&self, peer: Holder) -> impl Future<Output = Reply> + use<> {
+        let (done, answer) = oneshot::channel();
+        self.ask(
+            Call::Stop {
+                peer,
+                done: Some(done),
+            },
+            answer,
+        )
     }
 
-    /// `peer`'s link is gone: a screen it holds goes too.
+    /// `peer`'s link is gone, or no longer direct: a screen it holds goes.
     pub(crate) fn gone(&self, peer: Holder) {
         let _ = self.calls.send(Call::Stop { peer, done: None });
     }

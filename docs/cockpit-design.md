@@ -216,10 +216,9 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 - 控制走 Ch0：`ScreenStart{w,h,fps}` → 虚拟显示器以手机的尺寸与刷新率**放在主机自己的屏幕旁边**（主机的屏幕从不改动、始终亮着），Sunshine 只采集它（`output_name`）；`ScreenPair{pin}` 经 Sunshine 本机 Web API 完成一次性 PIN 配对；`ScreenStop` 或 Ch0 断开即把虚拟显示器移出桌面。
 - `cockpit screen setup`（管理员运行一次）准备 Sunshine：端口、Web 账户、只采集虚拟显示器、不改显示布局、防火墙只放行 Tailnet。
 - 主机的 `Welcome` 带 `desktop`（cockpitd 装配了屏幕后端即为真）；手机只对这样的已连主机显示“桌面”。
-- **DERP 反压底线**（预设由手机按路径选，`ScreenStart` 带上帧率，码率随 Moonlight 的 launch 下发）：
-  - `Direct`（直连 UDP）：手机整屏尺寸、60 fps、20 Mbps，零干预。
-  - 经 DERP 或路径未知（该对端的全部 WireGuard 流量共用一条到 DERP 的 TCP）：30 fps、4 Mbps；画面角落标明“经中继”。FEC 比例是 Sunshine 的全局配置、改动须重启 Sunshine，不随会话切换。
-  - 串流期间 Moonlight 报告网络跟不上、或 Ch0 心跳 RTT 超过 250 ms 时，画面角落提示“网络较慢”。视频走 Sunshine 自己的 UDP，从不进入 Ch0，拖不死控制与审批。
+- **只走直连，从不经中继**：连通性完全交给 Tailscale，直连与否只看它的 LocalAPI。主机只对它报告为 `Direct` 的客户端开屏（中继或路径未知都拒绝），客户端的路径转为中继时立即撤屏；手机在中继路径上让“桌面”不可用并说明原因，串流中路径转为中继即停流。Cockpit 不自建中继，也不为桌面另找通道。
+  - 直连预设：手机整屏尺寸、60 fps、20 Mbps。
+  - 串流期间 Moonlight 报告网络跟不上、或 Ch0 心跳 RTT 超过 250 ms 时，画面角落提示“网络较慢”。
 
 ## 9. mobile-ffi + Android
 - **mobile-ffi**（UniFFI proc-macro，cargo-ndk 构建 arm64-v8a + x86_64）：
@@ -258,7 +257,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 | P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、进程脱离、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 cockpitd 后重启能重连全部存活 worker 并清理已死 worker |
 | P6 | **net-tailscale**（冻结 Hello、4 通道 `ConnEpoch` 连接组、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径、`PeerWelcome` 主机清单、Ch0 心跳）+ cockpitd（index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale（本机回环真实 TCP + 假 LocalAPI，另附真实 Windows / Linux LocalAPI 冒烟）：`WhoIs` 拒绝 `ShareeNode` 与未授权用户 / Tag；`VersionMismatch` 返回可读版本；4 通道归组正常，任一子流断开或 Ch0 心跳超时时其余连接被原子关闭；节点移出 1 s 内踢断全部连接；Bulk 连续传输大 Blob 期间 Ch0 与 Ch2 帧延迟不受拖累。双客户端并发审批仅一生效、另一端收到 Cancel；`index.db` 删库重建后 reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
-| P8 | Ch3（Sunshine 仅绑定 Tailscale 接口、Ch0 虚拟屏启停与 PIN 配对、DERP 反压底线） | Direct 下 60 fps 无黑屏；DERP 下自动切到无 FEC 低码率预设且文字可读，串流期间 Ch0 审批不受拖累；Ch0 断开后虚拟屏被销毁 |
+| P8 | Ch3（Sunshine 只放行 Tailnet、Ch0 虚拟屏启停与 PIN 配对、只走直连） | Direct 下 60 fps 无黑屏、串流期间 Ch0 不受拖累；中继路径上拒绝开屏，串流中转为中继即撤屏停流；Ch0 断开后虚拟屏被销毁 |
 | P9 | desktop-tui | cockpitd 重启期间持续刷新 |
 | P10 | 切换：删除旧目录，重写 README/PROTOCOL.md、release workflow（acp-worker/cockpitd/cockpit × Win/Linux、签名 APK） | 全新机器从加入 Tailnet 到锁屏审批成功 |
 
@@ -276,7 +275,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 1. `cargo test --workspace`（Linux）+ Windows 侧经 pwsh.exe `cargo test`；`xtask check-layers`；`cargo deny check`。
 2. `tests/e2e`（全内存）：建会话 → 流式输出（含中途 attach 走 LiveSnapshot）→ 审批竞争 → Cancel → 断线增量重连 → 版本失配断开 → 移出 Tailnet 踢线。
 3. `contracts/` 黄金向量：Rust 生成，Kotlin 单测校验 Hello / Reject、帧与终端快照解码。
-4. 实机（需要用户配合）：WSL Linux + Windows 两台主机 + 一台 Android（同一 Tailnet）：添加主机 → 双主机进 Inbox → 各起 claude/codex 会话 → 锁屏审批 → 其他设备通知被撤销 → 切网后只拉增量 → 终端缩放/接管/中文 IME/Emoji → 远程桌面在 Direct 与 DERP 下各验收一次 → 把一台客户端移出 Tailnet 后立即被踢。
+4. 实机（需要用户配合）：WSL Linux + Windows 两台主机 + 一台 Android（同一 Tailnet）：添加主机 → 双主机进 Inbox → 各起 claude/codex 会话 → 锁屏审批 → 其他设备通知被撤销 → 切网后只拉增量 → 终端缩放/接管/中文 IME/Emoji → 远程桌面在 Direct 下验收、在 DERP 下确认被拒 → 把一台客户端移出 Tailnet 后立即被踢。
 
 ## 实现记录
 
@@ -975,4 +974,18 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - TLS 1.3 下 Conscrypt 用 Keystore 密钥做 RSA-PSS 签名时，自己填充、再请密钥做裸 RSA：客户端密钥加上 `PURPOSE_DECRYPT` 与 `ENCRYPTION_PADDING_NONE`。
   - `HttpURLConnection` 把读完的连接留在 keep-alive 池里，而 Sunshine 的 HTTPS 一直服务这条闲置连接、不再接受新的，此后任何 HTTPS 握手都挂起（直到重启 Sunshine）：每个请求带 `Connection: close`。
   - 键盘改为覆盖画面底部（不再整体缩小画面），键盘按钮按输入法实际可见与否切换；错误页的“返回”在黑底上改为白色。
+
+### 2026-12-10 · P8 收尾：桌面只走直连（用户决定）
+
+- **实测 DERP 撑不住桌面**（用防火墙临时禁止 Windows 上 tailscaled 的 UDP，强制所有对端走 DERP，测完删除规则）：Windows ↔ WSL 经 DERP nue 吞吐约 10.8 KB/s；手机 ↔ 主机经 DERP sfo，4 Mbps 与 1.5 Mbps 都在关键帧上整段丢帧（`Waiting for IDR` 不止），600 kbps 时连 RTSP 握手都失败；串流期间 Ch0 往返从约 350 ms 升到 1349 ms，会拖慢审批。
+- **用户决定：完全不使用中继，完全依赖 Tailscale**。正文 §8 与 P8 验收随之改写：
+  - cockpitd 只对路径为 `Direct` 的客户端执行 `ScreenStart`（中继或未知都以“只走直连”拒绝）；`roster` 报告某客户端路径不再直连时，它持有的屏立即撤下。`Screens` 的调用在发出时就进入 actor 队列，撤屏不会被尚在途中的开屏越过。
+  - 手机：主机卡片上的“桌面”在非直连时禁用并注明“桌面只在直连时可用”；打开前再确认一次路径；串流中路径转为中继即停流，显示中继承载不了画面、直连后可重试。中继预设与“经中继”提示删除。
+  - 原“DERP 下切到无 FEC 低码率预设”的偏离记录作废。
+- **测试**：e2e `the_screen_streams_over_a_direct_path_only`：中继与未知路径被拒且后端未被调用；直连开屏后路径转为中继即撤屏（去掉撤屏那行时失败）。其余 screen 与 engine e2e 改为给手机直连路径。
+- **真机**（每次核对内屏 2560x1440@240）：
+  - 串流中强杀应用：Ch0 断开，约 1 s 内虚拟显示器下桌。
+  - 串流中把路径切到 DERP：手机停流并显示原因，虚拟显示器下桌；主机卡片“桌面”禁用、点按无反应。删除规则约 3 s 后恢复直连，再打开 700–800 ms 出第一帧。
+  - 直连串流且画面持续变化时，Windows 到手机的 Tailscale 往返 6–23 ms（空闲时 8–103 ms），零丢帧：Ch0 不受拖累。
+- **主机端测量脚本的教训**：虚拟显示器每次重载后 GDI 名会变（本次为 DISPLAY11 → DISPLAY13），核对显示器须枚举全部，不能写死名字。
 

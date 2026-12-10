@@ -13,7 +13,9 @@ use core_ports::{
     WorkerIpc,
 };
 use core_schema::codec;
-use core_schema::control::{Control, KnownPeer, Notice, PeerRole, PendingApproval, Reply, Request};
+use core_schema::control::{
+    Control, KnownPeer, Notice, PathKind, PeerRole, PendingApproval, Reply, Request,
+};
 use core_schema::event::{ApprovalResolved, Decision, Event};
 use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
@@ -190,22 +192,27 @@ where
                         self.search((peer, id), query, limit);
                     }
                     Request::ScreenStart { width, height, fps } if conn.is_client() => {
-                        self.screen_call(peer, id, move |screens| async move {
-                            screens
-                                .start(peer, ScreenRequest { width, height, fps })
-                                .await
-                        });
+                        // A stream through a relay starves Ch0 and shows
+                        // nothing (design §8): direct paths only.
+                        if self.paths.get(&conn.peer.id) == Some(&PathKind::Direct) {
+                            let request = ScreenRequest { width, height, fps };
+                            self.screen_call(peer, id, |screens| screens.start(peer, request));
+                        } else {
+                            self.reply(
+                                peer,
+                                id,
+                                Reply::Refused(
+                                    "the remote desktop streams over a direct path only".to_owned(),
+                                ),
+                            );
+                        }
                     }
                     Request::ScreenPair { pin } if conn.is_client() => {
                         let (name, addrs) = (conn.peer.label.clone(), conn.peer.addrs.clone());
-                        self.screen_call(peer, id, move |screens| async move {
-                            screens.pair(peer, pin, name, addrs).await
-                        });
+                        self.screen_call(peer, id, |screens| screens.pair(peer, pin, name, addrs));
                     }
                     Request::ScreenStop if conn.is_client() => {
-                        self.screen_call(peer, id, move |screens| async move {
-                            screens.stop(peer).await
-                        });
+                        self.screen_call(peer, id, |screens| screens.stop(peer));
                     }
                     // A host speaks for its own sessions only.
                     Request::Session {
@@ -282,13 +289,13 @@ where
         self.reply(peer, id, reply);
     }
 
-    /// Asks the screen actor on a task of its own; a host without a
-    /// remote desktop refuses at once.
-    fn screen_call<F>(&self, peer: u64, id: u32, call: impl FnOnce(Screens) -> F)
+    /// Asks the screen actor now and replies once it answers; a host
+    /// without a remote desktop refuses at once.
+    fn screen_call<F>(&self, peer: u64, id: u32, call: impl FnOnce(&Screens) -> F)
     where
         F: Future<Output = Reply> + Send + 'static,
     {
-        let Some(screens) = self.screen.clone() else {
+        let Some(screens) = &self.screen else {
             self.reply(
                 peer,
                 id,

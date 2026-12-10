@@ -14,4 +14,5 @@
     <string name="hosts_title">主机</string>
     <string name="hosts_repos">仓库：%1$s</string>
     <string name="hosts_desktop">桌面</string>
+    <string name="hosts_desktop_direct_only">桌面只在直连时可用</string>
 </resources>

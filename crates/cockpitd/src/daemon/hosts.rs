@@ -98,12 +98,18 @@ where
             }
         }
         if paths != self.paths {
-            for conn in self.peers.values() {
+            for (&peer, conn) in &self.peers {
                 let id = conn.peer.id;
                 if let Some(kind) = paths.get(&id)
                     && self.paths.get(&id) != Some(kind)
                 {
                     conn.send(Control::Notice(Notice::Path(kind.clone())));
+                }
+                // The remote desktop streams over a direct path only.
+                if paths.get(&id) != Some(&PathKind::Direct)
+                    && let Some(screens) = &self.screen
+                {
+                    screens.gone(peer);
                 }
             }
             self.paths = paths;
