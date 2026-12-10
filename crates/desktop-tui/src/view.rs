@@ -10,11 +10,11 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
-use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
+use crate::highlight::Highlighter;
 use crate::model::{Desk, Focus, Fold, Tab, Worker};
-use crate::text;
+use crate::{diff, markdown, text};
 
 /// The session list's width, borders included.
 const SESSIONS_WIDTH: u16 = 34;
@@ -23,14 +23,85 @@ const INPUT_ROWS: usize = 8;
 /// Lines of a folded terminal's output that still show.
 const FOLDED_OUTPUT: usize = 3;
 
-pub fn draw(frame: &mut Frame, desk: &Desk) {
+/// What drawing keeps between frames: each item's lines, laid out for a
+/// width, and the highlighter's trees. An item is laid out again only when
+/// it, the width or its folding changed.
+#[derive(Debug, Default)]
+pub struct Painter {
+    highlighter: Highlighter,
+    items: std::collections::HashMap<String, Laid>,
+    /// The items drawn this frame; the rest are forgotten after it.
+    drawn: std::collections::HashSet<String>,
+}
+
+#[derive(Debug)]
+struct Laid {
+    item: TimelineItem,
+    width: u16,
+    unfolded: bool,
+    lines: Vec<Line<'static>>,
+}
+
+/// An item's name, unique on the host.
+fn item_key(session: core_schema::ids::SessionId, item: &TimelineItem) -> String {
+    let session = core_schema::hex::hex(&session.0);
+    match item {
+        TimelineItem::Message(m) => format!("{session}/m/{}", m.id.0),
+        TimelineItem::Event(e) => format!("{session}/{:?}", e.key()),
+    }
+}
+
+impl Painter {
+    fn item(&mut self, tab: &Tab, item: &TimelineItem, width: u16) -> &[Line<'static>] {
+        let key = item_key(tab.origin.session, item);
+        let unfolded = fold_of(item).is_some_and(|f| tab.is_unfolded(&f));
+        let fresh = self
+            .items
+            .get(&key)
+            .is_some_and(|l| l.width == width && l.unfolded == unfolded && l.item == *item);
+        if !fresh {
+            let lines = self::item(item, tab, width, &mut self.highlighter, &key);
+            self.items.insert(
+                key.clone(),
+                Laid {
+                    item: item.clone(),
+                    width,
+                    unfolded,
+                    lines,
+                },
+            );
+        }
+        self.drawn.insert(key.clone());
+        &self.items[&key].lines
+    }
+
+    /// Forgets what this frame did not draw.
+    fn sweep(&mut self) {
+        let drawn = std::mem::take(&mut self.drawn);
+        self.items.retain(|key, _| drawn.contains(key));
+        self.highlighter
+            .retain(|block| drawn.iter().any(|key| block.starts_with(key.as_str())));
+    }
+}
+
+/// What folding an item depends on, if anything.
+fn fold_of(item: &TimelineItem) -> Option<Fold> {
+    match item {
+        TimelineItem::Event(Event::ToolCallUpsert(call)) => Some(Fold::Tool(call.id.clone())),
+        TimelineItem::Event(Event::TerminalUpsert(term)) => Some(Fold::Terminal(term.id.clone())),
+        TimelineItem::Message(m) => Some(Fold::Thinking(m.id.clone())),
+        TimelineItem::Event(_) => None,
+    }
+}
+
+pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     let [main, footer] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let [list, session] =
         Layout::horizontal([Constraint::Length(SESSIONS_WIDTH), Constraint::Fill(1)]).areas(main);
     sessions(frame, desk, list);
     match desk.tab() {
-        Some(tab) => self::session(frame, desk, tab, session),
+        Some(tab) => self::session(frame, desk, tab, session, painter),
         None => frame.render_widget(
             Paragraph::new("No sessions on this host yet.")
                 .dim()
@@ -39,6 +110,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk) {
         ),
     }
     self::footer(frame, desk, footer);
+    painter.sweep();
 }
 
 fn border(focused: bool) -> Style {
@@ -100,7 +172,7 @@ fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
+fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
     let inner_width = area.width.saturating_sub(2).max(1);
     let input = tab.input.layout(usize::from(inner_width));
     let input_rows = input.rows.len().clamp(1, INPUT_ROWS);
@@ -114,7 +186,7 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(self::header(tab, header.width)), header);
-    self::timeline(frame, desk, tab, timeline);
+    self::timeline(frame, desk, tab, timeline, painter);
     if let Some(lines) = asking {
         frame.render_widget(
             Paragraph::new(lines).block(
@@ -180,29 +252,14 @@ fn header(tab: &Tab, width: u16) -> Line<'static> {
     let used: usize = spans.iter().map(Span::width).sum();
     let agent = format!("  {} · ", tab.origin.agent);
     let room = usize::from(width).saturating_sub(used + agent.width());
-    spans.push(Span::raw(format!("{agent}{}", tail(&tab.origin.workspace.path, room))).dim());
+    spans.push(
+        Span::raw(format!(
+            "{agent}{}",
+            crate::wrap::tail(&tab.origin.workspace.path, room)
+        ))
+        .dim(),
+    );
     Line::from(spans)
-}
-
-/// The end of `text` that fits in `room` cells, marked with `…` when cut.
-fn tail(text: &str, room: usize) -> String {
-    if text.width() <= room {
-        return text.to_owned();
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut used = 1;
-    for g in text.graphemes(true).rev() {
-        if used + g.width() > room {
-            break;
-        }
-        used += g.width();
-        kept.push(g);
-    }
-    if room == 0 {
-        return String::new();
-    }
-    kept.reverse();
-    format!("…{}", kept.concat())
 }
 
 fn approval(approval: &PendingApproval, tab: &Tab, width: u16) -> Vec<Line<'static>> {
@@ -240,7 +297,7 @@ fn approval(approval: &PendingApproval, tab: &Tab, width: u16) -> Vec<Line<'stat
     lines
 }
 
-fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
+fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
     let focused = desk.focus == Focus::Timeline;
     let block = Block::bordered().border_style(border(focused));
     let inner = block.inner(area);
@@ -252,7 +309,7 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
         .cursor
         .unwrap_or(tab.view.timeline.len().saturating_sub(1));
     for (i, item) in tab.view.timeline.iter().enumerate() {
-        let rendered = self::item(item, tab, width);
+        let rendered = painter.item(tab, item, width);
         if rendered.is_empty() {
             continue;
         }
@@ -261,13 +318,13 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
         }
         let start = lines.len();
         let marked = focused && i == current;
-        lines.extend(rendered.into_iter().map(|line| {
+        lines.extend(rendered.iter().map(|line| {
             let mut spans = vec![if marked {
                 Span::styled("▌ ", Style::new().fg(Color::Cyan))
             } else {
                 Span::raw("  ")
             }];
-            spans.extend(line.spans);
+            spans.extend(line.spans.iter().cloned());
             Line::from(spans).style(line.style)
         }));
         if i == current {
@@ -300,7 +357,13 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect) {
     frame.render_widget(Paragraph::new(shown), inner);
 }
 
-fn item(item: &TimelineItem, tab: &Tab, width: u16) -> Vec<Line<'static>> {
+fn item(
+    item: &TimelineItem,
+    tab: &Tab,
+    width: u16,
+    highlighter: &mut Highlighter,
+    key: &str,
+) -> Vec<Line<'static>> {
     match item {
         TimelineItem::Message(message) => {
             let mut lines = Vec::new();
@@ -329,6 +392,14 @@ fn item(item: &TimelineItem, tab: &Tab, width: u16) -> Vec<Line<'static>> {
                             );
                         }
                     }
+                    BlockContent::Text(text) if !user => {
+                        lines.extend(markdown::render(
+                            text,
+                            width,
+                            highlighter,
+                            &format!("{key}/{}", block.id.0),
+                        ));
+                    }
                     content => {
                         let text = text::block(content);
                         for (n, line) in text.lines().enumerate() {
@@ -352,7 +423,7 @@ fn item(item: &TimelineItem, tab: &Tab, width: u16) -> Vec<Line<'static>> {
             }
             lines
         }
-        TimelineItem::Event(event) => self::event(event, tab, width),
+        TimelineItem::Event(event) => self::event(event, tab, width, highlighter),
     }
 }
 
@@ -366,9 +437,14 @@ fn status_color(status: &ToolStatus) -> Color {
     }
 }
 
-fn event(event: &Event, tab: &Tab, width: u16) -> Vec<Line<'static>> {
+fn event(
+    event: &Event,
+    tab: &Tab,
+    width: u16,
+    highlighter: &mut Highlighter,
+) -> Vec<Line<'static>> {
     match event {
-        Event::ToolCallUpsert(call) => tool_call(call, tab, width),
+        Event::ToolCallUpsert(call) => tool_call(call, tab, width, highlighter),
         Event::TerminalUpsert(term) => terminal(term, tab, width),
         Event::PlanUpsert(plan) => match &plan.body {
             PlanBody::Items(entries) => entries
@@ -447,6 +523,7 @@ fn tool_call(
     call: &core_schema::event::ToolCallUpsert,
     tab: &Tab,
     width: u16,
+    highlighter: &mut Highlighter,
 ) -> Vec<Line<'static>> {
     let color = status_color(&call.status);
     let mut lines = wrap(
@@ -473,7 +550,11 @@ fn tool_call(
         match content {
             ToolContent::Diff(diff) => {
                 if let Some(patch) = &diff.patch {
-                    lines.extend(self::patch(&patch.text, width));
+                    lines.extend(indent(diff::render(
+                        &patch.text,
+                        width.saturating_sub(2),
+                        highlighter,
+                    )));
                 } else {
                     for change in &diff.changes {
                         lines.push(Line::from(format!("  {:?} {}", change.op, change.path)));
@@ -555,22 +636,14 @@ fn option_label(tab: &Tab, request: core_schema::ids::RequestId, option: &str) -
         .unwrap_or_else(|| option.to_owned())
 }
 
-/// A unified patch, coloured by line.
-fn patch(text: &str, width: u16) -> Vec<Line<'static>> {
-    text.lines()
-        .flat_map(|line| {
-            let style = if line.starts_with("+++") || line.starts_with("---") {
-                Style::new().bold()
-            } else if line.starts_with('+') {
-                Style::new().fg(Color::Green)
-            } else if line.starts_with('-') {
-                Style::new().fg(Color::Red)
-            } else if line.starts_with("@@") {
-                Style::new().fg(Color::Cyan)
-            } else {
-                Style::new().dim()
-            };
-            wrap(vec![Span::styled(format!("  {line}"), style)], width)
+/// `lines` moved two cells right.
+fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            Line::from(spans)
         })
         .collect()
 }
@@ -599,41 +672,11 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans).dim()), area);
 }
 
-/// Word-wraps styled `spans` to `width` cells. Words longer than a row are
-/// broken between graphemes; spaces at a break are dropped.
+/// Word-wraps styled `spans` to `width` cells.
 #[must_use]
 pub fn wrap(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
-    let width = usize::from(width.max(1));
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut line: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for span in spans {
-        let style = span.style;
-        for word in span.content.split_word_bounds() {
-            let w = word.width();
-            if used + w > width && used > 0 {
-                lines.push(Line::from(std::mem::take(&mut line)));
-                used = 0;
-                if word.chars().all(char::is_whitespace) {
-                    continue;
-                }
-            }
-            if w <= width {
-                line.push(Span::styled(word.to_owned(), style));
-                used += w;
-                continue;
-            }
-            for g in word.graphemes(true) {
-                let gw = g.width();
-                if used + gw > width && used > 0 {
-                    lines.push(Line::from(std::mem::take(&mut line)));
-                    used = 0;
-                }
-                line.push(Span::styled(g.to_owned(), style));
-                used += gw;
-            }
-        }
-    }
-    lines.push(Line::from(line));
-    lines
+    crate::wrap::words(spans, usize::from(width))
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }

@@ -1002,3 +1002,11 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **真机冒烟**（WSL，tmux 中运行）：两个 worker、中文输入、审批经 Alt+1 决定后显示所选项的标签与决定者、worker 被杀后会话标为 stopped 且输入框说明无 worker。
 - **P9 余下**：Markdown 渲染、tree-sitter 增量高亮、并排/内联 diff、Shell 窗格（进程内 term-vt + term-herdr）、搜索（只读 `index.db`）。
 
+### 2026-12-10 · P9 第二步：Markdown、增量高亮与 diff
+
+- **Markdown**（pulldown-cmark）：标题、强调、删除线、行内代码、链接（文字后附目标）、有序/无序/任务列表的悬挂缩进与嵌套、引用竖线、分隔线、表格（放得下按列对齐，放不下逐行折行）、围栏代码（语言标签 + 竖条、按字素硬折行、保留空白）。正文按词折行，断行处的空格丢弃。
+- **tree-sitter 增量高亮**：15 种语言（Rust、Python、JavaScript、TypeScript、TSX、Go、Bash、JSON、TOML、YAML、C、C++、Java、HTML、CSS）的语法与高亮查询各编译一次；TypeScript 与 C++ 的查询按语法的设计叠加在 JavaScript 与 C 之上。Agent 流式写出的代码块以“消息/块/第几段代码”为键保留语法树，新文本以 `InputEdit` 告知旧树后增量重解析；测试逐字增长一段代码，结果与一次性解析完全相同。嵌套捕获取最内层、同范围取第一个模式（与 tree-sitter-highlight 一致）；颜色只用终端 16 色，随用户的配色。
+- **偏离：Kotlin 不高亮**。兼容当前 tree-sitter 的 `tree-sitter-kotlin-ng` 不带高亮查询（上游仓库也没有），能带查询的 `tree-sitter-kotlin` 绑死 tree-sitter < 0.23；Kotlin 代码按纯文本显示，不自写查询。
+- **diff**：解析统一格式补丁（有无 `diff --git` 头都可）；窄于 120 列内联、宽则并排；行号槽、增删底色；成对的删/增行按 Unicode 词比较，只突出变化的词（相似度低于 40% 视为重写，不逐词比较）；每个 hunk 的旧侧与新侧各自整体高亮后按行映射回去，跨行的语法结构也着色正确。
+- **绘制缓存** `Painter`：每个时间线条目的版面按（条目本身、宽度、折叠状态）缓存，条目变化才重排；本帧未绘制的条目与代码块语法树随即丢弃。
+

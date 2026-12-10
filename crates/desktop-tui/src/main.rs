@@ -112,11 +112,12 @@ async fn run(
         }
     });
     let mut desk = Desk::default();
+    let mut painter = view::Painter::default();
     let mut links: std::collections::BTreeMap<SessionId, Link> = std::collections::BTreeMap::new();
     let outside = Outside { feed, host, tx };
     loop {
         terminal
-            .draw(|frame| view::draw(frame, &desk))
+            .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
         let Some(first) = rx.recv().await else {
             return Ok(());

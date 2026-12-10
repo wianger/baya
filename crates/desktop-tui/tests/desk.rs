@@ -130,7 +130,9 @@ fn typed(desk: &mut Desk, text: &str) {
 fn screen(desk: &Desk, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| desktop_tui::view::draw(frame, desk))
+        .draw(|frame| {
+            desktop_tui::view::draw(frame, desk, &mut desktop_tui::view::Painter::default());
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     (0..height)
