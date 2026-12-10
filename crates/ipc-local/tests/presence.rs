@@ -160,12 +160,12 @@ fn a_data_directory_has_one_holder_at_a_time() {
     drop(held);
     // Other tests here spawn processes: a child forked while the lock was
     // open shares it until its exec closes it, a moment later.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         match RootLock::claim(&run) {
             Ok(_) => break,
             Err(PortError::Refused(_)) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => panic!("the lock was not released: {e:?}"),
         }
