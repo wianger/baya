@@ -15,7 +15,9 @@ use term_render::{
 };
 
 use crate::core::CockpitCore;
-use crate::keys::{self, KeyView, ModsView};
+use core_reducer::keys;
+
+use crate::keys::{KeyView, ModsView};
 
 /// What a terminal view hears from its renderer.
 #[uniffi::export(callback_interface)]
@@ -388,7 +390,7 @@ impl TerminalView {
     }
 
     pub fn key(&self, key: KeyView, mods: ModsView) {
-        self.send(keys::encode(key, mods, self.modes()));
+        self.send(keys::encode(key.into(), mods.into(), self.modes()));
     }
 
     pub fn paste(&self, text: &str) {
