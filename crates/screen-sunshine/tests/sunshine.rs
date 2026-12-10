@@ -143,7 +143,7 @@ fn parse_request(raw: &[u8]) -> Option<Seen> {
 }
 
 /// `Basic` for Collie's test account.
-const AUTH: &str = "Basic Y29ja3BpdDpodW50ZXIy";
+const AUTH: &str = "Basic Y29sbGllOmh1bnRlcjI=";
 
 /// Set up as `collie screen setup` would: Sunshine's certificate and the
 /// account, under a fresh data directory.
