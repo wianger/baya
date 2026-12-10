@@ -7,6 +7,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
@@ -24,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -41,6 +47,7 @@ import dev.wianger.collie.feature.screen.DesktopScreen
 import dev.wianger.collie.feature.session.SessionScreen
 import dev.wianger.collie.feature.terminal.TerminalScreen
 import dev.wianger.collie.feature.terminal.TerminalsScreen
+import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.CollieTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import dev.wianger.collie.ui.R as Icons
@@ -116,6 +123,24 @@ private fun sessionRoute(
     session: String,
 ) = "session/$host/$session"
 
+private const val TAB_FADE_MS = 150
+
+private fun tabs(
+    from: NavBackStackEntry,
+    to: NavBackStackEntry,
+) = Tab.entries.any { it.route == from.destination.route } && Tab.entries.any { it.route == to.destination.route }
+
+private fun fade() = fadeIn(tween(TAB_FADE_MS))
+
+/** About 28 dp on a phone, as a share of the width. */
+private fun push(forward: Boolean) =
+    slideInHorizontally(CollieMotion.StandardOffset) { if (forward) it / 14 else -it / 28 } +
+        fadeIn(tween(CollieMotion.FADE_STANDARD_MS))
+
+private fun leave(forward: Boolean) =
+    slideOutHorizontally(CollieMotion.StandardOffset) { if (forward) -it / 28 else it / 14 } +
+        fadeOut(tween(CollieMotion.FADE_FAST_MS))
+
 @Composable
 private fun App(
     collie: Collie,
@@ -148,6 +173,16 @@ private fun App(
         NavHost(
             navigator,
             startDestination = Tab.Inbox.route,
+            // Tabs cross-fade in place; a screen opened from one slides in a
+            // little from the side, and back reverses it.
+            enterTransition = {
+                if (tabs(initialState, targetState)) fade() else push(forward = true)
+            },
+            exitTransition = {
+                if (tabs(initialState, targetState)) fadeOut(tween(TAB_FADE_MS)) else leave(forward = true)
+            },
+            popEnterTransition = { push(forward = false) },
+            popExitTransition = { leave(forward = false) },
             // Only the bottom bar's inset is taken here; screens draw their own top bars.
             modifier =
                 PaddingValues(bottom = padding.calculateBottomPadding()).let {
