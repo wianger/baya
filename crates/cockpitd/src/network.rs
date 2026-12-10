@@ -8,9 +8,7 @@
 //! stays off the network: the sessions of the data directory name the old
 //! one.
 
-use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 
 use core_schema::control::{KnownPeer, PeerRole};
@@ -23,9 +21,6 @@ use crate::daemon::{Dialing, Handle, Net, Report};
 /// Who may link to a host.
 const ACCEPT: [PeerRole; 2] = [PeerRole::Client, PeerRole::Host];
 
-/// The file that keeps the host's ID.
-const HOST_FILE: &str = "host";
-
 /// The peer as the daemon knows it.
 #[must_use]
 pub fn known(peer: &Peer) -> KnownPeer {
@@ -35,38 +30,6 @@ pub fn known(peer: &Peer) -> KnownPeer {
         addrs: peer.addrs.iter().map(ToString::to_string).collect(),
         role: peer.role,
     }
-}
-
-/// The host's ID as `<root>/host` keeps it, if it was ever on the Tailnet.
-///
-/// # Errors
-/// The file cannot be read or holds no valid ID.
-pub fn kept_host(root: &Path) -> Result<Option<DeviceId>, String> {
-    let path = root.join(HOST_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => DeviceId::new(text.trim())
-            .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-/// Keeps the host's ID in `<root>/host`, replacing the file whole.
-///
-/// # Errors
-/// The file cannot be written.
-pub fn keep_host(root: &Path, host: DeviceId) -> Result<(), String> {
-    let path = root.join(HOST_FILE);
-    let temp = root.join(format!("{HOST_FILE}.new"));
-    let written = std::fs::create_dir_all(root)
-        .and_then(|()| std::fs::File::create(&temp))
-        .and_then(|mut file| {
-            writeln!(file, "{host}")?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temp, &path));
-    written.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Starts the host's node, waiting for tailscaled to run.

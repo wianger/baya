@@ -93,19 +93,20 @@ fn main() -> ExitCode {
             Ok(config) => config,
             Err(e) => return fail(&e.to_string()),
         };
-        let (host, tailnet) = match cockpitd::network::kept_host(&root) {
+        let store = store_sqlite::StoreRoot::new(&root);
+        let (host, tailnet) = match store.host() {
             Ok(Some(host)) => (host, None),
             Ok(None) => match cockpitd::network::join(config.tailnet.clone()).await {
                 Ok(tailnet) => {
                     let host = tailnet.me().id;
-                    if let Err(e) = cockpitd::network::keep_host(&root, host) {
-                        return fail(&e);
+                    if let Err(e) = store.keep_host(host) {
+                        return fail(&e.to_string());
                     }
                     (host, Some(tailnet))
                 }
                 Err(e) => return fail(&e),
             },
-            Err(e) => return fail(&e),
+            Err(e) => return fail(&e.to_string()),
         };
         let settings = Settings {
             host,

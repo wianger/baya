@@ -27,6 +27,7 @@ const E2E: &[&str] = &[
     "front",
     "engine",
     "screen",
+    "desktop",
 ];
 
 fn main() -> ExitCode {

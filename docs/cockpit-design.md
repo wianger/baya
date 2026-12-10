@@ -242,7 +242,8 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
   - 锁屏审批：应用不在前台时，经连接到达的审批发通知（每个请求一次，到期自动撤下，在任何地方决议或主机说它已不在等待时撤下）。通知 action → `BroadcastReceiver` 立即 enqueue WorkManager Expedited 任务（`OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`）→ Worker 经 core（必要时由它启动）等到该主机的连接后发出决议 → 成功改通知为“已允许/已拒绝”，失败退避重试直至 `expires_at`。Android 16 Live Update（`ProgressStyle`）显示进行中的 turn。
 
 ## 10. desktop-tui（后期，与 cockpitd 平级）
-- 历史：直接以 `query_only` 打开 `index.db` 与 `sessions/<id>.db`；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC；Shell 窗格：进程内 term-vt + term-herdr。不经过 cockpitd，cockpitd 重启零中断。
+- 历史：直接以 `query_only` 打开 `sessions/<id>.db`，会话列表也由各会话日志归约而来（`index.db` 由 cockpitd 启动时可能删除重建，只用于搜索）；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC（非仲裁订阅，从已读到的最后一条持久事件续订）；Shell 窗格：进程内 term-vt + term-herdr。不经过 cockpitd，cockpitd 重启零中断。
+- 进程 `cockpit-desktop --root <数据目录>`；分层：`feed`（读主机、跟 worker）→ `model`（纯状态，按键与 feed 产出 Effect）→ `view`（只读 model 绘制）。审批以主机自己的 `DeviceId`（`<root>/host`）署名。
 - ratatui + crossterm（Kitty keyboard 增强标志）；Agent 窗格消费 core-reducer：Markdown、折叠 Tool Call、tree-sitter 增量高亮、并排/内联 diff、结构化复制；审批走 worker 的 `(request_id, fence_epoch)` 仲裁。
 
 ## 阶段与验收
@@ -988,4 +989,16 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - 串流中把路径切到 DERP：手机停流并显示原因，虚拟显示器下桌；主机卡片“桌面”禁用、点按无反应。删除规则约 3 s 后恢复直连，再打开 700–800 ms 出第一帧。
   - 直连串流且画面持续变化时，Windows 到手机的 Tailscale 往返 6–23 ms（空闲时 8–103 ms），零丢帧：Ch0 不受拖累。
 - **主机端测量脚本的教训**：虚拟显示器每次重载后 GDI 名会变（本次为 DISPLAY11 → DISPLAY13），核对显示器须枚举全部，不能写死名字。
+
+### 2026-12-10 · P9 第一步：desktop-tui 的数据层、模型与界面骨架
+
+- **worker 客户端共用**：hello、请求/回复配对与可取消安全的帧读取从 cockpitd 的 `link` 移入 `ipc_local::worker`；cockpitd 只留仲裁订阅与分拣，desktop-tui 用同一客户端。
+- **主机 ID 文件归 `StoreRoot`**：`<root>/host` 的读写从 cockpitd 移到 store-sqlite（`StoreRoot::host` / `keep_host`），desktop-tui 读它为审批署名而不依赖 cockpitd；从未上过 Tailnet 的主机在桌面上审批会被说明原因并拒绝。
+- **偏离：会话列表不读 `index.db`**。正文原写直接读 `index.db`，但 cockpitd 启动时遇到旧版本索引会删除重建，读它会让列表恰在 cockpitd 重启时清空，违背本阶段验收。改为每秒扫描 `sessions/` 与 `run/workers/`：新日志读全并归约，存活 worker 从已读到的最后一条持久事件续订，日志删除即移出；`index.db` 留给搜索。
+- **feed**：worker 退出显示“stopped”，历史保留；实时文本对不上（`NeedSnapshot`）即重订阅，与手机一致；同一问题只报一次，下次扫描重试。
+- **键位**：Tab 在会话/时间线/输入间轮转；输入框 Enter 发送（有运行中的 turn 时为 steer，Alt+Enter 排队为下一条 prompt）、Shift+Enter（支持 Kitty 键盘增强的终端）或 Ctrl+J 换行；Ctrl+C 停止运行中的 turn；有待审批时 Alt+1–9 决定，焦点不在输入框时数字键即可；时间线 Enter 展开/折叠工具调用、终端与思考，`y` 结构化复制（OSC 52，SSH 下也能进剪贴板）；Ctrl+Q 退出。
+- **验收测试** `e2e desktop`（真 cockpitd、worker 与假 Agent）：桌面在 cockpitd 被杀期间照常提示、收到并决定审批；其间新起的会话照样出现并可操作；cockpitd 重启后桌面继续跟随；worker 被杀后历史仍在。另一例在没有 cockpitd 也没有 worker 时读出完整历史。连跑 80 次时曾见一例失败：首条 prompt 早于 Agent 就绪时 worker 正确地回 `PromptQueued`，测试改为两者都接受。
+- **界面测试**（ratatui `TestBackend`）：审批面板与数字键/Alt 数字键、steer 与排队、空闲时 prompt、会话排序（待审批 → 运行中 → 最近活动）、工具调用折叠与结构化复制、实时文本失步即重订阅、宽字符按显示宽度换行。输入框按字素编辑、按显示宽度折行与上下移动。
+- **真机冒烟**（WSL，tmux 中运行）：两个 worker、中文输入、审批经 Alt+1 决定后显示所选项的标签与决定者、worker 被杀后会话标为 stopped 且输入框说明无 worker。
+- **P9 余下**：Markdown 渲染、tree-sitter 增量高亮、并排/内联 diff、Shell 窗格（进程内 term-vt + term-herdr）、搜索（只读 `index.db`）。
 

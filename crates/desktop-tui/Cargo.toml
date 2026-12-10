@@ -1,11 +1,29 @@
 [package]
 name = "desktop-tui"
-description = "ratatui desktop shell."
+description = "The host's terminal desktop: sessions, approvals and shells, without cockpitd."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+
+[[bin]]
+name = "cockpit-desktop"
+path = "src/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+core-ports = { path = "../core-ports" }
+core-reducer = { path = "../core-reducer" }
+core-schema = { path = "../core-schema" }
+ipc-local = { path = "../ipc-local" }
+getrandom = { version = "0.4", features = ["std"] }
+ratatui = "0.30"
+store-sqlite = { path = "../store-sqlite" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+
 
 [lints]
 workspace = true

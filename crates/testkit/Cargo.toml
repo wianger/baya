@@ -18,6 +18,7 @@ tokio = { workspace = true, features = ["net", "io-util"] }
 [dev-dependencies]
 base64 = { workspace = true }
 cockpitd = { path = "../cockpitd" }
+desktop-tui = { path = "../desktop-tui" }
 core-reducer = { path = "../core-reducer" }
 ipc-local = { path = "../ipc-local" }
 mobile-ffi = { path = "../mobile-ffi" }

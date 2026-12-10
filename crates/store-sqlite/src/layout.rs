@@ -2,7 +2,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use core_schema::ids::{BlobHash, SessionId};
+use std::io::Write as _;
+
+use core_schema::ids::{BlobHash, DeviceId, SessionId};
 
 /// The host's data directory:
 ///
@@ -11,6 +13,7 @@ use core_schema::ids::{BlobHash, SessionId};
 /// <root>/index.db                       cockpitd's derived index
 /// <root>/blobs/<2 hex>/<62 hex>         zstd blobs named by BLAKE3
 /// <root>/blobs/tmp/                     blobs being written
+/// <root>/host                           the host's Tailnet ID, once known
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreRoot {
@@ -158,6 +161,47 @@ impl StoreRoot {
     #[must_use]
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
+    }
+
+    #[must_use]
+    pub fn host_path(&self) -> PathBuf {
+        self.root.join("host")
+    }
+
+    /// The host's ID, if it was ever on the Tailnet: cockpitd learns it
+    /// there, and everything on the host that acts as the host uses it.
+    ///
+    /// # Errors
+    /// The file cannot be read, or holds no valid ID.
+    pub fn host(&self) -> Result<Option<DeviceId>, OpenError> {
+        let path = self.host_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => DeviceId::new(text.trim())
+                .map(Some)
+                .map_err(|e| OpenError::Corrupt {
+                    path,
+                    reason: e.to_string(),
+                }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(OpenError::Io { path, source }),
+        }
+    }
+
+    /// Keeps the host's ID, replacing the file whole.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn keep_host(&self, host: DeviceId) -> Result<(), OpenError> {
+        let path = self.host_path();
+        let temp = self.root.join("host.new");
+        let written = fs::create_dir_all(&self.root)
+            .and_then(|()| fs::File::create(&temp))
+            .and_then(|mut file| {
+                writeln!(file, "{host}")?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&temp, &path));
+        written.map_err(|source| OpenError::Io { path, source })
     }
 
     #[must_use]

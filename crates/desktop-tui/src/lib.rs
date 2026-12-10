@@ -1,1 +1,14 @@
-//! ratatui desktop shell.
+//! The host's terminal desktop (design §10), level with cockpitd and
+//! independent of it: sessions and approvals come straight from the
+//! session logs and the workers.
+//!
+//! - [`feed`]: reads the host and follows its workers.
+//! - [`model`]: the desktop's state; keys and the feed change it, and it
+//!   says what should happen outside as effects.
+//! - [`view`]: draws the model.
+
+pub mod feed;
+pub mod input;
+pub mod model;
+pub mod text;
+pub mod view;
