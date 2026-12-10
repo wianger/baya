@@ -1,5 +1,5 @@
-//! `cockpit-desktop --root <data dir>`: the host's sessions in the
-//! terminal, read and driven without cockpitd (design §10).
+//! `collie-desktop --root <data dir>`: the host's sessions in the
+//! terminal, read and driven without collied (design §10).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -28,11 +28,11 @@ use term_herdr::{HcCommand, HerdrRuntime};
 use term_vt::GhosttyEngine;
 use tokio::sync::mpsc;
 
-const USAGE: &str = "usage: cockpit-desktop --root <data dir>";
+const USAGE: &str = "usage: collie-desktop --root <data dir>";
 
 #[expect(clippy::print_stderr, reason = "said once the terminal is restored")]
 fn fail(message: &str) -> ExitCode {
-    eprintln!("cockpit-desktop: {message}");
+    eprintln!("collie-desktop: {message}");
     ExitCode::FAILURE
 }
 
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         let mut out = std::io::stdout();
-        let _ = writeln!(out, "cockpit-desktop {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(out, "collie-desktop {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let [flag, root] = args.as_slice() else {
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
         Ok(host) => host,
         Err(e) => return fail(&e.to_string()),
     };
-    // The same terminals cockpitd uses, from the same configuration.
+    // The same terminals collied uses, from the same configuration.
     let hc = match desktop_tui::shells::hc(&root) {
         Ok(hc) => hc,
         Err(e) => return fail(&e),
@@ -278,7 +278,7 @@ async fn run(
                             )
                             .map_err(|e| match e {
                                 core_ports::PortError::NotFound => {
-                                    "No search index yet: cockpitd builds it.".to_owned()
+                                    "No search index yet: collied builds it.".to_owned()
                                 }
                                 e => format!("The search index cannot be read: {e}"),
                             });
@@ -372,7 +372,7 @@ impl Outside {
                 let Some(host) = self.host else {
                     return desk.trouble(
                         "this host never joined the Tailnet, so a decision cannot say who \
-                         made it; start cockpitd once"
+                         made it; start collied once"
                             .to_owned(),
                     );
                 };

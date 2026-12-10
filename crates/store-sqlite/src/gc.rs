@@ -17,7 +17,7 @@ pub enum GcError {
     List(#[from] std::io::Error),
 }
 
-/// cockpitd's two-phase blob GC (design §3). Mark: every blob any session
+/// collied's two-phase blob GC (design §3). Mark: every blob any session
 /// log references. Sweep: delete the rest that are older than `grace`
 /// (15 minutes in production), which covers a worker that has stored a blob
 /// and not yet written its reference. A log that cannot be read aborts the

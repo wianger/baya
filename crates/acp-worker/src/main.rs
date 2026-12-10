@@ -135,7 +135,7 @@ fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
     #[cfg(windows)]
     {
         let _ = workers;
-        WorkerEndpoint(format!(r"\\.\pipe\cockpit-worker-{}", hex(&session.0)))
+        WorkerEndpoint(format!(r"\\.\pipe\collie-worker-{}", hex(&session.0)))
     }
 }
 
@@ -248,7 +248,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }),
         cwd,
         mcp: vec![McpStdio {
-            name: "cockpit".to_owned(),
+            name: "collie".to_owned(),
             command: exe,
             args: vec!["mcp".to_owned(), endpoint.0.clone()],
         }],
@@ -259,12 +259,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 ..HcCommand::default()
             });
             let labels = BTreeMap::from([
-                ("cockpit.session".to_owned(), hex(&session.0)),
-                ("cockpit.agent".to_owned(), agent.clone()),
+                ("collie.session".to_owned(), hex(&session.0)),
+                ("collie.agent".to_owned(), agent.clone()),
             ]);
             Arc::new(AgentTerminals::new(Arc::new(runtime), labels))
         }),
-        client_name: "cockpit".to_owned(),
+        client_name: "collie".to_owned(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let claim = &presence;

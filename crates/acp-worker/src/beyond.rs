@@ -10,7 +10,7 @@ use crate::patch::Canonical;
 /// `None` when the adapter has no mapping for it: the caller records a gap.
 pub(crate) fn notification(n: &UntypedMessage) -> Option<Vec<Canonical>> {
     // Extensions (ACP "Extensibility"): a client MUST ignore those it does
-    // not recognize, and Cockpit recognizes none.
+    // not recognize, and Collie recognizes none.
     if n.method.starts_with('_') {
         return Some(Vec::new());
     }

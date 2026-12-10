@@ -2,13 +2,17 @@
 
 <img src="branding/mark.svg" width="112" alt="">
 
-# Cockpit
+# Collie
 
 </div>
 
 Your coding agents, on all your computers, from your phone.
 
-Cockpit runs agents that speak the [Agent Client
+Collie herds the agents you run with [herdr](https://herdr.dev): their
+sessions and terminals on every computer, gathered on your phone, barking
+when one needs you. (Collie is its own project, not made by herdr.)
+
+Collie runs agents that speak the [Agent Client
 Protocol](https://agentclientprotocol.com) (ACP), such as Claude Code, Codex,
 Pi and DeepSeek Harness, on your Windows and Linux computers. You start them,
 follow them and answer them from an Android phone, or from a terminal on any
@@ -44,7 +48,7 @@ them; nothing goes through a server of ours.
 - **The desktop.** On a Windows host, the phone can show a virtual monitor
   of the phone's own size, streamed by Sunshine and Moonlight over a direct
   Tailscale path. The host's own screen is never touched.
-- **On the computer**, `cockpit-desktop` is the same inbox and sessions in
+- **On the computer**, `collie-desktop` is the same inbox and sessions in
   a terminal, with the host's shells beside them and a search over every
   session.
 
@@ -52,11 +56,11 @@ them; nothing goes through a server of ours.
 
 | program | what it is |
 |---|---|
-| `cockpitd` | The host daemon: the Tailnet, sessions, terminals, approvals and the desktop |
+| `collied` | The host daemon: the Tailnet, sessions, terminals, approvals and the desktop |
 | `acp-worker` | One per session: runs the agent over ACP and keeps the session's log |
-| `cockpit` | Installs and updates the host, and sets up the desktop |
-| `cockpit-desktop` | The terminal client on the host |
-| Cockpit for Android | The phone app (`dev.wianger.cockpit`, Android 13 or later) |
+| `collie` | Installs and updates the host, and sets up the desktop |
+| `collie-desktop` | The terminal client on the host |
+| Collie for Android | The phone app (`dev.wianger.collie`, Android 13 or later) |
 
 ## Setting up
 
@@ -69,34 +73,34 @@ the phone, all in one Tailnet.
   controls](https://login.tailscale.com/admin/acls), give the tag an owner:
 
   ```json
-  "tagOwners": { "tag:cockpit-host": ["autogroup:admin"] }
+  "tagOwners": { "tag:collie-host": ["autogroup:admin"] }
   ```
 
   Then add the tag to each computer under
   [Machines](https://login.tailscale.com/admin/machines) → *Edit ACL tags*,
-  or with `tailscale up --advertise-tags=tag:cockpit-host`.
-- **Leave the phone untagged**, signed in as you. Cockpit lets in
-  untagged devices of the users you name, and other Cockpit hosts.
+  or with `tailscale up --advertise-tags=tag:collie-host`.
+- **Leave the phone untagged**, signed in as you. Collie lets in
+  untagged devices of the users you name, and other Collie hosts.
 - On Linux, let your user talk to `tailscaled`:
   `sudo tailscale set --operator=$USER`.
 
 ### 2. The host
 
-Download `cockpit-linux-x86_64` or `cockpit-windows-x86_64.exe` from the
-newest `cockpit-v…` [release](https://github.com/wianger/baya/releases) into
-the directory the programs will live in. Rename it to `cockpit` (or
-`cockpit.exe`); on Linux, also `chmod +x` it. Then:
+Download `collie-linux-x86_64` or `collie-windows-x86_64.exe` from the
+newest `collie-v…` [release](https://github.com/wianger/baya/releases) into
+the directory the programs will live in. Rename it to `collie` (or
+`collie.exe`); on Linux, also `chmod +x` it. Then:
 
 ```sh
-cockpit update      # fetches cockpitd, acp-worker and cockpit-desktop beside it
+collie update      # fetches collied, acp-worker and collie-desktop beside it
 ```
 
-`cockpit update` trusts a release only when it is signed with the key built
-into `cockpit` (see [releasing](docs/releasing.md)). Run it again at any
+`collie update` trusts a release only when it is signed with the key built
+into `collie` (see [releasing](docs/releasing.md)). Run it again at any
 time to update; running sessions keep their worker until they end.
 
-Choose a data directory, for example `~/.cockpit`. Write
-`<data dir>/cockpit.toml`:
+Choose a data directory, for example `~/.collie`. Write
+`<data dir>/collie.toml`:
 
 ```toml
 [tailnet]
@@ -125,24 +129,24 @@ hc = "/opt/herdr/hc"           # optional: herdr's hc, if it is not on PATH
   - DeepSeek Harness through `dsh acp`.
 
   Each agent signs in the way it normally does on that computer.
-- An unknown key in `cockpit.toml` is an error, and cockpitd says which.
+- An unknown key in `collie.toml` is an error, and collied says which.
 
-Run cockpitd as a service of your user. No administrator rights are needed:
+Run collied as a service of your user. No administrator rights are needed:
 
 ```sh
-cockpit service install --root ~/.cockpit
-cockpit service status
+collie service install --root ~/.collie
+collie service status
 ```
 
-On Linux this is a systemd user unit (`journalctl --user -u cockpitd`
+On Linux this is a systemd user unit (`journalctl --user -u collied`
 shows its lines; `loginctl enable-linger` keeps it running while you are
 logged out). On Windows it is a scheduled task that starts at login and
-writes to `<data dir>\logs\cockpitd.log`. `cockpit service uninstall`
+writes to `<data dir>\logs\collied.log`. `collie service uninstall`
 removes it; sessions already running carry on.
 
 ### 3. The phone
 
-Install `cockpit-<version>.apk` from the same release. Under **Hosts**, add
+Install `collie-<version>.apk` from the same release. Under **Hosts**, add
 one host by its Tailscale name or IP. The others are found through it.
 Allow notifications, so that approvals reach the lock screen.
 
@@ -157,7 +161,7 @@ Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver). Then,
 once, in an administrator terminal:
 
 ```powershell
-cockpit screen setup --root <data dir>
+collie screen setup --root <data dir>
 ```
 
 This sets Sunshine to capture only the virtual monitor and to accept
@@ -170,7 +174,7 @@ pairs with Sunshine by a PIN it fills in itself.
 - [PROTOCOL.md](PROTOCOL.md): how the devices talk, and the trust model.
 - [docs/development.md](docs/development.md): building and testing.
 - [docs/releasing.md](docs/releasing.md): versions and releases.
-- [docs/cockpit-design.md](docs/cockpit-design.md): the design, and a record
+- [docs/design.md](docs/design.md): the design, and a record
   of how each part was built.
 
 ## License

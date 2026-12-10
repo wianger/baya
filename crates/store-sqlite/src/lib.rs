@@ -2,7 +2,7 @@
 //!
 //! - [`SqliteEventStore`]: one SQLite file per session, written only by that
 //!   session's acp-worker and read by everyone else.
-//! - [`SqliteIndexStore`]: cockpitd's derived index with trigram FTS5,
+//! - [`SqliteIndexStore`]: collied's derived index with trigram FTS5,
 //!   rebuilt from the session files by [`reconcile`].
 //! - [`PhoneHosts`], [`Mirror`]: the phone's `hosts.db` and `mirror.db`.
 //! - [`FileBlobStore`]: zstd-compressed, content-addressed blob files with a

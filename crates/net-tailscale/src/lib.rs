@@ -1,4 +1,4 @@
-//! Links between Cockpit devices over the personal Tailnet (design §4).
+//! Links between Collie devices over the personal Tailnet (design §4).
 //!
 //! Tailscale carries, encrypts and authenticates; this crate runs plain
 //! TCP on top. A link to a peer is four resident connections, one per
@@ -30,4 +30,4 @@ pub use identity::{Peer, TailnetConfig};
 pub use link::{LinkConfig, LinkSink, LinkSource, LinkStream, TcpLink};
 pub use localapi::ApiError;
 pub use localapi::http::default_endpoint;
-pub use node::{COCKPIT_PORT, Listener, Roster, StartError, Tailnet};
+pub use node::{COLLIE_PORT, Listener, Roster, StartError, Tailnet};

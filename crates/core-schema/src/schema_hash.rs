@@ -49,8 +49,8 @@ pub const MAX_DEPTH: usize = 32;
 
 /// Domain separation prefixes, so neither hash can collide with another
 /// use of SHA-256 over similar bytes, nor with each other.
-const ROOT_DOMAIN: &[u8] = b"cockpit/schema-root\0";
-const DOMAIN: &[u8] = b"cockpit/schema-hash\0";
+const ROOT_DOMAIN: &[u8] = b"collie/schema-root\0";
+const DOMAIN: &[u8] = b"collie/schema-hash\0";
 
 /// The schema hash of root types, in the order given:
 /// `schema_hash!(A, B)` differs from `schema_hash!(B, A)`.

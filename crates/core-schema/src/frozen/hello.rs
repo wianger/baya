@@ -5,7 +5,7 @@
 //!
 //! | bytes | field |
 //! |---|---|
-//! | 4 | magic `CKPT` |
+//! | 4 | magic `COLL` |
 //! | 32 | `SCHEMA_HASH` of the sender |
 //! | 2 | build version length, big endian, at most [`MAX_BUILD_VERSION_LEN`] |
 //! | n | build version, UTF-8, no control characters |
@@ -17,14 +17,14 @@
 //!
 //! | bytes | field |
 //! |---|---|
-//! | 4 | magic `CKPX` |
+//! | 4 | magic `COLX` |
 //! | 1 | reason: 1 version mismatch |
 //! | 2 + n | the sender's build version, as in Hello |
 
 use super::{FrozenError, Reader, text};
 
-pub const HELLO_MAGIC: [u8; 4] = *b"CKPT";
-pub const REJECT_MAGIC: [u8; 4] = *b"CKPX";
+pub const HELLO_MAGIC: [u8; 4] = *b"COLL";
+pub const REJECT_MAGIC: [u8; 4] = *b"COLX";
 pub const MAX_BUILD_VERSION_LEN: usize = 128;
 /// Upper bound of an encoded Hello, for receive buffers.
 pub const MAX_HELLO_LEN: usize = 4 + 32 + 2 + MAX_BUILD_VERSION_LEN;
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn fails_fast_on_invalid_prefixes() {
         assert!(matches!(
-            Hello::decode_partial(b"CKPX"),
+            Hello::decode_partial(b"COLX"),
             Err(FrozenError::BadMagic { .. })
         ));
         let mut long_version = Vec::from(HELLO_MAGIC);

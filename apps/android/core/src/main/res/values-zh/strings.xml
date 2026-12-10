@@ -8,7 +8,7 @@
     <string name="approval_stale">已在别处决定</string>
     <string name="approval_expired">发送前已过期</string>
     <string name="approval_failed">未发送：%1$s</string>
-    <string name="approval_stale_hosts">请先打开 Cockpit</string>
+    <string name="approval_stale_hosts">请先打开 Collie</string>
     <string name="turn_running">第 %1$d 轮 · %2$s</string>
     <string name="channel_links">主机连接</string>
     <string name="channel_links_description">应用不在前台时保持与主机的连接</string>

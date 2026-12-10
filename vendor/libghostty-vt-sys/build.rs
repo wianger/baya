@@ -353,7 +353,7 @@ fn zig_optimize_mode() -> &'static str {
     }
 }
 
-/// Cockpit: fixes applied on top of the pinned commit, in name order
+/// Collie: fixes applied on top of the pinned commit, in name order
 /// (`patches/*.patch`, each a `git apply` diff, each a backport of an
 /// upstream commit it names).
 fn patches() -> Vec<PathBuf> {
@@ -413,7 +413,7 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
 
     eprintln!("Fetching ghostty {GHOSTTY_COMMIT} ...");
 
-    // Cockpit: the source exactly as committed, whatever the host's git
+    // Collie: the source exactly as committed, whatever the host's git
     // settings, so the patches apply byte for byte.
     let mut clone = Command::new("git");
     clone

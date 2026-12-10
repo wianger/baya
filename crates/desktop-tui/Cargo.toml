@@ -1,6 +1,6 @@
 [package]
 name = "desktop-tui"
-description = "The host's terminal desktop: sessions, approvals and shells, without cockpitd."
+description = "The host's terminal desktop: sessions, approvals and shells, without collied."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "cockpit-desktop"
+name = "collie-desktop"
 path = "src/main.rs"
 
 [dependencies]

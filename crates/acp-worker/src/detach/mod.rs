@@ -1,5 +1,5 @@
 //! The worker runs on its own (design §6): out of the session and process
-//! tree of whoever started it, so closing a terminal or killing cockpitd
+//! tree of whoever started it, so closing a terminal or killing collied
 //! leaves it running; its agent, on the other hand, ends with it.
 //!
 //! - Linux: a new session (`setsid`), no controlling terminal. The agent

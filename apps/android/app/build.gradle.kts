@@ -1,12 +1,12 @@
 plugins {
-    id("cockpit.android-application")
-    id("cockpit.compose")
+    id("collie.android-application")
+    id("collie.compose")
 }
 
-// One version for all of Cockpit: the workspace's, in Cargo.toml. The phone
+// One version for all of Collie: the workspace's, in Cargo.toml. The phone
 // and the host refuse each other's schema unless it matches (Hello), so they
 // come from one release, and the APK says the version the host programs say.
-val cockpitVersion: Triple<Int, Int, Int> =
+val collieVersion: Triple<Int, Int, Int> =
     rootDir
         .resolve("../../Cargo.toml")
         .readLines()
@@ -20,15 +20,15 @@ val cockpitVersion: Triple<Int, Int, Int> =
 // release workflow writes it from repository secrets); without it a release
 // build fails instead of producing an unsigned or debug-signed APK.
 val releaseKey: Map<String, String>? =
-    listOf("COCKPIT_KEYSTORE", "COCKPIT_KEYSTORE_PASSWORD", "COCKPIT_KEY_ALIAS", "COCKPIT_KEY_PASSWORD")
+    listOf("COLLIE_KEYSTORE", "COLLIE_KEYSTORE_PASSWORD", "COLLIE_KEY_ALIAS", "COLLIE_KEY_PASSWORD")
         .associateWith { System.getenv(it).orEmpty() }
         .takeIf { key -> key.values.all { it.isNotEmpty() } }
 
 android {
-    namespace = "dev.wianger.cockpit"
+    namespace = "dev.wianger.collie"
     defaultConfig {
-        applicationId = "dev.wianger.cockpit"
-        val (major, minor, patch) = cockpitVersion
+        applicationId = "dev.wianger.collie"
+        val (major, minor, patch) = collieVersion
         require(minor < 1000 && patch < 1000) { "versionCode leaves three digits each to minor and patch" }
         versionCode = major * 1_000_000 + minor * 1_000 + patch
         versionName = "$major.$minor.$patch"
@@ -36,10 +36,10 @@ android {
     signingConfigs {
         if (releaseKey != null) {
             create("release") {
-                storeFile = file(releaseKey.getValue("COCKPIT_KEYSTORE"))
-                storePassword = releaseKey.getValue("COCKPIT_KEYSTORE_PASSWORD")
-                keyAlias = releaseKey.getValue("COCKPIT_KEY_ALIAS")
-                keyPassword = releaseKey.getValue("COCKPIT_KEY_PASSWORD")
+                storeFile = file(releaseKey.getValue("COLLIE_KEYSTORE"))
+                storePassword = releaseKey.getValue("COLLIE_KEYSTORE_PASSWORD")
+                keyAlias = releaseKey.getValue("COLLIE_KEY_ALIAS")
+                keyPassword = releaseKey.getValue("COLLIE_KEY_PASSWORD")
             }
         }
     }
@@ -59,8 +59,8 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
     doFirst {
         if (missing) {
             throw GradleException(
-                "A release needs the release key: set COCKPIT_KEYSTORE, COCKPIT_KEYSTORE_PASSWORD, " +
-                    "COCKPIT_KEY_ALIAS and COCKPIT_KEY_PASSWORD",
+                "A release needs the release key: set COLLIE_KEYSTORE, COLLIE_KEYSTORE_PASSWORD, " +
+                    "COLLIE_KEY_ALIAS and COLLIE_KEY_PASSWORD",
             )
         }
     }

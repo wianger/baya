@@ -15,9 +15,9 @@ use crate::dial::connect;
 use crate::fake::{FakeNode, FakeTailnet};
 use crate::link::{LinkConfig, TcpLink};
 use crate::wire::{self, Wire};
-use crate::{COCKPIT_PORT, DialError, DialOptions, Tailnet, TailnetConfig};
+use crate::{COLLIE_PORT, DialError, DialOptions, Tailnet, TailnetConfig};
 
-const HOST_TAG: &str = "tag:cockpit-host";
+const HOST_TAG: &str = "tag:collie-host";
 
 fn ip(net: u8, host: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, net, host))
@@ -59,7 +59,7 @@ impl World {
         Self {
             net,
             host,
-            host_addr: SocketAddr::new(ip(n, 1), COCKPIT_PORT),
+            host_addr: SocketAddr::new(ip(n, 1), COLLIE_PORT),
             phone_ip: ip(n, 2),
         }
     }
@@ -87,7 +87,7 @@ async fn four_channels_form_one_link() {
     let w = World::new(1).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client, PeerRole::Host])
+        .listen(COLLIE_PORT, &[PeerRole::Client, PeerRole::Host])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -132,7 +132,7 @@ async fn closing_ends_all_four_at_once() {
     let w = World::new(2).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -218,7 +218,7 @@ async fn outsiders_are_refused() {
     let w = World::new(6).await;
     let _listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let phone = "P6";
@@ -263,7 +263,7 @@ async fn a_version_mismatch_names_the_other_build() {
     let w = World::new(7).await;
     let _listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     match connect(w.host_addr, Some(w.phone_ip), &[0xee; 32], true).await {
@@ -277,7 +277,7 @@ async fn an_incomplete_group_is_closed() {
     let w = World::new(8).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let hash = &core_schema::SCHEMA_HASH;
@@ -337,7 +337,7 @@ async fn a_removed_peer_is_kicked_within_a_second() {
     assert!(roster.borrow().peers.keys().any(|id| id.as_str() == "P9"));
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -368,7 +368,7 @@ async fn losing_the_role_kicks_too() {
     let w = World::new(10).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -386,7 +386,7 @@ async fn the_path_follows_the_network() {
     let w = World::new(11).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -411,7 +411,7 @@ async fn bulk_traffic_does_not_hold_up_control_or_terminal() {
     let w = World::new(12).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -469,7 +469,7 @@ async fn a_pace_holds_on_both_sides_within_bounds() {
     let w = World::new(13).await;
     let mut listener = w
         .host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
+        .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
     let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
@@ -505,7 +505,7 @@ async fn the_http_client_reads_a_served_localapi() {
     net.upsert(FakeNode::new("P14", ip(14, 2), 1));
     let dir = tempfile::tempdir().unwrap();
     let endpoint = if cfg!(windows) {
-        format!(r"\\.\pipe\cockpit-test-lapi-{}", std::process::id())
+        format!(r"\\.\pipe\collie-test-lapi-{}", std::process::id())
     } else {
         dir.path().join("lapi.sock").to_str().unwrap().to_owned()
     };
@@ -524,21 +524,18 @@ async fn the_http_client_reads_a_served_localapi() {
         .await
         .unwrap();
     // WhoIs over HTTP: a node that is not there is refused.
-    let mut listener = host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
-        .await
-        .unwrap();
+    let mut listener = host.listen(COLLIE_PORT, &[PeerRole::Client]).await.unwrap();
     let options = DialOptions {
         bind: Some(ip(14, 2)),
         link: quick(),
     };
     assert!(matches!(
-        crate::dial(SocketAddr::new(ip(14, 1), COCKPIT_PORT), &options).await,
+        crate::dial(SocketAddr::new(ip(14, 1), COLLIE_PORT), &options).await,
         Err(DialError::Refused(CloseReason::Unauthorized))
     ));
     net.upsert(FakeNode::new("P14", ip(14, 2), 1));
     let (phone, accepted) = tokio::join!(
-        crate::dial(SocketAddr::new(ip(14, 1), COCKPIT_PORT), &options),
+        crate::dial(SocketAddr::new(ip(14, 1), COLLIE_PORT), &options),
         listener.accept()
     );
     assert_eq!(phone.unwrap().remote().as_str(), "H14");

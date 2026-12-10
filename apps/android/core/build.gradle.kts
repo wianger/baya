@@ -3,11 +3,11 @@
 // that keeps the links up, notifications and the worker that decides
 // approvals from the lock screen.
 plugins {
-    id("cockpit.android-library")
+    id("collie.android-library")
 }
 
 android {
-    namespace = "dev.wianger.cockpit.core"
+    namespace = "dev.wianger.collie.core"
 }
 
 dependencies {

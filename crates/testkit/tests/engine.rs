@@ -1,5 +1,5 @@
-//! The phone's engine against cockpitd (design §7, §9, P7): the engine of
-//! mobile-ffi, linked in memory to cockpitd in this process with its
+//! The phone's engine against collied (design §7, §9, P7): the engine of
+//! mobile-ffi, linked in memory to collied in this process with its
 //! workers, the fake agent and a private hc core.
 //!
 //! - The host's greeting, a session started and driven from the engine,
@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cockpitd::daemon::Handle;
+use collied::daemon::Handle;
 use core_ports::ScreenRequest;
 use core_reducer::TimelineItem;
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
@@ -38,7 +38,7 @@ use testkit::contract::row_text;
 use testkit::{FAKE_SCREEN_PORT, FakeScreenBackend, MemTransport, ScreenCall};
 use tokio::sync::mpsc;
 
-/// Reaches cockpitd at the address `desk`, while it is up.
+/// Reaches collied at the address `desk`, while it is up.
 struct MemDialer {
     host: DeviceId,
     peers: Handle,

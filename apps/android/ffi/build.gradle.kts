@@ -1,11 +1,11 @@
 // UniFFI bindings and the mobile-ffi shared libraries, both produced by
 // `cargo xtask android-build` into generated/. Gradle never runs cargo.
 plugins {
-    id("cockpit.android-library")
+    id("collie.android-library")
 }
 
 android {
-    namespace = "dev.wianger.cockpit.ffi"
+    namespace = "dev.wianger.collie.ffi"
     sourceSets.getByName("main") {
         kotlin.directories.add("generated/kotlin")
         jniLibs.directories.add("generated/jniLibs")

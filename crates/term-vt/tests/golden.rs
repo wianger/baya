@@ -1,6 +1,6 @@
 //! Golden vectors: for each script, the exact frames a sender produces
 //! (postcard bytes, as they go on the wire) and the screen a receiver
-//! draws from them. `COCKPIT_BLESS=1 cargo test -p term-vt --test golden`
+//! draws from them. `COLLIE_BLESS=1 cargo test -p term-vt --test golden`
 //! rewrites `tests/golden/` after a deliberate change; review the diff.
 
 mod common;
@@ -195,7 +195,7 @@ fn run(size: (u16, u16), steps: &[Step]) -> String {
 #[test]
 fn frames_match_the_golden_vectors() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-    let bless = std::env::var_os("COCKPIT_BLESS").is_some();
+    let bless = std::env::var_os("COLLIE_BLESS").is_some();
     let mut failed = String::new();
     for (name, size, steps) in cases() {
         let actual = run(size, &steps);
@@ -206,7 +206,7 @@ fn frames_match_the_golden_vectors() {
             continue;
         }
         let expected = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: {e} (bless with COCKPIT_BLESS=1)", path.display()));
+            .unwrap_or_else(|e| panic!("{}: {e} (bless with COLLIE_BLESS=1)", path.display()));
         if expected != actual {
             let _ = write!(
                 failed,

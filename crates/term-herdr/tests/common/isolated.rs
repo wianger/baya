@@ -2,7 +2,7 @@
 //! when the test ends, pass or fail. Also used by testkit's end-to-end
 //! tests (`#[path]`), so it depends only on term-herdr, tempfile and std.
 //!
-//! `COCKPIT_HC` names the hc to test against; otherwise `hc` on `PATH`.
+//! `COLLIE_HC` names the hc to test against; otherwise `hc` on `PATH`.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ pub(crate) struct Isolated {
 impl Isolated {
     pub(crate) fn start(name: &str) -> Self {
         let program =
-            std::env::var_os("COCKPIT_HC").map_or_else(|| PathBuf::from("hc"), PathBuf::from);
+            std::env::var_os("COLLIE_HC").map_or_else(|| PathBuf::from("hc"), PathBuf::from);
         let root = tempfile::Builder::new()
             .prefix("hc")
             .tempdir()
@@ -46,7 +46,7 @@ impl Isolated {
         let probe = Command::new(&command.program).arg("--version").output();
         assert!(
             probe.is_ok_and(|o| o.status.success()),
-            "no hc at {}: install herdr-core 0.1.23 or set COCKPIT_HC",
+            "no hc at {}: install herdr-core 0.1.23 or set COLLIE_HC",
             command.program.display()
         );
         Self { command, root }

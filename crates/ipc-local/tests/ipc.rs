@@ -19,7 +19,7 @@ fn endpoint(dir: &tempfile::TempDir, name: &str) -> WorkerEndpoint {
 #[cfg(windows)]
 fn endpoint(_dir: &tempfile::TempDir, name: &str) -> WorkerEndpoint {
     WorkerEndpoint(format!(
-        r"\\.\pipe\cockpit-test-{}-{name}",
+        r"\\.\pipe\collie-test-{}-{name}",
         std::process::id()
     ))
 }

@@ -217,7 +217,7 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// The host's derived, rebuildable index. Only cockpitd writes it.
+/// The host's derived, rebuildable index. Only collied writes it.
 pub trait IndexStore: Send + Sync {
     fn upsert_session(&self, entry: SessionEntry) -> impl Future<Output = PortResult<()>> + Send;
     fn remove_session(&self, id: SessionId) -> impl Future<Output = PortResult<()>> + Send;

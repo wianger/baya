@@ -1,17 +1,19 @@
-"""Generate Cockpit's artwork from one geometry: a perched baya weaver.
+"""Generate Collie's artwork from one geometry: a border collie, face on.
 
-Drawn the way magpie's icon is: one ink silhouette with white cut into it
-for the weaver's crown, pale breast, wing and tail feathers. Black and white
-only, and never on a tile: the launcher's background is plain white. Run from
-the repository root:
+Collie works beside herdr, so it is drawn in herdr's manner: one charcoal
+silhouette on a cream tile, with cream cut in for the collie's white blaze,
+muzzle and bib. Its eyes make a terminal prompt, `>` and an orange `_`: the
+cursor waiting for you. Run from the repository root:
 
     python branding/generate.py
 
-It writes the SVGs in branding/ (the mark and the adaptive layers), the
-Android app's adaptive launcher icon (foreground, monochrome for themed
-icons, background) and the notification icon `ic_cockpit` of `:core`, as
-vector drawables. Only the standard library is needed.
+It writes the SVGs in branding/ (the mark, and the launcher icon's layers
+for review), the Android app's adaptive launcher icon (foreground,
+monochrome for themed icons, background) and the notification icon
+`ic_collie` of `:core`, as vector drawables. Only the standard library is
+needed.
 """
+from math import hypot
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -19,92 +21,163 @@ ANDROID = ROOT.parent / "apps/android"
 APP_RES = ANDROID / "app/src/main/res"
 CORE_RES = ANDROID / "core/src/main/res"
 
-INK = "#141414"
-PAPER = "#FFFFFF"
-# The launcher needs a background layer: plain white, no tile drawn.
-BACKGROUND = "#FFFFFF"
+# herdr's own colours: the ink and the tile of its mark, the accent of its site.
+INK = "#303438"
+CREAM = "#F4F1E9"
+ORANGE = "#E8912A"
 
-# 108-unit grid (the adaptive icon canvas). Absolute M/L/C/Z commands only,
-# so the app can parse them with a few lines.
-BODY = (
-    "M60 31C66 27 76 28 80 36L91 41.5L80 46.5C83 60 76 74 61 77.5"
-    "C52 79.5 45 77.5 40.5 73L24 79.5L28 72.5L21 68.5L38 60.5C44 50 50 40 60 31Z"
+# 108-unit grid (the adaptive icon canvas), the dog drawn about x = 54.
+FACE = (
+    "M54 30C66 30 76 36 81 45C86 53 85 62 80 70C74 78 65 84 54 86"
+    "C43 84 34 78 28 70C23 62 22 53 27 45C32 36 42 30 54 30Z"
 )
-BREAST = (
-    "M80 50.5C80.5 61 75 71 62.5 74.4C55.5 76.2 49.5 75.2 46 72.4"
-    "C54.5 69.8 62 63.5 66.2 55.6C69.2 51 74 49 80 50.5Z"
+# The left ear stands; the right one stands with its tip folded over.
+EAR_LEFT = "M27 47C25 38 24 26 25 15C25.5 12.5 27.5 12 29.5 13.5C36 19 42 26 46 33Z"
+EAR_RIGHT = (
+    "M62 33C67 25 73 19.5 78.5 17C81.5 15.8 84.5 16.6 86.5 19C89 22 90.5 26 91 30.5"
+    "C91.1 31.8 89.8 32.3 88.9 31.4C87.6 30 86.2 29 84.8 28.6C84.6 35 83.4 41.5 81 47Z"
 )
-CROWN = (
-    "M79.2 35.4C76 29.6 66.6 28.8 60.6 33.8C63.6 33.3 67.4 33.4 70 34.6"
-    "C73 35.9 76.4 36.1 79.2 35.4Z"
+FOLD = "M80.5 18.6C82.6 21.5 84 25 84.8 28.6"
+SHOULDERS = "M8 108C10 95 19 84 32 79C38 84 46 87 54 88C62 87 70 84 76 79C89 84 98 95 100 108Z"
+BLAZE = (
+    "M52 31.5H56C56 41 57 50 59 57C63.5 61 66.5 67 65.5 73.5C64 80 59 84 54 84"
+    "C49 84 44 80 42.5 73.5C41.5 67 44.5 61 49 57C51 50 52 41 52 31.5Z"
 )
-WING = "M66.5 47C59 46 49 50.5 41.5 60.5C50 62.5 60 60.5 67 53C68.5 51 68.2 48.4 66.5 47Z"
-# Wing and tail feather lines, cut in white.
-LINES = ("M48 57.4L60.5 50.8", "M38.5 61.4L24.5 70.8", "M40.6 66.2L27.6 75.6")
-EYE = (71.5, 40.2, 2.5, 1.3)
-# Thick enough to stay apart at launcher size (48 px).
-WING_EDGE = 1.9
-LINE_WIDTH = 1.8
-# The bird is drawn around CENTER, then sized by SCALE about the canvas centre.
-CENTER = (56, 53.5)
-SCALE = 1.12
+BIB = "M39 108L54 90L69 108Z"
+NOSE = "M49.5 65.5C51 64 57 64 58.5 66C59 67.5 56.5 70.5 54 70.5C51.5 70.5 49 67.5 49.5 65.5Z"
+# The eyes: a prompt and its cursor.
+PROMPT = ((37, 48), (43, 52), (37, 56))
+PROMPT_WIDTH = 2.6
+CURSOR = ((64.5, 56), (72, 56))
+CURSOR_WIDTH = 2.8
+FOLD_WIDTH = 1.6
 
-# The launcher masks the icon to the central 72 units; keep the bird inside.
-SAFE_SCALE = 0.86
-
-
-def circle(cx: float, cy: float, r: float) -> str:
-    return f"M{cx - r} {cy}A{r} {r} 0 1 1 {cx + r} {cy}A{r} {r} 0 1 1 {cx - r} {cy}Z"
+# The launcher shows a 72-unit circle of the canvas and keeps only 66 safe:
+# the dog is scaled and lowered until its ears are inside that.
+SAFE_SCALE = 0.74
+SAFE_DROP = 4
+ANCHOR = (54, 58)
 
 
-def place(scale: float) -> str:
-    cx, cy = CENTER
-    return f"translate(54 54) scale({SCALE * scale:.4f}) translate({-cx} {-cy})"
+def place(scale: float, drop: float = 0) -> str:
+    cx, cy = ANCHOR
+    return f"translate({cx} {cy + drop}) scale({scale}) translate({-cx} {-cy})"
 
 
-def svg_bird(scale: float = 1.0) -> str:
-    ex, ey, ring, pupil = EYE
-    lines = "".join(f'<path d="{d}"/>' for d in LINES)
-    return f"""  <g transform="{place(scale)}">
-    <path d="{BODY}" fill="{INK}"/>
-    <path d="{BREAST}" fill="{PAPER}"/>
-    <path d="{CROWN}" fill="{PAPER}"/>
-    <path d="{WING}" fill="{INK}" stroke="{PAPER}" stroke-width="{WING_EDGE}" stroke-linejoin="round"/>
-    <g stroke="{PAPER}" stroke-width="{LINE_WIDTH}" stroke-linecap="round" fill="none">{lines}</g>
-    <circle cx="{ex}" cy="{ey}" r="{ring}" fill="{PAPER}"/>
-    <circle cx="{ex + 0.3}" cy="{ey}" r="{pupil}" fill="{INK}"/>
-  </g>"""
+def polyline(points) -> str:
+    return "M" + "L".join(f"{x} {y}" for x, y in points)
 
 
-def svg_mark(scale: float = 1.0) -> str:
+def chevron_outline() -> str:
+    """The prompt as a filled shape (mitred, square-ended), for layers that
+    can only cut holes."""
+    (ax, ay), (bx, by), (cx, cy) = PROMPT
+    h = PROMPT_WIDTH / 2
+
+    def unit(dx, dy):
+        n = hypot(dx, dy)
+        return dx / n, dy / n
+
+    u1 = unit(bx - ax, by - ay)
+    u2 = unit(cx - bx, cy - by)
+    n1 = (u1[1] * h, -u1[0] * h)
+    n2 = (u2[1] * h, -u2[0] * h)
+    # Ends extended by half the width, as a square cap would.
+    a = (ax - u1[0] * h, ay - u1[1] * h)
+    c = (cx + u2[0] * h, cy + u2[1] * h)
+    # The mitre at the point: where the offset edges meet.
+    bis = unit(n1[0] + n2[0], n1[1] + n2[1])
+    cos_half = (bis[0] * n1[0] + bis[1] * n1[1]) / h
+    m = h / cos_half
+    outer = (bx + bis[0] * m, by + bis[1] * m)
+    inner = (bx - bis[0] * m, by - bis[1] * m)
+    pts = [
+        (a[0] + n1[0], a[1] + n1[1]),
+        outer,
+        (c[0] + n2[0], c[1] + n2[1]),
+        (c[0] - n2[0], c[1] - n2[1]),
+        inner,
+        (a[0] - n1[0], a[1] - n1[1]),
+    ]
+    return "M" + "L".join(f"{x:.3f} {y:.3f}" for x, y in pts) + "Z"
+
+
+def cursor_outline() -> str:
+    (x0, y), (x1, _) = CURSOR
+    r = CURSOR_WIDTH / 2
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">\n'
-        f"{svg_bird(scale)}\n</svg>\n"
+        f"M{x0} {y - r}H{x1}A{r} {r} 0 0 1 {x1} {y + r}"
+        f"H{x0}A{r} {r} 0 0 1 {x0} {y - r}Z"
     )
 
 
+# One colour, the cream cut out: the face with its blaze, eyes and nose
+# (even-odd), the ears, and the shoulders with their bib.
+MONO = (
+    (EAR_LEFT, "nonZero"),
+    (EAR_RIGHT, "nonZero"),
+    (SHOULDERS + BIB, "evenOdd"),
+    (FACE + BLAZE + NOSE + chevron_outline() + cursor_outline(), "evenOdd"),
+)
 
-def mono_path() -> str:
-    """The bird in one colour: crown, breast and eye cut out."""
-    ex, ey, ring, _ = EYE
-    return f"{BODY}{BREAST}{CROWN}{circle(ex, ey, ring)}"
+
+def svg_dog() -> str:
+    return f"""<path d="{SHOULDERS}" fill="{INK}"/>
+    <path d="{BIB}" fill="{CREAM}"/>
+    <path d="{EAR_LEFT}" fill="{INK}"/>
+    <path d="{EAR_RIGHT}" fill="{INK}"/>
+    <path d="{FOLD}" fill="none" stroke="{CREAM}" stroke-width="{FOLD_WIDTH}" stroke-linecap="round"/>
+    <path d="{FACE}" fill="{INK}"/>
+    <path d="{BLAZE}" fill="{CREAM}"/>
+    <path d="{NOSE}" fill="{INK}"/>
+    <path d="{polyline(PROMPT)}" fill="none" stroke="{CREAM}" stroke-width="{PROMPT_WIDTH}" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="{polyline(CURSOR)}" stroke="{ORANGE}" stroke-width="{CURSOR_WIDTH}" stroke-linecap="round"/>"""
 
 
-def svg_monochrome() -> str:
+def svg_mark() -> str:
+    """The mark: the dog on herdr's cream tile, cropped by it."""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
-  <g transform="{place(SAFE_SCALE)}">
-    <path fill-rule="evenodd" fill="#000" d="{mono_path()}"/>
+  <clipPath id="tile"><rect width="108" height="108" rx="24"/></clipPath>
+  <g clip-path="url(#tile)">
+    <rect width="108" height="108" fill="{CREAM}"/>
+    {svg_dog()}
   </g>
 </svg>
 """
 
 
+def svg_foreground() -> str:
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <g transform="{place(SAFE_SCALE, SAFE_DROP)}">
+    {svg_dog()}
+  </g>
+</svg>
+"""
+
+
+def svg_monochrome() -> str:
+    paths = "".join(
+        f'\n    <path fill="#000" fill-rule="{"evenodd" if rule == "evenOdd" else "nonzero"}" d="{d}"/>'
+        for d, rule in MONO
+    )
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+  <g transform="{place(SAFE_SCALE, SAFE_DROP)}">{paths}
+  </g>
+</svg>
+"""
+
+
+def argb(color: str) -> str:
+    return "#FF" + color.removeprefix("#").upper()
+
+
+HEADER = '<?xml version="1.0" encoding="utf-8"?>\n<!-- Generated by branding/generate.py; edit that file instead. -->\n'
+
+
 def vector(body: str) -> str:
     return (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!-- Generated by branding/generate.py; edit that file instead. -->\n'
-        '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
-        '    xmlns:aapt="http://schemas.android.com/aapt"\n'
+        HEADER
+        + '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
         '    android:width="108dp" android:height="108dp"\n'
         '    android:viewportWidth="108" android:viewportHeight="108">\n'
         f"{body}"
@@ -112,89 +185,81 @@ def vector(body: str) -> str:
     )
 
 
-def group(body: str, scale: float = SAFE_SCALE) -> str:
-    cx, cy = CENTER
-    s = SCALE * scale
+def group(body: str) -> str:
+    """The dog, scaled and lowered into the launcher's safe circle."""
+    cx, cy = ANCHOR
     return (
-        '  <group android:pivotX="54" android:pivotY="54"\n'
-        f'      android:scaleX="{s:.4f}" android:scaleY="{s:.4f}">\n'
-        f'    <group android:translateX="{54 - cx}" android:translateY="{54 - cy}">\n'
-        f"{body}    </group>\n  </group>\n"
+        f'  <group android:translateX="{cx}" android:translateY="{cy + SAFE_DROP}">\n'
+        f'    <group android:scaleX="{SAFE_SCALE}" android:scaleY="{SAFE_SCALE}">\n'
+        f'      <group android:translateX="{-cx}" android:translateY="{-cy}">\n'
+        f"{body}"
+        "      </group>\n    </group>\n  </group>\n"
     )
 
 
-def argb(color: str) -> str:
-    return "#FF" + color.removeprefix("#").upper()
+def fill(d: str, color: str, rule: str = "nonZero") -> str:
+    return f'        <path android:pathData="{d}" android:fillColor="{argb(color)}" android:fillType="{rule}"/>\n'
 
 
+def stroke(d: str, color: str, width: float, join: bool = False) -> str:
+    joint = ' android:strokeLineJoin="round"' if join else ""
+    return (
+        f'        <path android:pathData="{d}" android:strokeColor="{argb(color)}"'
+        f' android:strokeWidth="{width}" android:strokeLineCap="round"{joint}/>\n'
+    )
 
 
 def vector_foreground() -> str:
-    ink, paper, scale = INK, PAPER, SAFE_SCALE
-    ex, ey, ring, pupil = EYE
-    lines = "".join(
-        f'      <path android:pathData="{d}" android:strokeColor="{argb(paper)}"'
-        f' android:strokeWidth="{LINE_WIDTH}" android:strokeLineCap="round"/>\n'
-        for d in LINES
-    )
     return vector(
         group(
-            f'      <path android:pathData="{BODY}" android:fillColor="{argb(ink)}"/>\n'
-            f'      <path android:pathData="{BREAST}" android:fillColor="{argb(paper)}"/>\n'
-            f'      <path android:pathData="{CROWN}" android:fillColor="{argb(paper)}"/>\n'
-            f'      <path android:pathData="{WING}" android:fillColor="{argb(ink)}"'
-            f' android:strokeColor="{argb(paper)}" android:strokeWidth="{WING_EDGE}"'
-            ' android:strokeLineJoin="round"/>\n'
-            f"{lines}"
-            f'      <path android:pathData="{circle(ex, ey, ring)}" android:fillColor="{argb(paper)}"/>\n'
-            f'      <path android:pathData="{circle(ex + 0.3, ey, pupil)}" android:fillColor="{argb(ink)}"/>\n',
-            scale,
+            fill(SHOULDERS, INK)
+            + fill(BIB, CREAM)
+            + fill(EAR_LEFT, INK)
+            + fill(EAR_RIGHT, INK)
+            + stroke(FOLD, CREAM, FOLD_WIDTH)
+            + fill(FACE, INK)
+            + fill(BLAZE, CREAM)
+            + fill(NOSE, INK)
+            + stroke(polyline(PROMPT), CREAM, PROMPT_WIDTH, join=True)
+            + stroke(polyline(CURSOR), ORANGE, CURSOR_WIDTH)
         )
     )
 
 
 def vector_monochrome() -> str:
-    return vector(
-        group(
-            f'      <path android:pathData="{mono_path()}" android:fillType="evenOdd"'
-            ' android:fillColor="#FF000000"/>\n'
-        )
-    )
+    return vector(group("".join(fill(d, "#000000", rule) for d, rule in MONO)))
+
+
+def vector_background() -> str:
+    return vector(f'  <path android:pathData="M0 0H108V108H0Z" android:fillColor="{argb(CREAM)}"/>\n')
 
 
 def vector_status() -> str:
-    """The notification icon: the monochrome bird filling a 24dp square."""
-    cx, cy = CENTER
-    side = 80
+    """The notification icon: the one-colour dog, white, its head filling a
+    24dp square (the shoulders run off its bottom edge)."""
     return (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!-- Generated by branding/generate.py; edit that file instead. -->\n'
-        '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
+        HEADER
+        + '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
         '    android:width="24dp" android:height="24dp"\n'
-        f'    android:viewportWidth="{side}" android:viewportHeight="{side}">\n'
-        f'  <group android:translateX="{side / 2 - cx}" android:translateY="{side / 2 - cy}">\n'
-        f'    <path android:pathData="{mono_path()}" android:fillType="evenOdd"'
-        ' android:fillColor="#FFFFFFFF"/>\n'
-        "  </group>\n"
-        "</vector>\n"
+        '    android:viewportWidth="80" android:viewportHeight="80">\n'
+        '  <group android:translateX="-18" android:translateY="-11">\n'
+        + "".join(
+            f'    <path android:pathData="{d}" android:fillColor="#FFFFFFFF" android:fillType="{rule}"/>\n'
+            for d, rule in MONO
+        )
+        + "  </group>\n</vector>\n"
     )
 
 
 def adaptive_icon() -> str:
     return (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        "<!-- Generated by branding/generate.py; edit that file instead. -->\n"
-        '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        HEADER
+        + '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
         '    <background android:drawable="@drawable/ic_launcher_background" />\n'
         '    <foreground android:drawable="@drawable/ic_launcher_foreground" />\n'
         '    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />\n'
         "</adaptive-icon>\n"
     )
-
-
-def vector_background() -> str:
-    return vector(f'  <path android:pathData="M0 0H108V108H0Z" android:fillColor="{argb(BACKGROUND)}"/>\n')
-
 
 
 def write(path: Path, text: str) -> None:
@@ -204,14 +269,14 @@ def write(path: Path, text: str) -> None:
 
 def main() -> None:
     write(ROOT / "mark.svg", svg_mark())
-    write(ROOT / "foreground.svg", svg_mark(scale=SAFE_SCALE))
+    write(ROOT / "foreground.svg", svg_foreground())
     write(ROOT / "monochrome.svg", svg_monochrome())
     drawable = APP_RES / "drawable"
     write(drawable / "ic_launcher_foreground.xml", vector_foreground())
     write(drawable / "ic_launcher_monochrome.xml", vector_monochrome())
     write(drawable / "ic_launcher_background.xml", vector_background())
     write(APP_RES / "mipmap-anydpi" / "ic_launcher.xml", adaptive_icon())
-    write(CORE_RES / "drawable" / "ic_cockpit.xml", vector_status())
+    write(CORE_RES / "drawable" / "ic_collie.xml", vector_status())
 
 
 if __name__ == "__main__":

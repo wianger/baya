@@ -32,7 +32,7 @@ devices.
 1. Raise `version` in `Cargo.toml` (and `Cargo.lock`, with `cargo check`).
    Commit it and push to `main`.
 2. Wait for CI to pass on that commit.
-3. Tag and push: `git tag cockpit-v<x.y.z> && git push origin cockpit-v<x.y.z>`.
+3. Tag and push: `git tag collie-v<x.y.z> && git push origin collie-v<x.y.z>`.
 
 The `Release` workflow (`.github/workflows/release.yml`) then:
 
@@ -42,7 +42,7 @@ The `Release` workflow (`.github/workflows/release.yml`) then:
    - CI passed on its commit;
    - that version is not released yet.
 2. Builds, in parallel:
-   - `cockpitd`, `acp-worker`, `cockpit` and `cockpit-desktop` for x86-64
+   - `collied`, `acp-worker`, `collie` and `collie-desktop` for x86-64
      Linux and Windows, checking that each one reports its name and the
      version;
    - the APK, signed with the release key, checking its certificate and its
@@ -50,14 +50,14 @@ The `Release` workflow (`.github/workflows/release.yml`) then:
 3. Attests the build provenance of every file.
 4. Writes `SHA256SUMS` over every file and signs it with Ed25519 into
    `SHA256SUMS.sig`. Before signing, it checks that the signing key is the
-   one `cockpit update` trusts, and afterwards it verifies the signature.
+   one `collie update` trusts, and afterwards it verifies the signature.
 5. Publishes the release.
 
 | asset | |
 |---|---|
-| `{cockpitd,acp-worker,cockpit,cockpit-desktop}-linux-x86_64` | the host's programs for Linux |
-| `{cockpitd,acp-worker,cockpit,cockpit-desktop}-windows-x86_64.exe` | the host's programs for Windows |
-| `cockpit-<x.y.z>.apk` | the Android app |
+| `{collied,acp-worker,collie,collie-desktop}-linux-x86_64` | the host's programs for Linux |
+| `{collied,acp-worker,collie,collie-desktop}-windows-x86_64.exe` | the host's programs for Windows |
+| `collie-<x.y.z>.apk` | the Android app |
 | `SHA256SUMS`, `SHA256SUMS.sig` | the digests of all of them, and their signature (base64) |
 
 A push that changes `release.yml` runs the workflow as a dry run, without
@@ -79,11 +79,11 @@ gh secret set HOST_SIGNING_PRIVATE_KEY < signing.pem
 base64 -w0 release.jks | gh secret set ANDROID_KEYSTORE
 ```
 
-### How `cockpit update` trusts a release
+### How `collie update` trusts a release
 
-- The public half of the signing key is compiled into `cockpit`
-  (`KEY` in `crates/cockpit-cli/src/update.rs`).
-- `cockpit update` takes only non-draft, non-prerelease `cockpit-v…`
+- The public half of the signing key is compiled into `collie`
+  (`KEY` in `crates/collie-cli/src/update.rs`).
+- `collie update` takes only non-draft, non-prerelease `collie-v…`
   releases of this repository.
 - It refuses a release unless `SHA256SUMS.sig` verifies with that key.
 - It downloads only from this repository's releases, and checks every
@@ -92,7 +92,7 @@ base64 -w0 release.jks | gh secret set ANDROID_KEYSTORE
 - There is no trust on first use and no override.
 
 Replacing the key therefore takes a release signed with the old key whose
-`cockpit` carries the new one. Back the private key up: it cannot be
+`collie` carries the new one. Back the private key up: it cannot be
 recovered.
 
 Anyone can check where a download was built:

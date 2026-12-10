@@ -12,7 +12,7 @@ usage: cargo xtask <command>
 commands:
   check-layers             enforce the crate layering rules (design §P2)
   e2e [<test>…]            build the host binaries and run the tests that start them
-  e2e --agent              the same with the real agent in COCKPIT_AGENT
+  e2e --agent              the same with the real agent in COLLIE_AGENT
   gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
 
@@ -68,7 +68,7 @@ fn e2e(tests: &[&str]) -> Result<(), String> {
         let mut command = Command::new(&cargo);
         command.current_dir(&root).args(args);
         if let Some(bins) = bins {
-            command.env("COCKPIT_BIN_DIR", bins);
+            command.env("COLLIE_BIN_DIR", bins);
         }
         let status = command
             .status()
@@ -87,7 +87,7 @@ fn e2e(tests: &[&str]) -> Result<(), String> {
             "-p",
             "acp-worker",
             "-p",
-            "cockpitd",
+            "collied",
             "-p",
             "testkit",
         ],
@@ -129,7 +129,7 @@ fn gen_contracts() -> Result<(), String> {
     let mut command = Command::new("cargo");
     command
         .current_dir(workspace_root())
-        .env("COCKPIT_BLESS", "1")
+        .env("COLLIE_BLESS", "1")
         .args(["test", "--locked"]);
     for package in CONTRACT_CRATES {
         command.args(["--package", package]);

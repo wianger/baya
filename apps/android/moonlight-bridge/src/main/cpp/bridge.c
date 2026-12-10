@@ -1,5 +1,5 @@
 // The JNI side of the streaming core: moonlight-common-c's callbacks go to
-// the static methods of dev.wianger.cockpit.moonlight.Native, and its calls
+// the static methods of dev.wianger.collie.moonlight.Native, and its calls
 // come from there. Audio is decoded here with Opus; video goes to Kotlin's
 // MediaCodec whole, its parameter sets first.
 
@@ -250,7 +250,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK) {
         return JNI_ERR;
     }
-    jclass local = (*env)->FindClass(env, "dev/wianger/cockpit/moonlight/Native");
+    jclass local = (*env)->FindClass(env, "dev/wianger/collie/moonlight/Native");
     if (local == NULL) {
         return JNI_ERR;
     }
@@ -279,7 +279,7 @@ static void copy16(JNIEnv* env, jbyteArray from, char to[16]) {
     (*env)->GetByteArrayRegion(env, from, 0, 16, (jbyte*)to);
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_start(
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_start(
     JNIEnv* env, jclass type, jstring address, jstring appVersion, jstring gfeVersion, jstring rtspUrl,
     jint codecModes, jint width, jint height, jint fps, jint bitrateKbps, jint packetSize, jint formats,
     jbyteArray inputKey, jbyteArray inputIv) {
@@ -346,38 +346,38 @@ JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_start(
     return result;
 }
 
-JNIEXPORT void JNICALL Java_dev_wianger_cockpit_moonlight_Native_stop(JNIEnv* env, jclass type) {
+JNIEXPORT void JNICALL Java_dev_wianger_collie_moonlight_Native_stop(JNIEnv* env, jclass type) {
     LiStopConnection();
 }
 
-JNIEXPORT void JNICALL Java_dev_wianger_cockpit_moonlight_Native_interrupt(JNIEnv* env, jclass type) {
+JNIEXPORT void JNICALL Java_dev_wianger_collie_moonlight_Native_interrupt(JNIEnv* env, jclass type) {
     LiInterruptConnection();
 }
 
-JNIEXPORT jstring JNICALL Java_dev_wianger_cockpit_moonlight_Native_launchQuery(JNIEnv* env, jclass type) {
+JNIEXPORT jstring JNICALL Java_dev_wianger_collie_moonlight_Native_launchQuery(JNIEnv* env, jclass type) {
     return (*env)->NewStringUTF(env, LiGetLaunchUrlQueryParameters());
 }
 
-JNIEXPORT jstring JNICALL Java_dev_wianger_cockpit_moonlight_Native_stageName(JNIEnv* env, jclass type, jint stage) {
+JNIEXPORT jstring JNICALL Java_dev_wianger_collie_moonlight_Native_stageName(JNIEnv* env, jclass type, jint stage) {
     return (*env)->NewStringUTF(env, LiGetStageName(stage));
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_hostFeatures(JNIEnv* env, jclass type) {
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_hostFeatures(JNIEnv* env, jclass type) {
     return (jint)LiGetHostFeatureFlags();
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_touch(
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_touch(
     JNIEnv* env, jclass type, jint event, jint pointer, jfloat x, jfloat y, jfloat pressure, jfloat major,
     jfloat minor, jint rotation) {
     return LiSendTouchEvent((uint8_t)event, (uint32_t)pointer, x, y, pressure, major, minor, (uint16_t)rotation);
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_key(
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_key(
     JNIEnv* env, jclass type, jshort code, jboolean down, jint modifiers) {
     return LiSendKeyboardEvent2(code, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, (char)modifiers, 0);
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_cockpit_moonlight_Native_text(JNIEnv* env, jclass type, jbyteArray utf8) {
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_text(JNIEnv* env, jclass type, jbyteArray utf8) {
     jsize length = (*env)->GetArrayLength(env, utf8);
     jbyte* bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
     int result = LiSendUtf8TextEvent((const char*)bytes, (unsigned int)length);

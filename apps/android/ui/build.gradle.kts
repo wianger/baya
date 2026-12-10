@@ -1,12 +1,12 @@
 // The design system: tokens, type (Inter, JetBrains Mono) and the shared
 // building blocks every feature draws with. No data, no I/O.
 plugins {
-    id("cockpit.android-library")
-    id("cockpit.compose")
+    id("collie.android-library")
+    id("collie.compose")
 }
 
 android {
-    namespace = "dev.wianger.cockpit.ui"
+    namespace = "dev.wianger.collie.ui"
 }
 
 dependencies {

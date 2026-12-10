@@ -1,7 +1,7 @@
 //! The v1 `fs` capability (design §6). Paths are resolved the ordinary way:
 //! an absolute path as it is, a relative one against the session's working
 //! directory. What may be read or written is the OS user's permissions and
-//! the agent harness's own approvals: Cockpit draws no boundary of its own
+//! the agent harness's own approvals: Collie draws no boundary of its own
 //! (design, "安全边界").
 
 use std::io;

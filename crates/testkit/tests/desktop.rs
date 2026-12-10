@@ -1,9 +1,9 @@
 //! The desktop's feed against real processes (design §10, P9 acceptance):
 //! it reads the session logs and follows the workers itself, so it keeps
-//! refreshing, and approvals keep working, while cockpitd is down.
+//! refreshing, and approvals keep working, while collied is down.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`, which builds them and
-//! sets `COCKPIT_BIN_DIR`.
+//! sets `COLLIE_BIN_DIR`.
 
 mod support;
 
@@ -175,7 +175,7 @@ impl Desk {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
-async fn the_desktop_carries_on_while_cockpitd_restarts() {
+async fn the_desktop_carries_on_while_collied_restarts() {
     let dir = support::scratch();
     let root = dir.path();
     let _logs = Logs(root.to_owned());
@@ -190,7 +190,7 @@ async fn the_desktop_carries_on_while_cockpitd_restarts() {
         .await;
     desk.prompt_and_approve(a, 1).await;
 
-    // cockpitd goes away; the desktop does not notice.
+    // collied goes away; the desktop does not notice.
     daemon.process.kill();
     desk.prompt_and_approve(a, 2).await;
     // A session started meanwhile shows up, live.
@@ -199,13 +199,13 @@ async fn the_desktop_carries_on_while_cockpitd_restarts() {
         .await;
     desk.prompt_and_approve(b, 1).await;
 
-    // cockpitd comes back and takes up the same workers; the desktop is
+    // collied comes back and takes up the same workers; the desktop is
     // still following them.
     let daemon = Daemon::start(root);
     daemon.expect(&format!("live {}", hex(&a.0)));
     daemon.expect(&format!("live {}", hex(&b.0)));
     desk.prompt_and_approve(a, 3).await;
-    // The desktop searches the index cockpitd keeps, without asking it.
+    // The desktop searches the index collied keeps, without asking it.
     let store = store_sqlite::StoreRoot::new(root);
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
@@ -249,7 +249,7 @@ async fn the_desktop_reads_history_without_any_worker() {
     }
     worker.kill();
 
-    // Neither cockpitd nor a worker: the log is all there is.
+    // Neither collied nor a worker: the log is all there is.
     let mut desk = Desk::start(root);
     desk.until("session A's history", |d| d.turns_ended(a) == 1)
         .await;

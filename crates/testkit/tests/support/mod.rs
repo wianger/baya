@@ -1,5 +1,5 @@
 //! Real processes for tests: the daemon, workers, agents and a worker
-//! client. The binaries come from `cargo xtask e2e` (`COCKPIT_BIN_DIR`).
+//! client. The binaries come from `cargo xtask e2e` (`COLLIE_BIN_DIR`).
 
 #![allow(dead_code, reason = "each test uses part of the support")]
 
@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
 pub(crate) fn bin(name: &str) -> PathBuf {
-    let dir = std::env::var_os("COCKPIT_BIN_DIR").expect("run through `cargo xtask e2e`");
+    let dir = std::env::var_os("COLLIE_BIN_DIR").expect("run through `cargo xtask e2e`");
     PathBuf::from(dir).join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
@@ -135,7 +135,7 @@ pub(crate) struct Daemon {
 pub(crate) const CLIENT_USER: i64 = 1;
 /// The owner of the tagged devices.
 pub(crate) const TAG_OWNER: i64 = 99;
-pub(crate) const HOST_TAG: &str = "tag:cockpit-host";
+pub(crate) const HOST_TAG: &str = "tag:collie-host";
 
 /// A LocalAPI endpoint of this test run named `name`: a socket in `dir` on
 /// Unix, a pipe on Windows (pipe names are global).
@@ -145,7 +145,7 @@ pub(crate) fn endpoint(dir: &Path, name: &str) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        format!(r"\\.\pipe\cockpit-e2e-{}-{now}-{name}", std::process::id())
+        format!(r"\\.\pipe\collie-e2e-{}-{now}-{name}", std::process::id())
     } else {
         dir.join(format!("{name}.sock")).display().to_string()
     }
@@ -205,38 +205,38 @@ impl FakeNet {
     }
 }
 
-/// Appends `text` to `root`'s `cockpit.toml`.
+/// Appends `text` to `root`'s `collie.toml`.
 pub(crate) fn configure(root: &Path, text: &str) {
     std::fs::create_dir_all(root).unwrap();
-    let config = root.join("cockpit.toml");
+    let config = root.join("collie.toml");
     let mut old = std::fs::read_to_string(&config).unwrap_or_default();
     old.push_str(text);
     std::fs::write(&config, old).unwrap();
 }
 
 impl Daemon {
-    /// Starts cockpitd on `root`. Unless its `cockpit.toml` has a
+    /// Starts collied on `root`. Unless its `collie.toml` has a
     /// `[tailnet]`, it is host `host1` of a Tailnet it never reaches: its
     /// local duties go on without it.
     pub(crate) fn start(root: &Path) -> Self {
-        let text = std::fs::read_to_string(root.join("cockpit.toml")).unwrap_or_default();
+        let text = std::fs::read_to_string(root.join("collie.toml")).unwrap_or_default();
         if !text.contains("[tailnet]") {
             configure(root, &tailnet_toml(&endpoint(root, "no-tailscaled")));
             if !root.join("host").exists() {
                 std::fs::write(root.join("host"), "host1\n").unwrap();
             }
         }
-        let mut child = Command::new(bin("cockpitd"))
+        let mut child = Command::new(bin("collied"))
             .arg("--root")
             .arg(root)
             .stdout(Stdio::piped())
-            .stderr(log_file(root, "cockpitd"))
+            .stderr(log_file(root, "collied"))
             .spawn()
             .unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = std_mpsc::channel();
         // What it reported, for the logs a failing test prints.
-        let mut reports = log_file(root, "cockpitd-reports");
+        let mut reports = log_file(root, "collied-reports");
         std::thread::spawn(move || {
             for line in stdout.lines() {
                 let Ok(line) = line else { return };
@@ -264,7 +264,7 @@ impl Daemon {
             let got = self
                 .lines
                 .recv_timeout(left)
-                .unwrap_or_else(|e| panic!("cockpitd never said `{prefix}…`: {e}"));
+                .unwrap_or_else(|e| panic!("collied never said `{prefix}…`: {e}"));
             let rest = got.strip_prefix(prefix).map(str::to_owned);
             self.seen.borrow_mut().push(got);
             if let Some(rest) = rest {
@@ -284,7 +284,7 @@ impl Daemon {
             let got = self
                 .lines
                 .recv_timeout(left)
-                .unwrap_or_else(|e| panic!("cockpitd never said `{line}`: {e}"));
+                .unwrap_or_else(|e| panic!("collied never said `{line}`: {e}"));
             let found = got == line;
             self.seen.borrow_mut().push(got);
             if found {
@@ -330,7 +330,7 @@ pub(crate) fn workers_dir(root: &Path) -> PathBuf {
     root.join("run").join("workers")
 }
 
-/// A test's directory. Workers outlive cockpitd by design, so when it goes,
+/// A test's directory. Workers outlive collied by design, so when it goes,
 /// every worker still running under it is asked to shut down and waited
 /// for: a test leaves no process behind, and no locked file to delete.
 pub(crate) struct Scratch(tempfile::TempDir);

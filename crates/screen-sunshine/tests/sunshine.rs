@@ -1,5 +1,5 @@
 //! The backend against a fake Sunshine on this computer, over real TLS:
-//! the pinned certificate, Cockpit's account, pairing by the phone's
+//! the pinned certificate, Collie's account, pairing by the phone's
 //! address, and the virtual screen made only for a Sunshine that answers.
 
 use std::sync::{Arc, Mutex};
@@ -142,10 +142,10 @@ fn parse_request(raw: &[u8]) -> Option<Seen> {
     })
 }
 
-/// `Basic` for Cockpit's test account.
+/// `Basic` for Collie's test account.
 const AUTH: &str = "Basic Y29ja3BpdDpodW50ZXIy";
 
-/// Set up as `cockpit screen setup` would: Sunshine's certificate and the
+/// Set up as `collie screen setup` would: Sunshine's certificate and the
 /// account, under a fresh data directory.
 fn set_up(root: &std::path::Path, cert: &[u8]) -> Files {
     let files = Files::new(root);
@@ -153,7 +153,7 @@ fn set_up(root: &std::path::Path, cert: &[u8]) -> Files {
     std::fs::write(files.cert(), cert).unwrap();
     files
         .write_account(&Account {
-            username: "cockpit".to_owned(),
+            username: "collie".to_owned(),
             password: "hunter2".to_owned(),
         })
         .unwrap();
@@ -222,8 +222,8 @@ async fn another_certificate_on_the_port_is_refused() {
 }
 
 #[tokio::test]
-async fn a_sunshine_without_cockpits_account_asks_for_setup() {
-    for (status, needle) in [(401, "not the one Cockpit set"), (307, "no web account")] {
+async fn a_sunshine_without_collies_account_asks_for_setup() {
+    for (status, needle) in [(401, "not the one Collie set"), (307, "no web account")] {
         let sunshine = fake_sunshine(CERT, KEY, Box::new(move |_| (status, String::new()))).await;
         let root = tempfile::tempdir().unwrap();
         let shown = Shown::default();
@@ -238,7 +238,7 @@ async fn without_setup_nothing_is_tried() {
     let root = tempfile::tempdir().unwrap();
     let shown = Shown::default();
     let backend = SunshineScreen::new(Files::new(root.path()), 1, shown.clone());
-    refused_with(backend.start(wanted()).await, "cockpit screen setup");
+    refused_with(backend.start(wanted()).await, "collie screen setup");
     assert!(shown.0.lock().unwrap().is_empty());
 }
 

@@ -1,4 +1,4 @@
-//! A host on the Tailnet (design §4, §7): a real cockpitd on a fake
+//! A host on the Tailnet (design §4, §7): a real collied on a fake
 //! LocalAPI, phones on real TCP links over loopback. The first start takes
 //! the host's ID from the Tailnet and keeps it; every phone hears the
 //! host's welcome first, then its path, agents, repositories and sessions;
@@ -16,7 +16,7 @@ use core_ports::{Channel, CloseReason, Duplex as _, LinkEnd, PathKind, Transport
 use core_schema::codec;
 use core_schema::control::{Control, Notice, PeerRole};
 use core_schema::ids::DeviceId;
-use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, LinkStream, TcpLink};
+use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, LinkStream, TcpLink};
 use support::{Daemon, FakeNet, Logs, configure};
 
 const QUICK: Duration = Duration::from_secs(5);
@@ -29,7 +29,7 @@ struct Phone {
 
 async fn dial(from: IpAddr, host: IpAddr) -> Result<TcpLink, DialError> {
     net_tailscale::dial(
-        SocketAddr::new(host, COCKPIT_PORT),
+        SocketAddr::new(host, COLLIE_PORT),
         &DialOptions {
             bind: Some(from),
             link: LinkConfig::default(),
@@ -70,7 +70,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     let mut net = FakeNet::new(210, dir.path());
     let host = net.host("Hnet", 1);
     net.host("Hother", 2);
-    // Tagged, but not as a host: no Cockpit role.
+    // Tagged, but not as a host: no Collie role.
     net.net.upsert(
         net_tailscale::fake::FakeNode::new("Sother", net.ip(3), support::TAG_OWNER)
             .tagged("tag:server"),
@@ -92,7 +92,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     assert_eq!(daemon.line("host "), "Hnet");
     assert_eq!(
         daemon.line("online "),
-        SocketAddr::new(host.ips[0], COCKPIT_PORT).to_string()
+        SocketAddr::new(host.ips[0], COLLIE_PORT).to_string()
     );
     assert_eq!(
         std::fs::read_to_string(root.join("host")).unwrap().trim(),
@@ -155,7 +155,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     // The other phone hears of nothing: no host left or came.
     kept.quiet().await;
 
-    // A device outside the Tailnet's Cockpit roles is refused.
+    // A device outside the Tailnet's Collie roles is refused.
     let refused = dial(gone_node.ips[0], host.ips[0]).await;
     assert!(
         matches!(refused, Err(DialError::Refused(CloseReason::Unauthorized))),

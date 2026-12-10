@@ -295,17 +295,17 @@ fn a_screen_is_painted_cell_by_cell() {
 }
 
 #[test]
-fn the_herdr_core_is_cockpitds() {
+fn the_herdr_core_is_collieds() {
     let root = tempfile::tempdir().unwrap();
     let hc = |text: &str| {
-        std::fs::write(root.path().join("cockpit.toml"), text).unwrap();
+        std::fs::write(root.path().join("collie.toml"), text).unwrap();
         desktop_tui::shells::hc(root.path())
     };
     assert_eq!(
         desktop_tui::shells::hc(root.path()),
         Ok(std::path::PathBuf::from("hc"))
     );
-    // The rest of the file is cockpitd's to check.
+    // The rest of the file is collied's to check.
     assert_eq!(
         hc("[agents.a]\ncommand = [\"a\"]\n[terminal]\nhc = \"/opt/hc\"\n"),
         Ok(std::path::PathBuf::from("/opt/hc"))

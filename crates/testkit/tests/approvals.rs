@@ -1,5 +1,5 @@
 //! Approvals reach every device, and the first decision wins (design §6,
-//! P6 acceptance): cockpitd in this process, a real worker whose agent
+//! P6 acceptance): collied in this process, a real worker whose agent
 //! asks, two phones on in-memory links.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
@@ -8,7 +8,7 @@ mod support;
 
 use std::time::Duration;
 
-use cockpitd::daemon::Report;
+use collied::daemon::Report;
 use core_schema::control::{Notice, PendingApproval, Reply, Request};
 use core_schema::event::Decision;
 use support::phone::{Phone, reported, start_daemon};

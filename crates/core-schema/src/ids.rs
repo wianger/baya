@@ -265,7 +265,7 @@ text_id!(
     PlanId
 );
 text_id!(
-    /// A terminal the agent reports on (its own in ACP v2, one Cockpit runs
+    /// A terminal the agent reports on (its own in ACP v2, one Collie runs
     /// for it in v1).
     AgentTermId
 );

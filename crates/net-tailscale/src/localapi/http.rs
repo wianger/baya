@@ -1,7 +1,7 @@
 //! The LocalAPI over HTTP/1.0 on tailscaled's local endpoint: a Unix
 //! socket on Linux, a named pipe on Windows. The pipe is opened at
 //! Identification impersonation level (tokio's default for pipe clients),
-//! which tailscaled accepts for every call Cockpit makes; no `unsafe` is
+//! which tailscaled accepts for every call Collie makes; no `unsafe` is
 //! involved.
 //!
 //! HTTP/1.0 keeps it small: one request per connection, the body runs to

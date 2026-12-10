@@ -157,12 +157,12 @@ fn git_snapshot(parent: &Path, path: &Path) -> Result<Created, Error> {
     let tree = output(&mut with_index(&["write-tree"]))?.trim().to_owned();
     let commit = output(
         git(parent)
-            .args(["commit-tree", &tree, "-p", &head, "-m", "Cockpit snapshot"])
+            .args(["commit-tree", &tree, "-p", &head, "-m", "Collie snapshot"])
             .envs([
-                ("GIT_AUTHOR_NAME", "Cockpit"),
-                ("GIT_AUTHOR_EMAIL", "cockpit@localhost"),
-                ("GIT_COMMITTER_NAME", "Cockpit"),
-                ("GIT_COMMITTER_EMAIL", "cockpit@localhost"),
+                ("GIT_AUTHOR_NAME", "Collie"),
+                ("GIT_AUTHOR_EMAIL", "collie@localhost"),
+                ("GIT_COMMITTER_NAME", "Collie"),
+                ("GIT_COMMITTER_EMAIL", "collie@localhost"),
             ]),
     )?
     .trim()

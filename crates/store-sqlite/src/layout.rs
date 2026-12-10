@@ -10,7 +10,7 @@ use core_schema::ids::{BlobHash, DeviceId, SessionId};
 ///
 /// ```text
 /// <root>/sessions/<session id hex>.db   one per session, its worker writes
-/// <root>/index.db                       cockpitd's derived index
+/// <root>/index.db                       collied's derived index
 /// <root>/blobs/<2 hex>/<62 hex>         zstd blobs named by BLAKE3
 /// <root>/blobs/tmp/                     blobs being written
 /// <root>/host                           the host's Tailnet ID, once known
@@ -25,7 +25,7 @@ pub struct StoreRoot {
 pub enum OpenError {
     #[error(
         "{} was written by another build ({found}; this build uses {expected}); \
-         run `cockpit reset-store`",
+         run `collie reset-store`",
         .path.display()
     )]
     VersionMismatch {
@@ -168,7 +168,7 @@ impl StoreRoot {
         self.root.join("host")
     }
 
-    /// The host's ID, if it was ever on the Tailnet: cockpitd learns it
+    /// The host's ID, if it was ever on the Tailnet: collied learns it
     /// there, and everything on the host that acts as the host uses it.
     ///
     /// # Errors

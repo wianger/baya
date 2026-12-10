@@ -1,4 +1,4 @@
-//! `CockpitCore` (design §9): the app's one core, process-wide. It owns
+//! `CollieCore` (design §9): the app's one core, process-wide. It owns
 //! the async runtime, `hosts.db` and `mirror.db`, and the engine with every
 //! link to the Tailnet's hosts. Calls return at once; what follows comes
 //! through [`CoreListener`]. A call that starts something returns its
@@ -18,7 +18,7 @@ use core_schema::ids::{
     BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
 };
 use core_schema::worker::{ConfigValue, WorkerError, WorkerReply};
-use net_tailscale::{COCKPIT_PORT, DialError, DialOptions, LinkConfig, TcpLink};
+use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, RunTerm, Update};
@@ -28,7 +28,7 @@ use crate::views::{
 };
 
 /// The core alive in this process, if any: one at a time.
-static CORE: Mutex<Weak<CockpitCore>> = Mutex::new(Weak::new());
+static CORE: Mutex<Weak<CollieCore>> = Mutex::new(Weak::new());
 
 #[uniffi::export(callback_interface)]
 pub trait CoreListener: Send + Sync {
@@ -166,7 +166,7 @@ fn session(id: &str) -> Result<SessionId, CoreError> {
         .ok_or_else(|| invalid("session", id))
 }
 
-/// A blob uploaded with [`CockpitCore::upload`], to send with a prompt.
+/// A blob uploaded with [`CollieCore::upload`], to send with a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Attachment {
     pub blob: String,
@@ -229,7 +229,7 @@ impl Dialer for Tailnet {
     type Link = TcpLink;
 
     async fn dial(&self, address: &str) -> Result<TcpLink, DialFailure> {
-        let addr = tokio::net::lookup_host((address, COCKPIT_PORT))
+        let addr = tokio::net::lookup_host((address, COLLIE_PORT))
             .await
             .map_err(|e| DialFailure::Failed(format!("{address}: {e}")))?
             .next()
@@ -332,7 +332,7 @@ impl Teller {
 }
 
 #[derive(uniffi::Object)]
-pub struct CockpitCore {
+pub struct CollieCore {
     engine: Engine,
     teller: Arc<Teller>,
     tickets: AtomicU64,
@@ -340,7 +340,7 @@ pub struct CockpitCore {
     _runtime: tokio::runtime::Runtime,
 }
 
-impl CockpitCore {
+impl CollieCore {
     pub(crate) fn engine(&self) -> &Engine {
         &self.engine
     }
@@ -350,13 +350,13 @@ impl CockpitCore {
     }
 }
 
-impl std::fmt::Debug for CockpitCore {
+impl std::fmt::Debug for CollieCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CockpitCore").finish_non_exhaustive()
+        f.debug_struct("CollieCore").finish_non_exhaustive()
     }
 }
 
-impl CockpitCore {
+impl CollieCore {
     fn ticket(&self) -> u64 {
         self.tickets.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -404,7 +404,7 @@ pub fn reset_hosts(data_dir: String) -> Result<(), CoreError> {
 }
 
 #[uniffi::export]
-impl CockpitCore {
+impl CollieCore {
     /// Starts the process's core on the stores in `data_dir`.
     ///
     /// # Errors
@@ -425,7 +425,7 @@ impl CockpitCore {
             .map_err(|e| start(e.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("cockpit-core")
+            .thread_name("collie-core")
             .enable_all()
             .build()
             .map_err(|e| start(e.to_string()))?;

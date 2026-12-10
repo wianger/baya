@@ -5,7 +5,7 @@
 //!
 //! One actor owns all of it; links feed it messages and it reports
 //! [`Update`]s. It knows nothing of `UniFFI` or of how hosts are dialed: a
-//! [`Dialer`] makes links, so tests run it against cockpitd in memory.
+//! [`Dialer`] makes links, so tests run it against collied in memory.
 
 mod link;
 mod sessions;
@@ -1039,6 +1039,6 @@ impl<D: Dialer> State<D> {
 pub(crate) fn log(message: &str) {
     #[expect(clippy::print_stderr, reason = "the core's only diagnostic channel")]
     {
-        eprintln!("cockpit-core: {message}");
+        eprintln!("collie-core: {message}");
     }
 }

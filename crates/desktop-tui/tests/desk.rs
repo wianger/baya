@@ -433,10 +433,7 @@ fn a_search_without_an_index_says_why_and_esc_closes_it() {
     let mut desk = Desk::default();
     desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     press(&mut desk, KeyCode::Char('x'));
-    desk.found(
-        1,
-        Err("No search index yet: cockpitd builds it.".to_owned()),
-    );
+    desk.found(1, Err("No search index yet: collied builds it.".to_owned()));
     let screen = screen(&desk, 80, 10).join("\n");
     assert!(screen.contains("No search index yet"), "{screen}");
     assert_eq!(press(&mut desk, KeyCode::Esc), NONE);

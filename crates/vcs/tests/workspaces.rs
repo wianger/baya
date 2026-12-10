@@ -67,14 +67,14 @@ fn a_git_worktree_starts_from_its_base() {
     git(&repo, &["commit", "--quiet", "-am", "two"]);
 
     let path = dir.path().join("wt");
-    let made = vcs::worktree(&repo, &path, "cockpit/one", Some(&first)).unwrap();
+    let made = vcs::worktree(&repo, &path, "collie/one", Some(&first)).unwrap();
     assert_eq!((made.kind, made.base.as_str()), (Kind::Git, first.as_str()));
     assert_eq!(
         std::fs::read_to_string(path.join("a.txt")).unwrap(),
         "one\n"
     );
     assert!(matches!(
-        vcs::worktree(&repo, &path, "cockpit/two", None),
+        vcs::worktree(&repo, &path, "collie/two", None),
         Err(vcs::Error::Exists(_))
     ));
     // A base that does not resolve here fails at once: nothing is fetched.
@@ -82,7 +82,7 @@ fn a_git_worktree_starts_from_its_base() {
         vcs::worktree(
             &repo,
             &dir.path().join("wt2"),
-            "cockpit/three",
+            "collie/three",
             Some("no-such-rev")
         ),
         Err(vcs::Error::Unresolved(_))

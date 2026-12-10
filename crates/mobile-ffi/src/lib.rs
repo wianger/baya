@@ -1,4 +1,4 @@
-//! `UniFFI` surface for the Android client (design §9): [`CockpitCore`],
+//! `UniFFI` surface for the Android client (design §9): [`CollieCore`],
 //! the process's one core. The [`engine`] underneath knows nothing of
 //! `UniFFI`.
 
@@ -13,7 +13,7 @@ mod terminal;
 mod views;
 
 pub use core::{
-    Answer, Attachment, CockpitCore, CoreError, CoreListener, SearchHitView, reset_hosts,
+    Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, reset_hosts,
 };
 pub use keys::{KeyView, ModsView};
 pub use terminal::{

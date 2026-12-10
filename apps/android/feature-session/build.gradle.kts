@@ -1,10 +1,10 @@
 plugins {
-    id("cockpit.android-library")
-    id("cockpit.compose")
+    id("collie.android-library")
+    id("collie.compose")
 }
 
 android {
-    namespace = "dev.wianger.cockpit.feature.session"
+    namespace = "dev.wianger.collie.feature.session"
 }
 
 dependencies {

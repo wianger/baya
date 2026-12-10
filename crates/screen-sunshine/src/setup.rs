@@ -1,4 +1,4 @@
-//! What `cockpit screen setup` needs that is not Windows' own business:
+//! What `collie screen setup` needs that is not Windows' own business:
 //! Sunshine's settings, a fresh account, and knowing when Sunshine has
 //! come up with them.
 
@@ -14,10 +14,10 @@ use crate::{Account, Files, SUNSHINE_PORT, api, http, web_port};
 pub const TAILNET_RANGES: &str = "100.64.0.0/10,fd7a:115c:a1e0::/48";
 
 /// The web account's name.
-pub const USERNAME: &str = "cockpit";
+pub const USERNAME: &str = "collie";
 
-/// Sunshine's settings Cockpit relies on: its ports, its web API for this
-/// computer only, and the host's display layout left alone (Cockpit puts
+/// Sunshine's settings Collie relies on: its ports, its web API for this
+/// computer only, and the host's display layout left alone (Collie puts
 /// the virtual screen beside the host's own; Sunshine must not rearrange
 /// them).
 #[must_use]

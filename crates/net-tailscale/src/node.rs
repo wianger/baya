@@ -26,11 +26,11 @@ use crate::localapi::http::HttpApi;
 use crate::localapi::{ApiError, Bus, LocalApi, Status};
 use crate::wire::{self, Wire};
 
-/// Cockpit hosts listen here. Both ports sit below every ephemeral range
+/// Collie hosts listen here. Both ports sit below every ephemeral range
 /// a host may hand out (Linux 32768–60999, Windows 49152–65535, and the
 /// range WSL's mirrored networking reserves on Windows, 40000s), so an
 /// outgoing connection never takes them first.
-pub const COCKPIT_PORT: u16 = 27_310;
+pub const COLLIE_PORT: u16 = 27_310;
 
 /// How often `status` is read even without a bus message: the path to a
 /// peer changes without one.
@@ -86,7 +86,7 @@ impl AnyBus {
     }
 }
 
-/// Every other device of the Tailnet in a Cockpit role, and how the
+/// Every other device of the Tailnet in a Collie role, and how the
 /// network reaches it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Roster {
@@ -135,7 +135,7 @@ pub enum StartError {
     #[error(transparent)]
     Api(#[from] ApiError),
     /// This device does not play the role the process needs.
-    #[error("this device is not a Cockpit {expected:?} in the Tailnet: {why}")]
+    #[error("this device is not a Collie {expected:?} in the Tailnet: {why}")]
     WrongRole { expected: PeerRole, why: String },
 }
 
@@ -217,7 +217,7 @@ impl Tailnet {
         &self.inner.me
     }
 
-    /// The other devices in Cockpit roles, updated as the Tailnet changes.
+    /// The other devices in Collie roles, updated as the Tailnet changes.
     #[must_use]
     pub fn roster(&self) -> watch::Receiver<Roster> {
         self.inner.roster.subscribe()

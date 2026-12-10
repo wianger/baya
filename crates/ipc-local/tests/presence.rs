@@ -8,7 +8,7 @@ use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::worker::WorkerRecord;
 use ipc_local::presence::{self, Found, Presence, RootLock};
 
-const CHILD_DIR: &str = "COCKPIT_PRESENCE_CHILD_DIR";
+const CHILD_DIR: &str = "COLLIE_PRESENCE_CHILD_DIR";
 
 fn record(endpoint: &str) -> WorkerRecord {
     WorkerRecord {

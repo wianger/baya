@@ -95,7 +95,7 @@ pub async fn rebuild_session<S: EventStore, I: IndexStore>(store: &S, index: &I)
     index.index_text(origin.session, indexed_texts(&view)).await
 }
 
-/// Brings the index in line with the session logs: cockpitd runs it at
+/// Brings the index in line with the session logs: collied runs it at
 /// start and whenever it reconnects to a live worker. An entry whose
 /// `max_updated_seq` differs from its log is rebuilt; entries without a log
 /// are removed. A log from another build stops it: the host must not start.

@@ -1,0 +1,234 @@
+package dev.wianger.collie.feature.screen
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.view.SurfaceHolder
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.wianger.collie.core.Collie
+import dev.wianger.collie.moonlight.Moonlight
+import dev.wianger.collie.ui.R as Icons
+
+/** The round trip past which the link to the host counts as slow. */
+private const val SLOW_RTT_MS = 250
+
+/**
+ * [host]'s desktop on the whole screen, sideways: a screen the host puts up
+ * beside its own at this phone's size, streamed while this is shown.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DesktopScreen(
+    collie: Collie,
+    host: String,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.activity() }
+    val model =
+        viewModel(key = "desktop/$host") {
+            DesktopModel(collie, Moonlight(context.applicationContext), host)
+        }
+    val state by model.state.collectAsStateWithLifecycle()
+    val connection by model.connection.collectAsStateWithLifecycle()
+    val hosts by collie.hosts.collectAsStateWithLifecycle()
+    val target = hosts.hosts.firstOrNull { it.id == host }
+
+    DisposableEffect(activity) {
+        val before = activity.requestedOrientation
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            bars.show(WindowInsetsCompat.Type.systemBars())
+            activity.requestedOrientation = before
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        // Shown only sideways: a surface made upright would start a stream
+        // only to stop it as the screen turns.
+        if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return@Box
+        val (width, height) = remember(activity) { streamSize(activity) }
+        var view by remember { mutableStateOf<StreamView?>(null) }
+        // As the keyboard is, however it came or went.
+        val typing = WindowInsets.isImeVisible
+        AndroidView(
+            factory = {
+                StreamView(
+                    it,
+                    width,
+                    height,
+                    object : StreamView.Surfaces {
+                        override fun created(holder: SurfaceHolder) = model.created(holder, width, height)
+
+                        override fun destroyed() = model.destroyed()
+                    },
+                ).also { created -> view = created }
+            },
+            update = { it.connection = connection },
+            // The keyboard covers the desktop's bottom rather than shrinking all of it.
+            modifier = Modifier.fillMaxSize(),
+        )
+        when (val shown = state) {
+            Desktop.Waiting -> Progress(stringResource(R.string.desktop_starting))
+            is Desktop.Working -> Progress(stringResource(shown.step.label()))
+            is Desktop.Stopped -> Stopped(shown.why, retry = model::retry, onBack = onBack)
+            Desktop.Relayed -> Stopped(stringResource(R.string.desktop_relayed), retry = model::retry, onBack = onBack)
+            is Desktop.Streaming -> {
+                val slow = shown.poor || (target?.rttMs ?: 0) > SLOW_RTT_MS
+                Controls(
+                    notice = if (slow) stringResource(R.string.desktop_slow) else null,
+                    typing = typing,
+                    onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
+                    onClose = onBack,
+                )
+            }
+        }
+    }
+}
+
+private fun Step.label() =
+    when (this) {
+        Step.Starting -> R.string.desktop_starting
+        Step.Pairing -> R.string.desktop_pairing
+        Step.Launching -> R.string.desktop_launching
+        Step.Connecting -> R.string.desktop_connecting
+    }
+
+/** The phone's whole screen, sideways, in even pixels as encoders take them. */
+private fun streamSize(activity: Activity): Pair<Int, Int> {
+    val bounds = activity.windowManager.maximumWindowMetrics.bounds
+    val long = maxOf(bounds.width(), bounds.height())
+    val short = minOf(bounds.width(), bounds.height())
+    return (long and 1.inv()) to (short and 1.inv())
+}
+
+private tailrec fun Context.activity(): Activity =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.activity()
+        else -> error("the desktop is shown outside an activity")
+    }
+
+@Composable
+private fun Progress(text: String) {
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator(color = Color.White)
+        Text(text, color = Color.White, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun Stopped(
+    why: String,
+    retry: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            why.replaceFirstChar { it.uppercase() },
+            color = Color.White,
+            style = MaterialTheme.typography.bodyLarge,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 560.dp),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+                onClick = onBack,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+            ) { Text(stringResource(R.string.desktop_back)) }
+            Button(onClick = retry) { Text(stringResource(R.string.desktop_retry)) }
+        }
+    }
+}
+
+/** Out of the way in a corner: the keyboard, leaving, and a word when the network is poor. */
+@Composable
+private fun Controls(
+    notice: String?,
+    typing: Boolean,
+    onKeyboard: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxSize().padding(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.Top,
+    ) {
+        notice?.let {
+            Text(
+                it,
+                color = Color.White,
+                style = MaterialTheme.typography.labelMedium,
+                modifier =
+                    Modifier
+                        .background(Color(0x99000000), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
+        Row(Modifier.background(Color(0x66000000), RoundedCornerShape(20.dp))) {
+            IconButton(onClick = onKeyboard) {
+                Icon(
+                    painterResource(Icons.drawable.ic_keyboard),
+                    stringResource(if (typing) R.string.desktop_keyboard_hide else R.string.desktop_keyboard_show),
+                    tint = Color.White,
+                )
+            }
+            IconButton(onClick = onClose) {
+                Icon(painterResource(Icons.drawable.ic_x), stringResource(R.string.desktop_close), tint = Color.White)
+            }
+        }
+    }
+}

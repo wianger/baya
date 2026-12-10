@@ -1,4 +1,4 @@
-//! The host's terminal desktop (design §10), level with cockpitd and
+//! The host's terminal desktop (design §10), level with collied and
 //! independent of it: sessions and approvals come straight from the
 //! session logs and the workers.
 //!

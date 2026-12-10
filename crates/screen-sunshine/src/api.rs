@@ -1,5 +1,5 @@
-//! Sunshine's web API, as far as Cockpit uses it: whether its account is
-//! the one Cockpit keeps, the pairings waiting for a PIN, and entering one.
+//! Sunshine's web API, as far as Collie uses it: whether its account is
+//! the one Collie keeps, the pairings waiting for a PIN, and entering one.
 
 use std::net::IpAddr;
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::{Client, Response};
 
-/// The web account Cockpit set on Sunshine.
+/// The web account Collie set on Sunshine.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub username: String,
@@ -53,7 +53,7 @@ struct Status {
     status: bool,
 }
 
-/// Sunshine's web API with Cockpit's account.
+/// Sunshine's web API with Collie's account.
 #[derive(Debug)]
 pub(crate) struct Api {
     client: Client,
@@ -65,10 +65,10 @@ fn refused(response: &Response, what: &str) -> PortError {
     match response.status {
         // A fresh Sunshine sends everything to its welcome page.
         301 | 302 | 303 | 307 | 308 => PortError::Refused(format!(
-            "Sunshine has no web account: run `cockpit screen setup` ({what})"
+            "Sunshine has no web account: run `collie screen setup` ({what})"
         )),
         401 => PortError::Refused(format!(
-            "Sunshine's web account is not the one Cockpit set: run `cockpit screen setup` ({what})"
+            "Sunshine's web account is not the one Collie set: run `collie screen setup` ({what})"
         )),
         403 => PortError::Refused(format!("Sunshine does not let this computer in ({what})")),
         status => PortError::Refused(format!(
@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn the_password_stays_out_of_logs() {
         let account = Account {
-            username: "cockpit".to_owned(),
+            username: "collie".to_owned(),
             password: "secret".to_owned(),
         };
         assert!(!format!("{account:?}").contains("secret"));

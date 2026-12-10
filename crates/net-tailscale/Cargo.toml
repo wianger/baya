@@ -1,6 +1,6 @@
 [package]
 name = "net-tailscale"
-description = "Links between Cockpit devices over the personal Tailnet: four TCP connections per peer, authenticated by the Tailscale LocalAPI."
+description = "Links between Collie devices over the personal Tailnet: four TCP connections per peer, authenticated by the Tailscale LocalAPI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

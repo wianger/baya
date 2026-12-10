@@ -1,7 +1,7 @@
 //! The whole picture: the GPU draws what the CPU draws, pixel for pixel
-//! within rounding. With `COCKPIT_SNAPSHOT` set to a directory the picture
+//! within rounding. With `COLLIE_SNAPSHOT` set to a directory the picture
 //! is also written there as PNG, drawn with the system fonts found in
-//! `COCKPIT_SYSTEM_FONTS` (a directory) when that is set too.
+//! `COLLIE_SYSTEM_FONTS` (a directory) when that is set too.
 
 use std::sync::Arc;
 
@@ -187,7 +187,7 @@ fn sample() -> core_reducer::Screen {
 }
 
 fn fonts() -> Fonts {
-    let fallback: Box<dyn Fallback> = match std::env::var("COCKPIT_SYSTEM_FONTS") {
+    let fallback: Box<dyn Fallback> = match std::env::var("COLLIE_SYSTEM_FONTS") {
         Ok(dir) => Box::new(Dir::read(&dir)),
         Err(_) => Box::new(Nothing),
     };
@@ -258,13 +258,13 @@ fn the_gpu_draws_what_the_cpu_draws() {
     canvas.upload(&uploads);
     canvas.draw(&layout, None, m.cell_h, Place::default(), theme.bg);
     let cpu = canvas.picture.pixels.clone();
-    if let Some(dir) = std::env::var_os("COCKPIT_SNAPSHOT") {
+    if let Some(dir) = std::env::var_os("COLLIE_SNAPSHOT") {
         write_png(&std::path::Path::new(&dir).join("cpu.png"), w, h, &cpu);
     }
 
     let Some((device, queue)) = headless() else {
         assert!(
-            std::env::var_os("COCKPIT_REQUIRE_GPU").is_none(),
+            std::env::var_os("COLLIE_REQUIRE_GPU").is_none(),
             "no GPU adapter, and one is required"
         );
         return;
@@ -299,7 +299,7 @@ fn the_gpu_draws_what_the_cpu_draws() {
         theme.bg,
     );
     let pixels = read_back(&gpu, &target);
-    if let Some(dir) = std::env::var_os("COCKPIT_SNAPSHOT") {
+    if let Some(dir) = std::env::var_os("COLLIE_SNAPSHOT") {
         write_png(&std::path::Path::new(&dir).join("gpu.png"), w, h, &pixels);
     }
     let worst = cpu

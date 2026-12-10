@@ -110,7 +110,7 @@ impl Harness {
             mcp: Vec::new(),
             v1_steering: SteerPolicy::CancelAndMerge,
             terminals,
-            client_name: "cockpit".to_owned(),
+            client_name: "collie".to_owned(),
             client_version: "test".to_owned(),
         };
         let (inputs, rx) = mpsc::unbounded_channel();

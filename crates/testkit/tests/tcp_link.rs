@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core_schema::control::PeerRole;
 use core_schema::ids::DeviceId;
 use net_tailscale::fake::{FakeNode, FakeTailnet};
-use net_tailscale::{COCKPIT_PORT, DialOptions, LinkConfig, Tailnet, TailnetConfig};
+use net_tailscale::{COLLIE_PORT, DialOptions, LinkConfig, Tailnet, TailnetConfig};
 
 #[tokio::test]
 async fn a_tcp_link_meets_the_transport_contract() {
@@ -14,26 +14,23 @@ async fn a_tcp_link_meets_the_transport_contract() {
     let host_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 201, 1));
     let phone_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 201, 2));
     let net = FakeTailnet::new();
-    net.upsert(FakeNode::new("Hc", host_ip, 9).tagged("tag:cockpit-host"));
+    net.upsert(FakeNode::new("Hc", host_ip, 9).tagged("tag:collie-host"));
     net.upsert(FakeNode::new("Pc", phone_ip, 1));
     let config = TailnetConfig {
         users: vec![1],
-        host_tag: "tag:cockpit-host".to_owned(),
+        host_tag: "tag:collie-host".to_owned(),
         localapi: String::new(),
     };
     let host = Tailnet::start_fake(&net, "Hc", config, PeerRole::Host, LinkConfig::default())
         .await
         .unwrap();
-    let mut listener = host
-        .listen(COCKPIT_PORT, &[PeerRole::Client])
-        .await
-        .unwrap();
+    let mut listener = host.listen(COLLIE_PORT, &[PeerRole::Client]).await.unwrap();
     let options = DialOptions {
         bind: Some(phone_ip),
         link: LinkConfig::default(),
     };
     let (phone, accepted) = tokio::join!(
-        net_tailscale::dial(SocketAddr::new(host_ip, COCKPIT_PORT), &options),
+        net_tailscale::dial(SocketAddr::new(host_ip, COLLIE_PORT), &options),
         listener.accept()
     );
     let (host_side, _) = accepted.unwrap();

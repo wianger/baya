@@ -1,9 +1,9 @@
-//! Real processes (design §6, P5 acceptance): cockpitd, acp-worker and the
+//! Real processes (design §6, P5 acceptance): collied, acp-worker and the
 //! fake agent, killed the way a user or the OS kills them (SIGKILL on
 //! Linux, `TerminateProcess` — Task Manager's "End task" — on Windows).
 //!
 //! Needs the binaries: run through `cargo xtask e2e`, which builds them and
-//! sets `COCKPIT_BIN_DIR`.
+//! sets `COLLIE_BIN_DIR`.
 
 mod support;
 
@@ -30,7 +30,7 @@ async fn killed_daemons_and_workers_are_found_again() {
     daemon.expect(&format!("live {}", hex(&a.0)));
     daemon.expect(&format!("live {}", hex(&b.0)));
 
-    // The whole chain: agent → MCP server → worker → cockpitd → back.
+    // The whole chain: agent → MCP server → worker → collied → back.
     client_a.prompt(1).await;
     let said = client_a.coordination(TurnId(1)).await;
     assert!(said.contains("now holds shared"), "{said}");

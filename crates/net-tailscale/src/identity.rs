@@ -1,4 +1,4 @@
-//! Who a node of the Tailnet is to Cockpit (design §4): the only place a
+//! Who a node of the Tailnet is to Collie (design §4): the only place a
 //! stable node ID becomes a [`DeviceId`] and Tailscale identity becomes a
 //! [`PeerRole`].
 
@@ -16,7 +16,7 @@ use crate::localapi::{PeerStatus, WhoIsNode};
 pub struct TailnetConfig {
     /// Tailnet user IDs whose untagged devices are clients.
     pub users: Vec<i64>,
-    /// Marks the Cockpit hosts.
+    /// Marks the Collie hosts.
     #[serde(default = "default_host_tag")]
     pub host_tag: String,
     /// tailscaled's LocalAPI: a socket path on Unix, a pipe name on Windows.
@@ -25,10 +25,10 @@ pub struct TailnetConfig {
 }
 
 fn default_host_tag() -> String {
-    "tag:cockpit-host".to_owned()
+    "tag:collie-host".to_owned()
 }
 
-/// A node of the Tailnet in a Cockpit role.
+/// A node of the Tailnet in a Collie role.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub id: DeviceId,
@@ -117,8 +117,8 @@ mod tests {
     #[test]
     fn roles_follow_tags_and_users() {
         let c = config();
-        assert_eq!(c.host_tag, "tag:cockpit-host");
-        let host = ["tag:cockpit-host".to_owned()];
+        assert_eq!(c.host_tag, "tag:collie-host");
+        let host = ["tag:collie-host".to_owned()];
         let other = ["tag:server".to_owned()];
         let facts = |tags, user, shared_in, expired| NodeFacts {
             tags,

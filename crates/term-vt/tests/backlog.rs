@@ -131,7 +131,7 @@ impl Sender {
         }
     }
 
-    /// Brings the receiver to the engine's screen, as cockpitd would: the
+    /// Brings the receiver to the engine's screen, as collied would: the
     /// next frame since the last one sent, and a snapshot when the
     /// receiver asks for one.
     fn send(&mut self, vt: &mut GhosttyEngine, receiver: &mut Terminal) {

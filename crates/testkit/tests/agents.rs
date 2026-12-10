@@ -2,12 +2,12 @@
 //! approval and steering, and the ACP version it negotiated.
 //!
 //! ```text
-//! COCKPIT_AGENT="claude-agent-acp" cargo xtask e2e --agent
+//! COLLIE_AGENT="claude-agent-acp" cargo xtask e2e --agent
 //! ```
 //!
-//! `COCKPIT_AGENT` is the agent's command line, split on whitespace;
-//! `COCKPIT_AGENT_MODE` the mode that asks before acting, if not `default`;
-//! `COCKPIT_AGENT_ASKS=no` for an agent that never asks. Each
+//! `COLLIE_AGENT` is the agent's command line, split on whitespace;
+//! `COLLIE_AGENT_MODE` the mode that asks before acting, if not `default`;
+//! `COLLIE_AGENT_ASKS=no` for an agent that never asks. Each
 //! run prints its transcript, to record in the design's implementation
 //! notes.
 
@@ -39,9 +39,9 @@ fn git(dir: &std::path::Path, args: &[&str]) {
         .arg(dir)
         .args([
             "-c",
-            "user.name=cockpit",
+            "user.name=collie",
             "-c",
-            "user.email=cockpit@example.com",
+            "user.email=collie@example.com",
         ])
         .args(args)
         .status()
@@ -68,10 +68,10 @@ fn text_of(event: &Event) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a real agent: run `cargo xtask e2e --agent` with COCKPIT_AGENT set"]
+#[ignore = "needs a real agent: run `cargo xtask e2e --agent` with COLLIE_AGENT set"]
 async fn a_real_agent_turns_asks_and_is_steered() {
-    let agent: Vec<OsString> = std::env::var("COCKPIT_AGENT")
-        .expect("COCKPIT_AGENT names the agent's command line")
+    let agent: Vec<OsString> = std::env::var("COLLIE_AGENT")
+        .expect("COLLIE_AGENT names the agent's command line")
         .split_whitespace()
         .map(OsString::from)
         .collect();
@@ -92,7 +92,7 @@ async fn a_real_agent_turns_asks_and_is_steered() {
     client.wait = AGENT_WAIT;
     asking_mode(&mut client).await;
     // Some agents never ask (pi): the turn must still do the work.
-    let asks = std::env::var("COCKPIT_AGENT_ASKS").map_or(true, |v| v != "no");
+    let asks = std::env::var("COLLIE_AGENT_ASKS").map_or(true, |v| v != "no");
     let approved = approval_turn(&mut client).await;
     if asks {
         assert!(approved, "the agent never asked to run the command");
@@ -100,7 +100,7 @@ async fn a_real_agent_turns_asks_and_is_steered() {
             std::fs::read_to_string(repo.join("check.txt"))
                 .unwrap()
                 .trim(),
-            "cockpit-check"
+            "collie-check"
         );
     }
     steering_turn(&mut client).await;
@@ -109,7 +109,7 @@ async fn a_real_agent_turns_asks_and_is_steered() {
 }
 
 /// Records the agent and the modes it offers, and puts it in a mode that
-/// asks before it acts: `COCKPIT_AGENT_MODE`, or the one called `default`.
+/// asks before it acts: `COLLIE_AGENT_MODE`, or the one called `default`.
 async fn asking_mode(client: &mut Client) {
     let (mut info, mut options) = (None, None);
     while info.is_none() || options.is_none() {
@@ -151,7 +151,7 @@ async fn asking_mode(client: &mut Client) {
         .map(|c| c.value.as_str())
         .collect();
     note(&format!("modes {values:?}, current {current}"));
-    let wanted = std::env::var("COCKPIT_AGENT_MODE").unwrap_or_else(|_| "default".to_owned());
+    let wanted = std::env::var("COLLIE_AGENT_MODE").unwrap_or_else(|_| "default".to_owned());
     if *current == wanted || !values.contains(&wanted.as_str()) {
         return;
     }
@@ -171,7 +171,7 @@ async fn approval_turn(client: &mut Client) -> bool {
         .prompt_text(
             1,
             "Use your shell tool to run exactly this command, which writes a file: \
-             echo cockpit-check > check.txt \
+             echo collie-check > check.txt \
              Then reply with the file's contents and nothing else.",
         )
         .await;
@@ -236,7 +236,7 @@ async fn approval_turn(client: &mut Client) -> bool {
             }
         }
     }
-    assert!(said.contains("cockpit-check"), "{said}");
+    assert!(said.contains("collie-check"), "{said}");
     approved
 }
 

@@ -1,4 +1,4 @@
-//! Acceptance (design P2): two workers writing their logs while cockpitd
+//! Acceptance (design P2): two workers writing their logs while collied
 //! reads them, reconciles and collects garbage, and clients keep opening
 //! and reading them, see zero `SQLITE_BUSY`, or any other error.
 
@@ -52,12 +52,12 @@ fn worker(root: StoreRoot, id: SessionId) -> std::thread::JoinHandle<()> {
 }
 
 #[test]
-fn two_workers_and_cockpitd_never_hit_busy() {
+fn two_workers_and_collied_never_hit_busy() {
     let dir = tempfile::tempdir().unwrap();
     let root = StoreRoot::new(dir.path());
     let ids = [SessionId([1; 16]), SessionId([2; 16])];
     let workers = ids.map(|id| worker(root.clone(), id));
-    // Let the workers create their files before cockpitd looks.
+    // Let the workers create their files before collied looks.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while root.session_ids().unwrap().len() < 2 {
         assert!(
@@ -68,7 +68,7 @@ fn two_workers_and_cockpitd_never_hit_busy() {
     }
 
     let done = Arc::new(AtomicBool::new(false));
-    let cockpitd = {
+    let collied = {
         let root = root.clone();
         let done = done.clone();
         std::thread::spawn(move || {
@@ -118,6 +118,6 @@ fn two_workers_and_cockpitd_never_hit_busy() {
     for r in readers {
         r.join().unwrap();
     }
-    let rounds = cockpitd.join().unwrap();
-    assert!(rounds > 0, "cockpitd ran while the workers wrote");
+    let rounds = collied.join().unwrap();
+    assert!(rounds > 0, "collied ran while the workers wrote");
 }

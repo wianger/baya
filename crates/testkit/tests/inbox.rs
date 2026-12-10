@@ -1,4 +1,4 @@
-//! A person's sessions from a phone (design §7, P7): cockpitd in this
+//! A person's sessions from a phone (design §7, P7): collied in this
 //! process, workers it starts for the phone, the fake agent. The phone
 //! hears every session of the host and each change, starts a session,
 //! drives it, finds its text, shuts it down, resumes it and deletes it.

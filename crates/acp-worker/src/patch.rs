@@ -122,7 +122,7 @@ impl ToolCallPatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalPatch {
     pub id: AgentTermId,
-    /// The live terminal behind it, when Cockpit runs it.
+    /// The live terminal behind it, when Collie runs it.
     pub term: Option<Option<TermId>>,
     pub command: Option<Option<String>>,
     pub cwd: Option<Option<String>>,

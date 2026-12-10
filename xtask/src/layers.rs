@@ -31,7 +31,7 @@ impl Layer {
             "core-ports" => Self::L1,
             "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "term-render"
             | "screen-sunshine" | "screen-vdd" | "ipc-local" | "vcs" => Self::L2,
-            "acp-worker" | "cockpitd" | "cockpit-cli" | "desktop-tui" | "mobile-ffi" => Self::L3,
+            "acp-worker" | "collied" | "collie-cli" | "desktop-tui" | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,
             "xtask" => Self::Tooling,
             _ => return None,
@@ -383,7 +383,7 @@ mod tests {
             "net-tailscale",
             "term-vt",
             "acp-worker",
-            "cockpitd",
+            "collied",
             "testkit",
             "xtask",
         ] {
@@ -430,10 +430,10 @@ mod tests {
             ("term-vt", "libghostty-vt", Kind::Normal),
             ("acp-worker", "agent-client-protocol", Kind::Normal),
             ("acp-worker", "store-sqlite", Kind::Normal),
-            ("cockpitd", "net-tailscale", Kind::Normal),
-            ("cockpitd", "term-vt", Kind::Normal),
+            ("collied", "net-tailscale", Kind::Normal),
+            ("collied", "term-vt", Kind::Normal),
             ("testkit", "core-ports", Kind::Normal),
-            ("testkit", "cockpitd", Kind::Dev),
+            ("testkit", "collied", Kind::Dev),
             ("testkit", "acp-worker", Kind::Dev),
         ];
         assert_eq!(messages(&ok), Vec::<String>::new());
@@ -446,14 +446,14 @@ mod tests {
                 ("core-schema", "core-reducer", Kind::Normal),
                 ("core-ports", "store-sqlite", Kind::Normal),
                 ("store-sqlite", "net-tailscale", Kind::Normal),
-                ("cockpitd", "acp-worker", Kind::Normal),
-                ("store-sqlite", "cockpitd", Kind::Dev),
+                ("collied", "acp-worker", Kind::Normal),
+                ("store-sqlite", "collied", Kind::Dev),
             ]),
             [
-                "cockpitd: normal dependency on `acp-worker`: L3 must not depend on L3",
+                "collied: normal dependency on `acp-worker`: L3 must not depend on L3",
                 "core-ports: normal dependency on `store-sqlite`: L1 must not depend on L2",
                 "core-schema: normal dependency on `core-reducer`: L0 must not depend on L0",
-                "store-sqlite: dev dependency on `cockpitd`: L2 must not depend on L3",
+                "store-sqlite: dev dependency on `collied`: L2 must not depend on L3",
                 "store-sqlite: normal dependency on `net-tailscale`: L2 must not depend on L2",
             ]
         );
@@ -463,13 +463,13 @@ mod tests {
     fn testkit_is_dev_only_and_pure() {
         assert_eq!(
             messages(&[
-                ("cockpitd", "testkit", Kind::Normal),
+                ("collied", "testkit", Kind::Normal),
                 ("testkit", "store-sqlite", Kind::Normal),
-                ("cockpitd", "xtask", Kind::Dev),
+                ("collied", "xtask", Kind::Dev),
             ]),
             [
-                "cockpitd: dev dependency on `xtask`: xtask is tooling and never a dependency",
-                "cockpitd: normal dependency on `testkit`: testkit may only be a dev-dependency",
+                "collied: dev dependency on `xtask`: xtask is tooling and never a dependency",
+                "collied: normal dependency on `testkit`: testkit may only be a dev-dependency",
                 "testkit: normal dependency on `store-sqlite`: Testkit must not depend on L2",
             ]
         );
@@ -509,11 +509,11 @@ mod tests {
     fn restricted_crates_have_one_owner() {
         assert_eq!(
             messages(&[
-                ("cockpitd", "agent-client-protocol", Kind::Normal),
+                ("collied", "agent-client-protocol", Kind::Normal),
                 ("testkit", "libghostty-vt", Kind::Dev),
             ]),
             [
-                "cockpitd: normal dependency on `agent-client-protocol`: only `acp-worker` may depend on it",
+                "collied: normal dependency on `agent-client-protocol`: only `acp-worker` may depend on it",
                 "testkit: dev dependency on `libghostty-vt`: only `term-vt` may depend on it",
             ]
         );

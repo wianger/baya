@@ -1,6 +1,6 @@
 //! The host's terminals for the shell pane (design §10): herdr's list,
 //! followed, and one terminal attached at a time. The desktop runs the
-//! terminal's VT engine in its own process, so cockpitd plays no part.
+//! terminal's VT engine in its own process, so collied plays no part.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use core_schema::ids::TermId;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-/// The herdr core cockpitd uses: `[terminal] hc` in `<root>/cockpit.toml`,
-/// else `hc` on `PATH`. The rest of the file is cockpitd's, which checks it.
+/// The herdr core collied uses: `[terminal] hc` in `<root>/collie.toml`,
+/// else `hc` on `PATH`. The rest of the file is collied's, which checks it.
 ///
 /// # Errors
 /// The file is unreadable or not TOML, or `hc` is not a path.
@@ -35,7 +35,7 @@ pub fn hc(root: &Path) -> Result<PathBuf, String> {
     fn bare() -> PathBuf {
         PathBuf::from("hc")
     }
-    let path = root.join("cockpit.toml");
+    let path = root.join("collie.toml");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bare()),

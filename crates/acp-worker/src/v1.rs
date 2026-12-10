@@ -899,7 +899,7 @@ impl Mapper {
                 }));
             }
             // Positions for methods that take a cursor (fork, rewind), and
-            // Cockpit calls none of them.
+            // Collie calls none of them.
             v1::SessionUpdate::CursorUpdate(_) => {}
             other => out.gap(raw(&other)),
         }

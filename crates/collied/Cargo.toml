@@ -1,0 +1,34 @@
+[package]
+name = "collied"
+description = "Host daemon: Tailnet peers, routing, index, terminals, screen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-ports = { path = "../core-ports" }
+core-schema = { path = "../core-schema" }
+getrandom = { version = "0.4", features = ["std"] }
+ipc-local = { path = "../ipc-local" }
+net-tailscale = { path = "../net-tailscale" }
+serde = { workspace = true }
+store-sqlite = { path = "../store-sqlite" }
+term-herdr = { path = "../term-herdr" }
+term-vt = { path = "../term-vt" }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+toml = { workspace = true }
+vcs = { path = "../vcs" }
+
+[target.'cfg(windows)'.dependencies]
+screen-sunshine = { path = "../screen-sunshine" }
+screen-vdd = { path = "../screen-vdd" }
+
+[dev-dependencies]
+testkit = { path = "../testkit" }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

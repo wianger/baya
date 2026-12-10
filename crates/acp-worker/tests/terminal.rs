@@ -21,7 +21,7 @@ use testkit::FakeTerminalRuntime;
 use testkit::acp::{Protocol, Script, Step};
 
 fn labels() -> BTreeMap<String, String> {
-    BTreeMap::from([("cockpit.session".to_owned(), "01".to_owned())])
+    BTreeMap::from([("collie.session".to_owned(), "01".to_owned())])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -117,12 +117,12 @@ async fn agent_terminals_run_in_herdr() {
     let runtime = Arc::new(HerdrRuntime::new(core.command.clone()));
     let terminals = AgentTerminals::new(runtime.clone(), labels());
     let cwd = core.root().to_string_lossy().into_owned();
-    let env = BTreeMap::from([("COCKPIT_GREETING".to_owned(), "hello".to_owned())]);
+    let env = BTreeMap::from([("COLLIE_GREETING".to_owned(), "hello".to_owned())]);
 
     #[cfg(unix)]
-    let script = "echo \"$COCKPIT_GREETING from $(pwd)\"; exit 3";
+    let script = "echo \"$COLLIE_GREETING from $(pwd)\"; exit 3";
     #[cfg(windows)]
-    let script = "echo %COCKPIT_GREETING% from %CD% & exit 3";
+    let script = "echo %COLLIE_GREETING% from %CD% & exit 3";
     let id = terminals
         .create(shell(script), cwd.clone(), env, None)
         .await
@@ -145,7 +145,7 @@ async fn agent_terminals_run_in_herdr() {
         .find(|t| t.id.0.to_string() == id)
         .expect("listed");
     assert_eq!(
-        mine.labels.get("cockpit.session").map(String::as_str),
+        mine.labels.get("collie.session").map(String::as_str),
         Some("01")
     );
 

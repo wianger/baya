@@ -15,7 +15,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "cockpit"
+rootProject.name = "collie"
 
 include(
     ":ffi",

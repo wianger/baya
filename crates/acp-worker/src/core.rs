@@ -376,7 +376,7 @@ impl Core {
                 self.gaps += 1;
                 self.notice(
                     Severity::Warning,
-                    "The agent sent something Cockpit cannot show".to_owned(),
+                    "The agent sent something Collie cannot show".to_owned(),
                     None,
                     NoticeSource::AdapterGap { raw },
                 );

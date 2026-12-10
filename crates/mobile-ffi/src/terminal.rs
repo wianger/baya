@@ -14,7 +14,7 @@ use term_render::{
     Theme,
 };
 
-use crate::core::CockpitCore;
+use crate::core::CollieCore;
 use core_reducer::keys;
 
 use crate::keys::{KeyView, ModsView};
@@ -273,7 +273,7 @@ impl Views {
 pub struct TerminalView {
     host: DeviceId,
     term: TermId,
-    core: Arc<CockpitCore>,
+    core: Arc<CollieCore>,
     renderer: Renderer,
     modes: Mutex<TermModes>,
 }
@@ -290,7 +290,7 @@ impl std::fmt::Debug for TerminalView {
 impl TerminalView {
     /// Opens a view of `term` on `host` and attaches it.
     pub(crate) fn open(
-        core: Arc<CockpitCore>,
+        core: Arc<CollieCore>,
         (host, term): (DeviceId, TermId),
         settings_view: RenderSettings,
         locales: &str,

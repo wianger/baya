@@ -1,12 +1,12 @@
-//! A phone linked to a cockpitd running in the test's process, over an
+//! A phone linked to a collied running in the test's process, over an
 //! in-memory link with all four channels, and the daemon it talks to.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use cockpitd::daemon::{self, Report, Settings};
-use cockpitd::front::Front;
-use cockpitd::front::terms::Engines;
+use collied::daemon::{self, Report, Settings};
+use collied::front::Front;
+use collied::front::terms::Engines;
 use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::codec;
 use core_schema::collab::Liveness;
@@ -24,7 +24,7 @@ use super::WAIT;
 
 pub(crate) type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
 
-/// cockpitd on `root`, running, with no terminals: its ID, where peers go
+/// collied on `root`, running, with no terminals: its ID, where peers go
 /// and what it reports.
 pub(crate) async fn start_daemon(root: &std::path::Path) -> (DeviceId, daemon::Handle, Reports) {
     // An hc that is not there: terminals are unavailable, and never the
@@ -36,7 +36,7 @@ pub(crate) async fn start_daemon(root: &std::path::Path) -> (DeviceId, daemon::H
     start_daemon_with(root, hc, None).await
 }
 
-/// cockpitd on `root`, running, its terminals in `hc`, with a remote
+/// collied on `root`, running, its terminals in `hc`, with a remote
 /// desktop if `screen` is one.
 pub(crate) async fn start_daemon_with(
     root: &std::path::Path,
@@ -57,7 +57,7 @@ pub(crate) async fn start_daemon_with(
     .await
     .unwrap();
     let daemon = match screen {
-        Some(backend) => daemon.with_screen(cockpitd::screen::Screens::spawn(backend)),
+        Some(backend) => daemon.with_screen(collied::screen::Screens::spawn(backend)),
         None => daemon,
     };
     let host = daemon.host();
@@ -74,12 +74,12 @@ pub(crate) async fn start_daemon_with(
     (host, peers, seen)
 }
 
-/// `cockpit.toml` under `root` with the fake agent as `echo`.
+/// `collie.toml` under `root` with the fake agent as `echo`.
 pub(crate) fn configure_echo(root: &std::path::Path) {
     let agent = super::bin("fake-acp-agent");
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(
-        root.join("cockpit.toml"),
+        root.join("collie.toml"),
         format!(
             "[agents.echo]\ncommand = [{:?}, \"v2\", \"echo\"]\n",
             agent.to_str().unwrap()
@@ -111,8 +111,8 @@ pub(crate) async fn reported(seen: &mut Reports, report: &Report) {
     loop {
         let next = tokio::time::timeout(WAIT, seen.recv())
             .await
-            .expect("cockpitd went quiet")
-            .expect("cockpitd stopped");
+            .expect("collied went quiet")
+            .expect("collied stopped");
         if &next == report {
             return;
         }

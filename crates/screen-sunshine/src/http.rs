@@ -3,7 +3,7 @@
 //!
 //! Sunshine's certificate is its own, self-signed and named for no host,
 //! so no CA or name check could pass. Instead the connection is accepted
-//! only when the server presents exactly the certificate `cockpit screen
+//! only when the server presents exactly the certificate `collie screen
 //! setup` copied from Sunshine's configuration, and proves it holds its
 //! key: anything else on the port is refused.
 

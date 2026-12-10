@@ -1,6 +1,6 @@
 //! A client's connection to a session's acp-worker (design §6): the hello,
 //! and calls matched to their replies while whatever else the worker says
-//! is passed on. cockpitd and the desktop both talk to workers this way.
+//! is passed on. collied and the desktop both talk to workers this way.
 
 use std::collections::BTreeMap;
 

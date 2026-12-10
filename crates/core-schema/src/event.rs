@@ -400,7 +400,7 @@ pub enum PlanStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct TerminalUpsert {
     pub id: AgentTermId,
-    /// The live terminal behind it, when Cockpit runs it (ACP v1).
+    /// The live terminal behind it, when Collie runs it (ACP v1).
     pub term: Option<TermId>,
     pub command: Option<String>,
     pub cwd: Option<String>,

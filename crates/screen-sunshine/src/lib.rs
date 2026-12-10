@@ -1,13 +1,13 @@
 //! [`ScreenBackend`] over Sunshine and a virtual screen (design §8).
 //!
 //! - Sunshine streams; the phone's Moonlight core speaks to it directly
-//!   over the Tailnet. Cockpit only drives its web API on this computer,
+//!   over the Tailnet. Collie only drives its web API on this computer,
 //!   over TLS pinned to Sunshine's own certificate.
 //! - The virtual screen (a [`VirtualScreen`], on Windows the Virtual
 //!   Display Driver) is shown beside the host's own screens at the phone's
 //!   size and refresh rate when a stream is wanted, and taken off the
 //!   desktop after. Sunshine captures it alone (`output_name`).
-//! - `cockpit screen setup`, run once as administrator, moves Sunshine to
+//! - `collie screen setup`, run once as administrator, moves Sunshine to
 //!   [`SUNSHINE_PORT`], sets its web account and leaves the account and
 //!   Sunshine's certificate in the host's data directory
 //!   ([`Files`]). Nothing here changes Sunshine's configuration.
@@ -42,7 +42,7 @@ pub const fn web_port(base: u16) -> u16 {
 const PAIRING_WAIT: Duration = Duration::from_secs(20);
 const PAIRING_POLL: Duration = Duration::from_millis(250);
 
-/// What `cockpit screen setup` leaves in the host's data directory.
+/// What `collie screen setup` leaves in the host's data directory.
 #[derive(Clone, Debug)]
 pub struct Files {
     dir: PathBuf,
@@ -68,7 +68,7 @@ impl Files {
         self.dir.join("sunshine.pem")
     }
 
-    /// Cockpit's web account on Sunshine.
+    /// Collie's web account on Sunshine.
     #[must_use]
     pub fn account(&self) -> PathBuf {
         self.dir.join("sunshine.toml")
@@ -113,9 +113,7 @@ impl Files {
 
 fn not_set_up(e: &std::io::Error) -> PortError {
     if e.kind() == std::io::ErrorKind::NotFound {
-        PortError::Refused(
-            "the remote desktop is not set up: run `cockpit screen setup`".to_owned(),
-        )
+        PortError::Refused("the remote desktop is not set up: run `collie screen setup`".to_owned())
     } else {
         PortError::Io(e.to_string())
     }
@@ -158,7 +156,7 @@ impl<V: VirtualScreen> SunshineScreen<V> {
 
 impl<V: VirtualScreen> ScreenBackend for SunshineScreen<V> {
     async fn start(&self, request: ScreenRequest) -> PortResult<Screen> {
-        // Sunshine must be there and take Cockpit's account before any
+        // Sunshine must be there and take Collie's account before any
         // screen is made for it.
         self.api()?.pending().await?;
         self.screen.show(request).await?;

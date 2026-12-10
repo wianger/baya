@@ -1,5 +1,5 @@
 //! The v1 `terminal` capability (design §6), served by the host's terminal
-//! runtime directly, never through cockpitd: a daemon restart leaves the
+//! runtime directly, never through collied: a daemon restart leaves the
 //! agent and the commands it runs alone. The terminals live in herdr's
 //! core, so they outlive the worker and show up beside the user's own.
 //!

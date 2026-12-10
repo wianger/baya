@@ -232,7 +232,7 @@ pub struct PeerWelcome {
     pub label: String,
     /// The device welcomed, as this host knows it.
     pub you: DeviceId,
-    /// Every other device of the network in a Cockpit role but `Client`.
+    /// Every other device of the network in a Collie role but `Client`.
     pub hosts: Vec<KnownPeer>,
     /// The host shows its desktop: it serves [`Request::ScreenStart`].
     pub desktop: bool,

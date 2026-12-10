@@ -1,6 +1,6 @@
 //! What the desktop shows, read straight from the host (design §10):
 //! every session's log, opened `query_only`, and every running worker,
-//! subscribed to directly. Nothing goes through cockpitd, so the desktop
+//! subscribed to directly. Nothing goes through collied, so the desktop
 //! keeps refreshing while it restarts.
 //!
 //! A scan every [`SCAN_EVERY`] finds new and deleted logs and workers that

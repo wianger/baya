@@ -1,5 +1,5 @@
 //! `TerminalRuntime` over herdr (design §5): terminals live in herdr's
-//! core (`hc`) and outlive Cockpit; this crate speaks hc's framed protocol
+//! core (`hc`) and outlive Collie; this crate speaks hc's framed protocol
 //! through `hc connect`, which finds or starts the core.
 //!
 //! - Calls are JSON-RPC on channel 0. One that gets no answer in time
@@ -197,7 +197,7 @@ impl TerminalRuntime for HerdrRuntime {
             "env": spec.env,
             "labels": spec.labels,
             "size": {"cols": spec.cols, "rows": spec.rows},
-            // Cockpit's terminals belong to nobody: they neither end with
+            // Collie's terminals belong to nobody: they neither end with
             // a parent nor type notes into one.
             "no_parent": true,
             "no_notify": true,

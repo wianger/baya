@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cockpitd::daemon::{self, Dialing, Net, Report, Settings};
+use collied::daemon::{self, Dialing, Net, Report, Settings};
 use core_schema::collab::SessionRef;
 use core_schema::control::{KnownPeer, PeerRole};
 use core_schema::ids::{DeviceId, SessionId, TurnId};
@@ -74,7 +74,7 @@ impl Host {
         let agent = bin("fake-acp-agent");
         let agent = agent.to_str().unwrap();
         std::fs::write(
-            root.join("cockpit.toml"),
+            root.join("collie.toml"),
             format!(
                 "[agents.echo]\ncommand = [{agent:?}, \"v2\", \"echo\"]\n\
                  [agents.drive]\ncommand = [{agent:?}, \"v1\", \"drive\"]\n\
@@ -330,7 +330,7 @@ async fn left(root: &mut Driver, a: &Host, hosts: &Hosts) {
         let said = root
             .call("session_spawn", spawn_on("beta", "echo", "hello"))
             .await;
-        if said.contains("no Cockpit host beta in the Tailnet") {
+        if said.contains("no Collie host beta in the Tailnet") {
             return;
         }
         assert!(Instant::now() < deadline, "{said}");

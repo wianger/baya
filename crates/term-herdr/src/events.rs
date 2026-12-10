@@ -162,7 +162,7 @@ impl HerdrEvents {
                 let size = wire::parse::<Data>("size", event.data)?;
                 (info.cols, info.rows) = (size.cols, size.rows);
             }
-            // `lost`, `keep`, `turn`, `foreground`: nothing Cockpit keeps.
+            // `lost`, `keep`, `turn`, `foreground`: nothing Collie keeps.
             _ => return Ok(()),
         }
         self.ready.push_back(TermEvent::Upsert(info.clone()));

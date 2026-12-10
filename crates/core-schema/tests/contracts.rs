@@ -1,6 +1,6 @@
 //! Golden vectors in `contracts/`. Every vector is rebuilt here from fixed
 //! inputs (documented in `contracts/README.md`) and compared byte for byte
-//! with the committed file. `COCKPIT_BLESS=1` (or `cargo xtask
+//! with the committed file. `COLLIE_BLESS=1` (or `cargo xtask
 //! gen-contracts`) rewrites the files instead; that is the only way to
 //! change them.
 
@@ -16,7 +16,7 @@ fn contracts_dir() -> PathBuf {
 
 fn check(name: &str, bytes: &[u8]) {
     let path = contracts_dir().join(name);
-    if std::env::var_os("COCKPIT_BLESS").is_some() {
+    if std::env::var_os("COLLIE_BLESS").is_some() {
         std::fs::write(&path, bytes).unwrap();
         return;
     }

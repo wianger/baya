@@ -1,4 +1,4 @@
-//! hc's records, as far as Cockpit reads them.
+//! hc's records, as far as Collie reads them.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +33,7 @@ pub(crate) fn address(id: TermId) -> PortResult<String> {
     Ok(format!("t{}{tail}", rest + 1))
 }
 
-/// Only this machine's terminals (`t7`, `t1b`) are Cockpit's; those on
+/// Only this machine's terminals (`t7`, `t1b`) are Collie's; those on
 /// machines hc added (`rohan/t7`) and names are not addresses here.
 pub(crate) fn term_id(address: &str) -> Option<TermId> {
     let rest = address.strip_prefix('t')?;

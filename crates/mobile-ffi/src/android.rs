@@ -66,7 +66,7 @@ pub(crate) fn take_window(id: u64) -> Option<term_render::Window> {
 /// `NativeWindows.acquire(surface)`: the surface's window, held under an
 /// ID for `TerminalView.attachWindow`; 0 when it has none.
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_wianger_cockpit_ffi_NativeWindows_acquire(
+extern "system" fn Java_dev_wianger_collie_ffi_NativeWindows_acquire(
     env: *mut c_void,
     _class: *mut c_void,
     surface: *mut c_void,
@@ -87,7 +87,7 @@ extern "system" fn Java_dev_wianger_cockpit_ffi_NativeWindows_acquire(
 
 /// `NativeWindows.release(id)`: a window acquired but never attached.
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_wianger_cockpit_ffi_NativeWindows_release(
+extern "system" fn Java_dev_wianger_collie_ffi_NativeWindows_release(
     _env: *mut c_void,
     _class: *mut c_void,
     id: i64,

@@ -584,7 +584,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "cockpit-cli"
+name = "codespan-reporting"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
+dependencies = [
+ "serde",
+ "termcolor",
+ "unicode-width",
+]
+
+[[package]]
+name = "collie-cli"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -606,7 +617,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cockpitd"
+name = "collied"
 version = "0.1.0"
 dependencies = [
  "core-ports",
@@ -626,17 +637,6 @@ dependencies = [
  "tokio",
  "toml",
  "vcs",
-]
-
-[[package]]
-name = "codespan-reporting"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
-dependencies = [
- "serde",
- "termcolor",
- "unicode-width",
 ]
 
 [[package]]
@@ -3701,7 +3701,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
- "cockpitd",
+ "collied",
  "core-ports",
  "core-reducer",
  "core-schema",

@@ -27,7 +27,7 @@ pub enum DialError {
     #[error("the peer refused the link: {0:?}")]
     Refused(CloseReason),
     /// The peer is not a device this side may link to.
-    #[error("the peer is not a Cockpit {0}")]
+    #[error("the peer is not a Collie {0}")]
     Unauthorized(String),
     #[error("the peer broke the protocol: {0}")]
     Protocol(String),
@@ -92,7 +92,7 @@ async fn bound(
     Ok(stream)
 }
 
-/// Dials a link to the Cockpit host at `addr`, trusting the network's
+/// Dials a link to the Collie host at `addr`, trusting the network's
 /// routing for who answers. Returns the link, whose
 /// [`remote`](core_ports::Transport::remote) is the device the acceptor
 /// says it is.

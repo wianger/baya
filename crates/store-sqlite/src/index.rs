@@ -60,7 +60,7 @@ CREATE TRIGGER message_text_update AFTER UPDATE ON message_text BEGIN
 END;
 ";
 
-/// cockpitd's index in `index.db`. Only cockpitd opens it.
+/// collied's index in `index.db`. Only collied opens it.
 #[derive(Debug)]
 pub struct SqliteIndexStore {
     db: Db,
@@ -136,14 +136,14 @@ impl SqliteIndexStore {
     }
 }
 
-/// Searches the index as a reader, without cockpitd (the desktop does).
+/// Searches the index as a reader, without collied (the desktop does).
 /// Opened afresh for each search, read-write with `query_only` so it shares
-/// cockpitd's WAL: cockpitd may delete and rebuild the file at any time,
+/// collied's WAL: collied may delete and rebuild the file at any time,
 /// and a handle kept open would go on reading the deleted one.
 ///
 /// # Errors
 /// [`PortError::NotFound`] while there is no index of this build (none yet,
-/// or one cockpitd has still to rebuild); otherwise it cannot be read.
+/// or one collied has still to rebuild); otherwise it cannot be read.
 pub fn search_index(root: &StoreRoot, query: &str, limit: u32) -> PortResult<Vec<SearchHit>> {
     let path = root.index_path();
     if !path.exists() {

@@ -1,6 +1,6 @@
 //! Sessions working with sessions through real processes (design §6, P6
 //! acceptance): a driving agent calls the Coordination MCP's session
-//! primitives, cockpitd launches and arbitrates, children run the fake
+//! primitives, collied launches and arbitrates, children run the fake
 //! agent.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
@@ -56,13 +56,13 @@ fn state(repo: &Path) -> (String, String, Vec<u8>) {
     )
 }
 
-/// `cockpit.toml` with the fake agent as `echo` (v2) and `drive` (v1).
+/// `collie.toml` with the fake agent as `echo` (v2) and `drive` (v1).
 fn configure(root: &Path) {
     let agent = bin("fake-acp-agent");
     let agent = agent.to_str().unwrap();
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(
-        root.join("cockpit.toml"),
+        root.join("collie.toml"),
         format!(
             "[agents.echo]\ncommand = [{agent:?}, \"v2\", \"echo\"]\n\
              [agents.drive]\ncommand = [{agent:?}, \"v1\", \"drive\"]\n"

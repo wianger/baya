@@ -303,7 +303,7 @@ mod tests {
         // The Reject follows the Hello.
         let mut rest = [0; 4];
         left.read_exact(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"CKPX");
+        assert_eq!(&rest, b"COLX");
     }
 
     #[tokio::test]

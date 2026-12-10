@@ -46,7 +46,7 @@ jobs:
           version: ${{ steps.zig.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The herdr core term-herdr is tested against, pinned and checked like
-      # a locked dependency. Tests reach it through COCKPIT_HC.
+      # a locked dependency. Tests reach it through COLLIE_HC.
       - name: Install hc
         shell: bash
         env:
@@ -76,7 +76,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             hc="$(cygpath -w "$hc.exe")"
           fi
-          echo "COCKPIT_HC=$hc" >> "$GITHUB_ENV"
+          echo "COLLIE_HC=$hc" >> "$GITHUB_ENV"
       # jj for the vcs crate's jj workspaces, pinned and checked the same way.
       - name: Install jj
         shell: bash
@@ -110,7 +110,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
-          echo "COCKPIT_REQUIRE_GPU=1" >> "$GITHUB_ENV"
+          echo "COLLIE_REQUIRE_GPU=1" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

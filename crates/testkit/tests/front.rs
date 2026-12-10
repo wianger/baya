@@ -1,4 +1,4 @@
-//! A phone's data plane (design §4, §5, P7): cockpitd in this process with
+//! A phone's data plane (design §4, §5, P7): collied in this process with
 //! its front, workers it starts, the fake agent, and a private hc core.
 //!
 //! - Ch1 tails a session from the phone's cursor: what the log holds, the
@@ -15,7 +15,7 @@ mod support;
 #[path = "../../term-herdr/tests/common/isolated.rs"]
 mod isolated;
 
-use cockpitd::daemon::Handle;
+use collied::daemon::Handle;
 use core_ports::{Channel, LinkEnd};
 use core_reducer::{TermOutcome, Terminal};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK};

@@ -1,4 +1,4 @@
-//! The Virtual Display Driver as Cockpit's [`VirtualScreen`].
+//! The Virtual Display Driver as Collie's [`VirtualScreen`].
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -50,7 +50,7 @@ impl Vdd {
         let Some(xml) = settings::offering(&xml, mode).map_err(PortError::Corrupt)? else {
             return Ok(());
         };
-        let fresh = self.settings.with_extension("xml.cockpit");
+        let fresh = self.settings.with_extension("xml.collie");
         tokio::fs::write(&fresh, xml)
             .await
             .map_err(|e| PortError::Io(format!("{}: {e}", fresh.display())))?;

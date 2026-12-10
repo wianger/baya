@@ -1,6 +1,6 @@
 //! The remote desktop's virtual screen over Ch0 (design §8, P8
 //! acceptance): one device holds it, pairing goes through the host, and
-//! the screen goes when its holder's link drops. cockpitd in this process,
+//! the screen goes when its holder's link drops. collied in this process,
 //! a fake streamer, phones on in-memory links.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.

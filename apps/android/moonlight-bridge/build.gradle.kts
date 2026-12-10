@@ -2,11 +2,11 @@
 // only; :feature-screen is its sole user. The C side is built from source by
 // CMake with the repository's pinned NDK (src/main/cpp).
 plugins {
-    id("cockpit.android-library")
+    id("collie.android-library")
 }
 
 android {
-    namespace = "dev.wianger.cockpit.moonlight"
+    namespace = "dev.wianger.collie.moonlight"
     ndkVersion = rootDir.resolve("../../.ndk-version").readText().trim()
     defaultConfig {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }

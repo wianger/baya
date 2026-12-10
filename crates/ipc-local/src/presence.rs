@@ -24,9 +24,9 @@ use core_schema::worker::WorkerRecord;
 
 const LOCK: &str = "lock";
 const RECORD: &str = "worker";
-const ROOT_LOCK: &str = "cockpitd.lock";
+const ROOT_LOCK: &str = "collied.lock";
 /// Who holds the root lock: `<pid> <program>`, written once it is taken.
-const ROOT_HOLDER: &str = "cockpitd.holder";
+const ROOT_HOLDER: &str = "collied.holder";
 /// A claim waits this long for a scan, or a question about the holder, to
 /// let go: 1 s in all.
 const CLAIM_TRIES: u32 = 50;
@@ -68,10 +68,10 @@ fn remove(path: &Path) -> PortResult<()> {
     }
 }
 
-/// Exclusive use of a host's data directory: cockpitd holds it for as long
-/// as it runs, `cockpit reset-store` while it deletes. The lock file is
-/// `<run dir>/cockpitd.lock`, released by the OS however the holder dies;
-/// who holds it is in `<run dir>/cockpitd.holder`, for stopping it.
+/// Exclusive use of a host's data directory: collied holds it for as long
+/// as it runs, `collie reset-store` while it deletes. The lock file is
+/// `<run dir>/collied.lock`, released by the OS however the holder dies;
+/// who holds it is in `<run dir>/collied.holder`, for stopping it.
 #[derive(Debug)]
 pub struct RootLock {
     _lock: File,
@@ -81,7 +81,7 @@ pub struct RootLock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {
     pub pid: u32,
-    /// Its program's name: `cockpitd`, `cockpit`, a test's.
+    /// Its program's name: `collied`, `collie`, a test's.
     pub program: String,
 }
 
@@ -105,7 +105,7 @@ impl RootLock {
                 }
                 Err(TryLockError::WouldBlock) => {
                     return Err(PortError::Refused(format!(
-                        "{} is held: cockpitd runs, or a reset is under way",
+                        "{} is held: collied runs, or a reset is under way",
                         path.display()
                     )));
                 }

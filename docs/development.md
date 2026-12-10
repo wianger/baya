@@ -1,9 +1,9 @@
 # Development
 
-Cockpit is one Rust workspace (`crates/`, `xtask/`) and one Android Gradle
+Collie is one Rust workspace (`crates/`, `xtask/`) and one Android Gradle
 build (`apps/android/`), which reaches the Rust core through UniFFI. The
 design, and a record of each phase, is
-[cockpit-design.md](cockpit-design.md). The wire is in
+[design.md](design.md). The wire is in
 [PROTOCOL.md](../PROTOCOL.md).
 
 ## Layout
@@ -15,7 +15,7 @@ The crates are in layers, and `cargo xtask check-layers` enforces them in CI:
 | L0 model | `core-schema`, `core-reducer` | serde, postcard; no I/O, clock or randomness |
 | L1 ports | `core-ports` | L0; the traits every adapter implements |
 | L2 adapters | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `screen-vdd`, `ipc-local`, `vcs` | L0, L1, their own libraries; not each other |
-| L3 programs | `cockpitd`, `acp-worker`, `cockpit-cli`, `desktop-tui`, `mobile-ffi` | L0–L2; not each other |
+| L3 programs | `collied`, `acp-worker`, `collie-cli`, `desktop-tui`, `mobile-ffi` | L0–L2; not each other |
 
 The layer rules also pin some libraries to one crate each:
 
@@ -42,13 +42,13 @@ On Android, the module graph is checked when Gradle configures:
   STLs reject the Clang that this Zig bundles.
 - **For the tests**:
   - [herdr-core](https://github.com/herdrdev/herdr-core)'s `hc`, given as
-    `COCKPIT_HC`;
+    `COLLIE_HC`;
   - [jj](https://github.com/jj-vcs/jj) on `PATH`.
 
   CI pins both versions and their SHA-256 (`.github/workflows/ci.yml`).
 - **A Vulkan device** for `term-render`'s GPU test. On a headless Linux
   machine, Mesa's lavapipe (`mesa-vulkan-drivers`) is enough. With
-  `COCKPIT_REQUIRE_GPU=1`, as in CI, the test fails if there is no device
+  `COLLIE_REQUIRE_GPU=1`, as in CI, the test fails if there is no device
   instead of skipping.
 - **For Android**:
   - JDK 17;
@@ -63,7 +63,7 @@ On Android, the module graph is checked when Gradle configures:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo xtask e2e            # real cockpitd, workers and agents, killed and restarted
+cargo xtask e2e            # real collied, workers and agents, killed and restarted
 cargo xtask check-layers
 cargo deny --locked check  # licences, advisories, duplicate versions
 ```
@@ -75,12 +75,12 @@ them as real processes. Name tests to run only those
 `cargo xtask e2e --agent` runs one session against a real agent:
 
 ```sh
-COCKPIT_AGENT="claude-agent-acp" cargo xtask e2e --agent
+COLLIE_AGENT="claude-agent-acp" cargo xtask e2e --agent
 ```
 
-- `COCKPIT_AGENT_MODE`: the mode in which the agent asks before acting, if
+- `COLLIE_AGENT_MODE`: the mode in which the agent asks before acting, if
   it is not `default`.
-- `COCKPIT_AGENT_ASKS=no`: for an agent that never asks.
+- `COLLIE_AGENT_ASKS=no`: for an agent that never asks.
 
 ### Wire changes
 
@@ -91,13 +91,13 @@ them with the change (`contracts/README.md`).
 ### Running a host from source
 
 ```sh
-cargo build -p cockpitd -p acp-worker -p cockpit-cli -p desktop-tui
-target/debug/cockpitd --root /tmp/cockpit-dev
+cargo build -p collied -p acp-worker -p collie-cli -p desktop-tui
+target/debug/collied --root /tmp/collie-dev
 ```
 
-cockpitd finds `acp-worker` beside itself. A data directory without
-`[tailnet]` in its `cockpit.toml` gives a host that runs sessions locally but
-stays off the network. `cockpit-desktop --root /tmp/cockpit-dev` shows them.
+collied finds `acp-worker` beside itself. A data directory without
+`[tailnet]` in its `collie.toml` gives a host that runs sessions locally but
+stays off the network. `collie-desktop --root /tmp/collie-dev` shows them.
 
 ## Android
 
@@ -112,10 +112,10 @@ cd apps/android
 
 A release build needs the release key, which it reads from the environment:
 
-- `COCKPIT_KEYSTORE`, the `.jks` file;
-- `COCKPIT_KEYSTORE_PASSWORD`;
-- `COCKPIT_KEY_ALIAS`;
-- `COCKPIT_KEY_PASSWORD`.
+- `COLLIE_KEYSTORE`, the `.jks` file;
+- `COLLIE_KEYSTORE_PASSWORD`;
+- `COLLIE_KEY_ALIAS`;
+- `COLLIE_KEY_PASSWORD`.
 
 Without them `assembleRelease` fails rather than produce an APK signed with
 something else. The release key's certificate:
@@ -132,4 +132,4 @@ copied from upstream file for file (`moonlight-common-c/UPSTREAM.md`).
 TF-PSA-Crypto and Opus are built from source tarballs, which CMake
 downloads and checks against their SHA-256.
 
-The app's own icon is `ic_cockpit` in `:core`.
+The app's own icon is `ic_collie` in `:core`.

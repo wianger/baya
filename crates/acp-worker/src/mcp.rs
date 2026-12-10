@@ -81,7 +81,7 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
                     json!({
                         "protocolVersion": version,
                         "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "cockpit", "version": env!("CARGO_PKG_VERSION") },
+                        "serverInfo": { "name": "collie", "version": env!("CARGO_PKG_VERSION") },
                         "instructions": "Coordinate with other agents: claim or wait for \
                             a shared resource (a file, a port, a branch) before using it and \
                             release it after; notify a topic to wake agents waiting on it. \

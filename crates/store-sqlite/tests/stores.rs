@@ -103,7 +103,7 @@ fn logs_from_another_build_are_refused() {
     drop(conn);
     let err = SqliteEventStore::open(&root, ID, Access::Writer).unwrap_err();
     assert!(matches!(err, OpenError::VersionMismatch { .. }), "{err}");
-    assert!(err.to_string().contains("cockpit reset-store"), "{err}");
+    assert!(err.to_string().contains("collie reset-store"), "{err}");
 
     let conn = Connection::open(&path).unwrap();
     conn.execute(
@@ -199,7 +199,7 @@ fn an_index_from_another_build_is_recreated_empty() {
 }
 
 #[test]
-fn a_reader_searches_the_index_beside_cockpitd() {
+fn a_reader_searches_the_index_beside_collied() {
     let (_dir, root) = root();
     // No index yet, then one from another build: both are "not there".
     assert_eq!(
@@ -235,7 +235,7 @@ fn a_reader_searches_the_index_beside_cockpitd() {
             )
             .await
             .unwrap();
-        // cockpitd still has it open: the reader shares its WAL.
+        // collied still has it open: the reader shares its WAL.
         let hits = store_sqlite::search_index(&root, "中文", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session, ID);

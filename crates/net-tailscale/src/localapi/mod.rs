@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-/// The part of `/localapi/v0/status` Cockpit reads.
+/// The part of `/localapi/v0/status` Collie reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Status {
@@ -20,7 +20,7 @@ pub(crate) struct Status {
     pub(crate) backend_state: String,
     #[serde(rename = "Self")]
     pub(crate) self_: Option<PeerStatus>,
-    /// Keyed by node key; Cockpit only reads the values.
+    /// Keyed by node key; Collie only reads the values.
     #[serde(default)]
     pub(crate) peer: Option<BTreeMap<String, PeerStatus>>,
 }
@@ -131,7 +131,7 @@ mod tests {
         let status: Status = serde_json::from_str(
             r#"{"Version":"1.104.5","BackendState":"Running","TailscaleIPs":["100.64.0.1"],
             "Self":{"ID":"nSelf1CNTRL","HostName":"ws","TailscaleIPs":["100.64.0.1","fd7a:115c:a1e0::1"],
-                    "UserID":7,"Tags":["tag:cockpit-host"],"CurAddr":"","Relay":"tok","Online":true},
+                    "UserID":7,"Tags":["tag:collie-host"],"CurAddr":"","Relay":"tok","Online":true},
             "Peer":{"nodekey:ab":{"ID":"nPhone1CNTRL","HostName":"pixel","TailscaleIPs":["100.64.0.2"],
                     "UserID":7,"CurAddr":"192.168.1.9:41641","Relay":"tok","PeerRelay":""},
                     "nodekey:cd":{"ID":"nGuest1CNTRL","HostName":"guest","UserID":9,"ShareeNode":true,
@@ -141,7 +141,7 @@ mod tests {
         .unwrap();
         assert_eq!(status.backend_state, "Running");
         let me = status.self_.unwrap();
-        assert_eq!(me.tags.unwrap(), ["tag:cockpit-host"]);
+        assert_eq!(me.tags.unwrap(), ["tag:collie-host"]);
         assert_eq!(me.tailscale_ips.unwrap().len(), 2);
         let peers = status.peer.unwrap();
         assert_eq!(peers["nodekey:ab"].cur_addr, "192.168.1.9:41641");

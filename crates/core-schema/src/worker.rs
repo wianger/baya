@@ -1,4 +1,4 @@
-//! What acp-worker and its clients (cockpitd, desktop-tui, `cockpit
+//! What acp-worker and its clients (collied, desktop-tui, `collie
 //! attach`) say over `WorkerIpc` (design §6).
 //!
 //! Each side's first frame is a [`WorkerHello`]; a client whose
@@ -58,7 +58,7 @@ pub enum WorkerRequest {
     /// everything live as it happens.
     Subscribe {
         after: Seq,
-        /// The subscriber arbitrates coordination (cockpitd): it is sent
+        /// The subscriber arbitrates coordination (collied): it is sent
         /// [`FromWorker::Holding`] and [`FromWorker::Coordinate`]. At most
         /// one per worker.
         arbiter: bool,
@@ -252,7 +252,7 @@ pub enum CoordOutcome {
     Read(ReadOut),
     Sessions(Vec<SessionSummary>),
     Cancelled,
-    /// No arbiter now (cockpitd is down); try again.
+    /// No arbiter now (collied is down); try again.
     Unavailable,
     Refused(String),
 }

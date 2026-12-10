@@ -1,20 +1,20 @@
-# Cockpit protocol
+# Collie protocol
 
-How Cockpit's devices talk: phones and hosts over the Tailnet, and each
+How Collie's devices talk: phones and hosts over the Tailnet, and each
 host's programs among themselves. The types in `crates/core-schema` are the
 definition; this page is the map. The design and its reasons are in
-[docs/cockpit-design.md](docs/cockpit-design.md).
+[docs/design.md](docs/design.md).
 
 ## Trust
 
 - **The network is a personal Tailnet.** Every device, hosts and phones,
   is a node of one Tailnet. Tailscale gives each its identity, encrypts
-  (WireGuard) and finds the way through NATs. Cockpit adds no encryption,
+  (WireGuard) and finds the way through NATs. Collie adds no encryption,
   certificates, pairing or relay of its own.
 - **Roles come from Tailscale identity.** A host checks every incoming
   TCP connection with the LocalAPI's `WhoIs` on the peer's address:
   - a node with the host tag (`[tailnet] host_tag`, default
-    `tag:cockpit-host`) is a **host**;
+    `tag:collie-host`) is a **host**;
   - an untagged node of one of the configured users (`[tailnet] users`) is
     a **client**;
   - anything else, including nodes shared in from another Tailnet and
@@ -24,14 +24,14 @@ definition; this page is the map. The design and its reasons are in
   connection of a peer that left or lost its role (`Removed`).
 - **The agent is the agent harness's business.** What an agent may do is
   decided by its own permission modes and approvals (Claude Code, Codex,
-  …). Cockpit runs it as the host's user and relays its questions; it
+  …). Collie runs it as the host's user and relays its questions; it
   sandboxes nothing.
 - **On the host**, a session's worker listens on a Unix socket in a `0700`
   directory and checks the peer's UID (`SO_PEERCRED`), or on a named pipe
   open to its owner only (SDDL `D:P(A;;GA;;;OW)`, remote clients
   rejected).
 - **Releases** are trusted only by an Ed25519 signature over `SHA256SUMS`,
-  checked against the key built into `cockpit` (see
+  checked against the key built into `collie` (see
   [releasing](docs/releasing.md)).
 
 ## Connections
@@ -47,13 +47,13 @@ Every TCP connection starts with both sides sending the **frozen Hello**
 
 | bytes | field |
 |---|---|
-| 4 | magic `CKPT` |
+| 4 | magic `COLL` |
 | 32 | `SCHEMA_HASH` of the sender |
 | 2 | build version length, big endian |
 | n | build version, UTF-8 |
 
 `SCHEMA_HASH` is a SHA-256 over the whole wire schema, computed at compile
-time. If the two hashes differ, each side sends a **Reject** (`CKPX`, reason
+time. If the two hashes differ, each side sends a **Reject** (`COLX`, reason
 1, its build version) and closes: the app then names both versions, and
 neither side tries to read the other's frames. Nothing is negotiated:
 phone and hosts run the same release.
@@ -112,7 +112,7 @@ up, and never beyond 300 s.
 - A host's first frame is `Notice::Welcome` (`PeerWelcome`). It tells the
   peer:
   - the host's device ID and name, and the peer's own device ID;
-  - the other Cockpit hosts on the Tailnet, so a phone that knows one host
+  - the other Collie hosts on the Tailnet, so a phone that knows one host
     finds them all and connects to each directly;
   - whether this host can show its desktop.
 
@@ -170,7 +170,7 @@ Windows hosts only, and only while the phone's path to the host is direct.
    screen.
 3. Sunshine streams that display alone.
 4. The phone's Moonlight core connects to the host's Tailscale address. The
-   video never passes through Cockpit, and Sunshine accepts only Tailnet
+   video never passes through Collie, and Sunshine accepts only Tailnet
    addresses.
 
 The first time, a one-time PIN pairs the phone with Sunshine
@@ -181,13 +181,13 @@ removes the display.
 
 - **Worker IPC** (`worker.rs`): each session's `acp-worker` is its own
   process. It speaks ACP to the agent and keeps the session's database.
-  cockpitd, `cockpit-desktop` and `cockpit attach` talk to it over local
+  collied, `collie-desktop` and `collie attach` talk to it over local
   IPC. The IPC has its own hash, `WORKER_SCHEMA_HASH`, so a worker left
   running across an update is recognised as older instead of misread.
 - **Agents** speak [ACP](https://agentclientprotocol.com), v1 or v2, on the
   worker's stdin and stdout.
 - Sessions reach each other through the worker's Coordination MCP server.
-  cockpitd carries the calls between hosts.
+  collied carries the calls between hosts.
 
 ## Changing the protocol
 
