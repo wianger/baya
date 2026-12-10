@@ -103,6 +103,11 @@ pub enum Stopped {
     Shutdown,
     /// Every client source is gone.
     Orphaned,
+    /// The agent link ended on its own, which only a bug does (the link
+    /// outlives every agent it replaces): no agent can be reached again, so
+    /// the session stops as a crashed worker does, and resuming it starts a
+    /// new link. Why the link ended.
+    LinkFailed(String),
 }
 
 /// Runs the session until a client shuts it down.
@@ -157,8 +162,11 @@ where
                 }
             }
             event = from_agent.recv() => {
-                // The link only ends after the runtime drops its sender.
-                let Some(event) = event else { continue };
+                // The link only ends after the runtime drops its sender:
+                // before that, it failed.
+                let Some(event) = event else {
+                    break Stopped::LinkFailed(String::new());
+                };
                 rt.agent(event).await?;
             }
             () = rt.ports.clock.sleep(wait.unwrap_or_default()), if wait.is_some() => {}
@@ -172,8 +180,22 @@ where
     // Closing the command channel ends the agent's session.
     rt.to_agent = None;
     drop(from_agent);
-    let _ = agent.await;
-    Ok(stopped)
+    let ended = agent.await;
+    Ok(match stopped {
+        Stopped::LinkFailed(_) => Stopped::LinkFailed(match ended {
+            Err(e) if e.is_panic() => {
+                let panic = e.into_panic();
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned());
+                format!("it panicked: {}", why.as_deref().unwrap_or("(no message)"))
+            }
+            Err(e) => format!("it was cancelled: {e}"),
+            Ok(()) => "it returned".to_owned(),
+        }),
+        stopped => stopped,
+    })
 }
 
 impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {

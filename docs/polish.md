@@ -21,8 +21,8 @@ Status: ☐ open · ◐ in progress · ☑ done · ✗ rejected (with the reason
 
 | | Item | Where | Check |
 |---|---|---|---|
-| ☐ | A transient `accept()` error ends the accept loop for good: the host goes silently deaf | `net-tailscale/src/node.rs:241`, `collied/src/network.rs:135` | confirmed |
-| ☐ | The worker spins at 100% CPU once the agent link task is gone | `acp-worker/src/runtime.rs:161` | confirmed |
+| ☑ | A transient `accept()` error ended the accept loop for good: the host went silently deaf. Now it waits (50 ms doubling to 1 s) and goes on; collied's loop ends only on `Closed`, which now means shutdown. No test: provoking accept errors means exhausting descriptors in the test process | `net-tailscale/src/node.rs:241`, `collied/src/network.rs:135` | confirmed |
+| ☑ | The worker spun at 100% CPU once the agent link task was gone (a panic). Now it stops as a crashed worker does, with why (`Stopped::LinkFailed`, the panic message), so the session can be resumed with a new link | `acp-worker/src/runtime.rs:161` | confirmed |
 | ☐ | The desktop's rotation recreates `MainActivity` (no `configChanges`) | `AndroidManifest.xml`, `DesktopScreen.kt:79-94` | confirmed |
 | ☐ | Diff parser: a removed `-- …` or added `++ …` line inside a hunk starts a new file | `desktop-tui/src/diff.rs:60-79` | confirmed |
 | ☐ | A panic leaves the outer terminal in Kitty keyboard and bracketed-paste mode | `desktop-tui/src/main.rs:69-84` | confirmed |

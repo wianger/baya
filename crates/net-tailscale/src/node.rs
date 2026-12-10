@@ -37,6 +37,10 @@ pub const COLLIE_PORT: u16 = 27_310;
 const POLL: Duration = Duration::from_secs(5);
 /// How long to wait before retrying the LocalAPI.
 const RETRY: Duration = Duration::from_secs(1);
+/// The first wait after an accept error, doubling up to the last while
+/// errors go on.
+const ACCEPT_PAUSE_FIRST: Duration = Duration::from_millis(50);
+const ACCEPT_PAUSE_MAX: Duration = Duration::from_secs(1);
 
 enum Api {
     Http(HttpApi),
@@ -238,7 +242,18 @@ impl Tailnet {
             let tx = tx.clone();
             let pending = Arc::clone(&pending);
             tasks.spawn(async move {
-                while let Ok((stream, from)) = listener.accept().await {
+                let mut pause = ACCEPT_PAUSE_FIRST;
+                loop {
+                    // An accept error belongs to that one connection or to a
+                    // passing shortage (descriptors, buffers), never to the
+                    // listener: ending here would leave the host deaf for
+                    // good. Wait instead, longer while it lasts.
+                    let Ok((stream, from)) = listener.accept().await else {
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(ACCEPT_PAUSE_MAX);
+                        continue;
+                    };
+                    pause = ACCEPT_PAUSE_FIRST;
                     tokio::spawn(admit(
                         Arc::clone(&inner),
                         roles.clone(),

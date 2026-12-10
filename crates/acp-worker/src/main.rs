@@ -294,6 +294,7 @@ fn run(args: &[String]) -> Result<(), String> {
     drop(presence);
     match stopped {
         Stopped::Shutdown | Stopped::Orphaned => Ok(()),
+        Stopped::LinkFailed(why) => Err(format!("the agent link ended: {why}")),
     }
 }
 
