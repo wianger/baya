@@ -17,8 +17,6 @@
     <string name="phase_loading">Loading…</string>
     <string name="phase_syncing">Catching up…</string>
     <string name="phase_running">Turn %1$d running</string>
-    <string name="phase_stopped">Idle · %1$s</string>
-    <string name="phase_idle">Idle</string>
     <string name="session_settings">Agent settings</string>
     <string name="stop_max_tokens">hit the output limit</string>
     <string name="stop_max_turn_requests">hit the request limit</string>
@@ -34,7 +32,7 @@
     <string name="banner_settled">The agent is not running.</string>
     <string name="banner_gone">This session was deleted on the host.</string>
     <string name="composer_hint">Message</string>
-    <string name="composer_steer_hint">Steer turn %1$d</string>
+    <string name="composer_steer_hint">Steer turn %1$d…</string>
     <string name="composer_send">Send</string>
     <string name="composer_steer">Steer the running turn</string>
     <string name="composer_queue">Queue as the next prompt</string>
@@ -50,7 +48,6 @@
     <string name="entry_allowed">Allowed: %1$s</string>
     <string name="entry_rejected">Rejected: %1$s</string>
     <string name="entry_chose">Chose: %1$s</string>
-    <string name="entry_decided_by">%1$s · %2$s</string>
     <string name="entry_by_me">this device</string>
     <string name="entry_by_other">another device</string>
     <string name="entry_withdrawn">Question withdrawn</string>
@@ -69,4 +66,43 @@
     <string name="tool_input">input</string>
     <string name="tool_terminal">Terminal %1$s</string>
     <string name="tool_session">Session %1$s</string>
+    <string name="session_latest">Latest</string>
+    <string name="session_new_output">New output</string>
+    <string name="approval_heading">Approval required · %1$s</string>
+    <string name="approval_sending">Sending…</string>
+    <string name="approval_allowed">Allowed</string>
+    <string name="approval_denied">Denied</string>
+    <string name="composer_instead_hint">Steer or do it differently…</string>
+    <string name="composer_agent_hint">Message %1$s…</string>
+    <string name="run_read_one">Read %1$s</string>
+    <string name="run_edit_one">Edited %1$s</string>
+    <string name="run_execute_one">Ran %1$s</string>
+    <plurals name="run_read">
+        <item quantity="one">Read %d file</item>
+        <item quantity="other">Read %d files</item>
+    </plurals>
+    <plurals name="run_edit">
+        <item quantity="one">Edited %d file</item>
+        <item quantity="other">Edited %d files</item>
+    </plurals>
+    <plurals name="run_execute">
+        <item quantity="one">Ran %d command</item>
+        <item quantity="other">Ran %d commands</item>
+    </plurals>
+    <plurals name="run_search">
+        <item quantity="one">%d search</item>
+        <item quantity="other">%d searches</item>
+    </plurals>
+    <plurals name="run_fetch">
+        <item quantity="one">Fetched %d page</item>
+        <item quantity="other">Fetched %d pages</item>
+    </plurals>
+    <plurals name="run_other">
+        <item quantity="one">%d tool call</item>
+        <item quantity="other">%d tool calls</item>
+    </plurals>
+    <plurals name="run_failed">
+        <item quantity="one">%d failed</item>
+        <item quantity="other">%d failed</item>
+    </plurals>
 </resources>

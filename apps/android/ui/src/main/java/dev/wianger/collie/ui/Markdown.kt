@@ -1,6 +1,13 @@
 package dev.wianger.collie.ui
 
 import android.content.ClipData
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,8 +30,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +56,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
@@ -184,19 +196,58 @@ fun CodeBlock(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            // Android itself says it was copied.
-            IconButton(
-                onClick = {
-                    scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(language ?: "code", code))) }
+            // Android shows what was copied too, but the button answers where the thumb is.
+            var copied by remember { mutableStateOf(false) }
+            LaunchedEffect(copied) {
+                if (copied) {
+                    delay(CollieMotion.DWELL_COPIED_MS)
+                    copied = false
+                }
+            }
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    (fadeIn(tween(CollieMotion.FADE_FAST_MS)) + scaleIn(CollieMotion.SnappyFloat, 0.8f)) togetherWith
+                        fadeOut(tween(CollieMotion.FADE_FAST_MS)) using SizeTransform(clip = false)
                 },
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(
-                    painterResource(R.drawable.ic_copy),
-                    stringResource(R.string.copy),
-                    Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                label = "copy",
+            ) { done ->
+                if (done) {
+                    Row(
+                        Modifier.height(36.dp).padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_check),
+                            null,
+                            Modifier.size(14.dp),
+                            tint = Collie.colors.live,
+                        )
+                        Text(
+                            stringResource(R.string.copied),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(language ?: "code", code)))
+                                copied = true
+                            }
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_copy),
+                            stringResource(R.string.copy),
+                            Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
         Text(

@@ -2,6 +2,7 @@ package dev.wianger.collie.feature.session
 
 import android.graphics.BitmapFactory
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -36,11 +36,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -61,10 +63,13 @@ import dev.wianger.collie.core.Entry
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.ToolOutput
+import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeBlock
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.Markdown
+import dev.wianger.collie.ui.Shimmer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import dev.wianger.collie.ui.Collie as Tokens
@@ -72,6 +77,21 @@ import dev.wianger.collie.ui.R as Icons
 
 /** Lines of command output shown before the rest is asked for. */
 private const val TAIL_LINES = 12
+
+@Composable
+internal fun ShownEntry(
+    shown: Shown,
+    collie: Collie,
+    terminals: Map<String, Entry.Command>,
+    devices: Devices,
+    modifier: Modifier = Modifier,
+) {
+    when (shown) {
+        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier)
+        is Shown.Run -> Run(shown.calls, collie, terminals, modifier)
+        is Shown.Settled -> Decided(shown.asked, shown.decided, devices, modifier)
+    }
+}
 
 @Composable
 internal fun TimelineEntry(
@@ -97,7 +117,7 @@ internal fun TimelineEntry(
             }
         is Entry.Asked ->
             Quiet(stringResource(R.string.entry_asked, entry.title), Icons.drawable.ic_triangle_alert, modifier)
-        is Entry.Decided -> Decided(entry, devices, modifier)
+        is Entry.Decided -> Decided(null, entry, devices, modifier)
         is Entry.Subagent ->
             Foldable(entry.title ?: stringResource(R.string.entry_subagent), Icons.drawable.ic_bot, modifier) {
                 entry.description?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -273,10 +293,199 @@ private fun ToolCall(
     // The terminals it ran stay in sight under it; the rest folds away.
     val ran = call.output.mapNotNull { (it as? ToolOutput.Terminal)?.let { t -> terminals[t.id] } }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        ToolCard(call, collie, terminals)
+        if (call.finished) ToolCard(call, collie, terminals) else LiveTool(call, collie, terminals)
         for (command in ran) Command(command, Modifier, echo = command.command?.trim() != call.title.trim())
     }
 }
+
+/** A tool call still under way: one line, its dot breathing while it runs. */
+@Composable
+private fun LiveTool(
+    call: Entry.ToolCall,
+    collie: Collie,
+    terminals: Map<String, Entry.Command>,
+) {
+    val running = call.status == "in_progress"
+    val said = stringResource(if (running) R.string.tool_running else R.string.tool_pending)
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { open = !open }
+                .padding(vertical = 6.dp)
+                .semantics(mergeDescendants = true) { stateDescription = said },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                if (running) {
+                    BreathingDot(MaterialTheme.colorScheme.tertiary)
+                } else {
+                    Icon(
+                        painterResource(Icons.drawable.ic_circle),
+                        null,
+                        Modifier.size(12.dp),
+                        tint = Tokens.colors.idle,
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Shimmer(running, Modifier.weight(1f, fill = false)) {
+                Text(
+                    call.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = if (call.kind == "execute") JetBrainsMono else null,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (open) Int.MAX_VALUE else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Chevron(open)
+        }
+        if (open) {
+            Column(Modifier.padding(start = 24.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ToolBody(call, collie, terminals)
+            }
+        }
+    }
+}
+
+/** A chevron that turns down as what it heads opens. */
+@Composable
+private fun Chevron(open: Boolean) {
+    val turn by animateFloatAsState(if (open) 90f else 0f, CollieMotion.SnappyFloat, label = "chevron")
+    Icon(
+        painterResource(Icons.drawable.ic_chevron_right),
+        null,
+        Modifier.size(16.dp).graphicsLayer { rotationZ = turn },
+        tint = MaterialTheme.colorScheme.outline,
+    )
+}
+
+/** Finished tool calls as one line that says what they did; open, each call. */
+@Composable
+private fun Run(
+    calls: List<Entry.ToolCall>,
+    collie: Collie,
+    terminals: Map<String, Entry.Command>,
+    modifier: Modifier,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val failed = calls.count { it.status == "failed" }
+    val kinds = calls.map { it.kind }.distinct()
+    Column(modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { open = !open }
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(kinds.singleOrNull()?.let(::kindIcon) ?: Icons.drawable.ic_wrench),
+                null,
+                Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.outline,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                runSummary(calls),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Spacer(Modifier.width(6.dp))
+            if (failed == 0) {
+                Icon(
+                    painterResource(Icons.drawable.ic_check),
+                    stringResource(R.string.tool_done),
+                    Modifier.size(14.dp),
+                    tint = Tokens.colors.live,
+                )
+            } else {
+                Text(
+                    pluralStringResource(R.plurals.run_failed, failed, failed),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Chevron(open)
+        }
+        if (open) {
+            Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (call in calls) ToolCall(call, collie, terminals, Modifier)
+            }
+        }
+    }
+}
+
+/** The file a tool call worked on, by its name alone. */
+private fun Entry.ToolCall.file(): String? {
+    val path =
+        locations.firstOrNull()
+            ?: output.firstNotNullOfOrNull { (it as? ToolOutput.Diff)?.files?.firstOrNull() }
+            ?: return null
+    return path
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .substringBefore(':')
+        .ifEmpty { null }
+}
+
+/** "Read 2 files · edited link.rs +4 −2 · ran cargo test", kinds in the order they came. */
+@Composable
+private fun runSummary(calls: List<Entry.ToolCall>): AnnotatedString {
+    val colors = Tokens.colors
+    val groups = calls.groupBy { if (it.kind in SUMMED) it.kind else "other" }
+    val parts =
+        groups.map { (kind, group) ->
+            val one = group.singleOrNull()
+            val n = group.size
+            when (kind) {
+                "read" ->
+                    one?.file()?.let { stringResource(R.string.run_read_one, it) }
+                        ?: pluralStringResource(R.plurals.run_read, n, n)
+                "edit" ->
+                    one?.file()?.let { stringResource(R.string.run_edit_one, it) }
+                        ?: pluralStringResource(R.plurals.run_edit, n, n)
+                "execute" ->
+                    one?.let { stringResource(R.string.run_execute_one, it.title) }
+                        ?: pluralStringResource(R.plurals.run_execute, n, n)
+                "search" -> one?.title ?: pluralStringResource(R.plurals.run_search, n, n)
+                "fetch" -> one?.title ?: pluralStringResource(R.plurals.run_fetch, n, n)
+                else -> one?.title ?: pluralStringResource(R.plurals.run_other, n, n)
+            } to kind
+        }
+    val edits =
+        groups["edit"]
+            ?.flatMap { it.output }
+            ?.filterIsInstance<ToolOutput.Diff>()
+            ?.mapNotNull { it.patch }
+            ?.map(::patchSize)
+            ?.reduceOrNull { a, b -> (a.first + b.first) to (a.second + b.second) }
+    return buildAnnotatedString {
+        parts.forEachIndexed { index, (text, kind) ->
+            if (index > 0) append(" · ")
+            append(text)
+            if (kind == "edit" && edits != null) {
+                append(" ")
+                withStyle(SpanStyle(color = colors.added)) { append("+${edits.first}") }
+                append(" ")
+                withStyle(SpanStyle(color = colors.removed)) { append("−${edits.second}") }
+            }
+        }
+    }
+}
+
+/** Kinds a run names on their own; the rest are counted together. */
+private val SUMMED = setOf("read", "edit", "execute", "search", "fetch")
 
 /** The icon for what a tool call does (ACP's `kind`). */
 private fun kindIcon(kind: String) =
@@ -304,29 +513,6 @@ internal fun patchSize(patch: String): Pair<Int, Int> {
         }
     }
     return added to removed
-}
-
-/** Where a tool call stands, as an icon whose description says it. */
-@Composable
-private fun ToolState(status: String) {
-    val colors = Tokens.colors
-    val (icon, tint, said) =
-        when (status) {
-            "completed" -> Triple(Icons.drawable.ic_check, colors.live, stringResource(R.string.tool_done))
-            "failed" -> Triple(Icons.drawable.ic_x, colors.dead, stringResource(R.string.tool_failed))
-            "pending" -> Triple(Icons.drawable.ic_circle, colors.idle, stringResource(R.string.tool_pending))
-            "in_progress" -> Triple(null, MaterialTheme.colorScheme.primary, stringResource(R.string.tool_running))
-            else -> Triple(null, colors.idle, status)
-        }
-    when {
-        icon != null -> Icon(painterResource(icon), said, Modifier.size(16.dp), tint = tint)
-        status == "in_progress" ->
-            CircularProgressIndicator(
-                Modifier.size(14.dp).semantics { contentDescription = said },
-                strokeWidth = 1.5.dp,
-            )
-        else -> Text(said, style = MaterialTheme.typography.labelSmall, color = tint)
-    }
 }
 
 @Composable
@@ -360,37 +546,52 @@ private fun ToolCard(
                         fontFamily = JetBrainsMono,
                     )
                 }
-                ToolState(call.status)
+                if (call.status == "failed") {
+                    Icon(
+                        painterResource(Icons.drawable.ic_x),
+                        stringResource(R.string.tool_failed),
+                        Modifier.size(16.dp),
+                        tint = colors.dead,
+                    )
+                }
             }
         },
-    ) {
-        if (call.locations.isNotEmpty()) {
-            Text(
-                call.locations.joinToString("\n"),
-                style = CodeStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        call.input?.let { CodeBlock(it, stringResource(R.string.tool_input)) }
-        for (output in call.output) {
-            when (output) {
-                is ToolOutput.Content -> BlockView(output.block, collie)
-                is ToolOutput.Diff -> Diff(output.files, output.patch)
-                is ToolOutput.Terminal ->
-                    if (output.id !in terminals) {
-                        Quiet(
-                            stringResource(R.string.tool_terminal, output.id),
-                            Icons.drawable.ic_square_terminal,
-                            Modifier,
-                        )
-                    }
-                is ToolOutput.Session ->
+    ) { ToolBody(call, collie, terminals) }
+}
+
+/** What a tool call took and gave. */
+@Composable
+private fun ToolBody(
+    call: Entry.ToolCall,
+    collie: Collie,
+    terminals: Map<String, Entry.Command>,
+) {
+    if (call.locations.isNotEmpty()) {
+        Text(
+            call.locations.joinToString("\n"),
+            style = CodeStyle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    call.input?.let { CodeBlock(it, stringResource(R.string.tool_input)) }
+    for (output in call.output) {
+        when (output) {
+            is ToolOutput.Content -> BlockView(output.block, collie)
+            is ToolOutput.Diff -> Diff(output.files, output.patch)
+            is ToolOutput.Terminal ->
+                if (output.id !in terminals) {
                     Quiet(
-                        stringResource(R.string.tool_session, output.id),
-                        Icons.drawable.ic_bot,
+                        stringResource(R.string.tool_terminal, output.id),
+                        Icons.drawable.ic_square_terminal,
                         Modifier,
                     )
-            }
+                }
+            is ToolOutput.Session ->
+                Quiet(
+                    stringResource(R.string.tool_session, output.id),
+                    Icons.drawable.ic_bot,
+                    Modifier,
+                )
         }
     }
 }
@@ -554,7 +755,7 @@ private fun Foldable(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(10.dp),
-        modifier = modifier.fillMaxWidth().animateContentSize(),
+        modifier = modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize),
     ) {
         Column {
             Row(
@@ -583,12 +784,7 @@ private fun Foldable(
                     Spacer(Modifier.width(8.dp))
                     it()
                 }
-                Icon(
-                    painterResource(if (open) Icons.drawable.ic_chevron_down else Icons.drawable.ic_chevron_right),
-                    null,
-                    Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.outline,
-                )
+                Chevron(open)
             }
             if (open) {
                 Column(
@@ -610,6 +806,7 @@ internal data class Devices(
 
 @Composable
 private fun Decided(
+    asked: Entry.Asked?,
     decided: Entry.Decided,
     devices: Devices,
     modifier: Modifier,
@@ -637,7 +834,7 @@ private fun Decided(
             }
         }
     Quiet(
-        by?.let { stringResource(R.string.entry_decided_by, what, it) } ?: what,
+        listOfNotNull(asked?.title, what, by).joinToString(" · "),
         if (rejected) Icons.drawable.ic_x else Icons.drawable.ic_check,
         modifier,
     )

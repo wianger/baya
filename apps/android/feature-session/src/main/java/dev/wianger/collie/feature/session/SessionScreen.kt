@@ -1,12 +1,17 @@
 package dev.wianger.collie.feature.session
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -18,22 +23,20 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -41,18 +44,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,13 +64,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.Entry
 import dev.wianger.collie.core.Phase
+import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.SessionState
 import dev.wianger.collie.core.Stop
-import dev.wianger.collie.ui.ApprovalCard
-import dev.wianger.collie.ui.ChoiceButton
+import dev.wianger.collie.ui.CollieMotion
+import dev.wianger.collie.ui.WaitingDots
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
 
 /** One session: its timeline, what it asks, and the composer. */
@@ -82,6 +89,11 @@ fun SessionScreen(
     val state by model.state.collectAsStateWithLifecycle()
     val pending by model.pending.collectAsStateWithLifecycle()
     val busy by model.busy.collectAsStateWithLifecycle()
+    val answers by model.answers.collectAsStateWithLifecycle()
+    val hosts by collie.hosts.collectAsStateWithLifecycle()
+    val inbox by collie.inbox.collectAsStateWithLifecycle()
+    val hostLabel = hosts.hosts.firstOrNull { it.id == host }?.label
+    val agent = inbox.firstOrNull { it.host == host && it.id == session }?.agent
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -105,9 +117,11 @@ fun SessionScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            listOfNotNull(phase(state), modeName(state.config)).joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
+                            listOfNotNull(hostLabel, agent, phase(state)).joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
@@ -153,26 +167,46 @@ fun SessionScreen(
                         }
                     }
                 },
+                colors =
+                    TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        scrolledContainerColor = MaterialTheme.colorScheme.background,
+                    ),
             )
         },
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         // Index 0 is the newest entry (the list is reversed). The list keeps
         // whatever item is in view when entries arrive, so while the user is
         // at the newest one it is followed by hand; scrolling away stops that
         // until they come back or send.
-        val hosts by collie.hosts.collectAsStateWithLifecycle()
         val devices = remember(hosts) { Devices(hosts.me, hosts.hosts.associate { it.id to it.label }) }
         val list = rememberLazyListState()
         val scope = rememberCoroutineScope()
+        val nearNewest = with(LocalDensity.current) { 24.dp.roundToPx() }
+        val atNewest by remember {
+            derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < nearNewest }
+        }
         var follow by remember { mutableStateOf(true) }
         LaunchedEffect(list) {
-            snapshotFlow { list.isScrollInProgress }.filter { !it }.collect {
-                follow = list.firstVisibleItemIndex == 0
-            }
+            snapshotFlow { list.isScrollInProgress }.filter { !it }.collect { follow = atNewest }
         }
         val newest = state.queued.lastOrNull()?.id to state.timeline.lastOrNull()?.key
         LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
+        val shown =
+            remember(state.timeline, state.approvals.isEmpty()) {
+                fold(state.timeline, asking = state.approvals.isNotEmpty())
+            }
+        // Sent, and the agent has said nothing yet.
+        val waiting =
+            state.runningTurn != null &&
+                (state.timeline.lastOrNull()?.entry as? Entry.Message)?.role == Role.User
+
+        fun toNewest() {
+            follow = true
+            scope.launch { list.animateScrollToItem(0) }
+        }
         // Backgrounds reach both edges; content keeps clear of a side
         // cutout or navigation bar, as in landscape.
         Column(
@@ -187,52 +221,74 @@ fun SessionScreen(
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             Banner(state, onResume = model::resume)
-            LazyColumn(
-                Modifier.weight(1f).windowInsetsPadding(sides()),
-                state = list,
-                reverseLayout = true,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(state.queued.asReversed(), key = { "q:${it.id}" }) { queued ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = MaterialTheme.shapes.medium,
-                    ) {
-                        Column(Modifier.padding(10.dp)) {
-                            Text(
-                                stringResource(R.string.session_queued, queued.turn),
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                            Blocks(queued.blocks, collie)
+            Box(Modifier.weight(1f)) {
+                // Index 0 is the newest entry (the list is reversed). The list
+                // keeps whatever item is in view when entries arrive, so while
+                // the user is at the newest one it is followed by hand;
+                // scrolling away stops that until they come back or send.
+                LazyColumn(
+                    Modifier.fillMaxSize().windowInsetsPadding(sides()),
+                    state = list,
+                    reverseLayout = true,
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(state.queued.asReversed(), key = { "q:${it.id}" }) { queued ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null),
+                        ) {
+                            Column(Modifier.padding(10.dp)) {
+                                Text(
+                                    stringResource(R.string.session_queued, queued.turn),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Blocks(queued.blocks, collie)
+                            }
                         }
                     }
+                    if (waiting) {
+                        item(key = "waiting") {
+                            WaitingDots(
+                                Modifier
+                                    .padding(vertical = 6.dp)
+                                    .animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                            )
+                        }
+                    }
+                    items(shown.asReversed(), key = { it.key }) { row ->
+                        ShownEntry(
+                            row,
+                            collie,
+                            state.terminals,
+                            devices,
+                            Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                        )
+                    }
                 }
-                items(state.timeline.asReversed(), key = { it.key }) { row ->
-                    TimelineEntry(row.entry, collie, state.terminals, devices)
-                }
-            }
-            for (approval in state.approvals) {
-                ApprovalCard(
-                    title = approval.title,
-                    summary = approval.summary,
-                    command = approval.command,
-                    cwd = approval.cwd,
-                    origin = null,
-                    choices =
-                        approval.choices.map {
-                            ChoiceButton(it.id, it.label, rejects = it.rejects, lasting = it.lasting)
-                        },
-                    busy = approval.requestId in busy,
-                    onChoose = { model.resolve(approval, it) },
-                    modifier = Modifier.windowInsetsPadding(sides()).padding(horizontal = 12.dp, vertical = 4.dp),
+                Latest(
+                    visible = !atNewest,
+                    streaming = state.runningTurn != null,
+                    onClick = ::toNewest,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
                 )
             }
             if (state.phase == Phase.Live) {
-                Composer(model, state, pending, SessionViewModel.SEND in busy) {
-                    follow = true
-                    scope.launch { list.animateScrollToItem(0) }
-                }
+                Dock(
+                    model = model,
+                    state = state,
+                    pending = pending,
+                    answers = answers,
+                    sending = SessionViewModel.SEND in busy,
+                    agent = agent,
+                    onSettings = { settings = true }.takeIf { state.config.isNotEmpty() },
+                    onSent = ::toNewest,
+                    modifier =
+                        Modifier
+                            .windowInsetsPadding(sides())
+                            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
+                )
             }
         }
     }
@@ -265,6 +321,44 @@ fun SessionScreen(
     }
 }
 
+private val fadeIn = tween<Float>(CollieMotion.FADE_STANDARD_MS)
+private val fadeOut = tween<Float>(CollieMotion.FADE_FAST_MS)
+
+/** Back to the newest entry, offered once the user scrolls away from it. */
+@Composable
+private fun Latest(
+    visible: Boolean,
+    streaming: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(CollieMotion.snappy()) { it / 2 } + fadeIn(tween(140)),
+        exit = slideOutVertically(CollieMotion.snappy()) { it / 2 } + fadeOut(tween(CollieMotion.FADE_FAST_MS)),
+        modifier = modifier,
+    ) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = Tokens.colors.raised,
+            shadowElevation = 3.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(Icons.drawable.ic_arrow_down), null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    stringResource(if (streaming) R.string.session_new_output else R.string.session_latest),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun noticeTexts(): (Notice) -> String {
     val stale = stringResource(R.string.session_stale)
@@ -281,14 +375,13 @@ private fun noticeTexts(): (Notice) -> String {
 }
 
 @Composable
-private fun phase(state: SessionState): String =
+private fun phase(state: SessionState): String? =
     when (val phase = state.phase) {
         Phase.Loading -> stringResource(R.string.phase_loading)
         Phase.Syncing -> stringResource(R.string.phase_syncing)
         Phase.Live ->
             state.runningTurn?.let { stringResource(R.string.phase_running, it) }
-                ?: stop(state.lastStop)?.let { stringResource(R.string.phase_stopped, it) }
-                ?: stringResource(R.string.phase_idle)
+                ?: stop(state.lastStop)
         Phase.Settled -> stringResource(R.string.phase_settled)
         Phase.Offline -> stringResource(R.string.phase_offline)
         Phase.Gone -> stringResource(R.string.phase_gone)
@@ -315,120 +408,6 @@ private fun Banner(
         ) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
             action?.let { TextButton(onClick = onResume) { Text(it) } }
-        }
-    }
-}
-
-@Composable
-private fun Composer(
-    model: SessionViewModel,
-    state: SessionState,
-    pending: List<Pending>,
-    sending: Boolean,
-    onSent: () -> Unit,
-) {
-    val resolver = LocalContext.current.contentResolver
-    var text by rememberSaveable { mutableStateOf("") }
-    var attach by remember { mutableStateOf(false) }
-    val images =
-        rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
-            uris.forEach { model.attach(resolver, it) }
-        }
-    val files =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            uris.forEach { model.attach(resolver, it) }
-        }
-    val running = state.runningTurn != null
-    val ready = pending.all { it.uploaded != null } && (text.isNotBlank() || pending.isNotEmpty()) && !sending
-
-    fun send(steer: Boolean) {
-        if (model.send(text, steer)) {
-            text = ""
-            onSent()
-        }
-    }
-    Surface(tonalElevation = 2.dp) {
-        Column(Modifier.windowInsetsPadding(sides()).padding(horizontal = 8.dp, vertical = 6.dp)) {
-            if (pending.isNotEmpty()) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp),
-                ) {
-                    items(pending, key = { it.key }) { file ->
-                        InputChip(
-                            selected = false,
-                            onClick = { model.drop(file.key) },
-                            label = {
-                                Text(
-                                    when {
-                                        file.failed != null ->
-                                            stringResource(
-                                                R.string.composer_upload_failed,
-                                                file.name,
-                                            )
-                                        file.uploaded == null -> stringResource(R.string.composer_uploading, file.name)
-                                        else -> file.name
-                                    },
-                                    maxLines = 1,
-                                )
-                            },
-                            trailingIcon = {
-                                Icon(
-                                    painterResource(Icons.drawable.ic_x),
-                                    stringResource(R.string.composer_remove),
-                                    Modifier.size(16.dp),
-                                )
-                            },
-                        )
-                    }
-                }
-            }
-            Row(verticalAlignment = Alignment.Bottom) {
-                IconButton(onClick = { attach = true }) {
-                    Icon(painterResource(Icons.drawable.ic_paperclip), stringResource(R.string.composer_attach))
-                    DropdownMenu(expanded = attach, onDismissRequest = { attach = false }) {
-                        DropdownMenuItem(text = { Text(stringResource(R.string.composer_images)) }, onClick = {
-                            attach = false
-                            images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.composer_files)) }, onClick = {
-                            attach = false
-                            files.launch(arrayOf("*/*"))
-                        })
-                    }
-                }
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = {
-                        Text(
-                            if (running) {
-                                stringResource(R.string.composer_steer_hint, state.runningTurn ?: 0)
-                            } else {
-                                stringResource(R.string.composer_hint)
-                            },
-                        )
-                    },
-                    maxLines = 6,
-                    modifier = Modifier.weight(1f),
-                )
-                if (running) {
-                    IconButton(onClick = model::cancel) {
-                        Icon(painterResource(Icons.drawable.ic_square), stringResource(R.string.composer_stop))
-                    }
-                }
-                FilledIconButton(onClick = { send(steer = running) }, enabled = ready) {
-                    Icon(
-                        painterResource(Icons.drawable.ic_send),
-                        stringResource(if (running) R.string.composer_steer else R.string.composer_send),
-                    )
-                }
-            }
-            if (running && ready) {
-                TextButton(onClick = { send(steer = false) }, modifier = Modifier.align(Alignment.End)) {
-                    Text(stringResource(R.string.composer_queue))
-                }
-            }
         }
     }
 }

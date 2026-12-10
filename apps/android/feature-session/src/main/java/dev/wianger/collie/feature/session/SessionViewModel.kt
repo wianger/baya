@@ -45,6 +45,24 @@ sealed interface Notice {
     data object Deleted : Notice
 }
 
+/** Where the user's answer to an approval stands, until the approval goes. */
+sealed interface Answer {
+    val choice: String
+
+    data class Sending(
+        override val choice: String,
+    ) : Answer
+
+    /** The host took it; the approval leaves once the agent hears. */
+    data class Sent(
+        override val choice: String,
+    ) : Answer
+
+    data class Failed(
+        override val choice: String,
+    ) : Answer
+}
+
 /** Holds a session open while its screen exists. */
 class SessionViewModel(
     private val collie: Collie,
@@ -58,8 +76,13 @@ class SessionViewModel(
 
     private val busyState = MutableStateFlow(emptySet<String>())
 
-    /** Request IDs of approvals being decided, and `send` while a prompt goes out. */
+    /** What is in flight: `send` while a prompt goes out, and the like. */
     val busy: StateFlow<Set<String>> = busyState.asStateFlow()
+
+    private val answersState = MutableStateFlow(emptyMap<String, Answer>())
+
+    /** The user's answers, by approval request ID. */
+    val answers: StateFlow<Map<String, Answer>> = answersState.asStateFlow()
 
     private val notices = Channel<Notice>(Channel.BUFFERED)
     val notice = notices.receiveAsFlow()
@@ -155,7 +178,22 @@ class SessionViewModel(
     fun resolve(
         approval: Approval,
         choice: String,
-    ) = run(approval.requestId) { collie.resolve(approval, choice) }
+    ) {
+        val id = approval.requestId
+        answersState.update { it + (id to Answer.Sending(choice)) }
+        viewModelScope.launch {
+            val outcome = collie.resolve(approval, choice)
+            report(outcome)
+            answersState.update {
+                when (outcome) {
+                    // Settled elsewhere: the approval goes, with nothing of ours to show.
+                    Outcome.Stale -> it - id
+                    is Outcome.Refused -> it + (id to Answer.Failed(choice))
+                    else -> it + (id to Answer.Sent(choice))
+                }
+            }
+        }
+    }
 
     private fun run(
         what: String,
@@ -163,14 +201,17 @@ class SessionViewModel(
     ) {
         busyState.update { it + what }
         viewModelScope.launch {
-            when (val outcome = call()) {
-                Outcome.Stale -> notices.send(Notice.Stale)
-                is Outcome.Refused -> notices.send(Notice.Refused(outcome.reason))
-                else -> {}
-            }
+            report(call())
             busyState.update { it - what }
         }
     }
+
+    private suspend fun report(outcome: Outcome) =
+        when (outcome) {
+            Outcome.Stale -> notices.send(Notice.Stale)
+            is Outcome.Refused -> notices.send(Notice.Refused(outcome.reason))
+            else -> {}
+        }
 
     companion object {
         const val SEND = "send"
