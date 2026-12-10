@@ -25,7 +25,10 @@ use core_schema::worker::WorkerRecord;
 const LOCK: &str = "lock";
 const RECORD: &str = "worker";
 const ROOT_LOCK: &str = "cockpitd.lock";
-/// A claim waits this long for a scan to let go: 1 s in all.
+/// Who holds the root lock: `<pid> <program>`, written once it is taken.
+const ROOT_HOLDER: &str = "cockpitd.holder";
+/// A claim waits this long for a scan, or a question about the holder, to
+/// let go: 1 s in all.
 const CLAIM_TRIES: u32 = 50;
 const CLAIM_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -67,10 +70,19 @@ fn remove(path: &Path) -> PortResult<()> {
 
 /// Exclusive use of a host's data directory: cockpitd holds it for as long
 /// as it runs, `cockpit reset-store` while it deletes. The lock file is
-/// `<run dir>/cockpitd.lock`, released by the OS however the holder dies.
+/// `<run dir>/cockpitd.lock`, released by the OS however the holder dies;
+/// who holds it is in `<run dir>/cockpitd.holder`, for stopping it.
 #[derive(Debug)]
 pub struct RootLock {
     _lock: File,
+}
+
+/// The process holding a data directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    /// Its program's name: `cockpitd`, `cockpit`, a test's.
+    pub program: String,
 }
 
 impl RootLock {
@@ -82,14 +94,63 @@ impl RootLock {
         create_dir(run_dir)?;
         let path = run_dir.join(ROOT_LOCK);
         let lock = open_lock(&path, true).map_err(|e| io_error(&path, &e))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Self { _lock: lock }),
-            Err(TryLockError::WouldBlock) => Err(PortError::Refused(format!(
-                "{} is held: cockpitd runs, or a reset is under way",
-                path.display()
-            ))),
-            Err(TryLockError::Error(e)) => Err(io_error(&path, &e)),
+        // Asking who holds it takes the lock for a moment; a holder keeps it.
+        let mut tries = 0;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if tries < CLAIM_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(CLAIM_PAUSE);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(PortError::Refused(format!(
+                        "{} is held: cockpitd runs, or a reset is under way",
+                        path.display()
+                    )));
+                }
+                Err(TryLockError::Error(e)) => return Err(io_error(&path, &e)),
+            }
         }
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let holder = run_dir.join(ROOT_HOLDER);
+        fs::write(&holder, format!("{} {program}\n", std::process::id()))
+            .map_err(|e| io_error(&holder, &e))?;
+        Ok(Self { _lock: lock })
+    }
+
+    /// Who holds the data directory whose run directory is `run_dir`;
+    /// `None` when no one does.
+    ///
+    /// # Errors
+    /// The lock cannot be tried, or the holder did not say who it is.
+    pub fn holder(run_dir: &Path) -> PortResult<Option<Holder>> {
+        let path = run_dir.join(ROOT_LOCK);
+        let lock = match open_lock(&path, false) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&path, &e)),
+        };
+        match lock.try_lock() {
+            // Free: no one holds it (and dropping the file lets go again).
+            Ok(()) => return Ok(None),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(io_error(&path, &e)),
+        }
+        let holder = run_dir.join(ROOT_HOLDER);
+        let text = fs::read_to_string(&holder).map_err(|e| io_error(&holder, &e))?;
+        let parsed = text.trim_end().split_once(' ').and_then(|(pid, program)| {
+            Some(Holder {
+                pid: pid.parse().ok()?,
+                program: program.to_owned(),
+            })
+        });
+        parsed
+            .map(Some)
+            .ok_or_else(|| PortError::Corrupt(format!("{}: {text:?}", holder.display())))
     }
 }
 

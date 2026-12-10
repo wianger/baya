@@ -1025,3 +1025,18 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **界面**：Ctrl+F 在右侧打开搜索框与结果；每次改动查询即重搜（在阻塞线程上），旧查询的迟到结果丢弃；结果显示会话标题与片段并标出命中；Enter 打开所在会话并把时间线光标放在该消息上；Esc 关闭。查询只有一行，粘贴的换行折成空格。
 - **顺带修正**：终端窗格里 Ctrl+C 不再取消 Agent 会话的当前 turn（只在 Agent 窗格生效）。
 - **验收**：e2e 中 cockpitd 被杀、重启期间桌面持续刷新并审批（第一步起即通过）；重启后的 cockpitd 写入索引，桌面不经 cockpitd 即可搜到新回答。P9 全部条目完成。
+
+### 2026-12-10 · P10 第一步：`cockpit service`、`cockpit update`
+
+- **`cockpit service install --root <dir>` / `uninstall` / `status`**（移植 `host/src/service.ts`，只留 Linux 与 Windows，不要管理员权限）：
+  - Linux：systemd 用户单元 `cockpitd.service`，`Restart=on-failure`，`PATH` 取安装时的值（Agent 与 hc 要能找到）。**`KillMode=process`**：缺省的 `control-group` 停止或重启 cockpitd 时会连同 cgroup 里它拉起的 worker 与 Agent 一起杀掉（用临时单元对照验证：`process` 下子进程存活，`control-group` 下被杀），违背 §6“worker 独立于 cockpitd”。
+  - Windows：按当前用户的计划任务 `cockpitd`，登录时启动，在 `conhost --headless` 里运行（无窗口），`--log <root>/logs/cockpitd.log`。触发器与主体都写明用户：不写用户的登录触发器要管理员（旧实现因此其实一直落到 HKCU Run 键）。**实测**：结束计划任务只结束它自己的进程 `conhost`，cockpitd 照常运行；任务的作业对象不许脱离（`CREATE_BREAKAWAY_FROM_JOB` 被拒），但结束任务也不杀作业里的进程。所以停止 cockpitd 要结束 cockpitd 本身：根锁旁新增 `run/cockpitd.holder`（`<pid> <程序名>`，Windows 的锁是强制锁，不能写进锁文件），只在锁仍被持有、持有者名为 cockpitd、且该 pid 的映像确是 `cockpitd.exe` 时结束它，再等锁释放；数据目录从任务的工作目录读回。真机：无管理员建任务、无窗口、重装即替换唯一的 cockpitd、卸载后不留进程，旁边运行的另一个 cockpitd 不受影响。
+  - 根锁的取得改为与 worker 锁相同，最多等 1 s：询问持有者时会短暂持锁。
+- **worker 在 Windows 上真正脱离 cockpitd**：cockpitd 以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` 拉起 worker（acp-worker 的注释早已这样写，但 cockpitd 从未设置）；作业不许脱离时（计划任务下即如此）不带脱离标志再试。
+- **`cockpitd --log <file>`**：行写入文件（UTC 时间戳），停止原因也写进去；启动时超过 8 MiB 的日志移为 `.old`。四个程序都有 `--version`。
+- **`cockpit update [--check]`**（移植 `host/src/update.ts`，更严格）：
+  - 只认标签 `cockpit-v<x.y.z>` 的正式发布（草稿、预发布不算）；资产为 `cockpitd|acp-worker|cockpit|cockpit-desktop-{linux,windows}-x86_64[.exe]`、`SHA256SUMS`、`SHA256SUMS.sig`。
+  - 信任只来自编进程序的 Ed25519 公钥（沿用 `HOST_SIGNING_PRIVATE_KEY` 对应的那把）：没有签名即拒绝，**不做首次信任、不读环境变量里的钥匙**（旧实现两者都有）。`SHA256SUMS` 严格解析。下载地址必须在本仓库的 release 下。
+  - 四个程序全部下载、核对摘要、写成 `<名>.new` 并以 `--version` 确认就是该版本之后，才逐个换上（运行中的程序可改名，换上不必先停）；旧程序留作 `<名>.<旧版本>.old`，下次更新时删掉不再运行的。任何一步失败都还原；换上后重启服务失败也还原并再次重启。
+  - HTTPS 用 ureq + rustls（aws-lc-rs）+ 系统根证书（`rustls-native-certs`）；`webpki-roots` 的许可证不在允许表里，`rustls-platform-verifier` 会为 Android 带入第二个 `jni-sys`。遵循系统代理环境变量。
+  - **偏离：自更新由命令触发**。§7 把自更新列为 cockpitd 的职责；守护进程自己定时联网换掉自己更难预料，改为用户运行 `cockpit update`（它替 cockpitd 完成全部步骤并重启服务）。正在运行的会话继续用启动时的 worker，直到结束。

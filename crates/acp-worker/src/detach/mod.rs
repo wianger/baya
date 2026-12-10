@@ -7,7 +7,8 @@
 //!   pipe closes, which the kernel does when the worker dies.
 //! - Windows: a Job Object that kills every process in it when its last
 //!   handle closes, which the worker holds until it exits. The launcher
-//!   starts the worker with `DETACHED_PROCESS`.
+//!   starts the worker with `DETACHED_PROCESS`, out of its own job when the
+//!   job allows it.
 
 #[cfg(windows)]
 mod windows;

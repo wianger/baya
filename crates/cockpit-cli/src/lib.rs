@@ -1,9 +1,13 @@
 //! cockpit command-line tool:
+//! - `service` installs cockpitd to start at login and after a crash;
+//! - `update` replaces the host's programs with the newest signed release;
 //! - `reset-store` deletes the session logs another build wrote, so that
 //!   cockpitd starts again (design: P1 fail-fast, zero compatibility);
 //! - `screen setup` readies Sunshine for the remote desktop (§8).
 
 pub mod screen;
+pub mod service;
+pub mod update;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

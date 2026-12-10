@@ -38,6 +38,11 @@ fn fail(message: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "cockpit-desktop {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let [flag, root] = args.as_slice() else {
         return fail(USAGE);
     };

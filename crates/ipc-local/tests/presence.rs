@@ -171,3 +171,18 @@ fn a_data_directory_has_one_holder_at_a_time() {
         }
     }
 }
+
+#[test]
+fn the_data_directorys_holder_is_known_while_it_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    assert_eq!(RootLock::holder(&run).unwrap(), None);
+    let held = RootLock::claim(&run).unwrap();
+    let holder = RootLock::holder(&run).unwrap().expect("held");
+    assert_eq!(holder.pid, std::process::id());
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(holder.program, exe.file_stem().unwrap().to_string_lossy());
+    drop(held);
+    // Released: the record left behind names no one.
+    assert_eq!(RootLock::holder(&run).unwrap(), None);
+}

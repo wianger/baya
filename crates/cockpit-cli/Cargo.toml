@@ -1,6 +1,6 @@
 [package]
 name = "cockpit-cli"
-description = "cockpit command-line tool: reset-store, screen setup."
+description = "cockpit command-line tool: service, update, reset-store, screen setup."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,15 @@ name = "cockpit"
 path = "src/main.rs"
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = { workspace = true }
 core-schema = { path = "../core-schema" }
 ipc-local = { path = "../ipc-local" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
+rustls-native-certs = "0.8"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 
 [target.'cfg(windows)'.dependencies]
 core-ports = { path = "../core-ports" }
@@ -23,6 +29,7 @@ screen-vdd = { path = "../screen-vdd" }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 testkit = { path = "../testkit" }

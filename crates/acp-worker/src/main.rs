@@ -15,6 +15,7 @@
 //! Coordination MCP server `run` gives the agent.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -98,6 +99,11 @@ fn main() -> ExitCode {
         return fail(USAGE);
     };
     let outcome = match command.as_str() {
+        "--version" if args.is_empty() => {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "acp-worker {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         "run" => run(args),
         "mcp" => mcp(args),
         _ => Err(USAGE.to_owned()),

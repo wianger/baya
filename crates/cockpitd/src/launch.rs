@@ -130,7 +130,33 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
         .stdout(Stdio::null())
         .stderr(log)
         .kill_on_drop(false);
-    command
-        .spawn()
-        .map_err(|e| format!("cannot start the worker: {e}"))
+    spawn(&mut command).map_err(|e| format!("cannot start the worker: {e}"))
+}
+
+#[cfg(unix)]
+fn spawn(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    // The worker starts its own session (acp-worker's `detach`).
+    command.spawn()
+}
+
+/// Starts the worker on its own (design §6): no console shared with
+/// cockpitd, no Ctrl+C from its group, and out of any job cockpitd runs in,
+/// so ending cockpitd's scheduled task leaves the worker running. A job that
+/// forbids leaving it refuses with "access denied"; the worker then starts
+/// inside it.
+#[cfg(windows)]
+fn spawn(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    let alone = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    command.creation_flags(alone | CREATE_BREAKAWAY_FROM_JOB);
+    match command.spawn() {
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            command.creation_flags(alone);
+            command.spawn()
+        }
+        spawned => spawned,
+    }
 }
