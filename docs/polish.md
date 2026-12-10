@@ -63,6 +63,32 @@ Claude #2 and #3 and round-0 §6.2, §6.3 and §7:
 - scrolling inside tall items in `collie-desktop`;
 - a licences screen.
 
+### First UI pass (done while Gemini's quota was out; to review with it)
+
+- ◐ The theme in Collie's own colours, from the mark: charcoal ink on warm
+  cream, and the same pair reversed in the dark. One accent, an amber taken
+  from herdr's orange, for what waits on the user. Every Material token is
+  set, so none falls back to Material's purple. Typography is built once.
+- ◐ The window and the Android 12+ launch screen use the app's surface (a
+  day/night pair), so the old dark flash before a light UI is gone.
+- ◐ Hosts:
+  - each host is a card with a status dot and a one-line summary of how it
+    is reached ("直连 · 30 ms");
+  - its agents and repositories show as chips;
+  - a connected host without agents says so, and names the `collie.toml`
+    table to add;
+  - the desktop button is a tonal button;
+  - "Remove" moved into an overflow menu (what it means for learned hosts is
+    still on Gemini's list);
+  - adding a host is behind "+", in a sheet that explains that any one host
+    is enough; with no hosts at all, the screen explains and offers the
+    same field;
+  - the stray `core 0.1.0` became a quiet "Collie 0.1.0".
+- ◐ Inbox: when no connected host has agents, an empty state says so and
+  what to add. The plain empty state points at "New session".
+- ◐ Terminals: a title that is only a program's path shows the program's
+  name (`pwsh`, not `C:\Program Files\…\pwsh.exe`); tested.
+
 ## Phase E — architecture (research, then the user decides)
 
 These would reverse decisions the user confirmed in `design.md`; each gets a

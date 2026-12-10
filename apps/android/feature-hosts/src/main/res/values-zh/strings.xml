@@ -1,18 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="hosts_address">主机地址（Tailscale IP 或 MagicDNS 名）</string>
-    <string name="hosts_add">添加</string>
-    <string name="hosts_remove">移除</string>
-    <string name="hosts_linked">%1$s · 已连接</string>
-    <string name="hosts_offline">%1$s · 离线</string>
-    <string name="hosts_connecting">%1$s · 连接中</string>
-    <string name="hosts_path_direct">路径：直连</string>
-    <string name="hosts_path_relay">路径：DERP 中继 %1$s</string>
-    <string name="hosts_rtt">往返：%1$d ms</string>
-    <string name="hosts_agents">Agent：%1$s</string>
-    <string name="hosts_upgrade">主机的协议版本不同，请同步升级两端。</string>
     <string name="hosts_title">主机</string>
-    <string name="hosts_repos">仓库：%1$s</string>
+    <string name="hosts_address">Tailscale IP 或 MagicDNS 名</string>
+    <string name="hosts_add">添加</string>
+    <string name="hosts_add_title">添加主机</string>
+    <string name="hosts_add_hint">Tailnet 中任意一台主机的地址即可，其余主机会经它自动找到。</string>
+    <string name="hosts_empty">还没有主机</string>
+    <string name="hosts_remove">移除</string>
+    <string name="hosts_more">更多</string>
+    <string name="hosts_linked">已连接</string>
+    <string name="hosts_offline">离线</string>
+    <string name="hosts_connecting">连接中</string>
+    <string name="hosts_path_direct">直连</string>
+    <string name="hosts_path_relay">经 DERP 中继 %1$s</string>
+    <string name="hosts_reach_rtt">%1$s · %2$d ms</string>
+    <string name="hosts_no_agents">没有配置 Agent：在这台主机的 collie.toml 中加入 [agents.&lt;名字&gt;]。</string>
+    <string name="hosts_upgrade">主机运行的协议版本不同，请两端安装同一个版本。</string>
     <string name="hosts_desktop">桌面</string>
-    <string name="hosts_desktop_direct_only">桌面只在直连时可用</string>
+    <string name="hosts_desktop_direct_only">桌面需要直连路径。</string>
+    <string name="hosts_version">Collie %1$s</string>
 </resources>

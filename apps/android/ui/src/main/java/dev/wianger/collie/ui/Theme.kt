@@ -46,92 +46,134 @@ data class CollieColors(
     val codeBackground: Color,
 )
 
+// Collie's palette comes from its mark: charcoal ink on warm cream, and in
+// the dark the same two the other way round. One accent, an amber from
+// herdr's orange, for what waits on the user; everything else is ink.
+
 private val LightCollie =
     CollieColors(
-        live = Color(0xFF1E8E3E),
-        idle = Color(0xFF5F6368),
+        live = Color(0xFF2E7D4F),
+        idle = Color(0xFF7A766C),
         dead = Color(0xFFB3261E),
-        warning = Color(0xFFB06000),
-        added = Color(0xFF1E6B34),
-        removed = Color(0xFFA0262A),
-        codeBackground = Color(0xFFF1F3F4),
+        warning = Color(0xFF9A5812),
+        added = Color(0xFF2E6B3F),
+        removed = Color(0xFFA33A2E),
+        codeBackground = Color(0xFFEFEBE3),
     )
 
 private val DarkCollie =
     CollieColors(
-        live = Color(0xFF81C995),
-        idle = Color(0xFF9AA0A6),
+        live = Color(0xFF8FCB9F),
+        idle = Color(0xFF9C978C),
         dead = Color(0xFFF2B8B5),
-        warning = Color(0xFFFDD663),
-        added = Color(0xFF81C995),
-        removed = Color(0xFFF28B82),
-        codeBackground = Color(0xFF1E2124),
+        warning = Color(0xFFF0B067),
+        added = Color(0xFF8FCB9F),
+        removed = Color(0xFFF0A196),
+        codeBackground = Color(0xFF1F2125),
     )
 
 private val Light: ColorScheme =
     lightColorScheme(
-        primary = Color(0xFF2B5BB5),
-        onPrimary = Color.White,
-        primaryContainer = Color(0xFFD9E2FF),
-        onPrimaryContainer = Color(0xFF001A43),
-        secondary = Color(0xFF575E71),
-        secondaryContainer = Color(0xFFDBE2F9),
-        onSecondaryContainer = Color(0xFF141B2C),
-        tertiary = Color(0xFF715573),
-        tertiaryContainer = Color(0xFFFBD7FC),
-        background = Color(0xFFFAF9FD),
-        surface = Color(0xFFFAF9FD),
-        surfaceContainerLowest = Color.White,
-        surfaceContainerLow = Color(0xFFF4F3F8),
-        surfaceContainer = Color(0xFFEEEDF2),
-        surfaceContainerHigh = Color(0xFFE8E7EC),
-        surfaceContainerHighest = Color(0xFFE3E2E6),
+        primary = Color(0xFF303438),
+        onPrimary = Color(0xFFF4F1E9),
+        primaryContainer = Color(0xFFE4DFD3),
+        onPrimaryContainer = Color(0xFF1F2124),
+        inversePrimary = Color(0xFFF4F1E9),
+        secondary = Color(0xFF5D5F63),
+        onSecondary = Color(0xFFF8F6F0),
+        secondaryContainer = Color(0xFFE8E4DA),
+        onSecondaryContainer = Color(0xFF2A2C30),
+        tertiary = Color(0xFF9A5812),
+        onTertiary = Color(0xFFFFFFFF),
+        tertiaryContainer = Color(0xFFF6DFC4),
+        onTertiaryContainer = Color(0xFF3B2100),
+        background = Color(0xFFF8F6F0),
+        onBackground = Color(0xFF1F2124),
+        surface = Color(0xFFF8F6F0),
+        onSurface = Color(0xFF1F2124),
+        surfaceVariant = Color(0xFFE8E4DA),
+        onSurfaceVariant = Color(0xFF4A4C50),
+        surfaceTint = Color(0xFF303438),
+        inverseSurface = Color(0xFF303438),
+        inverseOnSurface = Color(0xFFF4F1E9),
         error = Color(0xFFB3261E),
+        onError = Color(0xFFFFFFFF),
+        errorContainer = Color(0xFFF9DEDC),
+        onErrorContainer = Color(0xFF410E0B),
+        outline = Color(0xFF8A867C),
+        outlineVariant = Color(0xFFD7D2C6),
+        scrim = Color(0xFF000000),
+        surfaceBright = Color(0xFFFFFDF8),
+        surfaceDim = Color(0xFFE2DDD2),
+        surfaceContainerLowest = Color(0xFFFFFFFF),
+        surfaceContainerLow = Color(0xFFF3F0E8),
+        surfaceContainer = Color(0xFFEEEAE1),
+        surfaceContainerHigh = Color(0xFFE8E4DA),
+        surfaceContainerHighest = Color(0xFFE2DDD2),
     )
 
 private val Dark: ColorScheme =
     darkColorScheme(
-        primary = Color(0xFFB0C6FF),
-        onPrimary = Color(0xFF002D6D),
-        primaryContainer = Color(0xFF0F4399),
-        onPrimaryContainer = Color(0xFFD9E2FF),
-        secondary = Color(0xFFBFC6DC),
-        secondaryContainer = Color(0xFF3F4759),
-        onSecondaryContainer = Color(0xFFDBE2F9),
-        tertiary = Color(0xFFDEBCDF),
-        tertiaryContainer = Color(0xFF583E5B),
-        background = Color(0xFF121316),
-        surface = Color(0xFF121316),
-        surfaceContainerLowest = Color(0xFF0D0E11),
-        surfaceContainerLow = Color(0xFF1A1B1F),
-        surfaceContainer = Color(0xFF1E1F23),
-        surfaceContainerHigh = Color(0xFF292A2D),
-        surfaceContainerHighest = Color(0xFF343538),
+        primary = Color(0xFFF4F1E9),
+        onPrimary = Color(0xFF303438),
+        primaryContainer = Color(0xFF3B3F44),
+        onPrimaryContainer = Color(0xFFF4F1E9),
+        inversePrimary = Color(0xFF303438),
+        secondary = Color(0xFFC9C5BB),
+        onSecondary = Color(0xFF2A2C30),
+        secondaryContainer = Color(0xFF34373B),
+        onSecondaryContainer = Color(0xFFE6E2D8),
+        tertiary = Color(0xFFF0B067),
+        onTertiary = Color(0xFF3B2100),
+        tertiaryContainer = Color(0xFF5A3A10),
+        onTertiaryContainer = Color(0xFFFFDDB5),
+        background = Color(0xFF17191C),
+        onBackground = Color(0xFFECE8DF),
+        surface = Color(0xFF17191C),
+        onSurface = Color(0xFFECE8DF),
+        surfaceVariant = Color(0xFF2B2E32),
+        onSurfaceVariant = Color(0xFFBDB8AD),
+        surfaceTint = Color(0xFFF4F1E9),
+        inverseSurface = Color(0xFFECE8DF),
+        inverseOnSurface = Color(0xFF303438),
         error = Color(0xFFF2B8B5),
+        onError = Color(0xFF601410),
+        errorContainer = Color(0xFF8C1D18),
+        onErrorContainer = Color(0xFFF9DEDC),
+        outline = Color(0xFF8D8A82),
+        outlineVariant = Color(0xFF3F4247),
+        scrim = Color(0xFF000000),
+        surfaceBright = Color(0xFF3A3D41),
+        surfaceDim = Color(0xFF17191C),
+        surfaceContainerLowest = Color(0xFF111315),
+        surfaceContainerLow = Color(0xFF1C1E22),
+        surfaceContainer = Color(0xFF212327),
+        surfaceContainerHigh = Color(0xFF2B2E32),
+        surfaceContainerHighest = Color(0xFF36393D),
     )
 
-private fun typography(): Typography {
-    val base = Typography()
-
-    fun TextStyle.inter() = copy(fontFamily = Inter)
-    return Typography(
-        displayLarge = base.displayLarge.inter(),
-        displayMedium = base.displayMedium.inter(),
-        displaySmall = base.displaySmall.inter(),
-        headlineLarge = base.headlineLarge.inter(),
-        headlineMedium = base.headlineMedium.inter(),
-        headlineSmall = base.headlineSmall.inter(),
-        titleLarge = base.titleLarge.inter().copy(fontWeight = FontWeight.SemiBold),
-        titleMedium = base.titleMedium.inter().copy(fontWeight = FontWeight.SemiBold),
-        titleSmall = base.titleSmall.inter(),
-        bodyLarge = base.bodyLarge.inter(),
-        bodyMedium = base.bodyMedium.inter(),
-        bodySmall = base.bodySmall.inter(),
-        labelLarge = base.labelLarge.inter(),
-        labelMedium = base.labelMedium.inter(),
-        labelSmall = base.labelSmall.inter(),
-    )
-}
+/** Inter throughout, titles a step bolder; built once. */
+private val CollieTypography: Typography =
+    Typography().let { base ->
+        fun TextStyle.inter() = copy(fontFamily = Inter)
+        Typography(
+            displayLarge = base.displayLarge.inter(),
+            displayMedium = base.displayMedium.inter(),
+            displaySmall = base.displaySmall.inter(),
+            headlineLarge = base.headlineLarge.inter(),
+            headlineMedium = base.headlineMedium.inter(),
+            headlineSmall = base.headlineSmall.inter(),
+            titleLarge = base.titleLarge.inter().copy(fontWeight = FontWeight.SemiBold),
+            titleMedium = base.titleMedium.inter().copy(fontWeight = FontWeight.SemiBold),
+            titleSmall = base.titleSmall.inter().copy(fontWeight = FontWeight.Medium),
+            bodyLarge = base.bodyLarge.inter(),
+            bodyMedium = base.bodyMedium.inter(),
+            bodySmall = base.bodySmall.inter(),
+            labelLarge = base.labelLarge.inter(),
+            labelMedium = base.labelMedium.inter(),
+            labelSmall = base.labelSmall.inter(),
+        )
+    }
 
 /** Monospaced text for code and terminals. */
 val CodeStyle = TextStyle(fontFamily = JetBrainsMono, fontSize = 13.sp, lineHeight = 18.sp)
@@ -163,7 +205,7 @@ fun CollieTheme(
     CompositionLocalProvider(LocalCollieColors provides if (dark) DarkCollie else LightCollie) {
         MaterialTheme(
             colorScheme = if (dark) Dark else Light,
-            typography = typography(),
+            typography = CollieTypography,
             content = content,
         )
     }

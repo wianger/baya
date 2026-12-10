@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CollieTheme's surface (ui/Theme.kt), for the window and launch screen. -->
+    <color name="collie_surface">#FFF8F6F0</color>
+</resources>

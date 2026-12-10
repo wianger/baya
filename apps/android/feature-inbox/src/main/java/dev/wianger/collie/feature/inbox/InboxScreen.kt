@@ -136,6 +136,12 @@ fun InboxScreen(
             when {
                 hosts.hosts.isEmpty() && hosts.unreached.isEmpty() ->
                     EmptyState(Icons.drawable.ic_server, stringResource(R.string.inbox_no_hosts))
+                sessions.isEmpty() &&
+                    approvals.isEmpty() &&
+                    hosts.hosts.any { it.linked } &&
+                    hosts.hosts.none { it.linked && it.agents.isNotEmpty() } ->
+                    // Nothing can start here until a host has an agent.
+                    EmptyState(Icons.drawable.ic_bot, stringResource(R.string.inbox_no_agents))
                 sessions.isEmpty() && approvals.isEmpty() ->
                     EmptyState(Icons.drawable.ic_inbox, stringResource(R.string.inbox_empty))
                 else ->

@@ -1,18 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="hosts_address">Host address (Tailscale IP or MagicDNS name)</string>
-    <string name="hosts_add">Add</string>
-    <string name="hosts_remove">Remove</string>
-    <string name="hosts_linked">%1$s · linked</string>
-    <string name="hosts_offline">%1$s · offline</string>
-    <string name="hosts_connecting">%1$s · connecting</string>
-    <string name="hosts_path_direct">Path: direct</string>
-    <string name="hosts_path_relay">Path: DERP relay %1$s</string>
-    <string name="hosts_rtt">Round trip: %1$d ms</string>
-    <string name="hosts_agents">Agents: %1$s</string>
-    <string name="hosts_upgrade">The host speaks another protocol version. Upgrade both sides to the same build.</string>
     <string name="hosts_title">Hosts</string>
-    <string name="hosts_repos">Repositories: %1$s</string>
+    <string name="hosts_address">Tailscale IP or MagicDNS name</string>
+    <string name="hosts_add">Add</string>
+    <string name="hosts_add_title">Add a host</string>
+    <string name="hosts_add_hint">The address of any one host on your Tailnet. The others are found through it.</string>
+    <string name="hosts_empty">No hosts yet</string>
+    <string name="hosts_remove">Remove</string>
+    <string name="hosts_more">More</string>
+    <string name="hosts_linked">Connected</string>
+    <string name="hosts_offline">Offline</string>
+    <string name="hosts_connecting">Connecting</string>
+    <string name="hosts_path_direct">Direct</string>
+    <string name="hosts_path_relay">Relayed via DERP %1$s</string>
+    <string name="hosts_reach_rtt">%1$s · %2$d ms</string>
+    <string name="hosts_no_agents">No agents configured. Add an [agents.&lt;name&gt;] table to this host\'s collie.toml.</string>
+    <string name="hosts_upgrade">The host runs another protocol version. Install the same release on both.</string>
     <string name="hosts_desktop">Desktop</string>
-    <string name="hosts_desktop_direct_only">The desktop opens over a direct path only</string>
+    <string name="hosts_desktop_direct_only">The desktop needs a direct path.</string>
+    <string name="hosts_version">Collie %1$s</string>
 </resources>

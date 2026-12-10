@@ -149,7 +149,7 @@ private fun TerminalRow(
         StatusDot(if (ended) Tokens.colors.idle else Tokens.colors.live)
         Column(Modifier.weight(1f).padding(start = 12.dp)) {
             Text(
-                terminal.name ?: terminal.title.ifEmpty { terminal.argv.joinToString(" ") },
+                terminal.name ?: shortTitle(terminal.title).ifEmpty { terminal.argv.joinToString(" ") },
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -231,4 +231,16 @@ private fun RunDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminals_cancel)) } },
     )
+}
+
+/**
+ * A title that is only a program's path (as a shell sets it before it
+ * prints a prompt) says the program's name: `pwsh`, not
+ * `C:\Program Files\PowerShell\7\pwsh.exe`.
+ */
+internal fun shortTitle(title: String): String {
+    val path = title.trim()
+    val name = path.substringAfterLast('\\').substringAfterLast('/')
+    val isPath = name.isNotEmpty() && ' ' !in name && ('\\' in path || path.startsWith('/'))
+    return if (isPath) name.removeSuffix(".exe").removeSuffix(".EXE") else title
 }
