@@ -8,7 +8,7 @@ mod isolated;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use core_ports::{RunSpec, VtEngine as _};
+use core_ports::{RunSpec, TerminalRuntime as _, VtEngine as _};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::shells::{News, Shells};
 use isolated::Isolated;
@@ -31,6 +31,8 @@ struct Loop {
     news: mpsc::UnboundedReceiver<News>,
     engine: Option<GhosttyEngine>,
     cwd: String,
+    /// hc itself, to read the screen when the desktop's differs.
+    hc: HerdrRuntime,
 }
 
 impl Loop {
@@ -67,15 +69,27 @@ impl Loop {
         self.key(key(KeyCode::Enter));
     }
 
-    /// The watched screen's rows as text.
+    /// The watched screen's lines as text, a line the terminal wrapped
+    /// joined up again as hc reads it.
     fn lines(&self) -> Vec<String> {
-        self.desk
-            .shell
-            .as_ref()
-            .and_then(|s| s.screen.as_ref())
-            .map_or_else(Vec::new, |screen| {
-                screen.lines.iter().map(row_text).collect()
-            })
+        let Some(screen) = self.desk.shell.as_ref().and_then(|s| s.screen.as_ref()) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for row in &screen.lines {
+            let text = row_text(row);
+            if row.wrapped {
+                line.push_str(&text);
+            } else {
+                line.push_str(text.trim_end());
+                lines.push(std::mem::take(&mut line));
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
     }
 
     /// Takes news in until the screen's rows pass `done`.
@@ -83,9 +97,18 @@ impl Loop {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while !done(&self.lines()) {
             let Ok(news) = tokio::time::timeout_at(deadline, self.news.recv()).await else {
+                let read = match self.desk.shell.as_ref() {
+                    Some(shell) => self
+                        .hc
+                        .read(shell.term, 0)
+                        .await
+                        .unwrap_or_else(|e| e.to_string()),
+                    None => String::new(),
+                };
                 panic!(
-                    "never {what}; the screen shows\n{}",
-                    self.lines().join("\n").trim_end()
+                    "never {what}; the screen shows\n{}\nwhile hc reads\n{}",
+                    self.lines().join("\n").trim_end(),
+                    read.trim_end()
                 );
             };
             match news.expect("the shells run") {
@@ -127,6 +150,7 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
         news,
         engine: None,
         cwd: core.root().to_string_lossy().into_owned(),
+        hc: HerdrRuntime::new(core.command.clone()),
     };
     run.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
     // "New shell" is the last entry, and the only one.
