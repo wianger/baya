@@ -67,32 +67,28 @@ impl Loop {
         self.key(key(KeyCode::Enter));
     }
 
-    /// Takes news in until `wanted` is on `rows` rows of the watched
-    /// screen.
-    async fn until_shown(&mut self, wanted: &str, rows: usize) {
+    /// The watched screen's rows as text.
+    fn lines(&self) -> Vec<String> {
+        self.desk
+            .shell
+            .as_ref()
+            .and_then(|s| s.screen.as_ref())
+            .map_or_else(Vec::new, |screen| {
+                screen.lines.iter().map(row_text).collect()
+            })
+    }
+
+    /// Takes news in until the screen's rows pass `done`.
+    async fn until(&mut self, what: &str, done: impl Fn(&[String]) -> bool) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
-        loop {
-            let shown = self
-                .desk
-                .shell
-                .as_ref()
-                .and_then(|s| s.screen.as_ref())
-                .is_some_and(|screen| {
-                    screen
-                        .lines
-                        .iter()
-                        .filter(|row| row_text(row).contains(wanted))
-                        .count()
-                        >= rows
-                });
-            if shown {
-                return;
-            }
-            let news = tokio::time::timeout_at(deadline, self.news.recv())
-                .await
-                .unwrap_or_else(|_| panic!("the screen never showed {wanted:?}"))
-                .expect("the shells run");
-            match news {
+        while !done(&self.lines()) {
+            let Ok(news) = tokio::time::timeout_at(deadline, self.news.recv()).await else {
+                panic!(
+                    "never {what}; the screen shows\n{}",
+                    self.lines().join("\n").trim_end()
+                );
+            };
+            match news.expect("the shells run") {
                 News::Output(term, bytes) => {
                     if let Some(engine) = self.engine.as_mut() {
                         engine.feed(&bytes);
@@ -111,6 +107,14 @@ impl Loop {
             }
         }
     }
+
+    /// Until `wanted` is on `rows` rows.
+    async fn until_shown(&mut self, wanted: &str, rows: usize) {
+        self.until(&format!("{wanted:?} on {rows} rows"), |lines| {
+            lines.iter().filter(|l| l.contains(wanted)).count() >= rows
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,7 +132,11 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     // "New shell" is the last entry, and the only one.
     run.key(key(KeyCode::End));
     run.key(key(KeyCode::Enter));
-    run.until_shown("", 1).await;
+    // Typed once the shell shows something: its prompt.
+    run.until("a prompt", |lines| {
+        lines.iter().any(|l| !l.trim().is_empty())
+    })
+    .await;
     assert_eq!(run.desk.focus, Focus::Shell);
     // Every shell has it: the command line, then what it printed.
     run.typed("echo desk-42");
