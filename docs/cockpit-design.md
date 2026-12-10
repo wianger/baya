@@ -1040,3 +1040,12 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - 四个程序全部下载、核对摘要、写成 `<名>.new` 并以 `--version` 确认就是该版本之后，才逐个换上（运行中的程序可改名，换上不必先停）；旧程序留作 `<名>.<旧版本>.old`，下次更新时删掉不再运行的。任何一步失败都还原；换上后重启服务失败也还原并再次重启。
   - HTTPS 用 ureq + rustls（aws-lc-rs）+ 系统根证书（`rustls-native-certs`）；`webpki-roots` 的许可证不在允许表里，`rustls-platform-verifier` 会为 Android 带入第二个 `jni-sys`。遵循系统代理环境变量。
   - **偏离：自更新由命令触发**。§7 把自更新列为 cockpitd 的职责；守护进程自己定时联网换掉自己更难预料，改为用户运行 `cockpit update`（它替 cockpitd 完成全部步骤并重启服务）。正在运行的会话继续用启动时的 worker，直到结束。
+
+### 2026-12-10 · P10 第二步：release workflow
+
+- **`.github/workflows/release.yml`**：推送标签 `cockpit-v<x.y.z>` 即发布。先查：标签等于 `Cargo.toml` 的工作区版本、该提交的 CI 已通过、此版本尚未发布。然后并行构建 Linux / Windows（windows-2022，与 CI 同一 MSVC）x86_64 的四个程序（逐个以 `--version` 核对名字与版本）和签名 APK；`SHA256SUMS` 覆盖全部文件，由 `HOST_SIGNING_PRIVATE_KEY` 以 Ed25519 签成 `SHA256SUMS.sig`。签名前核对该私钥的公钥就是 `update::KEY`，签名后只凭公钥验一遍；所有文件另有 GitHub 构建来源证明。正式发布（不是预发布：`cockpit update` 不认预发布）。
+- **干跑**：改动 release.yml 的分支推送会完整构建、签名、核对，产物留作 workflow artifact，不发布。签名格式另有固定测试向量（openssl `pkeyutl -sign -rawin` 的输出由 `update::verify` 验证）。
+- **一个版本**：手机与主机在 Hello 里互相拒绝不同的 schema，同一次发布的两端才一定相合；Hello 也报出构建版本，故 APK 的版本取自工作区版本：`versionName = x.y.z`，`versionCode = x·10⁶ + y·10³ + z`（Gradle 读 `Cargo.toml`，不另写一份）。
+- **APK 签名**：发布构建从环境变量 `COCKPIT_KEYSTORE…` 取发布钥匙（workflow 由仓库密钥写出、用后删除）；没有钥匙时发布构建失败，不产出未签名或调试签名的 APK。workflow 核对证书 SHA-256 为旧应用的同一把（`bdaba7b3…`），同一把钥匙只为延续发布者身份；包名已改为 `dev.wianger.cockpit`，它与旧应用是两个应用，旧应用需手动卸载。R8 不开（UniFFI 经 JNA 反射调用）。
+- **新主机的安装**：`cockpit update` 在安装目录缺任何一个程序时不看版本，补齐全部四个；新主机只需下载 `cockpit` 运行 `cockpit update`，再 `cockpit service install --root <dir>`。
+- CI：Windows runner 不再带 `unzip`，hc 与 jj 的 zip 改用 7-Zip 解压。

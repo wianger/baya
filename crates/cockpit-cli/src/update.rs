@@ -1,6 +1,8 @@
 //! `cockpit update`: replaces the host's programs (cockpitd, acp-worker,
 //! cockpit, cockpit-desktop, installed side by side) with those of the
 //! newest `cockpit-v<version>` release, then restarts the cockpitd service.
+//! Where any of them is missing it installs them all, whatever the
+//! version: a new host downloads `cockpit` and runs `cockpit update`.
 //!
 //! A release is trusted only through `SHA256SUMS.sig`, an Ed25519
 //! signature over `SHA256SUMS` by the key built in here; every program must
@@ -269,7 +271,12 @@ pub fn update(
     let Some(release) = latest(outside)? else {
         return Err(format!("no {TAG}* release is published"));
     };
-    if release.version <= ours {
+    // A directory missing any of the programs is completed from the newest
+    // release: that is how a new host gets them, from `cockpit` alone.
+    let complete = PROGRAMS
+        .iter()
+        .all(|program| installed(dir, program).exists());
+    if complete && release.version <= ours {
         return Ok(Updated::Current(ours));
     }
     let sums = fetch(outside, &release, "SHA256SUMS", SUMS_LIMIT)?;

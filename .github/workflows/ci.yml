@@ -67,7 +67,8 @@ jobs:
           curl -fsSL --retry 3 -o "$dir/$asset" "https://releases.herdr.dev/core/$HC_VERSION/$asset"
           echo "$sum  $dir/$asset" | sha256sum -c -
           case "$asset" in
-            *.zip) unzip -q "$dir/$asset" -d "$dir" ;;
+            # 7-Zip ships with the Windows runners; unzip no longer does.
+            *.zip) 7z x -y -bso0 -bsp0 -o"$dir" "$dir/$asset" ;;
             *) tar -xzf "$dir/$asset" -C "$dir" ;;
           esac
           hc="$dir/herdr-core"
@@ -97,7 +98,8 @@ jobs:
           curl -fsSL --retry 3 -o "$dir/$asset" "https://github.com/jj-vcs/jj/releases/download/v$JJ_VERSION/$asset"
           echo "$sum  $dir/$asset" | sha256sum -c -
           case "$asset" in
-            *.zip) unzip -q "$dir/$asset" -d "$dir" ;;
+            # 7-Zip ships with the Windows runners; unzip no longer does.
+            *.zip) 7z x -y -bso0 -bsp0 -o"$dir" "$dir/$asset" ;;
             *) tar -xzf "$dir/$asset" -C "$dir" ;;
           esac
           "$dir/jj" --version | tr -d '\r' | grep -q "^jj $JJ_VERSION-"

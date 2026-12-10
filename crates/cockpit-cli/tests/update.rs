@@ -296,3 +296,46 @@ fn versions_and_sums_are_read_strictly() {
         None
     );
 }
+
+#[test]
+fn a_directory_with_cockpit_alone_gets_every_program() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.1.0", honest("0.1.0"));
+    let dir = tempfile::tempdir().unwrap();
+    // The download, still named for its platform.
+    std::fs::write(dir.path().join("cockpit-linux-x86_64"), "cockpit 0.1.0\n").unwrap();
+    let done = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap();
+    assert_eq!(
+        done,
+        Updated::Installed {
+            from: OURS,
+            to: OURS,
+            restarted: true
+        }
+    );
+    let now = files(dir.path());
+    for program in PROGRAMS {
+        assert_eq!(now[program], format!("{program} 0.1.0\n"));
+    }
+    // Complete now: the same release again changes nothing.
+    assert_eq!(
+        update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()),
+        Ok(Updated::Current(OURS))
+    );
+}
+
+/// A signature exactly as the release workflow makes it: `openssl pkeyutl
+/// -sign -rawin`, base64 with a newline.
+#[test]
+fn a_signature_made_by_the_release_workflow_verifies() {
+    let key: [u8; 32] = [
+        0x8d, 0x38, 0x37, 0x2e, 0xfc, 0x01, 0x9d, 0x85, 0x0f, 0x7d, 0xef, 0x6a, 0xa0, 0x68, 0xe8,
+        0x05, 0xc2, 0x63, 0xd3, 0xbd, 0xce, 0x06, 0x13, 0x6c, 0x01, 0x52, 0xd5, 0xec, 0x7e, 0xc0,
+        0xc2, 0xf8,
+    ];
+    let sums = "0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f  cockpit-0.1.0.apk\n87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7  cockpitd-linux-x86_64\n";
+    let signature = b"Ml8fiqNgVz1t+aOa/LQFxFC3RJVOmpRgvZO7Vbc0DJh7urRNbXlI3xm/4EUdTUzS2XsXCgg/glGnXnc2Fos1Cw==\n";
+    assert_eq!(update::verify(sums.as_bytes(), signature, &key), Ok(()));
+    let changed = sums.replacen('0', "1", 1);
+    assert!(update::verify(changed.as_bytes(), signature, &key).is_err());
+}

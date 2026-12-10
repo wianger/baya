@@ -1,0 +1,256 @@
+name: Release
+
+# Tag cockpit-v<x.y.z> (the workspace version in Cargo.toml) on a commit CI
+# passed to publish Cockpit: the host's programs for x86-64 Linux and
+# Windows, and the phone's APK signed with the release key. SHA256SUMS
+# lists them all and SHA256SUMS.sig signs it (Ed25519); `cockpit update`
+# installs a release only through that signature.
+#
+# A push that changes this file runs it as a dry run: everything is built,
+# signed and checked, and kept as a workflow artifact; nothing is published.
+#
+# Repository secrets: HOST_SIGNING_PRIVATE_KEY (the Ed25519 key, PEM),
+# ANDROID_KEYSTORE (the .jks, base64), ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD.
+on:
+  push:
+    tags:
+      - "cockpit-v*"
+    branches:
+      - main
+      - rewrite/cockpit
+    paths:
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: version
+        name: The tag is the workspace version
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Cargo.toml's version is '$version'"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="${GITHUB_REF_NAME#cockpit-v}"
+            [ "$tag" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: CI passed on this commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --status success --json databaseId --jq length)"
+          [ "$passed" -gt 0 ] || { echo "::error::CI has not passed on $GITHUB_SHA"; exit 1; }
+      - name: Not released yet
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$GITHUB_REF_NAME is already released"; exit 1
+          fi
+
+  host:
+    needs: check
+    name: host (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            exe: ""
+          # The MSVC that CI builds with (see ci.yml).
+          - os: windows-2022
+            platform: windows-x86_64
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup show active-toolchain
+      - id: zig
+        shell: bash
+        run: echo "version=$(tr -d '[:space:]' < .zig-version)" >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig.outputs.version }}
+      - run: cargo build --release --locked -p cockpitd -p acp-worker -p cockpit-cli -p desktop-tui
+      - name: Name, check and collect the programs
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mkdir out
+          for program in cockpitd acp-worker cockpit cockpit-desktop; do
+            built="target/release/$program${{ matrix.exe }}"
+            said="$("$built" --version | tr -d '\r')"
+            [ "$said" = "$program $VERSION" ] || { echo "::error::$built says '$said'"; exit 1; }
+            cp "$built" "out/$program-${{ matrix.platform }}${{ matrix.exe }}"
+          done
+          ls -l out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  android:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      # The release key's certificate: anything else is not ours.
+      CERTIFICATE_SHA256: bdaba7b38a226cf6bcf2673d24a8f56453ffdce66f3b3402e48e0bca7b884eaa
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install the pinned NDK, CMake and platform
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$(tr -d '[:space:]' < .ndk-version)" "cmake;4.1.2" "platforms;android-37.2"
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-ndk
+      - run: cargo xtask android-build --release
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-disabled: true
+      - name: Release key
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE" || { echo "::error::the release key secrets are missing"; exit 1; }
+          # Secrets set from a Windows pipe may end in CR/LF.
+          clean() { printf %s "$1" | tr -d '\r\n'; }
+          clean "$ANDROID_KEYSTORE" | tr -d ' ' | base64 --decode > "$RUNNER_TEMP/release.jks"
+          {
+            echo "COCKPIT_KEYSTORE=$RUNNER_TEMP/release.jks"
+            echo "COCKPIT_KEYSTORE_PASSWORD=$(clean "$ANDROID_KEYSTORE_PASSWORD")"
+            echo "COCKPIT_KEY_ALIAS=$(clean "$ANDROID_KEY_ALIAS")"
+            echo "COCKPIT_KEY_PASSWORD=$(clean "$ANDROID_KEY_PASSWORD")"
+          } >> "$GITHUB_ENV"
+      - working-directory: apps/android
+        run: ./gradlew --console=plain assembleRelease ktlintCheck test
+      - name: Forget the release key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+      - name: Check the signature and version, and collect the APK
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          apk=apps/android/app/build/outputs/apk/release/app-release.apk
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$tools/apksigner" verify --print-certs "$apk" | grep -qi "certificate SHA-256 digest: $CERTIFICATE_SHA256" \
+            || { echo "::error::not signed with the release key"; exit 1; }
+          IFS=. read -r major minor patch <<< "$VERSION"
+          code=$((major * 1000000 + minor * 1000 + patch))
+          "$tools/aapt2" dump badging "$apk" | grep -q "versionCode='$code' versionName='$VERSION'" \
+            || { echo "::error::the APK is not version $VERSION ($code)"; exit 1; }
+          mkdir out
+          cp "$apk" "out/cockpit-$VERSION.apk"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, host, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: Sign SHA256SUMS
+        env:
+          HOST_SIGNING_PRIVATE_KEY: ${{ secrets.HOST_SIGNING_PRIVATE_KEY }}
+        run: |
+          key="$RUNNER_TEMP/release-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$HOST_SIGNING_PRIVATE_KEY" | tr -d '\r' > "$key"
+          # The key must be the one `cockpit update` trusts (update::KEY).
+          built="$(sed -n '/^pub const KEY: \[u8; 32\] = \[/,/^\];/p' crates/cockpit-cli/src/update.rs \
+            | grep -o '0x[0-9a-f][0-9a-f]' | tr -d '\n' | sed 's/0x//g')"
+          ours="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          [ ${#built} -eq 64 ] && [ "$built" = "$ours" ] \
+            || { echo "::error::HOST_SIGNING_PRIVATE_KEY is not the key cockpit update trusts"; exit 1; }
+          cd out
+          sha256sum -- * > SHA256SUMS
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS | base64 -w0 > SHA256SUMS.sig
+          echo >> SHA256SUMS.sig
+          # Checked as cockpit update will: by the public key alone.
+          openssl pkey -in "$key" -pubout > "$RUNNER_TEMP/release-key.pub"
+          base64 --decode SHA256SUMS.sig > "$RUNNER_TEMP/sig.bin"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/release-key.pub" -rawin \
+            -in SHA256SUMS -sigfile "$RUNNER_TEMP/sig.bin"
+          cat SHA256SUMS
+      - name: Keep the dry run's release
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: out/*
+          if-no-files-found: error
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cd out
+          gh release create "$GITHUB_REF_NAME" -- * \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Cockpit $VERSION" \
+            --notes "Cockpit $VERSION: the host's programs for x86-64 Linux and Windows, and the Android app.
+
+          A new host: put the four programs for your platform in one directory (named without the platform part), then run \`cockpit service install --root <data dir>\`. An installed host: \`cockpit update\`. The phone and the host must run the same version.
+
+          Every file is listed in SHA256SUMS, signed in SHA256SUMS.sig (Ed25519); check a download's provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
