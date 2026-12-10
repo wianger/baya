@@ -2,9 +2,10 @@
 
 Collie works beside herdr, so it is drawn as herdr's own mark is: the same
 side view facing left, the same two colours, one charcoal mass on a cream
-tile that crops it, details carved in as cream lines, and an eye that is a
-terminal prompt. Where herdr's ram has a horn curl and `>-`, the collie has a
-folded ear, a white blaze down its muzzle, the edge of its ruff and `>_`.
+tile that crops it, two bold carvings and nothing finer. Where herdr's ram
+has its horn curl and `>-`, the collie has the inside edge of its pricked
+ear and `>_`; its breed is in the silhouette: a blunt, deep muzzle and a
+shaggy chest.
 Run from the repository root:
 
     python branding/generate.py
@@ -30,34 +31,28 @@ CREAM = "#F4F1E9"
 # On the 108-unit tile, facing left; the body runs off the right and bottom
 # edges, which the tile's rounded corners crop. Absolute M/L/H/C only.
 BODY = (
-    # The nose, blunt and round; the bridge of the muzzle; the forehead.
-    "M13.5 53C13.5 49.8 15.6 48 18.6 47.6"
-    "L32 44.6C35.4 43.8 37.4 41.4 38.4 38C40 31.6 44.6 27 50.5 25.4"
-    # The ear: pointed, its tip folded forward.
-    "C53 21.6 56 17.6 59.6 14.6L53.4 15.6C52.2 15.8 51.8 14.4 52.8 13.8"
-    "L63.6 7.6C65.4 6.6 67.4 7.4 67.9 9.4C69.8 16.2 71.8 23.2 72.8 30"
-    # The back of the neck, out to the right edge.
-    "C82 31 92 34.5 101 40C106 43 110 45 116 46.5L116 116L41 116"
-    # The ruff, a thick mane down the front; under the jaw, back to the nose.
-    "C37 108 35 99 35.6 90C36.2 82 38.4 76 41 71.4"
-    "C37.4 66.2 31.6 62.8 25 61.4C20.6 60.4 16.8 59.6 15 57.6C14 56.4 13.5 54.8 13.5 53Z"
-)
-# Carved lines: (path, width). None of them touch, so the one-colour layers
-# can cut every one out with an even-odd fill.
+    # the nose, blunt; the bridge; the stop; the forehead
+    "M13 49.5C13 46.6 14.8 44.8 17.8 44.4L33.6 41.6C36.6 41 38.6 39 39.8 36"
+    "C41.6 31 44.8 27.6 49 26"
+    # the ear: pricked, broad at the base, its tip rounded, leaning forward
+    "C52 24.8 54.8 21.8 57.2 18.8L61.4 13.6C63 11.8 66.6 11.6 68.2 13.6"
+    "C72.2 19.6 76.6 26.6 78.8 33.6"
+    # the nape, lower, out to the right edge
+    "C85 36.2 91.6 39.4 97.6 42.4C103 45 109 45.6 116 45.4L116 116L37.6 116"
+    # the chest: two soft tufts down the front, the lower one fuller
+    "C35.6 110 34 104 33.6 98.6C33.4 95.6 34.8 93.4 36.6 91.8"
+    "C34.6 88.4 33.4 84.6 33.8 80.8C34.2 77.8 35.8 75.8 37.8 74.6"
+    # the throat, the jaw, back to the nose
+    "C36.6 69.4 33.6 65.4 29 63.2C25 61.2 20 60.4 16.4 58.6C14.2 57.4 13 54.6 13 49.5Z")
+# The carvings, as herdr has two: the inside edge of the pricked ear (herdr's
+# horn), and the eye. Neither touches the outline, so the one-colour layers
+# can cut them through with an even-odd fill.
 LINES = (
-    # The white blaze down the muzzle.
-    ("M38.6 42.6C37.4 45.4 35 47.2 31.6 48.2L22.4 50.8", 2.0),
-    # The mouth.
-    ("M17.6 56.6C21.6 57.6 26 58 30.4 57.6", 1.8),
-    # The fold of the ear.
-    ("M56.8 14.4C59.2 15.2 61.4 16.8 62.8 19.2", 1.6),
-    # The ruff's edge, and the white collar round the neck.
-    ("M48.6 63.6C55 66.4 60.2 72 62.6 79.6C65.4 88.6 64.6 99 62 116", 2.4),
-    ("M66.4 76.4C73.6 71 82.4 68.6 92 68.6C100 68.6 108 70.4 116 73.4", 2.4),
+    ("M64.2 18.4C62.4 22.6 62.8 27.4 66.6 31.6", 3.7),
 )
-# The eye: a prompt and its cursor.
-EYE = ("M46.4 32.4L52.4 36.8L46.4 41.2", "M55.6 41.2H63.2")
-EYE_WIDTH = 2.8
+# The eye: a prompt and its cursor, sized after herdr's `>-`.
+EYE = ("M45.2 36.9L51.4 41.7L45.2 46.5", "M54.2 46.5H60")
+EYE_WIDTH = 3.5
 
 TILE_RADIUS = 24
 # The launcher shows the central 72 units of the 108-unit icon: the whole

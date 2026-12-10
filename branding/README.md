@@ -3,10 +3,12 @@
 Collie works beside [herdr](https://herdr.dev), and its mark is drawn as
 herdr's own: the same side view facing left, herdr's two colours (charcoal
 `#303438` on cream `#F4F1E9`), one heavy silhouette that the rounded tile
-crops, details carved in as cream lines, and a terminal prompt for an eye.
-Where herdr's ram has its horn curl and `>-`, Collie's border collie has a
-pointed ear with its tip folded forward, the white blaze down its muzzle,
-the edge of its ruff and white collar, and `>_`.
+crops, and two bold carvings, nothing finer. Where herdr's ram has its horn
+curl and a `>-` eye, Collie's border collie has the inside edge of its
+pricked ear and a `>_` eye. Its breed is in the silhouette: a blunt, deep
+muzzle and a shaggy chest in two tufts. The eye is sized after herdr's
+(stroke 3.5, the `>` 9.6 tall on the 108-unit grid); the ear carving is
+3.7 wide, as herdr's horn carving is.
 
 Collie is not made by or affiliated with herdr; the colours and manner are
 borrowed, the drawing is Collie's own.
@@ -28,14 +30,18 @@ It writes:
   layers in `drawable/`:
   - `ic_launcher_foreground`: the whole tile scaled onto the 72 units a
     launcher shows, so its mask crops the dog as the tile does;
-  - `ic_launcher_monochrome`, for themed icons: one colour, every carved
-    line cut through;
+  - `ic_launcher_monochrome`, for themed icons: one colour, the carvings
+    cut through;
   - `ic_launcher_background`, plain cream;
 - `ic_collie` in `apps/android/core/src/main/res/drawable/`, the
   notification icon: the launcher's circle in white, the lines cut through.
 
-One-colour layers can only show a line as a hole, so the generator turns
-each carved line into its outline (curves flattened, round caps and joins)
-and cuts them all with an even-odd fill. That is why no two lines touch: the
-ruff's edge and the collar stop short of each other, as herdr's horn curl
-leaves gaps.
+One-colour layers can only show a carving as a hole, so the generator turns
+each into its outline (curves flattened, round caps and joins) and cuts it
+with an even-odd fill; that is why no carving may touch the outline or
+another carving.
+
+The design was worked out with Gemini, round by round: finer lines for the
+collie's white blaze, mouth, ruff and collar were dropped (they turned it
+into line illustration, and vanish at 24 px), and a folded ear tip was
+dropped for a pricked ear (a fold closes into a blob at launcher sizes).
