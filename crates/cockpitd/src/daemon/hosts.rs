@@ -74,6 +74,7 @@ where
             you,
             label: self.label.clone().unwrap_or_else(|| self.host.to_string()),
             hosts: hosts_in(&self.roster),
+            desktop: self.screen.is_some(),
         }))
     }
 

@@ -76,6 +76,11 @@ pub enum Answer {
     },
     /// An approval that moved on: decided elsewhere or superseded.
     Stale,
+    /// The host's desktop is up: its streamer serves it at this HTTP
+    /// port of the host's address.
+    Screen {
+        port: u16,
+    },
     Refused {
         reason: String,
     },
@@ -98,6 +103,7 @@ pub(crate) fn answer(reply: Reply) -> Answer {
                 .collect(),
         },
         Reply::Stale => Answer::Stale,
+        Reply::Screen { port } => Answer::Screen { port },
         Reply::Worker(Ok(reply)) => match reply {
             WorkerReply::PromptAccepted { turn } | WorkerReply::SteerAccepted { turn } => {
                 Answer::Turn {
@@ -625,6 +631,38 @@ impl CockpitCore {
     pub fn delete(&self, host: &str, session: &str) -> Result<u64, CoreError> {
         let session = self::session(session)?;
         self.ask(host, Ask::Delete { session })
+    }
+
+    /// Asks `host` for its desktop at this size and frame rate, beside its
+    /// own screen: [`Answer::Screen`] once it is up. Asked again, the
+    /// desktop takes the new size.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn screen_start(
+        &self,
+        host: &str,
+        width: u16,
+        height: u16,
+        fps: u8,
+    ) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenStart { width, height, fps })
+    }
+
+    /// Has `host` enter `pin` for this phone's pairing with its streamer.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn screen_pair(&self, host: &str, pin: String) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenPair { pin })
+    }
+
+    /// Done with `host`'s desktop.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn screen_stop(&self, host: &str) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenStop)
     }
 
     /// Searches `host`'s sessions' text.

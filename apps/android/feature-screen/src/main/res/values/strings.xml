@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desktop_starting">Asking the host for a screen…</string>
+    <string name="desktop_pairing">Pairing with the host\'s streamer…</string>
+    <string name="desktop_launching">Launching the desktop…</string>
+    <string name="desktop_connecting">Connecting…</string>
+    <string name="desktop_back">Back</string>
+    <string name="desktop_retry">Try again</string>
+    <string name="desktop_slow">Slow network</string>
+    <string name="desktop_relayed">Relayed: lower quality</string>
+    <string name="desktop_keyboard_show">Show keyboard</string>
+    <string name="desktop_keyboard_hide">Hide keyboard</string>
+    <string name="desktop_close">Close desktop</string>
+</resources>

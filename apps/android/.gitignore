@@ -3,3 +3,4 @@ build/
 local.properties
 .kotlin/
 /ffi/generated/
+.cxx/

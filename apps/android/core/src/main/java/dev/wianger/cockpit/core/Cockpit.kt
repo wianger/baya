@@ -216,6 +216,26 @@ class Cockpit private constructor(
         session: String,
     ) = ask { core.delete(host, session) }
 
+    /**
+     * Asks [host] for its desktop at [width] × [height] and [fps], beside
+     * its own screen: [Outcome.Screen] once it is up.
+     */
+    suspend fun screenStart(
+        host: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+    ) = ask { core.screenStart(host, width.toUShort(), height.toUShort(), fps.toUByte()) }
+
+    /** Has [host] enter [pin] for this phone's pairing with its streamer. */
+    suspend fun screenPair(
+        host: String,
+        pin: String,
+    ) = ask { core.screenPair(host, pin) }
+
+    /** Done with [host]'s desktop. */
+    suspend fun screenStop(host: String) = ask { core.screenStop(host) }
+
     suspend fun search(
         host: String,
         query: String,

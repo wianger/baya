@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desktop_starting">正在请主机准备屏幕…</string>
+    <string name="desktop_pairing">正在与主机的串流服务配对…</string>
+    <string name="desktop_launching">正在启动桌面…</string>
+    <string name="desktop_connecting">正在连接…</string>
+    <string name="desktop_back">返回</string>
+    <string name="desktop_retry">重试</string>
+    <string name="desktop_slow">网络较慢</string>
+    <string name="desktop_relayed">经中继：画质较低</string>
+    <string name="desktop_keyboard_show">显示键盘</string>
+    <string name="desktop_keyboard_hide">隐藏键盘</string>
+    <string name="desktop_close">关闭桌面</string>
+</resources>

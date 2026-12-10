@@ -13,4 +13,5 @@
     <string name="hosts_upgrade">主机的协议版本不同，请同步升级两端。</string>
     <string name="hosts_title">主机</string>
     <string name="hosts_repos">仓库：%1$s</string>
+    <string name="hosts_desktop">桌面</string>
 </resources>

@@ -51,7 +51,7 @@ class DecideWorker(
             ) {
                 Outcome.Stale -> context.getString(R.string.approval_stale)
                 is Outcome.Refused -> context.getString(R.string.approval_failed, answer.reason)
-                Outcome.Done, is Outcome.Created, is Outcome.Turn, is Outcome.Hits ->
+                Outcome.Done, is Outcome.Created, is Outcome.Turn, is Outcome.Hits, is Outcome.Screen ->
                     context.getString(R.string.approval_sent, decision.label)
             }
         ApprovalNotifications.decided(context, decision, outcome)

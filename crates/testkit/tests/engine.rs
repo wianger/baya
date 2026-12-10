@@ -7,6 +7,7 @@
 //! - Started again without the host, the engine shows the open session
 //!   from `mirror.db`, and knows the host from `hosts.db`.
 //! - A terminal run, attached, typed into and killed.
+//! - The host's desktop asked for, paired with and let go.
 //!
 //! Needs the binaries and hc: run through `cargo xtask e2e`.
 
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cockpitd::daemon::Handle;
+use core_ports::ScreenRequest;
 use core_reducer::TimelineItem;
 use core_schema::control::{NewSession, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
@@ -32,8 +34,8 @@ use mobile_ffi::engine::{
 use store_sqlite::{Mirror, PhoneHosts};
 use support::phone::{Phone, configure_echo, start_daemon, start_daemon_with};
 use support::{Logs, WAIT, text};
-use testkit::MemTransport;
 use testkit::contract::row_text;
+use testkit::{FAKE_SCREEN_PORT, FakeScreenBackend, MemTransport, ScreenCall};
 use tokio::sync::mpsc;
 
 /// Reaches cockpitd at the address `desk`, while it is up.
@@ -424,4 +426,70 @@ async fn the_engine_runs_and_watches_a_terminal() {
         _ => None,
     })
     .await;
+}
+
+/// The desktop's three calls reach the host's streamer and come back as
+/// it answered: the port, then done twice.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn the_engine_asks_for_the_desktop() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let backend = FakeScreenBackend::default();
+    let hc = term_herdr::HcCommand {
+        program: root.join("no-hc"),
+        ..term_herdr::HcCommand::default()
+    };
+    let (host, peers, _seen) = start_daemon_with(&root, hc, Some(backend.clone())).await;
+    let up = Arc::new(AtomicBool::new(true));
+    let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
+    engine.add_host("desk".to_owned());
+    linked(&mut updates, host).await;
+
+    let asks = [
+        Ask::ScreenStart {
+            width: 2424,
+            height: 1080,
+            fps: 60,
+        },
+        Ask::ScreenPair {
+            pin: "0427".to_owned(),
+        },
+        Ask::ScreenStop,
+    ];
+    let wanted = [
+        Reply::Screen {
+            port: FAKE_SCREEN_PORT,
+        },
+        Reply::Done,
+        Reply::Done,
+    ];
+    for ((ticket, ask), wanted) in (1..).zip(asks).zip(wanted) {
+        engine.ask(host, ticket, ask);
+        let reply = until(&mut updates, |u| match u {
+            Update::Answer { ticket: t, reply } if *t == ticket => Some(reply.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(reply, wanted);
+    }
+    let calls = backend.calls();
+    assert_eq!(
+        calls[calls.len() - 3..],
+        [
+            ScreenCall::Start(ScreenRequest {
+                width: 2424,
+                height: 1080,
+                fps: 60,
+            }),
+            ScreenCall::Pair {
+                pin: "0427".to_owned(),
+                name: Phone::known(1).label,
+                addrs: Phone::known(1).addrs,
+            },
+            ScreenCall::Stop,
+        ]
+    );
 }

@@ -67,6 +67,7 @@ async fn host_says(link: &MemTransport, approvals: Vec<PendingApproval>) -> MemL
             label: "desk".to_owned(),
             you: PHONE,
             hosts: Vec::new(),
+            desktop: false,
         }),
         Notice::Approvals(approvals),
     ] {

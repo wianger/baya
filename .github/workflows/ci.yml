@@ -138,11 +138,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Install the pinned NDK and platform
+      - name: Install the pinned NDK, CMake and platform
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "ndk;$(tr -d '[:space:]' < .ndk-version)" "platforms;android-37.2"
+            "ndk;$(tr -d '[:space:]' < .ndk-version)" "cmake;4.1.2" "platforms;android-37.2"
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:

@@ -35,6 +35,7 @@ internal fun HostView.toHost() =
         rttMs = rttMs?.toInt(),
         agents = agents,
         repos = repos,
+        desktop = desktop,
     )
 
 internal fun UnreachedView.toUnreached() = Unreached(address, problem, versionMismatch)
@@ -209,6 +210,7 @@ internal fun Answer.toOutcome(): Outcome =
         is Answer.Turn -> Outcome.Turn(turn.toInt(), queued)
         is Answer.Hits -> Outcome.Hits(hits.map { SearchHit(it.session, it.message, it.snippet) })
         Answer.Stale -> Outcome.Stale
+        is Answer.Screen -> Outcome.Screen(port.toInt())
         is Answer.Refused -> Outcome.Refused(reason)
     }
 

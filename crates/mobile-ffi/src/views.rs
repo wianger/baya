@@ -33,6 +33,8 @@ pub struct HostView {
     pub rtt_ms: Option<u32>,
     pub agents: Vec<String>,
     pub repos: Vec<String>,
+    /// The host shows its desktop.
+    pub desktop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -62,6 +64,7 @@ pub(crate) fn host(state: &engine::HostState) -> HostView {
             .map(|rtt| u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX)),
         agents: state.agents.clone(),
         repos: state.repos.clone(),
+        desktop: state.desktop,
     }
 }
 

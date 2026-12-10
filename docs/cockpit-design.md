@@ -215,10 +215,11 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 - 数据面完全交给 Tailscale：Sunshine **只放行 Tailnet 地址**（防火墙规则限定 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Cockpit 不转发、不解析任何串流字节。
 - 控制走 Ch0：`ScreenStart{w,h,fps}` → 虚拟显示器以手机的尺寸与刷新率**放在主机自己的屏幕旁边**（主机的屏幕从不改动、始终亮着），Sunshine 只采集它（`output_name`）；`ScreenPair{pin}` 经 Sunshine 本机 Web API 完成一次性 PIN 配对；`ScreenStop` 或 Ch0 断开即把虚拟显示器移出桌面。
 - `cockpit screen setup`（管理员运行一次）准备 Sunshine：端口、Web 账户、只采集虚拟显示器、不改显示布局、防火墙只放行 Tailnet。
-- **DERP 反压底线**：
-  - `Direct`（直连 UDP）：全画质，零干预。
-  - 主机经 LocalAPI 发现对端走 DERP 时（该对端的全部 WireGuard 流量共用一条到 DERP 的 TCP），自动向 Apollo/Sunshine 下发无 FEC（`fec_percentage = 0`）+ 低帧率低码率、文字清晰的预设。
-  - 串流期间持续观测 Ch0 心跳 RTT：RTT 异常飙升时主动通知客户端降档，或弹出告警。绝不让视频流拖死控制与审批。
+- 主机的 `Welcome` 带 `desktop`（cockpitd 装配了屏幕后端即为真）；手机只对这样的已连主机显示“桌面”。
+- **DERP 反压底线**（预设由手机按路径选，`ScreenStart` 带上帧率，码率随 Moonlight 的 launch 下发）：
+  - `Direct`（直连 UDP）：手机整屏尺寸、60 fps、20 Mbps，零干预。
+  - 经 DERP 或路径未知（该对端的全部 WireGuard 流量共用一条到 DERP 的 TCP）：30 fps、4 Mbps；画面角落标明“经中继”。FEC 比例是 Sunshine 的全局配置、改动须重启 Sunshine，不随会话切换。
+  - 串流期间 Moonlight 报告网络跟不上、或 Ch0 心跳 RTT 超过 250 ms 时，画面角落提示“网络较慢”。视频走 Sunshine 自己的 UDP，从不进入 Ch0，拖不死控制与审批。
 
 ## 9. mobile-ffi + Android
 - **mobile-ffi**（UniFFI proc-macro，cargo-ndk 构建 arm64-v8a + x86_64）：
@@ -230,6 +231,13 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
     - 降级：Vulkan 设备创建失败或命中驱动黑名单 → wgpu GLES → Compose Canvas 渲染器（同一 cell 数据）；原因写诊断页。
     - 视口：矢量缩放（光标跟随）/ 接管重排（resize → SIGWINCH）/ 独立 shell；粘滞修饰键条输出 CSI u。
     - **IME**：SurfaceView 子类覆写 `onCreateInputConnection`，自定义 `BaseInputConnection`：`setComposingText` 只更新预编辑层（光标处下划线绘制，不发 PTY），`commitText` 才把 UTF-8 发给终端，`deleteSurroundingText` 映射为退格，硬件键与修饰键走 CSI u 通道；预编辑与原始键码完全分离，覆盖 Gboard / 搜狗 / 微信输入法中英混输与联想。
+- **`:moonlight-bridge` + `:feature-screen`（远程桌面）**：
+  - 原生部分只有 moonlight-common-c（原样引入）与一个自写的 JNI 胶水 `bridge.c`；加密用源码构建的 TF-PSA-Crypto（`USE_PSA_CRYPTO`），音频解码用源码构建的 Opus，二者经 CMake 按 SHA-256 钉死下载。没有预编译库，没有 `com.limelight` 的 Java。
+  - Kotlin 侧：配对（客户端密钥在 AndroidKeyStore，服务器证书按主机钉死）、launch/cancel 走 `HttpURLConnection`；视频用硬件解码器（HEVC 优先、`KEY_LOW_LATENCY`），音频立体声 `AudioTrack` 低延迟。
+  - PIN 由手机生成，经 `ScreenPair` 交给主机代填，用户无需输入。
+  - 串流的生命等于 SurfaceView 的 surface：离开或退到后台即停流，随后在后台依次 quit 与 `ScreenStop`，下一次开始会等它做完。只横屏、沉浸式。
+  - 输入：触摸原样作为 Windows 触摸发送（主机须支持笔/触摸事件，否则拒绝开始）；软键盘只把提交的文字发为 UTF-8 文本，删除与回车映射为键，硬件键盘按 VK 码。
+
 - **Android**（Kotlin 2.x, Compose, minSdk 33）：单 Activity + Navigation Compose；ViewModel 只把 `CoreListener` 转 `StateFlow`；Material 3 + 自有 tokens（Inter / JetBrains Mono），中英双语。
   - **常驻连接**：只要添加了主机，前台服务（`specialUse`）就保持进程与全部连接，通知静默显示连接的主机数与进行中的轮次、待决审批；通知上的“断开”放手直到用户回到应用。进程被系统结束时服务以 `START_STICKY` 重启并自行启动 core；重启设备或更新应用后，若上次在保持，则经 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 恢复。
   - 锁屏审批：应用不在前台时，经连接到达的审批发通知（每个请求一次，到期自动撤下，在任何地方决议或主机说它已不在等待时撤下）。通知 action → `BroadcastReceiver` 立即 enqueue WorkManager Expedited 任务（`OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`）→ Worker 经 core（必要时由它启动）等到该主机的连接后发出决议 → 成功改通知为“已允许/已拒绝”，失败退避重试直至 `expires_at`。Android 16 Live Update（`ProgressStyle`）显示进行中的 turn。
@@ -946,3 +954,15 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **真机验证**（用户笔记本，每一步后核对内屏仍为 2560x1440@240、缩放不变）：`screen-vdd` 的忽略测试（`cargo test -p screen-vdd -- --ignored`）在 1920x1080@60、2424x1080@60、新尺寸 2400x1080@120（触发一次重载）间切换后下桌，内屏全程不变；`cockpit screen setup` 全程通过，Sunshine 以 `output_name` 启动，在虚拟显示器不在桌面时仍找到 QSV 的 H.264/HEVC 编码器，约 30 s 就绪。
 - **依赖**：`serde_json` 升到 1.0.157（RUSTSEC-2026-0649），`serde` 1.0.229 被撤回，锁到 1.0.230。
 - **待做**：手机端 Moonlight 核心与界面；串流时 Sunshine 确实只采集虚拟显示器的端到端确认；DERP 下的画质预设。
+
+### 2026-12-10 · P8 第三步：手机端 Moonlight 核心与远程桌面界面
+
+- **`:moonlight-bridge`**：moonlight-common-c `ff76040`、enet（cgutman）`dc2b340`、nanors `a9b1636` 只引入构建用到的文件，逐字节与上游一致（`cpp/moonlight-common-c/UPSTREAM.md`）。旧应用的预编译 OpenSSL 换成源码构建的 TF-PSA-Crypto 1.3.0（moonlight-common-c 的 `USE_PSA_CRYPTO`），Opus 1.5.2 同样源码构建；AGP 用 CMake 4.1.2（CI 的 sdkmanager 一并安装）。上游与胶水都以 `-Werror` 编译。旧应用的 `com.limelight` Java 全部不要，JNI 胶水与 Kotlin 重写在 `dev.wianger.cockpit.moonlight` 下；配对不用 BouncyCastle（AndroidKeyStore 生成 RSA 2048 与自签证书），HTTP 不用 OkHttp。
+- **许可**：链接 moonlight-common-c（GPL-3.0），`apps/android/` 因此以 GPL-3.0 分发（`apps/android/LICENSE`、`NOTICE`），同旧 `app/`。
+- **协议**：`Welcome` 增加 `desktop`；手机 FFI 增加 `screen_start/pair/stop` 与 `Answer::Screen{port}`，主机卡片在 `linked && desktop` 时出现“桌面”。
+- **与正文的偏离**：
+  - 正文原写“向 Sunshine 下发无 FEC”：Sunshine 的 `fec_percentage` 是全局配置、只在启动时读，按会话改动意味着每次重启 Sunshine（并重跑约 30 s 的编码器探测），故不做；DERP 下只降帧率与码率。
+  - 正文原写“RTT 飙升时通知客户端降档”：降档需要重新 launch，会断开画面；改为提示，由用户决定。
+  - 输入只做触摸直通（不做鼠标模拟）：Windows 的触摸手势与手机的使用方式一致，也省去一套指针加速与手势状态机。主机不支持触摸事件时拒绝开始，而不是悄悄退化。
+- **测试**：e2e `the_engine_asks_for_the_desktop`（手机引擎经真 cockpitd 到假屏幕后端的 start/pair/stop）；`PairingTest` 对一个实现 Sunshine 一侧的假主机走完整配对（正确 PIN、错误 PIN 后解除配对、冒充者签名、旧代际、忙）；`WireTest` 覆盖应答解析与按键映射。
+

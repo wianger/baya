@@ -87,6 +87,17 @@ pub enum Ask {
         fence_epoch: FenceEpoch,
         decision: Decision,
     },
+    /// The host's desktop at this size, beside its own (design §8).
+    ScreenStart {
+        width: u16,
+        height: u16,
+        fps: u8,
+    },
+    /// The PIN the phone's streaming client pairs with.
+    ScreenPair {
+        pin: String,
+    },
+    ScreenStop,
 }
 
 /// A host as the phone sees it.
@@ -101,6 +112,8 @@ pub struct HostState {
     pub rtt: Option<Duration>,
     pub agents: Vec<String>,
     pub repos: Vec<String>,
+    /// It shows its desktop (design §8).
+    pub desktop: bool,
 }
 
 /// An address the user added that has not linked yet.
@@ -380,6 +393,8 @@ struct Host {
     rtt: Option<Duration>,
     agents: Vec<String>,
     repos: Vec<String>,
+    /// It shows its desktop, as its welcome said.
+    desktop: bool,
     sessions: BTreeMap<SessionId, HostSession>,
 }
 
@@ -745,6 +760,9 @@ impl<D: Dialer> State<D> {
                 fence_epoch,
                 decision,
             },
+            Ask::ScreenStart { width, height, fps } => Request::ScreenStart { width, height, fps },
+            Ask::ScreenPair { pin } => Request::ScreenPair { pin },
+            Ask::ScreenStop => Request::ScreenStop,
         };
         if !self.request(host, body, ticket) {
             self.answer(ticket, Reply::Refused(format!("{host} is not linked")));
@@ -769,6 +787,12 @@ impl<D: Dialer> State<D> {
             Notice::Welcome(welcome) => {
                 if self.me != Some(welcome.you) {
                     self.me = Some(welcome.you);
+                    self.dirty_hosts();
+                }
+                if let Some(h) = self.hosts.get_mut(&host)
+                    && h.desktop != welcome.desktop
+                {
+                    h.desktop = welcome.desktop;
                     self.dirty_hosts();
                 }
                 self.welcome(host, welcome.label, welcome.hosts);
@@ -961,6 +985,7 @@ impl<D: Dialer> State<D> {
                     rtt: None,
                     agents: Vec::new(),
                     repos: Vec::new(),
+                    desktop: false,
                 },
             );
         }
@@ -974,6 +999,7 @@ impl<D: Dialer> State<D> {
                 rtt: None,
                 agents: Vec::new(),
                 repos: Vec::new(),
+                desktop: false,
             });
             if h.link.is_some() {
                 state.address.clone_from(&h.address);
@@ -983,6 +1009,7 @@ impl<D: Dialer> State<D> {
             }
             state.agents.clone_from(&h.agents);
             state.repos.clone_from(&h.repos);
+            state.desktop = h.desktop;
         }
         let reached: BTreeSet<&String> = self
             .reached

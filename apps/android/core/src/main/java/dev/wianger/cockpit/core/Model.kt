@@ -11,6 +11,8 @@ data class Host(
     val rttMs: Int?,
     val agents: List<String>,
     val repos: List<String>,
+    /** It shows its desktop to the phone. */
+    val desktop: Boolean,
 )
 
 /** An address the user added that has not linked yet. */
@@ -402,6 +404,11 @@ sealed interface Outcome {
 
     /** Decided elsewhere, or superseded. */
     data object Stale : Outcome
+
+    /** The host's desktop is up: its streamer serves it at this HTTP port. */
+    data class Screen(
+        val port: Int,
+    ) : Outcome
 
     data class Refused(
         val reason: String,

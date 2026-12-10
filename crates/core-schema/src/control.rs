@@ -234,6 +234,8 @@ pub struct PeerWelcome {
     pub you: DeviceId,
     /// Every other device of the network in a Cockpit role but `Client`.
     pub hosts: Vec<KnownPeer>,
+    /// The host shows its desktop: it serves [`Request::ScreenStart`].
+    pub desktop: bool,
 }
 
 /// A device of the network as a host sees it.

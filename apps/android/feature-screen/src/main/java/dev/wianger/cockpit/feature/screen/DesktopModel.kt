@@ -1,0 +1,268 @@
+package dev.wianger.cockpit.feature.screen
+
+import android.util.Log
+import android.view.SurfaceHolder
+import androidx.lifecycle.ViewModel
+import dev.wianger.cockpit.core.Cockpit
+import dev.wianger.cockpit.core.Outcome
+import dev.wianger.cockpit.core.Path
+import dev.wianger.cockpit.moonlight.Moonlight
+import dev.wianger.cockpit.moonlight.MoonlightException
+import dev.wianger.cockpit.moonlight.StreamListener
+import dev.wianger.cockpit.moonlight.StreamSettings
+import dev.wianger.cockpit.moonlight.Streamer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.time.Duration.Companion.seconds
+
+/** Where showing a host's desktop is. */
+internal sealed interface Desktop {
+    /** Nothing to show into yet. */
+    data object Waiting : Desktop
+
+    /** On the way: [step] of it. */
+    data class Working(
+        val step: Step,
+    ) : Desktop
+
+    data class Streaming(
+        val poor: Boolean,
+    ) : Desktop
+
+    /** It failed or ended, and why; it may be tried again. */
+    data class Stopped(
+        val why: String,
+    ) : Desktop
+}
+
+internal enum class Step { Starting, Pairing, Launching, Connecting }
+
+/** How a stream looks on a path: all the phone shows when direct, less through a relay. */
+internal fun settingsFor(
+    path: Path?,
+    width: Int,
+    height: Int,
+): StreamSettings =
+    if (path == Path.Direct) {
+        StreamSettings(width, height, DIRECT_FPS, DIRECT_KBPS)
+    } else {
+        // Relayed or not yet known: every packet shares one TCP stream to
+        // the relay, so few frames, and few bits for them.
+        StreamSettings(width, height, RELAY_FPS, RELAY_KBPS)
+    }
+
+private const val DIRECT_FPS = 60
+private const val DIRECT_KBPS = 20_000
+private const val RELAY_FPS = 30
+private const val RELAY_KBPS = 4_000
+
+/** Cleanup on the host outlives the screen that started it. */
+private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+/**
+ * The desktop of [host] while its screen is open: each time a surface is
+ * there to show it, the host puts up a screen of the phone's size, the
+ * phone pairs with its streamer if it must and streams the screen in; when
+ * the surface goes, so do the stream and the host's screen.
+ */
+internal class DesktopModel(
+    private val cockpit: Cockpit,
+    private val moonlight: Moonlight,
+    private val host: String,
+) : ViewModel() {
+    private val stateFlow = MutableStateFlow<Desktop>(Desktop.Waiting)
+    val state: StateFlow<Desktop> = stateFlow.asStateFlow()
+
+    /** The stream that input goes to, once it flows. */
+    val connection = MutableStateFlow<Moonlight.Connection?>(null)
+
+    private val lock = Any()
+    private var surface: SurfaceHolder? = null
+    private var size: Pair<Int, Int>? = null
+    private var run: Job? = null
+    private var live: Moonlight.Connection? = null
+
+    /** One run at a time on the host: the next waits for the last to clean up. */
+    private val runs = Mutex()
+
+    fun created(
+        holder: SurfaceHolder,
+        width: Int,
+        height: Int,
+    ) {
+        synchronized(lock) {
+            surface = holder
+            size = width to height
+        }
+        start()
+    }
+
+    /** Blocks until the stream lets go of the surface. */
+    fun destroyed() {
+        val stopping =
+            synchronized(lock) {
+                surface = null
+                run?.cancel()
+                run = null
+                live.also { live = null }
+            }
+        connection.value = null
+        stopping?.stop()
+        stateFlow.value = Desktop.Waiting
+    }
+
+    /** Tries again after it stopped, if there is a surface. */
+    fun retry() = start()
+
+    private fun start() {
+        synchronized(lock) {
+            val holder = surface ?: return
+            val (width, height) = size ?: return
+            run?.cancel()
+            run = background.launch { runs.withLock { show(holder, width, height) } }
+        }
+    }
+
+    private suspend fun show(
+        holder: SurfaceHolder,
+        width: Int,
+        height: Int,
+    ) {
+        var screen = false
+        var prepared: Moonlight.Connection? = null
+        try {
+            stateFlow.value = Desktop.Working(Step.Starting)
+            val target =
+                cockpit.hosts.value.hosts
+                    .firstOrNull { it.id == host }
+                    ?: throw MoonlightException(OFFLINE)
+            if (!target.linked) throw MoonlightException(OFFLINE)
+            val settings = settingsFor(target.path, width, height)
+            // Seen through, or the host's screen could stay up unknown.
+            val started =
+                withContext(NonCancellable) { cockpit.screenStart(host, settings.width, settings.height, settings.fps) }
+            val port =
+                when (started) {
+                    is Outcome.Screen -> started.port.also { screen = true }
+                    is Outcome.Refused -> throw MoonlightException(started.reason)
+                    else -> throw MoonlightException("the host answered $started")
+                }
+            currentCoroutineContext().ensureActive()
+            val streamer = Streamer(host, target.address, port)
+
+            if (!moonlight.paired(streamer)) {
+                stateFlow.value = Desktop.Working(Step.Pairing)
+                pair(streamer)
+            }
+
+            stateFlow.value = Desktop.Working(Step.Launching)
+            val launched = moonlight.prepare(streamer, settings)
+            prepared = launched
+            synchronized(lock) {
+                // The surface went while the desktop launched.
+                if (surface !== holder) return
+                live = launched
+            }
+            stateFlow.value = Desktop.Working(Step.Connecting)
+            launched.start(holder.surface, Listener(launched))
+            connection.value = launched
+            stateFlow.value = Desktop.Streaming(poor = false)
+            awaitCancellation()
+        } catch (e: MoonlightException) {
+            Log.w(TAG, "the desktop stopped", e)
+            stopped(e.message.orEmpty())
+        } finally {
+            connection.value = null
+            withContext(NonCancellable) { cleanUp(prepared, screen) }
+        }
+    }
+
+    /** Pairs with a PIN the phone makes up, which the host hands its streamer. */
+    private suspend fun pair(streamer: Streamer) =
+        try {
+            withTimeout(PAIRING) {
+                coroutineScope {
+                    val pin = Moonlight.newPin()
+                    val pairing = async { moonlight.pair(streamer, pin) }
+                    when (val handed = cockpit.screenPair(host, pin)) {
+                        Outcome.Done -> Unit
+                        is Outcome.Refused -> throw MoonlightException(handed.reason)
+                        else -> throw MoonlightException("the host answered $handed")
+                    }
+                    pairing.await()
+                }
+            }
+        } catch (_: TimeoutCancellationException) {
+            throw MoonlightException("pairing took too long")
+        }
+
+    private suspend fun cleanUp(
+        prepared: Moonlight.Connection?,
+        screen: Boolean,
+    ) {
+        synchronized(lock) { if (live === prepared) live = null }
+        if (prepared != null) {
+            prepared.stop()
+            try {
+                prepared.quit()
+            } catch (e: MoonlightException) {
+                Log.w(TAG, "the host's desktop did not quit", e)
+            }
+        }
+        if (screen) {
+            val stopped = cockpit.screenStop(host)
+            if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.reason}")
+        }
+    }
+
+    private fun stopped(why: String) {
+        synchronized(lock) {
+            // Only a surface still there shows why; a new one starts afresh.
+            if (surface != null) stateFlow.value = Desktop.Stopped(why)
+        }
+    }
+
+    private inner class Listener(
+        private val stream: Moonlight.Connection,
+    ) : StreamListener {
+        override fun ended(why: String) {
+            synchronized(lock) {
+                if (live !== stream) return
+                run?.cancel()
+                run = null
+            }
+            stopped(why)
+        }
+
+        override fun poor(poor: Boolean) {
+            if (stateFlow.value is Desktop.Streaming) stateFlow.value = Desktop.Streaming(poor)
+        }
+    }
+
+    override fun onCleared() {
+        synchronized(lock) { run?.cancel() }
+    }
+
+    private companion object {
+        const val TAG = "desktop"
+        const val OFFLINE = "the host is not linked"
+        val PAIRING = 60.seconds
+    }
+}

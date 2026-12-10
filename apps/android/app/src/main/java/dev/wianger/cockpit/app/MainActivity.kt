@@ -37,6 +37,7 @@ import dev.wianger.cockpit.core.Got
 import dev.wianger.cockpit.core.Launch
 import dev.wianger.cockpit.feature.hosts.HostsScreen
 import dev.wianger.cockpit.feature.inbox.InboxScreen
+import dev.wianger.cockpit.feature.screen.DesktopScreen
 import dev.wianger.cockpit.feature.session.SessionScreen
 import dev.wianger.cockpit.feature.terminal.TerminalScreen
 import dev.wianger.cockpit.feature.terminal.TerminalsScreen
@@ -168,7 +169,18 @@ private fun App(
                     onBack = { navigator.popBackStack() },
                 )
             }
-            composable(Tab.Hosts.route) { HostsScreen(cockpit) }
+            composable(Tab.Hosts.route) {
+                HostsScreen(cockpit, onDesktop = { host ->
+                    navigator.navigate("desktop/$host")
+                })
+            }
+            composable("desktop/{host}") { back ->
+                DesktopScreen(
+                    cockpit,
+                    host = back.arguments?.getString("host").orEmpty(),
+                    onBack = { navigator.popBackStack() },
+                )
+            }
             composable("session/{host}/{session}") { back ->
                 val args = back.arguments
                 SessionScreen(
