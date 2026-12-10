@@ -38,6 +38,7 @@ The `Release` workflow (`.github/workflows/release.yml`) then:
 
 1. Checks the tag:
    - it is the workspace version;
+   - its commit is on `main`;
    - CI passed on its commit;
    - that version is not released yet.
 2. Builds, in parallel:

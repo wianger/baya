@@ -1,7 +1,7 @@
 name: Release
 
-# Tag cockpit-v<x.y.z> (the workspace version in Cargo.toml) on a commit CI
-# passed to publish Cockpit: the host's programs for x86-64 Linux and
+# Tag cockpit-v<x.y.z> (the workspace version in Cargo.toml) on a commit of
+# main that CI passed to publish Cockpit: the host's programs for x86-64 Linux and
 # Windows, and the phone's APK signed with the release key. SHA256SUMS
 # lists them all and SHA256SUMS.sig signs it (Ed25519); `cockpit update`
 # installs a release only through that signature.
@@ -44,6 +44,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # whether the tag is on main
       - id: version
         name: The tag is the workspace version
         run: |
@@ -54,6 +56,11 @@ jobs:
             [ "$tag" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME is not on main: releases come from main only"; exit 1; }
       - name: CI passed on this commit
         if: github.ref_type == 'tag'
         env:
