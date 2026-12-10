@@ -67,7 +67,13 @@ data class Choice(
     val id: String,
     val label: String,
     val kind: ChoiceKind,
-)
+) {
+    /** It says no, this time or every time. */
+    val rejects: Boolean get() = kind == ChoiceKind.RejectOnce || kind == ChoiceKind.RejectAlways
+
+    /** It answers every later time too, not just this one. */
+    val lasting: Boolean get() = kind == ChoiceKind.AllowAlways || kind == ChoiceKind.RejectAlways
+}
 
 /** An approval an agent waits for. */
 data class Approval(

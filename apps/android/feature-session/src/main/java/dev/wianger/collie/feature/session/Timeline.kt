@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -38,15 +39,19 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.wianger.collie.core.BlobRef
 import dev.wianger.collie.core.Block
@@ -58,6 +63,7 @@ import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.ToolOutput
 import dev.wianger.collie.ui.CodeBlock
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.Markdown
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -272,6 +278,57 @@ private fun ToolCall(
     }
 }
 
+/** The icon for what a tool call does (ACP's `kind`). */
+private fun kindIcon(kind: String) =
+    when (kind) {
+        "read" -> Icons.drawable.ic_file_text
+        "edit" -> Icons.drawable.ic_file_diff
+        "delete" -> Icons.drawable.ic_trash
+        "move" -> Icons.drawable.ic_folder
+        "search" -> Icons.drawable.ic_search
+        "execute" -> Icons.drawable.ic_square_terminal
+        "think" -> Icons.drawable.ic_brain
+        "fetch" -> Icons.drawable.ic_globe
+        else -> Icons.drawable.ic_wrench
+    }
+
+/** Lines added and removed by a git patch. */
+internal fun patchSize(patch: String): Pair<Int, Int> {
+    var added = 0
+    var removed = 0
+    for (line in patch.lineSequence()) {
+        when {
+            line.startsWith("+++") || line.startsWith("---") -> {}
+            line.startsWith("+") -> added++
+            line.startsWith("-") -> removed++
+        }
+    }
+    return added to removed
+}
+
+/** Where a tool call stands, as an icon whose description says it. */
+@Composable
+private fun ToolState(status: String) {
+    val colors = Tokens.colors
+    val (icon, tint, said) =
+        when (status) {
+            "completed" -> Triple(Icons.drawable.ic_check, colors.live, stringResource(R.string.tool_done))
+            "failed" -> Triple(Icons.drawable.ic_x, colors.dead, stringResource(R.string.tool_failed))
+            "pending" -> Triple(Icons.drawable.ic_circle, colors.idle, stringResource(R.string.tool_pending))
+            "in_progress" -> Triple(null, MaterialTheme.colorScheme.primary, stringResource(R.string.tool_running))
+            else -> Triple(null, colors.idle, status)
+        }
+    when {
+        icon != null -> Icon(painterResource(icon), said, Modifier.size(16.dp), tint = tint)
+        status == "in_progress" ->
+            CircularProgressIndicator(
+                Modifier.size(14.dp).semantics { contentDescription = said },
+                strokeWidth = 1.5.dp,
+            )
+        else -> Text(said, style = MaterialTheme.typography.labelSmall, color = tint)
+    }
+}
+
 @Composable
 private fun ToolCard(
     call: Entry.ToolCall,
@@ -279,15 +336,34 @@ private fun ToolCard(
     terminals: Map<String, Entry.Command>,
 ) {
     val colors = Tokens.colors
-    val (tint, status) =
-        when (call.status) {
-            "completed" -> colors.live to stringResource(R.string.tool_done)
-            "failed" -> colors.dead to stringResource(R.string.tool_failed)
-            "in_progress" -> MaterialTheme.colorScheme.primary to stringResource(R.string.tool_running)
-            "pending" -> colors.idle to stringResource(R.string.tool_pending)
-            else -> colors.idle to call.status
-        }
-    Foldable(call.title, Icons.drawable.ic_wrench, Modifier, trailing = status, trailingColor = tint) {
+    val size =
+        call.output
+            .filterIsInstance<ToolOutput.Diff>()
+            .mapNotNull { it.patch }
+            .map(::patchSize)
+            .reduceOrNull { a, b -> (a.first + b.first) to (a.second + b.second) }
+    Foldable(
+        call.title,
+        kindIcon(call.kind),
+        Modifier,
+        titleFont = if (call.kind == "execute") JetBrainsMono else null,
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                size?.let { (added, removed) ->
+                    Text(
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(color = colors.added)) { append("+$added") }
+                            append(" ")
+                            withStyle(SpanStyle(color = colors.removed)) { append("−$removed") }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMono,
+                    )
+                }
+                ToolState(call.status)
+            }
+        },
+    ) {
         if (call.locations.isNotEmpty()) {
             Text(
                 call.locations.joinToString("\n"),
@@ -376,20 +452,24 @@ private fun Plan(
             plan.markdown?.let { Markdown(it) }
             for (item in plan.items) {
                 val done = item.status == "completed"
-                Text(
-                    (
-                        when (item.status) {
-                            "completed" -> "☑ "
-                            "in_progress" -> "▶ "
-                            else -> "☐ "
-                        }
-                    ) + item.content,
-                    style =
-                        MaterialTheme.typography.bodyMedium.copy(
-                            textDecoration = if (done) TextDecoration.LineThrough else null,
-                        ),
-                    color = if (done) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified,
-                )
+                val (icon, tint) =
+                    when (item.status) {
+                        "completed" -> Icons.drawable.ic_check to Tokens.colors.live
+                        "in_progress" -> Icons.drawable.ic_circle_dot to MaterialTheme.colorScheme.tertiary
+                        else -> Icons.drawable.ic_circle to MaterialTheme.colorScheme.outline
+                    }
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(painterResource(icon), null, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        item.content,
+                        style =
+                            MaterialTheme.typography.bodyMedium.copy(
+                                textDecoration = if (done) TextDecoration.LineThrough else null,
+                            ),
+                        color = if (done) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified,
+                    )
+                }
             }
         }
     }
@@ -464,11 +544,13 @@ private fun Foldable(
     title: String,
     icon: Int,
     modifier: Modifier,
-    trailing: String? = null,
-    trailingColor: Color = Color.Unspecified,
+    titleFont: FontFamily? = null,
+    trailing: (@Composable () -> Unit)? = null,
     body: @Composable () -> Unit,
 ) {
-    var open by rememberSaveable(title) { mutableStateOf(false) }
+    // Per entry, not per title: an agent renaming a tool call mid-turn must
+    // not shut what the user opened.
+    var open by rememberSaveable { mutableStateOf(false) }
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(10.dp),
@@ -492,13 +574,14 @@ private fun Foldable(
                 Text(
                     title,
                     style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = titleFont,
                     maxLines = if (open) Int.MAX_VALUE else 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 trailing?.let {
                     Spacer(Modifier.width(8.dp))
-                    Text(it, style = MaterialTheme.typography.labelSmall, color = trailingColor)
+                    it()
                 }
                 Icon(
                     painterResource(if (open) Icons.drawable.ic_chevron_down else Icons.drawable.ic_chevron_right),

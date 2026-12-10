@@ -43,7 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Approval
-import dev.wianger.collie.core.ChoiceKind
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Liveness
@@ -61,14 +60,7 @@ import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
 
 /** What an approval's choices draw as. */
-fun Approval.buttons() =
-    choices.map {
-        ChoiceButton(
-            it.id,
-            it.label,
-            it.kind == ChoiceKind.RejectOnce || it.kind == ChoiceKind.RejectAlways,
-        )
-    }
+fun Approval.buttons() = choices.map { ChoiceButton(it.id, it.label, rejects = it.rejects, lasting = it.lasting) }
 
 /** Decides an approval, saying in [snackbar] when the host does not take it. */
 suspend fun decide(

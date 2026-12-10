@@ -59,7 +59,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.wianger.collie.core.ChoiceKind
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Phase
 import dev.wianger.collie.core.SessionState
@@ -222,11 +221,7 @@ fun SessionScreen(
                     origin = null,
                     choices =
                         approval.choices.map {
-                            ChoiceButton(
-                                it.id,
-                                it.label,
-                                it.kind == ChoiceKind.RejectOnce || it.kind == ChoiceKind.RejectAlways,
-                            )
+                            ChoiceButton(it.id, it.label, rejects = it.rejects, lasting = it.lasting)
                         },
                     busy = approval.requestId in busy,
                     onChoose = { model.resolve(approval, it) },

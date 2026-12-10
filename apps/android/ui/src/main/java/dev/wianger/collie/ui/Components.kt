@@ -1,6 +1,7 @@
 package dev.wianger.collie.ui
 
 import android.text.format.DateUtils
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
@@ -78,6 +80,8 @@ data class ChoiceButton(
     val label: String,
     /** Rejecting choices draw quieter than allowing ones. */
     val rejects: Boolean,
+    /** A choice that answers every later time too draws quieter than one for this time. */
+    val lasting: Boolean = false,
 )
 
 /** An agent asking before it acts, with its choices. */
@@ -110,15 +114,28 @@ fun ApprovalCard(
             summary?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             command?.let { CodeBlock(if (cwd != null) "$cwd\n$ $it" else "$ $it") }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Allowing this once is the answer the card leads with; allowing it
+                // for good is weightier and quieter; saying no is quietest.
                 for (choice in choices) {
-                    if (choice.rejects) {
-                        OutlinedButton(onClick = { onChoose(choice.id) }, enabled = !busy) { Text(choice.label) }
-                    } else {
-                        Button(
-                            onClick = { onChoose(choice.id) },
-                            enabled = !busy,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
-                        ) { Text(choice.label) }
+                    val tertiary = MaterialTheme.colorScheme.tertiary
+                    when {
+                        choice.rejects ->
+                            TextButton(onClick = { onChoose(choice.id) }, enabled = !busy) {
+                                Text(choice.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        choice.lasting ->
+                            OutlinedButton(
+                                onClick = { onChoose(choice.id) },
+                                enabled = !busy,
+                                border = BorderStroke(1.dp, tertiary),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = tertiary),
+                            ) { Text(choice.label) }
+                        else ->
+                            Button(
+                                onClick = { onChoose(choice.id) },
+                                enabled = !busy,
+                                colors = ButtonDefaults.buttonColors(containerColor = tertiary),
+                            ) { Text(choice.label) }
                     }
                 }
             }

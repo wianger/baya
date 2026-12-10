@@ -1,25 +1,38 @@
 package dev.wianger.collie.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -32,6 +45,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TableBlock
@@ -108,12 +122,14 @@ private fun MarkdownBlock(
         is IndentedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), null)
         is HtmlBlock -> CodeBlock(node.literal.trimEnd('\n'), null)
         is BlockQuote ->
-            Row {
+            // As tall as what it quotes: the bar spans every line.
+            Row(Modifier.height(IntrinsicSize.Min)) {
                 Box(
                     Modifier
                         .width(3.dp)
-                        .background(colors.outlineVariant)
-                        .padding(vertical = 2.dp),
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(colors.outlineVariant),
                 )
                 Column(Modifier.padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (child in node.children()) MarkdownBlock(child, style.copy(color = colors.onSurfaceVariant))
@@ -145,28 +161,49 @@ private fun ListBlock(
     }
 }
 
-/** Code as written, scrolled sideways rather than wrapped. */
+/** Code as written, scrolled sideways rather than wrapped, with a way to copy it. */
 @Composable
 fun CodeBlock(
     code: String,
     language: String? = null,
     modifier: Modifier = Modifier,
 ) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     Column(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(Collie.colors.codeBackground)
-            .padding(10.dp),
+            .padding(start = 10.dp, end = 2.dp, bottom = 10.dp),
     ) {
-        language?.let {
-            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                language.orEmpty(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            // Android itself says it was copied.
+            IconButton(
+                onClick = {
+                    scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(language ?: "code", code))) }
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_copy),
+                    stringResource(R.string.copy),
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Text(
             code,
             style = CodeStyle,
             softWrap = false,
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            modifier = Modifier.padding(end = 8.dp).horizontalScroll(rememberScrollState()),
         )
     }
 }
