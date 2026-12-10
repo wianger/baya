@@ -2,15 +2,13 @@
   <clipPath id="tile"><rect width="108" height="108" rx="24"/></clipPath>
   <g clip-path="url(#tile)">
     <rect width="108" height="108" fill="#F4F1E9"/>
-    <path d="M8 108C10 95 19 84 32 79C38 84 46 87 54 88C62 87 70 84 76 79C89 84 98 95 100 108Z" fill="#303438"/>
-    <path d="M39 108L54 90L69 108Z" fill="#F4F1E9"/>
-    <path d="M27 47C25 38 24 26 25 15C25.5 12.5 27.5 12 29.5 13.5C36 19 42 26 46 33Z" fill="#303438"/>
-    <path d="M62 33C67 25 73 19.5 78.5 17C81.5 15.8 84.5 16.6 86.5 19C89 22 90.5 26 91 30.5C91.1 31.8 89.8 32.3 88.9 31.4C87.6 30 86.2 29 84.8 28.6C84.6 35 83.4 41.5 81 47Z" fill="#303438"/>
-    <path d="M80.5 18.6C82.6 21.5 84 25 84.8 28.6" fill="none" stroke="#F4F1E9" stroke-width="1.6" stroke-linecap="round"/>
-    <path d="M54 30C66 30 76 36 81 45C86 53 85 62 80 70C74 78 65 84 54 86C43 84 34 78 28 70C23 62 22 53 27 45C32 36 42 30 54 30Z" fill="#303438"/>
-    <path d="M52 31.5H56C56 41 57 50 59 57C63.5 61 66.5 67 65.5 73.5C64 80 59 84 54 84C49 84 44 80 42.5 73.5C41.5 67 44.5 61 49 57C51 50 52 41 52 31.5Z" fill="#F4F1E9"/>
-    <path d="M49.5 65.5C51 64 57 64 58.5 66C59 67.5 56.5 70.5 54 70.5C51.5 70.5 49 67.5 49.5 65.5Z" fill="#303438"/>
-    <path d="M37 48L43 52L37 56" fill="none" stroke="#F4F1E9" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M64.5 56L72 56" stroke="#E8912A" stroke-width="2.8" stroke-linecap="round"/>
+    <path d="M13.5 53C13.5 49.8 15.6 48 18.6 47.6L32 44.6C35.4 43.8 37.4 41.4 38.4 38C40 31.6 44.6 27 50.5 25.4C53 21.6 56 17.6 59.6 14.6L53.4 15.6C52.2 15.8 51.8 14.4 52.8 13.8L63.6 7.6C65.4 6.6 67.4 7.4 67.9 9.4C69.8 16.2 71.8 23.2 72.8 30C82 31 92 34.5 101 40C106 43 110 45 116 46.5L116 116L41 116C37 108 35 99 35.6 90C36.2 82 38.4 76 41 71.4C37.4 66.2 31.6 62.8 25 61.4C20.6 60.4 16.8 59.6 15 57.6C14 56.4 13.5 54.8 13.5 53Z" fill="#303438"/>
+    <path d="M38.6 42.6C37.4 45.4 35 47.2 31.6 48.2L22.4 50.8" fill="none" stroke="#F4F1E9" stroke-width="2.0" stroke-linecap="round"/>
+    <path d="M17.6 56.6C21.6 57.6 26 58 30.4 57.6" fill="none" stroke="#F4F1E9" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M56.8 14.4C59.2 15.2 61.4 16.8 62.8 19.2" fill="none" stroke="#F4F1E9" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M48.6 63.6C55 66.4 60.2 72 62.6 79.6C65.4 88.6 64.6 99 62 116" fill="none" stroke="#F4F1E9" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M66.4 76.4C73.6 71 82.4 68.6 92 68.6C100 68.6 108 70.4 116 73.4" fill="none" stroke="#F4F1E9" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M46.4 32.4L52.4 36.8L46.4 41.2" fill="none" stroke="#F4F1E9" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M55.6 41.2H63.2" fill="none" stroke="#F4F1E9" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 </svg>

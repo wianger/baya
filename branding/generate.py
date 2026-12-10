@@ -1,9 +1,11 @@
-"""Generate Collie's artwork from one geometry: a border collie, face on.
+"""Generate Collie's artwork from one geometry: a border collie in profile.
 
-Collie works beside herdr, so it is drawn in herdr's manner: one charcoal
-silhouette on a cream tile, with cream cut in for the collie's white blaze,
-muzzle and bib. Its eyes make a terminal prompt, `>` and an orange `_`: the
-cursor waiting for you. Run from the repository root:
+Collie works beside herdr, so it is drawn as herdr's own mark is: the same
+side view facing left, the same two colours, one charcoal mass on a cream
+tile that crops it, details carved in as cream lines, and an eye that is a
+terminal prompt. Where herdr's ram has a horn curl and `>-`, the collie has a
+folded ear, a white blaze down its muzzle, the edge of its ruff and `>_`.
+Run from the repository root:
 
     python branding/generate.py
 
@@ -13,7 +15,7 @@ monochrome for themed icons, background) and the notification icon
 `ic_collie` of `:core`, as vector drawables. Only the standard library is
 needed.
 """
-from math import hypot
+from math import atan2, cos, hypot, pi, sin
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -21,213 +23,292 @@ ANDROID = ROOT.parent / "apps/android"
 APP_RES = ANDROID / "app/src/main/res"
 CORE_RES = ANDROID / "core/src/main/res"
 
-# herdr's own colours: the ink and the tile of its mark, the accent of its site.
+# herdr's mark: its charcoal and its cream.
 INK = "#303438"
 CREAM = "#F4F1E9"
-ORANGE = "#E8912A"
 
-# 108-unit grid (the adaptive icon canvas), the dog drawn about x = 54.
-FACE = (
-    "M54 30C66 30 76 36 81 45C86 53 85 62 80 70C74 78 65 84 54 86"
-    "C43 84 34 78 28 70C23 62 22 53 27 45C32 36 42 30 54 30Z"
+# On the 108-unit tile, facing left; the body runs off the right and bottom
+# edges, which the tile's rounded corners crop. Absolute M/L/H/C only.
+BODY = (
+    # The nose, blunt and round; the bridge of the muzzle; the forehead.
+    "M13.5 53C13.5 49.8 15.6 48 18.6 47.6"
+    "L32 44.6C35.4 43.8 37.4 41.4 38.4 38C40 31.6 44.6 27 50.5 25.4"
+    # The ear: pointed, its tip folded forward.
+    "C53 21.6 56 17.6 59.6 14.6L53.4 15.6C52.2 15.8 51.8 14.4 52.8 13.8"
+    "L63.6 7.6C65.4 6.6 67.4 7.4 67.9 9.4C69.8 16.2 71.8 23.2 72.8 30"
+    # The back of the neck, out to the right edge.
+    "C82 31 92 34.5 101 40C106 43 110 45 116 46.5L116 116L41 116"
+    # The ruff, a thick mane down the front; under the jaw, back to the nose.
+    "C37 108 35 99 35.6 90C36.2 82 38.4 76 41 71.4"
+    "C37.4 66.2 31.6 62.8 25 61.4C20.6 60.4 16.8 59.6 15 57.6C14 56.4 13.5 54.8 13.5 53Z"
 )
-# The left ear stands; the right one stands with its tip folded over.
-EAR_LEFT = "M27 47C25 38 24 26 25 15C25.5 12.5 27.5 12 29.5 13.5C36 19 42 26 46 33Z"
-EAR_RIGHT = (
-    "M62 33C67 25 73 19.5 78.5 17C81.5 15.8 84.5 16.6 86.5 19C89 22 90.5 26 91 30.5"
-    "C91.1 31.8 89.8 32.3 88.9 31.4C87.6 30 86.2 29 84.8 28.6C84.6 35 83.4 41.5 81 47Z"
+# Carved lines: (path, width). None of them touch, so the one-colour layers
+# can cut every one out with an even-odd fill.
+LINES = (
+    # The white blaze down the muzzle.
+    ("M38.6 42.6C37.4 45.4 35 47.2 31.6 48.2L22.4 50.8", 2.0),
+    # The mouth.
+    ("M17.6 56.6C21.6 57.6 26 58 30.4 57.6", 1.8),
+    # The fold of the ear.
+    ("M56.8 14.4C59.2 15.2 61.4 16.8 62.8 19.2", 1.6),
+    # The ruff's edge, and the white collar round the neck.
+    ("M48.6 63.6C55 66.4 60.2 72 62.6 79.6C65.4 88.6 64.6 99 62 116", 2.4),
+    ("M66.4 76.4C73.6 71 82.4 68.6 92 68.6C100 68.6 108 70.4 116 73.4", 2.4),
 )
-FOLD = "M80.5 18.6C82.6 21.5 84 25 84.8 28.6"
-SHOULDERS = "M8 108C10 95 19 84 32 79C38 84 46 87 54 88C62 87 70 84 76 79C89 84 98 95 100 108Z"
-BLAZE = (
-    "M52 31.5H56C56 41 57 50 59 57C63.5 61 66.5 67 65.5 73.5C64 80 59 84 54 84"
-    "C49 84 44 80 42.5 73.5C41.5 67 44.5 61 49 57C51 50 52 41 52 31.5Z"
-)
-BIB = "M39 108L54 90L69 108Z"
-NOSE = "M49.5 65.5C51 64 57 64 58.5 66C59 67.5 56.5 70.5 54 70.5C51.5 70.5 49 67.5 49.5 65.5Z"
-# The eyes: a prompt and its cursor.
-PROMPT = ((37, 48), (43, 52), (37, 56))
-PROMPT_WIDTH = 2.6
-CURSOR = ((64.5, 56), (72, 56))
-CURSOR_WIDTH = 2.8
-FOLD_WIDTH = 1.6
+# The eye: a prompt and its cursor.
+EYE = ("M46.4 32.4L52.4 36.8L46.4 41.2", "M55.6 41.2H63.2")
+EYE_WIDTH = 2.8
 
-# The launcher shows a 72-unit circle of the canvas and keeps only 66 safe:
-# the dog is scaled and lowered until its ears are inside that.
-SAFE_SCALE = 0.74
-SAFE_DROP = 4
-ANCHOR = (54, 58)
+TILE_RADIUS = 24
+# The launcher shows the central 72 units of the 108-unit icon: the whole
+# tile is scaled onto them, so the launcher's mask crops the dog as the tile
+# does. The tip of the ear and the nose then lie inside the 66-unit circle
+# every launcher shape keeps.
+LAUNCHER_SCALE = 72 / 108
 
 
-def place(scale: float, drop: float = 0) -> str:
-    cx, cy = ANCHOR
-    return f"translate({cx} {cy + drop}) scale({scale}) translate({-cx} {-cy})"
+# --- Geometry: carved lines as shapes, for layers that can only cut holes.
+
+def parse(d: str):
+    """M/L/H/C path data → a list of polylines (cubics flattened)."""
+    tokens, i, cmd = [], 0, None
+    import re
+
+    for t in re.findall(r"[MLHCZ]|-?\d*\.?\d+", d):
+        tokens.append(t)
+    lines, point, current = [], None, []
+    while i < len(tokens):
+        t = tokens[i]
+        if t.isalpha():
+            cmd = t
+            i += 1
+            if cmd == "Z":
+                continue
+        if cmd == "M":
+            point = (float(tokens[i]), float(tokens[i + 1]))
+            i += 2
+            if current:
+                lines.append(current)
+            current = [point]
+            cmd = "L"
+        elif cmd == "L":
+            point = (float(tokens[i]), float(tokens[i + 1]))
+            i += 2
+            current.append(point)
+        elif cmd == "H":
+            point = (float(tokens[i]), point[1])
+            i += 1
+            current.append(point)
+        elif cmd == "C":
+            c1 = (float(tokens[i]), float(tokens[i + 1]))
+            c2 = (float(tokens[i + 2]), float(tokens[i + 3]))
+            end = (float(tokens[i + 4]), float(tokens[i + 5]))
+            i += 6
+            for k in range(1, 9):
+                s = k / 8
+                u = 1 - s
+                current.append(
+                    tuple(
+                        u**3 * p0 + 3 * u * u * s * p1 + 3 * u * s * s * p2 + s**3 * p3
+                        for p0, p1, p2, p3 in zip(point, c1, c2, end)
+                    )
+                )
+            point = end
+    if current:
+        lines.append(current)
+    return lines
 
 
-def polyline(points) -> str:
-    return "M" + "L".join(f"{x} {y}" for x, y in points)
-
-
-def chevron_outline() -> str:
-    """The prompt as a filled shape (mitred, square-ended), for layers that
-    can only cut holes."""
-    (ax, ay), (bx, by), (cx, cy) = PROMPT
-    h = PROMPT_WIDTH / 2
-
-    def unit(dx, dy):
-        n = hypot(dx, dy)
-        return dx / n, dy / n
-
-    u1 = unit(bx - ax, by - ay)
-    u2 = unit(cx - bx, cy - by)
-    n1 = (u1[1] * h, -u1[0] * h)
-    n2 = (u2[1] * h, -u2[0] * h)
-    # Ends extended by half the width, as a square cap would.
-    a = (ax - u1[0] * h, ay - u1[1] * h)
-    c = (cx + u2[0] * h, cy + u2[1] * h)
-    # The mitre at the point: where the offset edges meet.
-    bis = unit(n1[0] + n2[0], n1[1] + n2[1])
-    cos_half = (bis[0] * n1[0] + bis[1] * n1[1]) / h
-    m = h / cos_half
-    outer = (bx + bis[0] * m, by + bis[1] * m)
-    inner = (bx - bis[0] * m, by - bis[1] * m)
-    pts = [
-        (a[0] + n1[0], a[1] + n1[1]),
-        outer,
-        (c[0] + n2[0], c[1] + n2[1]),
-        (c[0] - n2[0], c[1] - n2[1]),
-        inner,
-        (a[0] - n1[0], a[1] - n1[1]),
+def arc(center, radius, start, end, step=pi / 6):
+    """Points on a circle from angle `start` to `end`, counter-clockwise in
+    the y-down frame turning by `end - start`."""
+    n = max(1, int(abs(end - start) / step))
+    return [
+        (center[0] + radius * cos(start + (end - start) * k / n),
+         center[1] + radius * sin(start + (end - start) * k / n))
+        for k in range(n + 1)
     ]
-    return "M" + "L".join(f"{x:.3f} {y:.3f}" for x, y in pts) + "Z"
 
 
-def cursor_outline() -> str:
-    (x0, y), (x1, _) = CURSOR
-    r = CURSOR_WIDTH / 2
-    return (
-        f"M{x0} {y - r}H{x1}A{r} {r} 0 0 1 {x1} {y + r}"
-        f"H{x0}A{r} {r} 0 0 1 {x0} {y - r}Z"
+def outline(points, width: float) -> str:
+    """A polyline stroked with round caps and joins, as one closed shape."""
+    h = width / 2
+    pts = [p for k, p in enumerate(points) if k == 0 or hypot(p[0] - points[k - 1][0], p[1] - points[k - 1][1]) > 1e-6]
+
+    def side(sign):
+        out = []
+        for k, p in enumerate(pts):
+            angles = []
+            if k > 0:
+                angles.append(atan2(p[1] - pts[k - 1][1], p[0] - pts[k - 1][0]))
+            if k < len(pts) - 1:
+                angles.append(atan2(pts[k + 1][1] - p[1], pts[k + 1][0] - p[0]))
+            normals = [a + sign * pi / 2 for a in angles]
+            if len(normals) == 2:
+                turn = (angles[1] - angles[0] + pi) % (2 * pi) - pi
+                if abs(turn) > pi / 9 and sign * turn < 0:
+                    # The outer side of a sharp corner: round it.
+                    out += arc(p, h, normals[0], normals[0] + turn)
+                    continue
+                if abs(turn) > pi / 9:
+                    # The inner side: where the two offset edges meet.
+                    mid = (normals[0] + normals[1]) / 2 if abs(normals[1] - normals[0]) < pi else (normals[0] + normals[1]) / 2 + pi
+                    m = h / max(cos(turn / 2), 0.2)
+                    out.append((p[0] + m * cos(mid), p[1] + m * sin(mid)))
+                    continue
+                mid = atan2(sin(normals[0]) + sin(normals[1]), cos(normals[0]) + cos(normals[1]))
+                out.append((p[0] + h * cos(mid), p[1] + h * sin(mid)))
+            else:
+                out.append((p[0] + h * cos(normals[0]), p[1] + h * sin(normals[0])))
+        return out
+
+    left = side(-1)
+    right = side(1)
+    a_end = atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0])
+    a_start = atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0])
+    ring = (
+        left
+        + arc(pts[-1], h, a_end - pi / 2, a_end + pi / 2)[1:-1]
+        + right[::-1]
+        + arc(pts[0], h, a_start + pi / 2, a_start + 3 * pi / 2)[1:-1]
     )
+    return "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in ring) + "Z"
 
 
-# One colour, the cream cut out: the face with its blaze, eyes and nose
-# (even-odd), the ears, and the shoulders with their bib.
-MONO = (
-    (EAR_LEFT, "nonZero"),
-    (EAR_RIGHT, "nonZero"),
-    (SHOULDERS + BIB, "evenOdd"),
-    (FACE + BLAZE + NOSE + chevron_outline() + cursor_outline(), "evenOdd"),
-)
+def carved() -> str:
+    """Every cream detail as closed shapes."""
+    shapes = [outline(line, w) for d, w in LINES for line in parse(d)]
+    shapes += [outline(line, EYE_WIDTH) for d in EYE for line in parse(d)]
+    return "".join(shapes)
 
 
-def svg_dog() -> str:
-    return f"""<path d="{SHOULDERS}" fill="{INK}"/>
-    <path d="{BIB}" fill="{CREAM}"/>
-    <path d="{EAR_LEFT}" fill="{INK}"/>
-    <path d="{EAR_RIGHT}" fill="{INK}"/>
-    <path d="{FOLD}" fill="none" stroke="{CREAM}" stroke-width="{FOLD_WIDTH}" stroke-linecap="round"/>
-    <path d="{FACE}" fill="{INK}"/>
-    <path d="{BLAZE}" fill="{CREAM}"/>
-    <path d="{NOSE}" fill="{INK}"/>
-    <path d="{polyline(PROMPT)}" fill="none" stroke="{CREAM}" stroke-width="{PROMPT_WIDTH}" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="{polyline(CURSOR)}" stroke="{ORANGE}" stroke-width="{CURSOR_WIDTH}" stroke-linecap="round"/>"""
+# One colour with the details cut through.
+MONO = BODY + carved()
+
+
+# --- SVG.
+
+def svg_strokes() -> str:
+    lines = "".join(
+        f'\n    <path d="{d}" fill="none" stroke="{CREAM}" stroke-width="{w}" stroke-linecap="round"/>'
+        for d, w in LINES
+    )
+    eye = "".join(
+        f'\n    <path d="{d}" fill="none" stroke="{CREAM}" stroke-width="{EYE_WIDTH}"'
+        ' stroke-linecap="round" stroke-linejoin="round"/>'
+        for d in EYE
+    )
+    return f'<path d="{BODY}" fill="{INK}"/>{lines}{eye}'
 
 
 def svg_mark() -> str:
     """The mark: the dog on herdr's cream tile, cropped by it."""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
-  <clipPath id="tile"><rect width="108" height="108" rx="24"/></clipPath>
+  <clipPath id="tile"><rect width="108" height="108" rx="{TILE_RADIUS}"/></clipPath>
   <g clip-path="url(#tile)">
     <rect width="108" height="108" fill="{CREAM}"/>
-    {svg_dog()}
+    {svg_strokes()}
   </g>
 </svg>
 """
 
 
+def launcher_transform() -> str:
+    return f"translate(54 54) scale({LAUNCHER_SCALE:.6f}) translate(-54 -54)"
+
+
 def svg_foreground() -> str:
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
-  <g transform="{place(SAFE_SCALE, SAFE_DROP)}">
-    {svg_dog()}
+  <g transform="{launcher_transform()}">
+    {svg_strokes()}
   </g>
 </svg>
 """
 
 
 def svg_monochrome() -> str:
-    paths = "".join(
-        f'\n    <path fill="#000" fill-rule="{"evenodd" if rule == "evenOdd" else "nonzero"}" d="{d}"/>'
-        for d, rule in MONO
-    )
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
-  <g transform="{place(SAFE_SCALE, SAFE_DROP)}">{paths}
+  <g transform="{launcher_transform()}">
+    <path fill="#000" fill-rule="evenodd" d="{MONO}"/>
   </g>
 </svg>
 """
 
 
+# --- Android vector drawables.
+
 def argb(color: str) -> str:
     return "#FF" + color.removeprefix("#").upper()
 
 
-HEADER = '<?xml version="1.0" encoding="utf-8"?>\n<!-- Generated by branding/generate.py; edit that file instead. -->\n'
+HEADER = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<!-- Generated by branding/generate.py; edit that file instead. -->\n"
+)
 
 
-def vector(body: str) -> str:
+# A one-colour layer can only show a carved line as a hole, so every line's
+# outline shares the body's even-odd path, well past lint's 800 characters
+# (the body alone is ~640). VectorDrawable cannot erase, so the path cannot
+# be split; these draw at icon sizes, where Android caches the bitmap.
+LONG_PATH = (
+    '    xmlns:tools="http://schemas.android.com/tools"\n'
+    '    tools:ignore="VectorPath"\n'
+)
+
+
+def vector(body: str, size: int = 108, viewport: int = 108, long_path: bool = False) -> str:
     return (
         HEADER
         + '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
-        '    android:width="108dp" android:height="108dp"\n'
-        '    android:viewportWidth="108" android:viewportHeight="108">\n'
+        + (LONG_PATH if long_path else "")
+        + f'    android:width="{size}dp" android:height="{size}dp"\n'
+        f'    android:viewportWidth="{viewport}" android:viewportHeight="{viewport}">\n'
         f"{body}"
         "</vector>\n"
     )
 
 
-def group(body: str) -> str:
-    """The dog, scaled and lowered into the launcher's safe circle."""
-    cx, cy = ANCHOR
+def launcher_group(body: str) -> str:
+    """The tile scaled onto the launcher's visible 72 units."""
+    offset = 54 * (1 - LAUNCHER_SCALE)
     return (
-        f'  <group android:translateX="{cx}" android:translateY="{cy + SAFE_DROP}">\n'
-        f'    <group android:scaleX="{SAFE_SCALE}" android:scaleY="{SAFE_SCALE}">\n'
-        f'      <group android:translateX="{-cx}" android:translateY="{-cy}">\n'
+        f'  <group android:translateX="{offset:.4f}" android:translateY="{offset:.4f}"'
+        f' android:scaleX="{LAUNCHER_SCALE:.6f}" android:scaleY="{LAUNCHER_SCALE:.6f}">\n'
         f"{body}"
-        "      </group>\n    </group>\n  </group>\n"
-    )
-
-
-def fill(d: str, color: str, rule: str = "nonZero") -> str:
-    return f'        <path android:pathData="{d}" android:fillColor="{argb(color)}" android:fillType="{rule}"/>\n'
-
-
-def stroke(d: str, color: str, width: float, join: bool = False) -> str:
-    joint = ' android:strokeLineJoin="round"' if join else ""
-    return (
-        f'        <path android:pathData="{d}" android:strokeColor="{argb(color)}"'
-        f' android:strokeWidth="{width}" android:strokeLineCap="round"{joint}/>\n'
+        "  </group>\n"
     )
 
 
 def vector_foreground() -> str:
+    lines = "".join(
+        f'    <path android:pathData="{d}" android:strokeColor="{argb(CREAM)}"'
+        f' android:strokeWidth="{w}" android:strokeLineCap="round"/>\n'
+        for d, w in LINES
+    )
+    eye = "".join(
+        f'    <path android:pathData="{d}" android:strokeColor="{argb(CREAM)}"'
+        f' android:strokeWidth="{EYE_WIDTH}" android:strokeLineCap="round"'
+        ' android:strokeLineJoin="round"/>\n'
+        for d in EYE
+    )
     return vector(
-        group(
-            fill(SHOULDERS, INK)
-            + fill(BIB, CREAM)
-            + fill(EAR_LEFT, INK)
-            + fill(EAR_RIGHT, INK)
-            + stroke(FOLD, CREAM, FOLD_WIDTH)
-            + fill(FACE, INK)
-            + fill(BLAZE, CREAM)
-            + fill(NOSE, INK)
-            + stroke(polyline(PROMPT), CREAM, PROMPT_WIDTH, join=True)
-            + stroke(polyline(CURSOR), ORANGE, CURSOR_WIDTH)
+        launcher_group(
+            f'    <path android:pathData="{BODY}" android:fillColor="{argb(INK)}"/>\n'
+            + lines
+            + eye
         )
     )
 
 
 def vector_monochrome() -> str:
-    return vector(group("".join(fill(d, "#000000", rule) for d, rule in MONO)))
+    return vector(
+        launcher_group(
+            f'    <path android:pathData="{MONO}" android:fillColor="#FF000000"'
+            ' android:fillType="evenOdd"/>\n'
+        ),
+        long_path=True,
+    )
 
 
 def vector_background() -> str:
@@ -235,19 +316,19 @@ def vector_background() -> str:
 
 
 def vector_status() -> str:
-    """The notification icon: the one-colour dog, white, its head filling a
-    24dp square (the shoulders run off its bottom edge)."""
-    return (
-        HEADER
-        + '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
-        '    android:width="24dp" android:height="24dp"\n'
-        '    android:viewportWidth="80" android:viewportHeight="80">\n'
-        '  <group android:translateX="-18" android:translateY="-11">\n'
-        + "".join(
-            f'    <path android:pathData="{d}" android:fillColor="#FFFFFFFF" android:fillType="{rule}"/>\n'
-            for d, rule in MONO
+    """The notification icon: the launcher's circle, the one-colour dog in
+    white, filling a 24dp square."""
+    return vector(
+        '  <group android:translateX="-18" android:translateY="-18">\n'
+        '    <clip-path android:pathData="M18 54A36 36 0 1 1 90 54A36 36 0 1 1 18 54Z"/>\n'
+        + launcher_group(
+            f'    <path android:pathData="{MONO}" android:fillColor="#FFFFFFFF"'
+            ' android:fillType="evenOdd"/>\n'
         )
-        + "  </group>\n</vector>\n"
+        + "  </group>\n",
+        size=24,
+        viewport=72,
+        long_path=True,
     )
 
 

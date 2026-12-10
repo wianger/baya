@@ -1,15 +1,15 @@
 # Collie artwork
 
-Collie works beside [herdr](https://herdr.dev), so its mark is drawn in
-herdr's manner: herdr's mark is a charcoal ram on a cream tile, with a
-terminal prompt for an eye; Collie's is the dog that herds them. A border
-collie, face on: one charcoal silhouette (`#303438`) on the same cream
-(`#F4F1E9`), with cream cut in for the white blaze, muzzle and bib, one ear
-standing and one tipped over. Its eyes are a prompt: `>`, and the cursor
-`_` in herdr's orange (`#E8912A`), waiting for you.
+Collie works beside [herdr](https://herdr.dev), and its mark is drawn as
+herdr's own: the same side view facing left, herdr's two colours (charcoal
+`#303438` on cream `#F4F1E9`), one heavy silhouette that the rounded tile
+crops, details carved in as cream lines, and a terminal prompt for an eye.
+Where herdr's ram has its horn curl and `>-`, Collie's border collie has a
+pointed ear with its tip folded forward, the white blaze down its muzzle,
+the edge of its ruff and white collar, and `>_`.
 
-Collie is not made by or affiliated with herdr; the colours are borrowed,
-the drawing is Collie's own.
+Collie is not made by or affiliated with herdr; the colours and manner are
+borrowed, the drawing is Collie's own.
 
 Everything comes from one geometry in `generate.py`. Run it from the
 repository root after any change (standard library only):
@@ -26,14 +26,16 @@ It writes:
 - the Android app's adaptive launcher icon,
   `apps/android/app/src/main/res/mipmap-anydpi/ic_launcher.xml`, with its
   layers in `drawable/`:
-  - `ic_launcher_foreground`;
-  - `ic_launcher_monochrome`, for themed icons, where every cream detail is a
-    hole (even-odd fill; the prompt and cursor as outlines);
+  - `ic_launcher_foreground`: the whole tile scaled onto the 72 units a
+    launcher shows, so its mask crops the dog as the tile does;
+  - `ic_launcher_monochrome`, for themed icons: one colour, every carved
+    line cut through;
   - `ic_launcher_background`, plain cream;
 - `ic_collie` in `apps/android/core/src/main/res/drawable/`, the
-  notification icon: the monochrome dog, white, its head filling the square.
+  notification icon: the launcher's circle in white, the lines cut through.
 
-The launcher shows only the central 72 of 108 units, in a circle, and
-guarantees 66: the dog is scaled (0.74) and lowered (4 units) until the
-tips of its ears are inside that circle. The shoulders run off the bottom,
-as a portrait's do.
+One-colour layers can only show a line as a hole, so the generator turns
+each carved line into its outline (curves flattened, round caps and joins)
+and cuts them all with an even-odd fill. That is why no two lines touch: the
+ruff's edge and the collar stop short of each other, as herdr's horn curl
+leaves gaps.
