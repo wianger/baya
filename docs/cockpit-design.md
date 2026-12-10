@@ -965,4 +965,14 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - 正文原写“RTT 飙升时通知客户端降档”：降档需要重新 launch，会断开画面；改为提示，由用户决定。
   - 输入只做触摸直通（不做鼠标模拟）：Windows 的触摸手势与手机的使用方式一致，也省去一套指针加速与手势状态机。主机不支持触摸事件时拒绝开始，而不是悄悄退化。
 - **测试**：e2e `the_engine_asks_for_the_desktop`（手机引擎经真 cockpitd 到假屏幕后端的 start/pair/stop）；`PairingTest` 对一个实现 Sunshine 一侧的假主机走完整配对（正确 PIN、错误 PIN 后解除配对、冒充者签名、旧代际、忙）；`WireTest` 覆盖应答解析与按键映射。
+- **真机验证**（Pixel 10a 经 FlClash tsnet 直连用户笔记本；Windows 节点由用户打上 `tag:cockpit-host`）：
+  - 首次打开：手机生成 PIN、主机代填，配对完成；串流 HEVC 2424x1080@60（`c2.exynos.hevc.decoder`），连上后 800 ms 出第一帧。Sunshine 采集 2424x1080@60 的虚拟显示器（位于 x=2560），内屏始终 2560x1440@240。
+  - 触摸点开开始菜单；拼音输入法候选上屏后“notepad”与“你好”原样到达主机搜索框（UTF-8 文本）；退格、Esc 作为按键生效；返回手势先收起键盘、不离开桌面。
+  - 关闭、或按 Home 退到后台：停流、`/cancel`、虚拟显示器下桌，内屏不变。第二次打开无需配对，点按到出画 6.8 s，其中约 5 s 是 Sunshine 在 launch 时重新探测编码器。
+  - 经中继的预设未在真机上走到（手机到主机始终直连），由单元测试覆盖路径到预设的选择。
+- **真机上发现并修正**：
+  - Android 默认禁止明文 HTTP，而配对与 HTTPS 端口发现只能走明文：`:moonlight-bridge` 的清单允许明文（网络安全配置无法按 Tailnet 地址段放行；应用其余流量都走 Rust 自己的套接字）。
+  - TLS 1.3 下 Conscrypt 用 Keystore 密钥做 RSA-PSS 签名时，自己填充、再请密钥做裸 RSA：客户端密钥加上 `PURPOSE_DECRYPT` 与 `ENCRYPTION_PADDING_NONE`。
+  - `HttpURLConnection` 把读完的连接留在 keep-alive 池里，而 Sunshine 的 HTTPS 一直服务这条闲置连接、不再接受新的，此后任何 HTTPS 握手都挂起（直到重启 Sunshine）：每个请求带 `Connection: close`。
+  - 键盘改为覆盖画面底部（不再整体缩小画面），键盘按钮按输入法实际可见与否切换；错误页的“返回”在黑底上改为白色。
 

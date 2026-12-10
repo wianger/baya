@@ -103,8 +103,13 @@ internal class KeystoreIdentity private constructor(
             val now = System.currentTimeMillis()
             val spec =
                 KeyGenParameterSpec
-                    .Builder(ALIAS, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
-                    .setAlgorithmParameterSpec(RSAKeyGenParameterSpec(BITS, RSAKeyGenParameterSpec.F4))
+                    .Builder(
+                        ALIAS,
+                        // Decrypting is how TLS 1.3 signs with it: Conscrypt pads for
+                        // RSA-PSS itself and asks the key for raw RSA.
+                        KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY or KeyProperties.PURPOSE_DECRYPT,
+                    ).setAlgorithmParameterSpec(RSAKeyGenParameterSpec(BITS, RSAKeyGenParameterSpec.F4))
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     // SHA-256 for pairing; the rest, and no digest, for TLS's handshakes.
                     .setDigests(
                         KeyProperties.DIGEST_NONE,

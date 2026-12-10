@@ -125,6 +125,9 @@ internal class HttpTransport(
         connection.connectTimeout = CONNECT_TIMEOUT_MS
         connection.readTimeout = if (waitForPerson) 0 else READ_TIMEOUT_MS
         connection.useCaches = false
+        // Sunshine serves a kept-alive HTTPS connection to the end and takes
+        // no other meanwhile; one request per connection, closed after it.
+        connection.setRequestProperty("Connection", "close")
         if (connection is HttpsURLConnection) {
             val pinned = serverCert ?: throw MoonlightException("the host's streamer is not paired")
             connection.sslSocketFactory = tls(pinned)

@@ -1,1 +1,13 @@
-<manifest />
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A streamer is paired, and its HTTPS port learned, over plain HTTP: until
+  pairing ends there is no certificate to trust. A network security config
+  cannot name the Tailnet's address range, so cleartext is allowed outright;
+  this module's HTTP is the app's only, everything else goes through the
+  Rust core's own sockets.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application android:usesCleartextTraffic="true" />
+</manifest>

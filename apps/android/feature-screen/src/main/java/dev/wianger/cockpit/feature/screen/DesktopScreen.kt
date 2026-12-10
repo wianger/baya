@@ -10,13 +10,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,6 +59,7 @@ private const val SLOW_RTT_MS = 250
  * [host]'s desktop on the whole screen, sideways: a screen the host puts up
  * beside its own at this phone's size, streamed while this is shown.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DesktopScreen(
     cockpit: Cockpit,
@@ -91,7 +95,8 @@ fun DesktopScreen(
         if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return@Box
         val (width, height) = remember(activity) { streamSize(activity) }
         var view by remember { mutableStateOf<StreamView?>(null) }
-        var typing by remember { mutableStateOf(false) }
+        // As the keyboard is, however it came or went.
+        val typing = WindowInsets.isImeVisible
         AndroidView(
             factory = {
                 StreamView(
@@ -106,7 +111,8 @@ fun DesktopScreen(
                 ).also { created -> view = created }
             },
             update = { it.connection = connection },
-            modifier = Modifier.fillMaxSize().imePadding(),
+            // The keyboard covers the desktop's bottom rather than shrinking all of it.
+            modifier = Modifier.fillMaxSize(),
         )
         when (val shown = state) {
             Desktop.Waiting -> Progress(stringResource(R.string.desktop_starting))
@@ -123,10 +129,7 @@ fun DesktopScreen(
                             else -> null
                         },
                     typing = typing,
-                    onKeyboard = {
-                        typing = !typing
-                        if (typing) view?.showKeyboard() else view?.hideKeyboard()
-                    },
+                    onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
                     onClose = onBack,
                 )
             }
@@ -188,7 +191,10 @@ private fun Stopped(
             modifier = Modifier.widthIn(max = 560.dp),
         )
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedButton(onClick = onBack) { Text(stringResource(R.string.desktop_back)) }
+            OutlinedButton(
+                onClick = onBack,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+            ) { Text(stringResource(R.string.desktop_back)) }
             Button(onClick = retry) { Text(stringResource(R.string.desktop_retry)) }
         }
     }
