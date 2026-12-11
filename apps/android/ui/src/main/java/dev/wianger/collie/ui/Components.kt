@@ -1,35 +1,42 @@
 package dev.wianger.collie.ui
 
 import android.text.format.DateUtils
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -73,70 +80,62 @@ fun EmptyState(
     }
 }
 
-/** One choice of an approval, as the card shows it. */
-@Immutable
-data class ChoiceButton(
-    val id: String,
-    val label: String,
-    /** Rejecting choices draw quieter than allowing ones. */
-    val rejects: Boolean,
-    /** A choice that answers every later time too draws quieter than one for this time. */
-    val lasting: Boolean = false,
-)
-
-/** An agent asking before it acts, with its choices. */
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * Two or three choices in one pill; the chosen one's capsule slides under
+ * the labels to it, on a spring that can turn mid-way.
+ */
 @Composable
-fun ApprovalCard(
-    title: String,
-    summary: String?,
-    command: String?,
-    cwd: String?,
-    origin: String?,
-    choices: List<ChoiceButton>,
-    busy: Boolean,
-    onChoose: (String) -> Unit,
+fun SegmentedPill(
+    options: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Card(
-        modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+    val haptics = LocalHapticFeedback.current
+    BoxWithConstraints(
+        modifier
+            .fillMaxWidth()
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .padding(4.dp),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            origin?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        val width = maxWidth / options.size
+        val offset by animateDpAsState(width * selected, CollieMotion.snappy(), label = "capsule")
+        Box(
+            Modifier
+                .offset { IntOffset(offset.roundToPx(), 0) }
+                .width(width)
+                .height(36.dp)
+                .shadow(1.dp, CircleShape)
+                .background(Collie.colors.raised, CircleShape),
+        )
+        Row(Modifier.selectableGroup()) {
+            options.forEachIndexed { index, label ->
+                val ink by animateColorAsState(
+                    if (index ==
+                        selected
+                    ) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    tween(140),
+                    label = "ink",
                 )
-            }
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            summary?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            command?.let { CodeBlock(if (cwd != null) "$cwd\n$ $it" else "$ $it") }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Allowing this once is the answer the card leads with; allowing it
-                // for good is weightier and quieter; saying no is quietest.
-                for (choice in choices) {
-                    val tertiary = MaterialTheme.colorScheme.tertiary
-                    when {
-                        choice.rejects ->
-                            TextButton(onClick = { onChoose(choice.id) }, enabled = !busy) {
-                                Text(choice.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .selectable(selected = index == selected, role = Role.Tab) {
+                            if (index != selected) {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                onSelect(index)
                             }
-                        choice.lasting ->
-                            OutlinedButton(
-                                onClick = { onChoose(choice.id) },
-                                enabled = !busy,
-                                border = BorderStroke(1.dp, tertiary),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = tertiary),
-                            ) { Text(choice.label) }
-                        else ->
-                            Button(
-                                onClick = { onChoose(choice.id) },
-                                enabled = !busy,
-                                colors = ButtonDefaults.buttonColors(containerColor = tertiary),
-                            ) { Text(choice.label) }
-                    }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(label, style = MaterialTheme.typography.labelLarge, color = ink)
                 }
             }
         }

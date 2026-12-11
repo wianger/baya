@@ -9,7 +9,7 @@
     <string name="inbox_empty">还没有会话。点“新会话”开始一个。</string>
     <string name="inbox_no_agents">已连接的主机都没有配置 Agent。在主机的 collie.toml 中加入 [agents.&lt;名字&gt;]，就能从这里开始会话。</string>
     <string name="inbox_untitled">未命名会话</string>
-    <string name="inbox_running">第 %1$d 轮进行中</string>
+    <string name="inbox_running">运行中</string>
     <string name="inbox_idle">空闲</string>
     <string name="inbox_ended">已结束</string>
     <string name="inbox_queued">%1$d 条排队</string>
@@ -25,4 +25,17 @@
     <string name="new_base">基准修订（默认 HEAD）</string>
     <string name="new_prompt">第一条提示（可选）</string>
     <string name="new_start">开始</string>
+    <string name="inbox_by_host">按主机</string>
+    <string name="inbox_recent">最近</string>
+    <string name="inbox_waiting">等你处理</string>
+    <string name="inbox_open">打开</string>
+    <string name="inbox_sending">发送中…</string>
+    <string name="inbox_allow">允许</string>
+    <string name="inbox_deny">拒绝</string>
+    <string name="inbox_offline">离线</string>
+    <string name="inbox_direct">直连</string>
+    <string name="inbox_relay">中继 · %1$s</string>
+    <plurals name="inbox_host_waiting">
+        <item quantity="other">%d 个待处理</item>
+    </plurals>
 </resources>

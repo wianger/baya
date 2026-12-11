@@ -9,7 +9,7 @@
     <string name="inbox_empty">No sessions yet. Start one with New session.</string>
     <string name="inbox_no_agents">None of your hosts has an agent configured. Add an [agents.&lt;name&gt;] table to a host\'s collie.toml to start sessions from here.</string>
     <string name="inbox_untitled">Untitled session</string>
-    <string name="inbox_running">Turn %1$d running</string>
+    <string name="inbox_running">Running</string>
     <string name="inbox_idle">Idle</string>
     <string name="inbox_ended">Ended</string>
     <string name="inbox_queued">%1$d queued</string>
@@ -25,4 +25,18 @@
     <string name="new_base">Base revision (default HEAD)</string>
     <string name="new_prompt">First prompt (optional)</string>
     <string name="new_start">Start</string>
+    <string name="inbox_by_host">By host</string>
+    <string name="inbox_recent">Recent</string>
+    <string name="inbox_waiting">Waiting on you</string>
+    <string name="inbox_open">Open</string>
+    <string name="inbox_sending">Sending…</string>
+    <string name="inbox_allow">Allow</string>
+    <string name="inbox_deny">Deny</string>
+    <string name="inbox_offline">Offline</string>
+    <string name="inbox_direct">Direct</string>
+    <string name="inbox_relay">Relay · %1$s</string>
+    <plurals name="inbox_host_waiting">
+        <item quantity="one">%d waiting</item>
+        <item quantity="other">%d waiting</item>
+    </plurals>
 </resources>
