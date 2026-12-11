@@ -54,6 +54,23 @@ store open, a full `view()` per frame in `mobile-ffi`, and a 5 s timer per
 host while the phone is away. These need measuring first: a reproducible
 benchmark of one long streamed reply, end to end.
 
+`cargo xtask bench` (`testkit/tests/stream.rs`) is that benchmark: the fake
+agent streams thinking and a reply through a real worker, collied and the
+phone's engine. `COLLIE_BENCH_CHUNKS`, `_PACE` (chunks a second),
+`_HISTORY` (turns before) and `_FOLLOW=0` (phone not following) vary it.
+Figures below: 32 cores, WSL2; "paced" is 2000 + 2000 chunks at 200/s.
+
+| | Item | Where | Check |
+|---|---|---|---|
+| ☑ | The worker copied, compared and encoded the whole message for every chunk: quadratic (32 000 + 32 000 chunks, 7.6 s of worker CPU). Messages grow in place; the batcher keeps changed keys and streamed bytes; versions are copied out once per write. 2.5 s, linear | `acp-worker/src/fold.rs`, `store-sqlite/src/batch.rs` | measured |
+| ☑ | A delta was sent after the written message that included it, so every follower asked for a snapshot and resubscribed every 4 KiB (Gemini's review). Live frames go first; runtime test | `acp-worker/src/runtime.rs` | fixed |
+| ☑ | A worker ran a thread per core for one session: a third of its CPU at a model's pace went to waking them. One thread: 1.17 s → 0.75 s paced. Its writers are now waited on at exit, so the last reply is not lost (Windows CI) | `acp-worker/src/{main,serve}.rs` | measured |
+| ☑ | The phone rebuilt, converted and compared the whole session every frame: 1.1 ms a frame with 201 turns of history. The reducer stamps changes; the app is told only what changed. 0.4 ms; property-tested | `core-reducer`, `mobile-ffi` | measured |
+| ☒ | One write instead of two per IPC frame (Gemini): no measurable change, not kept | `ipc-local` | measured |
+| ☒ | Capping collied's runtime threads (Gemini): no measurable change on the host, not kept | `collied` | measured |
+| ☐ | What is left of the worker's cost at a model's pace (~150 µs a chunk) is the wake-up path through agent-client-protocol; needs a profiler (perf_event_paranoid) | `acp-worker` | to profile |
+| ☐ | `synchronous = FULL`, a thread per store open, the 5 s away timer per host | round-0 §5 | to measure |
+
 ## Phase C — setup and operations
 
 Claude #1 and round-0 §2.3 and §9:
