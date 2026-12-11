@@ -69,7 +69,10 @@ Figures below: 32 cores, WSL2; "paced" is 2000 + 2000 chunks at 200/s.
 | ☒ | One write instead of two per IPC frame (Gemini): no measurable change, not kept | `ipc-local` | measured |
 | ☒ | Capping collied's runtime threads (Gemini): no measurable change on the host, not kept | `collied` | measured |
 | ☐ | What is left of the worker's cost at a model's pace (~150 µs a chunk) is the wake-up path through agent-client-protocol; needs a profiler (perf_event_paranoid) | `acp-worker` | to profile |
-| ☐ | `synchronous = FULL`, a thread per store open, the 5 s away timer per host | round-0 §5 | to measure |
+| ☑ | Every turn's end re-indexed the session from its whole log: host CPU per 50 short turns grew 180 → 840 ms by turn 250. Only what the turn added is indexed, one update of a session at a time (Gemini: text before the entry; no older update after a newer one). Flat at ~130 ms; tested against a full rebuild | `store-sqlite/src/reconcile.rs`, `collied/src/daemon/clients.rs` | measured |
+| ☒ | `synchronous = NORMAL`: the worker writes a batch at most every 250 ms, and the flat-out run is bound by the agent, not by fsync; FULL keeps the last batch through a power loss. Kept | `store-sqlite/src/db.rs` | measured |
+| ☒ | A thread per store open: collied opens a log on connect, on a pending-approval read and at a turn's end; with the indexing above, a turn's end costs ~1.2 ms in all. Not worth a pool | `store-sqlite/src/db.rs` | measured |
+| ☒ | The 5 s timer per host while away: already gone, links are checked every 120 s while the app is away | `mobile-ffi/src/engine` | checked |
 
 ## Phase C — setup and operations
 
