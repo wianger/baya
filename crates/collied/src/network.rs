@@ -140,12 +140,14 @@ pub async fn run(
             }
         }
     });
-    let _ = reports.send(Report::Online(
-        me.addrs
+    let _ = reports.send(Report::Online {
+        name: me.label.clone(),
+        addrs: me
+            .addrs
             .iter()
             .map(|ip| SocketAddr::new(*ip, COLLIE_PORT))
             .collect(),
-    ));
+    });
     while let Ok((link, peer)) = listener.accept().await {
         peers.serve(link, known(&peer));
     }

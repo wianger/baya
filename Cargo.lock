@@ -622,6 +622,8 @@ name = "collie-config"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
 ]
@@ -3712,6 +3714,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
+ "collie-config",
  "collied",
  "core-ports",
  "core-reducer",

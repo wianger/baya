@@ -33,6 +33,10 @@ pub(crate) struct PeerStatus {
     #[serde(rename = "ID")]
     pub(crate) id: String,
     pub(crate) host_name: String,
+    /// The MagicDNS name, `desk.tail1234.ts.net.`: unlike the host name,
+    /// unique in the Tailnet.
+    #[serde(default, rename = "DNSName")]
+    pub(crate) dns_name: String,
     #[serde(default, rename = "TailscaleIPs")]
     pub(crate) tailscale_ips: Option<Vec<IpAddr>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,7 +134,7 @@ mod tests {
     fn reads_tailscaled_json() {
         let status: Status = serde_json::from_str(
             r#"{"Version":"1.104.5","BackendState":"Running","TailscaleIPs":["100.64.0.1"],
-            "Self":{"ID":"nSelf1CNTRL","HostName":"ws","TailscaleIPs":["100.64.0.1","fd7a:115c:a1e0::1"],
+            "Self":{"ID":"nSelf1CNTRL","HostName":"ws","DNSName":"ws-1.tail.ts.net.","TailscaleIPs":["100.64.0.1","fd7a:115c:a1e0::1"],
                     "UserID":7,"Tags":["tag:collie-host"],"CurAddr":"","Relay":"tok","Online":true},
             "Peer":{"nodekey:ab":{"ID":"nPhone1CNTRL","HostName":"pixel","TailscaleIPs":["100.64.0.2"],
                     "UserID":7,"CurAddr":"192.168.1.9:41641","Relay":"tok","PeerRelay":""},
@@ -141,6 +145,7 @@ mod tests {
         .unwrap();
         assert_eq!(status.backend_state, "Running");
         let me = status.self_.unwrap();
+        assert_eq!(me.dns_name, "ws-1.tail.ts.net.");
         assert_eq!(me.tags.unwrap(), ["tag:collie-host"]);
         assert_eq!(me.tailscale_ips.unwrap().len(), 2);
         let peers = status.peer.unwrap();

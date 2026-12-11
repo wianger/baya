@@ -85,8 +85,13 @@ pub enum Report {
         holding: Vec<String>,
     },
     Warning(String),
-    /// The host is on the Tailnet, reachable at these addresses.
-    Online(Vec<std::net::SocketAddr>),
+    /// The host is on the Tailnet as `name`, reachable at these addresses.
+    Online {
+        name: String,
+        addrs: Vec<std::net::SocketAddr>,
+    },
+    /// The host is off the network until collied starts again.
+    Offline(String),
 }
 
 /// Where the daemon keeps its state and how often it looks.
@@ -699,7 +704,7 @@ where
             Report::Lost { session, .. } | Report::Unresponsive { session, .. } => {
                 self.touch(*session);
             }
-            Report::Warning(_) | Report::Online(_) => {}
+            Report::Warning(_) | Report::Online { .. } | Report::Offline(_) => {}
         }
         let _ = self.reports.send(report);
     }

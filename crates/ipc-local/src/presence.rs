@@ -116,8 +116,12 @@ impl RootLock {
             .ok()
             .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_default();
+        // Whole or not at all: a reader never finds it half written.
         let holder = run_dir.join(ROOT_HOLDER);
-        fs::write(&holder, format!("{} {program}\n", std::process::id()))
+        let pid = std::process::id();
+        let staged = run_dir.join(format!("{ROOT_HOLDER}.{pid}"));
+        fs::write(&staged, format!("{pid} {program}\n"))
+            .and_then(|()| fs::rename(&staged, &holder))
             .map_err(|e| io_error(&holder, &e))?;
         Ok(Self { _lock: lock })
     }

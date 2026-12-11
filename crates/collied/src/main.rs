@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use collie_config::status::{self, Network, Status};
 use collied::daemon::{self, Report, Settings};
 use collied::front::Front;
 use core_schema::hex::hex;
@@ -158,7 +159,7 @@ fn line(report: Report) -> String {
             format!("unresponsive {} {}", hex(&session.0), holding.join(","))
         }
         Report::Warning(text) => format!("warning {text}"),
-        Report::Online(addrs) => {
+        Report::Online { addrs, .. } => {
             let mut text = "online".to_owned();
             for addr in addrs {
                 text.push(' ');
@@ -166,6 +167,52 @@ fn line(report: Report) -> String {
             }
             text
         }
+        Report::Offline(why) => format!("offline {why}"),
+    }
+}
+
+/// `<root>/run/status.json`, kept up to date with the reports.
+struct Standing {
+    run: PathBuf,
+    status: Status,
+}
+
+impl Standing {
+    fn new(root: &std::path::Path, agents: Vec<String>) -> Self {
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        Self {
+            run: root.join("run"),
+            status: Status {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_at,
+                agents,
+                network: Network::Joining,
+            },
+        }
+    }
+
+    /// Writes the status; what went wrong, for the log.
+    fn write(&self) -> Option<String> {
+        self.status
+            .write(&self.run)
+            .err()
+            .map(|e| format!("warning cannot write {}: {e}", status::FILE))
+    }
+
+    /// Takes in `report`; what went wrong writing the status, if it changed.
+    fn heard(&mut self, report: &Report) -> Option<String> {
+        self.status.network = match report {
+            Report::Online { name, addrs } => Network::Joined {
+                name: name.clone(),
+                addrs: addrs.iter().map(ToString::to_string).collect(),
+            },
+            Report::Offline(why) => Network::Offline { why: why.clone() },
+            _ => return None,
+        };
+        self.write()
     }
 }
 
@@ -268,6 +315,10 @@ fn main() -> ExitCode {
             Err(e) => return stop(&mut log, &e),
         };
         let daemon = with_remote_desktop(daemon);
+        let mut standing = Standing::new(
+            daemon.root(),
+            daemon.config().agents.keys().cloned().collect(),
+        );
         let host_line = format!("host {host}");
         let runtime = term_herdr::HerdrRuntime::new(term_herdr::HcCommand {
             program: daemon.config().terminal.hc.clone(),
@@ -294,14 +345,20 @@ fn main() -> ExitCode {
                 Err(e) => Err(e),
             };
             if let Err(e) = ran {
-                let _ = warnings.send(Report::Warning(format!("off the network: {e}")));
+                let _ = warnings.send(Report::Offline(e));
             }
         });
         if log.line(&host_line).is_err() {
             return ExitCode::SUCCESS;
         }
+        if let Some(problem) = standing.write()
+            && log.line(&problem).is_err()
+        {
+            return ExitCode::SUCCESS;
+        }
         while let Some(report) = seen.recv().await {
-            if log.line(&line(report)).is_err() {
+            let problem = standing.heard(&report);
+            if log.line(&line(report)).is_err() || problem.is_some_and(|p| log.line(&p).is_err()) {
                 break;
             }
         }

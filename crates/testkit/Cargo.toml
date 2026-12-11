@@ -17,6 +17,7 @@ tokio = { workspace = true, features = ["net", "io-util"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
+collie-config = { path = "../collie-config" }
 collied = { path = "../collied" }
 desktop-tui = { path = "../desktop-tui" }
 core-reducer = { path = "../core-reducer" }

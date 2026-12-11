@@ -25,7 +25,7 @@ pub struct TailnetConfig {
 pub struct Peer {
     pub id: DeviceId,
     pub role: PeerRole,
-    /// Its host name.
+    /// Its MagicDNS name without the Tailnet's domain: `desk`.
     pub label: String,
     pub addrs: Vec<IpAddr>,
 }
@@ -66,7 +66,7 @@ impl TailnetConfig {
         Some(Peer {
             id: device_id(&status.id)?,
             role,
-            label: status.host_name.clone(),
+            label: short_name(&status.dns_name, &status.host_name),
             addrs: status.tailscale_ips.clone().unwrap_or_default(),
         })
     }
@@ -82,13 +82,24 @@ impl TailnetConfig {
         Some(Peer {
             id: device_id(&node.stable_id)?,
             role,
-            label: node.name.split('.').next().unwrap_or_default().to_owned(),
+            label: short_name(&node.name, ""),
             addrs: node
                 .addresses
                 .iter()
                 .filter_map(|a| a.split('/').next()?.parse().ok())
                 .collect(),
         })
+    }
+}
+
+/// A node's MagicDNS name without the Tailnet's domain: what the
+/// Tailnet's devices reach it by. Tailscale renames a node whose host name
+/// another node has (`desk-1`), so the host name is only the fallback for
+/// a node without one.
+fn short_name(dns_name: &str, host_name: &str) -> String {
+    match dns_name.split('.').next() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => host_name.to_owned(),
     }
 }
 
@@ -163,5 +174,31 @@ mod tests {
             ..node
         };
         assert_eq!(config().peer_of_whois(&odd), None);
+    }
+
+    #[test]
+    fn a_node_is_called_what_its_name_resolves_as() {
+        // Tailscale named the second "desk" desk-1: both routes say so.
+        let status = PeerStatus {
+            id: "nDesk2CNTRL".to_owned(),
+            host_name: "desk".to_owned(),
+            dns_name: "desk-1.tail1234.ts.net.".to_owned(),
+            tags: Some(vec!["tag:collie-host".to_owned()]),
+            ..PeerStatus::default()
+        };
+        let whois = WhoIsNode {
+            stable_id: "nDesk2CNTRL".to_owned(),
+            name: "desk-1.tail1234.ts.net.".to_owned(),
+            tags: Some(vec!["tag:collie-host".to_owned()]),
+            ..WhoIsNode::default()
+        };
+        assert_eq!(config().peer_of_status(&status).unwrap().label, "desk-1");
+        assert_eq!(config().peer_of_whois(&whois).unwrap().label, "desk-1");
+        // Without MagicDNS, the host name.
+        let plain = PeerStatus {
+            dns_name: String::new(),
+            ..status
+        };
+        assert_eq!(config().peer_of_status(&plain).unwrap().label, "desk");
     }
 }

@@ -9,6 +9,7 @@
 
 mod support;
 
+use collie_config::status::{Network, Status};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -90,9 +91,20 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     // The first start waits for the Tailnet, which names the host.
     let mut daemon = Daemon::start(&root);
     assert_eq!(daemon.line("host "), "Hnet");
+    let at = SocketAddr::new(host.ips[0], COLLIE_PORT).to_string();
+    assert_eq!(daemon.line("online "), at);
+    // What collie doctor reads: this collied, on the Tailnet.
+    let status = Status::read(&root.join("run")).unwrap().unwrap();
     assert_eq!(
-        daemon.line("online "),
-        SocketAddr::new(host.ips[0], COLLIE_PORT).to_string()
+        (status.version.as_str(), status.agents, status.network),
+        (
+            env!("CARGO_PKG_VERSION"),
+            vec!["echo".to_owned()],
+            Network::Joined {
+                name: "hnet".to_owned(),
+                addrs: vec![at],
+            }
+        )
     );
     assert_eq!(
         std::fs::read_to_string(root.join("host")).unwrap().trim(),
@@ -189,12 +201,16 @@ async fn another_node_never_serves_this_hosts_data() {
     // The data belong to Hold: the daemon runs for them, off the network.
     let daemon = Daemon::start(&root);
     assert_eq!(daemon.line("host "), "Hold");
-    let warning = daemon.line("warning off the network: ");
+    let why = daemon.line("offline ");
     assert!(
-        warning.contains("Hnew")
-            && warning.contains("Hold")
-            && warning.contains("move the data directory aside"),
-        "{warning}"
+        why.contains("Hnew")
+            && why.contains("Hold")
+            && why.contains("move the data directory aside"),
+        "{why}"
+    );
+    assert_eq!(
+        Status::read(&root.join("run")).unwrap().unwrap().network,
+        Network::Offline { why }
     );
 }
 

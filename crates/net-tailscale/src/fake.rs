@@ -63,6 +63,7 @@ impl FakeNode {
         PeerStatus {
             id: self.stable_id.clone(),
             host_name: self.host_name.clone(),
+            dns_name: format!("{}.fake.ts.net.", self.host_name),
             tailscale_ips: Some(self.ips.clone()),
             tags: (!self.tags.is_empty()).then(|| self.tags.clone()),
             user_id: self.user,
