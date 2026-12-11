@@ -24,7 +24,7 @@ store-sqlite = { path = "../store-sqlite" }
 term-herdr = { path = "../term-herdr" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["process", "io-util", "io-std", "net", "fs", "rt-multi-thread"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }

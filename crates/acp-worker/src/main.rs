@@ -124,6 +124,31 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("cannot start the async runtime: {e}"))
 }
 
+/// Serves clients of `session`'s worker on `listener`; the server, and
+/// what each connection's sending runs on.
+fn start_serving(
+    listener: ipc_local::LocalListener,
+    session: SessionId,
+    inputs: tokio::sync::mpsc::UnboundedSender<runtime::Input>,
+) -> (tokio::task::JoinHandle<()>, tokio_util::task::TaskTracker) {
+    let senders = tokio_util::task::TaskTracker::new();
+    let server = tokio::spawn(acp_worker::serve::serve(
+        listener,
+        runtime::hello(session),
+        inputs,
+        senders.clone(),
+    ));
+    (server, senders)
+}
+
+/// Takes no more clients, and lets the connections send what they still
+/// hold (the runtime let go of them all), unless a client stopped reading.
+async fn stop_serving(server: tokio::task::JoinHandle<()>, senders: tokio_util::task::TaskTracker) {
+    server.abort();
+    senders.close();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), senders.wait()).await;
+}
+
 /// Where a session's worker listens.
 fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
     #[cfg(unix)]
@@ -279,11 +304,7 @@ fn run(args: &[String]) -> Result<(), String> {
         // Found only once it can be reached.
         claim.publish(&record).map_err(|e| e.to_string())?;
         let (inputs, rx) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(acp_worker::serve::serve(
-            listener,
-            runtime::hello(session),
-            inputs,
-        ));
+        let (server, senders) = start_serving(listener, session, inputs);
         let ports = Ports {
             store,
             blobs: FileBlobStore::new(root.blobs_dir()),
@@ -291,7 +312,7 @@ fn run(args: &[String]) -> Result<(), String> {
             rng: Arc::new(OsRng),
         };
         let stopped = runtime::run(ports, config, rx).await;
-        server.abort();
+        stop_serving(server, senders).await;
         stopped.map_err(|e| e.to_string())
     })?;
     drop(presence);
