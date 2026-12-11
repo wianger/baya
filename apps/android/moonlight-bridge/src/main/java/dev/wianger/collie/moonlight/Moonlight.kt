@@ -148,7 +148,8 @@ class Moonlight(
                         "sops" to "0",
                         "rikey" to Pairing.hex(inputKey),
                         "rikeyid" to inputKeyId.toString(),
-                        "localAudioPlayMode" to "0",
+                        // The host is the user's own screen: it keeps its sound.
+                        "localAudioPlayMode" to "1",
                         "surroundAudioInfo" to STEREO.toString(),
                         "remoteControllersBitmap" to "0",
                         "gcmap" to "0",
