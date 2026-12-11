@@ -8,6 +8,12 @@
     <string name="session_resume">Resume</string>
     <string name="session_delete">Delete</string>
     <string name="session_keep">Keep</string>
+    <plurals name="session_abort_title">
+        <item quantity="one">Stop, and drop %d queued prompt?</item>
+        <item quantity="other">Stop, and drop %d queued prompts?</item>
+    </plurals>
+    <string name="session_abort_text">The running turn stops, and what is queued after it is not sent.</string>
+    <string name="session_abort_confirm">Stop and drop</string>
     <string name="session_delete_title">Delete this session?</string>
     <string name="session_delete_text">Its history goes from the host for good. Its worktree, if it has one, goes too.</string>
     <string name="session_queued">Queued for turn %1$d</string>

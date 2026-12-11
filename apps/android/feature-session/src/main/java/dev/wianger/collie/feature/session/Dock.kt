@@ -46,6 +46,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -79,6 +80,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Approval
 import dev.wianger.collie.core.Choice
 import dev.wianger.collie.core.SessionState
@@ -393,6 +395,16 @@ private fun Composer(
         }
     val running = state.runningTurn != null
     val ready = pending.all { it.uploaded != null } && (text.text.isNotBlank() || pending.isNotEmpty()) && !sending
+
+    // A send that failed comes back: in place of an empty field, or above
+    // what was typed since, so neither is lost.
+    val unsent by model.unsent.collectAsStateWithLifecycle()
+    LaunchedEffect(unsent) {
+        val back = unsent ?: return@LaunchedEffect
+        val since = text.text.toString()
+        text.setTextAndPlaceCursorAtEnd(if (since.isBlank()) back else "$back\n\n$since")
+        model.tookUnsent()
+    }
 
     fun send(steer: Boolean) {
         if (model.send(text.text.toString(), steer)) {

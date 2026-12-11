@@ -8,6 +8,11 @@
     <string name="session_resume">恢复</string>
     <string name="session_delete">删除</string>
     <string name="session_keep">保留</string>
+    <plurals name="session_abort_title">
+        <item quantity="other">停止并丢弃 %d 条排队提示？</item>
+    </plurals>
+    <string name="session_abort_text">本轮停止，之后排队的提示不再发送。</string>
+    <string name="session_abort_confirm">停止并丢弃</string>
     <string name="session_delete_title">删除这个会话？</string>
     <string name="session_delete_text">它的历史将从主机上永久删除；若有工作树，也一并删除。</string>
     <string name="session_queued">排队至第 %1$d 轮</string>

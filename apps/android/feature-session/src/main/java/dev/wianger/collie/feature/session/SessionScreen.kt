@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -114,6 +115,7 @@ fun SessionScreen(
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmAbort by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val messages = noticeTexts()
     LaunchedEffect(model) {
@@ -151,11 +153,14 @@ fun SessionScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { menu = true }) {
-                            Icon(
-                                painterResource(Icons.drawable.ic_ellipsis_vertical),
-                                stringResource(R.string.session_more),
-                            )
+                        // Only live and settled sessions have anything to offer.
+                        if (state.phase == Phase.Live || state.phase == Phase.Settled) {
+                            IconButton(onClick = { menu = true }) {
+                                Icon(
+                                    painterResource(Icons.drawable.ic_ellipsis_vertical),
+                                    stringResource(R.string.session_more),
+                                )
+                            }
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             val live = state.phase == Phase.Live
@@ -168,7 +173,9 @@ fun SessionScreen(
                             if (live) {
                                 DropdownMenuItem(text = { Text(stringResource(R.string.session_abort)) }, onClick = {
                                     menu = false
-                                    model.abort()
+                                    // Dropping queued prompts cannot be undone: asked first.
+                                    // With none queued it only stops the turn.
+                                    if (state.queued.isEmpty()) model.abort() else confirmAbort = true
                                 })
                                 DropdownMenuItem(text = {
                                     Text(
@@ -327,6 +334,25 @@ fun SessionScreen(
             onChoice = model::setChoice,
             onSwitch = model::setSwitch,
             onDismiss = { settings = false },
+        )
+    }
+    if (confirmAbort) {
+        val queued = state.queued.size
+        AlertDialog(
+            onDismissRequest = { confirmAbort = false },
+            title = { Text(pluralStringResource(R.plurals.session_abort_title, queued, queued)) },
+            text = { Text(stringResource(R.string.session_abort_text)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmAbort = false
+                    model.abort()
+                }) { Text(stringResource(R.string.session_abort_confirm)) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmAbort = false },
+                ) { Text(stringResource(R.string.session_keep)) }
+            },
         )
     }
     if (confirmDelete) {

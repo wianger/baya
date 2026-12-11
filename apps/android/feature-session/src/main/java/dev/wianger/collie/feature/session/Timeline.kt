@@ -1,7 +1,7 @@
 package dev.wianger.collie.feature.session
 
 import android.content.res.Resources
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -84,6 +85,9 @@ import dev.wianger.collie.ui.Markdown
 import dev.wianger.collie.ui.Shimmer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
 
@@ -254,19 +258,48 @@ private fun size(bytes: Long): String =
         else -> "$bytes B"
     }
 
+/** The long side of a decoded image at most, in pixels. */
+private const val IMAGE_MAX = 2048
+
+/** [width] × [height] scaled down to fit [limit] on its long side; null when it fits already. */
+internal fun fitWithin(
+    width: Int,
+    height: Int,
+    limit: Int,
+): Pair<Int, Int>? {
+    val long = maxOf(width, height)
+    if (long <= limit || limit <= 0) return null
+    val scale = limit.toDouble() / long
+    return maxOf(1, (width * scale).roundToInt()) to maxOf(1, (height * scale).roundToInt())
+}
+
 /** An image pulled from its host once, then from the core's cache. */
 @Composable
 private fun BlobImage(
     ref: BlobRef,
     collie: Collie,
 ) {
+    // Decoded no larger than the screen can show: a phone photo at full size
+    // would be 48 MB of pixels for every one in the timeline.
+    val limit = minOf(IMAGE_MAX, 2 * LocalWindowInfo.current.containerSize.width)
     val image by produceState<Got<ImageBitmap>?>(null, ref) {
         value =
             when (val bytes = collie.blob(ref)) {
                 is Got.Ok ->
                     withContext(Dispatchers.Default) {
-                        BitmapFactory.decodeByteArray(bytes.value, 0, bytes.value.size)?.asImageBitmap()
-                    }?.let { Got.Ok(it) } ?: Got.Failed("not an image")
+                        try {
+                            val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes.value))
+                            val bitmap =
+                                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                                    fitWithin(info.size.width, info.size.height, limit)?.let { (w, h) ->
+                                        decoder.setTargetSize(w, h)
+                                    }
+                                }
+                            Got.Ok(bitmap.asImageBitmap())
+                        } catch (e: IOException) {
+                            Got.Failed(e.message ?: "not an image")
+                        }
+                    }
                 is Got.Failed -> bytes
             }
     }

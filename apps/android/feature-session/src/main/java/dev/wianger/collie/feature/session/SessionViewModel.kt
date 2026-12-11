@@ -2,6 +2,7 @@ package dev.wianger.collie.feature.session
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.wianger.collie.core.Approval
@@ -85,6 +86,16 @@ class SessionViewModel(
     /** The user's answers, by approval request ID. */
     val answers: StateFlow<Map<String, Answer>> = answersState.asStateFlow()
 
+    private val unsentState = MutableStateFlow<String?>(null)
+
+    /** Text of a send that failed, until the composer takes it back. */
+    val unsent: StateFlow<String?> = unsentState.asStateFlow()
+
+    /** The composer has the unsent text back. */
+    fun tookUnsent() {
+        unsentState.value = null
+    }
+
     private val notices = Channel<Notice>(Channel.BUFFERED)
     val notice = notices.receiveAsFlow()
 
@@ -99,13 +110,19 @@ class SessionViewModel(
     ) {
         val key = nextKey++
         val mime = resolver.getType(uri) ?: "application/octet-stream"
-        val name = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
         viewModelScope.launch {
+            val (name, size) = withContext(Dispatchers.IO) { described(resolver, uri) }
+            // Said to be too large: refused before reading. A provider that does
+            // not say is held to the limit while reading.
             val bytes =
-                withContext(Dispatchers.IO) {
-                    resolver.openInputStream(uri)?.use { input ->
-                        val read = input.readNBytes(MAX_ATTACHMENT + 1)
-                        read.takeIf { it.size <= MAX_ATTACHMENT }
+                if (size != null && size > MAX_ATTACHMENT) {
+                    null
+                } else {
+                    withContext(Dispatchers.IO) {
+                        resolver.openInputStream(uri)?.use { input ->
+                            val read = input.readNBytes(MAX_ATTACHMENT + 1)
+                            read.takeIf { it.size <= MAX_ATTACHMENT }
+                        }
                     }
                 }
             if (bytes == null) {
@@ -145,7 +162,15 @@ class SessionViewModel(
                 collie.steer(host, session, turn, text, attachments)
             } else {
                 collie.prompt(host, session, text, attachments)
-            }.also { if (it !is Outcome.Refused) pendingState.value = emptyList() }
+            }.also { outcome ->
+                // Sent: the files went with it. Not sent: nothing is lost, the
+                // text goes back to the composer and the files stay.
+                if (outcome is Outcome.Turn) {
+                    pendingState.value = emptyList()
+                } else if (text.isNotBlank()) {
+                    unsentState.update { earlier -> listOfNotNull(earlier, text).joinToString("\n\n") }
+                }
+            }
         }
         return true
     }
@@ -200,6 +225,23 @@ class SessionViewModel(
                 }
             }
         }
+    }
+
+    /** The name the file's provider shows for it, and its size if the provider knows. */
+    private fun described(
+        resolver: ContentResolver,
+        uri: Uri,
+    ): Pair<String, Long?> {
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        val (name, size) =
+            resolver.query(uri, columns, null, null, null)?.use { row ->
+                if (!row.moveToFirst()) return@use null to null
+                val name = row.getColumnIndex(OpenableColumns.DISPLAY_NAME).takeIf { it >= 0 && !row.isNull(it) }
+                val size = row.getColumnIndex(OpenableColumns.SIZE).takeIf { it >= 0 && !row.isNull(it) }
+                name?.let(row::getString) to size?.let(row::getLong)
+            } ?: (null to null)
+        return (name?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "attachment") to
+            size
     }
 
     private fun run(
