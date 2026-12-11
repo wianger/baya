@@ -127,6 +127,9 @@ pub struct Tab {
     pub input: Input,
     /// The timeline item under the cursor; `None` follows the newest.
     pub cursor: Option<usize>,
+    /// Lines scrolled inside the cursor's item, from its top, when it is
+    /// taller than the pane; the view keeps it within the item.
+    pub within: usize,
     /// Tool calls, terminals and thoughts shown in full.
     pub unfolded: BTreeSet<Fold>,
 }
@@ -151,7 +154,43 @@ impl Tab {
             touched,
             input: Input::default(),
             cursor: None,
+            within: 0,
             unfolded: BTreeSet::new(),
+        }
+    }
+
+    /// Scrolls `step` lines on inside the cursor's item, or on to the next
+    /// item when its end shows; past the last, follows the newest.
+    fn page_down(&mut self, at: usize, last: usize, shown: Option<Shown>, step: usize) {
+        if self.cursor.is_none() {
+            return;
+        }
+        let reach = shown.map_or(0, |s| s.reach());
+        self.within = self.within.min(reach);
+        if self.within < reach {
+            self.within = (self.within + step.max(1)).min(reach);
+        } else {
+            self.cursor = (at < last).then_some(at + 1);
+            self.within = 0;
+        }
+    }
+
+    /// Scrolls `step` lines back inside the cursor's item, or into the
+    /// previous item from its bottom when its top shows. Following, it
+    /// starts from the newest item's bottom.
+    fn page_up(&mut self, at: usize, last: usize, shown: Option<Shown>, step: usize) {
+        let reach = shown.map_or(0, |s| s.reach());
+        if self.cursor.is_none() {
+            self.cursor = Some(last);
+            self.within = reach;
+        }
+        self.within = self.within.min(reach);
+        if self.within > 0 {
+            self.within = self.within.saturating_sub(step.max(1));
+        } else if at > 0 {
+            self.cursor = Some(at - 1);
+            // Its bottom; the view clamps it to the item.
+            self.within = usize::MAX;
         }
     }
 
@@ -244,7 +283,28 @@ pub struct Desk {
     pub search: Option<Search>,
     /// What went wrong lately, newest last.
     pub troubles: Vec<String>,
+    /// How the timeline's cursor item lay at the last frame.
+    pub shown: Option<Shown>,
     pub quit: bool,
+}
+
+/// How the timeline's cursor item lay when last drawn: the view knows
+/// heights, the model asks it through this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub item: usize,
+    /// The item's lines.
+    pub lines: usize,
+    /// The pane's rows.
+    pub height: usize,
+}
+
+impl Shown {
+    /// How far inside the item can scroll: none when it fits.
+    #[must_use]
+    pub fn reach(&self) -> usize {
+        self.lines.saturating_sub(self.height)
+    }
 }
 
 /// How many troubles are kept.
@@ -263,6 +323,7 @@ impl Default for Desk {
             shell: None,
             search: None,
             troubles: Vec::new(),
+            shown: None,
             quit: false,
         }
     }
@@ -512,6 +573,7 @@ impl Desk {
     }
 
     fn timeline_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let laid = self.shown;
         let Some(tab) = self.tab_mut() else {
             return Vec::new();
         };
@@ -520,13 +582,21 @@ impl Desk {
             return Vec::new();
         };
         let at = tab.cursor.unwrap_or(last);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The cursor's item as last drawn, if it is the one drawn.
+        let shown = laid.filter(|s| s.item == at);
+        let height = shown.map_or(1, |s| s.height);
+        let before = tab.cursor;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => tab.cursor = Some(at.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => {
                 tab.cursor = (at < last).then_some(at + 1);
             }
-            KeyCode::PageUp => tab.cursor = Some(at.saturating_sub(10)),
-            KeyCode::PageDown => tab.cursor = (at + 10 < last).then_some(at + 10),
+            // A page with two lines kept, or half a page as in less.
+            KeyCode::PageDown => tab.page_down(at, last, shown, height.saturating_sub(2)),
+            KeyCode::Char('d') if ctrl => tab.page_down(at, last, shown, height / 2),
+            KeyCode::PageUp => tab.page_up(at, last, shown, height.saturating_sub(2)),
+            KeyCode::Char('u') if ctrl => tab.page_up(at, last, shown, height / 2),
             KeyCode::Home | KeyCode::Char('g') => tab.cursor = Some(0),
             KeyCode::End | KeyCode::Char('G') | KeyCode::Esc => tab.cursor = None,
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -535,6 +605,7 @@ impl Desk {
                 {
                     tab.unfolded.insert(fold);
                 }
+                tab.within = 0;
             }
             KeyCode::Char('y') => {
                 if let Some(item) = tab.view.timeline.get(at) {
@@ -543,7 +614,18 @@ impl Desk {
             }
             _ => {}
         }
+        // Another item: its top, unless paging up brought it in from below.
+        let paged = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            || (ctrl && matches!(key.code, KeyCode::Char('d' | 'u')));
+        if tab.cursor != before && !paged {
+            tab.within = 0;
+        }
         Vec::new()
+    }
+
+    /// The timeline's cursor item as the view laid it out last.
+    pub fn laid_out(&mut self, shown: Option<Shown>) {
+        self.shown = shown;
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Vec<Effect> {

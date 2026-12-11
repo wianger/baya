@@ -279,6 +279,110 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
     assert_eq!(desk.order(), [id(3), id(2), id(1), id(4)]);
 }
 
+/// One frame as the desktop's loop draws it: the view reports how the
+/// timeline's cursor item lay, for the keys after it.
+fn frame(desk: &mut Desk, painter: &mut desktop_tui::view::Painter) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    terminal
+        .draw(|f| desktop_tui::view::draw(f, desk, painter))
+        .unwrap();
+    desk.laid_out(painter.shown);
+    let buffer = terminal.backend().buffer();
+    (0..16)
+        .map(|y| {
+            (0..80)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
+    let mut desk = Desk::default();
+    let long = (1..=60)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                message("m1", Role::User, "show me"),
+                message("m2", Role::Agent, &long),
+                message("m3", Role::User, "thanks"),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    let mut painter = desktop_tui::view::Painter::default();
+    desk.focus = Focus::Timeline;
+    frame(&mut desk, &mut painter);
+    desk.key(key(KeyCode::Up));
+    let rows = frame(&mut desk, &mut painter);
+    assert!(shows(&rows, "line 1"), "its top: {rows:#?}");
+    assert!(
+        shows(&rows, "more"),
+        "the rest is counted on the border: {rows:#?}"
+    );
+    // Paging reaches the middle, which was out of reach before.
+    desk.key(key(KeyCode::PageDown));
+    let rows = frame(&mut desk, &mut painter);
+    assert!(!shows(&rows, "line 1 "), "{rows:#?}");
+    assert!(shows(&rows, "↑"), "{rows:#?}");
+    // To its end, and only then on to the next item.
+    for _ in 0..20 {
+        desk.key(key(KeyCode::PageDown));
+        frame(&mut desk, &mut painter);
+        if desk.tabs[&id(1)].cursor == Some(2) {
+            break;
+        }
+    }
+    assert_eq!(desk.tabs[&id(1)].cursor, Some(2), "moved on past the end");
+    // Back up: into the long one from its bottom.
+    desk.key(key(KeyCode::PageUp));
+    let rows = frame(&mut desk, &mut painter);
+    assert_eq!(desk.tabs[&id(1)].cursor, Some(1));
+    assert!(shows(&rows, "line 60"), "its bottom: {rows:#?}");
+    // A half page back keeps most of what showed.
+    desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let rows = frame(&mut desk, &mut painter);
+    assert!(!shows(&rows, "line 60"), "{rows:#?}");
+    assert!(shows(&rows, "line 55"), "{rows:#?}");
+}
+
+#[test]
+fn paging_up_while_following_starts_from_the_newest_bottom() {
+    let mut desk = Desk::default();
+    let long = (1..=60)
+        .map(|n| format!("row {n}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                message("m1", Role::User, "go"),
+                message("m2", Role::Agent, &long),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    let mut painter = desktop_tui::view::Painter::default();
+    desk.focus = Focus::Timeline;
+    let rows = frame(&mut desk, &mut painter);
+    assert!(shows(&rows, "row 60"), "following: {rows:#?}");
+    desk.key(key(KeyCode::PageUp));
+    let rows = frame(&mut desk, &mut painter);
+    assert_eq!(desk.tabs[&id(1)].cursor, Some(1), "still the newest item");
+    assert!(
+        !shows(&rows, "row 60") && shows(&rows, "row 55"),
+        "{rows:#?}"
+    );
+}
+
 #[test]
 fn tool_calls_unfold_and_copy_as_what_they_are() {
     let mut desk = Desk::default();

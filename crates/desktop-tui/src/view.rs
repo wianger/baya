@@ -34,6 +34,8 @@ pub struct Painter {
     drawn: std::collections::HashSet<String>,
     /// The cells the shell pane had for its terminal at the last frame.
     pub shell_size: Option<(u16, u16)>,
+    /// How the timeline's cursor item lay at the last frame.
+    pub shown: Option<crate::model::Shown>,
 }
 
 #[derive(Debug)]
@@ -102,6 +104,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     let [list, session] =
         Layout::horizontal([Constraint::Length(SESSIONS_WIDTH), Constraint::Fill(1)]).areas(main);
     painter.shell_size = None;
+    painter.shown = None;
     if desk.pane == Pane::Terminals {
         crate::terminal::list(frame, desk, list);
         painter.shell_size = crate::terminal::pane(frame, desk, session);
@@ -402,9 +405,8 @@ fn approval(approval: &PendingApproval, tab: &Tab, width: u16) -> Vec<Line<'stat
 
 fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
     let focused = desk.focus == Focus::Timeline;
-    let block = Block::bordered().border_style(border(focused));
+    let mut block = Block::bordered().border_style(border(focused));
     let inner = block.inner(area);
-    frame.render_widget(block, area);
     let width = inner.width.saturating_sub(2).max(1);
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_span = None;
@@ -453,9 +455,35 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut
     let top = match (tab.cursor, cursor_span) {
         // Following: the newest lines.
         (None, _) | (_, None) => total.saturating_sub(height),
+        // A tall item, scrolled inside: never past its end.
+        (Some(_), Some((start, end))) if end - start > height => {
+            start + tab.within.min(end - start - height)
+        }
         // The item under the cursor, bottom-aligned when it fits.
         (Some(_), Some((start, end))) => end.saturating_sub(height).min(start),
     };
+    painter.shown = cursor_span.map(|(start, end)| crate::model::Shown {
+        item: current,
+        lines: end - start,
+        height,
+    });
+    // What of the cursor's item is out of sight, on the border, so no line
+    // is hidden for it.
+    if let Some((start, end)) = cursor_span {
+        let above = top.saturating_sub(start).min(end - start);
+        let below = end.saturating_sub(top + height).min(end - start);
+        if above > 0 {
+            block = block.title_top(Line::from(format!(" ↑ {above} ")).right_aligned().dim());
+        }
+        if below > 0 {
+            block = block.title_bottom(
+                Line::from(format!(" ↓ {below} more "))
+                    .right_aligned()
+                    .dim(),
+            );
+        }
+    }
+    frame.render_widget(block, area);
     let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(shown), inner);
 }
@@ -762,7 +790,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
     }
     let hints = match desk.focus {
         Focus::Sessions => "↑↓ choose · Enter write · Tab timeline",
-        Focus::Timeline => "↑↓ move · Enter fold/unfold · y copy · Esc newest",
+        Focus::Timeline => "↑↓ move · PgUp/PgDn ^u/^d scroll · Enter fold · y copy · Esc newest",
         Focus::Input => "Enter send · Shift+Enter or Ctrl+J new line · Esc timeline",
         Focus::Terminals => "↑↓ choose · Enter watch or start · Tab terminal · Ctrl+T agents",
         Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",

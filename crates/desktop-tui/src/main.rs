@@ -237,6 +237,7 @@ async fn run(
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
+        desk.laid_out(painter.shown);
         let drawn = tokio::time::Instant::now();
         // The terminal follows the pane, when the pane changes.
         if let (Some(w), Some(size)) = (watched.as_mut(), painter.shell_size)
