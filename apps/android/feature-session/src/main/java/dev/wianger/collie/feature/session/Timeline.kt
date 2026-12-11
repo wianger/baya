@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -109,10 +110,11 @@ internal fun ShownEntry(
     rowTerminals: RowTerminals,
     devices: Devices,
     modifier: Modifier = Modifier,
+    streaming: Boolean = false,
 ) {
     val terminals = rowTerminals.byId
     when (shown) {
-        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier)
+        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier, streaming)
         is Shown.Run -> Run(shown, collie, terminals, modifier)
         is Shown.Settled -> Decided(shown.asked, shown.decided, devices, modifier)
     }
@@ -125,9 +127,10 @@ internal fun TimelineEntry(
     terminals: Map<String, Entry.Command>,
     devices: Devices,
     modifier: Modifier = Modifier,
+    streaming: Boolean = false,
 ) {
     when (entry) {
-        is Entry.Message -> Message(entry, collie, modifier)
+        is Entry.Message -> Message(entry, collie, modifier, streaming)
         is Entry.ToolCall -> ToolCall(entry, collie, terminals, modifier)
         is Entry.Plan -> Plan(entry, modifier)
         is Entry.Command -> Command(entry, modifier)
@@ -158,6 +161,7 @@ private fun Message(
     message: Entry.Message,
     collie: Collie,
     modifier: Modifier,
+    streaming: Boolean,
 ) {
     when (message.role) {
         Role.User ->
@@ -175,6 +179,11 @@ private fun Message(
         Role.Agent ->
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Blocks(message.blocks, collie)
+                // Once the reply is whole, a quiet way to copy all of it as written.
+                val text = remember(message.blocks) { replyText(message.blocks) }
+                AnimatedVisibility(!streaming && text.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
+                    Box(Modifier.offset(x = (-10).dp)) { CopyButton(text, "reply") }
+                }
             }
         Role.Session ->
             Surface(
@@ -192,6 +201,10 @@ private fun Message(
             }
     }
 }
+
+/** What a reply says, as its agent wrote it: its text blocks' Markdown, in order. */
+internal fun replyText(blocks: List<Block>): String =
+    blocks.filterIsInstance<Block.Text>().joinToString("\n\n") { it.text.trim('\n') }
 
 @Composable
 internal fun Blocks(

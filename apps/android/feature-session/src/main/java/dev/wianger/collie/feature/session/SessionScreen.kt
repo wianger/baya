@@ -291,6 +291,7 @@ fun SessionScreen(
                             )
                         }
                     }
+                    val growing = if (running) state.timeline.lastOrNull()?.key else null
                     items(shown.asReversed(), key = { it.key }) { row ->
                         ShownEntry(
                             row,
@@ -298,6 +299,8 @@ fun SessionScreen(
                             remember(row, state.terminals) { RowTerminals(terminalsOf(row, state.terminals)) },
                             devices,
                             Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                            // The newest entry of a running turn may still be streaming.
+                            streaming = row.key == growing,
                         )
                     }
                 }
