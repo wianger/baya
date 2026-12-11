@@ -90,9 +90,20 @@ impl Effects {
     }
 }
 
+/// The time, as the core is told it: the wall clock, for what is written,
+/// and the monotonic clock, for how long things take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Now {
+    pub wall: UnixMillis,
+    pub mono: Duration,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Running {
     turn: TurnId,
+    /// When it began by the monotonic clock; `None` for a turn this worker
+    /// did not start, left running by the one before.
+    began: Option<Duration>,
     /// The agent reported work since the turn started: only then does an
     /// idle report end it.
     active: bool,
@@ -147,6 +158,7 @@ impl Core {
         meta: Option<SessionMeta>,
         steering: Steering,
         rng: Arc<dyn Rng>,
+        now: Now,
     ) -> Self {
         let meta = meta.unwrap_or(SessionMeta {
             fence_epoch: FenceEpoch(0),
@@ -164,7 +176,7 @@ impl Core {
         let mut queued = Vec::new();
         for persisted in entities.iter() {
             match &persisted.event {
-                Event::TurnStarted { turn } => started = started.max(Some(*turn)),
+                Event::TurnStarted { turn, .. } => started = started.max(Some(*turn)),
                 Event::TurnEnded { turn, .. } => ended = ended.max(Some(*turn)),
                 Event::Notice(n) => notices = notices.max(n.id.0 + 1),
                 Event::ApprovalRequested(r) => requests.push((r.request_id, r.fence_epoch)),
@@ -193,12 +205,16 @@ impl Core {
         if let Some(turn) = started.filter(|s| ended.is_none_or(|e| *s > e)) {
             core.running = Some(Running {
                 turn,
+                began: None,
                 active: true,
                 cancelling: false,
             });
-            core.end_turn(Some(StopReason::Error(Some(
-                "the worker stopped during the turn".to_owned(),
-            ))));
+            core.end_turn(
+                Some(StopReason::Error(Some(
+                    "the worker stopped during the turn".to_owned(),
+                ))),
+                now,
+            );
             core.state(StateField::Activity(Activity::Idle { stop: None }));
         }
         // Questions the previous worker asked can no longer be answered.
@@ -272,19 +288,25 @@ impl Core {
     // ------------------------------------------------------------ agent
 
     /// The agent is connected and has the session open.
-    pub fn agent_ready(&mut self, info: AgentInfo, agent_session: String, steering: Steering) {
+    pub fn agent_ready(
+        &mut self,
+        info: AgentInfo,
+        agent_session: String,
+        steering: Steering,
+        now: Now,
+    ) {
         self.acp_version = info.protocol;
         self.agent_session = Some(agent_session);
         self.steering = steering;
         self.state(StateField::Agent(info));
         self.ready = true;
-        self.start_queued();
+        self.start_queued(now);
     }
 
     /// The agent is gone; a running turn ends with it. A turn being
     /// cancelled ends cancelled: replacing an agent that would not stop is
     /// how its cancellation completes.
-    pub fn agent_lost(&mut self, why: &str) {
+    pub fn agent_lost(&mut self, why: &str, now: Now) {
         self.ready = false;
         if let Some(running) = self.running {
             let stop = if running.cancelling {
@@ -292,12 +314,12 @@ impl Core {
             } else {
                 StopReason::Error(Some(why.to_owned()))
             };
-            self.end_turn(Some(stop.clone()));
+            self.end_turn(Some(stop.clone()), now);
             self.state(StateField::Activity(Activity::Idle { stop: Some(stop) }));
         }
     }
 
-    pub fn apply(&mut self, canonical: Canonical, now: UnixMillis) {
+    pub fn apply(&mut self, canonical: Canonical, now: Now) {
         match canonical {
             Canonical::MessageChunk { id, role, content } => {
                 let folded = self.entities.message_chunk(id, role, content);
@@ -347,7 +369,7 @@ impl Core {
                 self.changed(p);
             }
             Canonical::State(field) => self.state(field),
-            Canonical::Activity(activity) => self.activity(activity),
+            Canonical::Activity(activity) => self.activity(activity, now),
             Canonical::Approval(approval) => self.approval(approval, now),
             Canonical::ApprovalWithdrawn(handle) => {
                 if let Some(request_id) = self.handles.remove(&handle)
@@ -363,9 +385,9 @@ impl Core {
             }
             Canonical::TurnFailed { message } => {
                 if self.running.is_some() {
-                    self.end_turn(Some(StopReason::Error(Some(message))));
+                    self.end_turn(Some(StopReason::Error(Some(message))), now);
                     self.state(StateField::Activity(Activity::Idle { stop: None }));
-                    self.start_queued();
+                    self.start_queued(now);
                 }
             }
             Canonical::Notice {
@@ -385,13 +407,13 @@ impl Core {
         }
     }
 
-    fn activity(&mut self, activity: Activity) {
+    fn activity(&mut self, activity: Activity, now: Now) {
         self.state(StateField::Activity(activity.clone()));
         match activity {
             Activity::Idle { stop } => {
                 if self.running.is_some_and(|r| r.active) {
-                    self.end_turn(stop);
-                    self.start_queued();
+                    self.end_turn(stop, now);
+                    self.start_queued(now);
                 }
             }
             Activity::Running
@@ -401,13 +423,13 @@ impl Core {
                 match &mut self.running {
                     Some(running) => running.active = true,
                     // The agent started work on its own.
-                    None => self.start_turn(Vec::new(), true),
+                    None => self.start_turn(Vec::new(), true, now),
                 }
             }
         }
     }
 
-    fn approval(&mut self, approval: ApprovalPatch, now: UnixMillis) {
+    fn approval(&mut self, approval: ApprovalPatch, now: Now) {
         let ApprovalPatch {
             handle,
             tool,
@@ -420,7 +442,7 @@ impl Core {
         // Every question belongs to a turn: one the agent asks while idle
         // starts one.
         if self.running.is_none() {
-            self.start_turn(Vec::new(), true);
+            self.start_turn(Vec::new(), true, now);
         }
         let tool_call = tool_call.or_else(|| tool.as_ref().map(|t| t.id.clone()));
         if let Some(tool) = tool {
@@ -445,7 +467,7 @@ impl Core {
                         kind: o.kind,
                     })
                     .collect(),
-                expires_at: UnixMillis(now.0.saturating_add(ttl)),
+                expires_at: UnixMillis(now.wall.0.saturating_add(ttl)),
             },
         }));
         self.approvals.insert(
@@ -470,6 +492,7 @@ impl Core {
         &mut self,
         id: PromptId,
         content: Vec<Block>,
+        now: Now,
     ) -> Result<WorkerReply, WorkerError> {
         match self.entities.get(&EventKey::Prompt(id)) {
             Some(Event::PromptQueued(known)) => {
@@ -499,7 +522,7 @@ impl Core {
             content: content.clone(),
         }));
         if self.ready && self.running.is_none() {
-            self.start_turn(vec![(id, content)], false);
+            self.start_turn(vec![(id, content)], false, now);
             Ok(WorkerReply::PromptAccepted { turn: turn_target })
         } else {
             self.queue.push(id);
@@ -657,7 +680,7 @@ impl Core {
         }
     }
 
-    fn start_queued(&mut self) {
+    fn start_queued(&mut self, now: Now) {
         if !self.ready || self.running.is_some() || self.queue.is_empty() {
             return;
         }
@@ -668,14 +691,14 @@ impl Core {
                 _ => None,
             })
             .collect();
-        self.start_turn(prompts, false);
+        self.start_turn(prompts, false, now);
     }
 
-    fn start_turn(&mut self, prompts: Vec<(PromptId, Vec<Block>)>, active: bool) {
+    fn start_turn(&mut self, prompts: Vec<(PromptId, Vec<Block>)>, active: bool, now: Now) {
         self.turn = TurnId(self.turn.0 + 1);
         let turn = self.turn;
         self.bump_fence();
-        self.write(Event::TurnStarted { turn });
+        self.write(Event::TurnStarted { turn, at: now.wall });
         // Queued prompts now belong to this turn, whatever they targeted.
         for (id, content) in &prompts {
             if let Some(Event::PromptQueued(p)) = self.entities.get(&EventKey::Prompt(*id))
@@ -690,6 +713,7 @@ impl Core {
         }
         self.running = Some(Running {
             turn,
+            began: Some(now.mono),
             active,
             cancelling: false,
         });
@@ -700,13 +724,16 @@ impl Core {
         }
     }
 
-    fn end_turn(&mut self, stop: Option<StopReason>) {
+    fn end_turn(&mut self, stop: Option<StopReason>, now: Now) {
         let Some(running) = self.running.take() else {
             return;
         };
+        let elapsed = running.began.map(|began| now.mono.saturating_sub(began));
         self.write(Event::TurnEnded {
             turn: running.turn,
             stop,
+            at: now.wall,
+            elapsed_ms: elapsed.map(|e| u64::try_from(e.as_millis()).unwrap_or(u64::MAX)),
         });
         // A question outlives neither its turn nor its fence.
         for (request_id, pending) in std::mem::take(&mut self.approvals) {

@@ -110,13 +110,18 @@ fn write_history(ops: &[Op]) -> Vec<Persisted> {
             Op::StartTurn if !running => {
                 turn += 1;
                 running = true;
-                emit(Event::TurnStarted { turn: TurnId(turn) });
+                emit(Event::TurnStarted {
+                    turn: TurnId(turn),
+                    at: UnixMillis(0),
+                });
             }
             Op::EndTurn if running => {
                 running = false;
                 emit(Event::TurnEnded {
                     turn: TurnId(turn),
                     stop: Some(StopReason::EndTurn),
+                    at: UnixMillis(0),
+                    elapsed_ms: None,
                 });
             }
             Op::Queue(k, offset) => emit(Event::PromptQueued(PromptQueued {
@@ -231,7 +236,7 @@ proptest! {
             let key = p.event.key();
             let shown = matches!(
                 key,
-                EventKey::Message(_) | EventKey::ToolCall(_) | EventKey::ApprovalRequest(_) | EventKey::ApprovalResolution(_)
+                EventKey::Message(_) | EventKey::ToolCall(_) | EventKey::ApprovalRequest(_) | EventKey::ApprovalResolution(_) | EventKey::TurnEnded(_)
             );
             if shown && !expected.contains(&key) {
                 expected.push(key);
@@ -257,7 +262,7 @@ proptest! {
             _ => None,
         }).max();
         let started = history.iter().filter_map(|p| match p.event {
-            Event::TurnStarted { turn } => Some(turn),
+            Event::TurnStarted { turn, .. } => Some(turn),
             _ => None,
         }).max();
         // A prompt is delivered once its target turn has started or ended.

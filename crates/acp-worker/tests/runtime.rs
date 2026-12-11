@@ -70,14 +70,14 @@ async fn asked(h: &mut Harness) -> (RequestId, FenceEpoch) {
 
 async fn ended(h: &mut Harness, turn: TurnId) -> Option<StopReason> {
     h.event(|e| match e {
-        Event::TurnEnded { turn: t, stop } if *t == turn => Some(stop.clone()),
+        Event::TurnEnded { turn: t, stop, .. } if *t == turn => Some(stop.clone()),
         _ => None,
     })
     .await
 }
 
 async fn running(h: &mut Harness, turn: TurnId) {
-    h.event(|e| matches!(e, Event::TurnStarted { turn: t } if *t == turn).then_some(()))
+    h.event(|e| matches!(e, Event::TurnStarted { turn: t, .. } if *t == turn).then_some(()))
         .await;
 }
 
@@ -114,7 +114,8 @@ async fn a_crash_makes_old_decisions_stale(protocol: Protocol) {
         e,
         Event::TurnEnded {
             turn: TurnId(1),
-            stop: Some(StopReason::Error(_))
+            stop: Some(StopReason::Error(_)),
+            ..
         }
     )));
     // The new agent was asked to resume the session the old one had.

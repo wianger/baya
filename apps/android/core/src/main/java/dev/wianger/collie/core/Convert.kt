@@ -142,6 +142,7 @@ internal fun EntryView.toEntry(host: String): Entry =
         is EntryView.Subagent -> Entry.Subagent(title, description, activity)
         is EntryView.Notice -> Entry.Notice(severity, title, description)
         is EntryView.Attachment -> Entry.Attachment(BlobRef(host, blob, size.toLong()), mime)
+        is EntryView.TurnEnd -> Entry.TurnEnd(at.toLong(), elapsedMs?.toLong())
     }
 
 internal fun ConfigView.toConfig(): ConfigOption =

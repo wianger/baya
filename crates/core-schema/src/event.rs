@@ -35,13 +35,20 @@ pub enum Event {
     TerminalUpsert(TerminalUpsert),
     CompactionUpsert(CompactionUpsert),
     StateUpdate(StateField),
+    /// `at`: the host's wall clock when the turn began.
     TurnStarted {
         turn: TurnId,
+        at: UnixMillis,
     },
-    /// `stop` is `None` when the agent did not say why.
+    /// `stop` is `None` when the agent did not say why. `at`: the host's
+    /// wall clock when it ended. `elapsed_ms`: how long it ran, by the
+    /// worker's monotonic clock; `None` when the worker that started it is
+    /// gone, as when a restart ends a turn left running.
     TurnEnded {
         turn: TurnId,
         stop: Option<StopReason>,
+        at: UnixMillis,
+        elapsed_ms: Option<u64>,
     },
     PromptQueued(PromptQueued),
     /// The queued prompt will never be sent: an abort dropped it. It takes
@@ -84,7 +91,7 @@ impl Event {
             Self::TerminalUpsert(t) => EventKey::Terminal(t.id.clone()),
             Self::CompactionUpsert(c) => EventKey::Compaction(c.id.clone()),
             Self::StateUpdate(field) => EventKey::State(field.key()),
-            Self::TurnStarted { turn } => EventKey::TurnStarted(*turn),
+            Self::TurnStarted { turn, .. } => EventKey::TurnStarted(*turn),
             Self::TurnEnded { turn, .. } => EventKey::TurnEnded(*turn),
             Self::PromptQueued(p) => EventKey::Prompt(p.id),
             Self::PromptDropped(id) => EventKey::Prompt(*id),
@@ -841,7 +848,11 @@ mod tests {
             assert_eq!(event.blob_hashes(), vec![BlobHash([byte; 32])], "{event:?}");
         }
         assert_eq!(
-            Event::TurnStarted { turn: TurnId(1) }.blob_hashes(),
+            Event::TurnStarted {
+                turn: TurnId(1),
+                at: UnixMillis(0),
+            }
+            .blob_hashes(),
             Vec::new()
         );
     }

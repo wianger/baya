@@ -15,8 +15,8 @@ internal sealed interface Shown {
     @Immutable
     data class Single(
         val row: TimelineRow,
-        /** On a turn's last reply, once the turn is over: what its agent edited. */
-        val edits: Edits? = null,
+        /** On a turn's last reply, once the turn is over: when it ended, and what it did. */
+        val turn: TurnSummary? = null,
     ) : Shown {
         override val key get() = row.key
     }
@@ -51,33 +51,27 @@ internal data class Edits(
     val removed: Int,
 )
 
-/** For each turn over in [timeline], its last reply's key and what the turn edited, if anything. */
-internal fun edits(
-    timeline: List<TimelineRow>,
-    running: Boolean,
-): Map<String, Edits> {
-    val found = HashMap<String, Edits>()
+/** An ended turn, as its last reply's footer tells it. */
+@Immutable
+internal data class TurnSummary(
+    /** When it ended, by the host's clock, in Unix milliseconds. */
+    val at: Long,
+    /** How long it ran, when that is known. */
+    val elapsedMs: Long?,
+    /** What its agent edited; `null` when nothing. */
+    val edits: Edits?,
+)
+
+/** For each ended turn in [timeline] with a reply, its last reply's key and the turn's summary. */
+internal fun turns(timeline: List<TimelineRow>): Map<String, TurnSummary> {
+    val found = HashMap<String, TurnSummary>()
     var paths = HashSet<String>()
     var added = 0
     var removed = 0
     var reply: String? = null
-
-    fun close() {
-        val key = reply
-        if (key != null && paths.isNotEmpty()) found[key] = Edits(paths.size, added, removed)
-        paths = HashSet()
-        added = 0
-        removed = 0
-        reply = null
-    }
     for (row in timeline) {
         when (val entry = row.entry) {
-            is Entry.Message ->
-                when (entry.role) {
-                    Role.User -> close()
-                    Role.Agent -> reply = row.key
-                    Role.Session -> {}
-                }
+            is Entry.Message -> if (entry.role == Role.Agent) reply = row.key
             is Entry.ToolCall ->
                 for (diff in entry.output.filterIsInstance<ToolOutput.Diff>()) {
                     // Each file is `op path`.
@@ -87,11 +81,17 @@ internal fun edits(
                         removed += minus
                     }
                 }
+            is Entry.TurnEnd -> {
+                val edits = if (paths.isEmpty()) null else Edits(paths.size, added, removed)
+                reply?.let { found[it] = TurnSummary(entry.at, entry.elapsedMs, edits) }
+                paths = HashSet()
+                added = 0
+                removed = 0
+                reply = null
+            }
             else -> {}
         }
     }
-    // The turn still running may say more yet.
-    if (!running) close()
     return found
 }
 
@@ -121,7 +121,7 @@ internal fun fold(
     }
     val hidden = answers.values.toSet() + open.takeLast(asking)
     val last = timeline.lastIndex
-    val edited = edits(timeline, running)
+    val ended = turns(timeline)
 
     val shown = ArrayList<Shown>()
     var run: MutableList<TimelineRow>? = null
@@ -135,14 +135,14 @@ internal fun fold(
         when {
             entry is Entry.ToolCall && entry.finished && !(running && index == last) ->
                 (run ?: mutableListOf<TimelineRow>().also { run = it }) += row
-            index in hidden -> {}
+            index in hidden || entry is Entry.TurnEnd -> {}
             entry is Entry.Decided -> {
                 flush()
                 shown += Shown.Settled(row.key, answers[index]?.let { timeline[it].entry as Entry.Asked }, entry)
             }
             else -> {
                 flush()
-                shown += Shown.Single(row, edited[row.key])
+                shown += Shown.Single(row, ended[row.key])
             }
         }
     }

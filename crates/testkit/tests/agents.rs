@@ -277,7 +277,7 @@ async fn steering_turn(client: &mut Client) {
         if let Some(text) = text_of(&event) {
             reply = text;
         }
-        if let Event::TurnEnded { turn, stop } = &event {
+        if let Event::TurnEnded { turn, stop, .. } = &event {
             note(&format!("turn {} ended: {stop:?}", turn.0));
             if reply.contains("STEERED") {
                 break;

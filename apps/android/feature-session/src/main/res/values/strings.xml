@@ -119,6 +119,9 @@
     </plurals>
     <string name="diff_fewer">Show fewer lines</string>
     <string name="composer_queue_short">Queue</string>
+    <string name="elapsed_s">%d s</string>
+    <string name="elapsed_ms">%1$d min %2$d s</string>
+    <string name="elapsed_hm">%1$d h %2$d min</string>
     <plurals name="reply_edited">
         <item quantity="one">Edited %1$d file</item>
         <item quantity="other">Edited %1$d files</item>

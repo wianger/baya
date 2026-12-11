@@ -384,6 +384,13 @@ pub enum EntryView {
         mime: String,
         size: u64,
     },
+    /// A turn ended here; the app draws no row for it, but closes the turn.
+    TurnEnd {
+        /// The host's wall clock, in Unix milliseconds.
+        at: u64,
+        /// How long the turn ran; `None` when that is not known.
+        elapsed_ms: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -710,13 +717,16 @@ fn event_entry(event: &Event, asked: &Asked) -> EntryView {
             mime: b.mime.clone(),
             size: b.size,
         },
+        Event::TurnEnded { at, elapsed_ms, .. } => EntryView::TurnEnd {
+            at: at.0,
+            elapsed_ms: *elapsed_ms,
+        },
         // The reducer keeps these out of the timeline.
         Event::MessageUpsert(_)
         | Event::PromptQueued(_)
         | Event::PromptDropped(_)
         | Event::StateUpdate(_)
-        | Event::TurnStarted { .. }
-        | Event::TurnEnded { .. } => EntryView::Notice {
+        | Event::TurnStarted { .. } => EntryView::Notice {
             severity: "info".to_owned(),
             title: debug_name(&event.key()),
             description: None,

@@ -155,7 +155,17 @@ fn shows(rows: &[String], text: &str) -> bool {
 fn a_decision_is_one_key_away() {
     let mut desk = Desk::default();
     desk.update(
-        loaded(1, 5, vec![Event::TurnStarted { turn: TurnId(1) }, asking()]),
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                asking(),
+            ],
+        ),
         UnixMillis(5),
     );
     let rows = screen(&desk, 100, 30);
@@ -193,7 +203,14 @@ fn a_decision_is_one_key_away() {
 fn enter_steers_a_running_turn_and_alt_enter_queues() {
     let mut desk = Desk::default();
     desk.update(
-        loaded(1, 5, vec![Event::TurnStarted { turn: TurnId(3) }]),
+        loaded(
+            1,
+            5,
+            vec![Event::TurnStarted {
+                turn: TurnId(3),
+                at: UnixMillis(0),
+            }],
+        ),
         UnixMillis(5),
     );
     desk.focus = Focus::Input;
@@ -258,7 +275,14 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
     let mut desk = Desk::default();
     desk.update(loaded(1, 30, Vec::new()), UnixMillis(0));
     desk.update(
-        loaded(2, 10, vec![Event::TurnStarted { turn: TurnId(1) }]),
+        loaded(
+            2,
+            10,
+            vec![Event::TurnStarted {
+                turn: TurnId(1),
+                at: UnixMillis(0),
+            }],
+        ),
         UnixMillis(0),
     );
     desk.update(loaded(3, 20, vec![asking()]), UnixMillis(0));

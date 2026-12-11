@@ -20,7 +20,7 @@ use core_schema::worker::{
 use store_sqlite::WriteBatcher;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{AgentCommand, Core, Steering};
+use crate::core::{AgentCommand, Core, Now, Steering};
 use crate::link::{self, FromAgent, LinkConfig, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::Canonical;
 use crate::streamed::Streamed;
@@ -141,7 +141,7 @@ where
     let log = store_sqlite::read_all(&ports.store).await?;
     let meta = ports.store.meta().await?;
     let steering = Steering::Emulated(config.v1_steering);
-    let core = Core::start(log, meta, steering, ports.rng.clone());
+    let core = Core::start(log, meta, steering, ports.rng.clone(), now(&ports.clock));
     let (to_agent, commands) = mpsc::unbounded_channel();
     let (events, mut from_agent) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
@@ -359,7 +359,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                         title: "An attachment could not be sent to the agent".to_owned(),
                         description: Some(e.to_string()),
                     },
-                    self.ports.clock.now(),
+                    now(&self.ports.clock),
                 ),
             }
         }
@@ -423,7 +423,9 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 info,
                 agent_session,
                 steering,
-            } => self.core.agent_ready(info, agent_session, steering),
+            } => self
+                .core
+                .agent_ready(info, agent_session, steering, now(&self.ports.clock)),
             FromAgent::Events { events, blobs } => {
                 // Stored before anything refers to them.
                 for blob in blobs {
@@ -434,12 +436,12 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                         ));
                     }
                 }
-                let now = self.ports.clock.now();
+                let now = now(&self.ports.clock);
                 for event in events {
                     self.core.apply(event, now);
                 }
             }
-            FromAgent::Restarting { why } => self.core.agent_lost(&why),
+            FromAgent::Restarting { why } => self.core.agent_lost(&why, now(&self.ports.clock)),
         }
         Ok(())
     }
@@ -527,7 +529,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             WorkerRequest::Prompt {
                 id: prompt,
                 content,
-            } => self.core.prompt(prompt, content),
+            } => self.core.prompt(prompt, content, now(&self.ports.clock)),
             WorkerRequest::Steer { turn, content } => self.core.steer(turn, content),
             WorkerRequest::Cancel { turn } => self.core.cancel(turn),
             WorkerRequest::Abort => Ok(self.core.abort()),
@@ -671,5 +673,13 @@ pub fn hello(session: SessionId) -> core_schema::worker::WorkerHello {
         schema_hash: core_schema::worker::WORKER_SCHEMA_HASH,
         build_version: env!("CARGO_PKG_VERSION").to_owned(),
         session: Some(session),
+    }
+}
+
+/// The time to tell the core.
+fn now(clock: &impl Clock) -> Now {
+    Now {
+        wall: clock.now(),
+        mono: clock.monotonic(),
     }
 }

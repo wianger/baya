@@ -273,6 +273,8 @@ fn an_update_indexes_what_a_rebuild_does() {
             event: Event::TurnEnded {
                 turn: TurnId(1),
                 stop: Some(core_schema::event::StopReason::EndTurn),
+                at: UnixMillis(0),
+                elapsed_ms: None,
             },
         }],
         // Retitled to nothing, the question emptied.

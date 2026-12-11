@@ -109,6 +109,9 @@
     </plurals>
     <string name="diff_fewer">收起</string>
     <string name="composer_queue_short">排队</string>
+    <string name="elapsed_s">%d 秒</string>
+    <string name="elapsed_ms">%1$d 分 %2$d 秒</string>
+    <string name="elapsed_hm">%1$d 小时 %2$d 分</string>
     <plurals name="reply_edited">
         <item quantity="other">编辑了 %1$d 个文件</item>
     </plurals>

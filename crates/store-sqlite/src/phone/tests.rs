@@ -1,5 +1,5 @@
 use core_schema::event::{Event, StateField};
-use core_schema::ids::TurnId;
+use core_schema::ids::{TurnId, UnixMillis};
 
 use super::*;
 
@@ -26,6 +26,7 @@ fn started(seq: u64) -> Persisted {
         updated_seq: Seq(seq),
         event: Event::TurnStarted {
             turn: TurnId(u32::try_from(seq).unwrap()),
+            at: UnixMillis(0),
         },
     }
 }

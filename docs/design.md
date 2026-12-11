@@ -1235,4 +1235,5 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 新会话面板改用 Collie 自己的控件（Gemini 的规范）：Agent 与仓库为药丸选项（`:ui` 的 `ChoicePill`），目录/新工作树用 `SegmentedPill`，输入框为色调框（`:ui` 的 `Field`：标签在上，聚焦时边框加深，出错时变为错误色），任何编辑都清除错误。原先改了路径后旧错误仍留着。
 - 待办：主机的拒绝理由是英文字符串，中文界面里显得突兀；要本地化须在协议里给拒绝加代码。
 - 修复：Windows 主机上会话目录经 `canonicalize` 变成 `\\?\C:\…`，收件箱这样显示，Agent 也以它为工作目录（很多程序处理不了这种形式）。worker 改用 `dunce::canonicalize`，只在必要时保留该前缀。
+- 回合时间（与 Gemini、GPT 讨论后）：`TurnStarted`/`TurnEnded` 带主机墙钟 `at`；`TurnEnded` 另带 `elapsed_ms`，由 worker 的单调钟量出（墙钟在回合中跳变不影响），重启后补记的回合结束为 `None`。worker 的 core 仍是纯状态机，时间以 `Now { wall, mono }` 从入口传入。`TurnEnded` 留在时间线里（reducer 照旧据它更新运行状态），手机经 `EntryView::TurnEnd` 收到、不画行，以它而非用户消息划分回合：插入运行中回合的提示属于该回合。回合末条回复的页脚为“结束时刻（不是今天则带日期）· 用时 · 编辑了 N 个文件 +A −D”。没有时间的回合（历史导入）只显示有的部分。schema 哈希随之变化，旧的主机会话日志须 `collie reset-store`。
 

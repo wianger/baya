@@ -1,8 +1,9 @@
 //! The session core: turns, queue, steering, approvals and the fence.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use acp_worker::core::{AgentCommand, Core, SteerPolicy, Steering};
+use acp_worker::core::{AgentCommand, Core, Now, SteerPolicy, Steering};
 use acp_worker::fold::Changed;
 use acp_worker::patch::{AgentApproval, ApprovalChoice, ApprovalPatch, Canonical};
 use core_schema::event::{
@@ -13,11 +14,14 @@ use core_schema::ids::{DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Tur
 use core_schema::worker::{WorkerError, WorkerReply};
 use testkit::SeqRng;
 
-const NOW: UnixMillis = UnixMillis(1_000);
+const NOW: Now = Now {
+    wall: UnixMillis(1_000),
+    mono: Duration::from_secs(5),
+};
 
 fn core(steering: Steering) -> Core {
-    let mut core = Core::start(Vec::new(), None, steering, Arc::new(SeqRng::new(7)));
-    core.agent_ready(info(), "agent-1".to_owned(), steering);
+    let mut core = Core::start(Vec::new(), None, steering, Arc::new(SeqRng::new(7)), NOW);
+    core.agent_ready(info(), "agent-1".to_owned(), steering, NOW);
     core.take_effects();
     core
 }
@@ -98,7 +102,7 @@ fn ask(core: &mut Core, handle: u64) -> (RequestId, FenceEpoch) {
 fn a_prompt_starts_a_turn_that_ends_when_the_agent_goes_idle() {
     let mut core = core(Steering::Native);
     assert_eq!(
-        core.prompt(pid(1), text("hi")),
+        core.prompt(pid(1), text("hi"), NOW),
         Ok(WorkerReply::PromptAccepted { turn: TurnId(1) })
     );
     let effects = core.take_effects();
@@ -109,7 +113,12 @@ fn a_prompt_starts_a_turn_that_ends_when_the_agent_goes_idle() {
             prompts: vec![(pid(1), text("hi"))],
         }]
     );
-    assert!(written(&core, &effects.changed).contains(&Event::TurnStarted { turn: TurnId(1) }));
+    assert!(
+        written(&core, &effects.changed).contains(&Event::TurnStarted {
+            turn: TurnId(1),
+            at: NOW.wall,
+        })
+    );
     // An idle report before the agent was active is a stale snapshot.
     idle(&mut core);
     assert_eq!(core.running_turn(), Some(TurnId(1)));
@@ -119,29 +128,59 @@ fn a_prompt_starts_a_turn_that_ends_when_the_agent_goes_idle() {
     assert!(events(&mut core).contains(&Event::TurnEnded {
         turn: TurnId(1),
         stop: Some(StopReason::EndTurn),
+        at: NOW.wall,
+        elapsed_ms: Some(0),
+    }));
+}
+
+#[test]
+fn a_turn_records_when_it_ended_and_how_long_it_ran_by_the_monotonic_clock() {
+    let mut core = core(Steering::Native);
+    let start = Now {
+        wall: UnixMillis(7_200_000),
+        ..NOW
+    };
+    core.prompt(pid(1), text("hi"), start).unwrap();
+    core.apply(Canonical::Activity(Activity::Running), start);
+    // The wall clock steps back an hour mid-turn; the length does not care.
+    let later = Now {
+        wall: UnixMillis(start.wall.0 + 12_345 - 3_600_000),
+        mono: start.mono + Duration::from_millis(12_345),
+    };
+    core.apply(
+        Canonical::Activity(Activity::Idle {
+            stop: Some(StopReason::EndTurn),
+        }),
+        later,
+    );
+    assert!(events(&mut core).contains(&Event::TurnEnded {
+        turn: TurnId(1),
+        stop: Some(StopReason::EndTurn),
+        at: later.wall,
+        elapsed_ms: Some(12_345),
     }));
 }
 
 #[test]
 fn prompts_during_a_turn_queue_and_start_the_next_together() {
     let mut core = core(Steering::Native);
-    core.prompt(pid(1), text("one")).unwrap();
+    core.prompt(pid(1), text("one"), NOW).unwrap();
     activity(&mut core, Activity::Running);
     assert_eq!(
-        core.prompt(pid(2), text("two")),
+        core.prompt(pid(2), text("two"), NOW),
         Ok(WorkerReply::PromptQueued {
             turn_target: TurnId(2)
         })
     );
     assert_eq!(
-        core.prompt(pid(3), text("three")),
+        core.prompt(pid(3), text("three"), NOW),
         Ok(WorkerReply::PromptQueued {
             turn_target: TurnId(2)
         })
     );
     // A retried prompt is recognized.
     assert_eq!(
-        core.prompt(pid(2), text("two")),
+        core.prompt(pid(2), text("two"), NOW),
         Ok(WorkerReply::PromptQueued {
             turn_target: TurnId(2)
         })
@@ -157,7 +196,7 @@ fn prompts_during_a_turn_queue_and_start_the_next_together() {
         }]
     );
     assert_eq!(
-        core.prompt(pid(1), text("one")),
+        core.prompt(pid(1), text("one"), NOW),
         Ok(WorkerReply::PromptAccepted { turn: TurnId(1) })
     );
 }
@@ -165,7 +204,7 @@ fn prompts_during_a_turn_queue_and_start_the_next_together() {
 #[test]
 fn native_steering_joins_the_running_turn() {
     let mut core = core(Steering::Native);
-    core.prompt(pid(1), text("go")).unwrap();
+    core.prompt(pid(1), text("go"), NOW).unwrap();
     assert_eq!(
         core.steer(TurnId(2), text("x")),
         Err(WorkerError::NotRunning)
@@ -184,7 +223,7 @@ fn native_steering_joins_the_running_turn() {
 fn emulated_steering_cancels_once_and_merges_into_the_next_turn() {
     let steering = Steering::Emulated(SteerPolicy::CancelAndMerge);
     let mut core = core(steering);
-    core.prompt(pid(1), text("go")).unwrap();
+    core.prompt(pid(1), text("go"), NOW).unwrap();
     activity(&mut core, Activity::Running);
     core.take_effects();
     assert_eq!(
@@ -220,7 +259,7 @@ fn emulated_steering_cancels_once_and_merges_into_the_next_turn() {
 fn queue_policy_waits_for_the_turn_to_end() {
     let steering = Steering::Emulated(SteerPolicy::Queue);
     let mut core = core(steering);
-    core.prompt(pid(1), text("go")).unwrap();
+    core.prompt(pid(1), text("go"), NOW).unwrap();
     core.take_effects();
     core.steer(TurnId(1), text("later")).unwrap();
     assert_eq!(core.take_effects().agent, Vec::new());
@@ -229,7 +268,7 @@ fn queue_policy_waits_for_the_turn_to_end() {
 #[test]
 fn approvals_resolve_once_within_their_fence() {
     let mut core = core(Steering::Native);
-    core.prompt(pid(1), text("go")).unwrap();
+    core.prompt(pid(1), text("go"), NOW).unwrap();
     activity(&mut core, Activity::Running);
     core.take_effects();
     let (request, fence) = ask(&mut core, 9);
@@ -278,7 +317,7 @@ fn approvals_resolve_once_within_their_fence() {
 #[test]
 fn a_turn_ending_withdraws_its_questions_and_moves_the_fence() {
     let mut core = core(Steering::Native);
-    core.prompt(pid(1), text("go")).unwrap();
+    core.prompt(pid(1), text("go"), NOW).unwrap();
     activity(&mut core, Activity::Running);
     let (request, fence) = ask(&mut core, 3);
     idle(&mut core);
@@ -287,7 +326,7 @@ fn a_turn_ending_withdraws_its_questions_and_moves_the_fence() {
         handle: AgentApproval(3),
         decision: Decision::Cancelled,
     }));
-    core.prompt(pid(2), text("again")).unwrap();
+    core.prompt(pid(2), text("again"), NOW).unwrap();
     assert!(core.fence() > fence);
     assert_eq!(
         core.resolve(
@@ -310,19 +349,19 @@ fn an_agent_asking_while_idle_starts_a_turn() {
 #[test]
 fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
     let rng = Arc::new(SeqRng::new(1));
-    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone());
-    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
-    first.prompt(pid(1), text("go")).unwrap();
+    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone(), NOW);
+    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
+    first.prompt(pid(1), text("go"), NOW).unwrap();
     activity(&mut first, Activity::Running);
     // Queued in the opposite order of their IDs.
-    first.prompt(pid(9), text("first")).unwrap();
-    first.prompt(pid(2), text("second")).unwrap();
+    first.prompt(pid(9), text("first"), NOW).unwrap();
+    first.prompt(pid(2), text("second"), NOW).unwrap();
     let (request, fence) = ask(&mut first, 1);
     first.take_effects();
     let log = first.entities().since(core_schema::ids::Seq(0));
-    let meta = first.meta(NOW);
+    let meta = first.meta(NOW.wall);
 
-    let mut second = Core::start(log, Some(meta), Steering::Native, rng);
+    let mut second = Core::start(log, Some(meta), Steering::Native, rng, NOW);
     assert!(second.fence() > fence);
     assert_eq!(second.agent_session(), Some("agent-1"));
     let restarted = events(&mut second);
@@ -330,7 +369,9 @@ fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
         e,
         Event::TurnEnded {
             turn: TurnId(1),
-            stop: Some(StopReason::Error(_))
+            stop: Some(StopReason::Error(_)),
+            elapsed_ms: None,
+            ..
         }
     )));
     assert_eq!(
@@ -343,7 +384,7 @@ fn restarting_makes_old_decisions_stale_and_ends_the_orphaned_turn() {
         Err(WorkerError::Stale)
     );
     // The queued prompts start once the agent is back, in their order.
-    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
     let agent = second.take_effects().agent;
     assert_eq!(
         agent,
@@ -384,11 +425,11 @@ fn unmapped_messages_become_visible_notices() {
 #[test]
 fn an_abort_drops_the_queue_and_ends_only_the_running_turn() {
     let rng = Arc::new(SeqRng::new(3));
-    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone());
-    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
-    first.prompt(pid(1), text("go")).unwrap();
+    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone(), NOW);
+    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
+    first.prompt(pid(1), text("go"), NOW).unwrap();
     activity(&mut first, Activity::Running);
-    first.prompt(pid(2), text("later")).unwrap();
+    first.prompt(pid(2), text("later"), NOW).unwrap();
     first.take_effects();
 
     assert_eq!(first.abort(), WorkerReply::CancelSent);
@@ -413,23 +454,25 @@ fn an_abort_drops_the_queue_and_ends_only_the_running_turn() {
     assert!(events(&mut first).contains(&Event::TurnEnded {
         turn: TurnId(1),
         stop: Some(StopReason::Cancelled),
+        at: NOW.wall,
+        elapsed_ms: Some(0),
     }));
     // The dropped prompt is not taken again, and no turn number was spent.
     assert!(matches!(
-        first.prompt(pid(2), text("later")),
+        first.prompt(pid(2), text("later"), NOW),
         Err(WorkerError::Refused(_))
     ));
     assert_eq!(
-        first.prompt(pid(3), text("next")),
+        first.prompt(pid(3), text("next"), NOW),
         Ok(WorkerReply::PromptAccepted { turn: TurnId(2) })
     );
     first.take_effects();
 
     // It stays dropped across a restart.
     let log = first.entities().since(core_schema::ids::Seq(0));
-    let meta = first.meta(NOW);
-    let mut second = Core::start(log, Some(meta), Steering::Native, rng);
-    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    let meta = first.meta(NOW.wall);
+    let mut second = Core::start(log, Some(meta), Steering::Native, rng, NOW);
+    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
     let agent = second.take_effects().agent;
     assert!(
         !agent.iter().any(|c| matches!(
@@ -442,12 +485,18 @@ fn an_abort_drops_the_queue_and_ends_only_the_running_turn() {
 
 #[test]
 fn an_abort_before_the_agent_is_ready_writes_no_turn() {
-    let mut core = Core::start(Vec::new(), None, Steering::Native, Arc::new(SeqRng::new(4)));
-    core.prompt(pid(1), text("early")).unwrap();
+    let mut core = Core::start(
+        Vec::new(),
+        None,
+        Steering::Native,
+        Arc::new(SeqRng::new(4)),
+        NOW,
+    );
+    core.prompt(pid(1), text("early"), NOW).unwrap();
     core.take_effects();
     core.abort();
     let aborted = events(&mut core);
     assert_eq!(aborted, vec![Event::PromptDropped(pid(1))]);
-    core.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    core.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
     assert_eq!(core.take_effects().agent, Vec::new());
 }

@@ -166,7 +166,7 @@ async fn events(root: &StoreRoot, session: SessionId) -> Result<Vec<Persisted>, 
 /// How `turn` ended, if it has.
 fn ended(events: &[Persisted], turn: TurnId) -> Option<Waited> {
     events.iter().find_map(|p| match &p.event {
-        Event::TurnEnded { turn: t, stop } if *t == turn => Some(Waited::Ended {
+        Event::TurnEnded { turn: t, stop, .. } if *t == turn => Some(Waited::Ended {
             turn,
             stop: stop.clone(),
         }),
@@ -178,7 +178,7 @@ fn last_ended(events: &[Persisted]) -> Option<(TurnId, Option<StopReason>)> {
     events
         .iter()
         .filter_map(|p| match &p.event {
-            Event::TurnEnded { turn, stop } => Some((*turn, stop.clone())),
+            Event::TurnEnded { turn, stop, .. } => Some((*turn, stop.clone())),
             _ => None,
         })
         .max_by_key(|(turn, _)| *turn)
@@ -246,7 +246,7 @@ fn final_reply(log: &[Persisted]) -> Option<String> {
     let seq_of = |wanted: &dyn Fn(&Event) -> bool| {
         log.iter().find(|p| wanted(&p.event)).map(|p| p.created_seq)
     };
-    let started = seq_of(&|e| matches!(e, Event::TurnStarted { turn: t } if *t == turn))?;
+    let started = seq_of(&|e| matches!(e, Event::TurnStarted { turn: t, .. } if *t == turn))?;
     let ended = seq_of(&|e| matches!(e, Event::TurnEnded { turn: t, .. } if *t == turn))?;
     log.iter()
         .filter(|p| p.created_seq > started && p.created_seq < ended)
@@ -283,8 +283,8 @@ fn summary(event: &Event) -> String {
         Event::TerminalUpsert(_) => "terminal".to_owned(),
         Event::CompactionUpsert(_) => "context compacted".to_owned(),
         Event::StateUpdate(field) => format!("state {:?}", field.key()),
-        Event::TurnStarted { turn } => format!("turn {} started", turn.0),
-        Event::TurnEnded { turn, stop } => format!("turn {} ended ({stop:?})", turn.0),
+        Event::TurnStarted { turn, .. } => format!("turn {} started", turn.0),
+        Event::TurnEnded { turn, stop, .. } => format!("turn {} ended ({stop:?})", turn.0),
         Event::PromptQueued(p) => format!(
             "prompt for turn {}: {}",
             p.turn_target.0,
@@ -346,7 +346,7 @@ pub async fn read(
 mod tests {
     use super::*;
     use core_schema::event::MessageUpsert;
-    use core_schema::ids::{MessageId, Seq};
+    use core_schema::ids::{MessageId, Seq, UnixMillis};
 
     fn at(seq: u64, event: Event) -> Persisted {
         Persisted {
@@ -376,16 +376,30 @@ mod tests {
     #[test]
     fn the_final_reply_is_the_last_agent_message_of_the_last_ended_turn() {
         let log = vec![
-            at(1, Event::TurnStarted { turn: TurnId(1) }),
+            at(
+                1,
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+            ),
             at(2, message("a", Role::Agent, "first turn")),
             at(
                 3,
                 Event::TurnEnded {
                     turn: TurnId(1),
                     stop: None,
+                    at: UnixMillis(0),
+                    elapsed_ms: None,
                 },
             ),
-            at(4, Event::TurnStarted { turn: TurnId(2) }),
+            at(
+                4,
+                Event::TurnStarted {
+                    turn: TurnId(2),
+                    at: UnixMillis(0),
+                },
+            ),
             at(5, message("b", Role::Agent, "draft")),
             at(6, message("c", Role::User, "not the agent")),
             at(7, message("d", Role::Agent, "the answer")),
@@ -394,10 +408,18 @@ mod tests {
                 Event::TurnEnded {
                     turn: TurnId(2),
                     stop: Some(StopReason::EndTurn),
+                    at: UnixMillis(0),
+                    elapsed_ms: None,
                 },
             ),
             // Turn 3 runs and has not ended.
-            at(9, Event::TurnStarted { turn: TurnId(3) }),
+            at(
+                9,
+                Event::TurnStarted {
+                    turn: TurnId(3),
+                    at: UnixMillis(0),
+                },
+            ),
             at(10, message("e", Role::Agent, "still going")),
         ];
         assert_eq!(final_reply(&log).as_deref(), Some("the answer"));

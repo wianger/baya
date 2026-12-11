@@ -248,6 +248,15 @@ sealed interface Entry {
         val ref: BlobRef,
         val mime: String,
     ) : Entry
+
+    /**
+     * A turn ended here, at [at] by the host's clock (Unix milliseconds),
+     * after [elapsedMs] when that is known. Not drawn: it closes the turn.
+     */
+    data class TurnEnd(
+        val at: Long,
+        val elapsedMs: Long?,
+    ) : Entry
 }
 
 data class TimelineRow(

@@ -89,8 +89,13 @@ class FoldTest {
         patch: String? = null,
     ) = Entry.ToolCall("edit", "edit", "completed", null, emptyList(), listOf(ToolOutput.Diff(files.toList(), patch)))
 
+    private fun ended(
+        at: Long,
+        elapsedMs: Long? = 1_000,
+    ) = Entry.TurnEnd(at, elapsedMs)
+
     @Test
-    fun aTurnsEditsGoOnItsLastReplyOncePerFile() {
+    fun aTurnsEditsAndTimeGoOnItsLastReplyOncePerFile() {
         val timeline =
             rows(
                 asked("fix it"),
@@ -98,21 +103,33 @@ class FoldTest {
                 edit("M a.rs", patch = "--- a\n+++ b\n+one\n+two\n-three"),
                 edit("M a.rs", "A b.rs", patch = "+four"),
                 said("done"),
+                ended(at = 10),
                 asked("thanks"),
                 said("welcome"),
+                ended(at = 20, elapsedMs = null),
             )
         val shown = fold(timeline, asking = 0)
-        val byKey = shown.filterIsInstance<Shown.Single>().associate { it.key to it.edits }
-        assertEquals(Edits(files = 2, added = 3, removed = 1), byKey["r4"])
+        // The turn's end draws nothing.
+        assertEquals(listOf("r0", "r1", "run:r2", "r4", "r6", "r7"), shown.map { it.key })
+        val byKey = shown.filterIsInstance<Shown.Single>().associate { it.key to it.turn }
+        assertEquals(TurnSummary(10, 1_000, Edits(files = 2, added = 3, removed = 1)), byKey["r4"])
         assertEquals(null, byKey["r1"])
-        // A turn that edited nothing says nothing.
-        assertEquals(null, byKey["r6"])
+        // A turn that edited nothing still says when it ended.
+        assertEquals(TurnSummary(20, null, null), byKey["r7"])
     }
 
     @Test
-    fun aTurnStillRunningShowsNoEditsYet() {
+    fun aTurnStillRunningHasNoSummaryYet() {
         val timeline = rows(asked("go"), edit("M a.rs", patch = "+x"), said("so far"))
-        assertEquals(emptyMap<String, Edits>(), edits(timeline, running = true))
-        assertEquals(Edits(1, 1, 0), edits(timeline, running = false)["r2"])
+        assertEquals(emptyMap<String, TurnSummary>(), turns(timeline))
+        assertEquals(TurnSummary(5, 1_000, Edits(1, 1, 0)), turns(timeline + TimelineRow("end", ended(5)))["r2"])
+    }
+
+    @Test
+    fun aTurnIsClosedByItsEndNotByThePromptsInIt() {
+        // A prompt steered into a running turn belongs to that turn.
+        val timeline = rows(asked("go"), said("first"), asked("also this"), said("both done"), ended(7))
+        val byKey = turns(timeline)
+        assertEquals(setOf("r3"), byKey.keys)
     }
 }

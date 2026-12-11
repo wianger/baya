@@ -1,7 +1,9 @@
 package dev.wianger.collie.feature.session
 
+import android.content.Context
 import android.content.res.Resources
 import android.graphics.ImageDecoder
+import android.text.format.DateUtils
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -50,6 +52,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
@@ -115,7 +118,7 @@ internal fun ShownEntry(
 ) {
     val terminals = rowTerminals.byId
     when (shown) {
-        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier, streaming, shown.edits)
+        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier, streaming, shown.turn)
         is Shown.Run -> Run(shown, collie, terminals, modifier)
         is Shown.Settled -> Decided(shown.asked, shown.decided, devices, modifier)
     }
@@ -129,10 +132,10 @@ internal fun TimelineEntry(
     devices: Devices,
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
-    edits: Edits? = null,
+    turn: TurnSummary? = null,
 ) {
     when (entry) {
-        is Entry.Message -> Message(entry, collie, modifier, streaming, edits)
+        is Entry.Message -> Message(entry, collie, modifier, streaming, turn)
         is Entry.ToolCall -> ToolCall(entry, collie, terminals, modifier)
         is Entry.Plan -> Plan(entry, modifier)
         is Entry.Command -> Command(entry, modifier)
@@ -155,6 +158,8 @@ internal fun TimelineEntry(
             }
         is Entry.Notice -> Notice(entry, modifier)
         is Entry.Attachment -> Attachment(entry.ref, entry.mime, collie, modifier)
+        // Folded away: it closes its turn.
+        is Entry.TurnEnd -> {}
     }
 }
 
@@ -164,7 +169,7 @@ private fun Message(
     collie: Collie,
     modifier: Modifier,
     streaming: Boolean,
-    edits: Edits?,
+    turn: TurnSummary?,
 ) {
     when (message.role) {
         Role.User ->
@@ -182,14 +187,14 @@ private fun Message(
         Role.Agent ->
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Blocks(message.blocks, collie, streaming)
-                // Once the reply is whole: what its turn edited, and a quiet way to copy it as written.
+                // Once the reply is whole: when its turn ended, what it edited, and a quiet way to copy it as written.
                 val text = remember(message.blocks) { replyText(message.blocks) }
                 AnimatedVisibility(!streaming && text.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 28.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.weight(1f)) { edits?.let { Edited(it) } }
+                        Box(Modifier.weight(1f)) { turn?.let { Summary(it) } }
                         Box(Modifier.offset(x = 10.dp)) { CopyButton(text, "reply") }
                     }
                 }
@@ -211,22 +216,58 @@ private fun Message(
     }
 }
 
-/** "Edited 2 files +18 −4": what the agent's own edit tools changed this turn. */
+/** "17:16 · 12 s · Edited 2 files +18 −4": when the turn ended, how long it ran, and what its agent's own edit tools changed. */
 @Composable
-private fun Edited(edits: Edits) {
+private fun Summary(turn: TurnSummary) {
     val colors = Tokens.colors
+    val context = LocalContext.current
+    val ended = remember(turn.at) { endedAt(context, turn.at) }
+    val took = turn.elapsedMs?.let { elapsed(it) }
+    val edited = turn.edits?.let { pluralStringResource(R.plurals.reply_edited, it.files, it.files) }
     // The words in the body's face, which has every script; the counts in mono, as diffs are.
     val mono = SpanStyle(fontFamily = JetBrainsMono, fontSize = 12.sp)
     Text(
         buildAnnotatedString {
-            append(pluralStringResource(R.plurals.reply_edited, edits.files, edits.files))
-            if (edits.added > 0) withStyle(mono.copy(color = colors.added)) { append(" +${edits.added}") }
-            if (edits.removed > 0) withStyle(mono.copy(color = colors.removed)) { append(" \u2212${edits.removed}") }
+            append(ended)
+            took?.let { append(" · $it") }
+            val edits = turn.edits
+            if (edits != null && edited != null) {
+                append(" · $edited")
+                if (edits.added > 0) withStyle(mono.copy(color = colors.added)) { append(" +${edits.added}") }
+                if (edits.removed >
+                    0
+                ) {
+                    withStyle(mono.copy(color = colors.removed)) { append(" \u2212${edits.removed}") }
+                }
+            }
         },
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
     )
+}
+
+/** The time a turn ended in the user's format, with the date unless it was today. */
+private fun endedAt(
+    context: Context,
+    at: Long,
+): String {
+    val flags =
+        DateUtils.FORMAT_SHOW_TIME or
+            if (DateUtils.isToday(at)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+    return DateUtils.formatDateTime(context, at, flags)
+}
+
+/** How long a turn ran: seconds under a minute, minutes and seconds under an hour, then hours and minutes. */
+@Composable
+private fun elapsed(ms: Long): String {
+    val s = (ms + 500) / 1000
+    return when {
+        s < 60 -> stringResource(R.string.elapsed_s, s.coerceAtLeast(1))
+        s < 3600 -> stringResource(R.string.elapsed_ms, s / 60, s % 60)
+        else -> stringResource(R.string.elapsed_hm, s / 3600, s / 60 % 60)
+    }
 }
 
 /** What a reply says, as its agent wrote it: its text blocks' Markdown, in order. */

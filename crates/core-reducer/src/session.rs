@@ -86,15 +86,17 @@ impl Session {
             event,
         } = persisted;
         match event {
-            Event::TurnStarted { turn } => {
+            Event::TurnStarted { turn, .. } => {
                 self.started = self.started.max(Some(turn));
             }
-            Event::TurnEnded { turn, stop } => {
-                if self.ended.as_ref().is_none_or(|(ended, _)| turn > *ended) {
-                    self.ended = Some((turn, stop));
-                }
-            }
             event => {
+                // A turn's end also stays in the timeline, where it closes
+                // the turn and says when, and how long it ran.
+                if let Event::TurnEnded { turn, stop, .. } = &event
+                    && self.ended.as_ref().is_none_or(|(ended, _)| turn > ended)
+                {
+                    self.ended = Some((*turn, stop.clone()));
+                }
                 let key = event.key();
                 let shown = in_timeline(&event);
                 let approval = match &event {
@@ -468,12 +470,12 @@ fn in_timeline(event: &Event) -> bool {
         | Event::SubagentUpdate(_)
         | Event::BlobRef(_)
         | Event::ApprovalRequested(_)
-        | Event::ApprovalResolved(_) => true,
+        | Event::ApprovalResolved(_)
+        | Event::TurnEnded { .. } => true,
         Event::PromptQueued(_)
         | Event::PromptDropped(_)
         | Event::StateUpdate(_)
-        | Event::TurnStarted { .. }
-        | Event::TurnEnded { .. } => false,
+        | Event::TurnStarted { .. } => false,
     }
 }
 

@@ -113,6 +113,22 @@ fn tool(id: usize) -> Event {
     })
 }
 
+fn turn_started(turn: u32) -> Event {
+    Event::TurnStarted {
+        turn: TurnId(turn),
+        at: UnixMillis(0),
+    }
+}
+
+fn turn_ended(turn: u32) -> Event {
+    Event::TurnEnded {
+        turn: TurnId(turn),
+        stop: Some(StopReason::EndTurn),
+        at: UnixMillis(0),
+        elapsed_ms: None,
+    }
+}
+
 #[test]
 fn a_long_stream_is_one_row_per_message_in_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -135,8 +151,7 @@ fn a_long_stream_is_one_row_per_message_in_order() {
         for m in 0..MESSAGES {
             if m % 10 == 0 {
                 worker.turn += 1;
-                let turn = TurnId(worker.turn);
-                worker.emit_new(Event::TurnStarted { turn }).await;
+                worker.emit_new(turn_started(worker.turn)).await;
                 other_events += 1;
             }
             let created = Seq(worker.next_seq);
@@ -155,9 +170,7 @@ fn a_long_stream_is_one_row_per_message_in_order() {
             expected.push(format!("t{m}"));
             other_events += 1;
             if m % 10 == 9 {
-                let turn = TurnId(worker.turn);
-                let stop = Some(StopReason::EndTurn);
-                worker.emit_new(Event::TurnEnded { turn, stop }).await;
+                worker.emit_new(turn_ended(worker.turn)).await;
                 other_events += 1;
             }
         }
@@ -180,8 +193,13 @@ fn a_long_stream_is_one_row_per_message_in_order() {
             .into_iter()
             .fold(Session::default(), Session::reduce)
             .view();
-        let order: Vec<String> = view
+        // A turn's end stands where it ended; this test orders the rest.
+        let shown: Vec<_> = view
             .timeline
+            .iter()
+            .filter(|item| !matches!(item, TimelineItem::Event(Event::TurnEnded { .. })))
+            .collect();
+        let order: Vec<String> = shown
             .iter()
             .map(|item| match item {
                 TimelineItem::Message(m) => m.id.0.clone(),
@@ -190,7 +208,7 @@ fn a_long_stream_is_one_row_per_message_in_order() {
             })
             .collect();
         assert_eq!(order, expected);
-        let TimelineItem::Message(last) = &view.timeline[view.timeline.len() - 2] else {
+        let TimelineItem::Message(last) = shown[shown.len() - 2] else {
             panic!("message expected");
         };
         let tokens = TOKENS / MESSAGES;
