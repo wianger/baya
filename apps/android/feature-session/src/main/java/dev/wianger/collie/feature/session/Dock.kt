@@ -24,6 +24,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,6 +86,7 @@ import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.Shimmer
 import dev.wianger.collie.ui.StatusDot
+import dev.wianger.collie.ui.reducedMotion
 import kotlinx.coroutines.delay
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
@@ -108,9 +111,10 @@ internal fun Dock(
         color = Tokens.colors.raised,
         shape = RoundedCornerShape(24.dp),
         shadowElevation = 3.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.animateContentSize(CollieMotion.StandardSize)) {
+        Column {
             Approvals(state.approvals, answers, model::resolve)
             Composer(model, state, pending, sending, agent, onSettings, onSent)
         }
@@ -135,14 +139,18 @@ private fun Approvals(
         val answered = gone?.let { answers[it.requestId] }
         if (gone != null && gone.requestId != head?.requestId && answered != null && answered !is Answer.Failed) {
             leaving = gone
-            delay(CollieMotion.DWELL_CONFIRM_MS)
-            leaving = null
+            // Cut short when the head changes again: then it must not stay in sight for good.
+            try {
+                delay(CollieMotion.DWELL_CONFIRM_MS)
+            } finally {
+                leaving = null
+            }
         }
     }
     val shown = leaving ?: head
     // What the panel showed last, for it to fold away with.
-    val last = remember { arrayOfNulls<Approval>(1) }
-    if (shown != null) last[0] = shown
+    var last by remember { mutableStateOf(shown) }
+    LaunchedEffect(shown) { if (shown != null) last = shown }
     AnimatedVisibility(
         visible = shown != null,
         enter =
@@ -152,7 +160,7 @@ private fun Approvals(
             shrinkVertically(CollieMotion.StandardSize, shrinkTowards = Alignment.Bottom) +
                 fadeOut(tween(CollieMotion.FADE_FAST_MS)),
     ) {
-        val approval = last[0] ?: return@AnimatedVisibility
+        val approval = shown ?: last ?: return@AnimatedVisibility
         AnimatedContent(
             targetState = approval,
             contentKey = { it.requestId },
@@ -163,15 +171,14 @@ private fun Approvals(
             },
             label = "approval",
         ) { panel ->
-            val position = approvals.indexOfFirst { it.requestId == panel.requestId }
+            // One that is leaving was the first, and still counts until it has gone.
+            val going = panel.requestId == leaving?.requestId
+            val position = if (going) 0 else approvals.indexOfFirst { it.requestId == panel.requestId }
             ApprovalPanel(
                 approval = panel,
-                answer =
-                    answers[panel.requestId]?.let {
-                        if (panel.requestId == leaving?.requestId) Answer.Sent(it.choice) else it
-                    },
+                answer = answers[panel.requestId]?.let { if (going) Answer.Sent(it.choice) else it },
                 position = position.takeIf { p -> p >= 0 }?.plus(1),
-                count = approvals.size,
+                count = approvals.size + if (going) 1 else 0,
                 onChoose = { choice -> onChoose(panel, choice) },
             )
         }
@@ -229,7 +236,7 @@ private fun ApprovalPanel(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Tokens.colors.codeBackground)
+                        .background(Tokens.colors.inset)
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     approval.cwd?.let {
@@ -240,8 +247,22 @@ private fun ApprovalPanel(
             }
         }
         for (choice in approval.choices) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-            ChoiceRow(choice, answer, onChoose)
+            key(choice.id) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                ChoiceRow(choice, answer, onChoose)
+            }
+        }
+        AnimatedVisibility(
+            visible = answer is Answer.Failed,
+            enter = expandVertically(CollieMotion.StandardSize) + fadeIn(tween(140)),
+            exit = shrinkVertically(CollieMotion.StandardSize) + fadeOut(tween(CollieMotion.FADE_FAST_MS)),
+        ) {
+            Text(
+                (answer as? Answer.Failed)?.why?.let { stringResource(R.string.approval_failed, it) }.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
     }
@@ -256,30 +277,39 @@ private fun ChoiceRow(
 ) {
     val mine = answer?.choice == choice.id
     val settling = answer != null && answer !is Answer.Failed
-    val dim by animateFloatAsState(
-        if (settling && !mine) 0.32f else 1f,
-        tween(CollieMotion.FADE_FAST_MS),
-        label = "dim",
-    )
+    val dim =
+        animateFloatAsState(
+            if (settling && !mine) 0.32f else 1f,
+            tween(CollieMotion.FADE_FAST_MS),
+            label = "dim",
+        )
     val haptics = LocalHapticFeedback.current
     val shake = remember { Animatable(0f) }
     val step = with(LocalDensity.current) { 1.dp.toPx() }
-    LaunchedEffect(mine, answer) {
-        when {
-            !mine -> {}
-            answer is Answer.Sent -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
-            answer is Answer.Failed -> {
+    val still = reducedMotion()
+    // Only a change seen here answers: coming back to a failed answer must not shake again.
+    var seen by remember { mutableStateOf(answer) }
+    LaunchedEffect(answer) {
+        val was = seen
+        seen = answer
+        if (!mine || was !is Answer.Sending) return@LaunchedEffect
+        when (answer) {
+            is Answer.Sent -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+            is Answer.Failed -> {
                 haptics.performHapticFeedback(HapticFeedbackType.Reject)
-                shake.animateTo(
-                    0f,
-                    keyframes {
-                        durationMillis = 260
-                        -6f * step at 50
-                        5f * step at 110
-                        -3f * step at 170
-                    },
-                )
+                if (!still) {
+                    shake.animateTo(
+                        0f,
+                        keyframes {
+                            durationMillis = 260
+                            -6f * step at 50
+                            5f * step at 110
+                            -3f * step at 170
+                        },
+                    )
+                }
             }
+            else -> {}
         }
     }
     val tint =
@@ -296,10 +326,11 @@ private fun ChoiceRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .alpha(dim)
-            .clickable(enabled = !settling) { onChoose(choice.id) }
+            .graphicsLayer {
+                alpha = dim.value
+                translationX = shake.value
+            }.clickable(enabled = !settling) { onChoose(choice.id) }
             .heightIn(min = 52.dp)
-            .graphicsLayer { translationX = shake.value }
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -364,7 +395,7 @@ private fun Composer(
             onSent()
         }
     }
-    Column(Modifier.padding(horizontal = 6.dp, vertical = 6.dp)) {
+    Column(Modifier.animateContentSize(CollieMotion.StandardSize).padding(horizontal = 6.dp, vertical = 6.dp)) {
         if (pending.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -396,12 +427,14 @@ private fun Composer(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { attach = true }) {
-                Icon(
-                    painterResource(Icons.drawable.ic_paperclip),
-                    stringResource(R.string.composer_attach),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Box {
+                IconButton(onClick = { attach = true }) {
+                    Icon(
+                        painterResource(Icons.drawable.ic_paperclip),
+                        stringResource(R.string.composer_attach),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 DropdownMenu(expanded = attach, onDismissRequest = { attach = false }) {
                     DropdownMenuItem(text = { Text(stringResource(R.string.composer_images)) }, onClick = {
                         attach = false
@@ -448,9 +481,11 @@ private fun Composer(
                 ModeChip(mode, onSettings)
             }
             Spacer(Modifier.width(6.dp))
+            // Stop only when there is nothing at all to send: half-typed or uploading, the button waits.
+            val stop = running && text.text.isBlank() && pending.isEmpty()
             SendButton(
-                stop = running && !ready && text.text.isEmpty(),
-                enabled = ready || running,
+                stop = stop,
+                enabled = ready || stop,
                 steer = running,
                 onSend = { send(steer = running) },
                 onStop = model::cancel,

@@ -60,6 +60,7 @@ sealed interface Answer {
 
     data class Failed(
         override val choice: String,
+        val why: String,
     ) : Answer
 }
 
@@ -180,15 +181,21 @@ class SessionViewModel(
         choice: String,
     ) {
         val id = approval.requestId
-        answersState.update { it + (id to Answer.Sending(choice)) }
+        // Answers to approvals that have gone are of no more use.
+        val open =
+            state.value.approvals
+                .map { it.requestId }
+                .toSet()
+        answersState.update { answers -> answers.filterKeys { it in open } + (id to Answer.Sending(choice)) }
         viewModelScope.launch {
             val outcome = collie.resolve(approval, choice)
-            report(outcome)
+            // A refusal is said under the answer itself.
+            if (outcome !is Outcome.Refused) report(outcome)
             answersState.update {
                 when (outcome) {
                     // Settled elsewhere: the approval goes, with nothing of ours to show.
                     Outcome.Stale -> it - id
-                    is Outcome.Refused -> it + (id to Answer.Failed(choice))
+                    is Outcome.Refused -> it + (id to Answer.Failed(choice, outcome.reason))
                     else -> it + (id to Answer.Sent(choice))
                 }
             }

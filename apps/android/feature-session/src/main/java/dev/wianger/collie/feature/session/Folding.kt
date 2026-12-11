@@ -10,6 +10,7 @@ internal sealed interface Shown {
     /** Stable while the thing it shows grows: a run keeps the key of its first call. */
     val key: String
 
+    @Immutable
     data class Single(
         val row: TimelineRow,
     ) : Shown {
@@ -17,12 +18,16 @@ internal sealed interface Shown {
     }
 
     /** Tool calls that finished one after another, shown as one line until opened. */
+    @Immutable
     data class Run(
         override val key: String,
-        val calls: List<Entry.ToolCall>,
-    ) : Shown
+        val rows: List<TimelineRow>,
+    ) : Shown {
+        val calls get() = rows.map { it.entry as Entry.ToolCall }
+    }
 
     /** A question and how it was settled, as one line. */
+    @Immutable
     data class Settled(
         override val key: String,
         val asked: Entry.Asked?,
@@ -30,44 +35,46 @@ internal sealed interface Shown {
     ) : Shown
 }
 
-/** Whether a tool call is over: its run can fold it away. */
-internal val Entry.ToolCall.finished get() = status == "completed" || status == "failed"
+/** Whether a tool call is over, however it ended: its run can fold it away. */
+internal val Entry.ToolCall.finished get() = status != "pending" && status != "in_progress"
 
 /**
- * Folds [timeline] for showing. A question still open is left out while
- * [asking]: the approval itself stands at the composer.
+ * Folds [timeline] for showing. The [asking] questions still open, the
+ * latest ones, are left out: the approvals themselves stand at the
+ * composer. While a turn is [running], the call that finished last stays
+ * open until something follows it, so the user sees how it ended.
  */
 internal fun fold(
     timeline: List<TimelineRow>,
-    asking: Boolean,
+    asking: Int,
+    running: Boolean = false,
 ): List<Shown> {
-    // A decision answers the latest question before it still open.
+    // Questions are answered in the order they were asked.
     val answers = HashMap<Int, Int>()
     val open = ArrayDeque<Int>()
     timeline.forEachIndexed { index, row ->
         when (row.entry) {
             is Entry.Asked -> open.addLast(index)
-            is Entry.Decided -> open.removeLastOrNull()?.let { answers[index] = it }
+            is Entry.Decided -> open.removeFirstOrNull()?.let { answers[index] = it }
             else -> {}
         }
     }
-    val answered = answers.values.toSet()
+    val hidden = answers.values.toSet() + open.takeLast(asking)
+    val last = timeline.lastIndex
 
     val shown = ArrayList<Shown>()
-    var run: Pair<String, MutableList<Entry.ToolCall>>? = null
+    var run: MutableList<TimelineRow>? = null
 
     fun flush() {
-        run?.let { (key, calls) -> shown += Shown.Run(key, calls) }
+        run?.let { shown += Shown.Run("run:${it.first().key}", it) }
         run = null
     }
     timeline.forEachIndexed { index, row ->
         val entry = row.entry
         when {
-            entry is Entry.ToolCall && entry.finished -> {
-                val current = run ?: ("run:${row.key}" to mutableListOf<Entry.ToolCall>()).also { run = it }
-                current.second += entry
-            }
-            entry is Entry.Asked && (index in answered || asking) -> {}
+            entry is Entry.ToolCall && entry.finished && !(running && index == last) ->
+                (run ?: mutableListOf<TimelineRow>().also { run = it }) += row
+            index in hidden -> {}
             entry is Entry.Decided -> {
                 flush()
                 shown += Shown.Settled(row.key, answers[index]?.let { timeline[it].entry as Entry.Asked }, entry)

@@ -1,6 +1,7 @@
 package dev.wianger.collie.feature.session
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -46,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -56,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -69,8 +73,11 @@ import dev.wianger.collie.core.Phase
 import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.SessionState
 import dev.wianger.collie.core.Stop
+import dev.wianger.collie.core.ToolOutput
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.WaitingDots
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.Collie as Tokens
@@ -90,10 +97,20 @@ fun SessionScreen(
     val pending by model.pending.collectAsStateWithLifecycle()
     val busy by model.busy.collectAsStateWithLifecycle()
     val answers by model.answers.collectAsStateWithLifecycle()
-    val hosts by collie.hosts.collectAsStateWithLifecycle()
-    val inbox by collie.inbox.collectAsStateWithLifecycle()
-    val hostLabel = hosts.hosts.firstOrNull { it.id == host }?.label
-    val agent = inbox.firstOrNull { it.host == host && it.id == session }?.agent
+    // Only what this screen names, so another host's round trip or another
+    // session's news does not redraw it.
+    val names by remember(collie, host, session) {
+        combine(collie.hosts, collie.inbox) { hosts, inbox ->
+            Names(
+                host = hosts.hosts.firstOrNull { it.id == host }?.label,
+                agent = inbox.firstOrNull { it.host == host && it.id == session }?.agent,
+                devices = Devices(hosts.me, hosts.hosts.associate { it.id to it.label }),
+            )
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(Names())
+    val hostLabel = names.host
+    val agent = names.agent
+    val list = rememberLazyListState()
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -105,74 +122,86 @@ fun SessionScreen(
         }
     }
 
+    val more by remember { derivedStateOf { list.canScrollForward } }
+    val hairline by animateFloatAsState(if (more) 1f else 0f, tween(160), label = "hairline")
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            state.title ?: stringResource(R.string.session_untitled),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            listOfNotNull(hostLabel, agent, phase(state)).joinToString(" · "),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(painterResource(Icons.drawable.ic_arrow_left), stringResource(R.string.session_back))
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { menu = true }) {
-                        Icon(
-                            painterResource(Icons.drawable.ic_ellipsis_vertical),
-                            stringResource(R.string.session_more),
-                        )
-                    }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        val live = state.phase == Phase.Live
-                        if (live && state.config.isNotEmpty()) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
-                                menu = false
-                                settings = true
-                            })
+            Column {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                state.title ?: stringResource(R.string.session_untitled),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                listOfNotNull(hostLabel, agent, phase(state)).joinToString(" · "),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        if (live) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_abort)) }, onClick = {
-                                menu = false
-                                model.abort()
-                            })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_shut_down)) }, onClick = {
-                                menu = false
-                                model.shutDown()
-                            })
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(painterResource(Icons.drawable.ic_arrow_left), stringResource(R.string.session_back))
                         }
-                        if (state.phase == Phase.Settled) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_resume)) }, onClick = {
-                                menu = false
-                                model.resume()
-                            })
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_delete)) }, onClick = {
-                                menu = false
-                                confirmDelete = true
-                            })
+                    },
+                    actions = {
+                        IconButton(onClick = { menu = true }) {
+                            Icon(
+                                painterResource(Icons.drawable.ic_ellipsis_vertical),
+                                stringResource(R.string.session_more),
+                            )
                         }
-                    }
-                },
-                colors =
-                    TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        scrolledContainerColor = MaterialTheme.colorScheme.background,
-                    ),
-            )
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            val live = state.phase == Phase.Live
+                            if (live && state.config.isNotEmpty()) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
+                                    menu = false
+                                    settings = true
+                                })
+                            }
+                            if (live) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.session_abort)) }, onClick = {
+                                    menu = false
+                                    model.abort()
+                                })
+                                DropdownMenuItem(text = {
+                                    Text(
+                                        stringResource(R.string.session_shut_down),
+                                    )
+                                }, onClick = {
+                                    menu = false
+                                    model.shutDown()
+                                })
+                            }
+                            if (state.phase == Phase.Settled) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.session_resume)) }, onClick = {
+                                    menu = false
+                                    model.resume()
+                                })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.session_delete)) }, onClick = {
+                                    menu = false
+                                    confirmDelete = true
+                                })
+                            }
+                        }
+                    },
+                    colors =
+                        TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            scrolledContainerColor = MaterialTheme.colorScheme.background,
+                        ),
+                )
+                HorizontalDivider(
+                    Modifier.graphicsLayer { alpha = hairline },
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+            }
         },
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -181,8 +210,7 @@ fun SessionScreen(
         // whatever item is in view when entries arrive, so while the user is
         // at the newest one it is followed by hand; scrolling away stops that
         // until they come back or send.
-        val devices = remember(hosts) { Devices(hosts.me, hosts.hosts.associate { it.id to it.label }) }
-        val list = rememberLazyListState()
+        val devices = names.devices
         val scope = rememberCoroutineScope()
         val nearNewest = with(LocalDensity.current) { 24.dp.roundToPx() }
         val atNewest by remember {
@@ -192,16 +220,15 @@ fun SessionScreen(
         LaunchedEffect(list) {
             snapshotFlow { list.isScrollInProgress }.filter { !it }.collect { follow = atNewest }
         }
-        val newest = state.queued.lastOrNull()?.id to state.timeline.lastOrNull()?.key
-        LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
+        val running = state.runningTurn != null
         val shown =
-            remember(state.timeline, state.approvals.isEmpty()) {
-                fold(state.timeline, asking = state.approvals.isNotEmpty())
+            remember(state.timeline, state.approvals.size, running) {
+                fold(state.timeline, asking = state.approvals.size, running = running)
             }
         // Sent, and the agent has said nothing yet.
-        val waiting =
-            state.runningTurn != null &&
-                (state.timeline.lastOrNull()?.entry as? Entry.Message)?.role == Role.User
+        val waiting = running && (state.timeline.lastOrNull()?.entry as? Entry.Message)?.role == Role.User
+        val newest = Triple(state.queued.lastOrNull()?.id, state.timeline.lastOrNull()?.key, waiting)
+        LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
 
         fun toNewest() {
             follow = true
@@ -261,14 +288,15 @@ fun SessionScreen(
                         ShownEntry(
                             row,
                             collie,
-                            state.terminals,
+                            remember(row, state.terminals) { terminalsOf(row, state.terminals) },
                             devices,
                             Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
                         )
                     }
                 }
                 Latest(
-                    visible = !atNewest,
+                    // Not while following: an entry arriving moves the list a frame before it is followed.
+                    visible = !follow && !atNewest,
                     streaming = state.runningTurn != null,
                     onClick = ::toNewest,
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
@@ -319,6 +347,29 @@ fun SessionScreen(
             },
         )
     }
+}
+
+/** What the screen names: its host, its agent, and the devices that decide. */
+@Immutable
+private data class Names(
+    val host: String? = null,
+    val agent: String? = null,
+    val devices: Devices = Devices(null, emptyMap()),
+)
+
+/** The terminals [shown] runs, and no others: a row redraws only when its own output moves. */
+private fun terminalsOf(
+    shown: Shown,
+    terminals: Map<String, Entry.Command>,
+): Map<String, Entry.Command> {
+    val calls =
+        when (shown) {
+            is Shown.Run -> shown.calls
+            is Shown.Single -> listOfNotNull(shown.row.entry as? Entry.ToolCall)
+            is Shown.Settled -> emptyList()
+        }
+    val ids = calls.flatMap { call -> call.output.mapNotNull { (it as? ToolOutput.Terminal)?.id } }
+    return if (ids.isEmpty()) emptyMap() else terminals.filterKeys { it in ids }
 }
 
 private val fadeIn = tween<Float>(CollieMotion.FADE_STANDARD_MS)

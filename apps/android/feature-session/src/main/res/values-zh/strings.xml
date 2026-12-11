@@ -98,4 +98,5 @@
     <plurals name="run_failed">
         <item quantity="other">%d 个失败</item>
     </plurals>
+    <string name="approval_failed">未送达：%1$s</string>
 </resources>

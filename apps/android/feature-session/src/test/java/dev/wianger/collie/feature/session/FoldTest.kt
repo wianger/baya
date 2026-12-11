@@ -20,21 +20,21 @@ class FoldTest {
 
     @Test
     fun finishedToolCallsInARowFoldIntoOneRun() {
-        val shown = fold(rows(said("look"), tool("a"), tool("b", "failed"), said("done")), asking = false)
+        val shown = fold(rows(said("look"), tool("a"), tool("b", "failed"), said("done")), asking = 0)
         assertEquals(listOf("r0", "run:r1", "r3"), shown.map { it.key })
         assertEquals(listOf("a", "b"), (shown[1] as Shown.Run).calls.map { it.title })
     }
 
     @Test
     fun aRunningCallEndsTheRunAndStandsAlone() {
-        val shown = fold(rows(tool("a"), tool("b", "in_progress"), tool("c")), asking = false)
+        val shown = fold(rows(tool("a"), tool("b", "in_progress"), tool("c")), asking = 0)
         assertEquals(listOf("run:r0", "r1", "run:r2"), shown.map { it.key })
     }
 
     @Test
     fun aRunKeepsItsKeyAsItGrows() {
-        val before = fold(rows(tool("a"), tool("b", "in_progress")), asking = false)
-        val after = fold(rows(tool("a"), tool("b")), asking = false)
+        val before = fold(rows(tool("a"), tool("b", "in_progress")), asking = 0)
+        val after = fold(rows(tool("a"), tool("b")), asking = 0)
         assertEquals("run:r0", before.first().key)
         assertEquals(listOf("run:r0"), after.map { it.key })
     }
@@ -42,15 +42,42 @@ class FoldTest {
     @Test
     fun aDecisionCarriesTheQuestionItSettles() {
         val decided = Entry.Decided("Allow once", ChoiceKind.AllowOnce, null)
-        val shown = fold(rows(Entry.Asked("Run git push", null), tool("a"), decided), asking = false)
+        val shown = fold(rows(Entry.Asked("Run git push", null), tool("a"), decided), asking = 0)
         assertEquals(listOf("run:r1", "r2"), shown.map { it.key })
         assertEquals("Run git push", (shown[1] as Shown.Settled).asked?.title)
     }
 
     @Test
+    fun decisionsAnswerQuestionsInTheOrderTheyWereAsked() {
+        val allowed = Entry.Decided("Allow once", ChoiceKind.AllowOnce, null)
+        val shown = fold(rows(Entry.Asked("first", null), Entry.Asked("second", null), allowed), asking = 1)
+        assertEquals(listOf("r2"), shown.map { it.key })
+        assertEquals("first", (shown.single() as Shown.Settled).asked?.title)
+    }
+
+    @Test
+    fun onlyTheLatestOpenQuestionsGiveWayToTheComposer() {
+        val shown = fold(rows(Entry.Asked("orphan", null), said("hm"), Entry.Asked("live", null)), asking = 1)
+        assertEquals(listOf("r0", "r1"), shown.map { it.key })
+    }
+
+    @Test
+    fun theCallThatJustFinishedStaysOpenWhileTheTurnRuns() {
+        val shown = fold(rows(tool("a"), tool("b")), asking = 0, running = true)
+        assertEquals(listOf("run:r0", "r1"), shown.map { it.key })
+        val followed = fold(rows(tool("a"), tool("b"), said("x")), asking = 0, running = true)
+        assertEquals(listOf("run:r0", "r2"), followed.map { it.key })
+    }
+
+    @Test
+    fun aCancelledCallIsOver() {
+        assertEquals(listOf("run:r0"), fold(rows(tool("a", "cancelled")), asking = 0).map { it.key })
+    }
+
+    @Test
     fun anOpenQuestionStaysAtTheComposerWhileItIsAsked() {
         val asked = rows(said("hm"), Entry.Asked("Run git push", null))
-        assertEquals(listOf("r0"), fold(asked, asking = true).map { it.key })
-        assertEquals(listOf("r0", "r1"), fold(asked, asking = false).map { it.key })
+        assertEquals(listOf("r0"), fold(asked, asking = 1).map { it.key })
+        assertEquals(listOf("r0", "r1"), fold(asked, asking = 0).map { it.key })
     }
 }

@@ -1,8 +1,15 @@
 package dev.wianger.collie.feature.session
 
+import android.content.res.Resources
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,9 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,6 +48,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -66,6 +77,7 @@ import dev.wianger.collie.core.ToolOutput
 import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeBlock
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.CollieColors
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.Markdown
@@ -88,7 +100,7 @@ internal fun ShownEntry(
 ) {
     when (shown) {
         is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier)
-        is Shown.Run -> Run(shown.calls, collie, terminals, modifier)
+        is Shown.Run -> Run(shown, collie, terminals, modifier)
         is Shown.Settled -> Decided(shown.asked, shown.decided, devices, modifier)
     }
 }
@@ -308,7 +320,7 @@ private fun LiveTool(
     val running = call.status == "in_progress"
     val said = stringResource(if (running) R.string.tool_running else R.string.tool_pending)
     var open by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize)) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -344,7 +356,7 @@ private fun LiveTool(
             Spacer(Modifier.width(4.dp))
             Chevron(open)
         }
-        if (open) {
+        Unfold(open) {
             Column(Modifier.padding(start = 24.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ToolBody(call, collie, terminals)
             }
@@ -364,18 +376,33 @@ private fun Chevron(open: Boolean) {
     )
 }
 
+/** A body that opens below its heading, the one height animation on its level. */
+@Composable
+private fun Unfold(
+    open: Boolean,
+    content: @Composable () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = open,
+        enter = expandVertically(CollieMotion.StandardSize) + fadeIn(tween(CollieMotion.FADE_STANDARD_MS)),
+        exit = shrinkVertically(CollieMotion.StandardSize) + fadeOut(tween(CollieMotion.FADE_FAST_MS)),
+    ) { content() }
+}
+
 /** Finished tool calls as one line that says what they did; open, each call. */
 @Composable
 private fun Run(
-    calls: List<Entry.ToolCall>,
+    run: Shown.Run,
     collie: Collie,
     terminals: Map<String, Entry.Command>,
     modifier: Modifier,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val calls = remember(run) { run.calls }
     val failed = calls.count { it.status == "failed" }
     val kinds = calls.map { it.kind }.distinct()
-    Column(modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize)) {
+    val summary = runSummary(calls)
+    Column(modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -392,7 +419,7 @@ private fun Run(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                runSummary(calls),
+                summary,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -418,9 +445,13 @@ private fun Run(
             Spacer(Modifier.width(4.dp))
             Chevron(open)
         }
-        if (open) {
+        Unfold(open) {
             Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (call in calls) ToolCall(call, collie, terminals, Modifier)
+                for (row in run.rows) {
+                    key(
+                        row.key,
+                    ) { ToolCall(row.entry as Entry.ToolCall, collie, terminals, Modifier) }
+                }
             }
         }
     }
@@ -443,24 +474,35 @@ private fun Entry.ToolCall.file(): String? {
 @Composable
 private fun runSummary(calls: List<Entry.ToolCall>): AnnotatedString {
     val colors = Tokens.colors
+    val resources = LocalResources.current
+    return remember(calls, colors, resources) { runSummary(calls, colors, resources) }
+}
+
+private fun runSummary(
+    calls: List<Entry.ToolCall>,
+    colors: CollieColors,
+    resources: Resources,
+): AnnotatedString {
     val groups = calls.groupBy { if (it.kind in SUMMED) it.kind else "other" }
     val parts =
         groups.map { (kind, group) ->
             val one = group.singleOrNull()
             val n = group.size
+
+            fun many(id: Int) = resources.getQuantityString(id, n, n)
             when (kind) {
                 "read" ->
-                    one?.file()?.let { stringResource(R.string.run_read_one, it) }
-                        ?: pluralStringResource(R.plurals.run_read, n, n)
+                    one?.file()?.let { resources.getString(R.string.run_read_one, it) }
+                        ?: many(R.plurals.run_read)
                 "edit" ->
-                    one?.file()?.let { stringResource(R.string.run_edit_one, it) }
-                        ?: pluralStringResource(R.plurals.run_edit, n, n)
+                    one?.file()?.let { resources.getString(R.string.run_edit_one, it) }
+                        ?: many(R.plurals.run_edit)
                 "execute" ->
-                    one?.let { stringResource(R.string.run_execute_one, it.title) }
-                        ?: pluralStringResource(R.plurals.run_execute, n, n)
-                "search" -> one?.title ?: pluralStringResource(R.plurals.run_search, n, n)
-                "fetch" -> one?.title ?: pluralStringResource(R.plurals.run_fetch, n, n)
-                else -> one?.title ?: pluralStringResource(R.plurals.run_other, n, n)
+                    one?.let { resources.getString(R.string.run_execute_one, it.title) }
+                        ?: many(R.plurals.run_execute)
+                "search" -> one?.title ?: many(R.plurals.run_search)
+                "fetch" -> one?.title ?: many(R.plurals.run_fetch)
+                else -> one?.title ?: many(R.plurals.run_other)
             } to kind
         }
     val edits =
@@ -471,9 +513,17 @@ private fun runSummary(calls: List<Entry.ToolCall>): AnnotatedString {
             ?.map(::patchSize)
             ?.reduceOrNull { a, b -> (a.first + b.first) to (a.second + b.second) }
     return buildAnnotatedString {
+        // A sentence: capital at its start only. Titles an agent wrote stay as written.
         parts.forEachIndexed { index, (text, kind) ->
             if (index > 0) append(" · ")
-            append(text)
+            val phrase = kind in SUMMED && kind != "search" && kind != "fetch" || groups.getValue(kind).size > 1
+            append(
+                when {
+                    index == 0 -> text.replaceFirstChar { it.titlecase() }
+                    phrase -> text.replaceFirstChar { it.lowercase() }
+                    else -> text
+                },
+            )
             if (kind == "edit" && edits != null) {
                 append(" ")
                 withStyle(SpanStyle(color = colors.added)) { append("+${edits.first}") }
@@ -755,7 +805,7 @@ private fun Foldable(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = RoundedCornerShape(10.dp),
-        modifier = modifier.fillMaxWidth().animateContentSize(CollieMotion.StandardSize),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column {
             Row(
@@ -786,7 +836,7 @@ private fun Foldable(
                 }
                 Chevron(open)
             }
-            if (open) {
+            Unfold(open) {
                 Column(
                     Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -799,6 +849,7 @@ private fun Foldable(
 }
 
 /** Names devices: this one, the hosts by their labels. */
+@Immutable
 internal data class Devices(
     val me: String?,
     val labels: Map<String, String>,

@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -56,8 +57,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TableBlock
@@ -104,7 +107,12 @@ fun Markdown(
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
 ) {
-    val document = remember(text) { parser.parse(text) as Document }
+    // Parsed here the first time, so the text shows at once; as it streams
+    // in, off the main thread, showing the last parse meanwhile.
+    val first = remember { text to parser.parse(text) as Document }
+    val document by produceState(first.second, text) {
+        if (text != first.first) value = withContext(Dispatchers.Default) { parser.parse(text) as Document }
+    }
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             for (block in document.children()) MarkdownBlock(block, style)
@@ -180,82 +188,114 @@ fun CodeBlock(
     language: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    val clipboard = LocalClipboard.current
-    val scope = rememberCoroutineScope()
-    Column(
-        modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Collie.colors.codeBackground)
-            .padding(start = 10.dp, end = 2.dp, bottom = 10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                language.orEmpty(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            // Android shows what was copied too, but the button answers where the thumb is.
-            var copied by remember { mutableStateOf(false) }
-            LaunchedEffect(copied) {
-                if (copied) {
-                    delay(CollieMotion.DWELL_COPIED_MS)
-                    copied = false
-                }
-            }
-            AnimatedContent(
-                targetState = copied,
-                transitionSpec = {
-                    (fadeIn(tween(CollieMotion.FADE_FAST_MS)) + scaleIn(CollieMotion.SnappyFloat, 0.8f)) togetherWith
-                        fadeOut(tween(CollieMotion.FADE_FAST_MS)) using SizeTransform(clip = false)
-                },
-                label = "copy",
-            ) { done ->
-                if (done) {
-                    Row(
-                        Modifier.height(36.dp).padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            painterResource(R.drawable.ic_check),
-                            null,
-                            Modifier.size(14.dp),
-                            tint = Collie.colors.live,
-                        )
-                        Text(
-                            stringResource(R.string.copied),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
-                    }
-                } else {
-                    IconButton(
-                        onClick = {
-                            scope.launch {
-                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(language ?: "code", code)))
-                                copied = true
-                            }
-                        },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            painterResource(R.drawable.ic_copy),
-                            stringResource(R.string.copy),
-                            Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
+    val colors = Collie.colors
+    val body: @Composable (Modifier) -> Unit = {
         Text(
             code,
             style = CodeStyle,
             softWrap = false,
-            modifier = Modifier.padding(end = 8.dp).horizontalScroll(rememberScrollState()),
+            modifier = it.horizontalScroll(rememberScrollState()),
         )
+    }
+    if (language == null) {
+        // No name to head it: the copy button sits in the corner, over no empty bar.
+        Box(
+            modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.codeBackground),
+        ) {
+            body(Modifier.padding(start = 10.dp, end = 40.dp, top = 10.dp, bottom = 10.dp))
+            Box(Modifier.align(Alignment.TopEnd)) { CopyButton(code, "code") }
+        }
+        return
+    }
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.codeBackground),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f),
+                ).padding(start = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                language,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            CopyButton(code, language)
+        }
+        body(Modifier.padding(10.dp))
+    }
+}
+
+/** Copies [code]; it turns into "copied" for a moment where the thumb is. */
+@Composable
+private fun CopyButton(
+    code: String,
+    label: String,
+) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    // Android shows what was copied too, but the button answers where the thumb is.
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(CollieMotion.DWELL_COPIED_MS)
+            copied = false
+        }
+    }
+    AnimatedContent(
+        targetState = copied,
+        transitionSpec = {
+            (fadeIn(tween(CollieMotion.FADE_FAST_MS)) + scaleIn(CollieMotion.SnappyFloat, 0.8f)) togetherWith
+                fadeOut(tween(CollieMotion.FADE_FAST_MS)) using SizeTransform(clip = false)
+        },
+        label = "copy",
+    ) { done ->
+        if (done) {
+            Row(
+                Modifier.height(36.dp).padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_check),
+                    null,
+                    Modifier.size(14.dp),
+                    tint = Collie.colors.live,
+                )
+                Text(
+                    stringResource(R.string.copied),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+            }
+        } else {
+            IconButton(
+                onClick = {
+                    scope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(label, code)))
+                        copied = true
+                    }
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_copy),
+                    stringResource(R.string.copy),
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 

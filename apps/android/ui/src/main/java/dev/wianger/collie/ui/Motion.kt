@@ -1,7 +1,11 @@
 package dev.wianger.collie.ui
 
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -26,8 +30,10 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +45,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -88,13 +95,25 @@ object CollieMotion {
     const val DOTS_MS = 600
 }
 
-/** Whether the user turned animations off; looping motion then stays still. */
+/** Whether the user turned animations off; looping motion then stays still. Follows the setting live. */
 @Composable
 fun reducedMotion(): Boolean {
     val resolver = LocalContext.current.contentResolver
-    return remember(resolver) {
-        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    val scale = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+
+    fun read() = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    val reduced = remember(resolver) { mutableStateOf(read()) }
+    DisposableEffect(resolver) {
+        val observer =
+            object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    reduced.value = read()
+                }
+            }
+        resolver.registerContentObserver(scale, false, observer)
+        onDispose { resolver.unregisterContentObserver(observer) }
     }
+    return reduced.value
 }
 
 /**
@@ -117,7 +136,9 @@ fun Shimmer(
         infiniteRepeatable(tween(CollieMotion.SHIMMER_MS, easing = LinearEasing)),
         label = "phase",
     )
-    val glint = MaterialTheme.colorScheme.surface
+    // A glint brighter than the ink it crosses: the page in the light, the ink itself in the dark.
+    val surface = MaterialTheme.colorScheme.surface
+    val glint = if (surface.luminance() > 0.5f) surface else MaterialTheme.colorScheme.onSurface
     Box(
         modifier
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -172,7 +193,12 @@ fun WaitingDots(
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
 ) {
-    val still = reducedMotion()
+    if (reducedMotion()) {
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            repeat(3) { StatusDot(color.copy(alpha = 0.6f), size = 5.dp) }
+        }
+        return
+    }
     val time by rememberInfiniteTransition("dots").animateFloat(
         0f,
         1f,
@@ -186,7 +212,6 @@ fun WaitingDots(
                 Modifier
                     .size(5.dp)
                     .graphicsLayer {
-                        if (still) return@graphicsLayer
                         // Each dot rises and falls once a period, a beat after the one before.
                         val t = ((time * 2 - dot * 0.2f) % 2f + 2f) % 2f
                         val up = if (t < 1f) kotlin.math.sin(t * Math.PI).toFloat() else 0f
@@ -211,7 +236,12 @@ fun RollingNumber(
 ) {
     val text = value.toString()
     val tabular = style.copy(fontFeatureSettings = "tnum", color = color)
-    Row(modifier.clipToBounds()) {
+    if (reducedMotion()) {
+        Text(text, modifier, style = tabular)
+        return
+    }
+    // A digit fewer narrows the row by a spring, not a jump.
+    Row(modifier.animateContentSize(CollieMotion.StandardSize).clipToBounds()) {
         // Keyed by place from the right, so a new leading digit leaves the rest alone.
         for (place in text.length - 1 downTo 0) {
             key(place) {

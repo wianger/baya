@@ -105,4 +105,5 @@
         <item quantity="one">%d failed</item>
         <item quantity="other">%d failed</item>
     </plurals>
+    <string name="approval_failed">Not sent: %1$s</string>
 </resources>
