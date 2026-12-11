@@ -1,25 +1,29 @@
 package dev.wianger.collie.feature.inbox
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -34,8 +38,12 @@ import androidx.compose.ui.unit.dp
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Outcome
+import dev.wianger.collie.ui.ChoicePill
 import dev.wianger.collie.ui.CodeKeyboard
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.CollieMotion
+import dev.wianger.collie.ui.Field
+import dev.wianger.collie.ui.SegmentedPill
 import kotlinx.coroutines.launch
 
 /** Starts a session: which host, which agent, where, and what first. */
@@ -50,14 +58,14 @@ internal fun NewSessionSheet(
     var host by remember { mutableStateOf(hosts.first()) }
     var agent by remember { mutableStateOf(host.agents.first()) }
     var worktree by remember { mutableStateOf(false) }
-    var directory by remember { mutableStateOf("") }
-    var repo by remember { mutableStateOf(host.repos.firstOrNull().orEmpty()) }
-    var base by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
+    val directory = rememberTextFieldState()
+    val repo = rememberTextFieldState(host.repos.firstOrNull().orEmpty())
+    val base = rememberTextFieldState()
+    val prompt = rememberTextFieldState()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val place = if (worktree) repo.trim() else directory.trim()
+    val place = (if (worktree) repo.text else directory.text).trim().toString()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -74,81 +82,99 @@ internal fun NewSessionSheet(
             Text(stringResource(R.string.new_title), style = MaterialTheme.typography.titleLarge)
             if (hosts.size > 1) {
                 Label(R.string.new_host)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     for (h in hosts) {
-                        FilterChip(selected = h == host, onClick = {
+                        ChoicePill(h.label, h == host, onClick = {
                             host = h
                             agent = h.agents.first()
-                            repo = h.repos.firstOrNull().orEmpty()
-                        }, label = { Text(h.label) })
+                            repo.setTextAndPlaceCursorAtEnd(h.repos.firstOrNull().orEmpty())
+                            error = null
+                        })
                     }
                 }
             }
             Label(R.string.new_agent)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (a in host.agents) FilterChip(selected = a == agent, onClick = { agent = a }, label = { Text(a) })
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (a in host.agents) {
+                    ChoicePill(a, a == agent, onClick = {
+                        agent = a
+                        error = null
+                    })
+                }
             }
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                SegmentedButton(
-                    selected = !worktree,
-                    onClick = { worktree = false },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                ) { Text(stringResource(R.string.new_directory)) }
-                SegmentedButton(
-                    selected = worktree,
-                    onClick = { worktree = true },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                ) { Text(stringResource(R.string.new_worktree)) }
-            }
-            if (worktree) {
-                if (host.repos.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (r in host.repos) {
-                            FilterChip(
-                                selected = r == repo,
-                                onClick = { repo = r },
-                                label = { Text(r) },
-                            )
+            SegmentedPill(
+                listOf(stringResource(R.string.new_directory), stringResource(R.string.new_worktree)),
+                selected = if (worktree) 1 else 0,
+                onSelect = {
+                    worktree = it == 1
+                    error = null
+                },
+            )
+            // Where the session works: a directory, or a new worktree of a repository.
+            AnimatedContent(
+                worktree,
+                transitionSpec = {
+                    fadeIn(tween(CollieMotion.FADE_STANDARD_MS)) togetherWith
+                        fadeOut(tween(CollieMotion.FADE_FAST_MS))
+                },
+                label = "place",
+            ) { inWorktree ->
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (inWorktree) {
+                        if (host.repos.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                for (r in host.repos) {
+                                    ChoicePill(
+                                        r,
+                                        r == repo.text.toString(),
+                                        onClick = { repo.setTextAndPlaceCursorAtEnd(r) },
+                                    )
+                                }
+                            }
                         }
+                        Field(
+                            repo,
+                            stringResource(R.string.new_repo),
+                            error = error != null,
+                            onEdit = { error = null },
+                            textStyle = CodeStyle,
+                            keyboardOptions = CodeKeyboard,
+                        )
+                        Field(
+                            base,
+                            stringResource(R.string.new_base),
+                            onEdit = { error = null },
+                            textStyle = CodeStyle,
+                            keyboardOptions = CodeKeyboard,
+                        )
+                    } else {
+                        Field(
+                            directory,
+                            stringResource(R.string.new_path),
+                            error = error != null,
+                            onEdit = { error = null },
+                            textStyle = CodeStyle,
+                            keyboardOptions = CodeKeyboard,
+                        )
                     }
                 }
-                OutlinedTextField(
-                    value = repo,
-                    onValueChange = { repo = it },
-                    label = { Text(stringResource(R.string.new_repo)) },
-                    singleLine = true,
-                    textStyle = CodeStyle,
-                    keyboardOptions = CodeKeyboard,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = base,
-                    onValueChange = { base = it },
-                    label = { Text(stringResource(R.string.new_base)) },
-                    singleLine = true,
-                    textStyle = CodeStyle,
-                    keyboardOptions = CodeKeyboard,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                OutlinedTextField(
-                    value = directory,
-                    onValueChange = { directory = it },
-                    label = { Text(stringResource(R.string.new_path)) },
-                    singleLine = true,
-                    textStyle = CodeStyle,
-                    keyboardOptions = CodeKeyboard,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
-            OutlinedTextField(
-                value = prompt,
-                onValueChange = { prompt = it },
-                label = { Text(stringResource(R.string.new_prompt)) },
-                minLines = 3,
-                modifier = Modifier.fillMaxWidth(),
+            Field(
+                prompt,
+                stringResource(R.string.new_prompt),
+                lines = TextFieldLineLimits.MultiLine(minHeightInLines = 3),
+                onEdit = { error = null },
             )
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {
                     busy = true
@@ -160,9 +186,14 @@ internal fun NewSessionSheet(
                                 agent = agent,
                                 directory = place.takeUnless { worktree },
                                 repo = place.takeIf { worktree },
-                                base = base.trim().ifEmpty { null }.takeIf { worktree },
+                                base =
+                                    base.text
+                                        .trim()
+                                        .toString()
+                                        .ifEmpty { null }
+                                        .takeIf { worktree },
                                 mode = null,
-                                prompt = prompt,
+                                prompt = prompt.text.toString(),
                             )
                         busy = false
                         when (outcome) {
@@ -173,7 +204,7 @@ internal fun NewSessionSheet(
                     }
                 },
                 enabled = !busy && place.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(bottom = 16.dp),
             ) { Text(stringResource(R.string.new_start)) }
         }
     }
