@@ -546,10 +546,19 @@ impl EventStore for SqliteEventStore {
 /// # Errors
 /// As [`EventStore::read_since`].
 pub async fn read_all<S: EventStore>(store: &S) -> PortResult<Vec<Persisted>> {
+    read_after(store, Seq(0)).await
+}
+
+/// Every event of a log with `updated_seq > after`, in that order, read in
+/// pages.
+///
+/// # Errors
+/// As [`EventStore::read_since`].
+pub(crate) async fn read_after<S: EventStore>(store: &S, after: Seq) -> PortResult<Vec<Persisted>> {
     const PAGE: u32 = 1024;
     let mut out: Vec<Persisted> = Vec::new();
     loop {
-        let after = out.last().map_or(Seq(0), |p| p.updated_seq);
+        let after = out.last().map_or(after, |p| p.updated_seq);
         let page = store.read_since(after, PAGE).await?;
         let done = page.len() < PAGE as usize;
         out.extend(page);

@@ -210,3 +210,102 @@ fn a_deleted_index_comes_back_with_the_lineage() {
         assert_eq!(index.claims().await.unwrap(), Vec::new());
     });
 }
+
+/// An index's entries (id, title, how far, when) and texts (session,
+/// message, text).
+type Held = (
+    Vec<(Vec<u8>, String, i64, i64)>,
+    Vec<(Vec<u8>, String, String)>,
+);
+
+/// Everything an index holds of its sessions, read from its file.
+fn held(root: &StoreRoot) -> Held {
+    let db = Connection::open(root.index_path()).unwrap();
+    let entries = db
+        .prepare("SELECT id, title, max_updated_seq, updated_at FROM sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let texts = db
+        .prepare("SELECT session, message, text FROM message_text ORDER BY session, message")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (entries, texts)
+}
+
+#[test]
+fn an_update_indexes_what_a_rebuild_does() {
+    use store_sqlite::{Access, rebuild_session, update_session};
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh = StoreRoot::new(fresh.path());
+    let id = SessionId([0xd; 16]);
+    let grown = |seq, id: &str, created, blocks: &[(u32, &str)]| Persisted {
+        created_seq: Seq(created),
+        updated_seq: Seq(seq),
+        event: Event::MessageUpsert(MessageUpsert {
+            id: MessageId(id.to_owned()),
+            role: Role::Agent,
+            blocks: blocks
+                .iter()
+                .map(|(id, text)| Block {
+                    id: BlockId(*id),
+                    content: BlockContent::Text((*text).to_owned()),
+                })
+                .collect(),
+        }),
+    };
+    let steps: Vec<Vec<Persisted>> = vec![
+        vec![],
+        vec![title(1, "first title"), message(2, "q", &["a question"])],
+        vec![grown(3, "r", 3, &[(0, "half")])],
+        // The reply grows; its blocks come out of order.
+        vec![grown(4, "r", 3, &[(1, "second"), (0, "half an answer")])],
+        vec![Persisted {
+            created_seq: Seq(5),
+            updated_seq: Seq(5),
+            event: Event::TurnEnded {
+                turn: TurnId(1),
+                stop: Some(core_schema::event::StopReason::EndTurn),
+            },
+        }],
+        // Retitled to nothing, the question emptied.
+        vec![title(6, ""), grown(7, "q", 2, &[])],
+        vec![],
+    ];
+    block_on(async {
+        let log = SqliteEventStore::create(&root, &testkit::contract::origin(id)).unwrap();
+        let index = SqliteIndexStore::open(&root).unwrap();
+        let mut next = 1;
+        for (step, events) in steps.into_iter().enumerate() {
+            next += events.len() as u64;
+            log.write(events, meta(next)).await.unwrap();
+            update_session(&log, &index).await.unwrap();
+
+            let reader = SqliteEventStore::open(&root, id, Access::Reader).unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", fresh.index_path().display()));
+            }
+            let rebuilt = SqliteIndexStore::open(&fresh).unwrap();
+            rebuild_session(&reader, &rebuilt).await.unwrap();
+            drop(rebuilt);
+            assert_eq!(held(&root), held(&fresh), "after step {step}");
+        }
+        assert_eq!(index.search("answer", 10).await.unwrap().len(), 1);
+        assert_eq!(index.search("question", 10).await.unwrap(), Vec::new());
+
+        // An entry ahead of its log is indexed from the whole log.
+        let mut ahead = index.session(id).await.unwrap().unwrap();
+        ahead.max_updated_seq = Seq(99);
+        ahead.title = "wrong".to_owned();
+        index.upsert_session(ahead).await.unwrap();
+        update_session(&log, &index).await.unwrap();
+        assert_eq!(held(&root), held(&fresh));
+    });
+}

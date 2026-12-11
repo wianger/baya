@@ -166,6 +166,10 @@ impl IndexStore for MemIndexStore {
         Ok(out)
     }
 
+    async fn session(&self, id: SessionId) -> PortResult<Option<SessionEntry>> {
+        Ok(self.0.lock().unwrap().sessions.get(&id).cloned())
+    }
+
     async fn index_text(
         &self,
         session: SessionId,

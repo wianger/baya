@@ -270,6 +270,8 @@ enum Msg {
     },
     /// Changes to the Inbox have settled: the clients hear of them.
     FlushInbox,
+    /// An update of a session's index finished.
+    Indexed(SessionId),
     /// Where a session stands, as its worker answered.
     Status {
         session: SessionId,
@@ -459,6 +461,9 @@ pub struct Daemon<I> {
     sent: BTreeMap<SessionId, core_schema::control::HostSession>,
     /// Sessions changed since the clients last heard.
     dirty: BTreeSet<SessionId>,
+    /// Sessions whose index is being updated, and whether it must be
+    /// again once that is done.
+    indexing: BTreeMap<SessionId, bool>,
     /// A flush of the Inbox is on its way.
     flushing: bool,
     /// A blob collection is running.
@@ -586,6 +591,7 @@ pub async fn open<I>(
         rows,
         sent: BTreeMap::new(),
         dirty: BTreeSet::new(),
+        indexing: BTreeMap::new(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -1017,6 +1023,7 @@ where
                 self.net = Some(net);
             }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
+            Msg::Indexed(session) => self.indexed(session),
             Msg::Pending { session, approvals } => {
                 let settled = &self.settled;
                 let approvals = approvals

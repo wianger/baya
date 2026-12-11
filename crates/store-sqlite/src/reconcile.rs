@@ -1,9 +1,11 @@
 use core_ports::{EventStore, IndexStore, PortError, PortResult, SessionEntry};
 use core_reducer::{Session, SessionView, TimelineItem};
-use core_schema::event::{StateField, StateKey};
+use std::collections::BTreeMap;
+
+use core_schema::event::{Block, Event, StateField, StateKey};
 use core_schema::ids::{MessageId, Seq, SessionId};
 
-use crate::events::{Access, SqliteEventStore, read_all};
+use crate::events::{Access, SqliteEventStore, read_after, read_all};
 use crate::layout::{OpenError, StoreRoot};
 
 /// What [`reconcile`] changed.
@@ -56,17 +58,23 @@ pub fn indexed_texts(view: &SessionView) -> Vec<(MessageId, String)> {
     view.timeline
         .iter()
         .filter_map(|item| match item {
-            TimelineItem::Message(m) => Some((
-                m.id.clone(),
-                m.blocks
-                    .iter()
-                    .filter_map(|b| b.content.text())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )),
+            TimelineItem::Message(m) => Some((m.id.clone(), searchable(&m.blocks))),
             TimelineItem::Event(_) => None,
         })
         .collect()
+}
+
+/// A message's text blocks, one per line, in block order as the view
+/// shows them.
+fn searchable(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .map(|b| (b.id, &b.content))
+        .collect::<BTreeMap<_, _>>()
+        .values()
+        .filter_map(|content| content.text())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Replaces a session's index entry and text with what its log says.
@@ -93,6 +101,44 @@ pub async fn rebuild_session<S: EventStore, I: IndexStore>(store: &S, index: &I)
         .upsert_session(index_entry(origin, &view, max_updated_seq, updated_at))
         .await?;
     index.index_text(origin.session, indexed_texts(&view)).await
+}
+
+/// Brings a session's index entry and text up to its log, reading only
+/// what the log gained since the entry: every persisted event is its
+/// entity's whole latest version. Without an entry, or with one ahead of
+/// the log, the session is indexed from its whole log. Concurrent calls
+/// for one session must not overlap.
+///
+/// # Errors
+/// Reading the log or writing the index failed.
+pub async fn update_session<S: EventStore, I: IndexStore>(store: &S, index: &I) -> PortResult<()> {
+    let Some(mut entry) = index.session(store.origin().session).await? else {
+        return rebuild_session(store, index).await;
+    };
+    let events = read_after(store, entry.max_updated_seq).await?;
+    let Some(last) = events.last().map(|p| p.updated_seq) else {
+        let max = store.max_updated_seq().await?.unwrap_or(Seq(0));
+        return if max < entry.max_updated_seq {
+            rebuild_session(store, index).await
+        } else {
+            Ok(())
+        };
+    };
+    let mut texts = Vec::new();
+    for persisted in events {
+        match persisted.event {
+            Event::MessageUpsert(m) => texts.push((m.id, searchable(&m.blocks))),
+            Event::StateUpdate(StateField::Title(title)) => entry.title = title,
+            _ => {}
+        }
+    }
+    // The text first: an entry that says it is up to date is.
+    index.index_text(entry.id, texts).await?;
+    entry.max_updated_seq = last;
+    if let Some(meta) = store.meta().await? {
+        entry.updated_at = meta.updated_at;
+    }
+    index.upsert_session(entry).await
 }
 
 /// Brings the index in line with the session logs: collied runs it at

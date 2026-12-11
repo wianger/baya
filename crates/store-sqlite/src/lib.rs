@@ -35,4 +35,5 @@ pub use layout::{Mismatch, OpenError, Stale, StoreRoot};
 pub use phone::{HOSTS_DB_VERSION, MIRROR_DB_VERSION, Mirror, PhoneHosts};
 pub use reconcile::{
     ReconcileError, ReconcileReport, index_entry, indexed_texts, rebuild_session, reconcile,
+    update_session,
 };

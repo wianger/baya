@@ -223,24 +223,39 @@ where
     }
 
     /// Brings `session`'s index entry and searchable text up to its log.
-    pub(super) fn index_session(&self, session: SessionId) {
-        let (root, index) = (self.root.clone(), self.index.clone());
+    /// One update of a session runs at a time: one asked for meanwhile
+    /// runs after it.
+    pub(super) fn index_session(&mut self, session: SessionId) {
+        if let Some(again) = self.indexing.get_mut(&session) {
+            *again = true;
+            return;
+        }
+        self.indexing.insert(session, false);
+        let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
         tokio::spawn(async move {
-            let rebuilt = async {
+            let updated = async {
                 let store = store_sqlite::SqliteEventStore::open(
                     &root,
                     session,
                     store_sqlite::Access::Reader,
                 )
                 .map_err(|e| e.to_string())?;
-                store_sqlite::rebuild_session(&store, &*index)
+                store_sqlite::update_session(&store, &*index)
                     .await
                     .map_err(|e| e.to_string())
             };
-            if let Err(e) = rebuilt.await {
+            if let Err(e) = updated.await {
                 log(&format!("indexing {}: {e}", hex(&session.0)));
             }
+            let _ = msgs.send(Msg::Indexed(session));
         });
+    }
+
+    /// An update of `session`'s index finished.
+    pub(super) fn indexed(&mut self, session: SessionId) {
+        if self.indexing.remove(&session) == Some(true) {
+            self.index_session(session);
+        }
     }
 
     // ------------------------------------------------------------ requests

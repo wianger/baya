@@ -165,6 +165,41 @@ pub fn search_index(root: &StoreRoot, query: &str, limit: u32) -> PortResult<Vec
     search(&conn, query, limit)
 }
 
+/// A query for session entries, as [`raw_entry`] reads them.
+fn select_entries(rest: &str) -> String {
+    format!(
+        "SELECT id, title, agent, max_updated_seq, updated_at, {} FROM sessions {rest}",
+        lineage::NAMES
+    )
+}
+
+type RawEntry = (Vec<u8>, String, String, i64, i64, lineage::Raw);
+
+fn raw_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntry> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        lineage::raw(r, 5)?,
+    ))
+}
+
+fn entry((id, title, agent, max, updated, raw): RawEntry) -> PortResult<SessionEntry> {
+    let (workspace, parent, budget) = lineage::decode(raw)?;
+    Ok(SessionEntry {
+        id: session_id(id)?,
+        title,
+        agent,
+        workspace,
+        parent,
+        budget,
+        max_updated_seq: Seq(from_sql(max, "max_updated_seq")?),
+        updated_at: UnixMillis(from_sql(updated, "updated_at")?),
+    })
+}
+
 fn session_id(bytes: Vec<u8>) -> PortResult<SessionId> {
     Ok(SessionId(bytes.try_into().map_err(|_| {
         PortError::Corrupt("session id is not 16 bytes".to_owned())
@@ -330,39 +365,25 @@ impl IndexStore for SqliteIndexStore {
     fn sessions(&self) -> impl Future<Output = PortResult<Vec<SessionEntry>>> + Send {
         self.db.call(|conn| {
             let mut stmt = conn
-                .prepare_cached(&format!(
-                    "SELECT id, title, agent, max_updated_seq, updated_at, {} FROM sessions
-                     ORDER BY updated_at DESC, id",
-                    lineage::NAMES
-                ))
+                .prepare_cached(&select_entries("ORDER BY updated_at DESC, id"))
                 .map_err(sql)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        lineage::raw(r, 5)?,
-                    ))
-                })
-                .map_err(sql)?;
-            rows.map(|row| {
-                let (id, title, agent, max, updated, raw) = row.map_err(sql)?;
-                let (workspace, parent, budget) = lineage::decode(raw)?;
-                Ok(SessionEntry {
-                    id: session_id(id)?,
-                    title,
-                    agent,
-                    workspace,
-                    parent,
-                    budget,
-                    max_updated_seq: Seq(from_sql(max, "max_updated_seq")?),
-                    updated_at: UnixMillis(from_sql(updated, "updated_at")?),
-                })
-            })
-            .collect()
+            let rows = stmt.query_map([], raw_entry).map_err(sql)?;
+            rows.map(|row| entry(row.map_err(sql)?)).collect()
+        })
+    }
+
+    fn session(
+        &self,
+        id: SessionId,
+    ) -> impl Future<Output = PortResult<Option<SessionEntry>>> + Send {
+        self.db.call(move |conn| {
+            conn.prepare_cached(&select_entries("WHERE id = ?1"))
+                .map_err(sql)?
+                .query_row([&id.0[..]], raw_entry)
+                .optional()
+                .map_err(sql)?
+                .map(entry)
+                .transpose()
         })
     }
 

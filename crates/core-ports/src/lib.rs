@@ -222,6 +222,10 @@ pub trait IndexStore: Send + Sync {
     fn upsert_session(&self, entry: SessionEntry) -> impl Future<Output = PortResult<()>> + Send;
     fn remove_session(&self, id: SessionId) -> impl Future<Output = PortResult<()>> + Send;
     fn sessions(&self) -> impl Future<Output = PortResult<Vec<SessionEntry>>> + Send;
+    fn session(
+        &self,
+        id: SessionId,
+    ) -> impl Future<Output = PortResult<Option<SessionEntry>>> + Send;
     /// Replaces the indexed text of `messages` (final text after a turn).
     fn index_text(
         &self,
