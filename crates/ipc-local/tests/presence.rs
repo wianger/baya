@@ -183,6 +183,14 @@ fn the_data_directorys_holder_is_known_while_it_holds_it() {
     let exe = std::env::current_exe().unwrap();
     assert_eq!(holder.program, exe.file_stem().unwrap().to_string_lossy());
     drop(held);
-    // Released: the record left behind names no one.
-    assert_eq!(RootLock::holder(&run).unwrap(), None);
+    // Released: the record left behind names no one, once a child forked
+    // meanwhile has let go too (see above).
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while RootLock::holder(&run).unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock was not released"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
