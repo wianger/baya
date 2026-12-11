@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use core_ports::{BlobStore, Clock, EventStore, PortError, PortResult, Rng};
-use core_schema::event::{Block, BlockContent, ResourceBody, Severity};
+use core_schema::event::{Block, BlockContent, Persisted, ResourceBody, Severity};
 use core_schema::ids::{BlobHash, SessionId};
 use core_schema::live::LiveBody;
 use core_schema::worker::{
@@ -223,7 +223,14 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         if self.batcher.is_empty() {
             return Ok(());
         }
-        let batch = self.batcher.take();
+        let entities = self.core.entities();
+        let mut batch: Vec<Persisted> = self
+            .batcher
+            .take()
+            .iter()
+            .filter_map(|key| entities.current(key).cloned())
+            .collect();
+        batch.sort_by_key(|p| p.updated_seq);
         let meta = self.core.meta(self.ports.clock.now());
         self.ports.store.write(batch.clone(), meta).await?;
         for persisted in batch {
@@ -241,8 +248,8 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             }
             let now = self.ports.clock.monotonic();
             let mut due = false;
-            for persisted in effects.persisted {
-                due |= self.batcher.push(persisted, now);
+            for changed in effects.changed {
+                due |= self.batcher.push(changed.key, changed.streamed, now);
             }
             if due {
                 self.flush().await?;

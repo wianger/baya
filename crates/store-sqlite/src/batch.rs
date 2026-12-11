@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use core_schema::codec;
-use core_schema::event::{Event, EventKey, Persisted};
+use core_schema::event::EventKey;
 
 /// Longest a streamed message update may wait before being written.
 pub const MAX_BATCH_DELAY: Duration = Duration::from_millis(250);
@@ -11,40 +10,39 @@ pub const MAX_BATCH_BYTES: usize = 4096;
 
 /// The acp-worker's micro-batching (design §3). Streamed text reaches
 /// clients live; the log only needs the message every 250 ms or 4 KiB, and
-/// one row per message, so pending upserts of the same message collapse
-/// into the newest. Every other event (tool calls, approvals, turn ends) is
-/// written at once, together with whatever is pending, so the log never
-/// reorders entities.
+/// one row per message. Every other change (tool calls, approvals, turn
+/// ends) is written at once, together with whatever is pending, so the log
+/// never reorders entities.
+///
+/// It keeps which entities changed, not what they became: the worker's
+/// entities hold that, and are read once per write rather than copied
+/// with every streamed chunk.
 ///
 /// Pure: the caller supplies the monotonic time and does the writing.
 #[derive(Debug, Default)]
 pub struct WriteBatcher {
-    pending: BTreeMap<EventKey, Persisted>,
+    pending: BTreeSet<EventKey>,
     since: Option<Duration>,
     bytes: usize,
-    /// Encoded size of the last version seen of each streaming message.
-    sizes: BTreeMap<EventKey, usize>,
 }
 
 impl WriteBatcher {
-    /// Queues an event and says whether the caller must flush now.
-    pub fn push(&mut self, persisted: Persisted, now: Duration) -> bool {
-        let key = persisted.event.key();
-        let streams = matches!(persisted.event, Event::MessageUpsert(_));
-        if streams {
-            let size = codec::encode(&persisted.event).len();
-            let previous = self.sizes.insert(key.clone(), size).unwrap_or(0);
-            self.bytes += size.saturating_sub(previous);
-        } else if matches!(persisted.event, Event::TurnEnded { .. }) {
-            // Messages of an ended turn stop growing.
-            self.sizes.clear();
-        }
-        self.pending.insert(key, persisted);
+    /// Notes that `key` changed, and says whether the caller must write
+    /// now: `streamed` is how many bytes a streamed chunk added to it, or
+    /// `None` for a change that is written at once.
+    pub fn push(&mut self, key: EventKey, streamed: Option<usize>, now: Duration) -> bool {
+        self.pending.insert(key);
         self.since.get_or_insert(now);
-        !streams || self.bytes >= MAX_BATCH_BYTES || self.is_due(now)
+        match streamed {
+            Some(bytes) => {
+                self.bytes += bytes;
+                self.bytes >= MAX_BATCH_BYTES || self.is_due(now)
+            }
+            None => true,
+        }
     }
 
-    /// When the pending events must be written at the latest.
+    /// When the pending changes must be written at the latest.
     #[must_use]
     pub fn deadline(&self) -> Option<Duration> {
         self.since.map(|since| since + MAX_BATCH_DELAY)
@@ -60,82 +58,51 @@ impl WriteBatcher {
         self.pending.is_empty()
     }
 
-    /// Everything pending, in `updated_seq` order: one write.
-    pub fn take(&mut self) -> Vec<Persisted> {
+    /// The entities to write, each once: the caller writes their current
+    /// versions in `updated_seq` order.
+    pub fn take(&mut self) -> BTreeSet<EventKey> {
         self.since = None;
         self.bytes = 0;
-        let mut out: Vec<Persisted> = std::mem::take(&mut self.pending).into_values().collect();
-        out.sort_by_key(|p| p.updated_seq);
-        out
+        std::mem::take(&mut self.pending)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_schema::event::{Block, BlockContent, MessageUpsert, Role, StopReason};
-    use core_schema::ids::{BlockId, MessageId, Seq, TurnId};
+    use core_schema::ids::{MessageId, TurnId};
 
-    fn message(seq: u64, text: &str) -> Persisted {
-        Persisted {
-            created_seq: Seq(1),
-            updated_seq: Seq(seq),
-            event: Event::MessageUpsert(MessageUpsert {
-                id: MessageId("m".to_owned()),
-                role: Role::Agent,
-                blocks: vec![Block {
-                    id: BlockId(0),
-                    content: BlockContent::Text(text.to_owned()),
-                }],
-            }),
-        }
+    fn message(id: &str) -> EventKey {
+        EventKey::Message(MessageId(id.to_owned()))
     }
 
     #[test]
     fn streamed_text_waits_for_time_or_bytes() {
         let mut batcher = WriteBatcher::default();
         let ms = Duration::from_millis;
-        assert!(!batcher.push(message(1, "a"), ms(0)));
-        assert!(!batcher.push(message(2, "ab"), ms(100)));
+        assert!(!batcher.push(message("m"), Some(1), ms(0)));
+        assert!(!batcher.push(message("m"), Some(1), ms(100)));
         assert_eq!(batcher.deadline(), Some(ms(250)));
-        assert!(batcher.push(message(3, "abc"), ms(250)), "time is up");
-        assert_eq!(
-            batcher.take(),
-            vec![message(3, "abc")],
-            "collapsed to the newest"
-        );
+        assert!(batcher.push(message("m"), Some(1), ms(250)), "time is up");
+        assert_eq!(batcher.take(), BTreeSet::from([message("m")]), "once");
         assert!(batcher.is_empty());
         assert_eq!(batcher.deadline(), None);
 
-        let mut text = "abc".to_owned();
-        let mut seq = 4;
-        loop {
-            text.push_str(&"x".repeat(500));
-            seq += 1;
-            if batcher.push(message(seq, &text), ms(300)) {
-                break;
-            }
+        let mut streamed = 0;
+        while !batcher.push(message("m"), Some(500), ms(300)) {
+            streamed += 500;
         }
-        assert!(
-            text.len() - 3 >= MAX_BATCH_BYTES,
-            "flushed by streamed bytes, not total size"
-        );
-        assert!(text.len() - 3 < MAX_BATCH_BYTES + 500);
+        assert_eq!(streamed + 500, 4500, "flushed by streamed bytes");
     }
 
     #[test]
-    fn other_events_flush_everything_in_seq_order() {
+    fn other_changes_are_written_at_once_with_what_is_pending() {
         let mut batcher = WriteBatcher::default();
-        assert!(!batcher.push(message(1, "a"), Duration::ZERO));
-        let ended = Persisted {
-            created_seq: Seq(2),
-            updated_seq: Seq(2),
-            event: Event::TurnEnded {
-                turn: TurnId(1),
-                stop: Some(StopReason::EndTurn),
-            },
-        };
-        assert!(batcher.push(ended.clone(), Duration::ZERO));
-        assert_eq!(batcher.take(), vec![message(1, "a"), ended]);
+        assert!(!batcher.push(message("m"), Some(1), Duration::ZERO));
+        assert!(batcher.push(EventKey::TurnEnded(TurnId(1)), None, Duration::ZERO));
+        assert_eq!(
+            batcher.take(),
+            BTreeSet::from([message("m"), EventKey::TurnEnded(TurnId(1))])
+        );
     }
 }

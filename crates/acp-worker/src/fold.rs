@@ -14,12 +14,22 @@ use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta, LiveSnapshot};
 
 use crate::patch::{CompactionPatch, MessagePart, SubagentPatch, TerminalPatch, ToolCallPatch};
 
-/// What one fold produced: the entity's new version, if it changed, and
-/// what live subscribers see ahead of it.
+/// What one fold produced: the entity it changed, if any, and what live
+/// subscribers see ahead of it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Folded {
-    pub persisted: Option<Persisted>,
+    pub changed: Option<Changed>,
     pub live: Option<LiveBody>,
+}
+
+/// An entity with a new version, to be written: its current version is in
+/// [`Entities`], copied out only when it is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub key: EventKey,
+    /// The bytes a streamed chunk added to it, which may wait to be
+    /// written; `None` for a change written at once.
+    pub streamed: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -79,9 +89,15 @@ impl Entities {
         self.map.values()
     }
 
+    /// The current version of the entity `key` names.
+    #[must_use]
+    pub fn current(&self, key: &EventKey) -> Option<&Persisted> {
+        self.map.get(key)
+    }
+
     /// Writes `event` as its entity's newest version, unless that is what
     /// it already is.
-    pub fn upsert(&mut self, event: Event) -> Option<Persisted> {
+    pub fn upsert(&mut self, event: Event) -> Option<Changed> {
         let key = event.key();
         let created_seq = match self.map.get(&key) {
             Some(current) if current.event == event => return None,
@@ -94,8 +110,11 @@ impl Entities {
             event,
         };
         self.next_seq = Seq(self.next_seq.0 + 1);
-        self.map.insert(key, persisted.clone());
-        Some(persisted)
+        self.map.insert(key.clone(), persisted);
+        Some(Changed {
+            key,
+            streamed: None,
+        })
     }
 
     // ------------------------------------------------------------ messages
@@ -108,14 +127,25 @@ impl Entities {
     }
 
     /// Appends one streamed piece: text joins the last block when that is
-    /// text of the same kind, anything else starts a block.
+    /// text of the same kind, anything else starts a block. The message
+    /// grows where it is: a piece costs its own length, not the message's.
     pub fn message_chunk(&mut self, id: MessageId, role: Role, content: BlockContent) -> Folded {
-        let mut message = self.message(&id).cloned().unwrap_or(MessageUpsert {
-            id: id.clone(),
-            role,
-            blocks: Vec::new(),
+        let key = EventKey::Message(id.clone());
+        let seq = self.next_seq;
+        let entry = self.map.entry(key.clone()).or_insert_with(|| Persisted {
+            created_seq: seq,
+            updated_seq: seq,
+            event: Event::MessageUpsert(MessageUpsert {
+                id: id.clone(),
+                role,
+                blocks: Vec::new(),
+            }),
         });
+        let Event::MessageUpsert(message) = &mut entry.event else {
+            unreachable!("a message's key names a message");
+        };
         let live_kind = live_kind(&content);
+        let streamed = content.text().map_or(0, str::len);
         let delta = match (message.blocks.last_mut(), &content) {
             (Some(last), BlockContent::Text(more) | BlockContent::Thinking(more))
                 if same_text_kind(&last.content, &content) =>
@@ -141,6 +171,8 @@ impl Entities {
                 text.map(|t| (block_id, 0, t))
             }
         };
+        entry.updated_seq = seq;
+        self.next_seq = Seq(seq.0 + 1);
         let live = delta
             .zip(live_kind)
             .map(|((block_id, offset, text), kind)| {
@@ -155,7 +187,10 @@ impl Entities {
                 })
             });
         Folded {
-            persisted: self.upsert(Event::MessageUpsert(message)),
+            changed: Some(Changed {
+                key,
+                streamed: Some(streamed),
+            }),
             live,
         }
     }
@@ -178,7 +213,7 @@ impl Entities {
                 return self.retold(message.clone(), told);
             }
             return Folded {
-                persisted: self.upsert(Event::MessageUpsert(MessageUpsert {
+                changed: self.upsert(Event::MessageUpsert(MessageUpsert {
                     id,
                     role,
                     blocks: Vec::new(),
@@ -234,7 +269,7 @@ impl Entities {
             as_of_seq: self.next_seq,
         };
         Folded {
-            persisted: self.upsert(Event::MessageUpsert(message)),
+            changed: self.upsert(Event::MessageUpsert(message)),
             live: Some(LiveBody::Snapshot(snapshot)),
         }
     }
@@ -246,7 +281,7 @@ impl Entities {
         };
         message.role = role;
         Folded {
-            persisted: self.upsert(Event::MessageUpsert(message)),
+            changed: self.upsert(Event::MessageUpsert(message)),
             live: None,
         }
     }
@@ -260,7 +295,7 @@ impl Entities {
         }
     }
 
-    pub fn tool_call_patch(&mut self, patch: ToolCallPatch) -> Option<Persisted> {
+    pub fn tool_call_patch(&mut self, patch: ToolCallPatch) -> Option<Changed> {
         let mut tool = self
             .tool_call(&patch.id)
             .cloned()
@@ -301,7 +336,7 @@ impl Entities {
         &mut self,
         id: core_schema::ids::ToolCallId,
         content: ToolContent,
-    ) -> Option<Persisted> {
+    ) -> Option<Changed> {
         let mut all = self
             .tool_call(&id)
             .map_or_else(Vec::new, |t| t.content.clone());
@@ -320,7 +355,7 @@ impl Entities {
         }
     }
 
-    pub fn terminal_patch(&mut self, patch: TerminalPatch) -> Option<Persisted> {
+    pub fn terminal_patch(&mut self, patch: TerminalPatch) -> Option<Changed> {
         let mut terminal = self.terminal(&patch.id).cloned().unwrap_or(TerminalUpsert {
             id: patch.id.clone(),
             term: None,
@@ -351,7 +386,7 @@ impl Entities {
         self.upsert(Event::TerminalUpsert(terminal))
     }
 
-    pub fn terminal_output(&mut self, id: AgentTermId, data: &[u8]) -> Option<Persisted> {
+    pub fn terminal_output(&mut self, id: AgentTermId, data: &[u8]) -> Option<Changed> {
         let mut terminal = self.terminal(&id).cloned().unwrap_or(TerminalUpsert {
             id: id.clone(),
             term: None,
@@ -371,7 +406,7 @@ impl Entities {
 
     // ------------------------------------------------------------ the rest
 
-    pub fn plan(&mut self, plan: PlanUpsert) -> Option<Persisted> {
+    pub fn plan(&mut self, plan: PlanUpsert) -> Option<Changed> {
         self.upsert(Event::PlanUpsert(plan))
     }
 
@@ -382,7 +417,7 @@ impl Entities {
         }
     }
 
-    pub fn compaction_patch(&mut self, patch: CompactionPatch) -> Option<Persisted> {
+    pub fn compaction_patch(&mut self, patch: CompactionPatch) -> Option<Changed> {
         let mut compaction = self
             .compaction(&patch.id)
             .cloned()
@@ -406,7 +441,7 @@ impl Entities {
         &mut self,
         id: core_schema::ids::CompactionId,
         content: BlockContent,
-    ) -> Option<Persisted> {
+    ) -> Option<Changed> {
         let mut compaction = self.compaction(&id).cloned().unwrap_or(CompactionUpsert {
             id,
             status: CompactionStatus::InProgress,
@@ -429,7 +464,7 @@ impl Entities {
         self.upsert(Event::CompactionUpsert(compaction))
     }
 
-    pub fn subagent_patch(&mut self, patch: SubagentPatch) -> Option<Persisted> {
+    pub fn subagent_patch(&mut self, patch: SubagentPatch) -> Option<Changed> {
         let key = EventKey::Subagent(patch.id.clone());
         let mut subagent = match self.get(&key) {
             Some(Event::SubagentUpdate(s)) => s.clone(),
@@ -542,6 +577,11 @@ mod tests {
         MessageId(s.to_owned())
     }
 
+    /// The version `changed` wrote.
+    fn written<'a>(entities: &'a Entities, changed: Option<&Changed>) -> &'a Persisted {
+        entities.current(&changed.unwrap().key).unwrap()
+    }
+
     fn blocks(entities: &Entities, id: &str) -> Vec<BlockContent> {
         entities
             .message(&mid(id))
@@ -567,11 +607,11 @@ mod tests {
             let mut e = Entities::load(Vec::new(), Seq(1));
             e.message_chunk(mid("m"), anyone.clone(), text("hi"));
             let told = e.message_content(mid("m"), from("s2"), MessagePart::Message, whole.clone());
-            assert!(told.persisted.is_some(), "{whole:?}");
+            assert!(told.changed.is_some(), "{whole:?}");
             assert_eq!(role(&e), from("s2"));
             // Said again without it: kept.
             let again = e.message_content(mid("m"), anyone.clone(), MessagePart::Message, whole);
-            assert!(again.persisted.is_none());
+            assert!(again.changed.is_none());
             assert_eq!(role(&e), from("s2"));
         }
     }
@@ -580,7 +620,14 @@ mod tests {
     fn chunks_stream_into_blocks_with_live_deltas() {
         let mut e = Entities::load(Vec::new(), Seq(1));
         let thought = e.message_chunk(mid("m"), Role::Agent, BlockContent::Thinking("hm".into()));
-        assert_eq!(thought.persisted.as_ref().unwrap().created_seq, Seq(1));
+        assert_eq!(
+            thought.changed,
+            Some(Changed {
+                key: EventKey::Message(mid("m")),
+                streamed: Some(2)
+            })
+        );
+        assert_eq!(written(&e, thought.changed.as_ref()).created_seq, Seq(1));
         let first = e.message_chunk(mid("m"), Role::Agent, text("hel"));
         let second = e.message_chunk(mid("m"), Role::Agent, text("lo"));
         assert_eq!(
@@ -593,7 +640,7 @@ mod tests {
                 text: "lo".into(),
             }))
         );
-        let p = second.persisted.unwrap();
+        let p = written(&e, second.changed.as_ref());
         assert_eq!((p.created_seq, p.updated_seq), (Seq(1), Seq(3)));
         assert!(first.live.is_some());
         assert_eq!(
@@ -653,7 +700,8 @@ mod tests {
         e.tool_call_patch(p);
         let mut p = ToolCallPatch::new(ToolCallId("t".into()));
         p.status = Some(ToolStatus::Completed);
-        let done = e.tool_call_patch(p).unwrap();
+        let done = e.tool_call_patch(p);
+        let done = written(&e, done.as_ref()).clone();
         let Event::ToolCallUpsert(t) = done.event else {
             panic!()
         };
@@ -709,7 +757,7 @@ mod tests {
         let log = e.since(Seq(0));
         let mut reloaded = Entities::load(log, e.next_seq());
         let more = reloaded.message_chunk(mid("m"), Role::User, text("!"));
-        let p = more.persisted.unwrap();
+        let p = written(&reloaded, more.changed.as_ref());
         assert_eq!((p.created_seq, p.updated_seq), (Seq(1), Seq(2)));
         assert_eq!(blocks(&reloaded, "m"), vec![text("hi!")]);
     }

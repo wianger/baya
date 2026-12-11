@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use acp_worker::core::{AgentCommand, Core, SteerPolicy, Steering};
+use acp_worker::fold::Changed;
 use acp_worker::patch::{AgentApproval, ApprovalChoice, ApprovalPatch, Canonical};
 use core_schema::event::{
     Activity, AgentInfo, ApprovalKind, Block, BlockContent, Decision, Event, EventKey, Role,
@@ -55,10 +56,15 @@ fn idle(core: &mut Core) {
 }
 
 fn events(core: &mut Core) -> Vec<Event> {
-    core.take_effects()
-        .persisted
-        .into_iter()
-        .map(|p| p.event)
+    let changed = core.take_effects().changed;
+    written(core, &changed)
+}
+
+/// What `changed` wrote: each entity as it is now.
+fn written(core: &Core, changed: &[Changed]) -> Vec<Event> {
+    changed
+        .iter()
+        .map(|c| core.entities().current(&c.key).unwrap().event.clone())
         .collect()
 }
 
@@ -79,10 +85,9 @@ fn ask(core: &mut Core, handle: u64) -> (RequestId, FenceEpoch) {
         }),
         NOW,
     );
-    core.take_effects()
-        .persisted
+    events(core)
         .into_iter()
-        .find_map(|p| match p.event {
+        .find_map(|e| match e {
             Event::ApprovalRequested(r) => Some((r.request_id, r.fence_epoch)),
             _ => None,
         })
@@ -104,12 +109,7 @@ fn a_prompt_starts_a_turn_that_ends_when_the_agent_goes_idle() {
             prompts: vec![(pid(1), text("hi"))],
         }]
     );
-    assert!(
-        effects
-            .persisted
-            .iter()
-            .any(|p| p.event == Event::TurnStarted { turn: TurnId(1) })
-    );
+    assert!(written(&core, &effects.changed).contains(&Event::TurnStarted { turn: TurnId(1) }));
     // An idle report before the agent was active is a stale snapshot.
     idle(&mut core);
     assert_eq!(core.running_turn(), Some(TurnId(1)));
@@ -378,7 +378,7 @@ fn unmapped_messages_become_visible_notices() {
         NOW,
     );
     core.apply(Canonical::State(StateField::Title("t".to_owned())), NOW);
-    assert_eq!(core.take_effects().persisted.len(), 2);
+    assert_eq!(core.take_effects().changed.len(), 2);
 }
 
 #[test]

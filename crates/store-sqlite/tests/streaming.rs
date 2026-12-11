@@ -1,13 +1,14 @@
 //! Acceptance (design P2): after a 100 000-token stream every message is one
 //! row, in the right order, written in a bounded number of transactions.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use core_ports::{EventStore, SessionMeta};
 use core_reducer::{Session, TimelineItem};
 use core_schema::event::{
-    Block, BlockContent, Event, MessageUpsert, Persisted, Role, StopReason, ToolCallUpsert,
-    ToolKind, ToolStatus,
+    Block, BlockContent, Event, EventKey, MessageUpsert, Persisted, Role, StopReason,
+    ToolCallUpsert, ToolKind, ToolStatus,
 };
 use core_schema::ids::{
     BlockId, FenceEpoch, MessageId, Seq, SessionId, ToolCallId, TurnId, UnixMillis,
@@ -25,6 +26,8 @@ const PIECES: [&str; 6] = ["foo ", "中文", "é", "🙂", "bar\n", "x"];
 struct Worker {
     store: SqliteEventStore,
     batcher: WriteBatcher,
+    /// Each entity as it is now.
+    entities: BTreeMap<EventKey, Persisted>,
     next_seq: u64,
     turn: u32,
     writes: usize,
@@ -49,27 +52,37 @@ impl Worker {
             turn: TurnId(self.turn),
             updated_at: UnixMillis(u64::try_from(self.now.as_millis()).unwrap()),
         };
-        self.store.write(self.batcher.take(), meta).await.unwrap();
+        let mut batch: Vec<Persisted> = self
+            .batcher
+            .take()
+            .iter()
+            .map(|key| self.entities[key].clone())
+            .collect();
+        batch.sort_by_key(|p| p.updated_seq);
+        self.store.write(batch, meta).await.unwrap();
         self.writes += 1;
     }
 
     /// A new entity: created now.
     async fn emit_new(&mut self, event: Event) {
-        self.emit(Seq(self.next_seq), event).await;
+        self.emit(Seq(self.next_seq), event, None).await;
     }
 
-    async fn emit(&mut self, created_seq: Seq, event: Event) {
+    /// `streamed`: the bytes a streamed chunk added.
+    async fn emit(&mut self, created_seq: Seq, event: Event, streamed: Option<usize>) {
         // The worker's timer fires before the next event if a batch is due.
         if self.batcher.is_due(self.now) {
             self.flush().await;
         }
         let updated_seq = self.seq();
+        let key = event.key();
         let persisted = Persisted {
             created_seq,
             updated_seq,
             event,
         };
-        if self.batcher.push(persisted, self.now) {
+        self.entities.insert(key.clone(), persisted);
+        if self.batcher.push(key, streamed, self.now) {
             self.flush().await;
         }
     }
@@ -108,6 +121,7 @@ fn a_long_stream_is_one_row_per_message_in_order() {
     let mut worker = Worker {
         store: SqliteEventStore::create(&root, &origin).unwrap(),
         batcher: WriteBatcher::default(),
+        entities: BTreeMap::new(),
         next_seq: 1,
         turn: 0,
         writes: 0,
@@ -132,7 +146,9 @@ fn a_long_stream_is_one_row_per_message_in_order() {
                 let piece = PIECES[(m + t) % PIECES.len()];
                 text.push_str(piece);
                 streamed_bytes += piece.len();
-                worker.emit(created, message(m, &text)).await;
+                worker
+                    .emit(created, message(m, &text), Some(piece.len()))
+                    .await;
             }
             expected.push(format!("m{m}"));
             worker.emit_new(tool(m)).await;

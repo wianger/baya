@@ -26,7 +26,7 @@ use core_schema::ids::{
 use core_schema::live::LiveBody;
 use core_schema::worker::{SessionStatus, WorkerError, WorkerReply};
 
-use crate::fold::{Entities, Folded};
+use crate::fold::{Changed, Entities, Folded};
 use crate::patch::{AgentApproval, ApprovalPatch, Canonical};
 
 /// How long a device has to answer an approval (the push TTL, design §6).
@@ -75,8 +75,9 @@ pub enum AgentCommand {
 /// Everything a call produced, in order.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
-    /// To persist and to send to subscribers.
-    pub persisted: Vec<Persisted>,
+    /// Entities to persist and send to subscribers, as they are when
+    /// that is done: see [`Core::entities`].
+    pub changed: Vec<Changed>,
     /// To send to subscribers only.
     pub live: Vec<LiveBody>,
     pub agent: Vec<AgentCommand>,
@@ -85,7 +86,7 @@ pub struct Effects {
 impl Effects {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.persisted.is_empty() && self.live.is_empty() && self.agent.is_empty()
+        self.changed.is_empty() && self.live.is_empty() && self.agent.is_empty()
     }
 }
 
@@ -313,37 +314,37 @@ impl Core {
             }
             Canonical::ToolCall(patch) => {
                 let p = self.entities.tool_call_patch(patch);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::ToolContentChunk { id, content } => {
                 let p = self.entities.tool_content_chunk(id, content);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::Plan { id, body } => {
                 let p = self
                     .entities
                     .plan(core_schema::event::PlanUpsert { id, body });
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::Terminal(patch) => {
                 let p = self.entities.terminal_patch(patch);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::TerminalOutput { id, data } => {
                 let p = self.entities.terminal_output(id, &data);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::Compaction(patch) => {
                 let p = self.entities.compaction_patch(patch);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::CompactionChunk { id, content } => {
                 let p = self.entities.compaction_chunk(id, content);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::Subagent(patch) => {
                 let p = self.entities.subagent_patch(patch);
-                self.persisted(p);
+                self.changed(p);
             }
             Canonical::State(field) => self.state(field),
             Canonical::Activity(activity) => self.activity(activity),
@@ -424,7 +425,7 @@ impl Core {
         let tool_call = tool_call.or_else(|| tool.as_ref().map(|t| t.id.clone()));
         if let Some(tool) = tool {
             let p = self.entities.tool_call_patch(tool);
-            self.persisted(p);
+            self.changed(p);
         }
         let request_id = RequestId(self.random());
         let ttl = u64::try_from(APPROVAL_TTL.as_millis()).unwrap_or(u64::MAX);
@@ -753,15 +754,15 @@ impl Core {
 
     fn write(&mut self, event: Event) {
         let p = self.entities.upsert(event);
-        self.persisted(p);
+        self.changed(p);
     }
 
-    fn persisted(&mut self, persisted: Option<Persisted>) {
-        self.effects.persisted.extend(persisted);
+    fn changed(&mut self, changed: Option<Changed>) {
+        self.effects.changed.extend(changed);
     }
 
     fn folded(&mut self, folded: Folded) {
-        self.persisted(folded.persisted);
+        self.changed(folded.changed);
         self.effects.live.extend(folded.live);
     }
 }

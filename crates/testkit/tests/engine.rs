@@ -314,9 +314,10 @@ async fn drive(
             },
         },
     );
-    let shown = session(updates, says("echo: look")).await;
+    // The text and the image are two chunks: shown one after the other.
+    let shown = session(updates, |o| says("echo: look")(o) && !images(o).is_empty()).await;
     let image = images(&shown);
-    assert_eq!(image.len(), 1, "the agent shows the image back");
+    assert_eq!(image.len(), 1, "the agent shows the image back once");
     assert_eq!((image[0].blob, image[0].size), (hash, bytes.len() as u64));
     engine.fetch(host, 6, image[0].blob, image[0].size);
     let pulled = until(updates, |u| match u {
