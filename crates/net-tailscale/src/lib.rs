@@ -23,6 +23,7 @@ mod localapi;
 mod node;
 #[cfg(test)]
 mod tests;
+mod this_node;
 mod wire;
 
 pub use dial::{DialError, DialOptions, dial};
@@ -31,3 +32,4 @@ pub use link::{LinkConfig, LinkSink, LinkSource, LinkStream, TcpLink};
 pub use localapi::ApiError;
 pub use localapi::http::default_endpoint;
 pub use node::{COLLIE_PORT, Listener, Roster, StartError, Tailnet};
+pub use this_node::{Person, ThisNode, this_node};

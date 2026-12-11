@@ -9,6 +9,9 @@ const HELP: &str = "usage: collie <command> [--root <data dir>]
 
 Sets up, checks and updates this Collie host.
 
+  init [--user <id>]  write the data directory's first collie.toml: the
+                      phone's Tailscale user and the ACP agents on PATH
+  doctor              check this host, from collie.toml to the Tailnet
   service install     run collied as this user's service, now and at login
   service uninstall   remove the service; running sessions carry on
   service start|stop  start or stop it; agents keep running while it is stopped
@@ -105,10 +108,12 @@ fn update(check: bool) -> Result<String, String> {
     )
 }
 
-/// What was asked: the command's words, `--root`, and the flags.
+/// What was asked: the command's words, `--root`, `--user`, and the
+/// flags.
 struct Asked {
     words: Vec<String>,
     root: Option<PathBuf>,
+    user: Option<i64>,
     flags: Vec<String>,
 }
 
@@ -117,6 +122,7 @@ impl Asked {
         let mut asked = Self {
             words: Vec::new(),
             root: None,
+            user: None,
             flags: Vec::new(),
         };
         let mut args = args.peekable();
@@ -126,6 +132,12 @@ impl Asked {
                 if asked.root.replace(PathBuf::from(dir)).is_some() {
                     return Err(usage());
                 }
+            } else if arg == "--user" {
+                let id = args.next().and_then(|id| id.parse().ok());
+                if id.is_none() || asked.user.is_some() {
+                    return Err(usage());
+                }
+                asked.user = id;
             } else if arg.starts_with('-') {
                 asked.flags.push(arg);
             } else {
@@ -155,7 +167,28 @@ fn main() -> ExitCode {
     let words: Vec<&str> = asked.words.iter().map(String::as_str).collect();
     let flags: Vec<&str> = asked.flags.iter().map(String::as_str).collect();
     let rooted = asked.root.is_some();
+    if asked.user.is_some() && words != ["init"] {
+        return fail(&usage());
+    }
     let yes = match (words.as_slice(), flags.as_slice()) {
+        (["init"], []) => {
+            return match asked
+                .root()
+                .and_then(|root| collie_cli::setup::init(&root, asked.user, &mut std::io::stdout()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            };
+        }
+        (["doctor"], []) => {
+            return match asked.root() {
+                Ok(root) if collie_cli::setup::doctor(&root, &mut std::io::stdout()) => {
+                    ExitCode::SUCCESS
+                }
+                Ok(_) => ExitCode::FAILURE,
+                Err(e) => fail(&e),
+            };
+        }
         ([], ["--version"]) if !rooted => {
             return say(&format!("collie {}", env!("CARGO_PKG_VERSION")));
         }
@@ -193,11 +226,16 @@ fn main() -> ExitCode {
         }
         _ => return fail(&usage()),
     };
-    let root = match asked.root() {
-        Ok(root) => root,
-        Err(e) => return fail(&e),
-    };
-    let plan = match collie_cli::plan(&root) {
+    match asked.root() {
+        Ok(root) => reset_store(&root, yes),
+        Err(e) => fail(&e),
+    }
+}
+
+/// `collie reset-store`: shows what another build wrote, asks unless
+/// `yes`, deletes it.
+fn reset_store(root: &std::path::Path, yes: bool) -> ExitCode {
+    let plan = match collie_cli::plan(root) {
         Ok(plan) => plan,
         Err(e) => return fail(&e),
     };

@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use collie_cli::service::{Service, task_xml, unit, unit_root, windows_argument};
+use collie_cli::service::{
+    Service, lasting, task_xml, unit, unit_env_path, unit_root, windows_argument,
+};
 
 #[test]
 fn the_systemd_unit_runs_collied_alone() {
@@ -25,7 +27,16 @@ fn the_systemd_unit_runs_collied_alone() {
     assert!(unit.contains("\nKillMode=process\n"), "{unit}");
     assert!(unit.contains("\nRestart=on-failure\n"), "{unit}");
     assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
-    assert_eq!(unit_root(&unit), Some(service.root));
+    assert_eq!(unit_root(&unit), Some(service.root.clone()));
+    assert_eq!(unit_env_path(&unit), Some(service.path.clone()));
+    let quoted = Service {
+        path: r#"/opt/a "b"/bin:/c\d:/100%"#.into(),
+        ..service.clone()
+    };
+    assert_eq!(
+        unit_env_path(&collie_cli::service::unit(&quoted)),
+        Some(quoted.path)
+    );
     // The data directory is found again, `%` and spaces and all.
     let odd = Service {
         root: PathBuf::from("/home/me/100% sure/.collie"),
@@ -80,4 +91,26 @@ fn windows_arguments_read_back_as_written() {
     assert_eq!(windows_argument(r"C:\my dir\"), r#""C:\my dir\\""#);
     assert_eq!(windows_argument(r#"say "hi""#), r#""say \"hi\"""#);
     assert_eq!(windows_argument(r#"a\"b"#), r#""a\\\"b""#);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_into_the_login_session_is_followed_out_of_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (runtime, home) = (tmp.path().join("run"), tmp.path().join("home"));
+    let default = home.join("fnm").join("aliases").join("default");
+    std::fs::create_dir_all(default.join("bin")).unwrap();
+    std::fs::create_dir_all(runtime.join("fnm_multishells")).unwrap();
+    let shell = runtime.join("fnm_multishells").join("1078_1");
+    std::os::unix::fs::symlink(&default, &shell).unwrap();
+    let stays = runtime.join("own").join("bin");
+    let path = std::env::join_paths([PathBuf::from("/usr/bin"), shell.join("bin"), stays.clone()])
+        .unwrap();
+    let kept = lasting(&path, Some(&runtime));
+    assert_eq!(
+        std::env::split_paths(&kept).collect::<Vec<_>>(),
+        [PathBuf::from("/usr/bin"), default.join("bin"), stays]
+    );
+    // Without a session directory, the PATH as it is.
+    assert_eq!(lasting(&path, None), path);
 }

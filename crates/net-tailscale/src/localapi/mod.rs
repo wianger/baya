@@ -23,6 +23,19 @@ pub(crate) struct Status {
     /// Keyed by node key; Collie only reads the values.
     #[serde(default)]
     pub(crate) peer: Option<BTreeMap<String, PeerStatus>>,
+    /// The users of the nodes above, keyed by their ID.
+    #[serde(default)]
+    pub(crate) user: Option<BTreeMap<String, UserProfile>>,
+}
+
+/// A user, as `status` names them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct UserProfile {
+    #[serde(rename = "ID")]
+    pub(crate) id: i64,
+    #[serde(default)]
+    pub(crate) login_name: String,
 }
 
 /// One node as `status` reports it.

@@ -96,7 +96,7 @@ impl TailnetConfig {
 /// Tailnet's devices reach it by. Tailscale renames a node whose host name
 /// another node has (`desk-1`), so the host name is only the fallback for
 /// a node without one.
-fn short_name(dns_name: &str, host_name: &str) -> String {
+pub(crate) fn short_name(dns_name: &str, host_name: &str) -> String {
     match dns_name.split('.').next() {
         Some(name) if !name.is_empty() => name.to_owned(),
         _ => host_name.to_owned(),

@@ -8,7 +8,7 @@
 //! Stopping or restarting the service touches collied alone: the workers
 //! and their agents keep running and are found again (design §6).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// The systemd unit and the scheduled task.
@@ -42,10 +42,16 @@ impl Service {
             ));
         }
         let root = std::path::absolute(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         Ok(Self {
             collied,
             root,
-            path: std::env::var_os("PATH").unwrap_or_default(),
+            path: if cfg!(target_os = "linux") {
+                lasting(&path, runtime.as_deref())
+            } else {
+                path
+            },
         })
     }
 
@@ -89,6 +95,56 @@ KillMode=process
 WantedBy=default.target
 "
     )
+}
+
+/// `path` for a service that outlives this login: an entry inside the
+/// session's `runtime` directory (`/run/user/<uid>`) ends with the session,
+/// so it is replaced by where its link out of that directory points. fnm,
+/// for one, puts each shell's Node in such a link, to the user's default.
+#[must_use]
+pub fn lasting(path: &OsStr, runtime: Option<&Path>) -> OsString {
+    let Some(runtime) = runtime.filter(|r| !r.as_os_str().is_empty()) else {
+        return path.to_owned();
+    };
+    let entries = std::env::split_paths(path).map(|entry| {
+        if !entry.starts_with(runtime) {
+            return entry;
+        }
+        // The deepest link on the way that leads out, followed once.
+        entry
+            .ancestors()
+            .filter(|dir| dir.starts_with(runtime) && *dir != runtime)
+            .find_map(|dir| {
+                let target = std::fs::read_link(dir).ok()?;
+                let target = dir.parent()?.join(target);
+                let rest = entry.strip_prefix(dir).ok()?;
+                (!target.starts_with(runtime)).then(|| target.join(rest))
+            })
+            .unwrap_or(entry)
+    });
+    std::env::join_paths(entries).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The `PATH` a unit written by [`unit`] gives collied.
+#[must_use]
+pub fn unit_env_path(unit: &str) -> Option<OsString> {
+    let quoted = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Environment=\"PATH="))?;
+    let mut value = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => value.push(chars.next()?),
+            '%' => {
+                chars.next();
+                value.push('%');
+            }
+            '"' => return Some(value.into()),
+            c => value.push(c),
+        }
+    }
+    None
 }
 
 /// The data directory a unit written by [`unit`] runs collied on.
@@ -214,7 +270,7 @@ fn xml(value: &str) -> String {
 }
 
 /// Runs a program to completion; its output when it fails.
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+fn run(program: &str, args: &[&OsStr]) -> Result<(), String> {
     let mut command = std::process::Command::new(program);
     command.args(args);
     #[cfg(windows)]
@@ -282,6 +338,15 @@ pub fn installed_root() -> Result<Option<PathBuf>, String> {
             path.display()
         )
     })
+}
+
+/// The `PATH` collied runs with as the installed service, if there is
+/// one.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn installed_path() -> Option<OsString> {
+    let unit = std::fs::read_to_string(unit_path().ok()?).ok()?;
+    unit_env_path(&unit)
 }
 
 /// Starts the installed service, or stops it; what to tell the user.
@@ -448,6 +513,14 @@ pub fn installed_root() -> Result<Option<PathBuf>, String> {
     task_root().map(Some)
 }
 
+/// The `PATH` collied runs with as the installed service, if there is
+/// one: the user's, as at login.
+#[cfg(windows)]
+#[must_use]
+pub fn installed_path() -> Option<OsString> {
+    installed().then(|| std::env::var_os("PATH").unwrap_or_default())
+}
+
 /// Starts the installed service, or stops it; what to tell the user.
 ///
 /// # Errors
@@ -598,7 +671,7 @@ fn stop(root: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn run_quiet(program: &str, args: &[&str]) -> Result<(), String> {
-    let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     run(program, &args)
 }
 

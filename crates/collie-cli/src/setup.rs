@@ -1,0 +1,429 @@
+//! `collie init` writes a data directory's first `collie.toml` from what
+//! this computer has; `collie doctor` checks a host from its configuration
+//! to its place on the Tailnet, saying how to fix what is wrong.
+
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use collie_config::status::Network;
+use collie_config::{Config, HOST_TAG};
+
+/// The ACP agents `collie init` looks for, as `collie.toml` names them.
+const KNOWN: [Known; 4] = [
+    Known {
+        name: "claude",
+        command: &["claude-agent-acp"],
+        read_only_mode: Some("plan"),
+    },
+    Known {
+        name: "codex",
+        command: &["codex-acp"],
+        read_only_mode: None,
+    },
+    Known {
+        name: "pi",
+        command: &["pi-acp"],
+        read_only_mode: None,
+    },
+    Known {
+        name: "dsh",
+        command: &["dsh", "acp"],
+        read_only_mode: None,
+    },
+];
+
+struct Known {
+    name: &'static str,
+    command: &'static [&'static str],
+    read_only_mode: Option<&'static str>,
+}
+
+/// An agent as `collie.toml` gets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub command: Vec<String>,
+    pub read_only_mode: Option<String>,
+}
+
+/// Where `program` runs from, looked up as the worker starts it: a path
+/// as it is; a bare name in `path`'s directories, as `<name>.exe` on
+/// Windows unless it names its extension (`.cmd` and `.bat` run too, by
+/// their full name).
+#[must_use]
+pub fn find(program: &str, path: &OsStr, windows: bool) -> Option<PathBuf> {
+    let given = Path::new(program);
+    if given.components().count() > 1 {
+        return given.is_file().then(|| given.to_owned());
+    }
+    let name = if windows && given.extension().is_none() {
+        format!("{program}.exe")
+    } else {
+        program.to_owned()
+    };
+    std::env::split_paths(path)
+        .map(|dir| dir.join(&name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The agents of [`KNOWN`] found in `path`. On Windows, an npm shim
+/// (`.cmd`) is named as such: that is how it runs.
+#[must_use]
+pub fn found(path: &OsStr, windows: bool) -> Vec<Found> {
+    KNOWN
+        .iter()
+        .filter_map(|known| {
+            let program = known.command[0];
+            let named = if find(program, path, windows).is_some() {
+                program.to_owned()
+            } else if windows && find(&format!("{program}.cmd"), path, windows).is_some() {
+                format!("{program}.cmd")
+            } else {
+                return None;
+            };
+            let mut command = vec![named];
+            command.extend(known.command[1..].iter().map(|&a| a.to_owned()));
+            Some(Found {
+                name: known.name.to_owned(),
+                command,
+                read_only_mode: known.read_only_mode.map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+fn toml_string(value: &str) -> String {
+    let mut quoted = String::from('"');
+    for c in value.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if c.is_control() => {
+                let _ = write!(quoted, "\\u{:04X}", u32::from(c));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The first `collie.toml`: who the clients are, and the agents found.
+#[must_use]
+pub fn draft(users: &[(i64, String)], agents: &[Found]) -> String {
+    let mut text = String::from(
+        "# Collie's configuration of this host; collie doctor checks it.\n\n[tailnet]\n",
+    );
+    text.push_str("# Whose own devices (the phone) may use this host, by Tailscale user ID.\n");
+    for (id, login) in users {
+        if !login.is_empty() {
+            let _ = writeln!(text, "# {id}: {login}");
+        }
+    }
+    let ids: Vec<String> = users.iter().map(|(id, _)| id.to_string()).collect();
+    let _ = writeln!(text, "users = [{}]", ids.join(", "));
+    if agents.is_empty() {
+        text.push_str(
+            "\n# No ACP agent was found on PATH. Add one, for example:\n\
+             # [agents.claude]\n# command = [\"claude-agent-acp\"]\n",
+        );
+    }
+    for agent in agents {
+        let words: Vec<String> = agent.command.iter().map(|w| toml_string(w)).collect();
+        let _ = write!(
+            text,
+            "\n[agents.{}]\ncommand = [{}]\n",
+            agent.name,
+            words.join(", ")
+        );
+        if let Some(mode) = &agent.read_only_mode {
+            let _ = writeln!(
+                text,
+                "read_only_mode = {}   # the mode of read-only sessions",
+                toml_string(mode)
+            );
+        }
+    }
+    text.push_str(
+        "\n# Names other hosts may start sessions in, for example:\n# [repos]\n# web = \"/home/me/src/web\"\n",
+    );
+    text
+}
+
+/// Asks this computer's tailscaled how it stands.
+fn this_node(endpoint: &str) -> Result<net_tailscale::ThisNode, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the async runtime: {e}"))?;
+    runtime
+        .block_on(net_tailscale::this_node(endpoint))
+        .map_err(|e| e.to_string())
+}
+
+/// Writes `<root>/collie.toml` for this computer; `user` picks who the
+/// clients are when the Tailnet has more than one person.
+///
+/// # Errors
+/// It exists, tailscaled does not answer, or who the clients are is not
+/// clear.
+pub fn init(root: &Path, user: Option<i64>, out: &mut impl std::io::Write) -> Result<(), String> {
+    let file = root.join(collie_config::FILE);
+    if file.exists() {
+        return Err(format!(
+            "{} exists: collie doctor checks it",
+            file.display()
+        ));
+    }
+    let node = this_node(&net_tailscale::default_endpoint()).map_err(|e| {
+        format!("{e}\nStart Tailscale and sign this computer in, then run collie init again.")
+    })?;
+    let people: Vec<(i64, String)> = node
+        .people
+        .iter()
+        .map(|p| (p.id, p.login.clone()))
+        .collect();
+    let users = match (user, people.as_slice()) {
+        (Some(id), _) => vec![
+            people
+                .iter()
+                .find(|(p, _)| *p == id)
+                .cloned()
+                .unwrap_or((id, String::new())),
+        ],
+        (None, [one]) => vec![one.clone()],
+        (None, []) => {
+            return Err(
+                "this computer sees no one's own devices on the Tailnet: sign the phone in to \
+                 Tailscale first, or name the user with --user <id>"
+                    .to_owned(),
+            );
+        }
+        (None, many) => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|(id, login)| format!("  {id}  {login}"))
+                .collect();
+            return Err(format!(
+                "more than one person's devices are on the Tailnet; name whose phone uses \
+                 this host with --user <id>:\n{}",
+                list.join("\n")
+            ));
+        }
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let agents = found(&path, cfg!(windows));
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    std::fs::write(&file, draft(&users, &agents))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+    let said = (|| {
+        writeln!(out, "Wrote {}.", file.display())?;
+        if names.is_empty() {
+            writeln!(
+                out,
+                "  No ACP agent was found on PATH: add one to it before starting a session."
+            )?;
+        } else {
+            writeln!(out, "  Agents: {}.", names.join(", "))?;
+        }
+        if !node.tags.iter().any(|t| t == HOST_TAG) {
+            writeln!(
+                out,
+                "  This computer is not tagged {HOST_TAG}: tag it in the Tailscale admin \
+                 console, or the phone will not see it as a host."
+            )?;
+        }
+        writeln!(
+            out,
+            "Next: collie service install, then add this host on the phone as {}.",
+            node.name
+        )
+    })();
+    said.map_err(|e| e.to_string())
+}
+
+/// One finding of `collie doctor`.
+struct Check {
+    ok: bool,
+    text: String,
+}
+
+fn ok(text: impl Into<String>) -> Check {
+    Check {
+        ok: true,
+        text: text.into(),
+    }
+}
+
+fn problem(text: impl Into<String>) -> Check {
+    Check {
+        ok: false,
+        text: text.into(),
+    }
+}
+
+/// Checks the host whose data directory is `root`, one line a finding;
+/// whether all is well.
+pub fn doctor(root: &Path, out: &mut impl std::io::Write) -> bool {
+    let checks = checks(root);
+    for check in &checks {
+        let mark = if check.ok { "✓" } else { "✗" };
+        let _ = writeln!(out, "{mark} {}", check.text);
+    }
+    checks.iter().all(|c| c.ok)
+}
+
+fn checks(root: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let file = root.join(collie_config::FILE);
+    if !file.exists() {
+        checks.push(problem(format!(
+            "{} is missing: collie init writes one",
+            file.display()
+        )));
+        return checks;
+    }
+    let config = match Config::load(root) {
+        Ok(config) => {
+            checks.push(ok(format!("{} reads", file.display())));
+            config
+        }
+        Err(e) => {
+            checks.push(problem(e.to_string()));
+            return checks;
+        }
+    };
+    checks.extend(agents(&config));
+    checks.extend(tailnet(&config));
+    checks.extend(service(root));
+    checks
+}
+
+fn agents(config: &Config) -> Vec<Check> {
+    if config.agents.is_empty() {
+        return vec![problem(
+            "no agents in collie.toml: add one under [agents.<name>]",
+        )];
+    }
+    // What collied finds is what its service runs with.
+    let (path, whose) = match crate::service::installed_path() {
+        Some(path) => (path, "the service's PATH"),
+        None => (std::env::var_os("PATH").unwrap_or_default(), "PATH"),
+    };
+    config
+        .agents
+        .iter()
+        .map(|(name, agent)| {
+            let program = &agent.command[0];
+            if let Some(at) = find(program, &path, cfg!(windows)) {
+                return ok(format!("agent {name}: {}", at.display()));
+            }
+            if cfg!(windows) && find(&format!("{program}.cmd"), &path, true).is_some() {
+                return problem(format!(
+                    "agent {name}: {program} is an npm shim: write \"{program}.cmd\" in its command"
+                ));
+            }
+            problem(format!(
+                "agent {name}: {program} is not on {whose} (the service keeps the PATH \
+                 collie service install saw: install again after changing it)"
+            ))
+        })
+        .collect()
+}
+
+fn tailnet(config: &Config) -> Vec<Check> {
+    let Some(tailnet) = &config.tailnet else {
+        return vec![problem(
+            "collie.toml has no [tailnet]: the host stays off the network (collie init writes one)",
+        )];
+    };
+    let endpoint = tailnet
+        .localapi
+        .clone()
+        .unwrap_or_else(net_tailscale::default_endpoint);
+    let node = match this_node(&endpoint) {
+        Ok(node) => node,
+        Err(e) => return vec![problem(format!("Tailscale: {e}"))],
+    };
+    let mut checks = Vec::new();
+    checks.push(if node.state == "Running" {
+        ok(format!("on the Tailnet as {}", node.name))
+    } else {
+        problem(format!(
+            "Tailscale is {}: sign this computer in",
+            node.state
+        ))
+    });
+    checks.push(if node.tags.contains(&tailnet.host_tag) {
+        ok(format!("tagged {}", tailnet.host_tag))
+    } else {
+        problem(format!(
+            "not tagged {}: tag this computer in the Tailscale admin console",
+            tailnet.host_tag
+        ))
+    });
+    for id in &tailnet.users {
+        match node.people.iter().find(|p| p.id == *id) {
+            Some(person) if !person.login.is_empty() => {
+                checks.push(ok(format!("client devices of {}", person.login)));
+            }
+            Some(_) => checks.push(ok(format!("client devices of user {id}"))),
+            None => checks.push(problem(format!(
+                "user {id} has no devices this computer sees: is it the phone's user?"
+            ))),
+        }
+    }
+    checks
+}
+
+fn service(root: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    match crate::service::installed_root() {
+        Ok(Some(served)) if paths_match(&served, root) => {
+            checks.push(ok("collied is this user's service"));
+        }
+        Ok(Some(served)) => checks.push(problem(format!(
+            "the service runs on {}, not this data directory",
+            served.display()
+        ))),
+        Ok(None) => checks.push(problem("collied is not a service: collie service install")),
+        Err(e) => checks.push(problem(e)),
+    }
+    let ours = env!("CARGO_PKG_VERSION");
+    checks.push(match crate::ready::running(&root.join("run")) {
+        None => problem("collied is not running: collie service start, or collie service logs"),
+        Some(status) if status.version != ours => problem(format!(
+            "collied {} runs, but this collie is {ours}: collie service stop, then start",
+            status.version
+        )),
+        Some(status) => match status.network {
+            Network::Joined { name, addrs } => ok(format!(
+                "collied {} runs (pid {}), reachable as {name} at {}",
+                status.version,
+                status.pid,
+                addrs.join(", ")
+            )),
+            Network::Joining => problem(format!(
+                "collied {} runs (pid {}) but is not on the Tailnet yet",
+                status.version, status.pid
+            )),
+            Network::Offline { why } => problem(format!(
+                "collied {} runs (pid {}) off the network: {why}",
+                status.version, status.pid
+            )),
+        },
+    });
+    checks
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        (Ok(a), Ok(b)) if cfg!(windows) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}

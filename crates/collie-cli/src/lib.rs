@@ -8,6 +8,7 @@
 pub mod ready;
 pub mod screen;
 pub mod service;
+pub mod setup;
 pub mod update;
 
 use std::fmt::Write as _;

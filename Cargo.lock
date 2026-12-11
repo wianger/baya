@@ -604,6 +604,7 @@ dependencies = [
  "core-ports",
  "core-schema",
  "ipc-local",
+ "net-tailscale",
  "rusqlite",
  "rustls",
  "rustls-native-certs",

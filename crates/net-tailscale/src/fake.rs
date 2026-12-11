@@ -222,6 +222,7 @@ impl LocalApi for MemApi {
                     .map(|n| (format!("nodekey:{}", n.stable_id), n.status()))
                     .collect(),
             ),
+            user: None,
         }))
     }
 
