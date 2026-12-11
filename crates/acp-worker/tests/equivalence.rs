@@ -88,6 +88,7 @@ async fn play(protocol: Protocol, worktree: &std::path::Path) -> Run {
         .ask(WorkerRequest::Subscribe {
             after: Seq(0),
             arbiter: false,
+            live: true,
         })
         .await;
     assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));

@@ -62,6 +62,10 @@ pub enum WorkerRequest {
         /// [`FromWorker::Holding`] and [`FromWorker::Coordinate`]. At most
         /// one per worker.
         arbiter: bool,
+        /// It is also sent what is not persisted yet, as it streams
+        /// ([`LiveBody::Snapshot`] and [`LiveBody::Delta`]): who shows the
+        /// session wants it; the arbiter, which acts on events, does not.
+        live: bool,
     },
     /// Starts a turn, or queues the prompt for the next one.
     Prompt {

@@ -47,6 +47,7 @@ async fn a_v1_agent_runs_a_command_in_a_host_terminal() {
         .ask(WorkerRequest::Subscribe {
             after: Seq(0),
             arbiter: false,
+            live: true,
         })
         .await;
     assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));

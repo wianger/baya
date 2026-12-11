@@ -97,6 +97,7 @@ where
         request: WorkerRequest::Subscribe {
             after,
             arbiter: false,
+            live: true,
         },
     };
     sink.send(codec::encode(&subscribe))

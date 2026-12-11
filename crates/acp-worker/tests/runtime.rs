@@ -38,6 +38,7 @@ async fn subscribe(h: &mut Harness) {
         .ask(WorkerRequest::Subscribe {
             after: Seq(0),
             arbiter: false,
+            live: true,
         })
         .await;
     assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));
@@ -260,6 +261,7 @@ async fn a_grant_no_one_waits_for_is_given_back() {
         .ask(WorkerRequest::Subscribe {
             after: Seq(0),
             arbiter: true,
+            live: false,
         })
         .await;
     assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));
@@ -322,6 +324,7 @@ async fn a_grant_no_one_waits_for_is_given_back() {
         WorkerRequest::Subscribe {
             after: Seq(0),
             arbiter: true,
+            live: false,
         },
     );
     let holding = tokio::time::timeout(Duration::from_secs(10), async {
@@ -433,5 +436,55 @@ async fn every_delta_follows_what_a_subscriber_already_has() {
     .await;
     assert_eq!(deltas, 20);
     assert_eq!(held.get(&("m".to_owned(), 0)), Some(&(20 * 500)));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_of_events_is_not_sent_what_streams() {
+    let worktree = tempfile::tempdir().unwrap();
+    let say = Step::Say {
+        message: "m".to_owned(),
+        text: "x".repeat(500),
+    };
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![vec![say; 20]]),
+        worktree.path(),
+        None,
+    );
+    let caught_up = h
+        .ask(WorkerRequest::Subscribe {
+            after: Seq(0),
+            arbiter: false,
+            live: false,
+        })
+        .await;
+    assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));
+    prompt(&mut h, 1, "go").await;
+    // The reply arrives whole, as events; nothing of it as it streams.
+    let mut text = 0;
+    h.until(|frame| {
+        let FromWorker::Live(body) = frame else {
+            return None;
+        };
+        match body {
+            LiveBody::Event(p) => match &p.event {
+                Event::MessageUpsert(m) if m.id.0 == "m" => {
+                    text = m
+                        .blocks
+                        .iter()
+                        .filter_map(|b| b.content.text())
+                        .map(str::len)
+                        .sum();
+                }
+                Event::TurnEnded { .. } => return Some(()),
+                _ => {}
+            },
+            other => panic!("an events subscriber was sent {other:?}"),
+        }
+        None
+    })
+    .await;
+    assert_eq!(text, 20 * 500);
     h.shutdown().await;
 }

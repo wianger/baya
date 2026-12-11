@@ -73,7 +73,18 @@ pub enum Input {
 
 struct Client {
     sink: mpsc::UnboundedSender<FromWorker>,
-    subscribed: bool,
+    following: Following,
+}
+
+/// What a client is sent as the session goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Following {
+    /// Nothing: it has not subscribed.
+    No,
+    /// Persisted events.
+    Events,
+    /// Persisted events, and what streams before it is persisted.
+    Live,
 }
 
 /// A coordination request waiting for the arbiter.
@@ -213,7 +224,16 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
     }
 
     fn broadcast(&self, body: &LiveBody) {
-        for client in self.clients.values().filter(|c| c.subscribed) {
+        let wanted = if matches!(body, LiveBody::Event(_)) {
+            Following::Events
+        } else {
+            Following::Live
+        };
+        for client in self
+            .clients
+            .values()
+            .filter(|c| c.following == Following::Live || c.following == wanted)
+        {
             let _ = client.sink.send(FromWorker::Live(body.clone()));
         }
     }
@@ -395,7 +415,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     conn,
                     Client {
                         sink,
-                        subscribed: false,
+                        following: Following::No,
                     },
                 );
             }
@@ -419,7 +439,11 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
 
     async fn call(&mut self, conn: ConnId, id: u32, request: WorkerRequest) -> PortResult<bool> {
         let outcome = match request {
-            WorkerRequest::Subscribe { after, arbiter } => {
+            WorkerRequest::Subscribe {
+                after,
+                arbiter,
+                live,
+            } => {
                 if arbiter && self.arbiter.is_some_and(|a| a != conn) {
                     Err(WorkerError::Refused(
                         "another client arbitrates this worker".to_owned(),
@@ -432,7 +456,11 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                         self.send(conn, FromWorker::Live(LiveBody::Event(persisted)));
                     }
                     if let Some(client) = self.clients.get_mut(&conn) {
-                        client.subscribed = true;
+                        client.following = if live {
+                            Following::Live
+                        } else {
+                            Following::Events
+                        };
                     }
                     let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
                     self.reply(conn, id, Ok(WorkerReply::CaughtUp { seq }));

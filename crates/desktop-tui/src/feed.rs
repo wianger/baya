@@ -310,6 +310,7 @@ where
                 let subscribe = WorkerRequest::Subscribe {
                     after,
                     arbiter: false,
+                    live: true,
                 };
                 if let Ok(WorkerReply::CaughtUp { .. }) = subscription.call(subscribe).await {
                     let _ = caught_up.send(Update::CaughtUp(session));

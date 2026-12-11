@@ -51,6 +51,7 @@ where
             request: WorkerRequest::Subscribe {
                 after: Seq(u64::MAX),
                 arbiter: true,
+                live: false,
             },
         };
         sink.send(codec::encode(&subscribe)).await?;
