@@ -38,4 +38,6 @@
     <plurals name="inbox_host_waiting">
         <item quantity="other">%d 个待处理</item>
     </plurals>
+    <string name="inbox_allowed">已允许</string>
+    <string name="inbox_denied">已拒绝</string>
 </resources>

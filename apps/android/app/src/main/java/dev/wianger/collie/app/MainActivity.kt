@@ -7,9 +7,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -150,7 +154,12 @@ private fun App(
     val route = entry?.destination?.route
     Scaffold(
         bottomBar = {
-            if (Tab.entries.any { it.route == route }) {
+            // It slides away under a screen opened from a tab, rather than vanishing in a frame.
+            AnimatedVisibility(
+                visible = Tab.entries.any { it.route == route },
+                enter = expandVertically(CollieMotion.StandardSize, expandFrom = Alignment.Top) + fadeIn(),
+                exit = shrinkVertically(CollieMotion.StandardSize, shrinkTowards = Alignment.Top) + fadeOut(),
+            ) {
                 NavigationBar {
                     for (tab in Tab.entries) {
                         NavigationBarItem(
@@ -181,8 +190,12 @@ private fun App(
             exitTransition = {
                 if (tabs(initialState, targetState)) fadeOut(tween(TAB_FADE_MS)) else leave(forward = true)
             },
-            popEnterTransition = { push(forward = false) },
-            popExitTransition = { leave(forward = false) },
+            popEnterTransition = {
+                if (tabs(initialState, targetState)) fade() else push(forward = false)
+            },
+            popExitTransition = {
+                if (tabs(initialState, targetState)) fadeOut(tween(TAB_FADE_MS)) else leave(forward = false)
+            },
             // Only the bottom bar's inset is taken here; screens draw their own top bars.
             modifier =
                 PaddingValues(bottom = padding.calculateBottomPadding()).let {

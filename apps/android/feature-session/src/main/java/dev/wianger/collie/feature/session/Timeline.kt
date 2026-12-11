@@ -90,14 +90,21 @@ import dev.wianger.collie.ui.R as Icons
 /** Lines of command output shown before the rest is asked for. */
 private const val TAIL_LINES = 12
 
+/** The terminals one row runs, compared by what they hold, so a row redraws only when its own output moves. */
+@Immutable
+internal data class RowTerminals(
+    val byId: Map<String, Entry.Command>,
+)
+
 @Composable
 internal fun ShownEntry(
     shown: Shown,
     collie: Collie,
-    terminals: Map<String, Entry.Command>,
+    rowTerminals: RowTerminals,
     devices: Devices,
     modifier: Modifier = Modifier,
 ) {
+    val terminals = rowTerminals.byId
     when (shown) {
         is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier)
         is Shown.Run -> Run(shown, collie, terminals, modifier)

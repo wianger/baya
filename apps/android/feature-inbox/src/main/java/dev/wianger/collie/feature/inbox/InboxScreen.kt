@@ -1,6 +1,7 @@
 package dev.wianger.collie.feature.inbox
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -8,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,7 +29,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -47,16 +51,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -78,6 +93,7 @@ import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.Path
 import dev.wianger.collie.core.SearchHit
 import dev.wianger.collie.core.SessionSummary
+import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.EmptyState
@@ -87,6 +103,8 @@ import dev.wianger.collie.ui.SegmentedPill
 import dev.wianger.collie.ui.Shimmer
 import dev.wianger.collie.ui.StatusDot
 import dev.wianger.collie.ui.ago
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
@@ -98,16 +116,30 @@ fun InboxScreen(
     collie: Collie,
     onOpen: (host: String, session: String) -> Unit,
 ) {
-    val sessions by collie.inbox.collectAsStateWithLifecycle()
+    val live by collie.inbox.collectAsStateWithLifecycle()
     val approvals by collie.approvals.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
-    val labels = hosts.hosts.associate { it.id to it.label }
-    val titles = sessions.associate { (it.host to it.id) to it }
+    val list = rememberLazyListState()
+    // Rows wait for the thumb to leave the list before they reorder under it.
+    var sessions by remember { mutableStateOf(live) }
+    LaunchedEffect(live) {
+        snapshotFlow { list.isScrollInProgress }.first { !it }
+        sessions = live
+    }
+    val labels = remember(hosts.hosts) { hosts.hosts.associate { it.id to it.label } }
+    val byId = remember(sessions) { sessions.associateBy { it.host to it.id } }
+    val groups =
+        remember(sessions, hosts.hosts, labels) {
+            hostsOf(sessions, hosts.hosts, labels).map { heading ->
+                heading to sessions.filter { it.host == heading.id }
+            }
+        }
+    val waitingBy = remember(approvals) { approvals.groupingBy { it.host }.eachCount() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    // Request ID to the choice going out for it.
-    var deciding by remember { mutableStateOf(emptyMap<String, String>()) }
+    var answers by remember { mutableStateOf(emptyMap<Pair<String, String>, Quick>()) }
     var searching by remember { mutableStateOf(false) }
+    val search = remember { SearchState() }
     var creating by remember { mutableStateOf(false) }
     var recent by rememberSaveable { mutableStateOf(false) }
     val stale = stringResource(R.string.inbox_stale)
@@ -118,9 +150,19 @@ fun InboxScreen(
         approval: Approval,
         choice: String,
     ) {
-        deciding = deciding + (approval.requestId to choice)
+        val key = approval.host to approval.requestId
+        // Answers to approvals that have gone are of no more use.
+        val open = approvals.map { it.host to it.requestId }.toSet()
+        answers = answers.filterKeys { it in open } + (key to Quick.Sending(choice))
         scope.launch {
-            when (val outcome = collie.resolve(approval, choice)) {
+            val outcome = collie.resolve(approval, choice)
+            answers =
+                when (outcome) {
+                    Outcome.Stale, is Outcome.Refused -> answers - key
+                    // Held until the approval leaves the list, so the answer is seen.
+                    else -> answers + (key to Quick.Sent(choice))
+                }
+            when (outcome) {
                 Outcome.Stale -> snackbar.showSnackbar(stale)
                 is Outcome.Refused -> {
                     haptics.performHapticFeedback(HapticFeedbackType.Reject)
@@ -128,24 +170,40 @@ fun InboxScreen(
                 }
                 else -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
             }
-            deciding = deciding - approval.requestId
         }
     }
 
+    val more by remember { derivedStateOf { list.canScrollBackward } }
+    val hairline by animateFloatAsState(if (more) 1f else 0f, tween(160), label = "hairline")
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.headlineSmall) },
-                actions = {
-                    IconButton(onClick = { searching = !searching }) {
-                        Icon(
-                            painterResource(if (searching) Icons.drawable.ic_x else Icons.drawable.ic_search),
-                            stringResource(R.string.inbox_search),
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
+            Column {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(painterResource(Icons.drawable.collie_mark), null, Modifier.size(28.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.headlineSmall)
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            searching = !searching
+                            if (!searching) search.clear()
+                        }) {
+                            Icon(
+                                painterResource(if (searching) Icons.drawable.ic_x else Icons.drawable.ic_search),
+                                stringResource(R.string.inbox_search),
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+                HorizontalDivider(
+                    Modifier.graphicsLayer { alpha = hairline },
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+            }
         },
         floatingActionButton = {
             if (hosts.hosts.any { it.linked && it.agents.isNotEmpty() }) {
@@ -162,8 +220,9 @@ fun InboxScreen(
         containerColor = MaterialTheme.colorScheme.background,
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            if (searching) Search(collie, hosts.hosts.filter { it.linked }, labels, onOpen)
+            if (searching) SearchField(search) { search.run(scope, collie, hosts.hosts.filter { it.linked }) }
             when {
+                searching -> SearchResults(search, list, labels, onOpen)
                 hosts.hosts.isEmpty() && hosts.unreached.isEmpty() ->
                     EmptyState(Icons.drawable.ic_server, stringResource(R.string.inbox_no_hosts))
                 sessions.isEmpty() &&
@@ -176,6 +235,7 @@ fun InboxScreen(
                     EmptyState(Icons.drawable.ic_inbox, stringResource(R.string.inbox_empty))
                 else ->
                     LazyColumn(
+                        state = list,
                         // Gaps are each item's own: the rows of one card touch.
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
                     ) {
@@ -193,7 +253,7 @@ fun InboxScreen(
                             ) { Waiting(approvals.size, Modifier.animateItem().padding(top = 10.dp)) }
                         }
                         items(approvals, key = { "a:${it.host}:${it.requestId}" }) { approval ->
-                            val session = titles[approval.host to approval.session]
+                            val session = byId[approval.host to approval.session]
                             WaitingCard(
                                 approval = approval,
                                 title = session?.title?.ifEmpty { null } ?: approval.title,
@@ -202,7 +262,7 @@ fun InboxScreen(
                                         labels[approval.host] ?: approval.host,
                                         session?.agent,
                                     ).joinToString(" · "),
-                                choosing = deciding[approval.requestId],
+                                answer = answers[approval.host to approval.requestId],
                                 onChoose = { decide(approval, it) },
                                 onOpen = { onOpen(approval.host, approval.session) },
                                 modifier =
@@ -213,20 +273,20 @@ fun InboxScreen(
                             )
                         }
                         if (recent) {
-                            sessionCard("recent", sessions, labels, onOpen)
+                            sessionCard(sessions, labels, onOpen)
                         } else {
-                            for (host in hostsOf(sessions, hosts.hosts, labels)) {
-                                item(key = "h:${host.id}") {
+                            for ((heading, own) in groups) {
+                                item(key = "h:${heading.id}") {
                                     HostHeading(
-                                        host,
-                                        waiting = approvals.count { it.host == host.id },
+                                        heading,
+                                        waiting = waitingBy[heading.id] ?: 0,
                                         modifier =
                                             Modifier
                                                 .animateItem(placementSpec = CollieMotion.GentleOffset)
                                                 .padding(top = 18.dp, bottom = 8.dp),
                                     )
                                 }
-                                sessionCard(host.id, sessions.filter { it.host == host.id }, null, onOpen)
+                                sessionCard(own, null, onOpen)
                             }
                         }
                     }
@@ -265,29 +325,46 @@ private fun hostsOf(
 
 /** Sessions as rows of one raised card, each row its own list item so they move on their own. */
 private fun LazyListScope.sessionCard(
-    group: String,
     sessions: List<SessionSummary>,
     labels: Map<String, String>?,
     onOpen: (String, String) -> Unit,
 ) {
     sessions.forEachIndexed { index, session ->
-        item(key = "s:$group:${session.host}:${session.id}") {
+        // Keyed the same in either grouping, so switching glides the rows rather than replacing them.
+        item(key = "s:${session.host}:${session.id}") {
             val first = index == 0
             val last = index == sessions.lastIndex
             val round = 18.dp
+            val shape =
+                RoundedCornerShape(
+                    topStart = if (first) round else 0.dp,
+                    topEnd = if (first) round else 0.dp,
+                    bottomStart = if (last) round else 0.dp,
+                    bottomEnd = if (last) round else 0.dp,
+                )
+            val edge = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
             Surface(
-                shape =
-                    RoundedCornerShape(
-                        topStart = if (first) round else 0.dp,
-                        topEnd = if (first) round else 0.dp,
-                        bottomStart = if (last) round else 0.dp,
-                        bottomEnd = if (last) round else 0.dp,
-                    ),
+                shape = shape,
                 color = Tokens.colors.raised,
                 modifier =
                     Modifier
                         .animateItem(placementSpec = CollieMotion.GentleOffset)
-                        .padding(top = if (first && labels != null) 8.dp else 0.dp),
+                        .padding(top = if (first && labels != null) 8.dp else 0.dp)
+                        // The card's edge, drawn row by row: the seams between rows stay open.
+                        .drawWithContent {
+                            drawContent()
+                            val stroke = 1.dp.toPx()
+                            clipRect(
+                                top = if (first) -stroke else stroke,
+                                bottom = if (last) size.height + stroke else size.height - stroke,
+                            ) {
+                                drawOutline(
+                                    shape.createOutline(size, layoutDirection, this),
+                                    edge,
+                                    style = Stroke(stroke),
+                                )
+                            }
+                        },
             ) {
                 Column {
                     if (!first) {
@@ -301,6 +378,19 @@ private fun LazyListScope.sessionCard(
             }
         }
     }
+}
+
+/** Where the inbox's own answer to an approval stands, until the approval leaves. */
+private sealed interface Quick {
+    val choice: String
+
+    data class Sending(
+        override val choice: String,
+    ) : Quick
+
+    data class Sent(
+        override val choice: String,
+    ) : Quick
 }
 
 /** "WAITING ON YOU · 2", the count rolling as approvals come and go. */
@@ -324,7 +414,7 @@ private fun WaitingCard(
     approval: Approval,
     title: String,
     origin: String,
-    choosing: String?,
+    answer: Quick?,
     onChoose: (String) -> Unit,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
@@ -344,24 +434,20 @@ private fun WaitingCard(
         Row(Modifier.height(IntrinsicSize.Min)) {
             Box(Modifier.width(4.dp).fillMaxHeight().background(amber))
             Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 10.dp)) {
-                Row(verticalAlignment = Alignment.Top) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            origin,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = JetBrainsMono,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    origin,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = JetBrainsMono,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     approval.command?.let { "$ $it" } ?: approval.summary ?: approval.title,
                     style = if (approval.command != null) CodeStyle else MaterialTheme.typography.bodyMedium,
@@ -379,8 +465,8 @@ private fun WaitingCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    allow?.let { QuickChoice(it, filled = true, choosing, onChoose) }
-                    deny?.let { QuickChoice(it, filled = false, choosing, onChoose) }
+                    allow?.let { QuickChoice(it, filled = true, answer, onChoose) }
+                    deny?.let { QuickChoice(it, filled = false, answer, onChoose) }
                     Spacer(Modifier.weight(1f))
                     Text(
                         stringResource(R.string.inbox_open),
@@ -404,43 +490,54 @@ private fun WaitingCard(
 private fun QuickChoice(
     choice: Choice,
     filled: Boolean,
-    choosing: String?,
+    answer: Quick?,
     onChoose: (String) -> Unit,
 ) {
-    val mine = choosing == choice.id
-    val dim by animateFloatAsState(
-        if (choosing != null &&
-            !mine
-        ) {
-            0.32f
-        } else {
-            1f
-        },
-        tween(CollieMotion.FADE_FAST_MS),
-        label = "dim",
-    )
+    val mine = answer?.choice == choice.id
+    val dim =
+        animateFloatAsState(
+            if (answer != null &&
+                !mine
+            ) {
+                0.32f
+            } else {
+                1f
+            },
+            tween(CollieMotion.FADE_FAST_MS),
+            label = "dim",
+        )
+    val fill = MaterialTheme.colorScheme.primary
     val ink = if (filled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     Row(
         Modifier
-            .graphicsLayer { alpha = dim }
+            .graphicsLayer { alpha = dim.value }
             .clip(CircleShape)
             .then(
                 if (filled) {
-                    Modifier.background(MaterialTheme.colorScheme.primary)
+                    Modifier.background(fill)
                 } else {
                     Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
                 },
-            ).clickable(enabled = choosing == null) { onChoose(choice.id) }
+            ).clickable(enabled = answer == null) { onChoose(choice.id) }
+            .animateContentSize(CollieMotion.StandardSize)
             .padding(horizontal = 14.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (filled) {
-            Icon(painterResource(Icons.drawable.ic_check), null, Modifier.size(16.dp), tint = ink)
+        if (filled || (mine && answer is Quick.Sent)) {
+            Icon(
+                painterResource(if (choice.rejects) Icons.drawable.ic_x else Icons.drawable.ic_check),
+                null,
+                Modifier.size(16.dp),
+                tint = ink,
+            )
             Spacer(Modifier.width(6.dp))
         }
-        Shimmer(mine) {
+        // On the filled pill the glint is whatever stands out from its ink.
+        val glint = if (filled) (if (ink.luminance() > 0.5f) Color.White else fill) else null
+        Shimmer(mine && answer is Quick.Sending, glint = glint) {
             AnimatedContent(
-                mine,
+                if (mine) answer else null,
+                contentKey = { it?.javaClass },
                 transitionSpec = {
                     (
                         fadeIn(
@@ -449,14 +546,15 @@ private fun QuickChoice(
                     ) togetherWith fadeOut(tween(80))
                 },
                 label = "quick",
-            ) { going ->
+            ) { state ->
                 Text(
-                    if (going) {
-                        stringResource(
-                            R.string.inbox_sending,
-                        )
-                    } else {
-                        stringResource(if (filled) R.string.inbox_allow else R.string.inbox_deny)
+                    when (state) {
+                        is Quick.Sending -> stringResource(R.string.inbox_sending)
+                        is Quick.Sent ->
+                            stringResource(
+                                if (choice.rejects) R.string.inbox_denied else R.string.inbox_allowed,
+                            )
+                        null -> stringResource(if (filled) R.string.inbox_allow else R.string.inbox_deny)
                     },
                     style = MaterialTheme.typography.labelLarge,
                     color = ink,
@@ -534,7 +632,7 @@ private fun SessionRow(
             when {
                 // An ended session is a ring: nothing lives in it.
                 ended -> Box(Modifier.size(8.dp).border(1.5.dp, colors.idle, CircleShape))
-                session.runningTurn != null -> StatusDot(colors.live)
+                session.runningTurn != null -> BreathingDot(colors.live)
                 session.liveness == Liveness.Unresponsive -> StatusDot(colors.warning)
                 else -> StatusDot(colors.idle)
             }
@@ -584,61 +682,83 @@ private fun SessionRow(
     }
 }
 
+/** A search across every linked host, and what it found. */
+private class SearchState {
+    var query by mutableStateOf("")
+    var hits by mutableStateOf<List<Pair<String, SearchHit>>?>(null)
+    var failures by mutableStateOf(emptyList<String>())
+
+    fun clear() {
+        query = ""
+        hits = null
+        failures = emptyList()
+    }
+
+    fun run(
+        scope: CoroutineScope,
+        collie: Collie,
+        hosts: List<Host>,
+    ) {
+        val text = query.trim()
+        if (text.isEmpty()) return
+        scope.launch {
+            val found = mutableListOf<Pair<String, SearchHit>>()
+            val failed = mutableListOf<String>()
+            for (host in hosts) {
+                when (val outcome = collie.search(host.id, text)) {
+                    is Outcome.Hits -> outcome.hits.mapTo(found) { host.id to it }
+                    is Outcome.Refused -> failed += "${host.label}: ${outcome.reason}"
+                    else -> {}
+                }
+            }
+            hits = found
+            failures = failed
+        }
+    }
+}
+
 @Composable
-private fun Search(
-    collie: Collie,
-    hosts: List<Host>,
+private fun SearchField(
+    search: SearchState,
+    onSearch: () -> Unit,
+) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(focus) { focus.requestFocus() }
+    OutlinedTextField(
+        value = search.query,
+        onValueChange = { search.query = it },
+        placeholder = { Text(stringResource(R.string.inbox_search_hint)) },
+        singleLine = true,
+        shape = CircleShape,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).focusRequester(focus),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+    )
+}
+
+/** What the search found, scrolled like the inbox it stands in for. */
+@Composable
+private fun SearchResults(
+    search: SearchState,
+    list: LazyListState,
     labels: Map<String, String>,
     onOpen: (String, String) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
-    var hits by remember { mutableStateOf<List<Pair<String, SearchHit>>?>(null) }
-    var failures by remember { mutableStateOf(emptyList<String>()) }
-    val scope = rememberCoroutineScope()
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = { Text(stringResource(R.string.inbox_search_hint)) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions =
-                KeyboardActions(onSearch = {
-                    val text = query.trim()
-                    if (text.isEmpty()) return@KeyboardActions
-                    scope.launch {
-                        val found = mutableListOf<Pair<String, SearchHit>>()
-                        val failed = mutableListOf<String>()
-                        for (host in hosts) {
-                            when (val outcome = collie.search(host.id, text)) {
-                                is Outcome.Hits -> outcome.hits.mapTo(found) { host.id to it }
-                                is Outcome.Refused -> failed += "${host.label}: ${outcome.reason}"
-                                else -> {}
-                            }
-                        }
-                        hits = found
-                        failures = failed
-                    }
-                }),
-        )
-        for (failure in failures) {
-            Text(
-                failure,
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-            )
+    LazyColumn(state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+        items(search.failures) { failure ->
+            Text(failure, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }
-        hits?.let { found ->
+        search.hits?.let { found ->
             if (found.isEmpty()) {
-                Text(stringResource(R.string.inbox_no_hits), style = MaterialTheme.typography.bodySmall)
+                item { Text(stringResource(R.string.inbox_no_hits), style = MaterialTheme.typography.bodySmall) }
             }
-            for ((host, hit) in found) {
+            items(found) { (host, hit) ->
                 Column(
                     Modifier
                         .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onOpen(host, hit.session) }
-                        .padding(vertical = 6.dp),
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
                 ) {
                     Text(
                         labels[host] ?: host,
@@ -654,7 +774,5 @@ private fun Search(
                 }
             }
         }
-        HorizontalDivider(Modifier.padding(top = 4.dp))
-        Spacer(Modifier.size(4.dp))
     }
 }

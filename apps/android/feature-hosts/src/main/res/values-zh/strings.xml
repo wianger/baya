@@ -30,4 +30,5 @@
     <plurals name="hosts_running">
         <item quantity="other">%d 个运行中</item>
     </plurals>
+    <string name="hosts_not_reached">未能连接</string>
 </resources>

@@ -33,10 +33,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
@@ -109,9 +111,18 @@ fun Markdown(
 ) {
     // Parsed here the first time, so the text shows at once; as it streams
     // in, off the main thread, showing the last parse meanwhile.
-    val first = remember { text to parser.parse(text) as Document }
-    val document by produceState(first.second, text) {
-        if (text != first.first) value = withContext(Dispatchers.Default) { parser.parse(text) as Document }
+    // One parse at a time and none thrown away: a parse that outlasts the
+    // next token finishes, then the newest text is parsed.
+    val latest by rememberUpdatedState(text)
+    val parsed = remember { Parsed(text, parser.parse(text) as Document) }
+    var document by remember { mutableStateOf(parsed.document) }
+    LaunchedEffect(parsed) {
+        snapshotFlow { latest }.conflate().collect { next ->
+            if (next != parsed.text) {
+                parsed.text = next
+                document = withContext(Dispatchers.Default) { parser.parse(next) as Document }
+            }
+        }
     }
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -119,6 +130,12 @@ fun Markdown(
         }
     }
 }
+
+/** The text last parsed, and what it parsed to. */
+private class Parsed(
+    var text: String,
+    val document: Document,
+)
 
 @Composable
 private fun MarkdownBlock(

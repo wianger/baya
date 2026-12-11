@@ -39,4 +39,6 @@
         <item quantity="one">%d waiting</item>
         <item quantity="other">%d waiting</item>
     </plurals>
+    <string name="inbox_allowed">Allowed</string>
+    <string name="inbox_denied">Denied</string>
 </resources>

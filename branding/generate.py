@@ -13,7 +13,8 @@ Run from the repository root:
 It writes the SVGs in branding/ (the mark, and the launcher icon's layers
 for review), the Android app's adaptive launcher icon (foreground,
 monochrome for themed icons, background) and the notification icon
-`ic_collie` of `:core`, as vector drawables. Only the standard library is
+`ic_collie` of `:core`, and the mark that heads the app's screens,
+`collie_mark` of `:ui`, as vector drawables. Only the standard library is
 needed.
 """
 import re
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parent
 ANDROID = ROOT.parent / "apps/android"
 APP_RES = ANDROID / "app/src/main/res"
 CORE_RES = ANDROID / "core/src/main/res"
+UI_RES = ANDROID / "ui/src/main/res"
 
 # herdr's mark: its charcoal and its cream.
 INK = "#303438"
@@ -146,6 +148,18 @@ def vector_status() -> str:
     )
 
 
+def vector_mark() -> str:
+    """The mark as the app shows it: the dog on its cream tile, the tile's corners rounding it."""
+    r = TILE_RADIUS
+    tile = f"M{r} 0H{108 - r}A{r} {r} 0 0 1 108 {r}V{108 - r}A{r} {r} 0 0 1 {108 - r} 108H{r}A{r} {r} 0 0 1 0 {108 - r}V{r}A{r} {r} 0 0 1 {r} 0Z"
+    return vector(
+        f'  <clip-path android:pathData="{tile}"/>\n'
+        f'  <path android:pathData="{tile}" android:fillColor="{argb(CREAM)}"/>\n'
+        + android_paths(INK),
+        size=28,
+    )
+
+
 def adaptive_icon() -> str:
     return (
         HEADER
@@ -172,6 +186,7 @@ def main() -> None:
     write(drawable / "ic_launcher_background.xml", vector_background())
     write(APP_RES / "mipmap-anydpi" / "ic_launcher.xml", adaptive_icon())
     write(CORE_RES / "drawable" / "ic_collie.xml", vector_status())
+    write(UI_RES / "drawable" / "collie_mark.xml", vector_mark())
 
 
 if __name__ == "__main__":

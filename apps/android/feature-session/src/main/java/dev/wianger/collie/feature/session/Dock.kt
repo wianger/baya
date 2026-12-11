@@ -58,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -252,13 +253,18 @@ private fun ApprovalPanel(
                 ChoiceRow(choice, answer, onChoose)
             }
         }
+        // Kept while the caption folds away, so it does not blank on the way out.
+        val failed = (answer as? Answer.Failed)?.why
+        val lastWhy = remember { arrayOfNulls<String>(1) }
+        SideEffect { if (failed != null) lastWhy[0] = failed }
+        val why = failed ?: lastWhy[0]
         AnimatedVisibility(
             visible = answer is Answer.Failed,
             enter = expandVertically(CollieMotion.StandardSize) + fadeIn(tween(140)),
             exit = shrinkVertically(CollieMotion.StandardSize) + fadeOut(tween(CollieMotion.FADE_FAST_MS)),
         ) {
             Text(
-                (answer as? Answer.Failed)?.why?.let { stringResource(R.string.approval_failed, it) }.orEmpty(),
+                why?.let { stringResource(R.string.approval_failed, it) }.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),

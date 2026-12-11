@@ -288,7 +288,7 @@ fun SessionScreen(
                         ShownEntry(
                             row,
                             collie,
-                            remember(row, state.terminals) { terminalsOf(row, state.terminals) },
+                            remember(row, state.terminals) { RowTerminals(terminalsOf(row, state.terminals)) },
                             devices,
                             Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
                         )

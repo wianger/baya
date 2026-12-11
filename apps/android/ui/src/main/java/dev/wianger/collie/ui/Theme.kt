@@ -210,7 +210,10 @@ fun CollieTheme(
     dark: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalCollieColors provides if (dark) DarkCollie else LightCollie) {
+    CompositionLocalProvider(
+        LocalCollieColors provides if (dark) DarkCollie else LightCollie,
+        LocalReducedMotion provides observeReducedMotion(),
+    ) {
         MaterialTheme(
             colorScheme = if (dark) Dark else Light,
             typography = CollieTypography,

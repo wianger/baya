@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -69,6 +71,8 @@ import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.StatusDot
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 import dev.wianger.collie.ui.Collie as Palette
 import dev.wianger.collie.ui.R as Icons
@@ -85,7 +89,13 @@ fun HostsScreen(
     onDesktop: (host: String) -> Unit,
 ) {
     val state by collie.hosts.collectAsStateWithLifecycle()
-    val inbox by collie.inbox.collectAsStateWithLifecycle()
+    // Per host, its sessions and how many run: only that, so a session's news redraws no card.
+    val counts by remember(collie) {
+        collie.inbox
+            .map { sessions ->
+                sessions.groupBy { it.host }.mapValues { (_, own) -> own.size to own.count { it.runningTurn != null } }
+            }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(emptyMap())
     var adding by rememberSaveable { mutableStateOf(false) }
     val empty = state.hosts.isEmpty() && state.unreached.isEmpty()
     Scaffold(
@@ -113,11 +123,11 @@ fun HostsScreen(
         ) {
             item(key = "summary") { Summary(state.hosts.count { it.linked }, state.hosts.size + state.unreached.size) }
             items(state.hosts, key = { "host/" + it.id }) { host ->
-                val sessions = inbox.filter { it.host == host.id }
+                val (sessions, running) = counts[host.id] ?: (0 to 0)
                 HostCard(
                     host,
-                    sessions = sessions.size,
-                    running = sessions.count { it.runningTurn != null },
+                    sessions = sessions,
+                    running = running,
                     desktop = { onDesktop(host.id) },
                     remove = { collie.removeHost(host.address) },
                     modifier = Modifier.animateItem(),
@@ -254,9 +264,14 @@ private fun HostCard(
     remove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val faded by animateFloatAsState(if (host.linked) 1f else 0.6f, tween(220), label = "faded")
+    val faded = animateFloatAsState(if (host.linked) 1f else 0.6f, tween(220), label = "faded")
     Raised(modifier) {
-        Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 14.dp).alpha(faded)) {
+        Column(
+            Modifier.padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 14.dp).graphicsLayer {
+                alpha =
+                    faded.value
+            },
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val dot by animateColorAsState(
                     if (host.linked) Palette.colors.live else Palette.colors.idle,
@@ -274,13 +289,11 @@ private fun HostCard(
                 )
                 if (host.linked && host.desktop) {
                     // The desktop streams over a direct path only.
-                    val direct = host.path == Path.Direct
-                    val reachable by animateFloatAsState(if (direct) 1f else 0.45f, tween(180), label = "desktop")
+                    // Disabled, it dims the way Material dims it, and no further.
                     FilledTonalButton(
                         onClick = desktop,
-                        enabled = direct,
+                        enabled = host.path == Path.Direct,
                         contentPadding = PaddingValues(horizontal = 14.dp),
-                        modifier = Modifier.alpha(reachable),
                     ) {
                         Icon(painterResource(Icons.drawable.ic_monitor), null, Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
@@ -351,14 +364,17 @@ private fun Reach(host: Host) {
         }
     val wash by animateColorAsState(tint, tween(220), label = "wash")
     // Jitter of a millisecond or two is not news.
-    val shown = remember { IntArray(1) { host.rttMs ?: 0 } }
-    host.rttMs?.let { if (abs(it - shown[0]) >= 2) shown[0] = it }
-    val rtt = shown[0]
+    var shown by remember { mutableStateOf(host.rttMs) }
+    LaunchedEffect(host.rttMs) {
+        val now = host.rttMs
+        val was = shown
+        if (now != null && (was == null || abs(now - was) >= 2)) shown = now
+    }
+    val rtt = shown ?: host.rttMs ?: 0
     Row(
         Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(wash.copy(alpha = 0.12f))
-            .animateContentSize(CollieMotion.snappy())
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -464,7 +480,7 @@ private fun UnreachedCard(
                 Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
                     Text(unreached.address, style = MaterialTheme.typography.titleMedium, fontFamily = JetBrainsMono)
                     Text(
-                        stringResource(R.string.hosts_connecting),
+                        stringResource(if (failed) R.string.hosts_not_reached else R.string.hosts_connecting),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

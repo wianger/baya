@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -95,11 +96,16 @@ object CollieMotion {
     const val DOTS_MS = 600
 }
 
-/** Whether the user turned animations off; looping motion then stays still. Follows the setting live. */
+internal val LocalReducedMotion = staticCompositionLocalOf { false }
+
+/** Whether the user turned animations off; looping motion then stays still. */
 @Composable
-fun reducedMotion(): Boolean {
+fun reducedMotion(): Boolean = LocalReducedMotion.current
+
+/** Android's animator scale, read once and followed live by one observer for the whole app. */
+@Composable
+internal fun observeReducedMotion(): Boolean {
     val resolver = LocalContext.current.contentResolver
-    val scale = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
 
     fun read() = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     val reduced = remember(resolver) { mutableStateOf(read()) }
@@ -110,7 +116,11 @@ fun reducedMotion(): Boolean {
                     reduced.value = read()
                 }
             }
-        resolver.registerContentObserver(scale, false, observer)
+        resolver.registerContentObserver(
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+            false,
+            observer,
+        )
         onDispose { resolver.unregisterContentObserver(observer) }
     }
     return reduced.value
@@ -124,6 +134,8 @@ fun reducedMotion(): Boolean {
 fun Shimmer(
     active: Boolean,
     modifier: Modifier = Modifier,
+    /** What sweeps across; by default, whatever stands out from the page's ink. */
+    glint: Color? = null,
     content: @Composable () -> Unit,
 ) {
     if (!active || reducedMotion()) {
@@ -138,7 +150,7 @@ fun Shimmer(
     )
     // A glint brighter than the ink it crosses: the page in the light, the ink itself in the dark.
     val surface = MaterialTheme.colorScheme.surface
-    val glint = if (surface.luminance() > 0.5f) surface else MaterialTheme.colorScheme.onSurface
+    val sweep = glint ?: if (surface.luminance() > 0.5f) surface else MaterialTheme.colorScheme.onSurface
     Box(
         modifier
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -148,7 +160,7 @@ fun Shimmer(
                 val x = -band + (size.width + 2 * band) * phase
                 drawRect(
                     Brush.linearGradient(
-                        listOf(Color.Transparent, glint.copy(alpha = 0.75f), Color.Transparent),
+                        listOf(Color.Transparent, sweep.copy(alpha = 0.75f), Color.Transparent),
                         start = Offset(x - band, 0f),
                         end = Offset(x + band, 0f),
                     ),
@@ -233,6 +245,8 @@ fun RollingNumber(
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     color: Color = LocalContentColor.current,
+    /** Off when what holds it springs its own width. */
+    animateWidth: Boolean = true,
 ) {
     val text = value.toString()
     val tabular = style.copy(fontFeatureSettings = "tnum", color = color)
@@ -241,7 +255,7 @@ fun RollingNumber(
         return
     }
     // A digit fewer narrows the row by a spring, not a jump.
-    Row(modifier.animateContentSize(CollieMotion.StandardSize).clipToBounds()) {
+    Row((if (animateWidth) modifier.animateContentSize(CollieMotion.StandardSize) else modifier).clipToBounds()) {
         // Keyed by place from the right, so a new leading digit leaves the rest alone.
         for (place in text.length - 1 downTo 0) {
             key(place) {

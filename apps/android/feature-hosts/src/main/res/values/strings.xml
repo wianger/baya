@@ -34,4 +34,5 @@
         <item quantity="one">%d running</item>
         <item quantity="other">%d running</item>
     </plurals>
+    <string name="hosts_not_reached">Not reached</string>
 </resources>
