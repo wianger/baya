@@ -2,9 +2,7 @@
 
 use std::path::PathBuf;
 
-use collie_cli::service::{
-    Service, lasting, task_xml, unit, unit_env_path, unit_root, windows_argument,
-};
+use collie_cli::service::{Service, task_xml, unit, unit_env_path, unit_root, windows_argument};
 
 #[test]
 fn the_systemd_unit_runs_collied_alone() {
@@ -106,11 +104,11 @@ fn a_path_into_the_login_session_is_followed_out_of_it() {
     let stays = runtime.join("own").join("bin");
     let path = std::env::join_paths([PathBuf::from("/usr/bin"), shell.join("bin"), stays.clone()])
         .unwrap();
-    let kept = lasting(&path, Some(&runtime));
+    let kept = collie_cli::service::lasting(&path, Some(&runtime));
     assert_eq!(
         std::env::split_paths(&kept).collect::<Vec<_>>(),
         [PathBuf::from("/usr/bin"), default.join("bin"), stays]
     );
     // Without a session directory, the PATH as it is.
-    assert_eq!(lasting(&path, None), path);
+    assert_eq!(collie_cli::service::lasting(&path, None), path);
 }
