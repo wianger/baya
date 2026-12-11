@@ -16,6 +16,7 @@
 //! `<program>.<old version>.old` and removed by the next update once
 //! nothing runs them.
 
+use collie_config::status::Network;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -192,11 +193,12 @@ pub trait Outside {
     /// # Errors
     /// It does not run.
     fn version_of(&self, path: &Path) -> Result<String, String>;
-    /// Restarts the collied service; whether there is one.
+    /// Restarts the collied service and waits for collied `version` to
+    /// come back; where it stands, or `None` without a service.
     ///
     /// # Errors
-    /// The service manager refuses.
-    fn restart(&self) -> Result<bool, String>;
+    /// The service manager refuses, or collied does not come back.
+    fn restart(&self, version: &Version) -> Result<Option<Network>, String>;
 }
 
 /// The newest release, looking through the first pages of the listing.
@@ -243,11 +245,12 @@ fn fetch(
 pub enum Updated {
     /// Nothing newer than this build.
     Current(Version),
-    /// The programs were replaced; whether the service was restarted.
+    /// The programs were replaced; where the restarted service stands,
+    /// or `None` without one.
     Installed {
         from: Version,
         to: Version,
-        restarted: bool,
+        restarted: Option<Network>,
     },
 }
 
@@ -319,7 +322,7 @@ pub fn update(
         return Err(e);
     }
     let swapped = swap(dir, &staged, ours)?;
-    match outside.restart() {
+    match outside.restart(&release.version) {
         Ok(restarted) => Ok(Updated::Installed {
             from: ours,
             to: release.version,
@@ -327,7 +330,7 @@ pub fn update(
         }),
         Err(e) => {
             undo(&swapped);
-            let back = outside.restart().map_or_else(
+            let back = outside.restart(&ours).map_or_else(
                 |e| format!(", and restarting it failed too: {e}"),
                 |_| String::new(),
             );
@@ -497,7 +500,21 @@ impl Outside for Internet {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn restart(&self) -> Result<bool, String> {
-        crate::service::restart()
+    fn restart(&self, version: &Version) -> Result<Option<Network>, String> {
+        use crate::ready;
+        let Some(root) = crate::service::installed_root()? else {
+            return Ok(None);
+        };
+        let run = root.join("run");
+        let before = ready::running(&run).as_ref().map(ready::which);
+        crate::service::restart()?;
+        ready::wait(
+            before,
+            &version.to_string(),
+            || ready::running(&run),
+            std::thread::sleep,
+            std::time::Instant::now,
+        )
+        .map(Some)
     }
 }

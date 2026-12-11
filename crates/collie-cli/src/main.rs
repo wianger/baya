@@ -82,10 +82,19 @@ fn update(check: bool) -> Result<String, String> {
                 to,
                 restarted,
             } => {
-                let service = if restarted {
-                    "collied was restarted"
-                } else {
-                    "collied is not a service: start it again yourself"
+                use collie_config::status::Network;
+                let service = match restarted {
+                    None => "collied is not a service: start it again yourself".to_owned(),
+                    Some(Network::Joined { name, .. }) => {
+                        format!("collied is back, on the Tailnet as {name}")
+                    }
+                    Some(Network::Joining) => {
+                        "collied is back, still waiting for the Tailnet: collie doctor says why"
+                            .to_owned()
+                    }
+                    Some(Network::Offline { why }) => {
+                        format!("collied is back, but off the network: {why}")
+                    }
                 };
                 format!(
                     "Updated {from} → {to} in {}; {service}. Running sessions keep their worker until they end.",

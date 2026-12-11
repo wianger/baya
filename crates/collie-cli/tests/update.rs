@@ -1,6 +1,7 @@
 //! `collie update` against a release served from memory: what it
 //! trusts, what it installs, and what it puts back when anything fails.
 
+use collie_config::status::Network;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,7 +19,7 @@ const OURS: Version = Version(0, 1, 0);
 struct Fake {
     files: BTreeMap<String, Vec<u8>>,
     /// What each restart answers, in turn.
-    restarts: RefCell<Vec<Result<bool, String>>>,
+    restarts: RefCell<Vec<Result<Option<Network>, String>>>,
     fetched: RefCell<Vec<String>>,
 }
 
@@ -37,7 +38,7 @@ impl Outside for Fake {
         std::fs::read_to_string(path).map_err(|e| e.to_string())
     }
 
-    fn restart(&self) -> Result<bool, String> {
+    fn restart(&self, _: &Version) -> Result<Option<Network>, String> {
         self.restarts.borrow_mut().remove(0)
     }
 }
@@ -93,7 +94,7 @@ fn release(signer: &Signer, version: &str, said: impl Fn(&str) -> String) -> Fak
     );
     Fake {
         files,
-        restarts: RefCell::new(vec![Ok(true)]),
+        restarts: RefCell::new(vec![Ok(Some(joined()))]),
         fetched: RefCell::new(Vec::new()),
     }
 }
@@ -141,7 +142,7 @@ fn a_signed_release_replaces_every_program_and_restarts_collied() {
         Updated::Installed {
             from: OURS,
             to: Version(0, 2, 0),
-            restarted: true
+            restarted: Some(joined())
         }
     );
     let now = files(dir.path());
@@ -256,7 +257,7 @@ fn a_download_from_elsewhere_is_refused() {
 fn a_collied_that_does_not_start_puts_the_old_programs_back() {
     let signer = Signer::new();
     let fake = release(&signer, "0.2.0", honest("0.2.0"));
-    *fake.restarts.borrow_mut() = vec![Err("exited at once".to_owned()), Ok(true)];
+    *fake.restarts.borrow_mut() = vec![Err("exited at once".to_owned()), Ok(Some(joined()))];
     let dir = installed();
     let error = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap_err();
     assert!(error.contains("the old programs are back"), "{error}");
@@ -315,7 +316,7 @@ fn a_directory_with_collie_alone_gets_every_program() {
         Updated::Installed {
             from: OURS,
             to: OURS,
-            restarted: true
+            restarted: Some(joined())
         }
     );
     let now = files(dir.path());
@@ -344,4 +345,11 @@ fn a_signature_made_by_the_release_workflow_verifies() {
     assert_eq!(update::verify(sums.as_bytes(), signature, &key), Ok(()));
     let changed = sums.replacen('0', "1", 1);
     assert!(update::verify(changed.as_bytes(), signature, &key).is_err());
+}
+
+fn joined() -> Network {
+    Network::Joined {
+        name: "desk".to_owned(),
+        addrs: Vec::new(),
+    }
 }

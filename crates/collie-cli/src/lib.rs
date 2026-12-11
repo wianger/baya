@@ -5,6 +5,7 @@
 //!   collied starts again (design: P1 fail-fast, zero compatibility);
 //! - `screen setup` readies Sunshine for the remote desktop (§8).
 
+pub mod ready;
 pub mod screen;
 pub mod service;
 pub mod update;
