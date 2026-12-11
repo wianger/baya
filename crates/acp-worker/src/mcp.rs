@@ -18,6 +18,9 @@
 //! Newline-delimited JSON-RPC, written by hand: the protocol is four
 //! methods.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use core_ports::{Duplex as _, PortError, WorkerEndpoint, WorkerIpc as _};
 use core_schema::codec;
 use core_schema::collab::{
@@ -34,6 +37,7 @@ use ipc_local::LocalIpc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 /// MCP revisions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -54,6 +58,9 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
         }
         Ok::<_, std::io::Error>(())
     });
+    // Tool calls in flight, by request ID: a cancelled one is dropped,
+    // which closes its connection, and the worker lets go of what it asked.
+    let calls: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::default();
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = stdin.next_line().await? {
         if line.trim().is_empty() {
@@ -64,8 +71,17 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
             continue;
         };
         let Some(id) = message.get("id").cloned() else {
-            // Notifications (`notifications/initialized`, cancellations)
-            // need no answer.
+            // Notifications need no answer; a cancellation stops its call,
+            // which then answers nothing (MCP: cancellation).
+            if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(request) = message.pointer("/params/requestId")
+                && let Some(call) = calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&request.to_string())
+            {
+                call.abort();
+            }
             continue;
         };
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -99,8 +115,10 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
             }
             "tools/call" => {
                 // Calls run side by side: a wait must not hold up the rest.
-                let (out, endpoint) = (out.clone(), endpoint.clone());
-                tokio::spawn(async move {
+                let (out, endpoint, done) = (out.clone(), endpoint.clone(), calls.clone());
+                let key = id.to_string();
+                let mut in_flight = calls.lock().unwrap_or_else(PoisonError::into_inner);
+                let call = tokio::spawn(async move {
                     let answer = match request(&params) {
                         Ok(request) => {
                             outcome_text(&request, ask(&endpoint, request.clone()).await)
@@ -108,6 +126,9 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
                         Err(why) => (why, true),
                     };
                     let (text, is_error) = answer;
+                    done.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id.to_string());
                     let _ = out.send(result(
                         &id,
                         json!({
@@ -116,6 +137,7 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
                         }),
                     ));
                 });
+                in_flight.insert(key, call.abort_handle());
             }
             other => {
                 let _ = out.send(error(&id, -32601, &format!("no method {other}")));

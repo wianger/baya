@@ -469,7 +469,21 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                                 ),
                                 CoordOutcome::Held,
                             ) => {
-                                self.holding.insert(resource.clone());
+                                // Granted to a call no one waits for any
+                                // more (the agent cancelled it, or its MCP
+                                // server went): given back, or the session
+                                // would hold it unknowing until it ends.
+                                // What the session held already stays held.
+                                if self.clients.contains_key(&asked.conn)
+                                    || self.holding.contains(resource)
+                                {
+                                    self.holding.insert(resource.clone());
+                                } else {
+                                    let release = ResourceRequest::Release {
+                                        resource: resource.clone(),
+                                    };
+                                    self.coordinate(asked.conn, 0, CoordRequest::Resource(release));
+                                }
                             }
                             (
                                 CoordRequest::Resource(ResourceRequest::Release { resource }),

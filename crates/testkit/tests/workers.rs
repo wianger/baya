@@ -184,3 +184,82 @@ fn with_a_log_file_what_the_daemon_notes_goes_there_too() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
+
+/// The IPC endpoint of `session`'s live worker under `root`.
+fn endpoint_of(root: &std::path::Path, session: core_schema::ids::SessionId) -> String {
+    let found = ipc_local::presence::scan(&root.join("run").join("workers")).unwrap();
+    found
+        .into_iter()
+        .find_map(|f| match f {
+            ipc_local::presence::Found::Live { session: s, record } if s == session => {
+                Some(record.endpoint)
+            }
+            _ => None,
+        })
+        .expect("the worker is live")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_cancelled_wait_takes_nothing() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let dir = support::scratch();
+    let root = dir.path();
+    let _logs = Logs(root.to_owned());
+    let cwd = tempfile::tempdir().unwrap();
+    let (h, g, k) = (session(0x11), session(0x12), session(0x13));
+    let daemon = Daemon::start(root);
+
+    // H holds `shared`.
+    let mut worker_h = start_worker(root, cwd.path(), h, &fake("v2", "claim"));
+    let mut client_h = Client::connect(root, h).await;
+    daemon.expect(&format!("live {}", hex(&h.0)));
+    client_h.prompt(1).await;
+    let said = client_h.coordination(TurnId(1)).await;
+    assert!(said.contains("now holds shared"), "{said}");
+
+    // G's agent waits for it through its MCP server, then cancels the call.
+    let _worker_g = start_worker(root, cwd.path(), g, &fake("v1", "drive"));
+    let _client_g = Client::connect(root, g).await;
+    daemon.expect(&format!("live {}", hex(&g.0)));
+    let mut mcp = support::Process(
+        std::process::Command::new(support::bin("acp-worker"))
+            .args(["mcp", &endpoint_of(root, g)])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = mcp.0.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.0.stdout.take().unwrap());
+    let mut send = |message: serde_json::Value| writeln!(stdin, "{message}").unwrap();
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" } },
+    }));
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("\"id\":1"), "{line}");
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "resource": "shared" } },
+    }));
+    // The wait reaches the daemon before it is cancelled.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 2, "reason": "the turn was cancelled" },
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // H dies: `shared` is free, and G, which no longer waits, takes nothing.
+    worker_h.kill();
+    daemon.expect(&format!("dead {}", hex(&h.0)));
+    let _worker_k = start_worker(root, cwd.path(), k, &fake("v1", "drive"));
+    let mut client_k = Client::connect(root, k).await;
+    daemon.expect(&format!("live {}", hex(&k.0)));
+    let said = claim(&mut client_k, 1, "shared").await;
+    assert!(said.contains("now holds shared"), "{said}");
+}

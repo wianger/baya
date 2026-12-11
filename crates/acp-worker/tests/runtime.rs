@@ -5,7 +5,10 @@ mod support;
 
 use core_schema::event::{Decision, Event, StopReason};
 use core_schema::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, TurnId};
-use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
+use core_schema::worker::{
+    CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
+    WorkerRequest,
+};
 use support::{Harness, log, text};
 use testkit::acp::{Protocol, Script, Step};
 
@@ -235,4 +238,97 @@ async fn a_v1_agent_that_does_not_drain_is_replaced() {
         .flat_map(|l| l.resumed.clone())
         .collect();
     assert_eq!(resumed, vec![testkit::acp::SESSION.to_owned()]);
+}
+
+/// What the worker asks the arbiter next: its ask ID and request.
+async fn asks_arbiter(h: &mut Harness) -> (u32, CoordRequest) {
+    h.until(|f| match f {
+        FromWorker::Coordinate { id, request } => Some((*id, request.clone())),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_grant_no_one_waits_for_is_given_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(Protocol::V2, script(Vec::new()), dir.path(), None);
+    let caught_up = h
+        .ask(WorkerRequest::Subscribe {
+            after: Seq(0),
+            arbiter: true,
+        })
+        .await;
+    assert!(matches!(caught_up, Ok(WorkerReply::CaughtUp { .. })));
+    let resource = |r: &str| r.to_owned();
+    let grant = |h: &Harness, id| {
+        h.call_on(
+            1,
+            100 + id,
+            WorkerRequest::Coordinated {
+                id,
+                outcome: CoordOutcome::Held,
+            },
+        );
+    };
+
+    // The agent claims `kept` for good.
+    let _mcp = h.open(2);
+    h.call_on(
+        2,
+        1,
+        WorkerRequest::Coordinate(CoordRequest::Resource(ResourceRequest::Claim {
+            resource: resource("kept"),
+        })),
+    );
+    let (id, _) = asks_arbiter(&mut h).await;
+    grant(&h, id);
+
+    // It waits for `wanted`, and for `kept` again, then gives up on both
+    // (the call cancelled, its connection gone) before they are granted.
+    let _waiting = h.open(3);
+    for (n, r) in [(1, "wanted"), (2, "kept")] {
+        h.call_on(
+            3,
+            n,
+            WorkerRequest::Coordinate(CoordRequest::Resource(ResourceRequest::Wait {
+                resource: resource(r),
+            })),
+        );
+    }
+    let (wanted, _) = asks_arbiter(&mut h).await;
+    let (kept, _) = asks_arbiter(&mut h).await;
+    h.close(3);
+    grant(&h, wanted);
+    grant(&h, kept);
+
+    // `wanted` is given back at once; `kept`, held before, stays held.
+    let (_, given_back) = asks_arbiter(&mut h).await;
+    assert_eq!(
+        given_back,
+        CoordRequest::Resource(ResourceRequest::Release {
+            resource: resource("wanted"),
+        })
+    );
+    // A new arbiter learns what the session holds.
+    h.close(1);
+    let mut arbiter = h.open(4);
+    h.call_on(
+        4,
+        1,
+        WorkerRequest::Subscribe {
+            after: Seq(0),
+            arbiter: true,
+        },
+    );
+    let holding = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let FromWorker::Holding { resources } = arbiter.recv().await.unwrap() {
+                return resources;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(holding, ["kept"]);
 }

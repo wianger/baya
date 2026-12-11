@@ -128,6 +128,24 @@ impl Harness {
         }
     }
 
+    /// Opens another connection, `conn` (not 1); its frames come out of
+    /// the receiver.
+    pub(crate) fn open(&self, conn: u64) -> mpsc::UnboundedReceiver<FromWorker> {
+        let (sink, frames) = mpsc::unbounded_channel();
+        self.inputs.send(Input::Opened { conn, sink }).unwrap();
+        frames
+    }
+
+    /// Sends `request` as `id` on connection `conn`.
+    pub(crate) fn call_on(&self, conn: u64, id: u32, request: WorkerRequest) {
+        self.inputs.send(Input::Call { conn, id, request }).unwrap();
+    }
+
+    /// Connection `conn` closes.
+    pub(crate) fn close(&self, conn: u64) {
+        self.inputs.send(Input::Closed { conn }).unwrap();
+    }
+
     /// Sends a request; returns its ID.
     pub(crate) fn call(&mut self, request: WorkerRequest) -> u32 {
         self.next_id += 1;
