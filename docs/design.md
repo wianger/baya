@@ -1170,3 +1170,9 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **`collie service start|stop|logs`**；systemd unit 以 `WorkingDirectory` 记录数据目录，与 Windows 计划任务一致。四个程序都有 `-h/--help`。
 - **顺带修复**：同一节点经 `status` 得到的是主机名、经 `whois` 得到的是 MagicDNS 名，二者在重名时不同（`desk` 与 `desk-1`），现在都用 MagicDNS 名。Linux 服务原样保存 shell 的 `PATH`，其中 fnm 放在会话运行目录里的链接会随会话消失，现在安装时沿链接取其外部目标。
 
+### 2026-12-11 · 打磨 Phase B 补记：剖析之后
+
+- **剖析**（samply，release 带行号表，200 块/秒）：我们自己的折叠、映射和运行时合计不到 worker 的 5%；约三分之一是系统调用，其中每个块一次写往 collied 的 socket 占约五分之一；其余是 agent-client-protocol 的 actor 与两遍 JSON 解析，属于库本身，保留。
+- **仲裁连接只收事件**：collied 到每个 worker 的仲裁订阅原本收到每个 delta 和快照再丢掉。`Subscribe` 增加 `live`，表示是否要尚未持久化的流式内容；仲裁者不要，显示会话的客户端要。无人跟随时 collied 与引擎从 270–310 ms 降到 30–40 ms。
+- **流式内容合并**：相邻且衔接的 delta（同一消息、块、类型，下一个恰从上一个结束处开始）合并，第一个之后 16 ms 发出；发给跟随者的任何其他内容（持久化事件、快照、新订阅的追赶）之前先发出已合并的部分，因此 delta 仍总是接在接收方已有内容之后；合并超过 64 KiB 立即发出。有人跟随、200 块/秒时 worker 从 0.75 s 降到 0.30 s，collied 与引擎从 460 ms 降到 155 ms；全速时 1.15 s 降到 0.5 s。
+
