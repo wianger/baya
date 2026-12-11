@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::{AgentCommand, Core, Steering};
 use crate::link::{self, FromAgent, LinkConfig, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::Canonical;
+use crate::streamed::Streamed;
 
 /// No prompt attachment is read back larger than this.
 const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
@@ -98,6 +99,8 @@ struct Runtime<S, B, C> {
     ports: Ports<S, B, C>,
     core: Core,
     batcher: WriteBatcher,
+    /// Deltas for live subscribers, gathered for a moment.
+    streamed: Streamed,
     clients: BTreeMap<ConnId, Client>,
     arbiter: Option<ConnId>,
     asked: BTreeMap<u32, Asked>,
@@ -153,6 +156,7 @@ where
         ports,
         core,
         batcher: WriteBatcher::default(),
+        streamed: Streamed::default(),
         clients: BTreeMap::new(),
         arbiter: None,
         asked: BTreeMap::new(),
@@ -162,9 +166,10 @@ where
     };
     rt.settle().await?;
     let stopped = loop {
-        let wait = rt
-            .batcher
-            .deadline()
+        let wait = [rt.batcher.deadline(), rt.streamed.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
             .map(|at| at.saturating_sub(rt.ports.clock.monotonic()));
         tokio::select! {
             input = inputs.recv() => {
@@ -184,11 +189,16 @@ where
             () = rt.ports.clock.sleep(wait.unwrap_or_default()), if wait.is_some() => {}
         }
         rt.settle().await?;
-        if rt.batcher.is_due(rt.ports.clock.monotonic()) {
+        let now = rt.ports.clock.monotonic();
+        if rt.streamed.is_due(now) {
+            rt.stream();
+        }
+        if rt.batcher.is_due(now) {
             rt.flush().await?;
         }
     };
     rt.flush().await?;
+    rt.stream();
     // Closing the command channel ends the agent's session.
     rt.to_agent = None;
     drop(from_agent);
@@ -223,12 +233,39 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         self.send(conn, FromWorker::Reply { id, outcome });
     }
 
-    fn broadcast(&self, body: &LiveBody) {
+    /// Shows `body` to who follows the session: a delta after a moment,
+    /// merged with the ones after it; anything else at once, after the
+    /// deltas before it.
+    fn broadcast(&mut self, body: LiveBody) {
+        if let LiveBody::Delta(delta) = body {
+            if self
+                .clients
+                .values()
+                .any(|c| c.following == Following::Live)
+                && self.streamed.push(delta, self.ports.clock.monotonic())
+            {
+                self.stream();
+            }
+            return;
+        }
+        self.stream();
         let wanted = if matches!(body, LiveBody::Event(_)) {
             Following::Events
         } else {
             Following::Live
         };
+        self.to_followers(wanted, &body);
+    }
+
+    /// Sends the gathered deltas.
+    fn stream(&mut self) {
+        for delta in self.streamed.take() {
+            self.to_followers(Following::Live, &LiveBody::Delta(delta));
+        }
+    }
+
+    /// Sends `body` to each client following as `wanted` asks, or more.
+    fn to_followers(&self, wanted: Following, body: &LiveBody) {
         for client in self
             .clients
             .values()
@@ -254,7 +291,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         let meta = self.core.meta(self.ports.clock.now());
         self.ports.store.write(batch.clone(), meta).await?;
         for persisted in batch {
-            self.broadcast(&LiveBody::Event(persisted));
+            self.broadcast(LiveBody::Event(persisted));
         }
         Ok(())
     }
@@ -273,7 +310,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             }
             // Live frames first: a delta follows what subscribers hold,
             // and a written message would already include it.
-            for live in &effects.live {
+            for live in effects.live {
                 self.broadcast(live);
             }
             if due {
@@ -453,7 +490,9 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             )));
         }
         // Everything in memory becomes durable, so the catch-up and the
-        // live events after it meet exactly.
+        // live events after it meet exactly; what streamed before goes
+        // out first, to those who followed already.
+        self.stream();
         self.flush().await?;
         for persisted in self.core.entities().since(after) {
             self.send(conn, FromWorker::Live(LiveBody::Event(persisted)));

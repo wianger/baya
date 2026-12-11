@@ -434,7 +434,9 @@ async fn every_delta_follows_what_a_subscriber_already_has() {
         None
     })
     .await;
-    assert_eq!(deltas, 20);
+    // Chunks that continue each other may come merged: all of the text
+    // came, in order, in no more deltas than chunks.
+    assert!((1..=20).contains(&deltas), "{deltas} deltas");
     assert_eq!(held.get(&("m".to_owned(), 0)), Some(&(20 * 500)));
     h.shutdown().await;
 }
