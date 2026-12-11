@@ -24,6 +24,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,15 +45,21 @@ import dev.wianger.collie.R
 import dev.wianger.collie.core.Boot
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Got
+import dev.wianger.collie.core.Highlights
 import dev.wianger.collie.core.Launch
+import dev.wianger.collie.core.TokenKind
 import dev.wianger.collie.feature.hosts.HostsScreen
 import dev.wianger.collie.feature.inbox.InboxScreen
 import dev.wianger.collie.feature.screen.DesktopScreen
 import dev.wianger.collie.feature.session.SessionScreen
 import dev.wianger.collie.feature.terminal.TerminalScreen
 import dev.wianger.collie.feature.terminal.TerminalsScreen
+import dev.wianger.collie.ui.CodeHighlighter
+import dev.wianger.collie.ui.CodeKind
+import dev.wianger.collie.ui.CodeRun
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.CollieTheme
+import dev.wianger.collie.ui.LocalCodeHighlighter
 import kotlinx.coroutines.flow.MutableStateFlow
 import dev.wianger.collie.ui.R as Icons
 
@@ -71,23 +78,25 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             CollieTheme {
-                var boot by remember { mutableStateOf(Collie.boot(this)) }
-                when (val booted = boot) {
-                    is Boot.Ready -> {
-                        val navigator = rememberNavController()
-                        LaunchedEffect(navigator) {
-                            launches.collect { launch ->
-                                launch ?: return@collect
-                                navigator.navigate(sessionRoute(launch.host, launch.session))
-                                launches.value = null
+                CompositionLocalProvider(LocalCodeHighlighter provides RustHighlighter) {
+                    var boot by remember { mutableStateOf(Collie.boot(this)) }
+                    when (val booted = boot) {
+                        is Boot.Ready -> {
+                            val navigator = rememberNavController()
+                            LaunchedEffect(navigator) {
+                                launches.collect { launch ->
+                                    launch ?: return@collect
+                                    navigator.navigate(sessionRoute(launch.host, launch.session))
+                                    launches.value = null
+                                }
                             }
+                            App(booted.collie, navigator)
                         }
-                        App(booted.collie, navigator)
+                        is Boot.StaleHosts ->
+                            StaleHostsScreen(booted, reset = {
+                                Collie.resetHosts(this).also { if (it is Got.Ok) boot = Collie.boot(this) }
+                            })
                     }
-                    is Boot.StaleHosts ->
-                        StaleHostsScreen(booted, reset = {
-                            Collie.resetHosts(this).also { if (it is Got.Ok) boot = Collie.boot(this) }
-                        })
                 }
             }
         }
@@ -241,3 +250,26 @@ private fun App(
         }
     }
 }
+
+/** Code highlighted by the Rust core, in the design system's kinds. */
+private val RustHighlighter =
+    CodeHighlighter { code, language ->
+        Highlights.of(code, language).map { token ->
+            CodeRun(
+                token.start,
+                token.end,
+                when (token.kind) {
+                    TokenKind.Keyword -> CodeKind.Keyword
+                    TokenKind.String -> CodeKind.String
+                    TokenKind.Key -> CodeKind.Key
+                    TokenKind.Comment -> CodeKind.Comment
+                    TokenKind.Function -> CodeKind.Function
+                    TokenKind.Type -> CodeKind.Type
+                    TokenKind.Constant -> CodeKind.Constant
+                    TokenKind.Property -> CodeKind.Property
+                    TokenKind.Operator -> CodeKind.Operator
+                    TokenKind.Punctuation -> CodeKind.Punctuation
+                },
+            )
+        }
+    }

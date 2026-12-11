@@ -12,6 +12,7 @@ name = "collie-desktop"
 path = "src/main.rs"
 
 [dependencies]
+code-highlight = { path = "../code-highlight" }
 collie-config = { path = "../collie-config" }
 base64 = { workspace = true }
 core-ports = { path = "../core-ports" }
@@ -23,24 +24,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
 similar = { version = "2.7", features = ["unicode"] }
 store-sqlite = { path = "../store-sqlite" }
-streaming-iterator = "0.1"
 term-herdr = { path = "../term-herdr" }
 term-vt = { path = "../term-vt" }
-tree-sitter = "0.27"
-tree-sitter-bash = "0.25"
-tree-sitter-c = "0.24"
-tree-sitter-cpp = "0.23"
-tree-sitter-css = "0.25"
-tree-sitter-go = "0.25"
-tree-sitter-html = "0.23"
-tree-sitter-java = "0.23"
-tree-sitter-javascript = "0.25"
-tree-sitter-json = "0.24"
-tree-sitter-python = "0.25"
-tree-sitter-rust = "0.24"
-tree-sitter-toml-ng = "0.7"
-tree-sitter-typescript = "0.23"
-tree-sitter-yaml = "0.7"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"

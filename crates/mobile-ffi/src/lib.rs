@@ -8,6 +8,7 @@ uniffi::setup_scaffolding!();
 mod android;
 mod core;
 pub mod engine;
+mod highlight;
 mod keys;
 mod terminal;
 mod views;
@@ -15,6 +16,7 @@ mod views;
 pub use core::{
     Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, reset_hosts,
 };
+pub use highlight::{CodeClass, CodeSpan, highlight_code};
 pub use keys::{KeyView, ModsView};
 pub use terminal::{
     BackendView, FailureView, GridSize, RenderDiagnostics, RenderSettings, TerminalError,

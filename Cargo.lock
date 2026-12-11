@@ -584,6 +584,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "code-highlight"
+version = "0.1.0"
+dependencies = [
+ "streaming-iterator",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-css",
+ "tree-sitter-go",
+ "tree-sitter-html",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-toml-ng",
+ "tree-sitter-typescript",
+ "tree-sitter-yaml",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -921,6 +943,7 @@ name = "desktop-tui"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "code-highlight",
  "collie-config",
  "core-ports",
  "core-reducer",
@@ -931,27 +954,11 @@ dependencies = [
  "ratatui",
  "similar",
  "store-sqlite",
- "streaming-iterator",
  "tempfile",
  "term-herdr",
  "term-vt",
  "testkit",
  "tokio",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-c",
- "tree-sitter-cpp",
- "tree-sitter-css",
- "tree-sitter-go",
- "tree-sitter-html",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-json",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-toml-ng",
- "tree-sitter-typescript",
- "tree-sitter-yaml",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -2040,6 +2047,7 @@ name = "mobile-ffi"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "code-highlight",
  "core-ports",
  "core-reducer",
  "core-schema",

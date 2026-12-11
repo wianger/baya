@@ -49,4 +49,19 @@ class MarkdownTest {
         assertArrayEquals(intArrayOf(60, 100, 220), widths)
         assertArrayEquals(intArrayOf(), columnWidths(emptyList(), 48, 220))
     }
+
+    @Test
+    fun runsColourTheirRangesAndOlderOnesPastTheEndAreDropped() {
+        val code = "val x"
+        val text =
+            highlighted(code, listOf(CodeRun(0, 3, CodeKind.Keyword), CodeRun(4, 9, CodeKind.String)), LightCode)
+        assertEquals(code, text.text)
+        assertEquals(listOf(0 to 3), text.spanStyles.map { it.start to it.end })
+        assertEquals(
+            LightCode.keyword,
+            text.spanStyles
+                .single()
+                .item.color,
+        )
+    }
 }

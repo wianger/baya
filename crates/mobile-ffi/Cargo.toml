@@ -12,6 +12,7 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 blake3 = { workspace = true }
+code-highlight = { path = "../code-highlight" }
 core-ports = { path = "../core-ports" }
 core-reducer = { path = "../core-reducer" }
 core-schema = { path = "../core-schema" }

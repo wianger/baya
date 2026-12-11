@@ -7,6 +7,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -67,18 +68,35 @@ class MarkdownLayoutTest {
         | a much longer cell that should wrap inside its column | x | 42 |
 
         ```kotlin
-        val x = 1
+        // the answer
+        val x: Int = parse("42")
         ```
         """.trimIndent()
+
+    /** Stands in for the Rust core: a few words, by kind. */
+    private val wordHighlighter =
+        CodeHighlighter { code, _ ->
+            listOf(
+                "// the answer" to CodeKind.Comment,
+                "val" to CodeKind.Keyword,
+                "Int" to CodeKind.Type,
+                "parse" to CodeKind.Function,
+                "\"42\"" to CodeKind.String,
+            ).mapNotNull { (word, kind) ->
+                code.indexOf(word).takeIf { it >= 0 }?.let { CodeRun(it, it + word.length, kind) }
+            }
+        }
 
     @Test
     fun everyBlockLaysOutAndDraws() {
         var dark by mutableStateOf(false)
         compose.setContent {
             CollieTheme(dark = dark) {
-                Surface {
-                    Box(Modifier.width(400.dp).verticalScroll(rememberScrollState()).testTag("md")) {
-                        Markdown(sample, Modifier.padding(16.dp), MaterialTheme.typography.bodyMedium)
+                CompositionLocalProvider(LocalCodeHighlighter provides wordHighlighter) {
+                    Surface {
+                        Box(Modifier.width(400.dp).verticalScroll(rememberScrollState()).testTag("md")) {
+                            Markdown(sample, Modifier.padding(16.dp), MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
             }

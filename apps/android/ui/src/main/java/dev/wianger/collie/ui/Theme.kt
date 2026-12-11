@@ -48,6 +48,8 @@ data class CollieColors(
     val raised: Color,
     /** A well set into something raised, like a command in the dock. */
     val inset: Color,
+    /** Highlighted code. */
+    val code: CodeColors,
 )
 
 // Collie's palette comes from its mark: charcoal ink on warm cream, and in
@@ -65,6 +67,7 @@ private val LightCollie =
         codeBackground = Color(0xFFEFEBE3),
         raised = Color(0xFFFFFFFF),
         inset = Color(0xFFEFEBE3),
+        code = LightCode,
     )
 
 private val DarkCollie =
@@ -78,6 +81,7 @@ private val DarkCollie =
         codeBackground = Color(0xFF1F2125),
         raised = Color(0xFF212327),
         inset = Color(0xFF141517),
+        code = DarkCode,
     )
 
 private val Light: ColorScheme =

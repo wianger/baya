@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -344,9 +345,18 @@ fun CodeBlock(
     language: String? = null,
 ) {
     val colors = Collie.colors
+    // Coloured once the highlighter has parsed it, off the main thread; while
+    // it grows, the last colours stay on what they still fit.
+    val highlighter = LocalCodeHighlighter.current
+    val runs by produceState(emptyList<CodeRun>(), code, language, highlighter) {
+        if (highlighter != null && language != null) {
+            value = withContext(Dispatchers.Default) { highlighter.runs(code, language) }
+        }
+    }
+    val shown = remember(code, runs, colors.code) { highlighted(code, runs, colors.code) }
     val body: @Composable (Modifier) -> Unit = {
         Text(
-            code,
+            shown,
             style = CodeStyle,
             softWrap = false,
             modifier = it.horizontalScroll(rememberScrollState()),
