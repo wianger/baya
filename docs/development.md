@@ -51,7 +51,7 @@ On Android, the module graph is checked when Gradle configures:
   `COLLIE_REQUIRE_GPU=1`, as in CI, the test fails if there is no device
   instead of skipping.
 - **For Android**:
-  - JDK 17;
+  - JDK 21 or newer (Robolectric draws with Android 36, which needs it; the app still targets Java 17);
   - the Android SDK with the NDK in `.ndk-version`, CMake 4.1.2 and
     platform `android-37.2`;
   - `cargo-ndk`;
