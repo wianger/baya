@@ -5,7 +5,8 @@
 //!
 //! The agent thinks, then replies, each in `COLLIE_BENCH_CHUNKS` chunks of
 //! a word (4000), `COLLIE_BENCH_PACE` chunks a second (as fast as it can
-//! when unset). Printed per protocol: the wall time from the prompt to
+//! when unset). `COLLIE_BENCH_FOLLOW=0` leaves the session unopened on the
+//! phone, so the two runs set the host's share apart from the phone's. Printed per protocol: the wall time from the prompt to
 //! the phone showing the whole reply, ended; the CPU time of the worker,
 //! and of this process (collied, the engine and the harness); and how many
 //! views the engine sent the app.
@@ -24,7 +25,7 @@ use collied::daemon::Handle;
 use core_reducer::{TimelineItem, TurnStatus};
 use core_schema::control::{NewSession, Place, Reply, SessionCommand};
 use core_schema::event::BlockContent;
-use core_schema::ids::{DeviceId, PromptId, SessionId};
+use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use ipc_local::presence::{self, Found};
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, OpenSession, Phase, Update};
 use store_sqlite::{Mirror, PhoneHosts};
@@ -36,6 +37,12 @@ use tokio::sync::mpsc;
 /// Chunks of thinking, and as many of the reply.
 fn chunks() -> u32 {
     std::env::var("COLLIE_BENCH_CHUNKS").map_or(4000, |n| n.parse().expect("a number of chunks"))
+}
+
+/// Whether the phone opens the session and follows it: unset or `1`. With
+/// `0` it only sees the session's row, which sets the host's share apart.
+fn follow() -> bool {
+    std::env::var("COLLIE_BENCH_FOLLOW").map_or(true, |f| f != "0")
 }
 
 /// Chunks a second, if paced.
@@ -92,6 +99,22 @@ fn cpu(pid: &str) -> Duration {
     Duration::from_millis(ticks * 10)
 }
 
+/// CPU time of each thread of `pid`, by name, most first.
+fn threads(pid: &str) -> Vec<(String, Duration)> {
+    let mut by_name = std::collections::BTreeMap::<String, Duration>::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+    {
+        let tid = task.file_name().to_string_lossy().into_owned();
+        let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        *by_name.entry(name.trim().to_owned()).or_default() += cpu(&format!("{pid}/task/{tid}"));
+    }
+    let mut all: Vec<_> = by_name.into_iter().collect();
+    all.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    all
+}
+
 /// The text of the reply the phone shows.
 fn reply(open: &OpenSession) -> usize {
     open.view
@@ -146,6 +169,41 @@ async fn shown(
     }
 }
 
+/// Updates until the session's row says `turn` ended.
+async fn ended(updates: &mut mpsc::UnboundedReceiver<Update>, session: SessionId, turn: u32) {
+    loop {
+        match updates.recv().await.expect("the engine stopped") {
+            Update::Sessions { upserted, .. }
+                if upserted.iter().any(|s| {
+                    s.id == session && s.running.is_none() && s.ended == Some(TurnId(turn))
+                }) =>
+            {
+                return;
+            }
+            Update::Answer { reply, .. } if !matches!(reply, Reply::Worker(Ok(_))) => {
+                panic!("{reply:?}")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Until the open `session` shows `chars` of the reply after `turn`, or,
+/// when not followed, its row says `turn` ended; how many views came.
+async fn done(
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    session: SessionId,
+    chars: usize,
+    turn: u32,
+) -> u32 {
+    if follow() {
+        shown(updates, session, chars).await
+    } else {
+        ended(updates, session, turn).await;
+        0
+    }
+}
+
 /// One run with `agent`: a session started, opened and followed live;
 /// then a second turn, measured. Its reply goes on the first's (the fake
 /// agent names its reply the same in every turn), as a long reply grows.
@@ -179,9 +237,11 @@ async fn run(
             _ => {}
         }
     };
-    engine.open(host, session);
+    if follow() {
+        engine.open(host, session);
+    }
     let want = expected();
-    tokio::time::timeout(LIMIT, shown(updates, session, want))
+    tokio::time::timeout(LIMIT, done(updates, session, want, 1))
         .await
         .unwrap_or_else(|_| panic!("{agent}: the first reply did not arrive within {LIMIT:?}"));
 
@@ -190,6 +250,7 @@ async fn run(
     };
     let worker = record.pid.to_string();
     let (mine, theirs) = (cpu("self"), cpu(&worker));
+    let before = threads(&worker);
     let started = Instant::now();
     engine.ask(
         host,
@@ -202,23 +263,38 @@ async fn run(
             },
         },
     );
-    let views = tokio::time::timeout(LIMIT, shown(updates, session, 2 * want))
+    let views = tokio::time::timeout(LIMIT, done(updates, session, 2 * want, 2))
         .await
         .unwrap_or_else(|_| panic!("{agent}: the second reply did not arrive within {LIMIT:?}"));
     let wall = started.elapsed();
     let mine = cpu("self").saturating_sub(mine);
     let theirs = cpu(&worker).saturating_sub(theirs);
+    let spent: Vec<String> = threads(&worker)
+        .into_iter()
+        .filter_map(|(name, t)| {
+            let was = before
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(Duration::ZERO, |b| b.1);
+            let t = t.saturating_sub(was);
+            (!t.is_zero()).then(|| format!("{name} {:.0} ms", t.as_secs_f64() * 1e3))
+        })
+        .collect();
     let n = chunks();
-    let paced = pace().map_or(String::new(), |p| format!(" at {p}/s"));
+    let mut paced = pace().map_or(String::new(), |p| format!(" at {p}/s"));
+    if !follow() {
+        paced.push_str(", unfollowed,");
+    }
     #[expect(clippy::print_stdout, reason = "a benchmark reports")]
     {
         println!(
-            "stream {agent}: {n}+{n} chunks{paced} followed live in {:.0} ms; \
+            "stream {agent}: {n}+{n} chunks{paced} done in {:.0} ms; \
              cpu: worker {:.0} ms, this process {:.0} ms; {views} views",
             wall.as_secs_f64() * 1e3,
             theirs.as_secs_f64() * 1e3,
             mine.as_secs_f64() * 1e3,
         );
+        println!("  worker threads: {}", spent.join(", "));
     }
 }
 
