@@ -7,7 +7,7 @@
     <string name="inbox_new">New session</string>
     <string name="inbox_no_hosts">No hosts yet. Add one under Hosts.</string>
     <string name="inbox_empty">No sessions yet. Start one with New session.</string>
-    <string name="inbox_no_agents">None of your hosts has an agent configured. Add an [agents.&lt;name&gt;] table to a host\'s collie.toml to start sessions from here.</string>
+    <string name="inbox_no_agents">None of your hosts has an agent configured. On a host, collie doctor says how to add one; then start sessions from here.</string>
     <string name="inbox_untitled">Untitled session</string>
     <string name="inbox_running">Running</string>
     <string name="inbox_idle">Idle</string>

@@ -7,7 +7,7 @@
     <string name="inbox_new">新会话</string>
     <string name="inbox_no_hosts">还没有主机，请在“主机”页添加。</string>
     <string name="inbox_empty">还没有会话。点“新会话”开始一个。</string>
-    <string name="inbox_no_agents">已连接的主机都没有配置 Agent。在主机的 collie.toml 中加入 [agents.&lt;名字&gt;]，就能从这里开始会话。</string>
+    <string name="inbox_no_agents">已连接的主机都没有配置 Agent。在主机上运行 collie doctor，它会说明如何添加，之后就能从这里开始会话。</string>
     <string name="inbox_untitled">未命名会话</string>
     <string name="inbox_running">运行中</string>
     <string name="inbox_idle">空闲</string>

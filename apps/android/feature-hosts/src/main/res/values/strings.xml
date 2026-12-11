@@ -4,7 +4,7 @@
     <string name="hosts_address">Tailscale IP or MagicDNS name</string>
     <string name="hosts_add">Add</string>
     <string name="hosts_add_title">Add a host</string>
-    <string name="hosts_add_hint">The address of any one host on your Tailnet. The others are found through it.</string>
+    <string name="hosts_add_hint">The name collie init or collie doctor gives on any one host. The others are found through it.</string>
     <string name="hosts_empty">No hosts yet</string>
     <string name="hosts_forget">Forget</string>
     <string name="hosts_more">More</string>
@@ -13,7 +13,7 @@
     <string name="hosts_connecting">Connecting</string>
     <string name="hosts_path_direct">Direct</string>
     <string name="hosts_path_relay">Relay · %1$s</string>
-    <string name="hosts_no_agents">No agents configured. Add an [agents.&lt;name&gt;] table to this host\'s collie.toml.</string>
+    <string name="hosts_no_agents">No agents configured. On this host, collie doctor says how to add one.</string>
     <string name="hosts_upgrade">The host runs another protocol version. Install the same release on both.</string>
     <string name="hosts_desktop">Desktop</string>
     <string name="hosts_desktop_direct_only">The desktop needs a direct path.</string>

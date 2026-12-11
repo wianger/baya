@@ -96,7 +96,7 @@ Claude #1 and round-0 §2.3 and §9:
 | ☑ | `collie update` waits up to 30 s for the new collied at the new version, else puts the old programs back; then reports where it stands on the Tailnet | `collie-cli/src/ready.rs` | tests, mutations |
 | ☑ | `collie init` (users from tailscaled, agents from `PATH`) and `collie doctor` (config → agents on the service's `PATH` → Tailscale → service → collied). `[tailnet].users` stays required: hosts are tagged, so they have no owner to default to (Gemini) | `collie-cli/src/setup.rs`, `net-tailscale/src/this_node.rs` | tests, run here |
 | ☑ | Found on the way: a peer was named by its host name from `status` but by its MagicDNS name from `whois`; both use the MagicDNS name, which is unique and what resolves. The Linux service kept the shell's fnm `PATH`, which dies with the session | `net-tailscale/src/identity.rs`, `collie-cli/src/service.rs` | tests |
-| ☐ | The phone: an empty state for a host without agents; the first host by the name `collie init` gives | `apps/android` | — |
+| ☑ | The phone: the empty states for hosts without agents already existed; they and the add-host hint now point to `collie doctor` and the name `collie init` gives, not to editing TOML | `apps/android` strings | lint |
 
 ## Phase D — Android and desktop UX
 

@@ -4,7 +4,7 @@
     <string name="hosts_address">Tailscale IP 或 MagicDNS 名</string>
     <string name="hosts_add">添加</string>
     <string name="hosts_add_title">添加主机</string>
-    <string name="hosts_add_hint">Tailnet 中任意一台主机的地址即可，其余主机会经它自动找到。</string>
+    <string name="hosts_add_hint">任意一台主机上 collie init 或 collie doctor 给出的名字即可，其余主机会经它自动找到。</string>
     <string name="hosts_empty">还没有主机</string>
     <string name="hosts_forget">忘记</string>
     <string name="hosts_more">更多</string>
@@ -13,7 +13,7 @@
     <string name="hosts_connecting">连接中</string>
     <string name="hosts_path_direct">直连</string>
     <string name="hosts_path_relay">中继 · %1$s</string>
-    <string name="hosts_no_agents">没有配置 Agent：在这台主机的 collie.toml 中加入 [agents.&lt;名字&gt;]。</string>
+    <string name="hosts_no_agents">没有配置 Agent：在这台主机上运行 collie doctor，它会说明如何添加。</string>
     <string name="hosts_upgrade">主机运行的协议版本不同，请两端安装同一个版本。</string>
     <string name="hosts_desktop">桌面</string>
     <string name="hosts_desktop_direct_only">桌面需要直连路径。</string>
