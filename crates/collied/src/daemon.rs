@@ -475,9 +475,25 @@ pub(crate) fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-#[expect(clippy::print_stderr, reason = "the daemon's log is its stderr")]
+/// Where [`log`] writes, once the program has said: the file `--log`
+/// names. Until then, and without one, it is stderr.
+static LOG: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
+
+type Sink = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Sends what the daemon notes from now on to `sink`; a second call is
+/// ignored.
+pub fn log_to(sink: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = LOG.set(Box::new(sink));
+}
+
+/// Notes something the daemon could not do, which no report covers.
+#[expect(clippy::print_stderr, reason = "stderr is the log without a file")]
 pub(crate) fn log(message: &str) {
-    eprintln!("collied: {message}");
+    match LOG.get() {
+        Some(sink) => sink(message),
+        None => eprintln!("collied: {message}"),
+    }
 }
 
 /// Opens the host's stores and configuration and reconciles the index.

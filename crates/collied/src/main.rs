@@ -9,7 +9,8 @@
 //! host; later ones start at once and join the Tailnet beside. On Windows
 //! it also serves the remote desktop, once `collie screen setup` has run.
 //!
-//! With `--log` the lines, and why it stopped, are appended to the file
+//! With `--log` the lines, why it stopped, and `note <text>` for anything
+//! else it could not do (on stderr otherwise) are appended to the file
 //! instead (the Windows service has no console to print to); a log over
 //! 8 MiB is moved to `<file>.old` when collied starts. `collied
 //! --version` prints the version.
@@ -60,9 +61,28 @@ impl Log {
     fn line(&mut self, text: &str) -> std::io::Result<()> {
         match self {
             Self::Stdout(out) => writeln!(out, "{text}").and_then(|()| out.flush()),
-            Self::File(file) => writeln!(file, "{} {text}", stamp()),
+            Self::File(file) => append(file, text),
         }
     }
+
+    /// Sends the daemon's notes to the file, beside these lines.
+    fn take_notes(&self) -> std::io::Result<()> {
+        if let Self::File(file) = self {
+            let file = std::sync::Mutex::new(file.try_clone()?);
+            daemon::log_to(move |message| {
+                if let Ok(mut file) = file.lock() {
+                    let _ = append(&mut file, &format!("note {message}"));
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Appends a dated line in one write: the file is opened to append, so a
+/// line the daemon notes never lands inside another.
+fn append(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    file.write_all(format!("{} {text}\n", stamp()).as_bytes())
 }
 
 /// The time now in UTC, `2026-12-10T08:30:00Z`, for the log file: lines
@@ -181,6 +201,9 @@ fn main() -> ExitCode {
         Ok(log) => log,
         Err(e) => return fail(&format!("cannot open the log: {e}")),
     };
+    if let Err(e) = log.take_notes() {
+        return stop(&mut log, &format!("cannot share the log: {e}"));
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

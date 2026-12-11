@@ -142,3 +142,45 @@ async fn a_hung_worker_keeps_its_claims_and_holds_up_nobody() {
     let said = claim(&mut client_g, 4, "shared").await;
     assert!(said.contains("now holds shared"), "{said}");
 }
+
+#[test]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+fn with_a_log_file_what_the_daemon_notes_goes_there_too() {
+    let dir = support::scratch();
+    let root = dir.path();
+    let _logs = Logs(root.to_owned());
+    support::configure(
+        root,
+        &support::tailnet_toml(&support::endpoint(root, "no-tailscaled")),
+    );
+    std::fs::write(root.join("host"), "host1\n").unwrap();
+    // Where the workers would be is a file: every scan notes it cannot look.
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    std::fs::write(root.join("run").join("workers"), "").unwrap();
+    let log = root.join("collied-file.log");
+    let _daemon = support::Process(
+        std::process::Command::new(support::bin("collied"))
+            .arg("--root")
+            .arg(root)
+            .arg("--log")
+            .arg(&log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|l| l.contains(" note scanning ")) {
+            assert!(text.lines().any(|l| l.ends_with(" host host1")), "{text}");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no note in the log:\n{text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
