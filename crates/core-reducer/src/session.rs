@@ -35,7 +35,37 @@ pub struct Session {
     ended: Option<(TurnId, Option<StopReason>)>,
     /// In-flight blocks per message, ahead of what has been persisted.
     live: BTreeMap<MessageId, BTreeMap<BlockId, BlockContent>>,
+    revs: Revs,
 }
+
+/// When each timeline item, and the timeline's order, last changed: what
+/// [`Session::changes_since`] reads. Not part of the state: two sessions
+/// that reduced the same events in another order are equal.
+#[derive(Clone, Debug)]
+struct Revs {
+    /// From 1: revision 0 is a client told nothing yet.
+    now: u64,
+    items: BTreeMap<EventKey, u64>,
+    order: u64,
+}
+
+impl Default for Revs {
+    fn default() -> Self {
+        Self {
+            now: 1,
+            items: BTreeMap::new(),
+            order: 1,
+        }
+    }
+}
+
+impl PartialEq for Revs {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Revs {}
 
 /// What [`Session::apply_live`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,8 +96,9 @@ impl Session {
             }
             event => {
                 let key = event.key();
-                let message = match &event {
-                    Event::MessageUpsert(m) => Some(m.clone()),
+                let shown = in_timeline(&event);
+                let approval = match &event {
+                    Event::ApprovalRequested(r) => Some(r.request_id),
                     _ => None,
                 };
                 let incoming = Entry {
@@ -75,18 +106,42 @@ impl Session {
                     updated_seq,
                     event,
                 };
-                let winner = match self.entities.remove(&key) {
-                    Some(current) if current.updated_seq >= incoming.updated_seq => current,
-                    Some(current) => Entry {
-                        created_seq: current.created_seq.min(incoming.created_seq),
-                        ..incoming
-                    },
-                    None => incoming,
+                let (winner, moved) = match self.entities.remove(&key) {
+                    Some(current) if current.updated_seq >= incoming.updated_seq => {
+                        self.entities.insert(key, current);
+                        return self;
+                    }
+                    Some(current) => {
+                        let created_seq = current.created_seq.min(incoming.created_seq);
+                        let moved = created_seq != current.created_seq;
+                        (
+                            Entry {
+                                created_seq,
+                                ..incoming
+                            },
+                            moved,
+                        )
+                    }
+                    // New to the timeline, or a live-only message now in
+                    // its place.
+                    None => (incoming, true),
                 };
-                let won = winner.updated_seq == updated_seq;
-                self.entities.insert(key, winner);
-                if let (true, Some(message)) = (won, message) {
+                if let Event::MessageUpsert(message) = &winner.event {
+                    let message = message.clone();
+                    self.entities.insert(key.clone(), winner);
                     self.settle_overlay(&message);
+                } else {
+                    self.entities.insert(key.clone(), winner);
+                }
+                if shown {
+                    self.changed(key, moved);
+                }
+                // A resolution shows the options its request offered.
+                if let Some(request) = approval {
+                    let resolution = EventKey::ApprovalResolution(request);
+                    if self.entities.contains_key(&resolution) {
+                        self.changed(resolution, false);
+                    }
                 }
             }
         }
@@ -100,6 +155,16 @@ impl Session {
             LiveBody::Event(persisted) => (self.reduce(persisted), LiveOutcome::Applied),
             LiveBody::Snapshot(snapshot) => (self.apply_snapshot(snapshot), LiveOutcome::Applied),
             LiveBody::Delta(delta) => self.apply_delta(delta),
+        }
+    }
+
+    /// Notes that the item `key` changed, and the timeline's order too if
+    /// `moved`.
+    fn changed(&mut self, key: EventKey, moved: bool) {
+        self.revs.now += 1;
+        self.revs.items.insert(key, self.revs.now);
+        if moved {
+            self.revs.order = self.revs.now;
         }
     }
 
@@ -148,11 +213,16 @@ impl Session {
                 }
             }
         }
-        if overlay.is_empty() {
-            self.live.remove(&snapshot.message_id);
+        let id = snapshot.message_id;
+        let persisted = self.persisted_message(&id).is_some();
+        let was_live = if overlay.is_empty() {
+            self.live.remove(&id).is_some()
         } else {
-            self.live.insert(snapshot.message_id, overlay);
-        }
+            self.live.insert(id.clone(), overlay).is_some()
+        };
+        // A message only live comes or goes with its overlay.
+        let moved = !persisted && was_live != self.live.contains_key(&id);
+        self.changed(EventKey::Message(id), moved);
         self
     }
 
@@ -164,48 +234,141 @@ impl Session {
             byte_offset,
             text,
         } = delta;
-        let current = self
+        let lines_up = |content: &BlockContent| {
+            matches_kind(content, &kind)
+                && content
+                    .text()
+                    .is_some_and(|t| u32::try_from(t.len()) == Ok(byte_offset))
+        };
+        // The overlay grows where it is: a delta costs its own length.
+        if let Some(content) = self
             .live
-            .get(&message_id)
-            .and_then(|o| o.get(&block_id))
-            .or_else(|| {
-                self.persisted_message(&message_id)
-                    .and_then(|m| m.blocks.iter().find(|b| b.id == block_id))
-                    .map(|b| &b.content)
-            })
-            .cloned();
-        let next = match current {
+            .get_mut(&message_id)
+            .and_then(|o| o.get_mut(&block_id))
+        {
+            if !lines_up(content) {
+                return (self, LiveOutcome::NeedSnapshot(message_id));
+            }
+            push_text(content, &text);
+            self.changed(EventKey::Message(message_id), false);
+            return (self, LiveOutcome::Applied);
+        }
+        let persisted = self.persisted_message(&message_id);
+        let next = match persisted.and_then(|m| m.blocks.iter().find(|b| b.id == block_id)) {
             None if byte_offset == 0 => Some(match kind {
                 LiveBlockKind::Thinking => BlockContent::Thinking(text),
                 LiveBlockKind::Text => BlockContent::Text(text),
             }),
             None => None,
-            Some(mut content) => {
-                let lines_up = matches_kind(&content, &kind)
-                    && content
-                        .text()
-                        .is_some_and(|t| u32::try_from(t.len()) == Ok(byte_offset));
-                lines_up.then(|| {
-                    push_text(&mut content, &text);
-                    content
-                })
-            }
+            Some(block) => lines_up(&block.content).then(|| {
+                let mut content = block.content.clone();
+                push_text(&mut content, &text);
+                content
+            }),
         };
-        match next {
-            Some(content) => {
-                self.live
-                    .entry(message_id)
-                    .or_default()
-                    .insert(block_id, content);
-                (self, LiveOutcome::Applied)
-            }
-            None => (self, LiveOutcome::NeedSnapshot(message_id)),
-        }
+        let Some(content) = next else {
+            return (self, LiveOutcome::NeedSnapshot(message_id));
+        };
+        // A message seen first live joins the timeline's end.
+        let moved = persisted.is_none() && !self.live.contains_key(&message_id);
+        self.live
+            .entry(message_id.clone())
+            .or_default()
+            .insert(block_id, content);
+        self.changed(EventKey::Message(message_id), moved);
+        (self, LiveOutcome::Applied)
     }
 
     /// Builds the immutable view model.
     #[must_use]
     pub fn view(&self) -> SessionView {
+        let timeline = self
+            .order()
+            .iter()
+            .filter_map(|key| self.item(key))
+            .collect();
+        let (pending_approvals, queued_prompts, state) = self.standing();
+        SessionView {
+            timeline,
+            turn: self.turn(),
+            pending_approvals,
+            queued_prompts,
+            state,
+        }
+    }
+
+    /// What changed in the view since revision `since` (0, which no change
+    /// set carries: everything):
+    /// what a client that was told `since` needs to show the view now.
+    #[must_use]
+    pub fn changes_since(&self, since: u64) -> ViewChanges {
+        let items = self
+            .revs
+            .items
+            .iter()
+            .filter(|(_, rev)| **rev > since)
+            .filter_map(|(key, _)| self.item(key))
+            .collect();
+        let (pending_approvals, queued_prompts, state) = self.standing();
+        ViewChanges {
+            rev: self.revs.now,
+            full: since == 0,
+            items,
+            order: (self.revs.order > since || since == 0).then(|| self.order()),
+            turn: self.turn(),
+            pending_approvals,
+            queued_prompts,
+            state,
+        }
+    }
+
+    /// The timeline's items: entities by `created_seq`, then messages that
+    /// exist only live so far, in ID order.
+    fn order(&self) -> Vec<EventKey> {
+        let mut ordered: Vec<(&EventKey, &Entry)> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| in_timeline(&e.event))
+            .collect();
+        ordered.sort_by_key(|(_, e)| (e.created_seq, e.updated_seq));
+        let mut keys: Vec<EventKey> = ordered.into_iter().map(|(k, _)| k.clone()).collect();
+        keys.extend(
+            self.live
+                .keys()
+                .filter(|id| self.persisted_message(id).is_none())
+                .map(|id| EventKey::Message(id.clone())),
+        );
+        keys
+    }
+
+    /// The timeline item `key` names, if it is one.
+    fn item(&self, key: &EventKey) -> Option<TimelineItem> {
+        match self.entities.get(key).map(|e| &e.event) {
+            Some(Event::MessageUpsert(m)) => Some(TimelineItem::Message(self.render(
+                m.id.clone(),
+                m.role.clone(),
+                &m.blocks,
+            ))),
+            Some(event) if in_timeline(event) => Some(TimelineItem::Event(event.clone())),
+            Some(_) => None,
+            None => match key {
+                EventKey::Message(id) if self.live.contains_key(id) => Some(TimelineItem::Message(
+                    self.render(id.clone(), Role::Agent, &[]),
+                )),
+                _ => None,
+            },
+        }
+    }
+
+    /// What stands beside the timeline: approvals waiting, prompts queued,
+    /// the session's state.
+    fn standing(
+        &self,
+    ) -> (
+        Vec<PendingApproval>,
+        Vec<PromptQueued>,
+        BTreeMap<StateKey, StateField>,
+    ) {
         let fence = self
             .entities
             .get(&EventKey::State(StateKey::FenceEpoch))
@@ -213,43 +376,26 @@ impl Session {
                 Event::StateUpdate(StateField::FenceEpoch(epoch)) => Some(*epoch),
                 _ => None,
             });
-
-        let mut ordered: Vec<&Entry> = self.entities.values().collect();
-        ordered.sort_by_key(|e| (e.created_seq, e.updated_seq));
-        let mut timeline = Vec::new();
-        let mut pending_approvals = Vec::new();
+        let mut pending: Vec<(&Entry, PendingApproval)> = Vec::new();
         let mut queued_prompts = Vec::new();
         let mut state = BTreeMap::new();
-        for entry in ordered {
+        for entry in self.entities.values() {
             match &entry.event {
-                Event::MessageUpsert(m) => timeline.push(TimelineItem::Message(self.render(
-                    m.id.clone(),
-                    m.role.clone(),
-                    &m.blocks,
-                ))),
-                Event::ToolCallUpsert(_)
-                | Event::PlanUpsert(_)
-                | Event::TerminalUpsert(_)
-                | Event::CompactionUpsert(_)
-                | Event::Notice(_)
-                | Event::SubagentUpdate(_)
-                | Event::BlobRef(_)
-                | Event::ApprovalResolved(_) => {
-                    timeline.push(TimelineItem::Event(entry.event.clone()));
-                }
                 Event::ApprovalRequested(request) => {
                     let resolved = self.entities.get(&EventKey::ApprovalResolution(request.request_id)).is_some_and(
                         |e| matches!(&e.event, Event::ApprovalResolved(r) if r.fence_epoch == request.fence_epoch),
                     );
                     let superseded = fence.is_some_and(|current| request.fence_epoch < current);
                     if !resolved && !superseded {
-                        pending_approvals.push(PendingApproval {
-                            request_id: request.request_id,
-                            fence_epoch: request.fence_epoch,
-                            context: request.context.clone(),
-                        });
+                        pending.push((
+                            entry,
+                            PendingApproval {
+                                request_id: request.request_id,
+                                fence_epoch: request.fence_epoch,
+                                context: request.context.clone(),
+                            },
+                        ));
                     }
-                    timeline.push(TimelineItem::Event(entry.event.clone()));
                 }
                 // A prompt is delivered when its target turn starts (or, seen
                 // out of order, ends). Its entry stays as a tombstone:
@@ -262,35 +408,19 @@ impl Session {
                 {
                     queued_prompts.push(prompt.clone());
                 }
-                Event::PromptQueued(_) | Event::PromptDropped(_) => {}
                 Event::StateUpdate(field) => {
                     state.insert(field.key(), field.clone());
                 }
-                Event::TurnStarted { .. } | Event::TurnEnded { .. } => {
-                    unreachable!("turns are not entities")
-                }
+                _ => {}
             }
         }
-        // Messages that exist only live so far go last, in ID order.
-        for (id, overlay) in &self.live {
-            if self.persisted_message(id).is_none() {
-                timeline.push(TimelineItem::Message(self.render(
-                    id.clone(),
-                    Role::Agent,
-                    &[],
-                )));
-                debug_assert!(!overlay.is_empty());
-            }
-        }
-        queued_prompts.sort_by_key(|p| (p.turn_target, p.id));
-
-        SessionView {
-            timeline,
-            turn: self.turn(),
-            pending_approvals,
+        pending.sort_by_key(|(e, _)| (e.created_seq, e.updated_seq));
+        queued_prompts.sort_by_key(|p: &PromptQueued| (p.turn_target, p.id));
+        (
+            pending.into_iter().map(|(_, p)| p).collect(),
             queued_prompts,
             state,
-        }
+        )
     }
 
     /// The newest turn known to have started or ended.
@@ -326,6 +456,27 @@ impl Session {
     }
 }
 
+/// Whether `event`'s entity is shown in the timeline.
+fn in_timeline(event: &Event) -> bool {
+    match event {
+        Event::MessageUpsert(_)
+        | Event::ToolCallUpsert(_)
+        | Event::PlanUpsert(_)
+        | Event::TerminalUpsert(_)
+        | Event::CompactionUpsert(_)
+        | Event::Notice(_)
+        | Event::SubagentUpdate(_)
+        | Event::BlobRef(_)
+        | Event::ApprovalRequested(_)
+        | Event::ApprovalResolved(_) => true,
+        Event::PromptQueued(_)
+        | Event::PromptDropped(_)
+        | Event::StateUpdate(_)
+        | Event::TurnStarted { .. }
+        | Event::TurnEnded { .. } => false,
+    }
+}
+
 /// Live `overlay` stays only while it extends `persisted` with more text of
 /// the same kind.
 fn is_strictly_ahead(overlay: &BlockContent, persisted: &BlockContent) -> bool {
@@ -350,6 +501,71 @@ fn push_text(content: &mut BlockContent, more: &str) {
     match content {
         BlockContent::Thinking(t) | BlockContent::Text(t) => t.push_str(more),
         _ => unreachable!("matches_kind admits only text blocks"),
+    }
+}
+
+/// What changed in a session's view since a revision: the items that did,
+/// the order if it did, and the small rest whole. See
+/// [`Session::changes_since`] and [`SessionView::apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewChanges {
+    /// The revision this brings a client to.
+    pub rev: u64,
+    /// Everything is here: whatever the client held goes.
+    pub full: bool,
+    pub items: Vec<TimelineItem>,
+    /// The timeline's items in order, when that changed.
+    pub order: Option<Vec<EventKey>>,
+    pub turn: TurnStatus,
+    pub pending_approvals: Vec<PendingApproval>,
+    pub queued_prompts: Vec<PromptQueued>,
+    pub state: BTreeMap<StateKey, StateField>,
+}
+
+impl TimelineItem {
+    /// The key that names it in [`ViewChanges::order`].
+    #[must_use]
+    pub fn key(&self) -> EventKey {
+        match self {
+            Self::Message(m) => EventKey::Message(m.id.clone()),
+            Self::Event(e) => e.key(),
+        }
+    }
+}
+
+impl Default for SessionView {
+    /// A session with nothing in it: what a client holds before it is told.
+    fn default() -> Self {
+        Self {
+            timeline: Vec::new(),
+            turn: TurnStatus::Idle { last: None },
+            pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
+            state: BTreeMap::new(),
+        }
+    }
+}
+
+impl SessionView {
+    /// Brings this view up to date with `changes`.
+    pub fn apply(&mut self, changes: ViewChanges) {
+        let held = std::mem::take(&mut self.timeline);
+        let order = changes
+            .order
+            .unwrap_or_else(|| held.iter().map(TimelineItem::key).collect());
+        let mut items: BTreeMap<EventKey, TimelineItem> = if changes.full {
+            BTreeMap::new()
+        } else {
+            held.into_iter().map(|i| (i.key(), i)).collect()
+        };
+        for item in changes.items {
+            items.insert(item.key(), item);
+        }
+        self.timeline = order.iter().filter_map(|k| items.remove(k)).collect();
+        self.turn = changes.turn;
+        self.pending_approvals = changes.pending_approvals;
+        self.queued_prompts = changes.queued_prompts;
+        self.state = changes.state;
     }
 }
 

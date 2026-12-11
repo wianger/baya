@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use core_reducer::{LiveOutcome, Session, SessionView};
+use core_reducer::{LiveOutcome, Session, ViewChanges};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_UPLOAD};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
@@ -18,12 +18,13 @@ use super::{Dialer, Msg, State, Update, log};
 /// Events asked for in one page.
 const PAGE: u32 = 512;
 
-/// An open session as the phone shows it.
+/// An open session as the phone shows it: what changed in its view since
+/// the last time it was told (everything, the first time after it opens).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenSession {
     pub host: DeviceId,
     pub session: SessionId,
-    pub view: SessionView,
+    pub changes: ViewChanges,
     /// Where it stands with the host.
     pub phase: Phase,
 }
@@ -56,6 +57,8 @@ pub(crate) enum Synced {
 
 struct Open {
     reducer: Session,
+    /// The view's revision the app was last told.
+    told: u64,
     /// The highest `updated_seq` applied.
     seq: Seq,
     phase: Phase,
@@ -89,6 +92,8 @@ pub(crate) struct Sessions {
 impl<D: Dialer> State<D> {
     pub(super) fn open(&mut self, host: DeviceId, session: SessionId) {
         if let Some(open) = self.sessions.open.get_mut(&(host, session)) {
+            // Opened again: the app is told everything again.
+            open.told = 0;
             open.dirty = true;
             self.schedule_flush();
             return;
@@ -97,6 +102,7 @@ impl<D: Dialer> State<D> {
             (host, session),
             Open {
                 reducer: Session::default(),
+                told: 0,
                 seq: Seq(0),
                 phase: Phase::Loading,
                 dirty: true,
@@ -527,10 +533,12 @@ impl<D: Dialer> State<D> {
             if !open.unsaved.is_empty() {
                 saves.push((*host, *session, std::mem::take(&mut open.unsaved)));
             }
+            let changes = open.reducer.changes_since(open.told);
+            open.told = changes.rev;
             told.push(OpenSession {
                 host: *host,
                 session: *session,
-                view: open.reducer.view(),
+                changes,
                 phase: open.phase.clone(),
             });
         }

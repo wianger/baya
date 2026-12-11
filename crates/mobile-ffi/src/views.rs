@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use core_reducer::{SessionView, TimelineItem, TurnStatus};
+use core_reducer::{TimelineItem, TurnStatus, ViewChanges};
 use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{HostSession, PathKind, PendingApproval};
 use core_schema::event::{
     Activity, ApprovalKind, ApprovalOption, Block, BlockContent, CompactionStatus, ConfigCategory,
-    ConfigKind, Event, FileOp, PlanBody, PlanStatus, ResourceBody, Role, Severity, StateField,
-    StateKey, StopReason, ToolContent, ToolKind, ToolStatus,
+    ConfigKind, Event, EventKey, FileOp, PlanBody, PlanStatus, ResourceBody, Role, Severity,
+    StateField, StateKey, StopReason, ToolContent, ToolKind, ToolStatus,
 };
 use core_schema::hex::hex;
 use core_schema::ids::RequestId;
@@ -564,24 +564,14 @@ fn file(op: &FileOp, path: &str) -> String {
 
 /// The key and view of a timeline item.
 /// The options each question of the session offered, by request.
-type Asked<'a> = BTreeMap<RequestId, &'a [ApprovalOption]>;
+/// The options each approval asked about offered: a resolution shows the
+/// one chosen by its label.
+type Asked = BTreeMap<RequestId, Vec<ApprovalOption>>;
 
-fn asked(view: &SessionView) -> Asked<'_> {
-    view.timeline
-        .iter()
-        .filter_map(|item| match item {
-            TimelineItem::Event(Event::ApprovalRequested(r)) => {
-                Some((r.request_id, r.context.options.as_slice()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn entry(item: &TimelineItem, asked: &Asked<'_>) -> TimelineEntry {
+fn entry(item: &TimelineItem, asked: &Asked) -> TimelineEntry {
     match item {
         TimelineItem::Message(m) => TimelineEntry {
-            key: format!("m:{}", m.id.0),
+            key: entry_key(&item.key()),
             entry: EntryView::Message {
                 role: match &m.role {
                     Role::User => "user",
@@ -597,7 +587,7 @@ fn entry(item: &TimelineItem, asked: &Asked<'_>) -> TimelineEntry {
             },
         },
         TimelineItem::Event(event) => TimelineEntry {
-            key: format!("e:{}", hex(&core_schema::codec::encode(&event.key()))),
+            key: entry_key(&item.key()),
             entry: event_entry(event, asked),
         },
     }
@@ -635,7 +625,7 @@ fn tool_call(t: &core_schema::event::ToolCallUpsert) -> EntryView {
     }
 }
 
-fn event_entry(event: &Event, asked: &Asked<'_>) -> EntryView {
+fn event_entry(event: &Event, asked: &Asked) -> EntryView {
     match event {
         Event::ToolCallUpsert(t) => tool_call(t),
         Event::PlanUpsert(p) => match &p.body {
@@ -744,17 +734,16 @@ fn activity(activity: &Activity) -> String {
     }
 }
 
-/// What was last told of an open session.
+/// What was last told of an open session, beyond its entries.
 #[derive(Default)]
 pub(crate) struct Told {
-    order: Vec<String>,
-    entries: BTreeMap<String, TimelineEntry>,
+    asked: Asked,
     /// `None` until first told.
     config: Option<Vec<ConfigView>>,
 }
 
-fn config(view: &SessionView) -> Vec<ConfigView> {
-    let Some(StateField::ConfigOptions(options)) = view.state.get(&StateKey::ConfigOptions) else {
+fn config(state: &BTreeMap<StateKey, StateField>) -> Vec<ConfigView> {
+    let Some(StateField::ConfigOptions(options)) = state.get(&StateKey::ConfigOptions) else {
         return Vec::new();
     };
     options
@@ -792,29 +781,35 @@ fn config(view: &SessionView) -> Vec<ConfigView> {
         .collect()
 }
 
-/// The patch that brings the app from `told` to `open`, remembering it.
-pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
-    let view: &SessionView = &open.view;
-    let asked = asked(view);
-    let entries: Vec<TimelineEntry> = view.timeline.iter().map(|i| entry(i, &asked)).collect();
-    let order: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
-    let mut changed = Vec::new();
-    let mut now = BTreeMap::new();
-    for e in entries {
-        if told.entries.get(&e.key) != Some(&e) {
-            changed.push(e.clone());
-        }
-        now.insert(e.key.clone(), e);
+/// The key an entry has in the app.
+fn entry_key(key: &EventKey) -> String {
+    match key {
+        EventKey::Message(id) => format!("m:{}", id.0),
+        key => format!("e:{}", hex(&core_schema::codec::encode(key))),
     }
-    let settings = config(view);
+}
+
+/// The patch that brings the app from `told` to `open`: only the entries
+/// that changed are converted.
+pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
+    let view: &ViewChanges = &open.changes;
+    if view.full {
+        *told = Told::default();
+    }
+    for item in &view.items {
+        if let TimelineItem::Event(Event::ApprovalRequested(r)) = item {
+            told.asked.insert(r.request_id, r.context.options.clone());
+        }
+    }
+    let changed = view.items.iter().map(|i| entry(i, &told.asked)).collect();
+    let order = view
+        .order
+        .as_ref()
+        .map(|keys| keys.iter().map(entry_key).collect());
+    let settings = config(&view.state);
     let reconfigured = told.config.as_ref() != Some(&settings);
     if reconfigured {
         told.config = Some(settings.clone());
-    }
-    let reordered = order != told.order;
-    told.entries = now;
-    if reordered {
-        told.order.clone_from(&order);
     }
     let (running_turn, last_stop) = match &view.turn {
         TurnStatus::Running(turn) => (Some(turn.0), None),
@@ -847,7 +842,7 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
         },
         running_turn,
         last_stop,
-        order: reordered.then_some(order),
+        order,
         changed,
         config: reconfigured.then_some(settings),
         approvals: view
@@ -898,35 +893,48 @@ mod tests {
         }
     }
 
-    fn open(events: &[Persisted]) -> OpenSession {
-        let mut reducer = Session::default();
-        for e in events {
-            reducer = reducer.reduce(e.clone());
-        }
-        OpenSession {
-            host: DeviceId::new("desk").unwrap(),
-            session: SessionId([1; 16]),
-            view: reducer.view(),
-            phase: Phase::Live,
+    /// An open session as the engine follows it and the app is told it.
+    #[derive(Default)]
+    struct App {
+        reducer: Session,
+        rev: u64,
+        told: Told,
+    }
+
+    impl App {
+        /// The patch the app is told once `events` came.
+        fn told(&mut self, events: &[Persisted]) -> SessionPatch {
+            for e in events {
+                self.reducer = std::mem::take(&mut self.reducer).reduce(e.clone());
+            }
+            let changes = self.reducer.changes_since(self.rev);
+            self.rev = changes.rev;
+            let open = OpenSession {
+                host: DeviceId::new("desk").unwrap(),
+                session: SessionId([1; 16]),
+                changes,
+                phase: Phase::Live,
+            };
+            patch(&mut self.told, &open)
         }
     }
 
     #[test]
     fn a_patch_carries_only_what_changed() {
-        let mut told = Told::default();
+        let mut app = App::default();
         let a = message(1, "a", "one");
-        let first = patch(&mut told, &open(std::slice::from_ref(&a)));
+        let first = app.told(std::slice::from_ref(&a));
         assert_eq!(first.order.as_deref(), Some(&["m:a".to_owned()][..]));
         assert_eq!(first.changed.len(), 1);
 
-        // Nothing new: nothing changed, the order kept.
-        let same = patch(&mut told, &open(std::slice::from_ref(&a)));
+        // The same again: nothing changed, the order kept.
+        let same = app.told(std::slice::from_ref(&a));
         assert_eq!((same.order, same.changed), (None, Vec::new()));
 
         // One message grows, another arrives: both, and the new order.
         let grown = message(2, "a", "one two");
         let b = message(3, "b", "three");
-        let next = patch(&mut told, &open(&[grown, b]));
+        let next = app.told(&[grown, b]);
         assert_eq!(
             next.order.as_deref(),
             Some(&["m:a".to_owned(), "m:b".to_owned()][..])
@@ -970,10 +978,10 @@ mod tests {
 
     #[test]
     fn settings_are_told_once_and_again_when_they_change() {
-        let mut told = Told::default();
+        let mut app = App::default();
         // A session without settings still says so once.
-        assert_eq!(patch(&mut told, &open(&[])).config, Some(Vec::new()));
-        let first = patch(&mut told, &open(&[mode(1, "auto")]));
+        assert_eq!(app.told(&[]).config, Some(Vec::new()));
+        let first = app.told(&[mode(1, "auto")]);
         let Some([setting]) = first.config.as_deref() else {
             panic!("one setting: {:?}", first.config);
         };
@@ -982,8 +990,8 @@ mod tests {
             &setting.kind,
             ConfigKindView::Select { current, choices } if current == "auto" && choices.len() == 2
         ));
-        assert_eq!(patch(&mut told, &open(&[mode(1, "auto")])).config, None);
-        let changed = patch(&mut told, &open(&[mode(2, "default")])).config;
+        assert_eq!(app.told(&[mode(1, "auto")]).config, None);
+        let changed = app.told(&[mode(2, "default")]).config;
         assert!(matches!(
             changed.as_deref(),
             Some([ConfigView { kind: ConfigKindView::Select { current, .. }, .. }]) if current == "default"
@@ -1030,25 +1038,35 @@ mod tests {
                 }),
             )
         };
-        let last = |events: &[Persisted]| {
-            patch(&mut Told::default(), &open(events))
+        let decision = |patch: SessionPatch| {
+            patch
                 .changed
-                .pop()
+                .into_iter()
+                .find(|e| matches!(e.entry, EntryView::Decided { .. }))
                 .map(|e| e.entry)
         };
+        let yes = Some(EntryView::Decided {
+            choice: Some("Yes".to_owned()),
+            kind: Some("allow_once".to_owned()),
+            by_device: None,
+        });
+        let allow = || decided(Decision::Selected("allow-once".to_owned()));
+        // Told together.
         assert_eq!(
-            last(&[
-                asked.clone(),
-                decided(Decision::Selected("allow-once".to_owned()))
-            ]),
-            Some(EntryView::Decided {
-                choice: Some("Yes".to_owned()),
-                kind: Some("allow_once".to_owned()),
-                by_device: None,
-            })
+            decision(App::default().told(&[asked.clone(), allow()])),
+            yes
         );
+        // Told one after the other: the request's options are remembered.
+        let mut app = App::default();
+        app.told(std::slice::from_ref(&asked));
+        assert_eq!(decision(app.told(&[allow()])), yes);
+        // The decision came first: shown again with its label once the
+        // request comes.
+        let mut app = App::default();
+        app.told(&[allow()]);
+        assert_eq!(decision(app.told(std::slice::from_ref(&asked))), yes);
         assert_eq!(
-            last(&[asked, decided(Decision::Cancelled)]),
+            decision(App::default().told(&[asked, decided(Decision::Cancelled)])),
             Some(EntryView::Decided {
                 choice: None,
                 kind: None,

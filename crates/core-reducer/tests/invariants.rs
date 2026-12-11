@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use core_reducer::{LiveOutcome, Session, TermOutcome, Terminal, TimelineItem, TurnStatus};
+use core_reducer::{
+    LiveOutcome, Session, SessionView, TermOutcome, Terminal, TimelineItem, TurnStatus,
+};
 use core_schema::event::{
     ApprovalContext, ApprovalRequested, ApprovalResolved, Block, BlockContent, Decision, Event,
     EventKey, MessageUpsert, Persisted, PromptQueued, Role, StateField, StopReason, ToolCallUpsert,
@@ -189,10 +191,36 @@ fn delivery() -> impl Strategy<Value = (Vec<Persisted>, Vec<Persisted>)> {
     })
 }
 
+/// A client told only what changed since it was last told: its view and
+/// the revision it holds.
+#[derive(Default)]
+struct Follower(SessionView, u64);
+
+impl Follower {
+    /// Takes what changed in `session` and checks it now shows its view.
+    fn follow(&mut self, session: &Session) -> Result<(), TestCaseError> {
+        let changes = session.changes_since(self.1);
+        self.1 = changes.rev;
+        self.0.apply(changes);
+        prop_assert_eq!(&self.0, &session.view());
+        Ok(())
+    }
+}
+
 proptest! {
     #[test]
     fn converges_under_duplication_reordering_and_replay((history, stream) in delivery()) {
         prop_assert_eq!(fold(stream).view(), fold(history).view());
+    }
+
+    #[test]
+    fn what_changed_brings_a_follower_to_the_view((_, stream) in delivery()) {
+        let mut session = Session::default();
+        let mut follower = Follower::default();
+        for event in stream {
+            session = session.reduce(event);
+            follower.follow(&session)?;
+        }
     }
 
     #[test]
@@ -310,6 +338,7 @@ proptest! {
         };
 
         let mut session = Session::default();
+        let mut follower = Follower::default();
         // The host has streamed `sent` chunks; deltas and persists never run ahead of it.
         let mut sent = 0;
         let mut seq = 1;
@@ -344,6 +373,7 @@ proptest! {
             if let Some(text) = message_text(&session) {
                 prop_assert!(full.starts_with(&text), "ghost text {text:?} not a prefix of {full:?}");
             }
+            follower.follow(&session)?;
         }
         // The final persisted message settles everything.
         seq += 1;

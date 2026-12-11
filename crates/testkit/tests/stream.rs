@@ -124,22 +124,22 @@ fn threads(pid: &str) -> Vec<(String, Duration)> {
     all
 }
 
-/// The text of the reply the phone shows.
-fn reply(open: &OpenSession, turn: u32) -> usize {
+/// The length of `turn`'s reply, if what changed in an open session has
+/// it.
+fn reply(open: &OpenSession, turn: u32) -> Option<usize> {
     let id = format!("reply-{turn}");
-    open.view
-        .timeline
-        .iter()
-        .filter_map(|item| match item {
-            TimelineItem::Message(m) if m.id.0 == id => Some(m),
-            _ => None,
-        })
-        .flat_map(|m| &m.blocks)
-        .map(|b| match &b.content {
-            BlockContent::Text(t) => t.len(),
-            _ => 0,
-        })
-        .sum()
+    open.changes.items.iter().find_map(|item| match item {
+        TimelineItem::Message(m) if m.id.0 == id => Some(
+            m.blocks
+                .iter()
+                .map(|b| match &b.content {
+                    BlockContent::Text(t) => t.len(),
+                    _ => 0,
+                })
+                .sum(),
+        ),
+        _ => None,
+    })
 }
 
 /// The length of the reply the agent says.
@@ -161,13 +161,15 @@ async fn shown(
     chars: usize,
 ) -> u32 {
     let mut views = 0;
+    let mut shown = 0;
     loop {
         match updates.recv().await.expect("the engine stopped") {
             Update::Session(open) if open.session == session => {
                 views += 1;
+                shown = reply(&open, turn).unwrap_or(shown);
                 if open.phase == Phase::Live
-                    && matches!(open.view.turn, TurnStatus::Idle { last: Some((t, _)) } if t == TurnId(turn))
-                    && reply(&open, turn) == chars
+                    && matches!(open.changes.turn, TurnStatus::Idle { last: Some((t, _)) } if t == TurnId(turn))
+                    && shown == chars
                 {
                     return views;
                 }

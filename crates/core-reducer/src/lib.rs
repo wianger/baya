@@ -7,5 +7,6 @@ mod term;
 
 pub use session::{
     LiveOutcome, PendingApproval, RenderedMessage, Session, SessionView, TimelineItem, TurnStatus,
+    ViewChanges,
 };
 pub use term::{Screen, TermOutcome, Terminal};

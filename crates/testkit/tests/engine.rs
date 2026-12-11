@@ -16,21 +16,20 @@ mod support;
 #[path = "../../term-herdr/tests/common/isolated.rs"]
 mod isolated;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use collied::daemon::Handle;
 use core_ports::ScreenRequest;
-use core_reducer::TimelineItem;
+use core_reducer::{SessionView, TimelineItem};
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId};
 use core_schema::worker::WorkerReply;
 use isolated::Isolated;
-use mobile_ffi::engine::{
-    Ask, DialFailure, Dialer, Engine, OpenSession, Phase, RunTerm, Unreached, Update,
-};
+use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
 use store_sqlite::{Mirror, PhoneHosts};
 use support::phone::{Phone, configure_echo, start_daemon, start_daemon_with};
 use support::{Logs, WAIT, text};
@@ -64,8 +63,37 @@ impl Dialer for MemDialer {
     }
 }
 
+/// What the engine reports, as the app takes it: each open session's view
+/// is kept up to date with what changed in it.
+struct Updates {
+    rx: mpsc::UnboundedReceiver<Update>,
+    views: BTreeMap<SessionId, Shown>,
+}
+
+/// An open session as the app shows it.
+#[derive(Clone, Debug)]
+struct Shown {
+    view: SessionView,
+    phase: Phase,
+}
+
+impl Updates {
+    async fn recv(&mut self) -> Update {
+        let update = self.rx.recv().await.expect("the engine stopped");
+        if let Update::Session(open) = &update {
+            let shown = self.views.entry(open.session).or_insert_with(|| Shown {
+                view: SessionView::default(),
+                phase: open.phase.clone(),
+            });
+            shown.view.apply(open.changes.clone());
+            shown.phase = open.phase.clone();
+        }
+        update
+    }
+}
+
 /// An engine on the stores under `dir`, and what it reports.
-fn start(dir: &Path, dialer: MemDialer) -> (Engine, mpsc::UnboundedReceiver<Update>) {
+fn start(dir: &Path, dialer: MemDialer) -> (Engine, Updates) {
     let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
     let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -73,18 +101,21 @@ fn start(dir: &Path, dialer: MemDialer) -> (Engine, mpsc::UnboundedReceiver<Upda
         let _ = tx.send(u);
     })
     .unwrap();
-    (engine, rx)
+    (
+        engine,
+        Updates {
+            rx,
+            views: BTreeMap::new(),
+        },
+    )
 }
 
 /// The next update `pick` takes.
-async fn until<T>(
-    updates: &mut mpsc::UnboundedReceiver<Update>,
-    mut pick: impl FnMut(&Update) -> Option<T>,
-) -> T {
+async fn until<T>(updates: &mut Updates, mut pick: impl FnMut(&Update) -> Option<T>) -> T {
     let mut seen = Vec::new();
     let found = tokio::time::timeout(WAIT, async {
         loop {
-            let update = updates.recv().await.expect("the engine stopped");
+            let update = updates.recv().await;
             if let Some(found) = pick(&update) {
                 return found;
             }
@@ -98,20 +129,24 @@ async fn until<T>(
     })
 }
 
-/// The open session once `wanted` accepts it.
-async fn session(
-    updates: &mut mpsc::UnboundedReceiver<Update>,
-    wanted: impl Fn(&OpenSession) -> bool,
-) -> Arc<OpenSession> {
-    until(updates, |u| match u {
-        Update::Session(open) if wanted(open) => Some(open.clone()),
-        _ => None,
+/// The open session once `wanted` accepts how the app shows it.
+async fn session(updates: &mut Updates, wanted: impl Fn(&Shown) -> bool) -> Shown {
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Session(open) = updates.recv().await
+                && let Some(shown) = updates.views.get(&open.session)
+                && wanted(shown)
+            {
+                return shown.clone();
+            }
+        }
     })
-    .await
+    .await;
+    found.unwrap_or_else(|_| panic!("timed out; the app shows {:#?}", updates.views))
 }
 
 /// Every text block of an open session, in order.
-fn texts(open: &OpenSession) -> Vec<String> {
+fn texts(open: &Shown) -> Vec<String> {
     open.view
         .timeline
         .iter()
@@ -127,13 +162,13 @@ fn texts(open: &OpenSession) -> Vec<String> {
         .collect()
 }
 
-fn says(text: &'static str) -> impl Fn(&OpenSession) -> bool {
+fn says(text: &'static str) -> impl Fn(&Shown) -> bool {
     move |open| texts(open).iter().any(|t| t == text)
 }
 
 /// Waits until the engine is linked to `host` alone, sees its agent, and
 /// has been told who this phone is.
-async fn linked(updates: &mut mpsc::UnboundedReceiver<Update>, host: DeviceId) {
+async fn linked(updates: &mut Updates, host: DeviceId) {
     until(updates, |u| match u {
         // The host also says who this phone is.
         Update::Hosts {
@@ -251,12 +286,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
 
 /// A second turn shows up live; an upload is stored, sent to the agent
 /// in a prompt, and the image the agent shows back pulled again.
-async fn drive(
-    engine: &Engine,
-    updates: &mut mpsc::UnboundedReceiver<Update>,
-    host: DeviceId,
-    id: SessionId,
-) {
+async fn drive(engine: &Engine, updates: &mut Updates, host: DeviceId, id: SessionId) {
     engine.ask(
         host,
         2,
@@ -337,7 +367,7 @@ async fn drive(
 }
 
 /// The images agents said in an open session.
-fn images(open: &OpenSession) -> Vec<ImageRef> {
+fn images(open: &Shown) -> Vec<ImageRef> {
     open.view
         .timeline
         .iter()
