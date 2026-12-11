@@ -227,21 +227,25 @@ async fn run(
                 };
                 match command {
                     ToAgent::Prompt { prompts, .. } => {
-                        for OutPrompt { id, blocks, .. } in prompts {
-                            let blocks = blocks.into_iter().map(out_block).collect();
-                            // A UUID is always a valid key.
-                            let sent = match v2::IdempotencyKey::new(prompt_message_id(id).0) {
-                                Ok(key) => session.send_prompt_blocks_with_key(blocks, key),
-                                Err(_) => session.send_prompt_blocks(blocks),
-                            };
-                            let answered = inbound.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = sent.block_task().await {
-                                    let failed = Canonical::TurnFailed { message: e.to_string() };
-                                    let _ = answered.send(Inbound::Answered(vec![failed]));
+                        let sent: Vec<_> = prompts
+                            .into_iter()
+                            .map(|OutPrompt { id, blocks, .. }| {
+                                let blocks = blocks.into_iter().map(out_block).collect();
+                                // A UUID is always a valid key.
+                                match v2::IdempotencyKey::new(prompt_message_id(id).0) {
+                                    Ok(key) => session.send_prompt_blocks_with_key(blocks, key),
+                                    Err(_) => session.send_prompt_blocks(blocks),
                                 }
-                            });
-                        }
+                                .block_task()
+                            })
+                            .collect();
+                        let answered = inbound.clone();
+                        tokio::spawn(async move {
+                            let refused = refusals(futures::future::join_all(sent).await);
+                            if !refused.is_empty() {
+                                let _ = answered.send(Inbound::Answered(refused));
+                            }
+                        });
                     }
                     ToAgent::Steer { blocks } => {
                         let sent = session.send_prompt_blocks(blocks.into_iter().map(out_block).collect());
@@ -341,5 +345,56 @@ fn notification(mapper: &Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<C
         Err(e) => vec![Canonical::Gap {
             raw: format!("{e}: {}", raw()),
         }],
+    }
+}
+
+/// What the turn becomes when some of the prompts sent for it together
+/// were refused: it failed if all were, and goes on with a warning for
+/// each one refused otherwise.
+fn refusals<T, E: std::fmt::Display>(answers: Vec<Result<T, E>>) -> Vec<Canonical> {
+    let sent = answers.len();
+    let refused: Vec<String> = answers
+        .into_iter()
+        .filter_map(|a| a.err().map(|e| e.to_string()))
+        .collect();
+    if refused.len() == sent {
+        return refused
+            .into_iter()
+            .next()
+            .map(|message| Canonical::TurnFailed { message })
+            .into_iter()
+            .collect();
+    }
+    refused
+        .into_iter()
+        .map(|why| Canonical::Notice {
+            severity: Severity::Warning,
+            title: "The agent refused one of the prompts".to_owned(),
+            description: Some(why),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(message: &str) -> Canonical {
+        Canonical::TurnFailed {
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_turn_fails_only_when_every_prompt_of_it_was_refused() {
+        let ok = || Ok::<(), String>(());
+        let no = |why: &str| Err::<(), String>(why.to_owned());
+        assert_eq!(refusals(vec![ok(), ok()]), Vec::new());
+        assert_eq!(refusals(vec![no("busy")]), vec![failed("busy")]);
+        assert_eq!(refusals(vec![no("a"), no("b")]), vec![failed("a")]);
+        assert!(matches!(
+            refusals(vec![ok(), no("too large")]).as_slice(),
+            [Canonical::Notice { severity: Severity::Warning, description: Some(d), .. }] if d == "too large"
+        ));
     }
 }

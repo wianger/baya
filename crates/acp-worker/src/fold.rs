@@ -170,9 +170,12 @@ impl Entities {
         part: MessagePart,
         blocks: Option<Vec<BlockContent>>,
     ) -> Folded {
+        // What a whole message says of its sessions is kept, though its
+        // chunks streamed in without it.
+        let told = self.message(&id).and_then(|m| merged_role(&m.role, &role));
         let Some(blocks) = blocks else {
-            if self.message(&id).is_some() {
-                return Folded::default();
+            if let Some(message) = self.message(&id) {
+                return self.retold(message.clone(), told);
             }
             return Folded {
                 persisted: self.upsert(Event::MessageUpsert(MessageUpsert {
@@ -188,6 +191,9 @@ impl Entities {
             role,
             blocks: Vec::new(),
         });
+        if let Some(role) = told.clone() {
+            message.role = role;
+        }
         let mut next = next_block_id(&message.blocks).0;
         let in_part = |b: &Block| {
             matches!(b.content, BlockContent::Thinking(_)) == (part == MessagePart::Thought)
@@ -197,8 +203,8 @@ impl Entities {
             message.blocks.drain(..).partition(|b| !in_part(b));
         let unchanged = replaced.len() == blocks.len()
             && replaced.iter().zip(&blocks).all(|(b, c)| b.content == *c);
-        if unchanged && self.message(&id).is_some() {
-            return Folded::default();
+        if unchanged && let Some(stored) = self.message(&id) {
+            return self.retold(stored.clone(), told);
         }
         let fresh: Vec<Block> = blocks
             .into_iter()
@@ -230,6 +236,18 @@ impl Entities {
         Folded {
             persisted: self.upsert(Event::MessageUpsert(message)),
             live: Some(LiveBody::Snapshot(snapshot)),
+        }
+    }
+
+    /// `message` as it is, under the role `told`, if a role was told.
+    fn retold(&mut self, mut message: MessageUpsert, told: Option<Role>) -> Folded {
+        let Some(role) = told else {
+            return Folded::default();
+        };
+        message.role = role;
+        Folded {
+            persisted: self.upsert(Event::MessageUpsert(message)),
+            live: None,
         }
     }
 
@@ -515,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn a_session_message_keeps_who_sent_it_though_its_chunks_did_not_say() {
+        let anyone = Role::Session {
+            from: None,
+            to: None,
+        };
+        let from = |s: &str| Role::Session {
+            from: Some(s.to_owned()),
+            to: None,
+        };
+        let role = |e: &Entities| e.message(&mid("m")).unwrap().role.clone();
+        for whole in [None, Some(vec![text("hi")])] {
+            let mut e = Entities::load(Vec::new(), Seq(1));
+            e.message_chunk(mid("m"), anyone.clone(), text("hi"));
+            let told = e.message_content(mid("m"), from("s2"), MessagePart::Message, whole.clone());
+            assert!(told.persisted.is_some(), "{whole:?}");
+            assert_eq!(role(&e), from("s2"));
+            // Said again without it: kept.
+            let again = e.message_content(mid("m"), anyone.clone(), MessagePart::Message, whole);
+            assert!(again.persisted.is_none());
+            assert_eq!(role(&e), from("s2"));
+        }
+    }
+
+    #[test]
     fn chunks_stream_into_blocks_with_live_deltas() {
         let mut e = Entities::load(Vec::new(), Seq(1));
         let thought = e.message_chunk(mid("m"), Role::Agent, BlockContent::Thinking("hm".into()));
@@ -651,4 +693,24 @@ mod tests {
         assert_eq!((p.created_seq, p.updated_seq), (Seq(1), Seq(2)));
         assert_eq!(blocks(&reloaded, "m"), vec![text("hi!")]);
     }
+}
+
+/// `old` with what `new` adds to it, when `new` adds anything: who sent a
+/// session's message and to whom, once said, are not taken back.
+fn merged_role(old: &Role, new: &Role) -> Option<Role> {
+    let (
+        Role::Session { from, to },
+        Role::Session {
+            from: new_from,
+            to: new_to,
+        },
+    ) = (old, new)
+    else {
+        return None;
+    };
+    let merged = Role::Session {
+        from: new_from.clone().or_else(|| from.clone()),
+        to: new_to.clone().or_else(|| to.clone()),
+    };
+    (merged != *old).then_some(merged)
 }
