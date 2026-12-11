@@ -178,7 +178,7 @@ private fun Message(
             }
         Role.Agent ->
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Blocks(message.blocks, collie)
+                Blocks(message.blocks, collie, streaming)
                 // Once the reply is whole, a quiet way to copy all of it as written.
                 val text = remember(message.blocks) { replyText(message.blocks) }
                 AnimatedVisibility(!streaming && text.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
@@ -210,17 +210,19 @@ internal fun replyText(blocks: List<Block>): String =
 internal fun Blocks(
     blocks: List<Block>,
     collie: Collie,
+    streaming: Boolean = false,
 ) {
-    for (block in blocks) BlockView(block, collie)
+    for (block in blocks) BlockView(block, collie, streaming)
 }
 
 @Composable
 private fun BlockView(
     block: Block,
     collie: Collie,
+    streaming: Boolean,
 ) {
     when (block) {
-        is Block.Text -> Markdown(block.text)
+        is Block.Text -> Markdown(block.text, selectable = !streaming)
         is Block.Thinking ->
             Foldable(stringResource(R.string.entry_thinking), Icons.drawable.ic_brain, Modifier) {
                 Text(
@@ -681,7 +683,7 @@ private fun ToolBody(
     call.input?.let { CodeBlock(it, language = stringResource(R.string.tool_input)) }
     for (output in call.output) {
         when (output) {
-            is ToolOutput.Content -> BlockView(output.block, collie)
+            is ToolOutput.Content -> BlockView(output.block, collie, streaming = false)
             is ToolOutput.Diff -> Diff(output.files, output.patch)
             is ToolOutput.Terminal ->
                 if (output.id !in terminals) {

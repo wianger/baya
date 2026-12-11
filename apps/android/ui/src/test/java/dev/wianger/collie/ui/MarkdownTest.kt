@@ -9,6 +9,7 @@ import org.commonmark.node.Paragraph
 import org.commonmark.node.Text
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -63,5 +64,24 @@ class MarkdownTest {
                 .single()
                 .item.color,
         )
+    }
+
+    @Test
+    fun asTextGrowsOnlyTheGrowingBlockChanges() {
+        val before = parts("# Title\n\nFirst paragraph.\n\nSecond is gro")
+        val after = parts("# Title\n\nFirst paragraph.\n\nSecond is growing")
+        assertEquals(3, after.size)
+        assertEquals(before[0], after[0])
+        assertEquals(before[1], after[1])
+        assertNotEquals(before[2], after[2])
+    }
+
+    @Test
+    fun aLinkDefinitionChangesEveryBlockAndShowsNothing() {
+        val before = parts("See [the docs][d].\n\nMore.")
+        val after = parts("See [the docs][d].\n\nMore.\n\n[d]: https://example.com")
+        // The definition turns the first block's text into a link, though its source is the same.
+        assertNotEquals(before[0], after[0])
+        assertEquals(2, after.size)
     }
 }

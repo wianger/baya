@@ -30,8 +30,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -103,6 +105,7 @@ import org.commonmark.node.HtmlBlock
 import org.commonmark.node.HtmlInline
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
+import org.commonmark.node.LinkReferenceDefinition
 import org.commonmark.node.ListItem
 import org.commonmark.node.Node
 import org.commonmark.node.OrderedList
@@ -110,6 +113,7 @@ import org.commonmark.node.Paragraph
 import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.ThematicBreak
+import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
 import org.commonmark.node.Image as MdImage
 import org.commonmark.node.ListBlock as CmListBlock
@@ -125,9 +129,42 @@ private val parser: Parser =
                 AutolinkExtension.create(),
                 TaskListItemsExtension.create(),
             ),
-        ).build()
+        ).includeSourceSpans(IncludeSourceSpans.BLOCKS)
+        .build()
 
 internal fun parseMarkdown(text: String): Document = parser.parse(text) as Document
+
+/**
+ * One top-level block of a document, the same as another when its source
+ * and the document's link definitions are: as text streams in, only the
+ * block still growing differs from the last parse, and only it is drawn
+ * again.
+ */
+@Immutable
+internal class Part(
+    val node: Node,
+    private val source: String,
+    /** Link definitions reach any block, wherever they are. */
+    private val definitions: String,
+) {
+    override fun equals(other: Any?) = other is Part && other.source == source && other.definitions == definitions
+
+    override fun hashCode() = 31 * source.hashCode() + definitions.hashCode()
+}
+
+/** [text]'s top-level blocks, link definitions left out: they show nothing. */
+internal fun parts(text: String): List<Part> {
+    val blocks = parseMarkdown(text).children().toList()
+
+    fun source(node: Node): String {
+        val spans = node.sourceSpans
+        if (spans.isEmpty()) return ""
+        val last = spans.last()
+        return text.substring(spans.first().inputIndex, last.inputIndex + last.length)
+    }
+    val definitions = blocks.filterIsInstance<LinkReferenceDefinition>().joinToString("\n", transform = ::source)
+    return blocks.filterNot { it is LinkReferenceDefinition }.map { Part(it, source(it), definitions) }
+}
 
 private val LINK_SCHEMES = listOf("https://", "http://", "mailto:")
 
@@ -167,38 +204,51 @@ fun Markdown(
     text: String,
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
+    // Selecting text that reflows with every token is no use, and keeping
+    // a selection's place costs every frame: only once it is whole.
+    selectable: Boolean = true,
 ) {
     // Parsed here the first time, so the text shows at once; as it streams
     // in, off the main thread, showing the last parse meanwhile.
     // One parse at a time and none thrown away: a parse that outlasts the
     // next token finishes, then the newest text is parsed.
     val latest by rememberUpdatedState(text)
-    val parsed = remember { Parsed(text, parseMarkdown(text)) }
-    var document by remember { mutableStateOf(parsed.document) }
+    val parsed = remember { Parsed(text, parts(text)) }
+    var shown by remember { mutableStateOf(parsed.parts) }
     LaunchedEffect(parsed) {
         snapshotFlow { latest }.conflate().collect { next ->
             if (next != parsed.text) {
                 parsed.text = next
-                document = withContext(Dispatchers.Default) { parseMarkdown(next) }
+                shown = withContext(Dispatchers.Default) { parts(next) }
             }
         }
     }
     val look = InlineLook(MaterialTheme.colorScheme.primary, Collie.colors.codeBackground)
-    SelectionContainer(modifier) {
+    val blocks = @Composable {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            document.children().forEachIndexed { index, block ->
+            shown.forEachIndexed { index, part ->
                 // A heading after text opens a new part: a little more room above it.
-                val above = if (index > 0 && block is Heading) 6.dp else 0.dp
-                MarkdownBlock(block, style, look, Modifier.padding(top = above))
+                val above = if (index > 0 && part.node is Heading) 6.dp else 0.dp
+                key(index) { PartBlock(part, style, look, Modifier.padding(top = above)) }
             }
         }
     }
+    if (selectable) SelectionContainer(modifier) { blocks() } else Box(modifier) { blocks() }
 }
+
+/** A part, skipped while it is the same as last time. */
+@Composable
+private fun PartBlock(
+    part: Part,
+    style: TextStyle,
+    look: InlineLook,
+    modifier: Modifier,
+) = MarkdownBlock(part.node, style, look, modifier)
 
 /** The text last parsed, and what it parsed to. */
 private class Parsed(
     var text: String,
-    val document: Document,
+    val parts: List<Part>,
 )
 
 @Composable
