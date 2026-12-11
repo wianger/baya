@@ -234,7 +234,9 @@ fn run(args: &[String]) -> Result<(), String> {
         .map(SessionId)
         .ok_or("--session must be 32 lowercase hex digits")?;
     let agent = args.need("agent")?.to_owned();
-    let cwd = std::fs::canonicalize(args.need("cwd")?)
+    // Not Windows' verbatim `\\?\C:\…`, which the agent would be given and
+    // many programs cannot take; dunce keeps it only where it is needed.
+    let cwd = dunce::canonicalize(args.need("cwd")?)
         .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
     let (workspace, parent, budget) = lineage(&args, &cwd)?;
     let v1_steering = match args.get("v1-steering").unwrap_or("merge") {
