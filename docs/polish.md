@@ -146,6 +146,22 @@ highlighting, the footer under each agent message.
 - ☑ Terminals: a title that is only a program's path shows the program's
   name (`pwsh`, not `C:\Program Files\…\pwsh.exe`); tested.
 
+### Second pass (2026-12-11, each item decided with Gemini first)
+
+| | What | Where | Checked by |
+|---|---|---|---|
+| ☑ | Android lint in CI; a warning fails it; every finding fixed or suppressed with why | build-logic, ci.yml | CI |
+| ☑ | Markdown: tables sized by content (48–220 dp), GFM alignment; list markers as wide as needed, task lists drawn; autolinks; only http(s)/mailto open (a relative link threw); images never fetched; quote bar drawn, not measured; markers and code headers left out of a selection | `ui/Markdown.kt` | unit + Robolectric layout test, both themes |
+| ☑ | A failed send gives its text back; attachments named by their provider; images decoded to fit the screen; Abort asks when it would drop queued prompts; no empty menu | `feature-session` | unit (image sizing) |
+| ☑ | Diffs: one text, 40 lines until opened, copy button | `Timeline.kt` | unit |
+| ☑ | A finished agent reply copies whole, as Markdown | `Timeline.kt` | unit |
+| ☑ | Syntax highlighting shared by desktop and phone: `code-highlight` (tree-sitter), UTF-16 offsets over UniFFI, the ui module given a highlighter by the app; Kotlin (our query) and Dockerfile added, C++ coloured as C, diffs by line prefix; SQL, Swift, Zig left out for size | `crates/code-highlight` | unit in each layer, layout test |
+| ☑ | Jump to the newest entry: already there ("Latest" / "New output") | `SessionScreen.kt` | — |
+| ☐ | Terminal copy and scrollback | `feature-terminal` | — |
+| ☐ | Desktop trackpad mode | `feature-screen` | — |
+| ☐ | Scrolling inside tall items in `collie-desktop` | `desktop-tui` | — |
+| ☐ | A licences screen (now also for the vendored Dockerfile query) | `app` | — |
+
 ## Phase E — architecture (research, then the user decides)
 
 These would reverse decisions the user confirmed in `design.md`; each gets a
