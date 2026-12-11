@@ -6,7 +6,7 @@
     <string name="hosts_add_title">添加主机</string>
     <string name="hosts_add_hint">Tailnet 中任意一台主机的地址即可，其余主机会经它自动找到。</string>
     <string name="hosts_empty">还没有主机</string>
-    <string name="hosts_remove">移除</string>
+    <string name="hosts_forget">忘记</string>
     <string name="hosts_more">更多</string>
     <string name="hosts_linked">已连接</string>
     <string name="hosts_offline">离线</string>

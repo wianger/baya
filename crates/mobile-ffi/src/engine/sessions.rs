@@ -367,6 +367,33 @@ impl<D: Dialer> State<D> {
         });
     }
 
+    /// `host` is forgotten: its open sessions are gone, and the mirror
+    /// keeps nothing of it.
+    pub(super) fn host_forgotten(&mut self, host: DeviceId, sessions: Vec<SessionId>) {
+        for session in sessions {
+            if let Some(open) = self.sessions.open.get_mut(&(host, session)) {
+                open.unsaved.clear();
+                set_phase(open, Phase::Gone);
+                self.schedule_flush();
+            }
+        }
+        let mirror = self.mirror.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut mirror) = mirror.lock() else {
+                return;
+            };
+            let kept = match mirror.sessions(host) {
+                Ok(kept) => kept,
+                Err(e) => return log(&format!("forgetting {host}: {e}")),
+            };
+            for session in kept.into_keys() {
+                if let Err(e) = mirror.forget(host, session) {
+                    log(&format!("forgetting {session:?}: {e}"));
+                }
+            }
+        });
+    }
+
     /// The link to `host` is back: every open session of it catches up.
     pub(super) fn relinked(&mut self, host: DeviceId) {
         let open: Vec<SessionId> = self

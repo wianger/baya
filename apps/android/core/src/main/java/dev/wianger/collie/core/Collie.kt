@@ -116,7 +116,14 @@ class Collie private constructor(
     /** Links to [address], an IP address or MagicDNS name, from now on. */
     fun addHost(address: String) = core.addHost(address)
 
-    fun removeHost(address: String) = core.removeHost(address)
+    /** Stops trying [address], one added that was not reached. */
+    fun forgetAddress(address: String) = core.forgetAddress(address)
+
+    /**
+     * Forgets host [id] and all the phone keeps of it. One still on the
+     * Tailnet comes back when another host next says so.
+     */
+    fun forgetHost(id: String) = core.forgetHost(id)
 
     /** Shows a session until every [close]: what the phone kept, then live. */
     fun open(

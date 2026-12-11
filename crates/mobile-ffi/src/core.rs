@@ -454,8 +454,20 @@ impl CollieCore {
         self.engine.add_host(address);
     }
 
-    pub fn remove_host(&self, address: String) {
-        self.engine.remove_host(address);
+    /// Stops trying `address`, one the user added that was not reached.
+    pub fn forget_address(&self, address: String) {
+        self.engine.forget_address(address);
+    }
+
+    /// Forgets `host` and all this phone keeps of it. A host still on the
+    /// Tailnet comes back when another host next says so; while another
+    /// host is linked, a linked one is kept.
+    ///
+    /// # Errors
+    /// `host` is no host ID.
+    pub fn forget_host(&self, host: &str) -> Result<(), CoreError> {
+        self.engine.forget_host(device(host)?);
+        Ok(())
     }
 
     /// Whether the app is on screen: links are checked less often while

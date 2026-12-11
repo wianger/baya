@@ -5,16 +5,21 @@
 //!   drops and returns neither loses an approval nor shows it twice.
 //! - While the app is away, every link is checked at the away pace, the
 //!   links made meanwhile included.
+//! - A host forgotten leaves nothing behind, and comes back only when a
+//!   host says it is on the Tailnet; a linked one is kept while another
+//!   host is linked too.
 
+use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_ports::{Channel, CloseReason, Duplex as _, Transport as _};
 use core_schema::codec;
-use core_schema::control::{Control, Notice, PeerWelcome, PendingApproval};
+use core_schema::control::{Control, KnownPeer, Notice, PeerRole, PeerWelcome, PendingApproval};
 use core_schema::event::{ApprovalContext, ApprovalKind, ApprovalOption};
 use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId, UnixMillis};
-use mobile_ffi::engine::{AWAY_PACE, DialFailure, Dialer, Engine, Update};
+use mobile_ffi::engine::{AWAY_PACE, DialFailure, Dialer, Engine, HostState, Update};
 use store_sqlite::{Mirror, PhoneHosts};
 use testkit::{MemLinkStream, MemTransport};
 use tokio::sync::mpsc;
@@ -23,15 +28,26 @@ const WAIT: Duration = Duration::from_secs(10);
 const HOST: DeviceId = DeviceId::from_static("desk");
 const PHONE: DeviceId = DeviceId::from_static("phone");
 
-/// Hands the host's end of every link dialed to the test.
-struct Scripted(mpsc::UnboundedSender<MemTransport>);
+/// Hands the host's end of every link dialed to the test. The host at an
+/// address is named after it (`desk` is [`HOST`]); an address in `down`
+/// is not reached.
+struct Scripted {
+    links: mpsc::UnboundedSender<MemTransport>,
+    down: Arc<Mutex<BTreeSet<String>>>,
+}
 
 impl Dialer for Scripted {
     type Link = MemTransport;
 
-    fn dial(&self, _: &str) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
-        let (host, phone) = MemTransport::pair(HOST, PHONE);
-        let _ = self.0.send(host);
+    fn dial(
+        &self,
+        address: &str,
+    ) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
+        if self.down.lock().unwrap().contains(address) {
+            return std::future::ready(Err(DialFailure::Failed("down".to_owned())));
+        }
+        let (host, phone) = MemTransport::pair(DeviceId::new(address).unwrap(), PHONE);
+        let _ = self.links.send(host);
         std::future::ready(Ok(phone))
     }
 }
@@ -60,22 +76,65 @@ fn approval(n: u8) -> PendingApproval {
 /// The host's side of a link: welcomes the phone, then tells it what
 /// waits. Ch0 stays open while the stream returned is kept.
 async fn host_says(link: &MemTransport, approvals: Vec<PendingApproval>) -> MemLinkStream {
+    host_knows(link, Vec::new(), approvals).await
+}
+
+/// [`host_says`], the host naming the other hosts `others` of the Tailnet.
+async fn host_knows(
+    link: &MemTransport,
+    others: Vec<KnownPeer>,
+    approvals: Vec<PendingApproval>,
+) -> MemLinkStream {
     let mut ch0 = link.take(Channel::Control).unwrap();
-    for notice in [
-        Notice::Welcome(PeerWelcome {
-            device_id: HOST,
-            label: "desk".to_owned(),
-            you: PHONE,
-            hosts: Vec::new(),
-            desktop: false,
-        }),
-        Notice::Approvals(approvals),
-    ] {
+    for notice in [welcome(link.remote(), others), Notice::Approvals(approvals)] {
         ch0.send(codec::encode(&Control::Notice(notice)))
             .await
             .unwrap();
     }
     ch0
+}
+
+fn welcome(host: DeviceId, others: Vec<KnownPeer>) -> Notice {
+    Notice::Welcome(PeerWelcome {
+        device_id: host,
+        label: host.to_string(),
+        you: PHONE,
+        hosts: others,
+        desktop: false,
+    })
+}
+
+/// A host of the Tailnet at the address named as it is.
+fn peer(name: &'static str) -> KnownPeer {
+    KnownPeer {
+        id: DeviceId::from_static(name),
+        label: name.to_owned(),
+        addrs: vec![name.to_owned()],
+        role: PeerRole::Host,
+    }
+}
+
+/// The next hosts update `like` takes.
+async fn hosts_until(
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    like: impl Fn(&[HostState]) -> bool,
+) -> Vec<HostState> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Hosts { hosts, .. } = updates.recv().await.expect("the engine stopped")
+                && like(&hosts)
+            {
+                return hosts;
+            }
+        }
+    })
+    .await
+    .expect("no such hosts update")
+}
+
+/// `(id, linked)` of each host, in order.
+fn linked(hosts: &[HostState]) -> Vec<(String, bool)> {
+    hosts.iter().map(|h| (h.id.to_string(), h.linked)).collect()
 }
 
 /// The request IDs of the next approvals update.
@@ -117,11 +176,23 @@ fn engine(
     mpsc::UnboundedReceiver<MemTransport>,
     mpsc::UnboundedReceiver<Update>,
 ) {
+    engine_with(dir, Arc::default())
+}
+
+/// [`engine`], the addresses in `down` not reached.
+fn engine_with(
+    dir: &std::path::Path,
+    down: Arc<Mutex<BTreeSet<String>>>,
+) -> (
+    Engine,
+    mpsc::UnboundedReceiver<MemTransport>,
+    mpsc::UnboundedReceiver<Update>,
+) {
     let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
     let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap();
     let (links, dialed) = mpsc::unbounded_channel();
     let (tx, updates) = mpsc::unbounded_channel();
-    let engine = Engine::start(Scripted(links), hosts, mirror, move |u| {
+    let engine = Engine::start(Scripted { links, down }, hosts, mirror, move |u| {
         let _ = tx.send(u);
     })
     .unwrap();
@@ -188,4 +259,93 @@ async fn approvals_outlive_a_dropped_link_and_follow_the_host_after() {
     let _ch0 = host_says(&second, vec![approval(2)]).await;
     assert_eq!(approvals(&mut updates).await, [approval(2).request_id]);
     drop(engine);
+}
+
+#[tokio::test]
+async fn a_forgotten_host_leaves_nothing_and_comes_back_only_with_the_tailnets_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let down: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    down.lock().unwrap().insert("old".to_owned());
+    let (engine, mut dialed, mut updates) = engine_with(dir.path(), down.clone());
+    let stored = || {
+        let hosts = PhoneHosts::open(&dir.path().join("hosts.db")).unwrap();
+        let ids: Vec<String> = hosts
+            .hosts()
+            .unwrap()
+            .iter()
+            .map(|p| p.id.to_string())
+            .collect();
+        (ids, hosts.seeds().unwrap())
+    };
+
+    // desk says the Tailnet also has old, which is not reached, and lab.
+    let desk = next_link(&mut dialed).await;
+    let mut desk_ch0 = host_knows(&desk, vec![peer("old"), peer("lab")], vec![approval(1)]).await;
+    let lab = next_link(&mut dialed).await;
+    // Each host names the others, as the Tailnet has them.
+    let _lab_ch0 = host_knows(&lab, vec![peer("desk"), peer("old")], Vec::new()).await;
+    let all = [("desk", true), ("lab", true), ("old", false)].map(|(id, l)| (id.to_owned(), l));
+    hosts_until(&mut updates, |h| linked(h) == all).await;
+
+    // A linked host is kept while another is linked: desk would name it
+    // again at once.
+    engine.forget_host(DeviceId::from_static("lab"));
+    // old, unreached, is forgotten.
+    engine.forget_host(DeviceId::from_static("old"));
+    let kept = [("desk", true), ("lab", true)].map(|(id, l)| (id.to_owned(), l));
+    hosts_until(&mut updates, |h| linked(h) == kept).await;
+    assert_eq!(stored().0, ["desk", "lab"]);
+
+    // The Tailnet says it is there: it is back.
+    desk_ch0
+        .send(codec::encode(&Control::Notice(welcome(
+            HOST,
+            vec![peer("old"), peer("lab")],
+        ))))
+        .await
+        .unwrap();
+    hosts_until(&mut updates, |h| linked(h) == all).await;
+
+    // desk goes off the network with an approval waiting, and the Tailnet
+    // still lists lab and old: none is linked, and each is forgotten whole.
+    down.lock().unwrap().insert("desk".to_owned());
+    down.lock().unwrap().insert("lab".to_owned());
+    lab.close(CloseReason::Normal);
+    desk.close(CloseReason::Normal);
+    hosts_until(&mut updates, |h| h.iter().all(|h| !h.linked)).await;
+    for id in ["lab", "old", "desk"] {
+        engine.forget_host(DeviceId::from_static(id));
+    }
+    hosts_until(&mut updates, <[HostState]>::is_empty).await;
+    assert_eq!(stored(), (Vec::new(), Vec::new()));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Approvals(all) = updates.recv().await.unwrap()
+                && all.is_empty()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("its approval stayed");
+    drop(engine);
+}
+
+#[tokio::test]
+async fn the_last_linked_host_can_be_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, mut dialed, mut updates) = engine(dir.path());
+    let desk = next_link(&mut dialed).await;
+    let _ch0 = host_says(&desk, Vec::new()).await;
+    hosts_until(&mut updates, |h| linked(h) == [("desk".to_owned(), true)]).await;
+    engine.forget_host(HOST);
+    hosts_until(&mut updates, <[HostState]>::is_empty).await;
+    assert_eq!(
+        desk.ended().await,
+        core_ports::LinkEnd::ClosedByPeer(CloseReason::Normal)
+    );
+    // Nothing is dialed again.
+    let again = tokio::time::timeout(Duration::from_millis(500), dialed.recv()).await;
+    assert!(again.is_err(), "dialed again");
 }

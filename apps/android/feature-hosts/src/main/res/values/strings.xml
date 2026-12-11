@@ -6,7 +6,7 @@
     <string name="hosts_add_title">Add a host</string>
     <string name="hosts_add_hint">The address of any one host on your Tailnet. The others are found through it.</string>
     <string name="hosts_empty">No hosts yet</string>
-    <string name="hosts_remove">Remove</string>
+    <string name="hosts_forget">Forget</string>
     <string name="hosts_more">More</string>
     <string name="hosts_linked">Connected</string>
     <string name="hosts_offline">Offline</string>

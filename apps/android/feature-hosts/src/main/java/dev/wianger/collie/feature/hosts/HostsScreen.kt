@@ -121,7 +121,8 @@ fun HostsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item(key = "summary") { Summary(state.hosts.count { it.linked }, state.hosts.size + state.unreached.size) }
+            val linked = state.hosts.count { it.linked }
+            item(key = "summary") { Summary(linked, state.hosts.size + state.unreached.size) }
             items(state.hosts, key = { "host/" + it.id }) { host ->
                 val (sessions, running) = counts[host.id] ?: (0 to 0)
                 HostCard(
@@ -129,12 +130,14 @@ fun HostsScreen(
                     sessions = sessions,
                     running = running,
                     desktop = { onDesktop(host.id) },
-                    remove = { collie.removeHost(host.address) },
+                    // While another host is linked, it would name this one
+                    // again at once: only the last linked can be forgotten.
+                    forget = if (!host.linked || linked == 1) ({ collie.forgetHost(host.id) }) else null,
                     modifier = Modifier.animateItem(),
                 )
             }
             items(state.unreached, key = { "address/" + it.address }) { unreached ->
-                UnreachedCard(unreached, Modifier.animateItem()) { collie.removeHost(unreached.address) }
+                UnreachedCard(unreached, Modifier.animateItem()) { collie.forgetAddress(unreached.address) }
             }
             item(key = "version") {
                 Text(
@@ -261,7 +264,7 @@ private fun HostCard(
     sessions: Int,
     running: Int,
     desktop: () -> Unit,
-    remove: () -> Unit,
+    forget: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val faded = animateFloatAsState(if (host.linked) 1f else 0.6f, tween(220), label = "faded")
@@ -300,7 +303,7 @@ private fun HostCard(
                         Text(stringResource(R.string.hosts_desktop))
                     }
                 }
-                More(remove)
+                if (forget != null) More(forget)
             }
             Row(
                 Modifier.padding(start = 18.dp, end = 12.dp),
@@ -442,7 +445,7 @@ private fun Tag(text: String) {
 }
 
 @Composable
-private fun More(remove: () -> Unit) {
+private fun More(forget: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) {
@@ -450,11 +453,11 @@ private fun More(remove: () -> Unit) {
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.hosts_remove)) },
+                text = { Text(stringResource(R.string.hosts_forget)) },
                 leadingIcon = { Icon(painterResource(Icons.drawable.ic_trash), null) },
                 onClick = {
                     open = false
-                    remove()
+                    forget()
                 },
             )
         }
@@ -465,7 +468,7 @@ private fun More(remove: () -> Unit) {
 private fun UnreachedCard(
     unreached: Unreached,
     modifier: Modifier,
-    remove: () -> Unit,
+    forget: () -> Unit,
 ) {
     Raised(modifier) {
         Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 14.dp)) {
@@ -485,7 +488,7 @@ private fun UnreachedCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                More(remove)
+                More(forget)
             }
             if (unreached.versionMismatch) {
                 Text(

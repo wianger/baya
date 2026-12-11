@@ -184,7 +184,8 @@ pub enum Update {
 pub(crate) enum Msg {
     // From the phone.
     AddHost(String),
-    RemoveHost(String),
+    ForgetAddress(String),
+    ForgetHost(DeviceId),
     Away(bool),
     Ask {
         host: DeviceId,
@@ -295,9 +296,15 @@ impl Engine {
         self.send(Msg::AddHost(address));
     }
 
-    /// Stops linking to `address`.
-    pub fn remove_host(&self, address: String) {
-        self.send(Msg::RemoveHost(address));
+    /// Stops trying `address`, an address the user added.
+    pub fn forget_address(&self, address: String) {
+        self.send(Msg::ForgetAddress(address));
+    }
+
+    /// Forgets `host` and all the phone keeps of it, unless another host
+    /// is linked as well (see [`State::forget_host`]).
+    pub fn forget_host(&self, host: DeviceId) {
+        self.send(Msg::ForgetHost(host));
     }
 
     /// Whether the app is away: every link is checked at [`AWAY_PACE`]
@@ -523,17 +530,13 @@ impl<D: Dialer> State<D> {
                 self.retarget();
                 self.dirty_hosts();
             }
-            Msg::RemoveHost(address) => {
-                if !self.seeds.remove(&address) {
-                    return;
+            Msg::ForgetAddress(address) => {
+                if self.forget_seed(&address) {
+                    self.retarget();
+                    self.dirty_hosts();
                 }
-                if let Err(e) = self.store.remove_seed(&address) {
-                    log(&format!("removing {address}: {e}"));
-                }
-                self.failures.remove(&address);
-                self.retarget();
-                self.dirty_hosts();
             }
+            Msg::ForgetHost(host) => self.forget_host(host),
             Msg::Away(away) => {
                 let pace = away.then_some(AWAY_PACE);
                 if std::mem::replace(&mut self.pace, pace) != pace {
@@ -586,6 +589,65 @@ impl<D: Dialer> State<D> {
             Msg::Synced(synced) => self.synced(synced),
             Msg::Flush => self.flush(),
         }
+    }
+
+    // ------------------------------------------------------------ forgetting
+
+    /// Forgets an address the user added; false if it was none.
+    fn forget_seed(&mut self, address: &str) -> bool {
+        if !self.seeds.remove(address) {
+            return false;
+        }
+        if let Err(e) = self.store.remove_seed(address) {
+            log(&format!("forgetting {address}: {e}"));
+        }
+        self.failures.remove(address);
+        true
+    }
+
+    /// Forgets `host`: the addresses it was reached at, what the Tailnet
+    /// said of it, its sessions and its approvals. The Tailnet is the
+    /// truth: a host still on it comes back with the next host's word on
+    /// it. So while another host is linked, which would say so at once,
+    /// a linked host is not forgotten; the last one linked is, and its
+    /// link closed.
+    fn forget_host(&mut self, host: DeviceId) {
+        let linked = |h: &Host| h.link.is_some();
+        if self.hosts.get(&host).is_some_and(linked)
+            && self.hosts.iter().any(|(id, h)| *id != host && linked(h))
+        {
+            return;
+        }
+        self.drop_link(host, "forgotten");
+        let mut addresses = Vec::new();
+        if let Some(peer) = self.known.remove(&host) {
+            addresses.extend(peer.addrs);
+            let peers: Vec<KnownPeer> = self.known.values().cloned().collect();
+            if let Err(e) = self.store.replace_hosts(&peers, now()) {
+                log(&format!("forgetting {host}: {e}"));
+            }
+        }
+        let sessions = match self.hosts.remove(&host) {
+            Some(h) => {
+                addresses.push(h.address);
+                h.sessions.into_keys().collect()
+            }
+            None => Vec::new(),
+        };
+        for address in &addresses {
+            self.forget_seed(address);
+        }
+        if !sessions.is_empty() {
+            self.tell(Update::Sessions {
+                host,
+                upserted: Vec::new(),
+                removed: sessions.clone(),
+            });
+        }
+        self.host_forgotten(host, sessions);
+        self.replace_approvals(host, Vec::new());
+        self.retarget();
+        self.dirty_hosts();
     }
 
     // ------------------------------------------------------------ targets
