@@ -509,6 +509,26 @@ fn render_tail(tail: &[u8]) -> String {
     String::from_utf8_lossy(&body[..end]).into_owned()
 }
 
+/// `old` with what `new` adds to it, when `new` adds anything: who sent a
+/// session's message and to whom, once said, are not taken back.
+fn merged_role(old: &Role, new: &Role) -> Option<Role> {
+    let (
+        Role::Session { from, to },
+        Role::Session {
+            from: new_from,
+            to: new_to,
+        },
+    ) = (old, new)
+    else {
+        return None;
+    };
+    let merged = Role::Session {
+        from: new_from.clone().or_else(|| from.clone()),
+        to: new_to.clone().or_else(|| to.clone()),
+    };
+    (merged != *old).then_some(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,24 +713,4 @@ mod tests {
         assert_eq!((p.created_seq, p.updated_seq), (Seq(1), Seq(2)));
         assert_eq!(blocks(&reloaded, "m"), vec![text("hi!")]);
     }
-}
-
-/// `old` with what `new` adds to it, when `new` adds anything: who sent a
-/// session's message and to whom, once said, are not taken back.
-fn merged_role(old: &Role, new: &Role) -> Option<Role> {
-    let (
-        Role::Session { from, to },
-        Role::Session {
-            from: new_from,
-            to: new_to,
-        },
-    ) = (old, new)
-    else {
-        return None;
-    };
-    let merged = Role::Session {
-        from: new_from.clone().or_else(|| from.clone()),
-        to: new_to.clone().or_else(|| to.clone()),
-    };
-    (merged != *old).then_some(merged)
 }
