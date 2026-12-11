@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -15,12 +16,14 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import dev.wianger.collie.moonlight.Keys
 import dev.wianger.collie.moonlight.Moonlight
+import dev.wianger.collie.moonlight.Mouse
 import dev.wianger.collie.moonlight.Touch
 
 /**
  * Where the host's desktop is shown: a surface of the stream's size, fitted
- * to the view; touches on it reach the desktop as touches, and the keyboard
- * types into it.
+ * to the view. Touches on it drive the host's mouse as a trackpad would, or
+ * reach the desktop as touches when [touchMode] is on and the host takes
+ * them; the keyboard types into it.
  */
 @SuppressLint("ViewConstructor")
 internal class StreamView(
@@ -41,9 +44,22 @@ internal class StreamView(
     @Volatile
     var connection: Moonlight.Connection? = null
         set(value) {
-            field?.cancelTouches()
+            field?.let { old ->
+                old.cancelTouches()
+                apply(old, trackpad.cancel())
+            }
             field = value
         }
+
+    /** Touches go to the host as touches, if it takes them; else the screen is a trackpad. */
+    var touchMode = false
+        set(value) {
+            if (value != field) connection?.let { apply(it, trackpad.cancel()) }
+            field = value
+        }
+
+    private val trackpad =
+        Trackpad(resources.displayMetrics.density, ViewConfiguration.get(context).scaledTouchSlop.toFloat())
 
     private val surface = SurfaceView(context)
 
@@ -85,6 +101,10 @@ internal class StreamView(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val stream = connection ?: return true
+        if (!touchMode || !stream.takesTouch) {
+            pad(stream, event)
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
                 send(
@@ -99,6 +119,58 @@ internal class StreamView(
         }
         return true
     }
+
+    /** [event] as the trackpad reads it, and what that does to the host's mouse. */
+    private fun pad(
+        stream: Moonlight.Connection,
+        event: MotionEvent,
+    ) {
+        if (surface.width > 0) trackpad.scale = streamWidth.toFloat() / surface.width
+        val index = event.actionIndex
+        val id = event.getPointerId(index)
+        val actions =
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> trackpad.down(id, event.getX(index), event.getY(index), event.eventTime)
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    trackpad.pointerDown(id, event.getX(index), event.getY(index))
+                    emptyList()
+                }
+                MotionEvent.ACTION_MOVE ->
+                    trackpad.move(
+                        (0 until event.pointerCount).associate {
+                            event.getPointerId(it) to
+                                Point(event.getX(it), event.getY(it))
+                        },
+                        event.eventTime,
+                    )
+                MotionEvent.ACTION_POINTER_UP -> trackpad.pointerUp(id, event.eventTime)
+                MotionEvent.ACTION_UP -> trackpad.up(id, event.getX(index), event.getY(index), event.eventTime)
+                MotionEvent.ACTION_CANCEL -> trackpad.cancel()
+                else -> emptyList()
+            }
+        apply(stream, actions)
+    }
+
+    private fun apply(
+        stream: Moonlight.Connection,
+        actions: List<MouseAction>,
+    ) {
+        for (action in actions) {
+            when (action) {
+                is MouseAction.Move -> stream.move(action.dx, action.dy)
+                is MouseAction.Press -> stream.button(action.button.code, down = true)
+                is MouseAction.Release -> stream.button(action.button.code, down = false)
+                is MouseAction.Scroll -> stream.scroll(action.vertical, action.horizontal)
+            }
+        }
+    }
+
+    private val Button.code
+        get() =
+            when (this) {
+                Button.Left -> Mouse.LEFT
+                Button.Right -> Mouse.RIGHT
+            }
 
     private fun send(
         stream: Moonlight.Connection,

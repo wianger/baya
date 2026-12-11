@@ -108,6 +108,24 @@ internal object Native {
         rotation: Int,
     ): Int
 
+    /** Moves the pointer by ([dx], [dy]) of the stream's pixels. */
+    @JvmStatic external fun mouseMove(
+        dx: Short,
+        dy: Short,
+    ): Int
+
+    /** Presses or lets go of a [Mouse] button. */
+    @JvmStatic external fun mouseButton(
+        button: Int,
+        down: Boolean,
+    ): Int
+
+    /** Turns the wheels, in 120ths of a notch: up and right positive. */
+    @JvmStatic external fun scroll(
+        vertical: Short,
+        horizontal: Short,
+    ): Int
+
     @JvmStatic external fun key(
         code: Short,
         down: Boolean,
@@ -184,6 +202,12 @@ internal object Native {
     const val ROTATION_UNKNOWN = 0xFFFF
 
     const val TOUCH_CANCEL_ALL = 0x07
+}
+
+/** Mouse buttons, as the core numbers them. */
+object Mouse {
+    const val LEFT = 0x01
+    const val RIGHT = 0x03
 }
 
 /** What a touch does, as [Moonlight.Connection.touch] takes it. */

@@ -66,6 +66,14 @@ class Moonlight(
             HttpTransport(streamer.address, streamer.httpPort, KeystoreIdentity.load(), uniqueId, pinned(streamer))
         }
 
+    /** Whether the desktop of [host] is driven by touch rather than as a trackpad, as last chosen. */
+    fun prefersTouch(host: String): Boolean = prefs.getBoolean(TOUCH + host, false)
+
+    fun setPrefersTouch(
+        host: String,
+        touch: Boolean,
+    ) = prefs.edit { putBoolean(TOUCH + host, touch) }
+
     private fun pinned(streamer: Streamer): X509Certificate? =
         prefs.getString(CERT + streamer.id, null)?.let {
             CertificateFactory.getInstance("X.509").generateCertificate(
@@ -204,6 +212,11 @@ class Moonlight(
         @Volatile
         private var up = false
 
+        /** Whether the host's streamer takes touches; known once the stream is up. */
+        @Volatile
+        var takesTouch = false
+            private set
+
         /**
          * Streams into [surface], which must outlive [stop]: returns once
          * pictures flow. Cancelled or stopped meanwhile, it throws. Whatever
@@ -248,9 +261,8 @@ class Moonlight(
                     throw e
                 }
             if (code != 0) throw MoonlightException(failure ?: "the stream did not start (error $code)")
-            if (Native.hostFeatures() and Native.FEATURE_TOUCH == 0) {
-                throw MoonlightException("the host's streamer takes no touch input")
-            }
+            // A streamer without touch is driven as a trackpad instead.
+            takesTouch = Native.hostFeatures() and Native.FEATURE_TOUCH != 0
             up = true
         }
 
@@ -277,6 +289,30 @@ class Moonlight(
         suspend fun quit() {
             check(stopped) { "quit before stop" }
             transport.get("cancel", waitForPerson = true)
+        }
+
+        /** Moves the pointer by ([dx], [dy]) of the stream's pixels. */
+        fun move(
+            dx: Int,
+            dy: Int,
+        ) {
+            if (up) Native.mouseMove(dx.toShortClamped(), dy.toShortClamped())
+        }
+
+        /** Presses or lets go of a [Mouse] button. */
+        fun button(
+            button: Int,
+            down: Boolean,
+        ) {
+            if (up) Native.mouseButton(button, down)
+        }
+
+        /** Turns the wheels by [vertical] and [horizontal] 120ths of a notch, up and right positive. */
+        fun scroll(
+            vertical: Int,
+            horizontal: Int,
+        ) {
+            if (up) Native.scroll(vertical.toShortClamped(), horizontal.toShortClamped())
         }
 
         /**
@@ -415,6 +451,7 @@ class Moonlight(
         private const val UNIQUE_ID = "unique_id"
         private const val UNIQUE_ID_BYTES = 8
         private const val CERT = "cert."
+        private const val TOUCH = "touch."
         private const val DESKTOP = "Desktop"
         private const val INPUT_KEY = 16
 
@@ -445,3 +482,5 @@ class Moonlight(
                 .map { it.substringBefore('=') to it.substringAfter('=', "") }
     }
 }
+
+private fun Int.toShortClamped(): Short = coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()

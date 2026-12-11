@@ -372,6 +372,24 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_touch(
     return LiSendTouchEvent((uint8_t)event, (uint32_t)pointer, x, y, pressure, major, minor, (uint16_t)rotation);
 }
 
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_mouseMove(
+    JNIEnv* env, jclass type, jshort dx, jshort dy) {
+    return LiSendMouseMoveEvent(dx, dy);
+}
+
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_mouseButton(
+    JNIEnv* env, jclass type, jint button, jboolean down) {
+    return LiSendMouseButtonEvent(down ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+}
+
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_scroll(
+    JNIEnv* env, jclass type, jshort vertical, jshort horizontal) {
+    int result = 0;
+    if (vertical != 0) result = LiSendHighResScrollEvent(vertical);
+    if (horizontal != 0 && result == 0) result = LiSendHighResHScrollEvent(horizontal);
+    return result;
+}
+
 JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_key(
     JNIEnv* env, jclass type, jshort code, jboolean down, jint modifiers) {
     return LiSendKeyboardEvent2(code, down ? KEY_ACTION_DOWN : KEY_ACTION_UP, (char)modifiers, 0);

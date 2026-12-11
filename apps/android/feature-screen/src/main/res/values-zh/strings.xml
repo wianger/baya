@@ -11,4 +11,6 @@
     <string name="desktop_keyboard_show">显示键盘</string>
     <string name="desktop_keyboard_hide">隐藏键盘</string>
     <string name="desktop_close">关闭桌面</string>
+    <string name="desktop_to_trackpad">把屏幕当触控板</string>
+    <string name="desktop_to_touch">直接触摸桌面</string>
 </resources>

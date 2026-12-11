@@ -73,6 +73,7 @@ fun DesktopScreen(
         }
     val state by model.state.collectAsStateWithLifecycle()
     val connection by model.connection.collectAsStateWithLifecycle()
+    val touch by model.touch.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val target = hosts.hosts.firstOrNull { it.id == host }
 
@@ -109,7 +110,10 @@ fun DesktopScreen(
                     },
                 ).also { created -> view = created }
             },
-            update = { it.connection = connection },
+            update = {
+                it.connection = connection
+                it.touchMode = touch
+            },
             // The keyboard covers the desktop's bottom rather than shrinking all of it.
             modifier = Modifier.fillMaxSize(),
         )
@@ -123,6 +127,9 @@ fun DesktopScreen(
                 Controls(
                     notice = if (slow) stringResource(R.string.desktop_slow) else null,
                     typing = typing,
+                    // A host that takes no touches is only ever a trackpad.
+                    touch = touch.takeIf { connection?.takesTouch == true },
+                    onTouch = { model.setTouch(!touch) },
                     onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
                     onClose = onBack,
                 )
@@ -199,6 +206,8 @@ private fun Stopped(
 private fun Controls(
     notice: String?,
     typing: Boolean,
+    touch: Boolean?,
+    onTouch: () -> Unit,
     onKeyboard: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -219,6 +228,16 @@ private fun Controls(
             )
         }
         Row(Modifier.background(Color(0x66000000), RoundedCornerShape(20.dp))) {
+            if (touch != null) {
+                // How the screen drives the desktop now; tapping switches.
+                IconButton(onClick = onTouch) {
+                    Icon(
+                        painterResource(if (touch) Icons.drawable.ic_hand else Icons.drawable.ic_mouse_pointer),
+                        stringResource(if (touch) R.string.desktop_to_trackpad else R.string.desktop_to_touch),
+                        tint = Color.White,
+                    )
+                }
+            }
             IconButton(onClick = onKeyboard) {
                 Icon(
                     painterResource(Icons.drawable.ic_keyboard),

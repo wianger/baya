@@ -93,6 +93,14 @@ internal class DesktopModel(
     /** The stream that input goes to, once it flows. */
     val connection = MutableStateFlow<Moonlight.Connection?>(null)
 
+    /** Whether touches go to the host as touches; else the screen is a trackpad. Remembered per host. */
+    val touch = MutableStateFlow(moonlight.prefersTouch(host))
+
+    fun setTouch(on: Boolean) {
+        touch.value = on
+        moonlight.setPrefersTouch(host, on)
+    }
+
     private val lock = Any()
     private var surface: SurfaceHolder? = null
     private var size: Pair<Int, Int>? = null

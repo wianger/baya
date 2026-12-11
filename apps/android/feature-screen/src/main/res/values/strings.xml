@@ -11,4 +11,6 @@
     <string name="desktop_keyboard_show">Show keyboard</string>
     <string name="desktop_keyboard_hide">Hide keyboard</string>
     <string name="desktop_close">Close desktop</string>
+    <string name="desktop_to_trackpad">Use the screen as a trackpad</string>
+    <string name="desktop_to_touch">Touch the desktop directly</string>
 </resources>
