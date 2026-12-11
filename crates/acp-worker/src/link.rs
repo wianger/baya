@@ -264,6 +264,10 @@ struct AgentProcess {
     stderr: Arc<Mutex<Vec<u8>>>,
 }
 
+/// Windows' `CREATE_NO_WINDOW`: a console program started with it gets a hidden console.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 impl ConnectTo<Client> for AgentProcess {
     async fn connect_to(
         self,
@@ -286,6 +290,10 @@ impl ConnectTo<Client> for AgentProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // The worker has no console: without this, Windows gives the agent
+        // a window of its own, an empty terminal on the host's screen.
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|e| {
             agent_client_protocol::Error::internal_error()
                 .data(format!("cannot start {}: {e}", launch.program.display()))

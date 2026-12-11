@@ -88,6 +88,10 @@ fn port_error(error: RpcError) -> PortError {
     }
 }
 
+/// Windows' `CREATE_NO_WINDOW`: a console program started with it gets a hidden console.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 impl Connection {
     /// Starts `hc connect` and switches it to framed mode.
     pub(crate) async fn open(command: &HcCommand) -> PortResult<Arc<Self>> {
@@ -97,6 +101,10 @@ impl Connection {
             cmd.args(["--session", session]);
         }
         cmd.envs(command.env.iter().map(|(k, v)| (k, v)));
+        // Started from a process without a console (the worker), `hc` would
+        // otherwise open an empty window on the host's screen.
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

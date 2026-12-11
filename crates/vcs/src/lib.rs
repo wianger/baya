@@ -248,7 +248,7 @@ pub fn remove(workspace: &Path) -> Result<(), Error> {
                 "--path-format=absolute",
                 "--git-common-dir",
             ]))?;
-            run(Command::new("git")
+            run(hidden("git")
                 .arg("--git-dir")
                 .arg(common.trim())
                 .args(["worktree", "remove", "--force"])
@@ -265,14 +265,29 @@ pub fn remove(workspace: &Path) -> Result<(), Error> {
 }
 
 fn git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = hidden("git");
     command.arg("-C").arg(dir);
     command
 }
 
 fn jj(dir: &Path) -> Command {
-    let mut command = Command::new("jj");
+    let mut command = hidden("jj");
     command.arg("-R").arg(dir).args(["--color", "never"]);
+    command
+}
+
+/// `program`, which on Windows never opens a window of its own, even when
+/// started from a process without a console.
+fn hidden(program: &str) -> Command {
+    #[allow(unused_mut, reason = "only Windows changes it")]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// Windows' `CREATE_NO_WINDOW`.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
 }
 
