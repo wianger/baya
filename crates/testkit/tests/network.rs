@@ -195,3 +195,24 @@ async fn another_node_never_serves_this_hosts_data() {
         "{warning}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_port_taken_at_start_is_listened_on_once_it_is_free() {
+    let dir = support::scratch();
+    let root = dir.path().join("host");
+    let _logs = Logs(root.clone());
+    let mut net = FakeNet::new(212, dir.path());
+    let host = net.host("Hbusy", 1);
+    configure(&root, &net.serve("Hbusy"));
+    // Another program holds the port as the host starts.
+    let holder = std::net::TcpListener::bind(SocketAddr::new(host.ips[0], COLLIE_PORT)).unwrap();
+
+    let daemon = Daemon::start(&root);
+    assert_eq!(daemon.line("host "), "Hbusy");
+    let warning = daemon.line("warning cannot listen on port ");
+    assert!(warning.contains("trying again"), "{warning}");
+    // Once it lets go, the host comes onto the network by itself.
+    drop(holder);
+    daemon.line("online ");
+}

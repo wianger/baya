@@ -10,16 +10,22 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use core_schema::control::{KnownPeer, PeerRole};
 use core_schema::ids::DeviceId;
-use net_tailscale::{COLLIE_PORT, LinkConfig, Peer, Tailnet, TailnetConfig};
+use net_tailscale::{COLLIE_PORT, LinkConfig, Listener, Peer, Tailnet, TailnetConfig};
 use tokio::sync::mpsc;
 
 use crate::daemon::{Dialing, Handle, Net, Report};
 
 /// Who may link to a host.
 const ACCEPT: [PeerRole; 2] = [PeerRole::Client, PeerRole::Host];
+
+/// How long the host waits to listen again after its port would not
+/// bind, doubling up to [`LISTEN_PAUSE_MAX`].
+const LISTEN_PAUSE_FIRST: Duration = Duration::from_secs(1);
+const LISTEN_PAUSE_MAX: Duration = Duration::from_secs(60);
 
 /// The peer as the daemon knows it.
 #[must_use]
@@ -86,9 +92,12 @@ impl Net for HostNet {
 /// goes to the daemon on every change, and every link a peer completes
 /// is served by it.
 ///
+/// A port that will not bind (another program holds it for a moment) is
+/// tried again, and said each time, until it does: a host never stays off
+/// the network for a passing reason.
+///
 /// # Errors
-/// The node is not the host the data directory belongs to, or it cannot
-/// listen.
+/// The node is not the host the data directory belongs to.
 pub async fn run(
     tailnet: Tailnet,
     host: DeviceId,
@@ -104,10 +113,7 @@ pub async fn run(
         ));
     }
     let tailnet = Arc::new(tailnet);
-    let mut listener = tailnet
-        .listen(COLLIE_PORT, &ACCEPT)
-        .await
-        .map_err(|e| format!("listening on port {COLLIE_PORT}: {e}"))?;
+    let mut listener = listen(&tailnet, &reports).await;
     peers.joined(
         me.label.clone(),
         Arc::new(HostNet {
@@ -137,4 +143,23 @@ pub async fn run(
     }
     watching.abort();
     Ok(())
+}
+
+/// Listens on the host's port, trying again after a pause that doubles
+/// for as long as it will not bind.
+async fn listen(tailnet: &Tailnet, reports: &mpsc::UnboundedSender<Report>) -> Listener {
+    let mut pause = LISTEN_PAUSE_FIRST;
+    loop {
+        match tailnet.listen(COLLIE_PORT, &ACCEPT).await {
+            Ok(listener) => return listener,
+            Err(e) => {
+                let _ = reports.send(Report::Warning(format!(
+                    "cannot listen on port {COLLIE_PORT}: {e}; trying again in {} s",
+                    pause.as_secs()
+                )));
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LISTEN_PAUSE_MAX);
+            }
+        }
+    }
 }

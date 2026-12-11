@@ -28,7 +28,7 @@ Status: ☐ open · ◐ in progress · ☑ done · ✗ rejected (with the reason
 | ☑ | A panic left the outer terminal in Kitty keyboard and bracketed-paste mode. A guard and a panic hook ahead of ratatui's turn both off, once only. No test: it needs a deliberate panic in the program | `desktop-tui/src/main.rs:69-84` | confirmed |
 | ☑ | The phone could drop a host's first frames (Welcome, Path, Agents, Sessions…): the link's readers ran before the engine knew the host. Seen as an e2e timeout on Linux CI; root cause found by Gemini. Readers now wait for the engine to keep the link; two tests fail without it | `mobile-ffi/src/engine/link.rs` | fixed |
 | ☑ | Host databases and blobs were created with the default umask (0o644), not owner-only like the phone's (Claude wrongly refuted this; Gemini showed `create_private` is only used for `mirror.db`) | `store-sqlite/src/{index,events,blobs,layout}.rs` | fixed: the data directory is made 0700, every directory made in it 0700, every database, blob and the host file 0600; tested |
-| ☐ | collied that cannot bind its port at start (it was briefly taken) stays off the network for good while reporting itself running: seen on the real Windows host after a test. It should retry with back-off, as the accept loop now does (round-0 §9.3.4 saw the same for other network errors) | `collied/src/main.rs`, `network.rs` | seen |
+| ☑ | collied that could not bind its port at start (it was briefly taken) stayed off the network for good while reporting itself running: seen on the real Windows host after a test. It now tries again after 1 s, doubling to 60 s, and says so each time; a node that is not this data's host still stays off. An e2e test holds the port, then lets go; it fails without the fix | `collied/src/network.rs` | fixed |
 | ☐ | The rest of round-0 §3.6, §6.1 and §10.2 (lock leaks, phantom `TurnEnded`, v1/v2 adapter bugs, `remove_host`, lock-screen approval races, the `approvals` test that cannot fail, …) | see the audit | each to be verified |
 
 ## Phase B — performance of the streaming path
@@ -64,15 +64,22 @@ Claude #2 and #3 and round-0 §6.2, §6.3 and §7:
 - scrolling inside tall items in `collie-desktop`;
 - a licences screen.
 
-### First UI pass (done while Gemini's quota was out; to review with it)
+### UI, as Gemini designed it
 
-- ◐ The theme in Collie's own colours, from the mark: charcoal ink on warm
+Gemini drew the session (light, dark), the hosts and the inbox, and wrote
+the motion spec; Claude built them, and Gemini reviewed the result twice
+(see design.md, 2026-12-11). Deferred, with Gemini's agreement: syntax
+highlighting, the footer under each agent message.
+
+### First UI pass (done while Gemini's quota was out; reviewed since)
+
+- ☑ The theme in Collie's own colours, from the mark: charcoal ink on warm
   cream, and the same pair reversed in the dark. One accent, an amber taken
   from herdr's orange, for what waits on the user. Every Material token is
   set, so none falls back to Material's purple. Typography is built once.
-- ◐ The window and the Android 12+ launch screen use the app's surface (a
+- ☑ The window and the Android 12+ launch screen use the app's surface (a
   day/night pair), so the old dark flash before a light UI is gone.
-- ◐ Hosts:
+- ☑ Hosts:
   - each host is a card with a status dot and a one-line summary of how it
     is reached ("直连 · 30 ms");
   - its agents and repositories show as chips;
@@ -85,9 +92,9 @@ Claude #2 and #3 and round-0 §6.2, §6.3 and §7:
     is enough; with no hosts at all, the screen explains and offers the
     same field;
   - the stray `core 0.1.0` became a quiet "Collie 0.1.0".
-- ◐ Inbox: when no connected host has agents, an empty state says so and
+- ☑ Inbox: when no connected host has agents, an empty state says so and
   what to add. The plain empty state points at "New session".
-- ◐ Terminals: a title that is only a program's path shows the program's
+- ☑ Terminals: a title that is only a program's path shows the program's
   name (`pwsh`, not `C:\Program Files\…\pwsh.exe`); tested.
 
 ## Phase E — architecture (research, then the user decides)
