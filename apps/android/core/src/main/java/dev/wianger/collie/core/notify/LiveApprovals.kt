@@ -18,9 +18,7 @@ import kotlinx.coroutines.launch
  */
 internal object LiveApprovals {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
-    /** Notified from here and not yet decided from the notification. */
-    private val shown = HashSet<Pair<String, String>>()
+    private val posted = Posted<Pair<String, String>>()
 
     fun start(
         app: Context,
@@ -29,14 +27,9 @@ internal object LiveApprovals {
         scope.launch {
             combine(collie.approvals, Presences.visible, ::Pair).collect { (approvals, visible) ->
                 val pending = approvals.associateBy { it.host to it.requestId }
-                synchronized(shown) {
-                    for ((host, request) in shown - pending.keys) ApprovalNotifications.withdraw(app, host, request)
-                    shown.retainAll(pending.keys)
-                    if (visible) return@collect
-                    for ((key, approval) in pending) {
-                        if (shown.add(key)) ApprovalNotifications.show(app, approval)
-                    }
-                }
+                val changes = posted.next(pending.keys.toList(), visible)
+                for ((host, request) in changes.withdraw) ApprovalNotifications.withdraw(app, host, request)
+                for (key in changes.show) ApprovalNotifications.show(app, pending.getValue(key))
             }
         }
     }
@@ -45,7 +38,5 @@ internal object LiveApprovals {
     fun taken(
         host: String,
         requestId: String,
-    ) {
-        synchronized(shown) { shown.remove(host to requestId) }
-    }
+    ) = posted.taken(host to requestId)
 }
