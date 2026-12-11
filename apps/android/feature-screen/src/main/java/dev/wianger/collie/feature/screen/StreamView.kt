@@ -51,7 +51,22 @@ internal class StreamView(
                 apply(old, trackpad.cancel())
             }
             field = value
+            // A new stream's pointer is wherever the host has it: found afresh.
+            cursor = null
         }
+
+    /** Told whether the picture is zoomed, as that changes. */
+    var onZoomed: ((Boolean) -> Unit)? = null
+
+    private val viewport = Viewport()
+
+    /** Where the phone has put the host's pointer, in the stream's pixels; unknown until it first moves it. */
+    private var cursor: Point? = null
+
+    /** Touch mode: two fingers zoom and pan the picture, until every finger is up. */
+    private var local = false
+    private var lastSpan = 0f
+    private var lastCentre: Point? = null
 
     /** Touches go to the host as touches, if it takes them; else the screen is a trackpad. */
     var touchMode = false
@@ -115,11 +130,52 @@ internal class StreamView(
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
+    override fun onLayout(
+        changed: Boolean,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+    ) {
+        super.onLayout(changed, left, top, right, bottom)
+        viewport.layout(
+            width.toFloat(),
+            height.toFloat(),
+            surface.left.toFloat(),
+            surface.top.toFloat(),
+            surface.width.toFloat(),
+            surface.height.toFloat(),
+        )
+        shown()
+    }
+
+    /** The whole picture again. */
+    fun unzoom() {
+        viewport.reset()
+        shown()
+    }
+
+    /** The surface drawn as the viewport has it. */
+    private fun shown() {
+        val wasZoomed = surface.scaleX > 1f
+        surface.pivotX = 0f
+        surface.pivotY = 0f
+        surface.scaleX = viewport.scale
+        surface.scaleY = viewport.scale
+        surface.translationX = viewport.dx
+        surface.translationY = viewport.dy
+        if (viewport.zoomed != wasZoomed) onZoomed?.invoke(viewport.zoomed)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val stream = connection ?: return true
         if (!touchMode || !stream.takesTouch) {
             pad(stream, event)
+            return true
+        }
+        if (local || event.pointerCount >= 2) {
+            zoomLocally(stream, event)
             return true
         }
         when (event.actionMasked) {
@@ -137,12 +193,56 @@ internal class StreamView(
         return true
     }
 
+    /**
+     * Two fingers in touch mode zoom and pan the picture here: whatever the
+     * first finger began on the host is called off, and the host hears
+     * nothing more until every finger is up.
+     */
+    private fun zoomLocally(
+        stream: Moonlight.Connection,
+        event: MotionEvent,
+    ) {
+        if (!local) {
+            stream.cancelTouches()
+            local = true
+            lastCentre = null
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> lastCentre = null
+            MotionEvent.ACTION_MOVE -> {
+                val n = event.pointerCount
+                val centre =
+                    Point(
+                        (0 until n).map(event::getX).average().toFloat(),
+                        (0 until n).map(event::getY).average().toFloat(),
+                    )
+                val span =
+                    if (n >=
+                        2
+                    ) {
+                        Point(event.getX(0), event.getY(0)).distance(Point(event.getX(1), event.getY(1)))
+                    } else {
+                        0f
+                    }
+                val last = lastCentre
+                if (last != null && lastSpan > 0f && span > 0f) {
+                    viewport.zoom(span / lastSpan, centre.x, centre.y, centre.x - last.x, centre.y - last.y)
+                    shown()
+                }
+                lastCentre = centre
+                lastSpan = span
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> local = false
+        }
+    }
+
     /** [event] as the trackpad reads it, and what that does to the host's mouse. */
     private fun pad(
         stream: Moonlight.Connection,
         event: MotionEvent,
     ) {
-        if (surface.width > 0) trackpad.scale = streamWidth.toFloat() / surface.width
+        // A finger's travel moves the pointer as far as it shows: less when zoomed.
+        if (surface.width > 0) trackpad.scale = streamWidth / (surface.width * viewport.scale)
         val index = event.actionIndex
         val id = event.getPointerId(index)
         val actions =
@@ -170,16 +270,42 @@ internal class StreamView(
 
     private fun apply(
         stream: Moonlight.Connection,
-        actions: List<MouseAction>,
+        actions: List<PadAction>,
     ) {
         for (action in actions) {
             when (action) {
-                is MouseAction.Move -> stream.move(action.dx, action.dy)
-                is MouseAction.Press -> stream.button(action.button.code, down = true)
-                is MouseAction.Release -> stream.button(action.button.code, down = false)
-                is MouseAction.Scroll -> stream.scroll(action.vertical, action.horizontal)
+                is PadAction.Move -> point(stream, action.dx, action.dy)
+                is PadAction.Press -> stream.button(action.button.code, down = true)
+                is PadAction.Release -> stream.button(action.button.code, down = false)
+                is PadAction.Scroll -> stream.scroll(action.vertical, action.horizontal)
+                is PadAction.Zoom -> {
+                    viewport.zoom(action.factor, action.focus.x, action.focus.y, action.dx, action.dy)
+                    shown()
+                }
             }
         }
+    }
+
+    /**
+     * Moves the pointer by ([dx], [dy]) of the stream's pixels, sent as where
+     * it now is: the phone knows its place, and a zoomed view follows it.
+     * Unknown, it starts from the middle of the screen.
+     */
+    private fun point(
+        stream: Moonlight.Connection,
+        dx: Int,
+        dy: Int,
+    ) {
+        val from = cursor ?: Point(streamWidth / 2f, streamHeight / 2f)
+        val to =
+            Point(
+                (from.x + dx).coerceIn(0f, streamWidth - 1f),
+                (from.y + dy).coerceIn(0f, streamHeight - 1f),
+            )
+        cursor = to
+        stream.position(to.x.toInt(), to.y.toInt(), streamWidth, streamHeight)
+        viewport.follow(to.x / streamWidth, to.y / streamHeight)
+        shown()
     }
 
     private val Button.code
@@ -195,14 +321,16 @@ internal class StreamView(
         index: Int,
         what: Int,
     ) {
-        val w = surface.width.toFloat()
-        val h = surface.height.toFloat()
+        // The picture as shown, zoomed or not.
+        val w = surface.width * viewport.scale
+        val h = surface.height * viewport.scale
         if (w <= 0f || h <= 0f) return
+        val at = viewport.toStream(event.getX(index), event.getY(index))
         stream.touch(
             what,
             event.getPointerId(index),
-            ((event.getX(index) - surface.left) / w).coerceIn(0f, 1f),
-            ((event.getY(index) - surface.top) / h).coerceIn(0f, 1f),
+            at.x,
+            at.y,
             event.getPressure(index).coerceIn(0f, 1f),
             event.getTouchMajor(index) / w,
             event.getTouchMinor(index) / h,

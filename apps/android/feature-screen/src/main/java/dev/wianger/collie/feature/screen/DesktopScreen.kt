@@ -95,6 +95,7 @@ fun DesktopScreen(
         if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return@Box
         val (width, height) = remember(activity) { phoneSize(activity) }
         var view by remember { mutableStateOf<StreamView?>(null) }
+        var zoomed by remember { mutableStateOf(false) }
         // As the keyboard is, however it came or went.
         val typing = WindowInsets.isImeVisible
         AndroidView(
@@ -109,7 +110,10 @@ fun DesktopScreen(
 
                         override fun destroyed() = model.destroyed()
                     },
-                ).also { created -> view = created }
+                ).also { created ->
+                    created.onZoomed = { zoomed = it }
+                    view = created
+                }
             },
             update = {
                 it.connection = connection
@@ -131,6 +135,8 @@ fun DesktopScreen(
                     // A host that takes no touches is only ever a trackpad.
                     touch = touch.takeIf { connection?.takesTouch == true },
                     onTouch = { model.setTouch(!touch) },
+                    zoomed = zoomed,
+                    onUnzoom = { view?.unzoom() },
                     onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
                     onClose = onBack,
                 )
@@ -207,6 +213,8 @@ private fun Controls(
     typing: Boolean,
     touch: Boolean?,
     onTouch: () -> Unit,
+    zoomed: Boolean,
+    onUnzoom: () -> Unit,
     onKeyboard: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -227,6 +235,16 @@ private fun Controls(
             )
         }
         Row(Modifier.background(Color(0x66000000), RoundedCornerShape(20.dp))) {
+            // Shown only while zoomed: also says that it is.
+            if (zoomed) {
+                IconButton(onClick = onUnzoom) {
+                    Icon(
+                        painterResource(Icons.drawable.ic_shrink),
+                        stringResource(R.string.desktop_unzoom),
+                        tint = Color.White,
+                    )
+                }
+            }
             if (touch != null) {
                 // How the screen drives the desktop now; tapping switches.
                 IconButton(onClick = onTouch) {

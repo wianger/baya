@@ -372,9 +372,9 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_touch(
     return LiSendTouchEvent((uint8_t)event, (uint32_t)pointer, x, y, pressure, major, minor, (uint16_t)rotation);
 }
 
-JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_mouseMove(
-    JNIEnv* env, jclass type, jshort dx, jshort dy) {
-    return LiSendMouseMoveEvent(dx, dy);
+JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_mousePosition(
+    JNIEnv* env, jclass type, jshort x, jshort y, jshort width, jshort height) {
+    return LiSendMousePositionEvent(x, y, width, height);
 }
 
 JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_mouseButton(

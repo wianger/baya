@@ -108,10 +108,12 @@ internal object Native {
         rotation: Int,
     ): Int
 
-    /** Moves the pointer by ([dx], [dy]) of the stream's pixels. */
-    @JvmStatic external fun mouseMove(
-        dx: Short,
-        dy: Short,
+    /** Puts the pointer at ([x], [y]) of a picture [width] × [height]. */
+    @JvmStatic external fun mousePosition(
+        x: Short,
+        y: Short,
+        width: Short,
+        height: Short,
     ): Int
 
     /** Presses or lets go of a [Mouse] button. */

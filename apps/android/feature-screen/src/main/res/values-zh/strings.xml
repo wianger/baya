@@ -13,4 +13,5 @@
     <string name="desktop_close">关闭桌面</string>
     <string name="desktop_to_trackpad">把屏幕当触控板</string>
     <string name="desktop_to_touch">直接触摸桌面</string>
+    <string name="desktop_unzoom">显示整个屏幕</string>
 </resources>

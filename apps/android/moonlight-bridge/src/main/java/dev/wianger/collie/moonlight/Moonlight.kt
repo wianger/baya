@@ -292,12 +292,21 @@ class Moonlight(
             transport.get("cancel", waitForPerson = true)
         }
 
-        /** Moves the pointer by ([dx], [dy]) of the stream's pixels. */
-        fun move(
-            dx: Int,
-            dy: Int,
+        /** Puts the pointer at ([x], [y]) of the stream's [width] × [height] pixels. */
+        fun position(
+            x: Int,
+            y: Int,
+            width: Int,
+            height: Int,
         ) {
-            if (up) Native.mouseMove(dx.toShortClamped(), dy.toShortClamped())
+            if (up) {
+                Native.mousePosition(
+                    x.toShortClamped(),
+                    y.toShortClamped(),
+                    width.toShortClamped(),
+                    height.toShortClamped(),
+                )
+            }
         }
 
         /** Presses or lets go of a [Mouse] button. */
