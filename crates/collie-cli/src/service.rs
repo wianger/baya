@@ -1,4 +1,5 @@
-//! `collie service install|uninstall|status`: collied started at login
+//! `collie service install|uninstall|start|stop|status|logs`: collied
+//! started at login
 //! for this user, without administrator rights, and started again when it
 //! crashes. Linux: a systemd user unit. Windows: a per-user scheduled task
 //! that runs it in a headless console (no window at login, none flashing
@@ -66,6 +67,8 @@ pub fn unit(service: &Service) -> String {
     .map(|word| systemd_quote(&word.to_string_lossy()))
     .join(" ");
     let path = systemd_quote(&format!("PATH={}", service.path.to_string_lossy()));
+    // Also how `collie` finds the data directory again, as on Windows.
+    let dir = service.root.to_string_lossy().replace('%', "%%");
     format!(
         "[Unit]
 Description=Collie host daemon
@@ -74,6 +77,7 @@ Wants=network-online.target
 
 [Service]
 ExecStart={exec}
+WorkingDirectory={dir}
 Environment={path}
 Restart=on-failure
 RestartSec=5
@@ -85,6 +89,14 @@ KillMode=process
 WantedBy=default.target
 "
     )
+}
+
+/// The data directory a unit written by [`unit`] runs collied on.
+#[must_use]
+pub fn unit_root(unit: &str) -> Option<PathBuf> {
+    unit.lines()
+        .find_map(|line| line.strip_prefix("WorkingDirectory="))
+        .map(|dir| PathBuf::from(dir.replace("%%", "%")))
 }
 
 /// The scheduled task, as Task Scheduler imports it (UTF-16 once written),
@@ -252,12 +264,74 @@ fn unit_path() -> Result<PathBuf, String> {
         .join(format!("{NAME}.service")))
 }
 
+/// The data directory of the installed service, if there is one.
+///
+/// # Errors
+/// The unit cannot be read, or does not say.
+#[cfg(target_os = "linux")]
+pub fn installed_root() -> Result<Option<PathBuf>, String> {
+    let path = unit_path()?;
+    let unit = match std::fs::read_to_string(&path) {
+        Ok(unit) => unit,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    unit_root(&unit).map(Some).ok_or_else(|| {
+        format!(
+            "{} does not say where its data is: collie service install again",
+            path.display()
+        )
+    })
+}
+
+/// Starts the installed service, or stops it; what to tell the user.
+///
+/// # Errors
+/// It is not installed, or the service manager refuses.
+#[cfg(target_os = "linux")]
+pub fn switch(on: bool) -> Result<String, String> {
+    let name = format!("{NAME}.service");
+    if !installed() {
+        return Err(format!("{name} is not installed: collie service install"));
+    }
+    let verb = if on { "start" } else { "stop" };
+    run(
+        "systemctl",
+        &["--user".as_ref(), verb.as_ref(), name.as_ref()],
+    )?;
+    Ok(if on {
+        format!("Started {name}.")
+    } else {
+        format!("Stopped {name}. Its workers and their agents keep running.")
+    })
+}
+
+/// Follows the service's lines until interrupted.
+///
+/// # Errors
+/// The journal cannot be read.
+#[cfg(target_os = "linux")]
+pub fn logs() -> Result<(), String> {
+    let name = format!("{NAME}.service");
+    let status = std::process::Command::new("journalctl")
+        .args(["--user", "-u", &name, "-n", "100", "-f", "-o", "cat"])
+        .status()
+        .map_err(|e| format!("cannot run journalctl: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("journalctl failed: {status}"))
+    }
+}
+
 /// Installs and starts the service; what to tell the user.
 ///
 /// # Errors
 /// The service manager refuses.
 #[cfg(target_os = "linux")]
 pub fn install(service: &Service) -> Result<String, String> {
+    std::fs::create_dir_all(&service.root)
+        .map_err(|e| format!("{}: {e}", service.root.display()))?;
     let path = unit_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -360,6 +434,82 @@ fn user() -> Result<String, String> {
         Ok(domain) if !domain.is_empty() => format!(r"{domain}\{name}"),
         _ => name,
     })
+}
+
+/// The data directory of the installed service, if there is one.
+///
+/// # Errors
+/// The task does not say.
+#[cfg(windows)]
+pub fn installed_root() -> Result<Option<PathBuf>, String> {
+    if !installed() {
+        return Ok(None);
+    }
+    task_root().map(Some)
+}
+
+/// Starts the installed service, or stops it; what to tell the user.
+///
+/// # Errors
+/// It is not installed, Task Scheduler refuses, or collied does not stop.
+#[cfg(windows)]
+pub fn switch(on: bool) -> Result<String, String> {
+    if !installed() {
+        return Err(format!(
+            "The {NAME} scheduled task is not installed: collie service install"
+        ));
+    }
+    if on {
+        run_quiet("schtasks.exe", &["/Run", "/TN", NAME])?;
+        return Ok(format!("Started the {NAME} scheduled task."));
+    }
+    let root = task_root()?;
+    let _ = succeeds("schtasks.exe", &["/End", "/TN", NAME]);
+    stop(&root)?;
+    Ok(format!(
+        "Stopped collied. Its workers and their agents keep running; it starts again at the next login."
+    ))
+}
+
+/// Follows the service's lines until interrupted: the last hundred, then
+/// each one as it is written.
+///
+/// # Errors
+/// The log cannot be read.
+#[cfg(windows)]
+pub fn logs() -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let root = task_root()?;
+    let path = root.join("logs").join("collied.log");
+    let mut out = std::io::stdout();
+    let mut at = {
+        let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
+        for line in &lines[lines.len().saturating_sub(100)..] {
+            let _ = out.write_all(line);
+        }
+        text.len() as u64
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let len = file.metadata().map_or(0, |m| m.len());
+        // Set aside when collied started again: read the new one whole.
+        if len < at {
+            at = 0;
+        }
+        if len == at || file.seek(SeekFrom::Start(at)).is_err() {
+            continue;
+        }
+        let mut more = Vec::new();
+        if file.read_to_end(&mut more).is_ok() {
+            at += more.len() as u64;
+            let _ = out.write_all(&more);
+            let _ = out.flush();
+        }
+    }
 }
 
 /// The data directory of the installed task: its working directory.

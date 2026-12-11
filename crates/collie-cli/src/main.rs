@@ -1,21 +1,36 @@
-//! - `collie service install --root <data dir>`, `collie service
-//!   uninstall`, `collie service status`: collied as a per-user service.
-//! - `collie update [--check]`: the newest signed release, installed.
-//! - `collie reset-store --root <data dir> [--yes]`: deletes the stores
-//!   another build wrote, after showing them and asking.
-//! - `collie screen setup --root <data dir>`: readies Sunshine for the
-//!   remote desktop; on Windows, as administrator.
+//! `collie`: sets up, checks and updates a Collie host. `--help` lists
+//! the commands.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: collie service install --root <data dir>
-       collie service uninstall | status
-       collie update [--check]
-       collie reset-store --root <data dir> [--yes]
-       collie screen setup --root <data dir>
-       collie --version";
+const HELP: &str = "usage: collie <command> [--root <data dir>]
+
+Sets up, checks and updates this Collie host.
+
+  service install     run collied as this user's service, now and at login
+  service uninstall   remove the service; running sessions carry on
+  service start|stop  start or stop it; agents keep running while it is stopped
+  service status      whether it is installed and running
+  service logs        follow its lines
+  update [--check]    install the newest signed release
+  reset-store [--yes] delete the stores another build wrote, after asking
+  screen setup        ready Sunshine for the remote desktop (Windows, as
+                      administrator)
+  --version           print the version
+  -h, --help          print this
+
+--root names the data directory. Without it, collie uses the service's, or
+~/.collie (%LOCALAPPDATA%\\Collie on Windows) when there is no service.";
+
+/// The first line of [`HELP`], and where the rest is.
+fn usage() -> String {
+    format!(
+        "{}; --help says more",
+        HELP.lines().next().unwrap_or_default()
+    )
+}
 
 #[expect(clippy::print_stderr, reason = "a command-line tool reports on stderr")]
 fn fail(message: &str) -> ExitCode {
@@ -81,34 +96,97 @@ fn update(check: bool) -> Result<String, String> {
     )
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (root, yes) = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["--version"] => return say(&format!("collie {}", env!("CARGO_PKG_VERSION"))),
-        ["service", "install", "--root", root] => {
-            return outcome(
-                collie_cli::service::Service::here(&PathBuf::from(root))
-                    .and_then(|service| collie_cli::service::install(&service)),
-            );
+/// What was asked: the command's words, `--root`, and the flags.
+struct Asked {
+    words: Vec<String>,
+    root: Option<PathBuf>,
+    flags: Vec<String>,
+}
+
+impl Asked {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut asked = Self {
+            words: Vec::new(),
+            root: None,
+            flags: Vec::new(),
+        };
+        let mut args = args.peekable();
+        while let Some(arg) = args.next() {
+            if arg == "--root" {
+                let dir = args.next().ok_or_else(usage)?;
+                if asked.root.replace(PathBuf::from(dir)).is_some() {
+                    return Err(usage());
+                }
+            } else if arg.starts_with('-') {
+                asked.flags.push(arg);
+            } else {
+                asked.words.push(arg);
+            }
         }
-        ["service", "uninstall"] => return outcome(collie_cli::service::uninstall()),
-        ["service", "status"] => return say(&collie_cli::service::status()),
-        ["update"] => return outcome(update(false)),
-        ["update", "--check"] => return outcome(update(true)),
-        ["reset-store", "--root", root] => (PathBuf::from(root), false),
-        ["reset-store", "--root", root, "--yes"] => (PathBuf::from(root), true),
-        ["screen", "setup", "--root", root] => {
-            return match collie_cli::screen::setup(&PathBuf::from(root), &mut std::io::stdout()) {
+        Ok(asked)
+    }
+
+    /// The data directory: the one given, else the service's, else the
+    /// default.
+    fn root(&self) -> Result<PathBuf, String> {
+        if self.root.is_none()
+            && let Some(root) = collie_cli::service::installed_root()?
+        {
+            return Ok(root);
+        }
+        collie_config::root(self.root.clone())
+    }
+}
+
+fn main() -> ExitCode {
+    let asked = match Asked::parse(std::env::args().skip(1)) {
+        Ok(asked) => asked,
+        Err(e) => return fail(&e),
+    };
+    let words: Vec<&str> = asked.words.iter().map(String::as_str).collect();
+    let flags: Vec<&str> = asked.flags.iter().map(String::as_str).collect();
+    let rooted = asked.root.is_some();
+    let yes = match (words.as_slice(), flags.as_slice()) {
+        ([], ["--version"]) if !rooted => {
+            return say(&format!("collie {}", env!("CARGO_PKG_VERSION")));
+        }
+        ([], ["-h" | "--help"]) if !rooted => return say(HELP),
+        (["service", "install"], []) => {
+            return outcome(asked.root().and_then(|root| {
+                collie_cli::service::Service::here(&root)
+                    .and_then(|service| collie_cli::service::install(&service))
+            }));
+        }
+        (["service", "uninstall"], []) if !rooted => {
+            return outcome(collie_cli::service::uninstall());
+        }
+        (["service", "start"], []) if !rooted => return outcome(collie_cli::service::switch(true)),
+        (["service", "stop"], []) if !rooted => return outcome(collie_cli::service::switch(false)),
+        (["service", "status"], []) if !rooted => return say(&collie_cli::service::status()),
+        (["service", "logs"], []) if !rooted => {
+            return match collie_cli::service::logs() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             };
         }
-        _ => return fail(USAGE),
+        (["update"], []) if !rooted => return outcome(update(false)),
+        (["update"], ["--check"]) if !rooted => return outcome(update(true)),
+        (["reset-store"], []) => false,
+        (["reset-store"], ["--yes"]) => true,
+        (["screen", "setup"], []) => {
+            return match asked
+                .root()
+                .and_then(|root| collie_cli::screen::setup(&root, &mut std::io::stdout()))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            };
+        }
+        _ => return fail(&usage()),
+    };
+    let root = match asked.root() {
+        Ok(root) => root,
+        Err(e) => return fail(&e),
     };
     let plan = match collie_cli::plan(&root) {
         Ok(plan) => plan,

@@ -12,6 +12,7 @@ name = "collie"
 path = "src/main.rs"
 
 [dependencies]
+collie-config = { path = "../collie-config" }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = { workspace = true }
 core-schema = { path = "../core-schema" }

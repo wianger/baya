@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use collie_cli::service::{Service, task_xml, unit, windows_argument};
+use collie_cli::service::{Service, task_xml, unit, unit_root, windows_argument};
 
 #[test]
 fn the_systemd_unit_runs_collied_alone() {
@@ -25,6 +25,21 @@ fn the_systemd_unit_runs_collied_alone() {
     assert!(unit.contains("\nKillMode=process\n"), "{unit}");
     assert!(unit.contains("\nRestart=on-failure\n"), "{unit}");
     assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
+    assert_eq!(unit_root(&unit), Some(service.root));
+    // The data directory is found again, `%` and spaces and all.
+    let odd = Service {
+        root: PathBuf::from("/home/me/100% sure/.collie"),
+        ..service_for_root()
+    };
+    assert_eq!(unit_root(&collie_cli::service::unit(&odd)), Some(odd.root));
+}
+
+fn service_for_root() -> Service {
+    Service {
+        collied: PathBuf::from("/opt/collie/collied"),
+        root: PathBuf::new(),
+        path: "".into(),
+    }
 }
 
 #[test]
