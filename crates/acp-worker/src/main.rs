@@ -114,8 +114,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// One thread: a worker serves one session, and a thread per core only
+/// costs it waking and parking them for each chunk (a third of its CPU
+/// while an agent streams). Blocking work goes to the blocking pool.
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the async runtime: {e}"))
