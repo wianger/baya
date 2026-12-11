@@ -22,7 +22,8 @@ pub(crate) fn build(release: bool) -> Result<(), String> {
     let generated = root.join("apps/android/ffi/generated");
     let jni_libs = generated.join("jniLibs");
     let kotlin = generated.join("kotlin");
-    for dir in [&jni_libs, &kotlin] {
+    let assets = generated.join("assets");
+    for dir in [&jni_libs, &kotlin, &assets] {
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|e| format!("cannot clear {}: {e}", dir.display()))?;
         }
@@ -77,7 +78,19 @@ pub(crate) fn build(release: bool) -> Result<(), String> {
         .arg(&library)
         .arg("--out-dir")
         .arg(&kotlin);
-    run(&mut bindgen)
+    run(&mut bindgen)?;
+
+    // The licences of what the library links, for the app's licences screen.
+    let triples: Vec<&str> = ABIS.iter().map(|(_, triple)| *triple).collect();
+    let (linked, texts) = crate::notices::linked(&root, "mobile-ffi", &triples)?;
+    let licenses = assets.join("licenses");
+    fs::create_dir_all(&licenses)
+        .map_err(|e| format!("cannot create {}: {e}", licenses.display()))?;
+    fs::write(
+        licenses.join("rust.json"),
+        crate::notices::json(&linked, &texts),
+    )
+    .map_err(|e| format!("cannot write the Rust licences: {e}"))
 }
 
 /// The NDK pinned in `.ndk-version`, inside the SDK named by `ANDROID_HOME`

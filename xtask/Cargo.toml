@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 cargo_metadata = "0.23"
+serde_json = { workspace = true }
 uniffi = { workspace = true, features = ["cli"] }
 
 [lints]
