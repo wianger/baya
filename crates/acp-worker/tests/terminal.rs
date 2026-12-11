@@ -116,7 +116,11 @@ async fn a_v1_agent_runs_a_command_in_a_host_terminal() {
         recorded.cwd.as_deref(),
         Some(worktree.path().to_string_lossy().as_ref())
     );
-    assert!(recorded.output.contains("3 passed"), "{:?}", recorded.output);
+    assert!(
+        recorded.output.contains("3 passed"),
+        "{:?}",
+        recorded.output
+    );
     assert_eq!(recorded.exit.and_then(|e| e.code), Some(3));
 }
 
