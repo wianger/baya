@@ -62,6 +62,23 @@ impl Phone {
     }
 }
 
+/// What collie doctor reads: this collied, with the `echo` agent, on the
+/// Tailnet as `name` at `at`.
+fn says_it_joined(root: &std::path::Path, name: &str, at: String) {
+    let status = Status::read(&root.join("run")).unwrap().unwrap();
+    assert_eq!(
+        (status.version.as_str(), status.agents, status.network),
+        (
+            env!("CARGO_PKG_VERSION"),
+            vec!["echo".to_owned()],
+            Network::Joined {
+                name: name.to_owned(),
+                addrs: vec![at],
+            }
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
 async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
@@ -93,19 +110,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
     assert_eq!(daemon.line("host "), "Hnet");
     let at = SocketAddr::new(host.ips[0], COLLIE_PORT).to_string();
     assert_eq!(daemon.line("online "), at);
-    // What collie doctor reads: this collied, on the Tailnet.
-    let status = Status::read(&root.join("run")).unwrap().unwrap();
-    assert_eq!(
-        (status.version.as_str(), status.agents, status.network),
-        (
-            env!("CARGO_PKG_VERSION"),
-            vec!["echo".to_owned()],
-            Network::Joined {
-                name: "hnet".to_owned(),
-                addrs: vec![at],
-            }
-        )
-    );
+    says_it_joined(&root, "hnet", at);
     assert_eq!(
         std::fs::read_to_string(root.join("host")).unwrap().trim(),
         "Hnet"

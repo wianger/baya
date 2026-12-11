@@ -171,6 +171,30 @@ fn line(report: Report) -> String {
     }
 }
 
+/// Says who the host is, then each report, keeping the status with them,
+/// until the reports or the log end.
+async fn follow(
+    log: &mut Log,
+    host_line: &str,
+    standing: &mut Standing,
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<Report>,
+) {
+    if log.line(host_line).is_err() {
+        return;
+    }
+    if let Some(problem) = standing.write()
+        && log.line(&problem).is_err()
+    {
+        return;
+    }
+    while let Some(report) = seen.recv().await {
+        let problem = standing.heard(&report);
+        if log.line(&line(report)).is_err() || problem.is_some_and(|p| log.line(&p).is_err()) {
+            return;
+        }
+    }
+}
+
 /// `<root>/run/status.json`, kept up to date with the reports.
 struct Standing {
     run: PathBuf,
@@ -348,20 +372,7 @@ fn main() -> ExitCode {
                 let _ = warnings.send(Report::Offline(e));
             }
         });
-        if log.line(&host_line).is_err() {
-            return ExitCode::SUCCESS;
-        }
-        if let Some(problem) = standing.write()
-            && log.line(&problem).is_err()
-        {
-            return ExitCode::SUCCESS;
-        }
-        while let Some(report) = seen.recv().await {
-            let problem = standing.heard(&report);
-            if log.line(&line(report)).is_err() || problem.is_some_and(|p| log.line(&p).is_err()) {
-                break;
-            }
-        }
+        follow(&mut log, &host_line, &mut standing, &mut seen).await;
         ExitCode::SUCCESS
     })
 }
