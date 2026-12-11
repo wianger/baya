@@ -318,6 +318,7 @@ fn kind(event: &Event) -> &'static str {
         Event::TurnStarted { .. } => "TurnStarted",
         Event::TurnEnded { .. } => "TurnEnded",
         Event::PromptQueued(_) => "PromptQueued",
+        Event::PromptDropped(_) => "PromptDropped",
         Event::ApprovalRequested(_) => "ApprovalRequested",
         Event::ApprovalResolved(_) => "ApprovalResolved",
         Event::SubagentUpdate(_) => "SubagentUpdate",

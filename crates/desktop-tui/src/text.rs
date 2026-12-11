@@ -122,7 +122,8 @@ fn event(event: &Event) -> String {
         | Event::StateUpdate(_)
         | Event::TurnStarted { .. }
         | Event::TurnEnded { .. }
-        | Event::PromptQueued(_) => String::new(),
+        | Event::PromptQueued(_)
+        | Event::PromptDropped(_) => String::new(),
     }
 }
 

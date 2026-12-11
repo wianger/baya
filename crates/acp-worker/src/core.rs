@@ -463,21 +463,30 @@ impl Core {
     /// same prompt again gets the same answer and changes nothing.
     ///
     /// # Errors
-    /// [`WorkerError::Refused`] for an empty prompt.
+    /// [`WorkerError::Refused`] for an empty prompt, or one an abort
+    /// dropped.
     pub fn prompt(
         &mut self,
         id: PromptId,
         content: Vec<Block>,
     ) -> Result<WorkerReply, WorkerError> {
-        if let Some(Event::PromptQueued(known)) = self.entities.get(&EventKey::Prompt(id)) {
-            let target = known.turn_target;
-            return Ok(if target <= self.turn {
-                WorkerReply::PromptAccepted { turn: target }
-            } else {
-                WorkerReply::PromptQueued {
-                    turn_target: target,
-                }
-            });
+        match self.entities.get(&EventKey::Prompt(id)) {
+            Some(Event::PromptQueued(known)) => {
+                let target = known.turn_target;
+                return Ok(if target <= self.turn {
+                    WorkerReply::PromptAccepted { turn: target }
+                } else {
+                    WorkerReply::PromptQueued {
+                        turn_target: target,
+                    }
+                });
+            }
+            Some(Event::PromptDropped(_)) => {
+                return Err(WorkerError::Refused(
+                    "the prompt was dropped by an abort".to_owned(),
+                ));
+            }
+            _ => {}
         }
         if content.is_empty() {
             return Err(WorkerError::Refused("the prompt is empty".to_owned()));
@@ -533,17 +542,11 @@ impl Core {
         }
     }
 
-    /// Stops the running turn, if any, and drops the queue. The turn the
-    /// queued prompts waited for ends `Cancelled` without starting, so
-    /// they stay dropped across a restart.
+    /// Stops the running turn, if any, and drops the queue: each queued
+    /// prompt is marked dropped, so it stays dropped across a restart.
     pub fn abort(&mut self) -> WorkerReply {
-        if !self.queue.is_empty() {
-            self.queue.clear();
-            self.turn = TurnId(self.turn.0 + 1);
-            self.write(Event::TurnEnded {
-                turn: self.turn,
-                stop: Some(StopReason::Cancelled),
-            });
+        for id in std::mem::take(&mut self.queue) {
+            self.write(Event::PromptDropped(id));
         }
         self.cancel_running();
         WorkerReply::CancelSent

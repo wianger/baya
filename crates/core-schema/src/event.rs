@@ -44,6 +44,10 @@ pub enum Event {
         stop: Option<StopReason>,
     },
     PromptQueued(PromptQueued),
+    /// The queued prompt will never be sent: an abort dropped it. It takes
+    /// the prompt's place, so the prompt stays dropped across a restart
+    /// and its attachments can be collected.
+    PromptDropped(PromptId),
     ApprovalRequested(ApprovalRequested),
     ApprovalResolved(ApprovalResolved),
     SubagentUpdate(SubagentUpdate),
@@ -83,6 +87,7 @@ impl Event {
             Self::TurnStarted { turn } => EventKey::TurnStarted(*turn),
             Self::TurnEnded { turn, .. } => EventKey::TurnEnded(*turn),
             Self::PromptQueued(p) => EventKey::Prompt(p.id),
+            Self::PromptDropped(id) => EventKey::Prompt(*id),
             Self::ApprovalRequested(a) => EventKey::ApprovalRequest(a.request_id),
             Self::ApprovalResolved(a) => EventKey::ApprovalResolution(a.request_id),
             Self::SubagentUpdate(s) => EventKey::Subagent(s.id.clone()),
@@ -120,6 +125,7 @@ impl Event {
             | Self::StateUpdate(_)
             | Self::TurnStarted { .. }
             | Self::TurnEnded { .. }
+            | Self::PromptDropped(_)
             | Self::ApprovalRequested(_)
             | Self::ApprovalResolved(_)
             | Self::SubagentUpdate(_)

@@ -290,6 +290,7 @@ fn summary(event: &Event) -> String {
             p.turn_target.0,
             clip(&message_text(&p.content))
         ),
+        Event::PromptDropped(_) => "prompt dropped".to_owned(),
         Event::ApprovalRequested(a) => format!("approval asked: {}", clip(&a.context.title)),
         Event::ApprovalResolved(a) => format!("approval answered: {:?}", a.decision),
         Event::SubagentUpdate(_) => "subagent".to_owned(),

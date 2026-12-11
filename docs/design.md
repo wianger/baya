@@ -85,7 +85,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 ## 1. core-schema（L0）
 - ID：`DeviceId` 是不透明的规范标识：1–64 字节，只含 ASCII 字母、数字、`-`、`_`、`.`，构造与解码时校验，非法即拒绝。L0 不知道它从哪里来；把 Tailscale `StableNodeID` 映射成 `DeviceId` 只发生在 net-tailscale 内部；`SessionId` UUIDv7（调用方生成）；`TurnId` 每会话单调 u32；`FenceEpoch` u32；`BlobHash = BLAKE3(未压缩明文)`（与 zstd 等级无关）。
 - 每个持久事件带 `created_seq`（不可变，决定展示顺序）与 `updated_seq`（单调递增，增量同步游标）。
-- 事件族（全部可按偏序归约）：`MessageUpsert{id, role, blocks: Vec<Block{id, kind: Thinking|Text|Code|Image, content}>}`、`ToolCallUpsert`、`PlanUpsert`、`StateUpdate{field, value, updated_seq}`（每字段 LWW）、`TurnStarted{turn}`/`TurnEnded{turn, stop}`、`PromptQueued{turn_target}`、`ApprovalRequested{request_id, fence_epoch, context}`、`ApprovalResolved{request_id, fence_epoch, by_device, decision}`、`SubagentUpdate`、`BlobRef{hash, size, mime, preview}`。
+- 事件族（全部可按偏序归约）：`MessageUpsert{id, role, blocks: Vec<Block{id, kind: Thinking|Text|Code|Image, content}>}`、`ToolCallUpsert`、`PlanUpsert`、`StateUpdate{field, value, updated_seq}`（每字段 LWW）、`TurnStarted{turn}`/`TurnEnded{turn, stop}`、`PromptQueued{turn_target}`、`PromptDropped(prompt)`（abort 丢弃的排队提示，占据该提示的键）、`ApprovalRequested{request_id, fence_epoch, context}`、`ApprovalResolved{request_id, fence_epoch, by_device, decision}`、`SubagentUpdate`、`BlobRef{hash, size, mime, preview}`。
 - 瞬态：`LiveSnapshot{message_id, blocks 当前内存态, as_of_seq}`、`LiveDelta{message_id, block_id, byte_offset, text}`——只走 Ch1-Live，从不持久化。
 - 终端（路线 A）：`TermSnapshot{term_id, frame_no, cols, rows, cursor, modes, rows: Vec<Row>, images: Vec<ImagePlacement{blob}>}`、`TermDiff{term_id, base_frame, frame_no, changed_rows}`；`Row` = run-length 编码的 `Cell{grapheme, width: 1|2, style_id}` + 样式表。
 
@@ -605,7 +605,7 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 - `core-schema::collab`：`SessionRef`（文本形式 `<host hex>:<session hex>`，Agent 用它称呼会话）、`SpawnBudget`、`WorkspaceMode`、六个原语的请求与结果。`CoordRequest` 拆为 `Resource(ResourceRequest)` 与 `Session(SessionRequest)`，资源归仲裁者、会话归守护进程，两条路在类型上分开。`Deadlock.cycle` 改为 `Vec<SessionRef>`，为跨机环预留。
 - `SessionOrigin` 增加 `workspace`、`parent`、`budget`，分库 `info` 表与 `index.db` 的 `sessions` 表用同一组列存放（`store-sqlite::lineage`），reconcile 由分库恢复血缘。分库布局版本 3，索引版本 2。`index.db` 新增 `coord_claims`。
 - `host_trust.db` 先落地主机身份：Ed25519 私钥（主机的设备与 iroh 节点身份）。正文只说 `host_trust.db` 存 HostCert 等，没写主机私钥放哪；放在这里，因为它同样是不可重建的权威数据。Unix 上文件权限 0600；Windows 上继承用户配置目录的 ACL（只对本用户开放）。版本不符即报错，绝不重建。
-- worker 新增 `Status`（会话现状）与 `Abort`（取消运行中的 turn 并清空队列：队列等待的 turn 号以 `Cancelled` 记为结束，重启后不会复活）请求。`WORKER_SCHEMA_HASH` 改为 `static`：协议变大后，常量求值在每个使用方 crate 都触发 rustc 的 `long_running_const_eval`，`static` 只在 core-schema 内求值一次。
+- worker 新增 `Status`（会话现状）与 `Abort`（取消运行中的 turn 并清空队列；队列中的提示记为 `PromptDropped`，重启后不会复活。初版改为把队列等待的 turn 号记为 `Cancelled` 结束，2026-12-11 打磨时废除，见下）请求。`WORKER_SCHEMA_HASH` 改为 `static`：协议变大后，常量求值在每个使用方 crate 都触发 rustc 的 `long_running_const_eval`，`static` 只在 core-schema 内求值一次。
 - cockpitd 重写为 `daemon`：扫描与连接、仲裁、屏障、会话原语都在一个事件循环里，耗时工作（建工作区、查状态、读日志、算 diff）放到任务里，结果回到循环。
 
 正文未写明、按“更严格、更简单”补定的：
@@ -1125,3 +1125,12 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - 主机页与收件箱随每次往返时间更新重新分组（改为只取所需并去重）。
   - 列表滚动中不重排行（等手指离开）。
 - 收件箱标题旁加入标志（`branding/generate.py` 新生成 `:ui` 的 `collie_mark`）。按主机分组的会话卡片补上逐行绘制的边线；运行中的会话圆点会呼吸；主机未能连接时写“未能连接”而非“连接中”。未采纳：主机页摘要里显示“本机：…”，`me` 是设备 ID 而非可读名称。
+
+### 2026-12-11 · 打磨 Phase A：第二批正确性问题（与 Gemini 分别核实）
+
+- **端口一时被占的主机永远不上线**：`network::run` 只 listen 一次，失败后主机自称在运行，却永远不在网上。现在从 1 s 起重试，每次翻倍，上限 60 s，每次都报 warning。数据属于另一节点时仍拒绝上线。e2e 先占住端口再放开；未修复时该测试失败。
+- **Abort 写出顺序错乱的 `TurnEnded`**：有排队提示时，abort 先把 turn 号加一，再给一个从未开始的 turn 写 `TurnEnded(N+1, Cancelled)`。若 turn N 还在运行，归约器看到 `ended > started`，立刻把会话显示为空闲；随后 turn N 真正的 `TurnEnded` 也被忽略。现在 abort 为每个排队提示写 `PromptDropped(id)`，占据该提示的键：排队提示被丢弃，重启后不复活，附件可被回收，turn 号也不被占用。重发已丢弃的提示得 `Refused`。Gemini 建议用 `turn_target = TurnId(0)` 作墓碑，未采用：魔数不如显式事件。
+- **`--log` 下 daemon 的记录丢失**：`daemon::log` 只写 stderr，Windows 服务没有 stderr。现在 main 把它接到日志文件，写成 `note <text>`，与其他行同一次写入追加，不会互相穿插。
+- **身份不符的提示**指向 `collie reset-store`，而该命令只删其他构建写的存储。现在改为说明可行的两条路：以原主机身份重新登录，或把数据目录移走。
+- **审批 e2e 永远不会失败**：它 sleep 之后检查的是从未读取过的通知。现在改为在窗口内把通道读空；故意破坏 winner 过滤时测试会失败。
+- 顺带修了 `presence` 的偶发失败：并行测试 fork 出的子进程在 exec 前短暂共享锁文件。改为与相邻测试一样等它释放。

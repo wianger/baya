@@ -723,6 +723,7 @@ fn event_entry(event: &Event, asked: &Asked<'_>) -> EntryView {
         // The reducer keeps these out of the timeline.
         Event::MessageUpsert(_)
         | Event::PromptQueued(_)
+        | Event::PromptDropped(_)
         | Event::StateUpdate(_)
         | Event::TurnStarted { .. }
         | Event::TurnEnded { .. } => EntryView::Notice {

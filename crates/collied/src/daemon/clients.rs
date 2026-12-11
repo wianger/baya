@@ -177,7 +177,10 @@ where
         row.updated_at = UnixMillis(now_ms());
         match &persisted.event {
             Event::StateUpdate(StateField::Title(title)) => row.title.clone_from(title),
-            Event::TurnStarted { .. } | Event::TurnEnded { .. } | Event::PromptQueued(_) => {
+            Event::TurnStarted { .. }
+            | Event::TurnEnded { .. }
+            | Event::PromptQueued(_)
+            | Event::PromptDropped(_) => {
                 self.ask_status(session);
             }
             _ => {}

@@ -618,7 +618,8 @@ fn event(
         | Event::StateUpdate(_)
         | Event::TurnStarted { .. }
         | Event::TurnEnded { .. }
-        | Event::PromptQueued(_) => Vec::new(),
+        | Event::PromptQueued(_)
+        | Event::PromptDropped(_) => Vec::new(),
     }
 }
 

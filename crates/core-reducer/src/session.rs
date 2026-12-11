@@ -262,7 +262,7 @@ impl Session {
                 {
                     queued_prompts.push(prompt.clone());
                 }
-                Event::PromptQueued(_) => {}
+                Event::PromptQueued(_) | Event::PromptDropped(_) => {}
                 Event::StateUpdate(field) => {
                     state.insert(field.key(), field.clone());
                 }

@@ -380,3 +380,74 @@ fn unmapped_messages_become_visible_notices() {
     core.apply(Canonical::State(StateField::Title("t".to_owned())), NOW);
     assert_eq!(core.take_effects().persisted.len(), 2);
 }
+
+#[test]
+fn an_abort_drops_the_queue_and_ends_only_the_running_turn() {
+    let rng = Arc::new(SeqRng::new(3));
+    let mut first = Core::start(Vec::new(), None, Steering::Native, rng.clone());
+    first.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    first.prompt(pid(1), text("go")).unwrap();
+    activity(&mut first, Activity::Running);
+    first.prompt(pid(2), text("later")).unwrap();
+    first.take_effects();
+
+    assert_eq!(first.abort(), WorkerReply::CancelSent);
+    let aborted = events(&mut first);
+    assert!(
+        aborted.contains(&Event::PromptDropped(pid(2))),
+        "{aborted:?}"
+    );
+    assert!(
+        !aborted.iter().any(|e| matches!(e, Event::TurnEnded { .. })),
+        "{aborted:?}"
+    );
+    // Turn 1 runs until the agent stops it, then ends as itself.
+    assert_eq!(first.running_turn(), Some(TurnId(1)));
+    activity(
+        &mut first,
+        Activity::Idle {
+            stop: Some(StopReason::Cancelled),
+        },
+    );
+    assert_eq!(first.running_turn(), None);
+    assert!(events(&mut first).contains(&Event::TurnEnded {
+        turn: TurnId(1),
+        stop: Some(StopReason::Cancelled),
+    }));
+    // The dropped prompt is not taken again, and no turn number was spent.
+    assert!(matches!(
+        first.prompt(pid(2), text("later")),
+        Err(WorkerError::Refused(_))
+    ));
+    assert_eq!(
+        first.prompt(pid(3), text("next")),
+        Ok(WorkerReply::PromptAccepted { turn: TurnId(2) })
+    );
+    first.take_effects();
+
+    // It stays dropped across a restart.
+    let log = first.entities().since(core_schema::ids::Seq(0));
+    let meta = first.meta(NOW);
+    let mut second = Core::start(log, Some(meta), Steering::Native, rng);
+    second.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    let agent = second.take_effects().agent;
+    assert!(
+        !agent.iter().any(|c| matches!(
+            c,
+            AgentCommand::Prompt { prompts, .. } if prompts.iter().any(|(id, _)| *id == pid(2))
+        )),
+        "{agent:?}"
+    );
+}
+
+#[test]
+fn an_abort_before_the_agent_is_ready_writes_no_turn() {
+    let mut core = Core::start(Vec::new(), None, Steering::Native, Arc::new(SeqRng::new(4)));
+    core.prompt(pid(1), text("early")).unwrap();
+    core.take_effects();
+    core.abort();
+    let aborted = events(&mut core);
+    assert_eq!(aborted, vec![Event::PromptDropped(pid(1))]);
+    core.agent_ready(info(), "agent-1".to_owned(), Steering::Native);
+    assert_eq!(core.take_effects().agent, Vec::new());
+}
