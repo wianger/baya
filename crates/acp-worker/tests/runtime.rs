@@ -323,7 +323,7 @@ async fn a_grant_no_one_waits_for_is_given_back() {
             arbiter: true,
         },
     );
-    let holding = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let holding = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let FromWorker::Holding { resources } = arbiter.recv().await.unwrap() {
                 return resources;
