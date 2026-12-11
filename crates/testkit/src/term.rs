@@ -68,6 +68,19 @@ impl FakeTerminalRuntime {
         self.0.lock().expect("fake runtime lock")
     }
 
+    /// Ends every attachment to `id`, the terminal running on (as when
+    /// the runtime's connection drops).
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    pub fn detach(&self, id: TermId) {
+        self.state()
+            .term(id)
+            .expect("the terminal exists")
+            .attachments
+            .clear();
+    }
+
     /// Writes program output to every attachment.
     ///
     /// # Panics

@@ -192,9 +192,14 @@ where
             Chase::Open(paths) if !paths.is_empty() => {
                 let probes = self.probe(origin, &[origin], paths, core_schema::control::PROBE_HOPS);
                 let msgs = self.msgs.clone();
+                let generation = self.conns.get(&then.ticket().session).map(|c| c.generation);
                 tokio::spawn(async move {
                     let cycle = probes.await;
-                    let _ = msgs.send(Msg::Chased { then, cycle });
+                    let _ = msgs.send(Msg::Chased {
+                        then,
+                        generation,
+                        cycle,
+                    });
                 });
                 true
             }

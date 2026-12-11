@@ -140,8 +140,11 @@ where
                 },
                 TermUp::Attach { term } => match self.inner.screen(term).await {
                     Ok(screen) => {
-                        let task = tokio::spawn(view(screen.clone(), tx.clone())).abort_handle();
-                        if let Some(old) = viewers.insert(term, Viewer { screen, task }) {
+                        let viewer = Viewer {
+                            screen: Arc::downgrade(&screen),
+                            task: tokio::spawn(view(screen, tx.clone())).abort_handle(),
+                        };
+                        if let Some(old) = viewers.insert(term, viewer) {
                             old.task.abort();
                         }
                         Ok(true)
@@ -158,15 +161,15 @@ where
                     if bytes.len() > MAX_INPUT {
                         Err(format!("{} bytes of input in one frame", bytes.len()))
                     } else {
-                        Ok(match viewers.get(&term) {
-                            Some(viewer) => viewer.screen.control(Control::Input(bytes)),
+                        Ok(match viewers.get(&term).and_then(|v| v.screen.upgrade()) {
+                            Some(screen) => screen.control(Control::Input(bytes)),
                             None => not_attached(&tx, term).await,
                         })
                     }
                 }
                 TermUp::Resize { term, cols, rows } => match size(cols, rows) {
-                    Ok(()) => Ok(match viewers.get(&term) {
-                        Some(viewer) => viewer.screen.control(Control::Resize(cols, rows)),
+                    Ok(()) => Ok(match viewers.get(&term).and_then(|v| v.screen.upgrade()) {
+                        Some(screen) => screen.control(Control::Resize(cols, rows)),
                         None => not_attached(&tx, term).await,
                     }),
                     Err(why) => Err(why),
@@ -230,7 +233,11 @@ where
     async fn screen(&self, term: TermId) -> Result<Arc<Screen>, String> {
         let mut screens = self.screens.lock().await;
         screens.retain(|_, s| s.strong_count() > 0);
-        if let Some(screen) = screens.get(&term).and_then(Weak::upgrade) {
+        // A screen whose terminal can no longer be watched is not shared:
+        // the terminal is attached afresh.
+        if let Some(screen) = screens.get(&term).and_then(Weak::upgrade)
+            && screen.ended.borrow().is_none()
+        {
             return Ok(screen);
         }
         let attachment = self
@@ -344,8 +351,10 @@ async fn tell_list(mut listing: watch::Receiver<Listing>, tx: mpsc::Sender<Vec<u
 }
 
 /// One client's view of a screen.
+/// A client watching a terminal. The view task holds the screen: once it
+/// ends (the terminal did), nothing keeps the screen or its thread alive.
 struct Viewer {
-    screen: Arc<Screen>,
+    screen: Weak<Screen>,
     task: AbortHandle,
 }
 
@@ -516,5 +525,49 @@ fn render(
         if let Some(engine) = &engine {
             numbered.send_replace(engine.frame_no());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use core_ports::RunSpec;
+    use testkit::{FakeTerminalRuntime, FakeVtEngine};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_screen_that_ended_is_not_handed_out_again() {
+        let runtime = FakeTerminalRuntime::default();
+        let term = runtime
+            .run(RunSpec {
+                argv: vec!["sh".to_owned()],
+                cwd: "/".to_owned(),
+                env: BTreeMap::new(),
+                labels: BTreeMap::new(),
+                cols: 20,
+                rows: 5,
+            })
+            .await
+            .unwrap()
+            .id;
+        let engines: Engines =
+            Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
+        let terms = Terms::start(runtime.clone(), engines);
+        let first = terms.inner.screen(term).await.unwrap();
+
+        // Its attachment ends while the terminal runs on.
+        runtime.detach(term);
+        let mut ended = first.ended.clone();
+        tokio::time::timeout(Duration::from_secs(5), ended.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Whoever attaches next gets the terminal attached afresh.
+        let again = terms.inner.screen(term).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert!(again.ended.borrow().is_none());
     }
 }

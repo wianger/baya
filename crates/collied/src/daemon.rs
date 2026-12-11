@@ -224,8 +224,10 @@ enum Msg {
         result: Option<core_schema::collab::Waited>,
     },
     /// The probes before `then` came back: the cycle one found, if any.
+    /// `generation`: the asking worker's connection when it asked.
     Chased {
         then: Then,
+        generation: Option<u64>,
         cycle: Option<Vec<SessionRef>>,
     },
     /// Another host's answer to a primitive forwarded there; `wait` is
@@ -991,7 +993,13 @@ where
                 }
                 self.answer(to, outcome);
             }
-            Msg::Chased { then, cycle } => match (cycle, then) {
+            // The worker that asked is gone, or was replaced, while the
+            // probes ran: nothing is granted to, or waited for, a request no
+            // one makes any more.
+            Msg::Chased {
+                then, generation, ..
+            } if self.conns.get(&then.ticket().session).map(|c| c.generation) != generation => {}
+            Msg::Chased { then, cycle, .. } => match (cycle, then) {
                 (Some(cycle), then) => {
                     self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
                 }
