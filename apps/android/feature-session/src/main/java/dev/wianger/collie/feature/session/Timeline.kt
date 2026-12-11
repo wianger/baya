@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -80,6 +81,7 @@ import dev.wianger.collie.ui.CodeBlock
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieColors
 import dev.wianger.collie.ui.CollieMotion
+import dev.wianger.collie.ui.CopyButton
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.Markdown
 import dev.wianger.collie.ui.Shimmer
@@ -686,38 +688,91 @@ private fun ToolBody(
     }
 }
 
+/** How many lines of a patch show until it is opened. */
+private const val DIFF_LINES = 40
+
+/** The lines of [patch] to show: all of them when [whole], else the first [DIFF_LINES]; and how many are left out. */
+internal fun diffShown(
+    patch: String,
+    whole: Boolean,
+): Pair<List<String>, Int> {
+    val lines = patch.trimEnd('\n').lines()
+    return if (whole || lines.size <= DIFF_LINES) lines to 0 else lines.take(DIFF_LINES) to lines.size - DIFF_LINES
+}
+
+/**
+ * The files a tool changed, and its patch: one text, coloured by line, the first [DIFF_LINES]
+ * lines until tapped open; the header copies the whole patch.
+ */
 @Composable
 private fun Diff(
     files: List<String>,
     patch: String?,
 ) {
     val colors = Tokens.colors
-    Text(files.joinToString("\n"), style = CodeStyle)
-    patch?.let { text ->
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.codeBackground)
-                .horizontalScroll(rememberScrollState())
-                .padding(8.dp),
-        ) {
-            for (line in text.lines()) {
+    val scheme = MaterialTheme.colorScheme
+    var whole by rememberSaveable { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.codeBackground)
+            .animateContentSize(),
+    ) {
+        DisableSelection {
+            Row(
+                Modifier.fillMaxWidth().background(scheme.onSurface.copy(alpha = 0.04f)).padding(start = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    line,
-                    style = CodeStyle,
-                    softWrap = false,
-                    color =
-                        when {
-                            line.startsWith(
-                                "+++",
-                            ) ||
-                                line.startsWith("---") -> MaterialTheme.colorScheme.onSurfaceVariant
-                            line.startsWith("+") -> colors.added
-                            line.startsWith("-") -> colors.removed
-                            line.startsWith("@@") -> MaterialTheme.colorScheme.primary
-                            else -> Color.Unspecified
-                        },
+                    files.joinToString("\n"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                )
+                if (patch != null) CopyButton(patch, files.firstOrNull() ?: "patch")
+            }
+        }
+        if (patch == null) return@Column
+        val (lines, hidden) = remember(patch, whole) { diffShown(patch, whole) }
+        val text =
+            remember(lines, colors, scheme) {
+                buildAnnotatedString {
+                    lines.forEachIndexed { n, line ->
+                        if (n > 0) append('\n')
+                        val color =
+                            when {
+                                line.startsWith("+++") || line.startsWith("---") -> scheme.onSurfaceVariant
+                                line.startsWith("+") -> colors.added
+                                line.startsWith("-") -> colors.removed
+                                line.startsWith("@@") -> scheme.primary
+                                else -> Color.Unspecified
+                            }
+                        withStyle(SpanStyle(color = color)) { append(line) }
+                    }
+                }
+            }
+        Text(
+            text,
+            style = CodeStyle,
+            softWrap = false,
+            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(10.dp),
+        )
+        if (hidden > 0 || whole) {
+            DisableSelection {
+                Text(
+                    if (whole) {
+                        stringResource(R.string.diff_fewer)
+                    } else {
+                        pluralStringResource(R.plurals.diff_more, hidden, hidden)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.primary,
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { whole = !whole }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                 )
             }
         }

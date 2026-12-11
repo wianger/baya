@@ -113,4 +113,9 @@
         <item quantity="other">%d failed</item>
     </plurals>
     <string name="approval_failed">Not sent: %1$s</string>
+    <plurals name="diff_more">
+        <item quantity="one">Show %d more line</item>
+        <item quantity="other">Show %d more lines</item>
+    </plurals>
+    <string name="diff_fewer">Show fewer lines</string>
 </resources>

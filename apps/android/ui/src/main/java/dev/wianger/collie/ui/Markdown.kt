@@ -396,7 +396,7 @@ fun CodeBlock(
 
 /** Copies [code]; it turns into "copied" for a moment where the thumb is. */
 @Composable
-private fun CopyButton(
+fun CopyButton(
     code: String,
     label: String,
 ) {
