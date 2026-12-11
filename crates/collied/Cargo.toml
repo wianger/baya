@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+collie-config = { path = "../collie-config" }
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
 getrandom = { version = "0.4", features = ["std"] }

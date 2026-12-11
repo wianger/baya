@@ -9,7 +9,6 @@
 
 pub mod arbiter;
 pub mod collab;
-pub mod config;
 pub mod daemon;
 pub mod front;
 pub mod launch;

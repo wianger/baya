@@ -28,7 +28,22 @@ use term_herdr::{HcCommand, HerdrRuntime};
 use term_vt::GhosttyEngine;
 use tokio::sync::mpsc;
 
-const USAGE: &str = "usage: collie-desktop --root <data dir>";
+/// The first line of [`HELP`], and where the rest is.
+fn usage() -> String {
+    format!(
+        "{}; --help says more",
+        HELP.lines().next().unwrap_or_default()
+    )
+}
+
+const HELP: &str = "usage: collie-desktop [--root <data dir>]
+
+This host's sessions and terminals, in the terminal.
+
+  --root <dir>   the host's data directory (~/.collie; %LOCALAPPDATA%\\Collie
+                 on Windows)
+  --version      print the version
+  -h, --help     print this";
 
 #[expect(clippy::print_stderr, reason = "said once the terminal is restored")]
 fn fail(message: &str) -> ExitCode {
@@ -38,18 +53,21 @@ fn fail(message: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--version"] {
-        let mut out = std::io::stdout();
-        let _ = writeln!(out, "collie-desktop {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    let [flag, root] = args.as_slice() else {
-        return fail(USAGE);
+    let said = |text: &str| {
+        let _ = writeln!(std::io::stdout(), "{text}");
+        ExitCode::SUCCESS
     };
-    if flag != "--root" {
-        return fail(USAGE);
-    }
-    let root = PathBuf::from(root);
+    let given = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--version"] => return said(&format!("collie-desktop {}", env!("CARGO_PKG_VERSION"))),
+        ["-h" | "--help"] => return said(HELP),
+        [] => None,
+        ["--root", root] => Some(PathBuf::from(root)),
+        _ => return fail(&usage()),
+    };
+    let root = match collie_config::root(given) {
+        Ok(root) => root,
+        Err(e) => return fail(&e),
+    };
     let host = match StoreRoot::new(&root).host() {
         Ok(host) => host,
         Err(e) => return fail(&e.to_string()),

@@ -27,7 +27,24 @@ use core_schema::hex::hex;
 use ipc_local::LocalIpc;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
-const USAGE: &str = "usage: collied --root <data dir> [--log <file>]";
+/// The first line of [`HELP`], and where the rest is.
+fn usage() -> String {
+    format!(
+        "{}; --help says more",
+        HELP.lines().next().unwrap_or_default()
+    )
+}
+
+const HELP: &str = "usage: collied [--root <data dir>] [--log <file>]
+
+Runs this host: its agents' sessions, and its links to the phone and the
+other hosts. Usually started by `collie service install`.
+
+  --root <dir>   the data directory (~/.collie; %LOCALAPPDATA%\\Collie on
+                 Windows)
+  --log <file>   write to <file> instead of the standard output
+  --version      print the version
+  -h, --help     print this";
 /// A log this large is set aside when collied starts.
 const LOG_KEEP: u64 = 8 << 20;
 
@@ -174,21 +191,24 @@ const fn with_remote_desktop(daemon: daemon::Daemon<LocalIpc>) -> daemon::Daemon
 /// The data directory and the log file; `Err` once collied has nothing
 /// more to do (it printed its version, or the usage).
 fn arguments() -> Result<(PathBuf, Option<PathBuf>), ExitCode> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["--version"] => {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "collied {}", env!("CARGO_PKG_VERSION"));
-            Err(ExitCode::SUCCESS)
+    let said = |text: &str| {
+        let _ = writeln!(std::io::stdout(), "{text}");
+        Err(ExitCode::SUCCESS)
+    };
+    let (mut root, mut log) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), args.next()) {
+            ("--version", None) => return said(&format!("collied {}", env!("CARGO_PKG_VERSION"))),
+            ("-h" | "--help", None) => return said(HELP),
+            ("--root", Some(dir)) if root.is_none() => root = Some(PathBuf::from(dir)),
+            ("--log", Some(file)) if log.is_none() => log = Some(PathBuf::from(file)),
+            _ => return Err(fail(&usage())),
         }
-        ["--root", root] => Ok((PathBuf::from(root), None)),
-        ["--root", root, "--log", log] => Ok((PathBuf::from(root), Some(PathBuf::from(log)))),
-        _ => Err(fail(USAGE)),
+    }
+    match collie_config::root(root) {
+        Ok(root) => Ok((root, log)),
+        Err(e) => Err(fail(&e)),
     }
 }
 
@@ -217,7 +237,7 @@ fn main() -> ExitCode {
         Err(e) => return stop(&mut log, &format!("cannot find collied itself: {e}")),
     };
     runtime.block_on(async move {
-        let config = match collied::config::Config::load(&root) {
+        let config = match collie_config::Config::load(&root) {
             Ok(config) => config,
             Err(e) => return stop(&mut log, &e.to_string()),
         };

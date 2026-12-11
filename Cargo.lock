@@ -617,9 +617,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "collie-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "collied"
 version = "0.1.0"
 dependencies = [
+ "collie-config",
  "core-ports",
  "core-schema",
  "getrandom 0.4.3",
@@ -907,6 +917,7 @@ name = "desktop-tui"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "collie-config",
  "core-ports",
  "core-reducer",
  "core-schema",
@@ -914,7 +925,6 @@ dependencies = [
  "ipc-local",
  "pulldown-cmark",
  "ratatui",
- "serde",
  "similar",
  "store-sqlite",
  "streaming-iterator",
@@ -923,7 +933,6 @@ dependencies = [
  "term-vt",
  "testkit",
  "tokio",
- "toml",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",

@@ -43,8 +43,15 @@ pub fn known(peer: &Peer) -> KnownPeer {
 /// # Errors
 /// The configuration has no `[tailnet]`, or this device is not a host of
 /// the Tailnet.
-pub async fn join(config: Option<TailnetConfig>) -> Result<Tailnet, String> {
+pub async fn join(config: Option<collie_config::Tailnet>) -> Result<Tailnet, String> {
     let config = config.ok_or("collie.toml has no [tailnet]: the host cannot join the network")?;
+    let config = TailnetConfig {
+        users: config.users,
+        host_tag: config.host_tag,
+        localapi: config
+            .localapi
+            .unwrap_or_else(net_tailscale::default_endpoint),
+    };
     Tailnet::start(config, PeerRole::Host, LinkConfig::default())
         .await
         .map_err(|e| e.to_string())

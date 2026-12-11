@@ -1,4 +1,5 @@
-//! The host's configuration, `<root>/collie.toml` (design §7):
+//! A host's data directory, and its configuration `<root>/collie.toml`
+//! (design §7):
 //!
 //! ```toml
 //! [agents.claude]
@@ -16,6 +17,9 @@
 //! host_tag = "tag:collie-host"  # optional, this default
 //! localapi = "/var/run/tailscale/tailscaled.sock"  # optional, the platform's
 //! ```
+//!
+//! Every Collie program on a host reads it here: collied acts on it,
+//! `collie` writes and checks it, `collie-desktop` finds the terminals.
 //!
 //! What the host is called and which hosts there are both come from the
 //! Tailnet; neither is configured here.
@@ -38,7 +42,62 @@ pub struct Config {
     #[serde(default)]
     pub terminal: Terminal,
     /// Who is who on the Tailnet; required to go on it.
-    pub tailnet: Option<net_tailscale::TailnetConfig>,
+    pub tailnet: Option<Tailnet>,
+}
+
+/// The `[tailnet]` table.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tailnet {
+    /// Tailnet user IDs whose untagged devices are clients.
+    pub users: Vec<i64>,
+    /// Marks the Collie hosts.
+    #[serde(default = "default_host_tag")]
+    pub host_tag: String,
+    /// tailscaled's LocalAPI, if not where the platform puts it: a socket
+    /// path on Unix, a pipe name on Windows.
+    pub localapi: Option<String>,
+}
+
+/// The tag that marks Collie hosts, unless `[tailnet] host_tag` says
+/// otherwise.
+pub const HOST_TAG: &str = "tag:collie-host";
+
+fn default_host_tag() -> String {
+    HOST_TAG.to_owned()
+}
+
+/// The configuration's file name under the data directory.
+pub const FILE: &str = "collie.toml";
+
+/// The data directory: `given`, else `~/.collie` (`%LOCALAPPDATA%\Collie`
+/// on Windows).
+///
+/// # Errors
+/// Nothing was given and the user's home cannot be found.
+pub fn root(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    root_in(given, cfg!(windows), |var| std::env::var_os(var))
+}
+
+fn root_in(
+    given: Option<PathBuf>,
+    windows: bool,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(root) = given {
+        return Ok(root);
+    }
+    let (var, under) = if windows {
+        ("LOCALAPPDATA", "Collie")
+    } else {
+        ("HOME", ".collie")
+    };
+    match env(var) {
+        Some(base) if !base.is_empty() => Ok(PathBuf::from(base).join(under)),
+        _ => Err(format!(
+            "{var} is not set: give the data directory with --root"
+        )),
+    }
 }
 
 /// Where agents' terminals run (the v1 `terminal` capability).
@@ -89,7 +148,7 @@ impl Config {
     /// # Errors
     /// The file is unreadable or invalid.
     pub fn load(root: &Path) -> Result<Self, ConfigError> {
-        let path = root.join("collie.toml");
+        let path = root.join(FILE);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -180,6 +239,31 @@ mod tests {
         let tailnet = config.tailnet.unwrap();
         assert_eq!(tailnet.users, [7]);
         assert_eq!(tailnet.host_tag, "tag:h");
+    }
+
+    #[test]
+    fn the_data_directory_is_given_or_the_users_own() {
+        let env = |var: &str| match var {
+            "HOME" => Some("/home/me".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\me\AppData\Local".into()),
+            _ => None,
+        };
+        let given = Some(PathBuf::from("/srv/collie"));
+        assert_eq!(
+            root_in(given.clone(), false, env),
+            Ok(PathBuf::from("/srv/collie"))
+        );
+        assert_eq!(root_in(given, true, env), Ok(PathBuf::from("/srv/collie")));
+        assert_eq!(
+            root_in(None, false, env),
+            Ok(PathBuf::from("/home/me").join(".collie"))
+        );
+        assert_eq!(
+            root_in(None, true, env),
+            Ok(PathBuf::from(r"C:\Users\me\AppData\Local").join("Collie"))
+        );
+        let empty = |_: &str| Some(std::ffi::OsString::new());
+        assert!(root_in(None, false, empty).unwrap_err().contains("--root"));
     }
 
     #[test]

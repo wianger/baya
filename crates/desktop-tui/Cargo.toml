@@ -12,6 +12,7 @@ name = "collie-desktop"
 path = "src/main.rs"
 
 [dependencies]
+collie-config = { path = "../collie-config" }
 base64 = { workspace = true }
 core-ports = { path = "../core-ports" }
 core-reducer = { path = "../core-reducer" }
@@ -20,12 +21,10 @@ ipc-local = { path = "../ipc-local" }
 getrandom = { version = "0.4", features = ["std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
-serde = { workspace = true }
 similar = { version = "2.7", features = ["unicode"] }
 store-sqlite = { path = "../store-sqlite" }
 streaming-iterator = "0.1"
 term-herdr = { path = "../term-herdr" }
-toml = { workspace = true }
 term-vt = { path = "../term-vt" }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"

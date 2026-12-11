@@ -6,26 +6,18 @@ use std::net::IpAddr;
 
 use core_schema::control::PeerRole;
 use core_schema::ids::DeviceId;
-use serde::Deserialize;
 
 use crate::localapi::{PeerStatus, WhoIsNode};
 
-/// The `[tailnet]` table of a host's configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Who is who on the Tailnet, and where tailscaled answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailnetConfig {
     /// Tailnet user IDs whose untagged devices are clients.
     pub users: Vec<i64>,
     /// Marks the Collie hosts.
-    #[serde(default = "default_host_tag")]
     pub host_tag: String,
     /// tailscaled's LocalAPI: a socket path on Unix, a pipe name on Windows.
-    #[serde(default = "crate::localapi::http::default_endpoint")]
     pub localapi: String,
-}
-
-fn default_host_tag() -> String {
-    "tag:collie-host".to_owned()
 }
 
 /// A node of the Tailnet in a Collie role.
@@ -109,9 +101,13 @@ pub(crate) fn device_id(stable_id: &str) -> Option<DeviceId> {
 mod tests {
     use super::*;
 
-    /// User 1, every other field defaulted.
+    /// User 1, hosts tagged as by default.
     fn config() -> TailnetConfig {
-        serde_json::from_str(r#"{"users":[1]}"#).unwrap()
+        TailnetConfig {
+            users: vec![1],
+            host_tag: "tag:collie-host".to_owned(),
+            localapi: crate::default_endpoint(),
+        }
     }
 
     #[test]

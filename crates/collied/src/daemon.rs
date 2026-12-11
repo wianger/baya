@@ -43,9 +43,9 @@ use tokio::time::Instant;
 
 use crate::arbiter::{Answer, Arbiter, Change, Ticket};
 use crate::collab::{self, Until};
-use crate::config::Config;
 use crate::launch::{self, Launch, Plan};
 use crate::link::{self, Heard, Link};
+use collie_config::Config;
 pub use hosts::PROBE_HOP;
 
 /// How long the first scan's workers have to report what they hold.

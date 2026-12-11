@@ -12,38 +12,14 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 /// The herdr core collied uses: `[terminal] hc` in `<root>/collie.toml`,
-/// else `hc` on `PATH`. The rest of the file is collied's, which checks it.
+/// else `hc` on `PATH`.
 ///
 /// # Errors
-/// The file is unreadable or not TOML, or `hc` is not a path.
+/// The file is unreadable or invalid.
 pub fn hc(root: &Path) -> Result<PathBuf, String> {
-    #[derive(serde::Deserialize)]
-    struct File {
-        #[serde(default)]
-        terminal: Terminal,
-    }
-    #[derive(serde::Deserialize)]
-    struct Terminal {
-        #[serde(default = "bare")]
-        hc: PathBuf,
-    }
-    impl Default for Terminal {
-        fn default() -> Self {
-            Self { hc: bare() }
-        }
-    }
-    fn bare() -> PathBuf {
-        PathBuf::from("hc")
-    }
-    let path = root.join("collie.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bare()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    toml::from_str::<File>(&text)
-        .map(|file| file.terminal.hc)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    collie_config::Config::load(root)
+        .map(|config| config.terminal.hc)
+        .map_err(|e| e.to_string())
 }
 
 /// The first and the longest wait before the runtime is tried again.
