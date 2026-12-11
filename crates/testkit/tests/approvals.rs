@@ -84,7 +84,7 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
         })
         .await;
     assert_eq!(cancelled, (host, request_id));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    winner.drain(Duration::from_millis(300)).await;
     assert!(
         !winner
             .notices

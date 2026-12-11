@@ -190,6 +190,19 @@ impl Phone {
         phone
     }
 
+    /// Takes in every notice the host sends within `window`: what a test
+    /// says was never sent must have had the time to arrive.
+    pub(crate) async fn drain(&mut self, window: Duration) {
+        let until = tokio::time::Instant::now() + window;
+        while let Ok(frame) = tokio::time::timeout_at(until, self.ch0.recv()).await {
+            let frame = frame.unwrap().expect("the host closed Ch0");
+            match codec::decode(&frame).unwrap() {
+                Control::Notice(notice) => self.keep(notice),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
     /// The link drops.
     pub(crate) fn lose(&self) {
         self.link.lose();
