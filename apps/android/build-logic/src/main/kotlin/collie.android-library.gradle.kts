@@ -1,4 +1,4 @@
-// Every Android library module: SDK levels, Java target, ktlint.
+// Every Android library module: SDK levels, Java target, ktlint, lint.
 plugins {
     id("com.android.library")
     id("org.jlleitschuh.gradle.ktlint")
@@ -14,6 +14,14 @@ android {
     compileOptions {
         sourceCompatibility = CollieSdk.JAVA
         targetCompatibility = CollieSdk.JAVA
+    }
+    lint {
+        // A finding is fixed or suppressed where it is, with the reason.
+        warningsAsErrors = true
+        abortOnError = true
+        // Whether a newer library is out changes by the day, not with the
+        // code: dependency upgrades are their own work.
+        disable += setOf("GradleDependency", "NewerVersionAvailable", "AndroidGradlePluginVersion")
     }
 }
 

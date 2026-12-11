@@ -155,9 +155,9 @@ private fun MarkdownBlock(
                         else -> MaterialTheme.typography.titleSmall
                     },
             )
-        is FencedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), node.info.takeIf { it.isNotBlank() })
-        is IndentedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), null)
-        is HtmlBlock -> CodeBlock(node.literal.trimEnd('\n'), null)
+        is FencedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), language = node.info.takeIf { it.isNotBlank() })
+        is IndentedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'))
+        is HtmlBlock -> CodeBlock(node.literal.trimEnd('\n'))
         is BlockQuote ->
             // As tall as what it quotes: the bar spans every line.
             Row(Modifier.height(IntrinsicSize.Min)) {
@@ -202,8 +202,8 @@ private fun ListBlock(
 @Composable
 fun CodeBlock(
     code: String,
-    language: String? = null,
     modifier: Modifier = Modifier,
+    language: String? = null,
 ) {
     val colors = Collie.colors
     val body: @Composable (Modifier) -> Unit = {

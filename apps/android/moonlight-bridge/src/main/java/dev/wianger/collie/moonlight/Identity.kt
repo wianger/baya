@@ -1,5 +1,6 @@
 package dev.wianger.collie.moonlight
 
+import android.annotation.SuppressLint
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.math.BigInteger
@@ -132,7 +133,12 @@ internal class KeystoreIdentity private constructor(
     }
 }
 
-/** Trusts exactly [pinned]: the certificate the streamer gave while pairing. */
+/**
+ * Trusts exactly [pinned]: the certificate the streamer gave while pairing. A self-signed
+ * streamer has no chain to check, so the platform's validation cannot apply; this refuses
+ * anything else rather than trusting more.
+ */
+@SuppressLint("CustomX509TrustManager")
 internal class PinnedTrust(
     private val pinned: X509Certificate,
 ) : X509TrustManager {

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="inbox_title">Inbox</string>
     <string name="inbox_search">Search</string>
     <string name="inbox_search_hint">Search what sessions said</string>
@@ -12,7 +12,8 @@
     <string name="inbox_running">Running</string>
     <string name="inbox_idle">Idle</string>
     <string name="inbox_ended">Ended</string>
-    <string name="inbox_queued">%1$d queued</string>
+    <!-- "Queued" is an adjective here: the same for one and for many. -->
+    <string name="inbox_queued" tools:ignore="PluralsCandidate">%1$d queued</string>
     <string name="inbox_stale">Already decided elsewhere.</string>
     <string name="inbox_refused">Not decided: %1$s</string>
     <string name="new_title">New session</string>

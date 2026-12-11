@@ -24,7 +24,7 @@
     <string name="terminal_cell">Cell</string>
     <string name="terminal_surface">Surface</string>
     <string name="terminal_atlas">Atlas</string>
-    <string name="terminal_atlas_value">%1$d glyphs · %2$d mask + %3$d colour pages · %4$d evicted · %5$d overflowed</string>
+    <string name="terminal_atlas_value">glyphs %1$d · mask pages %2$d · colour pages %3$d · evicted %4$d · overflowed %5$d</string>
     <string name="terminal_frames">Frames</string>
     <string name="terminal_frames_value">%1$d · last %2$d µs</string>
     <string name="terminal_font_size">Font size: %1$d sp</string>

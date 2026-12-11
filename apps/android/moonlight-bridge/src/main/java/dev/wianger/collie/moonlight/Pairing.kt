@@ -1,5 +1,6 @@
 package dev.wianger.collie.moonlight
 
+import android.annotation.SuppressLint
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -114,7 +115,11 @@ internal class Pairing(
 
         fun sha256(data: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(data)
 
-        /** AES-128 block by block, the input zero-padded to whole blocks, as GameStream does. */
+        /**
+         * AES-128 block by block, the input zero-padded to whole blocks, as GameStream does:
+         * ECB is the pairing protocol's, not a choice.
+         */
+        @SuppressLint("GetInstance")
         fun aes(
             mode: Int,
             key: SecretKeySpec,

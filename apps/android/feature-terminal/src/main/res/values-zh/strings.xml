@@ -24,7 +24,7 @@
     <string name="terminal_cell">单元格</string>
     <string name="terminal_surface">表面</string>
     <string name="terminal_atlas">图集</string>
-    <string name="terminal_atlas_value">%1$d 个字形 · %2$d 灰度页 + %3$d 彩色页 · 淘汰 %4$d · 溢出 %5$d</string>
+    <string name="terminal_atlas_value">字形 %1$d · 灰度页 %2$d · 彩色页 %3$d · 淘汰 %4$d · 溢出 %5$d</string>
     <string name="terminal_frames">帧</string>
     <string name="terminal_frames_value">%1$d · 上一帧 %2$d µs</string>
     <string name="terminal_font_size">字号：%1$d sp</string>

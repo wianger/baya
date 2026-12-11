@@ -630,7 +630,7 @@ private fun ToolBody(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-    call.input?.let { CodeBlock(it, stringResource(R.string.tool_input)) }
+    call.input?.let { CodeBlock(it, language = stringResource(R.string.tool_input)) }
     for (output in call.output) {
         when (output) {
             is ToolOutput.Content -> BlockView(output.block, collie)

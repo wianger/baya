@@ -2,6 +2,7 @@ package dev.wianger.collie.core
 
 import android.graphics.Bitmap
 import android.view.Surface
+import androidx.core.graphics.createBitmap
 import dev.wianger.collie.ffi.BackendView
 import dev.wianger.collie.ffi.KeyView
 import dev.wianger.collie.ffi.ModsView
@@ -165,7 +166,7 @@ class LiveTerminal internal constructor(
                     pixels: ByteArray,
                 ) {
                     // A new bitmap each time: the one on screen is never written.
-                    val bitmap = Bitmap.createBitmap(width.toInt(), height.toInt(), Bitmap.Config.ARGB_8888)
+                    val bitmap = createBitmap(width.toInt(), height.toInt())
                     bitmap.isPremultiplied = true
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
                     pictureState.value = bitmap
