@@ -98,7 +98,26 @@ async fn a_v1_agent_runs_a_command_in_a_host_terminal() {
     assert_eq!(said, "exit 3: 3 passed");
     // Released: the runtime forgot it.
     assert_eq!(runtime.list().await.unwrap(), Vec::new());
-    h.shutdown().await;
+    let store = h.shutdown().await;
+
+    // The session's log keeps it: the command, where, what it wrote and
+    // how it ended, and the host terminal it ran in.
+    let recorded = support::log(&store)
+        .await
+        .into_iter()
+        .find_map(|e| match e {
+            Event::TerminalUpsert(t) => Some(t),
+            _ => None,
+        })
+        .expect("the terminal is recorded");
+    assert_eq!(recorded.term, Some(term.id));
+    assert_eq!(recorded.command.as_deref(), Some("make test"));
+    assert_eq!(
+        recorded.cwd.as_deref(),
+        Some(worktree.path().to_string_lossy().as_ref())
+    );
+    assert!(recorded.output.contains("3 passed"), "{:?}", recorded.output);
+    assert_eq!(recorded.exit.and_then(|e| e.code), Some(3));
 }
 
 #[cfg(unix)]

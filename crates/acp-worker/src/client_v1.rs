@@ -27,7 +27,7 @@ use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::{AgentApproval, Canonical};
 use crate::steer::{self, Action};
 use crate::terminal::{AgentTerminals, ExitStatus};
-use crate::v1::Mapper;
+use crate::v1::{Mapper, TermSeen};
 
 #[derive(Debug)]
 pub struct Session {
@@ -55,6 +55,12 @@ enum Inbound {
     Withdrawn(AgentApproval),
     ConfigOptions(Vec<v1::SessionConfigOption>),
     ModeSet(String),
+    /// What a call on one of the agent's terminals showed of it.
+    Terminal {
+        session: v1::SessionId,
+        terminal: String,
+        seen: TermSeen,
+    },
     /// `session/prompt` returned. Through the inbox, so it is handled after
     /// every update the agent sent before it.
     Returned(Result<v1::PromptResponse, String>),
@@ -75,6 +81,7 @@ impl ConnectTo<Agent> for Session {
         let terms = Terms {
             terminals: shared.config.terminals.clone(),
             cwd: shared.config.cwd.clone(),
+            seen: inbound.clone(),
         };
         let (creates, outputs, waits, kills, releases) = (
             terms.clone(),
@@ -155,6 +162,14 @@ impl ConnectTo<Agent> for Session {
                     let terms = outputs.clone();
                     answer(responder, async move {
                         let out = terms.get()?.output(&request.terminal_id.0).await?;
+                        terms.saw(
+                            &request.session_id,
+                            &request.terminal_id.0,
+                            TermSeen::Output {
+                                text: out.text.clone(),
+                                exit: out.exit.clone(),
+                            },
+                        );
                         Ok(v1::TerminalOutputResponse::new(out.text, out.truncated)
                             .exit_status(out.exit.as_ref().map(exit_status)))
                     });
@@ -169,6 +184,8 @@ impl ConnectTo<Agent> for Session {
                     let terms = waits.clone();
                     answer(responder, async move {
                         let exit = terms.get()?.wait_for_exit(&request.terminal_id.0).await?;
+                        let seen = TermSeen::Exited(exit.clone());
+                        terms.saw(&request.session_id, &request.terminal_id.0, seen);
                         Ok(v1::WaitForTerminalExitResponse::new(exit_status(&exit)))
                     });
                     Ok(())
@@ -213,6 +230,8 @@ impl ConnectTo<Agent> for Session {
 struct Terms {
     terminals: Option<Arc<AgentTerminals>>,
     cwd: PathBuf,
+    /// Where what a call showed of a terminal goes, to be recorded.
+    seen: mpsc::UnboundedSender<Inbound>,
 }
 
 impl Terms {
@@ -224,9 +243,19 @@ impl Terms {
             .ok_or_else(|| PortError::Refused("terminals are not offered".to_owned()))
     }
 
+    fn saw(&self, session: &v1::SessionId, terminal: &str, seen: TermSeen) {
+        let _ = self.seen.send(Inbound::Terminal {
+            session: session.clone(),
+            terminal: terminal.to_owned(),
+            seen,
+        });
+    }
+
     async fn create(&self, request: v1::CreateTerminalRequest) -> PortResult<String> {
+        let session = request.session_id;
         let mut argv = vec![request.command];
         argv.extend(request.args);
+        let command = argv.join(" ");
         // Relative to the session's cwd, like every path the agent names.
         let cwd = request
             .cwd
@@ -236,14 +265,15 @@ impl Terms {
             .into_iter()
             .map(|var| (var.name, var.value))
             .collect();
-        self.get()?
-            .create(
-                argv,
-                cwd.to_string_lossy().into_owned(),
-                env,
-                request.output_byte_limit,
-            )
-            .await
+        let cwd = cwd.to_string_lossy().into_owned();
+        let id = self
+            .get()?
+            .create(argv, cwd.clone(), env, request.output_byte_limit)
+            .await?;
+        if let Ok(term) = id.parse().map(core_schema::ids::TermId) {
+            self.saw(&session, &id, TermSeen::Created { term, command, cwd });
+        }
+        Ok(id)
     }
 }
 
@@ -506,6 +536,9 @@ async fn run(
                         }
                         None => Vec::new(),
                     },
+                    Inbound::Terminal { session, terminal, seen } => {
+                        mapper.terminal(&session, &terminal, seen, &mut blobs)
+                    }
                     Inbound::ConfigOptions(options) => mapper.config_options_set(options),
                     Inbound::ModeSet(mode) => mapper.mode_set(mode),
                     Inbound::Returned(result) => {

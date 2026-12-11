@@ -27,8 +27,8 @@ use core_schema::event::{
     Activity, ApprovalKind, BlockContent, CommandKind, CompactionStatus, ConfigCategory,
     ConfigChoice, ConfigGroup, ConfigKind, ConfigOption, ContextUsage, Cost, Diff, FileChange,
     FileOp, FileType, Patch, PatchFormat, PlanBody, PlanEntry, PlanPriority, PlanStatus,
-    ResourceLink, Role, Severity, SlashCommand, StateField, StopReason, ToolContent, ToolKind,
-    ToolLocation, ToolStatus, Usage,
+    ResourceLink, Role, Severity, SlashCommand, StateField, StopReason, TerminalExit, ToolContent,
+    ToolKind, ToolLocation, ToolStatus, Usage,
 };
 use core_schema::ids::{
     AgentTermId, CompactionId, MessageId, PlanId, PromptId, SubagentId, ToolCallId, TurnId,
@@ -38,7 +38,7 @@ use serde::Serialize;
 use crate::content::{self, Blobs, Unmapped, Wire};
 use crate::patch::{
     AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, CompactionPatch, MessagePart,
-    SubagentPatch, ToolCallPatch,
+    SubagentPatch, TerminalPatch, ToolCallPatch,
 };
 
 /// The plan a v1 agent's whole-list `plan` update replaces.
@@ -409,6 +409,22 @@ pub fn git_patch(file: &str, old: Option<&str>, new: &str) -> String {
     out
 }
 
+/// What a v1 agent's call on one of its terminals showed: v1 terminals
+/// run in Collie, which records them as the agent uses them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermSeen {
+    Created {
+        term: core_schema::ids::TermId,
+        command: String,
+        cwd: String,
+    },
+    Output {
+        text: String,
+        exit: Option<crate::terminal::ExitStatus>,
+    },
+    Exited(crate::terminal::ExitStatus),
+}
+
 /// Who an unlabelled chunk is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Speaker {
@@ -532,6 +548,42 @@ impl Mapper {
             .collect();
         out.push(Canonical::Activity(Activity::Running));
         out
+    }
+
+    /// The record of `terminal`, which `session`'s agent runs, as `seen`.
+    pub fn terminal(
+        &self,
+        session: &v1::SessionId,
+        terminal: &str,
+        seen: TermSeen,
+        blobs: &mut Blobs,
+    ) -> Vec<Canonical> {
+        let out = self.out(session, blobs);
+        let exit = |e: crate::terminal::ExitStatus| TerminalExit {
+            code: e.code.map(i64::from),
+            signal: e.signal,
+        };
+        let mut patch = TerminalPatch {
+            id: AgentTermId(out.id(terminal)),
+            term: None,
+            command: None,
+            cwd: None,
+            output: None,
+            exit: None,
+        };
+        match seen {
+            TermSeen::Created { term, command, cwd } => {
+                patch.term = Some(Some(term));
+                patch.command = Some(Some(command));
+                patch.cwd = Some(Some(cwd));
+            }
+            TermSeen::Output { text, exit: ended } => {
+                patch.output = Some(text.into_bytes());
+                patch.exit = ended.map(|e| Some(exit(e)));
+            }
+            TermSeen::Exited(e) => patch.exit = Some(Some(exit(e))),
+        }
+        vec![Canonical::Terminal(patch)]
     }
 
     /// `session/prompt` returned: the agent is idle.
