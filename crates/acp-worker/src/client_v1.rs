@@ -470,8 +470,16 @@ async fn run(
                 let Some(message) = message else { continue };
                 let mut blobs = Blobs::default();
                 let events = match message {
-                    // History the worker already has.
-                    Inbound::Notification { replay: true, .. } => Vec::new(),
+                    // History the worker already has; what the session is
+                    // now (its commands, mode, options, title, usage) is
+                    // taken, whether it came amid the history or after.
+                    Inbound::Notification { message, replay: true } => {
+                        if says_how_it_stands(&message) {
+                            notification(&mut mapper, &message, &mut blobs)
+                        } else {
+                            Vec::new()
+                        }
+                    }
                     Inbound::Notification { message, replay: false } => {
                         notification(&mut mapper, &message, &mut blobs)
                     }
@@ -594,6 +602,22 @@ fn set_config(
     });
 }
 
+/// Whether `n` says how the session stands rather than what happened in
+/// it: replaying such a notice repeats no history.
+fn says_how_it_stands(n: &UntypedMessage) -> bool {
+    n.method == "session/update"
+        && serde_json::from_value::<v1::SessionNotification>(n.params.clone()).is_ok_and(|n| {
+            matches!(
+                n.update,
+                v1::SessionUpdate::AvailableCommandsUpdate(_)
+                    | v1::SessionUpdate::CurrentModeUpdate(_)
+                    | v1::SessionUpdate::ConfigOptionUpdate(_)
+                    | v1::SessionUpdate::SessionInfoUpdate(_)
+                    | v1::SessionUpdate::UsageUpdate(_)
+            )
+        })
+}
+
 fn notification(mapper: &mut Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<Canonical> {
     let raw = || serde_json::json!({ "method": n.method, "params": n.params }).to_string();
     if n.method != "session/update" {
@@ -605,5 +629,35 @@ fn notification(mapper: &mut Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> V
         Err(e) => vec![Canonical::Gap {
             raw: format!("{e}: {}", raw()),
         }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(update: &serde_json::Value) -> UntypedMessage {
+        UntypedMessage {
+            method: "session/update".to_owned(),
+            params: serde_json::json!({ "sessionId": "s", "update": update }),
+        }
+    }
+
+    #[test]
+    fn replayed_state_is_taken_and_replayed_history_is_not() {
+        let commands = update(&serde_json::json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "review", "description": "Review" }],
+        }));
+        let title = update(&serde_json::json!({
+            "sessionUpdate": "session_info_update", "title": "Fix the bug",
+        }));
+        let said = update(&serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "hello" },
+        }));
+        assert!(says_how_it_stands(&commands));
+        assert!(says_how_it_stands(&title));
+        assert!(!says_how_it_stands(&said));
     }
 }
