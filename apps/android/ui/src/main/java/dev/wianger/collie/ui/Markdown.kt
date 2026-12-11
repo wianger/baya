@@ -8,14 +8,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -23,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,11 +41,23 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -54,15 +66,20 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.commonmark.ext.autolink.AutolinkExtension
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TableBlock
@@ -71,6 +88,8 @@ import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TableHead
 import org.commonmark.ext.gfm.tables.TableRow
 import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.ext.task.list.items.TaskListItemMarker
+import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.node.BlockQuote
 import org.commonmark.node.BulletList
 import org.commonmark.node.Code
@@ -92,17 +111,56 @@ import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.Parser
 import org.commonmark.node.Image as MdImage
+import org.commonmark.node.ListBlock as CmListBlock
 import org.commonmark.node.Text as MdText
 
 private val parser: Parser =
     Parser
         .builder()
-        .extensions(listOf(TablesExtension.create(), StrikethroughExtension.create()))
-        .build()
+        .extensions(
+            listOf(
+                TablesExtension.create(),
+                StrikethroughExtension.create(),
+                AutolinkExtension.create(),
+                TaskListItemsExtension.create(),
+            ),
+        ).build()
+
+internal fun parseMarkdown(text: String): Document = parser.parse(text) as Document
+
+private val LINK_SCHEMES = listOf("https://", "http://", "mailto:")
+
+/**
+ * Where tapping a link may go: the web and mail. A relative path or a file:// URL names a file on
+ * the host, which no app on the phone can open, so it stays text.
+ */
+internal fun linkTarget(destination: String): String? =
+    destination.takeIf { d -> LINK_SCHEMES.any { d.startsWith(it, ignoreCase = true) } }
+
+/**
+ * Each column as wide as its widest cell asks, within [min, max]: a wider cell wraps. Rows may
+ * hold fewer cells than the table has columns.
+ */
+internal fun columnWidths(
+    rows: List<List<Int>>,
+    min: Int,
+    max: Int,
+): IntArray {
+    val widths = IntArray(rows.maxOfOrNull { it.size } ?: 0)
+    for (row in rows) row.forEachIndexed { c, w -> widths[c] = maxOf(widths[c], w) }
+    for (c in widths.indices) widths[c] = widths[c].coerceIn(min, max)
+    return widths
+}
 
 private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
 
-/** Agent text as it was meant: CommonMark with GFM tables and strikethrough. Selectable. */
+/** What inline text is drawn with besides its style. */
+private data class InlineLook(
+    val link: Color,
+    val code: Color,
+)
+
+/** Agent text as it was meant: CommonMark with GFM tables, strikethrough, task lists and bare links. Selectable. */
 @Composable
 fun Markdown(
     text: String,
@@ -114,19 +172,24 @@ fun Markdown(
     // One parse at a time and none thrown away: a parse that outlasts the
     // next token finishes, then the newest text is parsed.
     val latest by rememberUpdatedState(text)
-    val parsed = remember { Parsed(text, parser.parse(text) as Document) }
+    val parsed = remember { Parsed(text, parseMarkdown(text)) }
     var document by remember { mutableStateOf(parsed.document) }
     LaunchedEffect(parsed) {
         snapshotFlow { latest }.conflate().collect { next ->
             if (next != parsed.text) {
                 parsed.text = next
-                document = withContext(Dispatchers.Default) { parser.parse(next) as Document }
+                document = withContext(Dispatchers.Default) { parseMarkdown(next) }
             }
         }
     }
+    val look = InlineLook(MaterialTheme.colorScheme.primary, Collie.colors.codeBackground)
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (block in document.children()) MarkdownBlock(block, style)
+            document.children().forEachIndexed { index, block ->
+                // A heading after text opens a new part: a little more room above it.
+                val above = if (index > 0 && block is Heading) 6.dp else 0.dp
+                MarkdownBlock(block, style, look, Modifier.padding(top = above))
+            }
         }
     }
 }
@@ -141,13 +204,16 @@ private class Parsed(
 private fun MarkdownBlock(
     node: Node,
     style: TextStyle,
+    look: InlineLook,
+    modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     when (node) {
-        is Paragraph -> Text(inline(node, colors.primary), style = style)
+        is Paragraph -> Text(inline(node, look), modifier, style = style)
         is Heading ->
             Text(
-                inline(node, colors.primary),
+                inline(node, look),
+                modifier,
                 style =
                     when (node.level) {
                         1 -> MaterialTheme.typography.titleLarge
@@ -155,45 +221,117 @@ private fun MarkdownBlock(
                         else -> MaterialTheme.typography.titleSmall
                     },
             )
-        is FencedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), language = node.info.takeIf { it.isNotBlank() })
-        is IndentedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'))
-        is HtmlBlock -> CodeBlock(node.literal.trimEnd('\n'))
-        is BlockQuote ->
-            // As tall as what it quotes: the bar spans every line.
-            Row(Modifier.height(IntrinsicSize.Min)) {
-                Box(
-                    Modifier
-                        .width(3.dp)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(colors.outlineVariant),
-                )
-                Column(Modifier.padding(start = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (child in node.children()) MarkdownBlock(child, style.copy(color = colors.onSurfaceVariant))
-                }
+        is FencedCodeBlock ->
+            CodeBlock(node.literal.trimEnd('\n'), modifier, language = node.info.takeIf { it.isNotBlank() })
+        is IndentedCodeBlock -> CodeBlock(node.literal.trimEnd('\n'), modifier)
+        is HtmlBlock -> CodeBlock(node.literal.trimEnd('\n'), modifier)
+        is BlockQuote -> {
+            // The bar is drawn, not laid out: it spans whatever the quote holds.
+            val bar = colors.outlineVariant
+            Column(
+                modifier
+                    .drawBehind {
+                        drawRoundRect(
+                            bar,
+                            size = Size(3.dp.toPx(), size.height),
+                            cornerRadius = CornerRadius(1.5.dp.toPx()),
+                        )
+                    }.padding(start = 13.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val quoted = style.copy(color = colors.onSurfaceVariant)
+                for (child in node.children()) MarkdownBlock(child, quoted, look)
             }
-        is BulletList -> ListBlock(node, style) { "•" }
-        is OrderedList -> ListBlock(node, style) { "${(node.markerStartNumber ?: 1) + it}." }
-        is ThematicBreak -> HorizontalDivider()
-        is TableBlock -> Table(node, style)
-        else -> Text(inline(node, colors.primary), style = style)
+        }
+        is BulletList -> ListBlock(node, style, look, modifier) { "•" }
+        is OrderedList -> ListBlock(node, style, look, modifier) { "${(node.markerStartNumber ?: 1) + it}." }
+        is ThematicBreak -> HorizontalDivider(modifier)
+        is TableBlock -> Table(node, style, look, modifier)
+        else -> Text(inline(node, look), modifier, style = style)
     }
 }
 
+/**
+ * Items hang beside their markers. The marker column is as wide as this list's widest marker,
+ * numbers end-aligned so their dots line up; a task shows a box instead. Markers are not
+ * selected with the text.
+ */
 @Composable
 private fun ListBlock(
-    list: Node,
+    list: CmListBlock,
     style: TextStyle,
+    look: InlineLook,
+    modifier: Modifier,
     marker: (Int) -> String,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        list.children().filterIsInstance<ListItem>().forEachIndexed { index, item ->
+    val items = list.children().filterIsInstance<ListItem>().toList()
+    val markers = items.indices.map(marker)
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val tasks = items.any { it.firstChild is TaskListItemMarker }
+    val (markerWidth, lineHeight) =
+        remember(markers, style, tasks, density) {
+            val widest = markers.maxOfOrNull { measurer.measure(it, style).size.width } ?: 0
+            val line = measurer.measure("0", style).size.height
+            with(density) {
+                val width = widest.toDp()
+                (if (tasks) maxOf(width, TASK_BOX) else width) to line.toDp()
+            }
+        }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (list.isTight) 4.dp else 8.dp)) {
+        items.forEachIndexed { index, item ->
+            val task = item.firstChild as? TaskListItemMarker
             Row {
-                Text(marker(index), style = style, modifier = Modifier.width(22.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (child in item.children()) MarkdownBlock(child, style)
+                DisableSelection {
+                    Box(Modifier.width(markerWidth).height(lineHeight), contentAlignment = Alignment.CenterEnd) {
+                        if (task != null) {
+                            TaskBox(task.isChecked)
+                        } else {
+                            Text(markers[index], style = style, textAlign = TextAlign.End)
+                        }
+                    }
+                }
+                Column(Modifier.padding(start = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (child in item.children()) {
+                        if (child !is TaskListItemMarker) MarkdownBlock(child, style, look)
+                    }
                 }
             }
+        }
+    }
+}
+
+private val TASK_BOX = 15.dp
+
+/** A task's box: an outline while open, filled and ticked once done. Drawn, so no glyph is copied. */
+@Composable
+private fun TaskBox(done: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val state = stringResource(if (done) R.string.task_done else R.string.task_open)
+    Canvas(Modifier.size(TASK_BOX).semantics { stateDescription = state }) {
+        val corner = CornerRadius(3.dp.toPx())
+        if (done) {
+            drawRoundRect(colors.primary, cornerRadius = corner)
+            val tick =
+                Path().apply {
+                    moveTo(size.width * 0.27f, size.height * 0.52f)
+                    lineTo(size.width * 0.43f, size.height * 0.68f)
+                    lineTo(size.width * 0.74f, size.height * 0.36f)
+                }
+            drawPath(
+                tick,
+                colors.onPrimary,
+                style = Stroke(1.75.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        } else {
+            val stroke = 1.5.dp.toPx()
+            drawRoundRect(
+                colors.outline,
+                topLeft = Offset(stroke / 2, stroke / 2),
+                size = Size(size.width - stroke, size.height - stroke),
+                cornerRadius = corner,
+                style = Stroke(stroke),
+            )
         }
     }
 }
@@ -223,7 +361,7 @@ fun CodeBlock(
                 .background(colors.codeBackground),
         ) {
             body(Modifier.padding(start = 10.dp, end = 40.dp, top = 10.dp, bottom = 10.dp))
-            Box(Modifier.align(Alignment.TopEnd)) { CopyButton(code, "code") }
+            Box(Modifier.align(Alignment.TopEnd)) { DisableSelection { CopyButton(code, "code") } }
         }
         return
     }
@@ -233,21 +371,24 @@ fun CodeBlock(
             .clip(RoundedCornerShape(8.dp))
             .background(colors.codeBackground),
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f),
-                ).padding(start = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                language,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            CopyButton(code, language)
+        // The header is the block's, not the code's: selecting the code leaves it out.
+        DisableSelection {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f),
+                    ).padding(start = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    language,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                CopyButton(code, language)
+            }
         }
         body(Modifier.padding(10.dp))
     }
@@ -316,53 +457,102 @@ private fun CopyButton(
     }
 }
 
+/**
+ * Columns as wide as their content asks, within [CELL_MIN, CELL_MAX]; the table scrolls sideways
+ * when wider than the screen. Cells keep the alignment the table gives them; a line under the
+ * header and between rows.
+ */
 @Composable
 private fun Table(
     table: TableBlock,
     style: TextStyle,
+    look: InlineLook,
+    modifier: Modifier,
 ) {
     val rows =
-        table.children().flatMap { section ->
-            when (section) {
-                is TableHead, is TableBody ->
-                    section.children().filterIsInstance<TableRow>().map {
-                        it to
-                            (section is TableHead)
-                    }
-                else -> emptySequence()
-            }
-        }
-    val primary = MaterialTheme.colorScheme.primary
-    Column(
-        Modifier
-            .horizontalScroll(rememberScrollState())
-            .clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerLow),
-    ) {
-        for ((row, head) in rows) {
-            Row {
-                for (cell in row.children().filterIsInstance<TableCell>()) {
+        table
+            .children()
+            .filter { it is TableHead || it is TableBody }
+            .flatMap { it.children() }
+            .filterIsInstance<TableRow>()
+            .map { row -> row.children().filterIsInstance<TableCell>().toList() }
+            .toList()
+    val colors = MaterialTheme.colorScheme
+    val heading = style.copy(fontWeight = FontWeight.SemiBold)
+    Layout(
+        content = {
+            for (row in rows) {
+                for (cell in row) {
                     Text(
-                        inline(cell, primary),
-                        style = if (head) style.copy(fontWeight = FontWeight.SemiBold) else style,
-                        modifier = Modifier.width(140.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+                        inline(cell, look),
+                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        style = if (cell.isHeader) heading else style,
+                        textAlign =
+                            when (cell.alignment) {
+                                TableCell.Alignment.CENTER -> TextAlign.Center
+                                TableCell.Alignment.RIGHT -> TextAlign.End
+                                else -> TextAlign.Start
+                            },
                     )
                 }
+            }
+            // A line under each row but the last; the header's is stronger.
+            for (r in 0 until rows.size - 1) {
+                val head = rows[r].firstOrNull()?.isHeader == true
+                Box(Modifier.background(if (head) colors.outline else colors.outlineVariant))
+            }
+        },
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(colors.surfaceContainerLow)
+                .horizontalScroll(rememberScrollState()),
+    ) { measurables, _ ->
+        val cells = rows.sumOf { it.size }
+        var next = 0
+        val asked =
+            rows.map { row ->
+                row.map { measurables[next++].maxIntrinsicWidth(Constraints.Infinity) }
+            }
+        val widths = columnWidths(asked, CELL_MIN.roundToPx(), CELL_MAX.roundToPx())
+        next = 0
+        val placed =
+            rows.map { row ->
+                row.indices.map { c ->
+                    measurables[next++].measure(Constraints.fixedWidth(widths[c]))
+                }
+            }
+        val heights = placed.map { row -> row.maxOfOrNull { it.height } ?: 0 }
+        val width = widths.sum()
+        val lines = measurables.drop(cells).map { it.measure(Constraints.fixed(width, 1)) }
+        layout(width, heights.sum()) {
+            var y = 0
+            placed.forEachIndexed { r, row ->
+                var x = 0
+                row.forEachIndexed { c, cell ->
+                    cell.place(x, y)
+                    x += widths[c]
+                }
+                y += heights[r]
+                lines.getOrNull(r)?.place(0, y - 1)
             }
         }
     }
 }
 
+private val CELL_MIN = 48.dp
+private val CELL_MAX = 220.dp
+
 private fun inline(
     node: Node,
-    link: Color,
+    look: InlineLook,
 ): AnnotatedString =
     buildAnnotatedString {
         fun walk(n: Node) {
             when (n) {
                 is MdText -> append(n.literal)
                 is Code ->
-                    withStyle(SpanStyle(fontFamily = JetBrainsMono, background = Color(0x1F808080))) {
+                    withStyle(SpanStyle(fontFamily = JetBrainsMono, fontSize = 0.92.em, background = look.code)) {
                         append(n.literal)
                     }
                 is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { n.children().forEach(::walk) }
@@ -372,14 +562,16 @@ private fun inline(
                     ) { n.children().forEach(::walk) }
                 is Strikethrough ->
                     withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { n.children().forEach(::walk) }
-                is Link ->
-                    withLink(
-                        LinkAnnotation.Url(
-                            n.destination,
-                            TextLinkStyles(SpanStyle(color = link, textDecoration = TextDecoration.Underline)),
-                        ),
-                    ) { n.children().forEach(::walk) }
-                is MdImage -> append(n.title ?: n.destination)
+                is Link -> linked(n.destination, look) { n.children().forEach(::walk) }
+                // Images are never fetched: what the image is said to be stands in for it.
+                is MdImage ->
+                    linked(n.destination, look) {
+                        if (n.firstChild != null) {
+                            n.children().forEach(::walk)
+                        } else {
+                            append(n.title?.takeIf { it.isNotBlank() } ?: n.destination)
+                        }
+                    }
                 is SoftLineBreak -> append(' ')
                 is HardLineBreak -> append('\n')
                 is HtmlInline -> append(n.literal)
@@ -388,3 +580,22 @@ private fun inline(
         }
         node.children().forEach(::walk)
     }
+
+/** [text] as a link to [destination] when the phone can open it; plain otherwise. */
+private fun AnnotatedString.Builder.linked(
+    destination: String,
+    look: InlineLook,
+    text: AnnotatedString.Builder.() -> Unit,
+) {
+    val target = linkTarget(destination)
+    if (target == null) {
+        text()
+    } else {
+        withLink(
+            LinkAnnotation.Url(
+                target,
+                TextLinkStyles(SpanStyle(color = look.link, textDecoration = TextDecoration.Underline)),
+            ),
+        ) { text() }
+    }
+}

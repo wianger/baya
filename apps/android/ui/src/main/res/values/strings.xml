@@ -2,4 +2,6 @@
 <resources>
     <string name="copy">Copy</string>
     <string name="copied">Copied</string>
+    <string name="task_done">Done</string>
+    <string name="task_open">Not done</string>
 </resources>

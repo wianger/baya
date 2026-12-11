@@ -1,0 +1,52 @@
+package dev.wianger.collie.ui
+
+import org.commonmark.ext.task.list.items.TaskListItemMarker
+import org.commonmark.node.BulletList
+import org.commonmark.node.Link
+import org.commonmark.node.ListItem
+import org.commonmark.node.Node
+import org.commonmark.node.Paragraph
+import org.commonmark.node.Text
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class MarkdownTest {
+    private fun Node.children(): List<Node> = generateSequence(firstChild) { it.next }.toList()
+
+    @Test
+    fun aTaskItemStartsWithItsMarkerAndKeepsItsText() {
+        val list = parseMarkdown("- [ ] open\n- [x] done\n- plain").firstChild as BulletList
+        val items = list.children().map { it as ListItem }
+        val markers = items.map { it.firstChild as? TaskListItemMarker }
+        assertEquals(listOf(false, true, null), markers.map { it?.isChecked })
+        val text = (items[0].children()[1] as Paragraph).firstChild as Text
+        assertEquals("open", text.literal)
+    }
+
+    @Test
+    fun aBareUrlIsALink() {
+        val paragraph = parseMarkdown("see https://example.com/a and www.example.org").firstChild
+        val links = paragraph.children().filterIsInstance<Link>().map { it.destination }
+        assertEquals(listOf("https://example.com/a", "http://www.example.org"), links)
+    }
+
+    @Test
+    fun onlyTheWebAndMailOpen() {
+        assertEquals("https://a.b/c", linkTarget("https://a.b/c"))
+        assertEquals("HTTP://a.b", linkTarget("HTTP://a.b"))
+        assertEquals("mailto:x@y.z", linkTarget("mailto:x@y.z"))
+        assertNull(linkTarget("src/main.rs"))
+        assertNull(linkTarget("file:///home/x/a.rs"))
+        assertNull(linkTarget("javascript:alert(1)"))
+        assertNull(linkTarget("#heading"))
+    }
+
+    @Test
+    fun columnsAreAsWideAsTheirWidestCellWithinBounds() {
+        val widths = columnWidths(listOf(listOf(10, 100, 500), listOf(60, 20), listOf(5)), min = 48, max = 220)
+        assertArrayEquals(intArrayOf(60, 100, 220), widths)
+        assertArrayEquals(intArrayOf(), columnWidths(emptyList(), 48, 220))
+    }
+}
