@@ -45,6 +45,11 @@ fn follow() -> bool {
     std::env::var("COLLIE_BENCH_FOLLOW").map_or(true, |f| f != "0")
 }
 
+/// Short turns ahead of the two long ones: the session's history.
+fn history() -> u32 {
+    std::env::var("COLLIE_BENCH_HISTORY").map_or(0, |n| n.parse().expect("a number of turns"))
+}
+
 /// Chunks a second, if paced.
 fn pace() -> Option<u32> {
     std::env::var("COLLIE_BENCH_PACE")
@@ -77,13 +82,17 @@ fn configure(root: &Path) {
     let agent = support::bin("fake-acp-agent");
     let agent = agent.to_str().unwrap();
     std::fs::create_dir_all(root).unwrap();
-    let chunks = chunks();
-    let pace = pace().map_or(String::new(), |p| format!(", \"{p}\""));
+    let args = format!(
+        "\"stream\", \"{}\", \"{}\", \"{}\"",
+        chunks(),
+        pace().unwrap_or(0),
+        history()
+    );
     std::fs::write(
         root.join("collie.toml"),
         format!(
-            "[agents.v1]\ncommand = [{agent:?}, \"v1\", \"stream\", \"{chunks}\"{pace}]\n\
-             [agents.v2]\ncommand = [{agent:?}, \"v2\", \"stream\", \"{chunks}\"{pace}]\n"
+            "[agents.v1]\ncommand = [{agent:?}, \"v1\", {args}]\n\
+             [agents.v2]\ncommand = [{agent:?}, \"v2\", {args}]\n"
         ),
     )
     .unwrap();
@@ -116,12 +125,13 @@ fn threads(pid: &str) -> Vec<(String, Duration)> {
 }
 
 /// The text of the reply the phone shows.
-fn reply(open: &OpenSession) -> usize {
+fn reply(open: &OpenSession, turn: u32) -> usize {
+    let id = format!("reply-{turn}");
     open.view
         .timeline
         .iter()
         .filter_map(|item| match item {
-            TimelineItem::Message(m) if m.id.0 == "reply" => Some(m),
+            TimelineItem::Message(m) if m.id.0 == id => Some(m),
             _ => None,
         })
         .flat_map(|m| &m.blocks)
@@ -142,11 +152,12 @@ fn expected() -> usize {
         .sum()
 }
 
-/// Updates until the open `session` is live, idle after a turn, and shows
-/// `chars` of the reply; how many views of it came meanwhile.
+/// Updates until the open `session` is live, idle after `turn`, and shows
+/// `chars` of that turn's reply; how many views of it came meanwhile.
 async fn shown(
     updates: &mut mpsc::UnboundedReceiver<Update>,
     session: SessionId,
+    turn: u32,
     chars: usize,
 ) -> u32 {
     let mut views = 0;
@@ -155,8 +166,8 @@ async fn shown(
             Update::Session(open) if open.session == session => {
                 views += 1;
                 if open.phase == Phase::Live
-                    && matches!(open.view.turn, TurnStatus::Idle { last: Some(_) })
-                    && reply(&open) == chars
+                    && matches!(open.view.turn, TurnStatus::Idle { last: Some((t, _)) } if t == TurnId(turn))
+                    && reply(&open, turn) == chars
                 {
                     return views;
                 }
@@ -188,25 +199,25 @@ async fn ended(updates: &mut mpsc::UnboundedReceiver<Update>, session: SessionId
     }
 }
 
-/// Until the open `session` shows `chars` of the reply after `turn`, or,
-/// when not followed, its row says `turn` ended; how many views came.
-async fn done(
-    updates: &mut mpsc::UnboundedReceiver<Update>,
-    session: SessionId,
-    chars: usize,
-    turn: u32,
-) -> u32 {
-    if follow() {
-        shown(updates, session, chars).await
-    } else {
-        ended(updates, session, turn).await;
-        0
-    }
+/// Prompts `turn` of `session`.
+fn prompt(engine: &Engine, host: DeviceId, session: SessionId, turn: u32) {
+    let n = u8::try_from(turn).expect("at most 255 turns");
+    engine.ask(
+        host,
+        turn.into(),
+        Ask::Command {
+            session,
+            command: SessionCommand::Prompt {
+                id: PromptId([n; 16]),
+                content: text("again"),
+            },
+        },
+    );
 }
 
-/// One run with `agent`: a session started, opened and followed live;
-/// then a second turn, measured. Its reply goes on the first's (the fake
-/// agent names its reply the same in every turn), as a long reply grows.
+/// One run with `agent`: a session started and given its history, then a
+/// long turn, then another, measured: the phone opens the session ahead
+/// of it, and follows it live (unless told not to).
 async fn run(
     engine: &Engine,
     updates: &mut mpsc::UnboundedReceiver<Update>,
@@ -237,13 +248,21 @@ async fn run(
             _ => {}
         }
     };
-    if follow() {
-        engine.open(host, session);
-    }
-    let want = expected();
-    tokio::time::timeout(LIMIT, done(updates, session, want, 1))
+    let measured = history() + 2;
+    let ready = async {
+        ended(updates, session, 1).await;
+        for turn in 2..measured {
+            prompt(engine, host, session, turn);
+            ended(updates, session, turn).await;
+        }
+        if follow() {
+            engine.open(host, session);
+            shown(updates, session, measured - 1, expected()).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ready)
         .await
-        .unwrap_or_else(|_| panic!("{agent}: the first reply did not arrive within {LIMIT:?}"));
+        .unwrap_or_else(|_| panic!("{agent}: the history did not arrive within {LIMIT:?}"));
 
     let Ok(Found::Live { record, .. }) = presence::probe(&workers_dir(root), session) else {
         panic!("{agent}: the worker is gone");
@@ -252,20 +271,18 @@ async fn run(
     let (mine, theirs) = (cpu("self"), cpu(&worker));
     let before = threads(&worker);
     let started = Instant::now();
-    engine.ask(
-        host,
-        2,
-        Ask::Command {
-            session,
-            command: SessionCommand::Prompt {
-                id: PromptId([2; 16]),
-                content: text("again"),
-            },
-        },
-    );
-    let views = tokio::time::timeout(LIMIT, done(updates, session, 2 * want, 2))
+    prompt(engine, host, session, measured);
+    let measure = async {
+        if follow() {
+            shown(updates, session, measured, expected()).await
+        } else {
+            ended(updates, session, measured).await;
+            0
+        }
+    };
+    let views = tokio::time::timeout(LIMIT, measure)
         .await
-        .unwrap_or_else(|_| panic!("{agent}: the second reply did not arrive within {LIMIT:?}"));
+        .unwrap_or_else(|_| panic!("{agent}: the reply did not arrive within {LIMIT:?}"));
     let wall = started.elapsed();
     let mine = cpu("self").saturating_sub(mine);
     let theirs = cpu(&worker).saturating_sub(theirs);
@@ -282,6 +299,9 @@ async fn run(
         .collect();
     let n = chunks();
     let mut paced = pace().map_or(String::new(), |p| format!(" at {p}/s"));
+    if history() > 0 {
+        paced = format!("{paced} after {} turns", history() + 1);
+    }
     if !follow() {
         paced.push_str(", unfollowed,");
     }

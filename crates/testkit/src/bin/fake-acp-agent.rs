@@ -1,5 +1,5 @@
 //! The fake ACP agent as a process, for tests that run real workers:
-//! `fake-acp-agent <v1|v2> <claim|ask|drive|echo|tour|stream N [PER_S]>`.
+//! `fake-acp-agent <v1|v2> <claim|ask|drive|echo|tour|stream N [PER_S [HISTORY]]>`.
 //!
 //! - `claim`: every turn claims the resource `shared` through the
 //!   Coordination MCP server and says what it was told.
@@ -7,9 +7,11 @@
 //! - `drive`: every prompt is a Coordination MCP call,
 //!   `{"tool": …, "arguments": {…}}`; the turn says what it was told.
 //! - `echo`: every turn says `echo: <the prompt>`.
-//! - `stream N [PER_S]`: every turn thinks, then says a long reply, each
-//!   in `N` chunks of about a token, `PER_S` chunks a second or as fast as
-//!   it can: the streaming benchmark.
+//! - `stream N [PER_S [HISTORY]]`: every turn thinks, then says a long
+//!   reply, each in `N` chunks of about a token, `PER_S` chunks a second
+//!   (`0`: as fast as it can, as when it is left out): the streaming
+//!   benchmark. The first `HISTORY` turns are short and unpaced, to give
+//!   the session a history. Turn `t`'s messages are `thought-t`, `reply-t`.
 
 use std::process::ExitCode;
 
@@ -27,7 +29,7 @@ fn main() -> ExitCode {
         Some("v2") => Protocol::V2,
         _ => return ExitCode::FAILURE,
     };
-    let turn = match args.get(1).map(String::as_str) {
+    let turns = match args.get(1).map(String::as_str) {
         Some("claim") => vec![Step::Mcp {
             tool: "claim".to_owned(),
             arguments: json!({ "resource": "shared" }),
@@ -56,19 +58,35 @@ fn main() -> ExitCode {
         Some("echo") => vec![Step::Echo],
         Some("tour") => tour(),
         Some("stream") => {
-            let number = |i: usize| args.get(i).map(|n| n.parse::<u32>().ok());
-            match (number(2), number(3)) {
-                (Some(Some(n)), None) => stream(n, None),
-                (Some(Some(n)), Some(Some(per_s))) if per_s > 0 => {
-                    stream(n, Some(std::time::Duration::from_secs(1) / per_s))
-                }
-                _ => return ExitCode::FAILURE,
-            }
+            let number = |i: usize| args.get(i).map_or(Some(0), |n| n.parse::<u32>().ok());
+            let (Some(n), Some(per_s), Some(history)) = (
+                args.get(2).and_then(|n| n.parse::<u32>().ok()),
+                number(3),
+                number(4),
+            ) else {
+                return ExitCode::FAILURE;
+            };
+            let pause = (per_s > 0).then(|| std::time::Duration::from_secs(1) / per_s);
+            let turns = (1..=history + 64)
+                .map(|t| {
+                    if t <= history {
+                        stream(t, 40, None)
+                    } else {
+                        stream(t, n, pause)
+                    }
+                })
+                .collect();
+            return play(protocol, turns);
         }
         _ => return ExitCode::FAILURE,
     };
+    play(protocol, vec![turns; TURNS])
+}
+
+/// Plays `turns` to the worker on stdio.
+fn play(protocol: Protocol, turns: Vec<Vec<Step>>) -> ExitCode {
     let script = Script {
-        turns: vec![turn; TURNS],
+        turns,
         modes: Some((
             "default".to_owned(),
             vec![
@@ -186,9 +204,9 @@ fn tour_edit() -> Step {
     }
 }
 
-/// Thinking and a reply, each `n` chunks of a word or so, `pause` apart:
-/// the shape of a model's output, and its pace when paused.
-fn stream(n: u32, pause: Option<std::time::Duration>) -> Vec<Step> {
+/// Turn `turn`'s thinking and reply, each `n` chunks of a word or so,
+/// `pause` apart: the shape of a model's output, and its pace when paused.
+fn stream(turn: u32, n: u32, pause: Option<std::time::Duration>) -> Vec<Step> {
     const WORDS: [&str; 8] = [
         "the ", "worker ", "folds ", "each ", "chunk ", "into ", "a\n", "`block` ",
     ];
@@ -196,13 +214,13 @@ fn stream(n: u32, pause: Option<std::time::Duration>) -> Vec<Step> {
     let paced = |step: Step| std::iter::once(step).chain(pause.map(Step::Pause));
     let thought = (0..n).flat_map(|i| {
         paced(Step::Think {
-            message: "thought".to_owned(),
+            message: format!("thought-{turn}"),
             text: word(i),
         })
     });
     let reply = (0..n).flat_map(|i| {
         paced(Step::Say {
-            message: "reply".to_owned(),
+            message: format!("reply-{turn}"),
             text: word(i),
         })
     });
