@@ -99,12 +99,26 @@ collie update      # fetches collied, acp-worker and collie-desktop beside it
 into `collie` (see [releasing](docs/releasing.md)). Run it again at any
 time to update; running sessions keep their worker until they end.
 
-Choose a data directory, for example `~/.collie`. Write
-`<data dir>/collie.toml`:
+Then write the host's configuration and start it:
+
+```sh
+collie init               # writes ~/.collie/collie.toml
+collie service install    # runs collied now and at every login
+collie doctor             # checks it all, saying how to fix what is not
+```
+
+The data directory is `~/.collie` (`%LOCALAPPDATA%\Collie` on Windows);
+`--root <dir>` picks another, for every command. Once the service is
+installed, `collie` uses its directory.
+
+`collie init` asks Tailscale whose phone may use the host: the one person
+whose own devices this computer sees, or the one `--user <id>` names when
+there are several. It adds the ACP agents it finds on `PATH`. The file it
+writes, `<data dir>/collie.toml`, can be edited at any time:
 
 ```toml
 [tailnet]
-users = [123456789]            # your Tailscale user ID (below)
+users = [123456789]            # Tailscale user IDs whose own devices are clients
 
 [agents.claude]
 command = ["claude-agent-acp"]
@@ -120,34 +134,27 @@ web = "/home/me/src/web"
 hc = "/opt/herdr/hc"           # optional: herdr's hc, if it is not on PATH
 ```
 
-- **Your user ID**: on the computer, `tailscale whois --json <the phone's
-  Tailscale IP>` shows it as `UserProfile.ID`.
-- **Agents**: any command that speaks ACP on stdin and stdout. For example:
-  - Claude Code through `claude-agent-acp`;
-  - Codex through `codex-acp`;
-  - Pi through `pi-acp`;
-  - DeepSeek Harness through `dsh acp`.
-
-  Each agent signs in the way it normally does on that computer.
+- **Agents**: any command that speaks ACP on stdin and stdout, for example
+  Claude Code through `claude-agent-acp`, Codex through `codex-acp`, Pi
+  through `pi-acp`, DeepSeek Harness through `dsh acp`. Each agent signs
+  in the way it normally does on that computer. On Windows, an agent
+  installed by npm is named with its `.cmd`.
 - An unknown key in `collie.toml` is an error, and collied says which.
 
-Run collied as a service of your user. No administrator rights are needed:
+No administrator rights are needed for the service. On Linux it is a
+systemd user unit (`loginctl enable-linger` keeps it running while you are
+logged out); on Windows, a scheduled task that starts at login. It keeps
+the `PATH` it was installed with: install again after changing it.
 
 ```sh
-collie service install --root ~/.collie
-collie service status
+collie service status | start | stop | logs
+collie service uninstall    # sessions already running carry on
 ```
-
-On Linux this is a systemd user unit (`journalctl --user -u collied`
-shows its lines; `loginctl enable-linger` keeps it running while you are
-logged out). On Windows it is a scheduled task that starts at login and
-writes to `<data dir>\logs\collied.log`. `collie service uninstall`
-removes it; sessions already running carry on.
 
 ### 3. The phone
 
 Install `collie-<version>.apk` from the same release. Under **Hosts**, add
-one host by its Tailscale name or IP. The others are found through it.
+one host by the name `collie init` and `collie doctor` give. The others are found through it.
 Allow notifications, so that approvals reach the lock screen.
 
 The phone and the hosts must run the same release: a phone and a host of
@@ -161,7 +168,7 @@ Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver). Then,
 once, in an administrator terminal:
 
 ```powershell
-collie screen setup --root <data dir>
+collie screen setup
 ```
 
 This sets Sunshine to capture only the virtual monitor and to accept

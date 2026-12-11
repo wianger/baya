@@ -1158,3 +1158,15 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **手机端增量视图**：reducer 为每个时间线条目及顺序记录最后变化的修订号，`changes_since(rev)` 只给出其后变化的条目；引擎只告诉 app 变化部分，FFI 层只转换这些条目，并记住每个审批的选项以便稍后的决定仍显示所选标签。delta 原地追加。有 201 轮历史时每帧从 1.1 ms 降到 0.4 ms。没有放在引擎里按 `updated_seq` 比较：快照可以把文本换成等长的不同文本，且桌面端以后也能复用 reducer 的做法。
 - **增量索引**：回合结束时 collied 曾从整个日志重建该会话的搜索条目与文本，主机每 50 个短回合的 CPU 随历史从 180 ms 增长到第 250 回合的 840 ms。现在只读取条目之后新增的事件（每个持久化事件都是其实体完整的最新版本），先写文本再推进条目；没有条目或条目超前于日志时完整重建。同一会话的更新串行执行，期间再有回合结束则之后再跑一次。每 50 回合稳定在约 130 ms。
 - **测过但未采用**：IPC 帧合并为一次写入、限制 collied 的运行时线程数，均无可测的变化。`synchronous = NORMAL` 与存储连接池也未采用：前者在断电时会丢失最后一批，而瓶颈不在 fsync；后者每个回合结束总共只约 1.2 ms。
+
+### 2026-12-11 · 打磨 Phase C：安装与运维
+
+- **`collie-config`**：`collie.toml` 的类型与严格解析从 collied 移出，`[tailnet]` 一并移入；net-tailscale 的 `TailnetConfig` 变为由 collied 填写的运行时值，collie-desktop 不再自带一份宽松的解析。
+- **默认数据目录**：`~/.collie`，Windows 为 `%LOCALAPPDATA%\Collie`；所有程序的 `--root` 都变为可选，`collie` 在服务已安装时用服务的目录。不用 XDG：目录里既有用户手写的文件也有存储，拆开并不真正符合 XDG。
+- **`run/status.json`**：持有目录锁的 collied 在启动及每次网络状态变化时整体替换写入（pid、版本、启动时间、agent、Tailnet 状态：joining / joined 名称与地址 / offline 原因）。只有当锁的持有者正是该 pid 时才可信，崩溃留下的文件因此不会误导。选文件而不选本地 socket：没有新协议和监听者，collied 事件循环卡住时也能读到。锁的持有者记录改为原子写入。离线成为独立的报告与日志行 `offline <原因>`。
+- **`collie update`** 重启后最多等 30 s，等到 pid 或启动时间不同、版本为新版的 collied 持有目录，否则换回旧程序；再给它 10 s 上 Tailnet，并报告其状态。不在网络上只报告不回滚：旧程序修不好停掉的 tailscaled。
+- **`collie init`**：从 tailscaled 的 status 找出本机能看到其自有设备（无 tag、非共享）的人，只有一人时即为 `users`，多人时由 `--user` 指定；在 `PATH` 上找已知的 ACP agent；从不覆盖已有文件；本机未打 host tag 时提示。`[tailnet].users` 仍为必填：主机都打了 tag，没有可作为默认值的所有者。
+- **`collie doctor`**：逐行给出检查与修法：配置可读、各 agent 按 worker 的方式在服务的 `PATH` 上找得到、Tailscale 在运行、本机已打 tag 且能看到所配用户的设备、collied 是本目录的服务且以本版本运行，以及它的 Tailnet 名称。
+- **`collie service start|stop|logs`**；systemd unit 以 `WorkingDirectory` 记录数据目录，与 Windows 计划任务一致。四个程序都有 `-h/--help`。
+- **顺带修复**：同一节点经 `status` 得到的是主机名、经 `whois` 得到的是 MagicDNS 名，二者在重名时不同（`desk` 与 `desk-1`），现在都用 MagicDNS 名。Linux 服务原样保存 shell 的 `PATH`，其中 fnm 放在会话运行目录里的链接会随会话消失，现在安装时沿链接取其外部目标。
+

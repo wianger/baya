@@ -86,6 +86,18 @@ Claude #1 and round-0 §2.3 and §9:
 - an empty state on the phone for a host without agents;
 - the first host added without typing an IP.
 
+| | Item | Where | Check |
+|---|---|---|---|
+| ☑ | `collie-config`: `collie.toml`'s types and strict parsing (collied's before), `[tailnet]` included (net-tailscale's `TailnetConfig` is a plain runtime value); `collie-desktop` stops parsing its own lenient copy | `crates/collie-config` | tests |
+| ☑ | A default data directory, `~/.collie` (`%LOCALAPPDATA%\Collie`): `--root` is an option everywhere; `collie` uses the service's when installed. Not XDG: the directory holds the user's file beside the stores (Gemini) | `collie-config`, every `main.rs` | tests |
+| ☑ | `-h/--help` on all four programs; a mistake prints the usage line and points there | every `main.rs` | run |
+| ☑ | `collie service start|stop|logs`; the systemd unit names its data directory as `WorkingDirectory`, as the Windows task did | `collie-cli/src/service.rs` | tests |
+| ☑ | `run/status.json`: how the collied holding the directory stands (version, agents, Tailnet), true while its pid holds the lock. A file, not a local socket (agreed with Gemini); the holder record is written atomically | `collie-config/src/status.rs`, `collied/src/main.rs` | e2e |
+| ☑ | `collie update` waits up to 30 s for the new collied at the new version, else puts the old programs back; then reports where it stands on the Tailnet | `collie-cli/src/ready.rs` | tests, mutations |
+| ☑ | `collie init` (users from tailscaled, agents from `PATH`) and `collie doctor` (config → agents on the service's `PATH` → Tailscale → service → collied). `[tailnet].users` stays required: hosts are tagged, so they have no owner to default to (Gemini) | `collie-cli/src/setup.rs`, `net-tailscale/src/this_node.rs` | tests, run here |
+| ☑ | Found on the way: a peer was named by its host name from `status` but by its MagicDNS name from `whois`; both use the MagicDNS name, which is unique and what resolves. The Linux service kept the shell's fnm `PATH`, which dies with the session | `net-tailscale/src/identity.rs`, `collie-cli/src/service.rs` | tests |
+| ☐ | The phone: an empty state for a host without agents; the first host by the name `collie init` gives | `apps/android` | — |
+
 ## Phase D — Android and desktop UX
 
 Claude #2 and #3 and round-0 §6.2, §6.3 and §7:
