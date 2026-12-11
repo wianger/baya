@@ -437,41 +437,54 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         Ok(false)
     }
 
+    /// Sends `conn` the events after `after`, then follows it as asked;
+    /// refused when another client arbitrates.
+    async fn subscribe(
+        &mut self,
+        conn: ConnId,
+        id: u32,
+        after: core_schema::ids::Seq,
+        arbiter: bool,
+        live: bool,
+    ) -> PortResult<Result<(), WorkerError>> {
+        if arbiter && self.arbiter.is_some_and(|a| a != conn) {
+            return Ok(Err(WorkerError::Refused(
+                "another client arbitrates this worker".to_owned(),
+            )));
+        }
+        // Everything in memory becomes durable, so the catch-up and the
+        // live events after it meet exactly.
+        self.flush().await?;
+        for persisted in self.core.entities().since(after) {
+            self.send(conn, FromWorker::Live(LiveBody::Event(persisted)));
+        }
+        if let Some(client) = self.clients.get_mut(&conn) {
+            client.following = if live {
+                Following::Live
+            } else {
+                Following::Events
+            };
+        }
+        let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
+        self.reply(conn, id, Ok(WorkerReply::CaughtUp { seq }));
+        if arbiter {
+            self.arbiter = Some(conn);
+            let resources = self.holding.iter().cloned().collect();
+            self.send(conn, FromWorker::Holding { resources });
+        }
+        Ok(Ok(()))
+    }
+
     async fn call(&mut self, conn: ConnId, id: u32, request: WorkerRequest) -> PortResult<bool> {
         let outcome = match request {
             WorkerRequest::Subscribe {
                 after,
                 arbiter,
                 live,
-            } => {
-                if arbiter && self.arbiter.is_some_and(|a| a != conn) {
-                    Err(WorkerError::Refused(
-                        "another client arbitrates this worker".to_owned(),
-                    ))
-                } else {
-                    // Everything in memory becomes durable, so the catch-up
-                    // and the live events after it meet exactly.
-                    self.flush().await?;
-                    for persisted in self.core.entities().since(after) {
-                        self.send(conn, FromWorker::Live(LiveBody::Event(persisted)));
-                    }
-                    if let Some(client) = self.clients.get_mut(&conn) {
-                        client.following = if live {
-                            Following::Live
-                        } else {
-                            Following::Events
-                        };
-                    }
-                    let seq = core_schema::ids::Seq(self.core.entities().next_seq().0 - 1);
-                    self.reply(conn, id, Ok(WorkerReply::CaughtUp { seq }));
-                    if arbiter {
-                        self.arbiter = Some(conn);
-                        let resources = self.holding.iter().cloned().collect();
-                        self.send(conn, FromWorker::Holding { resources });
-                    }
-                    return Ok(false);
-                }
-            }
+            } => match self.subscribe(conn, id, after, arbiter, live).await? {
+                Ok(()) => return Ok(false),
+                Err(refused) => Err(refused),
+            },
             WorkerRequest::Prompt {
                 id: prompt,
                 content,
