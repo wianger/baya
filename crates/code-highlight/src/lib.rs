@@ -34,6 +34,10 @@ pub enum Class {
     Property,
     Operator,
     Punctuation,
+    /// A line a diff adds.
+    Inserted,
+    /// A line a diff removes.
+    Deleted,
 }
 
 impl Class {
@@ -66,14 +70,25 @@ pub struct Span {
     pub class: Class,
 }
 
-/// A language and its compiled highlight query.
+/// A language: a grammar and its compiled highlight query, or a diff,
+/// which its lines' first characters colour without a grammar.
 pub struct Lang {
     pub name: &'static str,
+    grammar: Option<Grammar>,
+}
+
+struct Grammar {
     language: Language,
     query: Query,
     /// The class of each of the query's captures.
     classes: Vec<Option<Class>>,
 }
+
+/// Diffs and patches.
+static DIFF: Lang = Lang {
+    name: "diff",
+    grammar: None,
+};
 
 impl std::fmt::Debug for Lang {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,9 +103,11 @@ fn lang(name: &'static str, language: Language, queries: &[&str]) -> Option<Lang
     let classes = query.capture_names().iter().map(|n| Class::of(n)).collect();
     Some(Lang {
         name,
-        language,
-        query,
-        classes,
+        grammar: Some(Grammar {
+            language,
+            query,
+            classes,
+        }),
     })
 }
 
@@ -154,12 +171,6 @@ fn langs() -> &'static [Lang] {
                 &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
             ),
             lang("c", tree_sitter_c::LANGUAGE.into(), &[c]),
-            // C++'s query adds to C's.
-            lang(
-                "cpp",
-                tree_sitter_cpp::LANGUAGE.into(),
-                &[c, tree_sitter_cpp::HIGHLIGHT_QUERY],
-            ),
             lang(
                 "java",
                 tree_sitter_java::LANGUAGE.into(),
@@ -174,6 +185,18 @@ fn langs() -> &'static [Lang] {
                 "css",
                 tree_sitter_css::LANGUAGE.into(),
                 &[tree_sitter_css::HIGHLIGHTS_QUERY],
+            ),
+            // Neither crate exports a query: ours for Kotlin, Dockerfile's
+            // vendored (see queries/).
+            lang(
+                "kotlin",
+                tree_sitter_kotlin_ng::LANGUAGE.into(),
+                &[include_str!("../queries/kotlin.scm")],
+            ),
+            lang(
+                "dockerfile",
+                tree_sitter_dockerfile_updated::language(),
+                &[include_str!("../queries/dockerfile.scm")],
             ),
         ]
         .into_iter()
@@ -203,8 +226,11 @@ pub fn find(hint: &str) -> Option<&'static Lang> {
         "json" | "jsonc" | "json5" => "json",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
-        "c" | "h" => "c",
-        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        // C++ is coloured as C: its own grammar would cost 3.3 MB.
+        "c" | "h" | "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "c",
+        "kotlin" | "kt" | "kts" => "kotlin",
+        "dockerfile" | "containerfile" | "docker" => "dockerfile",
+        "diff" | "patch" => return Some(&DIFF),
         "java" => "java",
         "html" | "htm" => "html",
         "css" => "css",
@@ -246,6 +272,9 @@ impl Highlighter {
     /// none is plain. `key` names the block across calls; code that extends
     /// what `key` last held is parsed incrementally.
     pub fn highlight(&mut self, key: &str, lang: &'static Lang, code: &str) -> Vec<Span> {
+        let Some(grammar) = &lang.grammar else {
+            return diff_spans(code);
+        };
         let previous = self.blocks.remove(key).filter(|p| p.lang == lang.name);
         let tree = match previous {
             Some(p) if p.text == code => Some(p.tree),
@@ -260,14 +289,14 @@ impl Highlighter {
                     old_end_position: start,
                     new_end_position: end_point(code),
                 });
-                self.parse(lang, code, Some(&p.tree))
+                self.parse(grammar, code, Some(&p.tree))
             }
-            _ => self.parse(lang, code, None),
+            _ => self.parse(grammar, code, None),
         };
         let Some(tree) = tree else {
             return Vec::new();
         };
-        let spans = spans(lang, &tree, code);
+        let spans = spans(grammar, &tree, code);
         self.blocks.insert(
             key.to_owned(),
             Parsed {
@@ -281,8 +310,11 @@ impl Highlighter {
 
     /// `code` in `lang`, parsed afresh and not kept.
     pub fn once(&mut self, lang: &'static Lang, code: &str) -> Vec<Span> {
-        self.parse(lang, code, None)
-            .map_or_else(Vec::new, |tree| spans(lang, &tree, code))
+        let Some(grammar) = &lang.grammar else {
+            return diff_spans(code);
+        };
+        self.parse(grammar, code, None)
+            .map_or_else(Vec::new, |tree| spans(grammar, &tree, code))
     }
 
     /// Forgets blocks not in `keep`.
@@ -290,20 +322,50 @@ impl Highlighter {
         self.blocks.retain(|key, _| keep(key));
     }
 
-    fn parse(&mut self, lang: &Lang, code: &str, old: Option<&Tree>) -> Option<Tree> {
-        self.parser.set_language(&lang.language).ok()?;
+    fn parse(&mut self, grammar: &Grammar, code: &str, old: Option<&Tree>) -> Option<Tree> {
+        self.parser.set_language(&grammar.language).ok()?;
         self.parser.parse(code, old)
     }
 }
 
-fn spans(lang: &Lang, tree: &Tree, code: &str) -> Vec<Span> {
+/// A diff's lines by their first characters: what it adds and removes,
+/// and its file and hunk headers as quiet as comments.
+fn diff_spans(code: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for line in code.split_inclusive('\n') {
+        let class = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@")
+        {
+            Some(Class::Comment)
+        } else if line.starts_with('+') {
+            Some(Class::Inserted)
+        } else if line.starts_with('-') {
+            Some(Class::Deleted)
+        } else {
+            None
+        };
+        let text = line.trim_end_matches(['\n', '\r']).len();
+        if let Some(class) = class
+            && text > 0
+        {
+            spans.push(Span {
+                range: at..at + text,
+                class,
+            });
+        }
+        at += line.len();
+    }
+    spans
+}
+
+fn spans(grammar: &Grammar, tree: &Tree, code: &str) -> Vec<Span> {
     // The class of each byte, and the length of the capture that set it.
     let mut classes: Vec<Option<(Class, usize)>> = vec![None; code.len()];
     let mut cursor = QueryCursor::new();
-    let mut captures = cursor.captures(&lang.query, tree.root_node(), code.as_bytes());
+    let mut captures = cursor.captures(&grammar.query, tree.root_node(), code.as_bytes());
     while let Some((found, index)) = captures.next() {
         let capture = found.captures()[*index];
-        let Some(class) = lang.classes[capture.index as usize] else {
+        let Some(class) = grammar.classes[capture.index as usize] else {
             continue;
         };
         let range = capture.node.byte_range();
@@ -349,10 +411,11 @@ mod tests {
                 "toml",
                 "yaml",
                 "c",
-                "cpp",
                 "java",
                 "html",
-                "css"
+                "css",
+                "kotlin",
+                "dockerfile"
             ]
         );
     }
@@ -362,7 +425,11 @@ mod tests {
         assert_eq!(find("rust").unwrap().name, "rust");
         assert_eq!(find("RS").unwrap().name, "rust");
         assert_eq!(find("ts title=a.ts").unwrap().name, "typescript");
-        assert_eq!(find("src/main.cpp").unwrap().name, "cpp");
+        assert_eq!(find("src/main.cpp").unwrap().name, "c");
+        assert_eq!(find("kotlin").unwrap().name, "kotlin");
+        assert_eq!(find("build.gradle.kts").unwrap().name, "kotlin");
+        assert_eq!(find("Dockerfile").unwrap().name, "dockerfile");
+        assert_eq!(find("patch").unwrap().name, "diff");
         assert_eq!(find("Cargo.toml").unwrap().name, "toml");
         assert!(find("brainfuck").is_none());
         assert!(find("").is_none());
@@ -385,6 +452,55 @@ mod tests {
         assert_eq!(class_of(code, &spans, "\"x\""), Some(Class::String));
         assert_eq!(class_of(code, &spans, "main"), Some(Class::Function));
         assert_eq!(class_of(code, &spans, "s ="), None);
+    }
+
+    #[test]
+    fn kotlin_is_coloured_by_our_query() {
+        let code = "// note\nclass Box(val x: Int) {\n    fun get(): String = \"v $x\"\n}\nval ok = Box(1).get() ?: null";
+        let spans = Highlighter::default().once(find("kt").unwrap(), code);
+        assert_eq!(class_of(code, &spans, "// note"), Some(Class::Comment));
+        assert_eq!(class_of(code, &spans, "class"), Some(Class::Keyword));
+        assert_eq!(class_of(code, &spans, "Box"), Some(Class::Type));
+        assert_eq!(class_of(code, &spans, "Int"), Some(Class::Type));
+        assert_eq!(class_of(code, &spans, "get"), Some(Class::Function));
+        assert_eq!(class_of(code, &spans, "\"v "), Some(Class::String));
+        assert_eq!(class_of(code, &spans, "1"), Some(Class::Constant));
+        assert_eq!(class_of(code, &spans, "null"), Some(Class::Constant));
+        assert_eq!(class_of(code, &spans, "?:"), Some(Class::Operator));
+    }
+
+    #[test]
+    fn a_dockerfile_is_coloured() {
+        let code = "# base\nFROM rust:1 AS build\nRUN cargo build\n";
+        let spans = Highlighter::default().once(find("Dockerfile").unwrap(), code);
+        assert_eq!(class_of(code, &spans, "# base"), Some(Class::Comment));
+        assert_eq!(class_of(code, &spans, "FROM"), Some(Class::Keyword));
+        assert_eq!(class_of(code, &spans, "RUN"), Some(Class::Keyword));
+    }
+
+    #[test]
+    fn a_diff_is_coloured_by_its_lines_first_characters() {
+        let code = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same\n";
+        let spans = Highlighter::default().once(find("diff").unwrap(), code);
+        let classes: Vec<(&str, Class)> = spans
+            .iter()
+            .map(|s| (&code[s.range.clone()], s.class))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("--- a/x", Class::Comment),
+                ("+++ b/x", Class::Comment),
+                ("@@ -1 +1 @@", Class::Comment),
+                ("-old", Class::Deleted),
+                ("+new", Class::Inserted),
+            ]
+        );
+        // Growing, a diff is coloured the same way.
+        assert_eq!(
+            Highlighter::default().highlight("d", find("diff").unwrap(), code),
+            spans
+        );
     }
 
     #[test]

@@ -4,7 +4,20 @@ import dev.wianger.collie.ffi.CodeClass
 import dev.wianger.collie.ffi.highlightCode
 
 /** What kind of token a run of code is. */
-enum class TokenKind { Keyword, String, Key, Comment, Function, Type, Constant, Property, Operator, Punctuation }
+enum class TokenKind {
+    Keyword,
+    String,
+    Key,
+    Comment,
+    Function,
+    Type,
+    Constant,
+    Property,
+    Operator,
+    Punctuation,
+    Inserted,
+    Deleted,
+}
 
 /** A run of code of one kind, `start until end` in the string's own (UTF-16) indices. */
 data class Token(
@@ -38,6 +51,8 @@ object Highlights {
                     CodeClass.PROPERTY -> TokenKind.Property
                     CodeClass.OPERATOR -> TokenKind.Operator
                     CodeClass.PUNCTUATION -> TokenKind.Punctuation
+                    CodeClass.INSERTED -> TokenKind.Inserted
+                    CodeClass.DELETED -> TokenKind.Deleted
                 },
             )
         }

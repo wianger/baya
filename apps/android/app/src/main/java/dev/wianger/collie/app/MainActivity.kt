@@ -269,6 +269,8 @@ private val RustHighlighter =
                     TokenKind.Property -> CodeKind.Property
                     TokenKind.Operator -> CodeKind.Operator
                     TokenKind.Punctuation -> CodeKind.Punctuation
+                    TokenKind.Inserted -> CodeKind.Inserted
+                    TokenKind.Deleted -> CodeKind.Deleted
                 },
             )
         }

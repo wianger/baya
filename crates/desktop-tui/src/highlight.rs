@@ -38,11 +38,11 @@ fn style(class: Class) -> Style {
     match class {
         Class::Keyword => style.fg(Color::Magenta),
         Class::Key | Class::Function => style.fg(Color::Blue),
-        Class::String => style.fg(Color::Green),
+        Class::String | Class::Inserted => style.fg(Color::Green),
         Class::Comment => style.fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
         Class::Type => style.fg(Color::Yellow),
         Class::Constant => style.fg(Color::Cyan),
-        Class::Property => style.fg(Color::Red),
+        Class::Property | Class::Deleted => style.fg(Color::Red),
         Class::Operator => style.fg(Color::LightMagenta),
         Class::Punctuation => style.fg(Color::Gray),
     }

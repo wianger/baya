@@ -18,6 +18,8 @@ pub enum CodeClass {
     Property,
     Operator,
     Punctuation,
+    Inserted,
+    Deleted,
 }
 
 impl From<Class> for CodeClass {
@@ -33,6 +35,8 @@ impl From<Class> for CodeClass {
             Class::Property => Self::Property,
             Class::Operator => Self::Operator,
             Class::Punctuation => Self::Punctuation,
+            Class::Inserted => Self::Inserted,
+            Class::Deleted => Self::Deleted,
         }
     }
 }
