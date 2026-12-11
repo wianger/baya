@@ -30,7 +30,7 @@ impl Layer {
             "core-schema" | "core-reducer" => Self::L0,
             "core-ports" => Self::L1,
             "store-sqlite" | "net-tailscale" | "term-herdr" | "term-vt" | "term-render"
-            | "screen-sunshine" | "screen-vdd" | "ipc-local" | "vcs" => Self::L2,
+            | "screen-sunshine" | "screen-vdd" | "ipc-local" | "vcs" | "collie-config" => Self::L2,
             "acp-worker" | "collied" | "collie-cli" | "desktop-tui" | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,
             "xtask" => Self::Tooling,

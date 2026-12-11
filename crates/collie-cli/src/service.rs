@@ -539,9 +539,10 @@ pub fn switch(on: bool) -> Result<String, String> {
     let root = task_root()?;
     let _ = succeeds("schtasks.exe", &["/End", "/TN", NAME]);
     stop(&root)?;
-    Ok(format!(
+    Ok(
         "Stopped collied. Its workers and their agents keep running; it starts again at the next login."
-    ))
+            .to_owned(),
+    )
 }
 
 /// Follows the service's lines until interrupted: the last hundred, then

@@ -51,7 +51,7 @@
 |---|---|---|---|
 | L0 纯模型 | `core-schema`, `core-reducer` | serde、postcard、postcard-schema、thiserror | tokio、任何 I/O、SQLite、网络、时钟/随机（由调用方传入） |
 | L1 端口 | `core-ports` | L0、futures | 具体实现 |
-| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `ipc-local`, `vcs` | L0、L1 + 各自外部库 | 互相引用 |
+| L2 适配器 | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `ipc-local`, `vcs`, `collie-config` | L0、L1 + 各自外部库 | 互相引用 |
 | L3 进程 | `acp-worker`, `collied`, `collie-cli`, `desktop-tui`, `mobile-ffi` | L0–L2 | 彼此引用；`agent-client-protocol` 只能出现在 acp-worker；`libghostty-vt` 只能出现在 term-vt |
 
 - `core-ports` traits：`Transport`（一个对端的连接组：固定的 `Control` / `Live` / `Terminal` / `Bulk` 四条帧流、`path() -> PathInfo{kind: Direct | Relay(derp_region), rtt}`、`pace(Option<Duration>)` 双方心跳节奏、整组关闭）、`EventStore`、`IndexStore`、`BlobStore`、`TerminalRuntime`、`VtEngine`、`ScreenBackend`、`WorkerIpc`、`Clock`、`Rng`。
@@ -73,7 +73,7 @@
 ```
 crates/
   core-schema/ core-reducer/ core-ports/                                  # L0/L1
-  store-sqlite/ net-tailscale/ term-herdr/ term-vt/ screen-sunshine/ ipc-local/ vcs/   # L2
+  store-sqlite/ net-tailscale/ term-herdr/ term-vt/ screen-sunshine/ ipc-local/ vcs/ collie-config/   # L2
   acp-worker/ collied/ collie-cli/ mobile-ffi/ desktop-tui/  # L3
   testkit/                                                                 # 内存实现 + 假 Agent + e2e
 xtask/          # check-layers, gen-contracts, android-build
