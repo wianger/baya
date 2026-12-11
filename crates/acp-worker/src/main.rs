@@ -35,7 +35,10 @@ use ipc_local::presence::Presence;
 use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot};
 use term_herdr::{HcCommand, HerdrRuntime};
 
-const USAGE: &str = "usage:
+const USAGE: &str = "acp-worker runs one session's agent for collied, which starts it;
+it is not meant to be run by hand.
+
+usage:
   acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir> \
 [--workspace direct|worktree|snapshot] [--base <commit>] [--parent <host>:<session>] \
 [--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
@@ -102,6 +105,10 @@ fn main() -> ExitCode {
         "--version" if args.is_empty() => {
             let mut out = std::io::stdout();
             let _ = writeln!(out, "acp-worker {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        "-h" | "--help" if args.is_empty() => {
+            let _ = writeln!(std::io::stdout(), "{USAGE}");
             return ExitCode::SUCCESS;
         }
         "run" => run(args),
