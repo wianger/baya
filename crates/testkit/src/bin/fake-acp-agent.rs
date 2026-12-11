@@ -12,6 +12,10 @@
 //!   (`0`: as fast as it can, as when it is left out): the streaming
 //!   benchmark. The first `HISTORY` turns are short and unpaced, to give
 //!   the session a history. Turn `t`'s messages are `thought-t`, `reply-t`.
+//! - `write N [PER_S]`: every turn writes a reply shaped as agents write
+//!   them (headings, paragraphs, a list, a code block, a table), `N`
+//!   chunks of about a word, `PER_S` a second: what the phone measures its
+//!   timeline with. `stream` stays its worst case, one long paragraph.
 
 use std::process::ExitCode;
 
@@ -76,6 +80,17 @@ fn main() -> ExitCode {
                     }
                 })
                 .collect();
+            return play(protocol, turns);
+        }
+        Some("write") => {
+            let (Some(n), Some(per_s)) = (
+                args.get(2).and_then(|n| n.parse::<usize>().ok()),
+                args.get(3).map_or(Some(0), |n| n.parse::<u32>().ok()),
+            ) else {
+                return ExitCode::FAILURE;
+            };
+            let pause = (per_s > 0).then(|| std::time::Duration::from_secs(1) / per_s);
+            let turns = (1..=TURNS).map(|t| write(t, n, pause)).collect();
             return play(protocol, turns);
         }
         _ => return ExitCode::FAILURE,
@@ -225,4 +240,50 @@ fn stream(turn: u32, n: u32, pause: Option<std::time::Duration>) -> Vec<Step> {
         })
     });
     thought.chain(reply).collect()
+}
+
+/// A reply as an agent writes one, repeated as long as it takes.
+const REPLY: &str = r"## What changed
+
+The worker now folds each chunk into the block it belongs to, so a reader that joins late sees whole blocks rather than fragments. Nothing about the wire format changes; only where the folding happens.
+
+- `fold` takes the block and the chunk, and returns the block.
+- A block closes when its message ends, never on a timer.
+- Readers that joined early keep receiving chunks as before.
+
+```rust
+pub fn fold(block: &mut Block, chunk: &Chunk) -> Result<(), FoldError> {
+    if block.message != chunk.message {
+        return Err(FoldError::Mismatch {
+            block: block.message,
+            chunk: chunk.message,
+        });
+    }
+    block.text.push_str(&chunk.text);
+    block.seq = chunk.seq;
+    Ok(())
+}
+```
+
+| Case | Before | After |
+| --- | --- | --- |
+| Late join | fragments | whole blocks |
+| Early join | chunks | chunks |
+
+Next I would run the full suite, then measure how long a late join takes on a session with a long history, since that is where the change should show.
+
+";
+
+/// Turn `turn`'s reply, `REPLY` over and over, in `n` chunks of about a word.
+fn write(turn: usize, n: usize, pause: Option<std::time::Duration>) -> Vec<Step> {
+    let words = REPLY.split_inclusive([' ', '\n']).cycle().take(n);
+    words
+        .flat_map(|text| {
+            std::iter::once(Step::Say {
+                message: format!("reply-{turn}"),
+                text: text.to_owned(),
+            })
+            .chain(pause.map(Step::Pause))
+        })
+        .collect()
 }
