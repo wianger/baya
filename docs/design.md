@@ -65,7 +65,7 @@
 |---|---|---|
 | `agent-client-protocol` v5.x / v2 优先 | crate 最新 5.6.1（2026-11-25），含 `v1`/`v2` 两套 API 与 `protocol_connector` 自动回退；v2 在 `unstable_protocol_v2` 后；现有适配器多数只说 v1 | 精确锁定 5.6.1，优先 v2，v1 经升维适配层（§6） |
 | Android 上的 Tailscale | 官方 App 承载 VPN；其他 App 只能经 VPN 接口发普通 TCP，拿不到 LocalAPI | 手机只拨号、不监听；身份由主机侧 `WhoIs` 判定；主机清单与路径状态由主机经 Ch0 下发 |
-| Apollo 虚拟屏 | 仅 Windows、维护缓慢；Linux 无等价物 | Windows：Sunshine + Virtual Display Driver 的虚拟显示器，放在主机屏幕旁边；Linux 主机（无桌面）不提供远程桌面（见实现记录 P8） |
+| Apollo 虚拟屏 | 仅 Windows、维护缓慢；Linux 无等价物 | Windows：Sunshine 原样串流主机的主屏幕（不建虚拟屏）；Linux 主机（无桌面）不提供远程桌面（见实现记录 P8 与 2026-12-11 的改动） |
 | 手机端 libghostty-vt | 与主机脏行 diff 冲突（见 §5） | VT 只在主机，手机纯光栅化，去掉 Android Zig 交叉编译 |
 
 ## 目标 Monorepo 布局
@@ -211,10 +211,10 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 - **不迁入**：Office→PDF、ADB 桥、音视频/归档/SVG/CSV/Notebook 查看器、剪贴板同步、Web 预览端口代理、额度探测、标题生成、完整 git 页面（branch/stash/log/PR）、分享入口与桌面快捷方式。
 
 ## 8. Ch3 远程桌面（screen-sunshine，`ScreenBackend`）
-- 仅 Windows 主机：Sunshine 串流 + Virtual Display Driver（VDD）的一块虚拟显示器（`screen-sunshine` + `screen-vdd`，collied 装配）；Linux 主机对屏幕请求回 `Refused`。
+- 仅 Windows 主机：Sunshine 串流主机的主屏幕，原样（`screen-sunshine`，collied 装配）；Linux 主机对屏幕请求回 `Refused`。
 - 数据面完全交给 Tailscale：Sunshine **只放行 Tailnet 地址**（防火墙规则限定 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`），手机 `:moonlight-bridge` 直接连接目标主机的 Tailscale IP，Collie 不转发、不解析任何串流字节。
-- 控制走 Ch0：`ScreenStart{w,h,fps}` → 虚拟显示器以手机的尺寸与刷新率**放在主机自己的屏幕旁边**（主机的屏幕从不改动、始终亮着），Sunshine 只采集它（`output_name`）；`ScreenPair{pin}` 经 Sunshine 本机 Web API 完成一次性 PIN 配对；`ScreenStop` 或 Ch0 断开即把虚拟显示器移出桌面。
-- `collie screen setup`（管理员运行一次）准备 Sunshine：端口、Web 账户、只采集虚拟显示器、不改显示布局、防火墙只放行 Tailnet。
+- 控制走 Ch0：`ScreenStart` → 主机确认 Sunshine 以 Collie 的账户应答，回 `Screen{port, width, height}`：主屏幕的像素尺寸；手机按这一形状、在自身屏幕能显示的最大尺寸（不超过主机屏幕）向 Sunshine 请求串流。主机的屏幕与显示布局从不改动，Sunshine 不指定显示器（`output_name` 留空即采集主屏幕）；`ScreenPair{pin}` 经 Sunshine 本机 Web API 完成一次性 PIN 配对；`ScreenStop`、Ch0 断开或路径转为中继，主机经 Web API（`/api/apps/close`）结束串流。
+- `collie screen setup`（管理员运行一次）准备 Sunshine：端口、Web 账户、采集主屏幕（清除 `output_name`）、不改显示布局、防火墙只放行 Tailnet。
 - 主机的 `Welcome` 带 `desktop`（collied 装配了屏幕后端即为真）；手机只对这样的已连主机显示“桌面”。
 - **只走直连，从不经中继**：连通性完全交给 Tailscale，直连与否只看它的 LocalAPI。主机只对它报告为 `Direct` 的客户端开屏（中继或路径未知都拒绝），客户端的路径转为中继时立即撤屏；手机在中继路径上让“桌面”不可用并说明原因，串流中路径转为中继即停流。Collie 不自建中继，也不为桌面另找通道。
   - 直连预设：手机整屏尺寸、60 fps、20 Mbps。
@@ -258,7 +258,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 | P5 | acp-worker（v2 优先协商、CanonicalEvent、v1→v2 升维适配层与 steering 状态机、fence 持久化、进程脱离、worktree、锁文件存活发现）、Coordination MCP | testkit 假 Agent 分别以 v2 与 v1 跑同一脚本，物化状态逐字段相等且零 `AdapterGap`；claude/codex/pi/dsh 各跑完整 turn + 审批 + steering（记录各自协商到的版本）；worker 崩溃重启后旧决议返回 Stale；Linux 与 Windows 上 kill -9 / 任务管理器结束 collied 后重启能重连全部存活 worker 并清理已死 worker |
 | P6 | **net-tailscale**（冻结 Hello、4 通道 `ConnEpoch` 连接组、`WhoIs` 鉴权、`WatchIPNBus` 踢线、`Status` 路径、`PeerWelcome` 主机清单、Ch0 心跳）+ collied（index.db reconcile、拉起 worker、会话协作原语与无中心死锁检测、持有持久化与重启屏障、Host ↔ Host 与 Named repo）+ acp-worker v1 `terminal`（直连 term-herdr），内存全链路 e2e | check-layers 无任何 iroh / PKI 残留；契约刷新；deny / Linux / Windows / Android CI 全绿。net-tailscale（本机回环真实 TCP + 假 LocalAPI，另附真实 Windows / Linux LocalAPI 冒烟）：`WhoIs` 拒绝 `ShareeNode` 与未授权用户 / Tag；`VersionMismatch` 返回可读版本；4 通道归组正常，任一子流断开或 Ch0 心跳超时时其余连接被原子关闭；节点移出 1 s 内踢断全部连接；Bulk 连续传输大 Blob 期间 Ch0 与 Ch2 帧延迟不受拖累。双客户端并发审批仅一生效、另一端收到 Cancel；`index.db` 删库重建后 reconcile 完整恢复索引、FTS 与 `parent` 血缘；父工作区有未提交修改与未跟踪文件时 `session_spawn(Snapshot)`：父工作树 / 索引 / refs 零变化，子会话看到完整 WIP 且 `git diff HEAD~1` 正确，子会话改文件不影响父目录；双主机：A 以 Named repo 跨机 `session_spawn` → `session_send` → `session_wait` → `session_read`，跨机混合环经 Edge-Chasing 返回 `Deadlock{cycle}`，`SpawnBudget` 拦住跨机递归；真实进程：1 健康 + 1 IPC 挂起 worker，5 s 后健康者协调恢复、挂起者持有冻结不双授权、恢复响应后经退避探测回到健康 |
 | P7 | mobile-ffi + Android 核心视图 + GPU 终端（字体、IME、降级、surface 围栏） | 中文/Emoji/Nerd Font 混排截图对照；强制 Vulkan 失败自动降级；反复旋转/切后台零崩溃；搜狗/Gboard 混输正确 |
-| P8 | Ch3（Sunshine 只放行 Tailnet、Ch0 虚拟屏启停与 PIN 配对、只走直连） | Direct 下 60 fps 无黑屏、串流期间 Ch0 不受拖累；中继路径上拒绝开屏，串流中转为中继即撤屏停流；Ch0 断开后虚拟屏被销毁 |
+| P8 | Ch3（Sunshine 只放行 Tailnet、Ch0 串流启停与 PIN 配对、只走直连） | Direct 下 60 fps 无黑屏、串流期间 Ch0 不受拖累；中继路径上拒绝开屏，串流中转为中继即停流；Ch0 断开后串流结束 |
 | P9 | desktop-tui | collied 重启期间持续刷新 |
 | P10 | 切换：删除旧目录，重写 README/PROTOCOL.md、release workflow（acp-worker/collied/collie × Win/Linux、签名 APK） | 全新机器从加入 Tailnet 到锁屏审批成功 |
 
@@ -1185,3 +1185,12 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **会话页**：发送失败把文字还给输入框（为空则放回，否则放在新输入之上）；附件按提供方的显示名命名，提供方声明超过 32 MiB 的先拒绝；图片按屏幕解码（长边不超过 2048 px、窗口宽度两倍）；会丢弃排队提示时，中止先确认；空菜单不再出现。Diff 改为一段文本，先显示 40 行，可复制。Agent 回复结束后可整段复制其 Markdown 原文（页脚按钮：长按归文本选择）。
 - **共享语法高亮**：高亮从 desktop-tui 移到新的 L2 crate `code-highlight`（tree-sitter；代码与语言提示进，按类别标注的字节区间出），桌面映射到终端 16 色，手机经 mobile-ffi 以 UTF-16 偏移取得，ui 模块只定义接口，由 app 注入实现。tree-sitter 只许 code-highlight 依赖。语法按实测体积取舍：加入 Kotlin（自写查询：kotlin-ng 不带查询，编辑器的查询针对另一套语法）与 Dockerfile（查询随附 MIT 许可证）；C++ 以 C 着色（省 3.3 MB）；SQL（13.1 MB）、Swift、Zig 不加入；diff 按行首字符着色，新增 Inserted / Deleted 两类。
 
+### 2026-12-11 · 远程桌面改为原样串流主屏幕
+
+- **用户报告**：远程桌面只看到桌面，看不到任何应用窗口，也没有壁纸。原因在设计本身：手机看到的是放在主机屏幕旁边的虚拟显示器，Windows 把窗口都开在笔记本内屏上，扩展屏上什么都没有；壁纸由 Wallpaper Engine 绘制，它不给新加入的显示器分配壁纸。
+- **与 Gemini、GPT 讨论**，两者各自建议改为原样串流主屏幕（另两种方案：串流期间让虚拟屏成为主屏幕，会打乱用户布局，且已开的窗口仍留在内屏；手机端列出窗口、由主机移到虚拟屏，有 DPI、提权窗口与弹窗等问题，且仍从空屏开始）。
+- **用户决定：原样串流主屏幕**，取代 2026-12-10 “虚拟显示器放在旁边、需要远程操作的窗口由用户移过去”的决定。手机看到的就是笔记本屏幕上的一切（窗口、任务栏、弹窗、壁纸）；笔记本屏幕上的内容也就出现在手机上。
+- **删去 `screen-vdd` 与 `VirtualScreen` 端口**，连同驱动重载导致宿主崩溃、设备被禁用的风险。`ScreenStart` 不再带手机尺寸；主机回答主屏幕的像素尺寸（`EnumDisplaySettingsW`，取真实像素而非缩放后的尺寸：本机 2560x1440），手机按其形状取能显示的最大尺寸（2424x1080 的手机上为 1920x1080），串流开始前把画面表面改为这一尺寸，不拉伸、不在编码画面里留黑边。
+- **停流仍由主机掌握**：没有虚拟屏可撤，`ScreenStop`、Ch0 断开或路径转为中继时，主机调用 Sunshine 的 `/api/apps/close`；Sunshine 在没有运行中的应用时通知客户端串流结束（该接口对不带 Origin/Referer 的非浏览器请求免 CSRF 令牌，已对照本机 Sunshine 2026.914 的源码确认）。
+- **需重新运行一次 `collie screen setup`**，清除 Sunshine 配置中指向虚拟显示器的 `output_name`。
+- **待做**：手机端双指缩放与平移，便于看清小字（与触控板手势共存）。

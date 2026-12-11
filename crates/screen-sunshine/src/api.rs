@@ -115,6 +115,16 @@ impl Api {
         }
         Ok(json::<Status>(&response, "entering the PIN")?.status)
     }
+
+    /// Ends what Sunshine streams: with no app left, Sunshine tells its
+    /// clients the stream is over.
+    pub(crate) async fn close(&self) -> PortResult<()> {
+        let response = self.call("POST", "/api/apps/close", None).await?;
+        if response.status != 200 {
+            return Err(refused(&response, "ending the stream"));
+        }
+        Ok(())
+    }
 }
 
 /// Whether `address`, as Sunshine writes a client's, is one of `addrs`.

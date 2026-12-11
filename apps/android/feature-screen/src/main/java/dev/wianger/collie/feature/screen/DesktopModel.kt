@@ -61,11 +61,29 @@ internal sealed interface Desktop {
 
 internal enum class Step { Starting, Pairing, Launching, Connecting }
 
-/** The stream: all the phone shows, as smooth as it shows it. Only ever direct (design §8). */
+/**
+ * The stream of a host's [screenWidth] × [screenHeight] screen on a phone
+ * of [width] × [height] pixels: the host's shape, as large as the phone
+ * shows it and never larger than the host's screen, as smooth as the phone
+ * shows it. Only ever direct (design §8).
+ */
 internal fun settingsFor(
     width: Int,
     height: Int,
-) = StreamSettings(width, height, FPS, KBPS)
+    screenWidth: Int,
+    screenHeight: Int,
+): StreamSettings {
+    val (w, h) =
+        when {
+            screenWidth <= width && screenHeight <= height -> screenWidth to screenHeight
+            // Narrower than the phone, for its height: as wide as the phone.
+            width.toLong() * screenHeight <= height.toLong() * screenWidth ->
+                width to (screenHeight.toLong() * width / screenWidth).toInt()
+            else -> (screenWidth.toLong() * height / screenHeight).toInt() to height
+        }
+    // Encoders take even sides.
+    return StreamSettings(w and 1.inv(), h and 1.inv(), FPS, KBPS)
+}
 
 private const val FPS = 60
 private const val KBPS = 20_000
@@ -78,9 +96,10 @@ private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
 /**
  * The desktop of [host] while its screen is open: each time a surface is
- * there to show it, the host puts up a screen of the phone's size, the
- * phone pairs with its streamer if it must and streams the screen in; when
- * the surface goes, so do the stream and the host's screen.
+ * there to show it, the host readies its streamer and says its screen's
+ * size, the surface takes that shape, the phone pairs with the streamer if
+ * it must and streams the screen in; when the surface goes, so does the
+ * stream.
  */
 internal class DesktopModel(
     private val collie: Collie,
@@ -104,20 +123,26 @@ internal class DesktopModel(
     private val lock = Any()
     private var surface: SurfaceHolder? = null
     private var size: Pair<Int, Int>? = null
+
+    /** Gives the surface a stream's size, on the main thread; there while the surface is. */
+    private var fit: ((Int, Int) -> Unit)? = null
     private var run: Job? = null
     private var live: Moonlight.Connection? = null
 
     /** One run at a time on the host: the next waits for the last to clean up. */
     private val runs = Mutex()
 
+    /** A surface is there, on a phone of [width] × [height] pixels; [fit] gives it a stream's size. */
     fun created(
         holder: SurfaceHolder,
         width: Int,
         height: Int,
+        fit: (Int, Int) -> Unit,
     ) {
         synchronized(lock) {
             surface = holder
             size = width to height
+            this.fit = fit
         }
         start()
     }
@@ -127,6 +152,7 @@ internal class DesktopModel(
         val stopping =
             synchronized(lock) {
                 surface = null
+                fit = null
                 run?.cancel()
                 run = null
                 live.also { live = null }
@@ -163,16 +189,20 @@ internal class DesktopModel(
                     ?: throw MoonlightException(OFFLINE)
             if (!target.linked) throw MoonlightException(OFFLINE)
             if (target.path != Path.Direct) throw NotDirect()
-            val settings = settingsFor(width, height)
-            // Seen through, or the host's screen could stay up unknown.
-            val started =
-                withContext(NonCancellable) { collie.screenStart(host, settings.width, settings.height, settings.fps) }
-            val port =
+            // Seen through, or the host could hold the desktop for no one.
+            val started = withContext(NonCancellable) { collie.screenStart(host) }
+            val shown =
                 when (started) {
-                    is Outcome.Screen -> started.port.also { screen = true }
+                    is Outcome.Screen -> started.also { screen = true }
                     is Outcome.Refused -> throw MoonlightException(started.reason)
                     else -> throw MoonlightException("the host answered $started")
                 }
+            val port = shown.port
+            val settings = settingsFor(width, height, shown.width, shown.height)
+            // The surface takes the stream's shape before any picture comes.
+            withContext(Dispatchers.Main) {
+                synchronized(lock) { fit.takeIf { surface === holder } }?.invoke(settings.width, settings.height)
+            }
             currentCoroutineContext().ensureActive()
             val streamer = Streamer(host, target.address, port)
 
@@ -193,8 +223,8 @@ internal class DesktopModel(
             launched.start(holder.surface, Listener(launched))
             connection.value = launched
             stateFlow.value = Desktop.Streaming(poor = false)
-            // Until the link drops or turns to a relay; the host takes its
-            // screen away then too.
+            // Until the link drops or turns to a relay; the host ends the
+            // stream then too.
             val left =
                 collie.hosts.first { now ->
                     now.hosts.none {

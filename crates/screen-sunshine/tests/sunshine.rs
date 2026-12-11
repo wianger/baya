@@ -1,14 +1,14 @@
 //! The backend against a fake Sunshine on this computer, over real TLS:
 //! the pinned certificate, Collie's account, pairing by the phone's
-//! address, and the virtual screen made only for a Sunshine that answers.
+//! address, the main screen's size, and the stream ended on stop.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_ports::{PortError, ScreenBackend as _, ScreenRequest, VirtualScreen};
+use core_ports::{PortError, PortResult, ScreenBackend as _};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use screen_sunshine::{Account, Files, SunshineScreen};
+use screen_sunshine::{Account, Display, Files, SunshineScreen};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const CERT: &[u8] = include_bytes!("fixtures/test-cert.pem");
@@ -18,27 +18,13 @@ const OTHER_KEY: &[u8] = include_bytes!("fixtures/other-key.pem");
 
 const PHONE: &str = "100.64.0.7";
 
-fn wanted() -> ScreenRequest {
-    ScreenRequest {
-        width: 2424,
-        height: 1080,
-        fps: 60,
-    }
-}
+/// A main screen of 2560x1440.
+#[derive(Clone, Copy, Debug, Default)]
+struct Panel;
 
-/// What the fake virtual screen was asked.
-#[derive(Clone, Debug, Default)]
-struct Shown(Arc<Mutex<Vec<Option<ScreenRequest>>>>);
-
-impl VirtualScreen for Shown {
-    fn show(&self, request: ScreenRequest) -> impl Future<Output = core_ports::PortResult<()>> {
-        self.0.lock().unwrap().push(Some(request));
-        std::future::ready(Ok(()))
-    }
-
-    fn hide(&self) -> impl Future<Output = core_ports::PortResult<()>> {
-        self.0.lock().unwrap().push(None);
-        std::future::ready(Ok(()))
+impl Display for Panel {
+    fn size(&self) -> PortResult<(u16, u16)> {
+        Ok((2560, 1440))
     }
 }
 
@@ -172,31 +158,31 @@ fn refused_with(result: Result<impl std::fmt::Debug, PortError>, needle: &str) {
 }
 
 #[tokio::test]
-async fn the_screen_is_made_for_a_sunshine_that_takes_the_account() {
+async fn a_sunshine_that_takes_the_account_streams_the_main_screen_until_stopped() {
     let sunshine = fake_sunshine(
         CERT,
         KEY,
-        Box::new(|seen| {
-            if authorized(seen) {
-                (200, r#"{"pairings":[]}"#.to_owned())
-            } else {
-                (401, String::new())
-            }
+        Box::new(|seen| match (authorized(seen), seen.method.as_str()) {
+            (false, _) => (401, String::new()),
+            (true, "GET") => (200, r#"{"pairings":[]}"#.to_owned()),
+            (true, _) => (200, r#"{"status":true}"#.to_owned()),
         }),
     )
     .await;
     let root = tempfile::tempdir().unwrap();
-    let shown = Shown::default();
-    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, shown.clone());
-    let screen = backend.start(wanted()).await.unwrap();
-    assert_eq!(screen.port, sunshine.base);
-    backend.stop().await.unwrap();
-    assert_eq!(*shown.0.lock().unwrap(), [Some(wanted()), None]);
-    let seen = sunshine.seen.lock().unwrap();
+    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Panel);
+    let screen = backend.start().await.unwrap();
     assert_eq!(
-        (seen[0].method.as_str(), seen[0].path.as_str()),
-        ("GET", "/api/pin")
+        (screen.port, screen.width, screen.height),
+        (sunshine.base, 2560, 1440)
     );
+    backend.stop().await.unwrap();
+    let seen = sunshine.seen.lock().unwrap();
+    let calls: Vec<(&str, &str)> = seen
+        .iter()
+        .map(|s| (s.method.as_str(), s.path.as_str()))
+        .collect();
+    assert_eq!(calls, [("GET", "/api/pin"), ("POST", "/api/apps/close")]);
 }
 
 #[tokio::test]
@@ -208,13 +194,8 @@ async fn another_certificate_on_the_port_is_refused() {
     )
     .await;
     let root = tempfile::tempdir().unwrap();
-    let shown = Shown::default();
-    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, shown.clone());
-    refused_with(backend.start(wanted()).await, "TLS");
-    assert!(
-        shown.0.lock().unwrap().is_empty(),
-        "no screen for a stranger"
-    );
+    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Panel);
+    refused_with(backend.start().await, "TLS");
     assert!(
         sunshine.seen.lock().unwrap().is_empty(),
         "nothing sent to a stranger"
@@ -226,20 +207,17 @@ async fn a_sunshine_without_collies_account_asks_for_setup() {
     for (status, needle) in [(401, "not the one Collie set"), (307, "no web account")] {
         let sunshine = fake_sunshine(CERT, KEY, Box::new(move |_| (status, String::new()))).await;
         let root = tempfile::tempdir().unwrap();
-        let shown = Shown::default();
-        let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, shown.clone());
-        refused_with(backend.start(wanted()).await, needle);
-        assert!(shown.0.lock().unwrap().is_empty());
+        let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Panel);
+        refused_with(backend.start().await, needle);
     }
 }
 
 #[tokio::test]
 async fn without_setup_nothing_is_tried() {
     let root = tempfile::tempdir().unwrap();
-    let shown = Shown::default();
-    let backend = SunshineScreen::new(Files::new(root.path()), 1, shown.clone());
-    refused_with(backend.start(wanted()).await, "collie screen setup");
-    assert!(shown.0.lock().unwrap().is_empty());
+    let backend = SunshineScreen::new(Files::new(root.path()), 1, Panel);
+    refused_with(backend.start().await, "collie screen setup");
+    refused_with(backend.stop().await, "collie screen setup");
 }
 
 #[tokio::test]
@@ -274,7 +252,7 @@ async fn the_pin_goes_to_the_pairing_from_the_phones_address() {
     )
     .await;
     let root = tempfile::tempdir().unwrap();
-    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Shown::default());
+    let backend = SunshineScreen::new(set_up(root.path(), CERT), sunshine.base, Panel);
     backend
         .pair(
             "0042",
@@ -317,7 +295,7 @@ async fn a_pairing_that_never_comes_or_is_refused_fails() {
     .await;
     let root = tempfile::tempdir().unwrap();
     let files = set_up(root.path(), CERT);
-    let backend = SunshineScreen::new(files.clone(), sunshine.base, Shown::default())
+    let backend = SunshineScreen::new(files.clone(), sunshine.base, Panel)
         .pairing_wait(Duration::from_millis(600));
     refused_with(
         backend.pair("0042", "pixel", &[PHONE.to_owned()]).await,

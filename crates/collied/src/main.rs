@@ -240,7 +240,7 @@ impl Standing {
     }
 }
 
-/// The remote desktop: Sunshine and the Virtual Display Driver, on Windows
+/// The remote desktop: Sunshine streaming the main screen, on Windows
 /// alone; elsewhere a client asking for it is told so.
 #[cfg(windows)]
 fn with_remote_desktop(daemon: daemon::Daemon<LocalIpc>) -> daemon::Daemon<LocalIpc> {
@@ -249,7 +249,7 @@ fn with_remote_desktop(daemon: daemon::Daemon<LocalIpc>) -> daemon::Daemon<Local
         screen_sunshine::SunshineScreen::new(
             files,
             screen_sunshine::SUNSHINE_PORT,
-            screen_vdd::Vdd::new(),
+            screen_sunshine::MainScreen,
         ),
     ))
 }

@@ -411,9 +411,11 @@ sealed interface Outcome {
     /** Decided elsewhere, or superseded. */
     data object Stale : Outcome
 
-    /** The host's desktop is up: its streamer serves it at this HTTP port. */
+    /** The host's streamer serves its screen, [width] × [height] pixels, at this HTTP port. */
     data class Screen(
         val port: Int,
+        val width: Int,
+        val height: Int,
     ) : Outcome
 
     data class Refused(

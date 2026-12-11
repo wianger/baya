@@ -163,17 +163,17 @@ different releases refuse each other and say so.
 ### 4. The desktop (Windows hosts, optional)
 
 Install [Sunshine](https://github.com/LizardByte/Sunshine)
-(`winget install LizardByte.Sunshine`) and the [Virtual Display
-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver). Then,
-once, in an administrator terminal:
+(`winget install LizardByte.Sunshine`). Then, once, in an administrator
+terminal:
 
 ```powershell
 collie screen setup
 ```
 
-This sets Sunshine to capture only the virtual monitor and to accept
-connections from the Tailnet only. The phone then offers **Desktop** for
-that host, while its path to the host is direct. The first time, the phone
+This sets Sunshine to stream the main screen as it is, without changing
+the display layout, and to accept connections from the Tailnet only. The
+phone then offers **Desktop** for that host, while its path to the host is
+direct, and shows what the host's screen shows. The first time, the phone
 pairs with Sunshine by a PIN it fills in itself.
 
 ## Documentation

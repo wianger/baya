@@ -70,16 +70,14 @@ pub enum Request {
     },
     /// A host follows a wait edge into this host (design §6).
     Probe(Probe),
-    /// A client wants the host's desktop at its own size (design §8): the
-    /// host shows a virtual screen of it beside its own, streamed alone,
-    /// while the client holds it. Answered with [`Reply::Screen`]; asked
-    /// again by the same client, the screen changes to the new size.
-    ScreenStart { width: u16, height: u16, fps: u8 },
+    /// A client wants the host's desktop (design §8): its main screen, as
+    /// it is, while the client holds it. Answered with [`Reply::Screen`].
+    ScreenStart,
     /// The client asked the host's streamer to pair with this PIN, which
     /// it made up: the host enters it there. Answered with [`Reply::Done`].
     ScreenPair { pin: String },
-    /// The client is done with the screen; also when its link drops.
-    /// Answered with [`Reply::Done`].
+    /// The client is done with the screen: the stream ends; also when its
+    /// link drops. Answered with [`Reply::Done`].
     ScreenStop,
 }
 
@@ -100,10 +98,12 @@ pub enum Reply {
     },
     Done,
     Hits(Vec<SearchHit>),
-    /// The virtual screen is up: the host's streamer serves it at this
-    /// HTTP port of the host's network addresses.
+    /// The host's streamer serves its screen, `width` by `height` pixels,
+    /// at this HTTP port of the host's network addresses.
     Screen {
         port: u16,
+        width: u16,
+        height: u16,
     },
     /// The request cannot be carried out here, and why.
     Refused(String),

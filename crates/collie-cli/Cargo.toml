@@ -26,9 +26,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 
 [target.'cfg(windows)'.dependencies]
-core-ports = { path = "../core-ports" }
 screen-sunshine = { path = "../screen-sunshine" }
-screen-vdd = { path = "../screen-vdd" }
 
 [dev-dependencies]
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

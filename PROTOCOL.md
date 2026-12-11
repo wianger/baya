@@ -165,17 +165,18 @@ Requests are answered in order:
 
 Windows hosts only, and only while the phone's path to the host is direct.
 
-1. Ch0 carries `ScreenStart { w, h, fps }`.
-2. The host adds a virtual display of the phone's size beside its own
-   screen.
-3. Sunshine streams that display alone.
+1. Ch0 carries `ScreenStart`.
+2. The host answers with Sunshine's port and the size of its main screen,
+   which Sunshine streams as it is.
+3. The phone asks for a stream of that screen's shape, as large as the
+   phone shows it.
 4. The phone's Moonlight core connects to the host's Tailscale address. The
    video never passes through Collie, and Sunshine accepts only Tailnet
    addresses.
 
 The first time, a one-time PIN pairs the phone with Sunshine
 (`ScreenPair`). `ScreenStop`, Ch0 ending or the path turning to a relay
-removes the display.
+ends the stream.
 
 ## On the host
 

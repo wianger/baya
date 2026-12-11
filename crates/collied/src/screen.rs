@@ -1,16 +1,16 @@
-//! The remote desktop's virtual screen (design §8), one per host, held by
-//! the client that started it.
+//! The remote desktop (design §8), one stream per host, held by the client
+//! that started it.
 //!
 //! An actor owns the [`ScreenBackend`] and runs its calls one at a time;
 //! the daemon reaches it only through [`Screens`]. Another client is
-//! refused while one holds the screen. The holder's link dropping takes
-//! the screen away, as does the daemon starting: a screen left over from
-//! a daemon that died shows nobody anything.
+//! refused while one holds the screen. The holder's link dropping, or
+//! turning to a relay, ends its stream, as does the daemon starting: a
+//! stream left over from a daemon that died is no one's.
 //!
 //! Each call reaches the actor when it is made, not when its answer is
 //! awaited: the actor sees calls in the daemon's order.
 
-use core_ports::{ScreenBackend, ScreenRequest};
+use core_ports::ScreenBackend;
 use core_schema::control::Reply;
 use tokio::sync::{mpsc, oneshot};
 
@@ -20,7 +20,6 @@ type Holder = u64;
 enum Call {
     Start {
         peer: Holder,
-        request: ScreenRequest,
         done: oneshot::Sender<Reply>,
     },
     Pair {
@@ -69,20 +68,9 @@ impl Screens {
         }
     }
 
-    pub(crate) fn start(
-        &self,
-        peer: Holder,
-        request: ScreenRequest,
-    ) -> impl Future<Output = Reply> + use<> {
+    pub(crate) fn start(&self, peer: Holder) -> impl Future<Output = Reply> + use<> {
         let (done, answer) = oneshot::channel();
-        self.ask(
-            Call::Start {
-                peer,
-                request,
-                done,
-            },
-            answer,
-        )
+        self.ask(Call::Start { peer, done }, answer)
     }
 
     /// `peer`, known to the network as `name` at `addrs`, pairs with `pin`.
@@ -135,27 +123,25 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
     let mut holder: Option<Holder> = None;
     while let Some(call) = calls.recv().await {
         match call {
-            Call::Start {
-                peer,
-                request,
-                done,
-            } => {
+            Call::Start { peer, done } => {
                 let reply = if holder.is_some_and(|h| h != peer) {
                     Reply::Refused("another device is using the remote desktop".to_owned())
-                } else if request.width == 0 || request.height == 0 || request.fps == 0 {
-                    Reply::Refused("a screen needs a size and a refresh rate".to_owned())
                 } else {
-                    match backend.start(request).await {
+                    match backend.start().await {
                         Ok(screen) => {
                             holder = Some(peer);
-                            Reply::Screen { port: screen.port }
+                            Reply::Screen {
+                                port: screen.port,
+                                width: screen.width,
+                                height: screen.height,
+                            }
                         }
                         Err(e) => {
                             // Whatever was up is no use to the holder now.
                             if holder.take().is_some() {
                                 let _ = backend.stop().await;
                             }
-                            Reply::Refused(format!("the virtual screen did not start: {e}"))
+                            Reply::Refused(format!("the remote desktop did not start: {e}"))
                         }
                     }
                 };
@@ -187,7 +173,7 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                         Ok(()) => Reply::Done,
                         Err(e) => {
                             crate::daemon::log(&format!("stopping the remote desktop: {e}"));
-                            Reply::Refused(format!("the virtual screen did not go: {e}"))
+                            Reply::Refused(format!("the stream did not end: {e}"))
                         }
                     }
                 } else {

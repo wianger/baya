@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use collied::daemon::Handle;
-use core_ports::ScreenRequest;
 use core_reducer::{SessionView, TimelineItem};
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
@@ -34,7 +33,7 @@ use store_sqlite::{Mirror, PhoneHosts};
 use support::phone::{Phone, configure_echo, start_daemon, start_daemon_with};
 use support::{Logs, WAIT, text};
 use testkit::contract::row_text;
-use testkit::{FAKE_SCREEN_PORT, FakeScreenBackend, MemTransport, ScreenCall};
+use testkit::{FAKE_SCREEN_PORT, FAKE_SCREEN_SIZE, FakeScreenBackend, MemTransport, ScreenCall};
 use tokio::sync::mpsc;
 
 /// Reaches collied at the address `desk`, while it is up.
@@ -485,11 +484,7 @@ async fn the_engine_asks_for_the_desktop() {
     linked(&mut updates, host).await;
 
     let asks = [
-        Ask::ScreenStart {
-            width: 2424,
-            height: 1080,
-            fps: 60,
-        },
+        Ask::ScreenStart,
         Ask::ScreenPair {
             pin: "0427".to_owned(),
         },
@@ -498,6 +493,8 @@ async fn the_engine_asks_for_the_desktop() {
     let wanted = [
         Reply::Screen {
             port: FAKE_SCREEN_PORT,
+            width: FAKE_SCREEN_SIZE.0,
+            height: FAKE_SCREEN_SIZE.1,
         },
         Reply::Done,
         Reply::Done,
@@ -515,11 +512,7 @@ async fn the_engine_asks_for_the_desktop() {
     assert_eq!(
         calls[calls.len() - 3..],
         [
-            ScreenCall::Start(ScreenRequest {
-                width: 2424,
-                height: 1080,
-                fps: 60,
-            }),
+            ScreenCall::Start,
             ScreenCall::Pair {
                 pin: "0427".to_owned(),
                 name: Phone::known(1).label,

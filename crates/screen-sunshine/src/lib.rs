@@ -1,29 +1,32 @@
-//! [`ScreenBackend`] over Sunshine and a virtual screen (design §8).
+//! [`ScreenBackend`] over Sunshine (design §8).
 //!
-//! - Sunshine streams; the phone's Moonlight core speaks to it directly
-//!   over the Tailnet. Collie only drives its web API on this computer,
-//!   over TLS pinned to Sunshine's own certificate.
-//! - The virtual screen (a [`VirtualScreen`], on Windows the Virtual
-//!   Display Driver) is shown beside the host's own screens at the phone's
-//!   size and refresh rate when a stream is wanted, and taken off the
-//!   desktop after. Sunshine captures it alone (`output_name`).
+//! - Sunshine streams the host's main screen as it is; the phone's
+//!   Moonlight core speaks to it directly over the Tailnet. Collie only
+//!   drives its web API on this computer, over TLS pinned to Sunshine's
+//!   own certificate, and never changes the host's screens.
+//! - Starting says the main screen's size, so the phone streams it at its
+//!   shape; stopping ends Sunshine's stream.
 //! - `collie screen setup`, run once as administrator, moves Sunshine to
 //!   [`SUNSHINE_PORT`], sets its web account and leaves the account and
 //!   Sunshine's certificate in the host's data directory
 //!   ([`Files`]). Nothing here changes Sunshine's configuration.
 
 mod api;
+mod display;
 mod http;
 pub mod setup;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenRequest, VirtualScreen};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
 pub use api::Account;
+pub use display::Display;
+#[cfg(windows)]
+pub use display::MainScreen;
 
 /// Sunshine's base port (its `port` setting): HTTP here, HTTPS 5 below,
 /// the web API 1 above, RTSP 21 above, video, control and audio over UDP
@@ -119,19 +122,19 @@ fn not_set_up(e: &std::io::Error) -> PortError {
     }
 }
 
-/// Sunshine at `port`, showing `screen`.
+/// Sunshine at `port`, streaming `screen`.
 #[derive(Debug)]
-pub struct SunshineScreen<V> {
+pub struct SunshineScreen<D> {
     files: Files,
     port: u16,
-    screen: V,
+    screen: D,
     pairing_wait: Duration,
 }
 
-impl<V: VirtualScreen> SunshineScreen<V> {
+impl<D: Display> SunshineScreen<D> {
     /// Sunshine set up from `files`, at base port `port`.
     #[must_use]
-    pub fn new(files: Files, port: u16, screen: V) -> Self {
+    pub fn new(files: Files, port: u16, screen: D) -> Self {
         Self {
             files,
             port,
@@ -154,13 +157,16 @@ impl<V: VirtualScreen> SunshineScreen<V> {
     }
 }
 
-impl<V: VirtualScreen> ScreenBackend for SunshineScreen<V> {
-    async fn start(&self, request: ScreenRequest) -> PortResult<Screen> {
-        // Sunshine must be there and take Collie's account before any
-        // screen is made for it.
+impl<D: Display> ScreenBackend for SunshineScreen<D> {
+    async fn start(&self) -> PortResult<Screen> {
+        // Sunshine must be there and take Collie's account.
         self.api()?.pending().await?;
-        self.screen.show(request).await?;
-        Ok(Screen { port: self.port })
+        let (width, height) = self.screen.size()?;
+        Ok(Screen {
+            port: self.port,
+            width,
+            height,
+        })
     }
 
     async fn pair(&self, pin: &str, name: &str, addrs: &[String]) -> PortResult<()> {
@@ -191,6 +197,6 @@ impl<V: VirtualScreen> ScreenBackend for SunshineScreen<V> {
     }
 
     async fn stop(&self) -> PortResult<()> {
-        self.screen.hide().await
+        self.api()?.close().await
     }
 }

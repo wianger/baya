@@ -1,6 +1,6 @@
-//! The remote desktop's virtual screen over Ch0 (design §8, P8
-//! acceptance): one device holds it, pairing goes through the host, and
-//! the screen goes when its holder's link drops. collied in this process,
+//! The remote desktop over Ch0 (design §8, P8 acceptance): one device
+//! holds it, pairing goes through the host, and the stream ends when its
+//! holder's link drops. collied in this process,
 //! a fake streamer, phones on in-memory links.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
@@ -11,26 +11,13 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use core_ports::ScreenRequest;
 use core_schema::control::{PathKind, Reply, Request};
 use core_schema::ids::DeviceId;
 use support::phone::{Phone, start_daemon_with};
 use term_herdr::HcCommand;
-use testkit::{FAKE_SCREEN_PORT, FakeScreenBackend, ScreenCall};
+use testkit::{FAKE_SCREEN_PORT, FAKE_SCREEN_SIZE, FakeScreenBackend, ScreenCall};
 
-const START: Request = Request::ScreenStart {
-    width: 2424,
-    height: 1080,
-    fps: 60,
-};
-
-fn wanted() -> ScreenRequest {
-    ScreenRequest {
-        width: 2424,
-        height: 1080,
-        fps: 60,
-    }
-}
+const START: Request = Request::ScreenStart;
 
 /// Phones `ns`, each reached as `path`.
 fn paths(ns: &[u8], path: &PathKind) -> BTreeMap<DeviceId, PathKind> {
@@ -68,7 +55,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         [1, 2].map(Phone::known).into(),
         paths(&[1, 2], &PathKind::Direct),
     );
-    // A screen left from before the daemon goes first.
+    // A stream left from before the daemon ends first.
     calls_until(&backend, |c| c == [ScreenCall::Stop]).await;
 
     let mut a = Phone::connect(1, host, &peers).await;
@@ -82,20 +69,23 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         .await;
     assert!(matches!(early, Reply::Refused(_)), "{early:?}");
 
+    // The host says its screen's size, for the phone to stream it at.
     assert_eq!(
         a.ask(START).await,
         Reply::Screen {
-            port: FAKE_SCREEN_PORT
+            port: FAKE_SCREEN_PORT,
+            width: FAKE_SCREEN_SIZE.0,
+            height: FAKE_SCREEN_SIZE.1,
         }
     );
-    assert_eq!(backend.up(), Some(wanted()));
+    assert!(backend.up());
 
     // The other phone is refused while the first holds it, and cannot
     // take it away.
     let refused = b.ask(START).await;
     assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
     assert_eq!(b.ask(Request::ScreenStop).await, Reply::Done);
-    assert_eq!(backend.up(), Some(wanted()));
+    assert!(backend.up());
 
     // Pairing enters the PIN under the phone's name; a malformed PIN never
     // reaches the streamer.
@@ -113,19 +103,14 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         Reply::Done
     );
 
-    // Asked again at another size, the screen is made anew.
-    let rotated = Request::ScreenStart {
-        width: 1080,
-        height: 2424,
-        fps: 60,
-    };
-    assert!(matches!(a.ask(rotated).await, Reply::Screen { .. }));
+    // Asked again by its holder, it starts again.
+    assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
 
-    // The holder's link drops: the screen goes, and the other phone can
+    // The holder's link drops: the stream ends, and the other phone can
     // have it.
     a.lose();
     calls_until(&backend, |c| c.last() == Some(&ScreenCall::Stop)).await;
-    assert_eq!(backend.up(), None);
+    assert!(!backend.up());
     assert!(matches!(b.ask(START).await, Reply::Screen { .. }));
     assert_eq!(b.ask(Request::ScreenStop).await, Reply::Done);
 
@@ -133,19 +118,15 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         backend.calls(),
         [
             ScreenCall::Stop,
-            ScreenCall::Start(wanted()),
+            ScreenCall::Start,
             ScreenCall::Pair {
                 pin: "0042".to_owned(),
                 name: "phone 1".to_owned(),
                 addrs: vec!["100.64.0.1".to_owned()],
             },
-            ScreenCall::Start(ScreenRequest {
-                width: 1080,
-                height: 2424,
-                fps: 60,
-            }),
+            ScreenCall::Start,
             ScreenCall::Stop,
-            ScreenCall::Start(wanted()),
+            ScreenCall::Start,
             ScreenCall::Stop,
         ]
     );
@@ -205,8 +186,8 @@ async fn the_screen_streams_over_a_direct_path_only() {
     assert!(matches!(unknown, Reply::Refused(_)), "{unknown:?}");
     assert_eq!(backend.calls(), [ScreenCall::Stop]);
 
-    // Direct, it streams; the path turning to a relay takes the screen
-    // away, with the phone still linked.
+    // Direct, it streams; the path turning to a relay ends the stream,
+    // with the phone still linked.
     peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
     assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
     peers.roster([Phone::known(1)].into(), paths(&[1], &relay));
@@ -214,6 +195,6 @@ async fn the_screen_streams_over_a_direct_path_only() {
         c.last() == Some(&ScreenCall::Stop) && c.len() == 3
     })
     .await;
-    assert_eq!(backend.up(), None);
+    assert!(!backend.up());
     assert_eq!(a.ask(Request::ScreenStop).await, Reply::Done);
 }

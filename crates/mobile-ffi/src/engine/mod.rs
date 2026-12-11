@@ -87,12 +87,8 @@ pub enum Ask {
         fence_epoch: FenceEpoch,
         decision: Decision,
     },
-    /// The host's desktop at this size, beside its own (design §8).
-    ScreenStart {
-        width: u16,
-        height: u16,
-        fps: u8,
-    },
+    /// The host's desktop: its main screen, as it is (design §8).
+    ScreenStart,
     /// The PIN the phone's streaming client pairs with.
     ScreenPair {
         pin: String,
@@ -822,7 +818,7 @@ impl<D: Dialer> State<D> {
                 fence_epoch,
                 decision,
             },
-            Ask::ScreenStart { width, height, fps } => Request::ScreenStart { width, height, fps },
+            Ask::ScreenStart => Request::ScreenStart,
             Ask::ScreenPair { pin } => Request::ScreenPair { pin },
             Ask::ScreenStop => Request::ScreenStop,
         };

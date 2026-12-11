@@ -624,7 +624,6 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "collie-config",
- "core-ports",
  "core-schema",
  "ipc-local",
  "net-tailscale",
@@ -632,7 +631,6 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "screen-sunshine",
- "screen-vdd",
  "serde_json",
  "store-sqlite",
  "tempfile",
@@ -663,7 +661,6 @@ dependencies = [
  "ipc-local",
  "net-tailscale",
  "screen-sunshine",
- "screen-vdd",
  "serde",
  "store-sqlite",
  "tempfile",
@@ -3143,14 +3140,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
-]
-
-[[package]]
-name = "screen-vdd"
-version = "0.1.0"
-dependencies = [
- "core-ports",
- "tokio",
  "windows-sys 0.61.2",
 ]
 

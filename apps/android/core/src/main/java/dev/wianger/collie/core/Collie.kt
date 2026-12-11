@@ -223,16 +223,8 @@ class Collie private constructor(
         session: String,
     ) = ask { core.delete(host, session) }
 
-    /**
-     * Asks [host] for its desktop at [width] × [height] and [fps], beside
-     * its own screen: [Outcome.Screen] once it is up.
-     */
-    suspend fun screenStart(
-        host: String,
-        width: Int,
-        height: Int,
-        fps: Int,
-    ) = ask { core.screenStart(host, width.toUShort(), height.toUShort(), fps.toUByte()) }
+    /** Asks [host] for its desktop, its main screen as it is: [Outcome.Screen] once its streamer is ready. */
+    suspend fun screenStart(host: String) = ask { core.screenStart(host) }
 
     /** Has [host] enter [pin] for this phone's pairing with its streamer. */
     suspend fun screenPair(

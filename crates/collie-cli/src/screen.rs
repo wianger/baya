@@ -1,19 +1,16 @@
-//! `collie screen setup --root <data dir>`: readies Sunshine and the
-//! Virtual Display Driver on this Windows computer for Collie's remote
-//! desktop (design §8). Run once as administrator, again after Sunshine is
-//! reinstalled.
+//! `collie screen setup --root <data dir>`: readies Sunshine on this
+//! Windows computer for Collie's remote desktop (design §8). Run once as
+//! administrator, again after Sunshine is reinstalled.
 //!
 //! 1. Sunshine's settings: its ports at `SUNSHINE_PORT`, its web API for
-//!    this computer only, the display layout left alone. Written first:
-//!    without administrator rights it fails before anything else changes.
+//!    this computer only, the display layout left alone, the main screen
+//!    captured as it is. Written first: without administrator rights it
+//!    fails before anything else changes.
 //! 2. Sunshine stops; its web account is set to a fresh one that collied
 //!    keeps, beside a copy of Sunshine's certificate, in the data
 //!    directory.
-//! 3. The virtual monitor goes on the desktop beside the host's screens;
-//!    Sunshine starts and lists it with the id it knows it by; Sunshine
-//!    stops and is set to capture it alone; the monitor goes off again.
-//! 4. Sunshine's firewall rules let in the Tailnet only.
-//! 5. Sunshine starts, and setup waits until it answers with the account.
+//! 3. Sunshine's firewall rules let in the Tailnet only.
+//! 4. Sunshine starts, and setup waits until it answers with the account.
 
 use std::io::Write;
 use std::path::Path;
@@ -25,8 +22,7 @@ const SUNSHINE: &str = r"C:\Program Files\Sunshine";
 /// What setup does, step by step, on `out`.
 ///
 /// # Errors
-/// A step failed, and why; the steps before it stay done, except that the
-/// virtual monitor is always taken off the desktop again.
+/// A step failed, and why; the steps before it stay done.
 #[cfg(windows)]
 pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
     use screen_sunshine::setup::{configured, settings};
@@ -53,7 +49,7 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
     step(
         out,
         &format!(
-            "Sunshine's ports start at {SUNSHINE_PORT}; its web page is for this computer only; it leaves the display layout alone"
+            "Sunshine's ports start at {SUNSHINE_PORT}; its web page is for this computer only; it streams the main screen and leaves the display layout alone"
         ),
     );
 
@@ -67,14 +63,6 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
         &format!(
             "Sunshine's web account is Collie's, kept in {}",
             files.dir().display()
-        ),
-    );
-
-    let id = capture_virtual_monitor(&runtime, sunshine, out)?;
-    step(
-        out,
-        &format!(
-            "Sunshine captures the virtual monitor ({id}) alone; it is off the desktop until a phone wants it"
         ),
     );
 
@@ -117,75 +105,6 @@ fn web_account(sunshine: &Path, files: &screen_sunshine::Files) -> Result<(), St
         .join("cacert.pem");
     std::fs::copy(&cert, files.cert()).map_err(|e| format!("{}: {e}", cert.display()))?;
     files.write_account(&account).map_err(|e| e.to_string())
-}
-
-/// Puts the virtual monitor on the desktop, has Sunshine (stopped, and
-/// stopped again after) list it, sets Sunshine to capture it alone, and
-/// takes it off the desktop again whatever happened. Its id in Sunshine.
-#[cfg(windows)]
-fn capture_virtual_monitor(
-    runtime: &tokio::runtime::Runtime,
-    sunshine: &Path,
-    out: &mut impl Write,
-) -> Result<String, String> {
-    use core_ports::{ScreenRequest, VirtualScreen as _};
-
-    let vdd = screen_vdd::Vdd::new();
-    let shown = runtime.block_on(vdd.show(ScreenRequest {
-        width: 1920,
-        height: 1080,
-        fps: 60,
-    }));
-    shown.map_err(|e| {
-        format!(
-            "the Virtual Display Driver: {e} (install and enable it with VDD Control: winget install VirtualDrivers.Virtual-Display-Driver)"
-        )
-    })?;
-    step(
-        out,
-        "the virtual monitor is on the desktop, beside this computer's screens",
-    );
-    let found = listed_and_captured(sunshine);
-    let hidden = runtime.block_on(vdd.hide());
-    let id = found?;
-    hidden.map_err(|e| format!("taking the virtual monitor off the desktop: {e}"))?;
-    Ok(id)
-}
-
-/// Starts Sunshine until it lists the virtual monitor, stops it, and sets
-/// it to capture that monitor alone.
-#[cfg(windows)]
-fn listed_and_captured(sunshine: &Path) -> Result<String, String> {
-    use screen_sunshine::setup::{capturing, configured, display_id, settings};
-
-    let config = sunshine.join("config");
-    let log = config.join("sunshine.log");
-    match std::fs::remove_file(&log) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("{}: {e}", log.display()));
-        }
-        _ => {}
-    }
-    service(&["start", "SunshineService"], false)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let id = loop {
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        if let Some(id) = display_id(&text, "MTT") {
-            break id;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = service(&["stop", "SunshineService"], true);
-            return Err("Sunshine did not list the virtual monitor".to_owned());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    };
-    service(&["stop", "SunshineService"], true)?;
-    let conf = config.join("sunshine.conf");
-    let now = std::fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
-    let mut all = settings();
-    all.push(capturing(&id));
-    write_conf(&conf, &configured(&now, &all))?;
-    Ok(id)
 }
 
 /// Narrows Sunshine's two firewall rules to the Tailnet's addresses.

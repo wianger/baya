@@ -25,7 +25,6 @@ vcs = { path = "../vcs" }
 
 [target.'cfg(windows)'.dependencies]
 screen-sunshine = { path = "../screen-sunshine" }
-screen-vdd = { path = "../screen-vdd" }
 
 [dev-dependencies]
 testkit = { path = "../testkit" }

@@ -55,8 +55,8 @@ import dev.wianger.collie.ui.R as Icons
 private const val SLOW_RTT_MS = 250
 
 /**
- * [host]'s desktop on the whole screen, sideways: a screen the host puts up
- * beside its own at this phone's size, streamed while this is shown.
+ * [host]'s desktop on the whole screen, sideways: the host's main screen as
+ * it is, at its own shape, streamed while this is shown.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,7 +93,7 @@ fun DesktopScreen(
         // Shown only sideways: a surface made upright would start a stream
         // only to stop it as the screen turns.
         if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return@Box
-        val (width, height) = remember(activity) { streamSize(activity) }
+        val (width, height) = remember(activity) { phoneSize(activity) }
         var view by remember { mutableStateOf<StreamView?>(null) }
         // As the keyboard is, however it came or went.
         val typing = WindowInsets.isImeVisible
@@ -101,10 +101,11 @@ fun DesktopScreen(
             factory = {
                 StreamView(
                     it,
-                    width,
-                    height,
                     object : StreamView.Surfaces {
-                        override fun created(holder: SurfaceHolder) = model.created(holder, width, height)
+                        override fun created(
+                            holder: SurfaceHolder,
+                            fit: (Int, Int) -> Unit,
+                        ) = model.created(holder, width, height, fit)
 
                         override fun destroyed() = model.destroyed()
                     },
@@ -146,12 +147,10 @@ private fun Step.label() =
         Step.Connecting -> R.string.desktop_connecting
     }
 
-/** The phone's whole screen, sideways, in even pixels as encoders take them. */
-private fun streamSize(activity: Activity): Pair<Int, Int> {
+/** The phone's whole screen, sideways, in pixels. */
+private fun phoneSize(activity: Activity): Pair<Int, Int> {
     val bounds = activity.windowManager.maximumWindowMetrics.bounds
-    val long = maxOf(bounds.width(), bounds.height())
-    val short = minOf(bounds.width(), bounds.height())
-    return (long and 1.inv()) to (short and 1.inv())
+    return maxOf(bounds.width(), bounds.height()) to minOf(bounds.width(), bounds.height())
 }
 
 private tailrec fun Context.activity(): Activity =

@@ -418,27 +418,22 @@ pub trait VtEngine {
 
 // ---------------------------------------------------------------- remote desktop
 
-/// The virtual screen a client asks for: its size and refresh rate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScreenRequest {
-    pub width: u16,
-    pub height: u16,
-    pub fps: u8,
-}
-
-/// A virtual screen that is up.
+/// The host's screen, ready to stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
     /// The streamer's HTTP port: a client pairs and streams through it.
     pub port: u16,
+    /// The screen's size in pixels, so the client streams it at its shape.
+    pub width: u16,
+    pub height: u16,
 }
 
-/// The host's remote desktop (design §8): a virtual screen beside the
-/// host's own, served by a streamer the client speaks to directly. One at
-/// a time; calls never overlap.
+/// The host's remote desktop (design §8): the host's own main screen, as
+/// it is, served by a streamer the client speaks to directly. One client
+/// at a time; calls never overlap.
 pub trait ScreenBackend: Send + Sync {
-    /// Makes the virtual screen, replacing one that is up.
-    fn start(&self, request: ScreenRequest) -> impl Future<Output = PortResult<Screen>> + Send;
+    /// Readies the streamer and says how to reach it.
+    fn start(&self) -> impl Future<Output = PortResult<Screen>> + Send;
     /// Enters `pin` for the pairing the client at one of `addrs` asked the
     /// streamer for a moment ago, and keeps the client under `name`.
     fn pair(
@@ -447,17 +442,8 @@ pub trait ScreenBackend: Send + Sync {
         name: &str,
         addrs: &[String],
     ) -> impl Future<Output = PortResult<()>> + Send;
-    /// Takes the virtual screen away, if there is one.
+    /// Ends the stream, if there is one.
     fn stop(&self) -> impl Future<Output = PortResult<()>> + Send;
-}
-
-/// The screen a stream shows, beside the host's own screens, which it
-/// never changes. Calls never overlap.
-pub trait VirtualScreen: Send + Sync {
-    /// Shows it at `request`'s size and rate, or changes it to them.
-    fn show(&self, request: ScreenRequest) -> impl Future<Output = PortResult<()>> + Send;
-    /// Takes it off the desktop, if it is there.
-    fn hide(&self) -> impl Future<Output = PortResult<()>> + Send;
 }
 
 // ---------------------------------------------------------------- worker IPC

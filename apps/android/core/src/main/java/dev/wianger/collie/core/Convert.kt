@@ -210,7 +210,7 @@ internal fun Answer.toOutcome(): Outcome =
         is Answer.Turn -> Outcome.Turn(turn.toInt(), queued)
         is Answer.Hits -> Outcome.Hits(hits.map { SearchHit(it.session, it.message, it.snippet) })
         Answer.Stale -> Outcome.Stale
-        is Answer.Screen -> Outcome.Screen(port.toInt())
+        is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt())
         is Answer.Refused -> Outcome.Refused(reason)
     }
 

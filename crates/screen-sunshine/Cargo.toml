@@ -1,6 +1,6 @@
 [package]
 name = "screen-sunshine"
-description = "ScreenBackend over Sunshine and the Virtual Display Driver."
+description = "ScreenBackend over Sunshine, streaming the host's main screen."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = { workspace = true, features = ["display"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 tempfile.workspace = true

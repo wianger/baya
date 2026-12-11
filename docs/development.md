@@ -14,7 +14,7 @@ The crates are in layers, and `cargo xtask check-layers` enforces them in CI:
 |---|---|---|
 | L0 model | `core-schema`, `core-reducer` | serde, postcard; no I/O, clock or randomness |
 | L1 ports | `core-ports` | L0; the traits every adapter implements |
-| L2 adapters | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `screen-vdd`, `ipc-local`, `vcs` | L0, L1, their own libraries; not each other |
+| L2 adapters | `store-sqlite`, `net-tailscale`, `term-herdr`, `term-vt`, `term-render`, `screen-sunshine`, `ipc-local`, `vcs` | L0, L1, their own libraries; not each other |
 | L3 programs | `collied`, `acp-worker`, `collie-cli`, `desktop-tui`, `mobile-ffi` | L0–L2; not each other |
 
 The layer rules also pin some libraries to one crate each:

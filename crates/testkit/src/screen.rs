@@ -1,14 +1,17 @@
 use std::sync::{Arc, Mutex};
 
-use core_ports::{PortError, PortResult, Screen, ScreenBackend, ScreenRequest};
+use core_ports::{PortError, PortResult, Screen, ScreenBackend};
 
 /// The port the fake streamer says it serves at.
 pub const FAKE_SCREEN_PORT: u16 = 27_340;
 
+/// The size of the fake host's main screen.
+pub const FAKE_SCREEN_SIZE: (u16, u16) = (2560, 1440);
+
 /// What a [`FakeScreenBackend`] was asked, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScreenCall {
-    Start(ScreenRequest),
+    Start,
     Pair {
         pin: String,
         name: String,
@@ -20,13 +23,14 @@ pub enum ScreenCall {
 #[derive(Debug, Default)]
 struct State {
     calls: Vec<ScreenCall>,
-    up: Option<ScreenRequest>,
+    /// A stream is up.
+    up: bool,
     /// Pairing fails: nobody asked the streamer to pair.
     unpaired: bool,
 }
 
-/// A remote desktop that only remembers: the virtual screen it would show
-/// and every call made to it.
+/// A remote desktop that only remembers: whether it would stream, and
+/// every call made to it.
 #[derive(Clone, Debug, Default)]
 pub struct FakeScreenBackend(Arc<Mutex<State>>);
 
@@ -40,12 +44,12 @@ impl FakeScreenBackend {
         self.0.lock().unwrap().calls.clone()
     }
 
-    /// The virtual screen that is up.
+    /// Whether a stream is up.
     ///
     /// # Panics
     /// If the internal lock is poisoned.
     #[must_use]
-    pub fn up(&self) -> Option<ScreenRequest> {
+    pub fn up(&self) -> bool {
         self.0.lock().unwrap().up
     }
 
@@ -59,12 +63,14 @@ impl FakeScreenBackend {
 }
 
 impl ScreenBackend for FakeScreenBackend {
-    async fn start(&self, request: ScreenRequest) -> PortResult<Screen> {
+    async fn start(&self) -> PortResult<Screen> {
         let mut state = self.0.lock().unwrap();
-        state.calls.push(ScreenCall::Start(request));
-        state.up = Some(request);
+        state.calls.push(ScreenCall::Start);
+        state.up = true;
         Ok(Screen {
             port: FAKE_SCREEN_PORT,
+            width: FAKE_SCREEN_SIZE.0,
+            height: FAKE_SCREEN_SIZE.1,
         })
     }
 
@@ -84,7 +90,7 @@ impl ScreenBackend for FakeScreenBackend {
     async fn stop(&self) -> PortResult<()> {
         let mut state = self.0.lock().unwrap();
         state.calls.push(ScreenCall::Stop);
-        state.up = None;
+        state.up = false;
         Ok(())
     }
 }

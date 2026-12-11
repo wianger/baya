@@ -28,13 +28,15 @@ import dev.wianger.collie.moonlight.Touch
 @SuppressLint("ViewConstructor")
 internal class StreamView(
     context: Context,
-    private val streamWidth: Int,
-    private val streamHeight: Int,
     private val surfaces: Surfaces,
 ) : FrameLayout(context) {
     /** The surface's life, which a stream must not outlive. */
     interface Surfaces {
-        fun created(holder: SurfaceHolder)
+        /** A surface is there; [fit] gives it a stream's size, on the main thread. */
+        fun created(
+            holder: SurfaceHolder,
+            fit: (Int, Int) -> Unit,
+        )
 
         /** Returns once nothing draws into the surface any more. */
         fun destroyed()
@@ -63,14 +65,29 @@ internal class StreamView(
 
     private val surface = SurfaceView(context)
 
+    // The stream's size; until it is known, the surface's shape does not matter.
+    private var streamWidth = 16
+    private var streamHeight = 9
+
+    /** The stream will be [width] × [height]: the surface takes that size and shape. */
+    fun fit(
+        width: Int,
+        height: Int,
+    ) {
+        if (width == streamWidth && height == streamHeight) return
+        streamWidth = width
+        streamHeight = height
+        surface.holder.setFixedSize(width, height)
+        requestLayout()
+    }
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         keepScreenOn = true
-        surface.holder.setFixedSize(streamWidth, streamHeight)
         surface.holder.addCallback(
             object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) = surfaces.created(holder)
+                override fun surfaceCreated(holder: SurfaceHolder) = surfaces.created(holder, ::fit)
 
                 override fun surfaceChanged(
                     holder: SurfaceHolder,

@@ -9,8 +9,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_ports::{
-    Channel, FrameSink as _, PortError, PortResult, ScreenRequest, SplitDuplex as _, Transport,
-    WorkerIpc,
+    Channel, FrameSink as _, PortError, PortResult, SplitDuplex as _, Transport, WorkerIpc,
 };
 use core_schema::codec;
 use core_schema::control::{
@@ -191,12 +190,11 @@ where
                     Request::Search { query, limit } if conn.is_client() => {
                         self.search((peer, id), query, limit);
                     }
-                    Request::ScreenStart { width, height, fps } if conn.is_client() => {
+                    Request::ScreenStart if conn.is_client() => {
                         // A stream through a relay starves Ch0 and shows
                         // nothing (design §8): direct paths only.
                         if self.paths.get(&conn.peer.id) == Some(&PathKind::Direct) {
-                            let request = ScreenRequest { width, height, fps };
-                            self.screen_call(peer, id, |screens| screens.start(peer, request));
+                            self.screen_call(peer, id, |screens| screens.start(peer));
                         } else {
                             self.reply(
                                 peer,
