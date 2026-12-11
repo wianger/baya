@@ -409,7 +409,7 @@ async fn run(
         .agent_session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session.0.to_string());
-    let mut mapper = Mapper::new(session.clone(), cwd);
+    let mut mapper = Mapper::new(session.clone(), cwd, shared.mint());
     let mut setup = mapper.setup(modes, options);
     setup.extend(notices);
     shared.emit(setup, Vec::new());

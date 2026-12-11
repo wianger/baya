@@ -99,10 +99,15 @@ fn path(p: &impl AsRef<Path>) -> String {
 pub struct Mapper {
     session: v1::SessionId,
     cwd: PathBuf,
+    /// Set apart the IDs this mapper makes up from any another made: an
+    /// agent started again (after a crash, or by another worker) mints
+    /// from the same turns.
+    mint: String,
     turn: TurnId,
     minted: u32,
-    /// The message unlabelled agent chunks continue.
-    open: Option<MessageId>,
+    /// The message unlabelled chunks continue, per session (the main one
+    /// is `None`) and whether the user or the agent speaks.
+    open: BTreeMap<(Option<String>, Speaker), MessageId>,
     modes: Option<v1::SessionModeState>,
     options: Vec<ConfigOption>,
     titles: BTreeMap<ToolCallId, String>,
@@ -404,15 +409,25 @@ pub fn git_patch(file: &str, old: Option<&str>, new: &str) -> String {
     out
 }
 
+/// Who an unlabelled chunk is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Speaker {
+    User,
+    Agent,
+}
+
 impl Mapper {
+    /// `mint`: what sets apart the message IDs this mapper makes up; unique
+    /// to each agent the session has (random, in practice).
     #[must_use]
-    pub fn new(session: v1::SessionId, cwd: PathBuf) -> Self {
+    pub fn new(session: v1::SessionId, cwd: PathBuf, mint: String) -> Self {
         Self {
             session,
             cwd,
+            mint,
             turn: TurnId(0),
             minted: 0,
-            open: None,
+            open: BTreeMap::new(),
             modes: None,
             options: Vec::new(),
             titles: BTreeMap::new(),
@@ -505,7 +520,7 @@ impl Mapper {
     ) -> Vec<Canonical> {
         self.turn = turn;
         self.minted = 0;
-        self.open = None;
+        self.open.clear();
         let mut out: Vec<Canonical> = prompts
             .iter()
             .map(|(id, blocks)| Canonical::MessageContent {
@@ -524,7 +539,7 @@ impl Mapper {
         &mut self,
         result: Result<v1::PromptResponse, String>,
     ) -> Vec<Canonical> {
-        self.open = None;
+        self.open.clear();
         match result {
             Ok(response) => {
                 let mut out = vec![Canonical::Activity(Activity::Idle {
@@ -569,17 +584,26 @@ impl Mapper {
         vec![Canonical::Activity(Activity::Running)]
     }
 
-    fn agent_message_id(&mut self, labelled: Option<v1::MessageId>, out: &Out<'_>) -> MessageId {
+    /// The message a chunk from `speaker` belongs to: the one it names,
+    /// or else the one such chunks of its session are continuing, or else
+    /// a new one.
+    fn message_id(
+        &mut self,
+        labelled: Option<v1::MessageId>,
+        speaker: Speaker,
+        out: &Out<'_>,
+    ) -> MessageId {
+        let key = (out.child.clone(), speaker);
         if let Some(id) = labelled {
-            self.open = None;
+            self.open.remove(&key);
             return MessageId(out.id(&id.0));
         }
-        if let Some(open) = &self.open {
+        if let Some(open) = self.open.get(&key) {
             return open.clone();
         }
-        let id = MessageId(out.id(&format!("{}.{}", self.turn.0, self.minted)));
+        let id = MessageId(out.id(&format!("{}.{}.{}", self.mint, self.turn.0, self.minted)));
         self.minted += 1;
-        self.open = Some(id.clone());
+        self.open.insert(key, id.clone());
         id
     }
 
@@ -667,16 +691,20 @@ impl Mapper {
         let mut out = self.out(&notification.session_id, blobs);
         let child = out.child.clone();
         let update = notification.update;
-        let continues_message = matches!(
-            update,
-            v1::SessionUpdate::AgentMessageChunk(_) | v1::SessionUpdate::AgentThoughtChunk(_)
-        );
-        if !continues_message {
-            self.open = None;
-        }
+        // Anything else a session says ends the messages it was streaming;
+        // a user's chunk ends the agent's, and the other way round.
+        let speaking = match update {
+            v1::SessionUpdate::AgentMessageChunk(_) | v1::SessionUpdate::AgentThoughtChunk(_) => {
+                Some(Speaker::Agent)
+            }
+            v1::SessionUpdate::UserMessageChunk(_) => Some(Speaker::User),
+            _ => None,
+        };
+        self.open
+            .retain(|(session, speaker), _| *session != child || Some(*speaker) == speaking);
         match update {
             v1::SessionUpdate::AgentMessageChunk(c) => {
-                let id = self.agent_message_id(c.message_id, &out);
+                let id = self.message_id(c.message_id, Speaker::Agent, &out);
                 if let Some(content) = out.content(&c.content) {
                     out.events.push(Canonical::MessageChunk {
                         id,
@@ -686,7 +714,7 @@ impl Mapper {
                 }
             }
             v1::SessionUpdate::AgentThoughtChunk(c) => {
-                let id = self.agent_message_id(c.message_id, &out);
+                let id = self.message_id(c.message_id, Speaker::Agent, &out);
                 if let Some(content) = out.content(&c.content) {
                     let content = match content {
                         BlockContent::Text(t) => BlockContent::Thinking(t),
@@ -700,13 +728,7 @@ impl Mapper {
                 }
             }
             v1::SessionUpdate::UserMessageChunk(c) => {
-                let id = if let Some(id) = c.message_id {
-                    MessageId(out.id(&id.0))
-                } else {
-                    let id = MessageId(out.id(&format!("{}.{}", self.turn.0, self.minted)));
-                    self.minted += 1;
-                    id
-                };
+                let id = self.message_id(c.message_id, Speaker::User, &out);
                 if let Some(content) = out.content(&c.content) {
                     out.events.push(Canonical::MessageChunk {
                         id,
@@ -922,8 +944,8 @@ impl Mapper {
         handle: AgentApproval,
         blobs: &mut Blobs,
     ) -> Vec<Canonical> {
-        self.open = None;
         let mut out = self.out(&request.session_id, blobs);
+        self.open.retain(|(session, _), _| *session != out.child);
         let id = ToolCallId(out.id(&request.tool_call.tool_call_id.0));
         let tool = self.tool_fields(id.clone(), request.tool_call.fields, &mut out);
         let title = self
@@ -987,7 +1009,7 @@ mod tests {
 
     #[test]
     fn a_subagents_session_wide_state_is_left_out_quietly() {
-        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"));
+        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"), "a".to_owned());
         let usage = || v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(10, 100));
         assert_eq!(update(&mut mapper, "sub1", usage()), Vec::new());
         assert!(matches!(
@@ -998,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_subagent_is_one_entity_whoever_reports_it() {
-        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"));
+        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"), "a".to_owned());
         for by in ["s", "sub1"] {
             let sub = v1::SessionUpdate::SubagentUpdate(v1::SubagentUpdate::new("sub1"));
             match update(&mut mapper, by, sub).as_slice() {
@@ -1008,9 +1030,65 @@ mod tests {
         }
     }
 
+    /// The message each chunk of `updates` (session, update) went to.
+    fn chunked(mapper: &mut Mapper, updates: Vec<(&str, v1::SessionUpdate)>) -> Vec<String> {
+        updates
+            .into_iter()
+            .flat_map(|(session, u)| update(mapper, session, u))
+            .filter_map(|c| match c {
+                Canonical::MessageChunk { id, .. } => Some(id.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn says(text: &str) -> v1::SessionUpdate {
+        v1::SessionUpdate::AgentMessageChunk(v1::ContentChunk::new(text.to_owned().into()))
+    }
+
+    fn user(text: &str) -> v1::SessionUpdate {
+        v1::SessionUpdate::UserMessageChunk(v1::ContentChunk::new(text.to_owned().into()))
+    }
+
+    #[test]
+    fn unlabelled_chunks_keep_to_their_session_and_speaker() {
+        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"), "a".to_owned());
+        let ids = chunked(
+            &mut mapper,
+            vec![
+                ("s", says("Hello ")),
+                ("sub1", says("from sub")),
+                ("s", says("world")),
+                ("s", user("one ")),
+                ("s", user("message")),
+            ],
+        );
+        assert_eq!(ids[0], ids[2], "the main session's reply was split");
+        assert!(ids[1].starts_with("sub1/"), "{ids:?}");
+        assert_eq!(ids[3], ids[4], "one user message became two");
+        assert_ne!(ids[3], ids[0]);
+    }
+
+    #[test]
+    fn another_agent_never_mints_an_id_twice() {
+        let mint = |mint: &str| {
+            let mut mapper = Mapper::new(
+                v1::SessionId::new("s"),
+                PathBuf::from("/w"),
+                mint.to_owned(),
+            );
+            chunked(&mut mapper, vec![("s", says("hi"))])
+        };
+        assert_ne!(mint("a"), mint("b"));
+    }
+
     #[test]
     fn paths_are_relative_to_the_worktree() {
-        let mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/work/tree"));
+        let mapper = Mapper::new(
+            v1::SessionId::new("s"),
+            PathBuf::from("/work/tree"),
+            "a".to_owned(),
+        );
         assert_eq!(
             mapper.relative(Path::new("/work/tree/src/a.rs")),
             "src/a.rs"

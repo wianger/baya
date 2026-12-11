@@ -135,6 +135,7 @@ where
         core.agent_session().map(str::to_owned),
         commands,
         events,
+        ports.rng.as_ref(),
     ));
     let agent = tokio::spawn(link::run(shared));
     let mut rt = Runtime {

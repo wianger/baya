@@ -179,6 +179,9 @@ pub struct Shared {
     pub next_handle: std::sync::atomic::AtomicU64,
     /// The tail of the agent's stderr, for the notice when it dies.
     pub stderr: Arc<Mutex<Vec<u8>>>,
+    /// Sets apart each agent's made-up message IDs: random for each
+    /// worker, one more for each agent it starts.
+    pub mints: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -188,7 +191,10 @@ impl Shared {
         agent_session: Option<String>,
         commands: mpsc::UnboundedReceiver<ToAgent>,
         events: mpsc::UnboundedSender<FromAgent>,
+        rng: &dyn core_ports::Rng,
     ) -> Self {
+        let mut first = [0; 8];
+        rng.fill(&mut first);
         Self {
             config,
             agent_session: Mutex::new(agent_session),
@@ -197,7 +203,16 @@ impl Shared {
             ended: Mutex::new(None),
             next_handle: std::sync::atomic::AtomicU64::new(0),
             stderr: Arc::new(Mutex::new(Vec::new())),
+            mints: std::sync::atomic::AtomicU64::new(u64::from_le_bytes(first)),
         }
+    }
+
+    /// What sets apart the message IDs the next agent makes up.
+    pub fn mint(&self) -> String {
+        let n = self
+            .mints
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{n:016x}")
     }
 
     pub fn send(&self, event: FromAgent) {
