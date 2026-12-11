@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.wianger.collie.core.BlobRef
 import dev.wianger.collie.core.Block
 import dev.wianger.collie.core.ChoiceKind
@@ -114,7 +115,7 @@ internal fun ShownEntry(
 ) {
     val terminals = rowTerminals.byId
     when (shown) {
-        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier, streaming)
+        is Shown.Single -> TimelineEntry(shown.row.entry, collie, terminals, devices, modifier, streaming, shown.edits)
         is Shown.Run -> Run(shown, collie, terminals, modifier)
         is Shown.Settled -> Decided(shown.asked, shown.decided, devices, modifier)
     }
@@ -128,9 +129,10 @@ internal fun TimelineEntry(
     devices: Devices,
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
+    edits: Edits? = null,
 ) {
     when (entry) {
-        is Entry.Message -> Message(entry, collie, modifier, streaming)
+        is Entry.Message -> Message(entry, collie, modifier, streaming, edits)
         is Entry.ToolCall -> ToolCall(entry, collie, terminals, modifier)
         is Entry.Plan -> Plan(entry, modifier)
         is Entry.Command -> Command(entry, modifier)
@@ -162,6 +164,7 @@ private fun Message(
     collie: Collie,
     modifier: Modifier,
     streaming: Boolean,
+    edits: Edits?,
 ) {
     when (message.role) {
         Role.User ->
@@ -179,10 +182,16 @@ private fun Message(
         Role.Agent ->
             Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Blocks(message.blocks, collie, streaming)
-                // Once the reply is whole, a quiet way to copy all of it as written.
+                // Once the reply is whole: what its turn edited, and a quiet way to copy it as written.
                 val text = remember(message.blocks) { replyText(message.blocks) }
                 AnimatedVisibility(!streaming && text.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
-                    Box(Modifier.offset(x = (-10).dp)) { CopyButton(text, "reply") }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 28.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) { edits?.let { Edited(it) } }
+                        Box(Modifier.offset(x = 10.dp)) { CopyButton(text, "reply") }
+                    }
                 }
             }
         Role.Session ->
@@ -200,6 +209,24 @@ private fun Message(
                 }
             }
     }
+}
+
+/** "Edited 2 files +18 −4": what the agent's own edit tools changed this turn. */
+@Composable
+private fun Edited(edits: Edits) {
+    val colors = Tokens.colors
+    // The words in the body's face, which has every script; the counts in mono, as diffs are.
+    val mono = SpanStyle(fontFamily = JetBrainsMono, fontSize = 12.sp)
+    Text(
+        buildAnnotatedString {
+            append(pluralStringResource(R.plurals.reply_edited, edits.files, edits.files))
+            if (edits.added > 0) withStyle(mono.copy(color = colors.added)) { append(" +${edits.added}") }
+            if (edits.removed > 0) withStyle(mono.copy(color = colors.removed)) { append(" \u2212${edits.removed}") }
+        },
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+    )
 }
 
 /** What a reply says, as its agent wrote it: its text blocks' Markdown, in order. */

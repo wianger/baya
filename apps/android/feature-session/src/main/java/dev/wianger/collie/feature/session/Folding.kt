@@ -2,7 +2,9 @@ package dev.wianger.collie.feature.session
 
 import androidx.compose.runtime.Immutable
 import dev.wianger.collie.core.Entry
+import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.TimelineRow
+import dev.wianger.collie.core.ToolOutput
 
 /** What the timeline shows: a row, a run of finished tool calls, or a settled question. */
 @Immutable
@@ -13,6 +15,8 @@ internal sealed interface Shown {
     @Immutable
     data class Single(
         val row: TimelineRow,
+        /** On a turn's last reply, once the turn is over: what its agent edited. */
+        val edits: Edits? = null,
     ) : Shown {
         override val key get() = row.key
     }
@@ -33,6 +37,62 @@ internal sealed interface Shown {
         val asked: Entry.Asked?,
         val decided: Entry.Decided,
     ) : Shown
+}
+
+/**
+ * The files a turn's agent edited, as its edit tools reported them, and
+ * the lines their patches add and remove. Changes made any other way, by
+ * a shell command say, are not in it.
+ */
+@Immutable
+internal data class Edits(
+    val files: Int,
+    val added: Int,
+    val removed: Int,
+)
+
+/** For each turn over in [timeline], its last reply's key and what the turn edited, if anything. */
+internal fun edits(
+    timeline: List<TimelineRow>,
+    running: Boolean,
+): Map<String, Edits> {
+    val found = HashMap<String, Edits>()
+    var paths = HashSet<String>()
+    var added = 0
+    var removed = 0
+    var reply: String? = null
+
+    fun close() {
+        val key = reply
+        if (key != null && paths.isNotEmpty()) found[key] = Edits(paths.size, added, removed)
+        paths = HashSet()
+        added = 0
+        removed = 0
+        reply = null
+    }
+    for (row in timeline) {
+        when (val entry = row.entry) {
+            is Entry.Message ->
+                when (entry.role) {
+                    Role.User -> close()
+                    Role.Agent -> reply = row.key
+                    Role.Session -> {}
+                }
+            is Entry.ToolCall ->
+                for (diff in entry.output.filterIsInstance<ToolOutput.Diff>()) {
+                    // Each file is `op path`.
+                    diff.files.mapTo(paths) { it.substringAfter(' ') }
+                    diff.patch?.let(::patchSize)?.let { (plus, minus) ->
+                        added += plus
+                        removed += minus
+                    }
+                }
+            else -> {}
+        }
+    }
+    // The turn still running may say more yet.
+    if (!running) close()
+    return found
 }
 
 /** Whether a tool call is over, however it ended: its run can fold it away. */
@@ -61,6 +121,7 @@ internal fun fold(
     }
     val hidden = answers.values.toSet() + open.takeLast(asking)
     val last = timeline.lastIndex
+    val edited = edits(timeline, running)
 
     val shown = ArrayList<Shown>()
     var run: MutableList<TimelineRow>? = null
@@ -81,7 +142,7 @@ internal fun fold(
             }
             else -> {
                 flush()
-                shown += Shown.Single(row)
+                shown += Shown.Single(row, edited[row.key])
             }
         }
     }

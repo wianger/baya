@@ -34,6 +34,13 @@ internal fun modeName(config: List<ConfigOption>): String? {
     return select.choices.firstOrNull { it.value == select.current }?.name ?: select.current
 }
 
+/** The name of the model the agent uses, if it says. */
+internal fun modelName(config: List<ConfigOption>): String? {
+    val model = config.firstOrNull { it.category == ConfigCategory.Model } ?: return null
+    val select = model.kind as? ConfigKind.Select ?: return null
+    return select.choices.firstOrNull { it.value == select.current }?.name ?: select.current
+}
+
 /** The agent's settings, each changed in place; a change in flight holds its option. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable

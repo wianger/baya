@@ -5,6 +5,7 @@ import dev.wianger.collie.core.ChoiceKind
 import dev.wianger.collie.core.Entry
 import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.TimelineRow
+import dev.wianger.collie.core.ToolOutput
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -79,5 +80,39 @@ class FoldTest {
         val asked = rows(said("hm"), Entry.Asked("Run git push", null))
         assertEquals(listOf("r0"), fold(asked, asking = 1).map { it.key })
         assertEquals(listOf("r0", "r1"), fold(asked, asking = 0).map { it.key })
+    }
+
+    private fun asked(text: String) = Entry.Message(Role.User, null, listOf(Block.Text(text)))
+
+    private fun edit(
+        vararg files: String,
+        patch: String? = null,
+    ) = Entry.ToolCall("edit", "edit", "completed", null, emptyList(), listOf(ToolOutput.Diff(files.toList(), patch)))
+
+    @Test
+    fun aTurnsEditsGoOnItsLastReplyOncePerFile() {
+        val timeline =
+            rows(
+                asked("fix it"),
+                said("looking"),
+                edit("M a.rs", patch = "--- a\n+++ b\n+one\n+two\n-three"),
+                edit("M a.rs", "A b.rs", patch = "+four"),
+                said("done"),
+                asked("thanks"),
+                said("welcome"),
+            )
+        val shown = fold(timeline, asking = 0)
+        val byKey = shown.filterIsInstance<Shown.Single>().associate { it.key to it.edits }
+        assertEquals(Edits(files = 2, added = 3, removed = 1), byKey["r4"])
+        assertEquals(null, byKey["r1"])
+        // A turn that edited nothing says nothing.
+        assertEquals(null, byKey["r6"])
+    }
+
+    @Test
+    fun aTurnStillRunningShowsNoEditsYet() {
+        val timeline = rows(asked("go"), edit("M a.rs", patch = "+x"), said("so far"))
+        assertEquals(emptyMap<String, Edits>(), edits(timeline, running = true))
+        assertEquals(Edits(1, 1, 0), edits(timeline, running = false)["r2"])
     }
 }

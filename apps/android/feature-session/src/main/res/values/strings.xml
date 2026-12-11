@@ -118,4 +118,9 @@
         <item quantity="other">Show %d more lines</item>
     </plurals>
     <string name="diff_fewer">Show fewer lines</string>
+    <string name="composer_queue_short">Queue</string>
+    <plurals name="reply_edited">
+        <item quantity="one">Edited %1$d file</item>
+        <item quantity="other">Edited %1$d files</item>
+    </plurals>
 </resources>

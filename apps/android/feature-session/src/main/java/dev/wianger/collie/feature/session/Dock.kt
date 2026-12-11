@@ -10,6 +10,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.tween
@@ -38,6 +39,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -52,11 +54,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -72,6 +73,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -79,13 +82,18 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Approval
 import dev.wianger.collie.core.Choice
 import dev.wianger.collie.core.SessionState
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieMotion
+import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.Shimmer
 import dev.wianger.collie.ui.StatusDot
@@ -110,16 +118,23 @@ internal fun Dock(
     onSent: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // A pill while it is one row alone; a card with two rows or an approval above.
+    var twoRows by remember { mutableStateOf(false) }
+    val corner by animateDpAsState(
+        if (twoRows || state.approvals.isNotEmpty()) 22.dp else 26.dp,
+        CollieMotion.snappy(),
+        label = "corner",
+    )
     Surface(
         color = Tokens.colors.raised,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(corner),
         shadowElevation = 3.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column {
             Approvals(state.approvals, answers, model::resolve)
-            Composer(model, state, pending, sending, agent, onSettings, onSent)
+            Composer(model, state, pending, sending, agent, onSettings, onSent) { twoRows = it }
         }
     }
 }
@@ -380,6 +395,7 @@ private fun Composer(
     agent: String?,
     onSettings: (() -> Unit)?,
     onSent: () -> Unit,
+    onTwoRows: (Boolean) -> Unit,
 ) {
     val resolver = LocalContext.current.contentResolver
     val haptics = LocalHapticFeedback.current
@@ -413,141 +429,247 @@ private fun Composer(
             onSent()
         }
     }
-    Column(Modifier.animateContentSize(CollieMotion.StandardSize).padding(horizontal = 6.dp, vertical = 6.dp)) {
+    // Two rows once the draft wraps or breaks a line, carries files or can
+    // be queued; one again only once it is empty, so a draft never flips
+    // between the two as its width changes.
+    var wrapped by remember { mutableStateOf(false) }
+    val empty = text.text.isEmpty()
+    LaunchedEffect(empty) { if (empty) wrapped = false }
+    val twoRows = wrapped || '\n' in text.text || pending.isNotEmpty() || (running && ready)
+    SideEffect { onTwoRows(twoRows) }
+    // Every part moves between its places in the two layouts with one spring.
+    val rows by animateFloatAsState(if (twoRows) 1f else 0f, CollieMotion.standard(), label = "rows")
+    val hint =
+        when {
+            state.approvals.isNotEmpty() -> stringResource(R.string.composer_instead_hint)
+            running -> stringResource(R.string.composer_steer_hint, state.runningTurn ?: 0)
+            else ->
+                (modelName(state.config) ?: agent)?.let { stringResource(R.string.composer_agent_hint, it) }
+                    ?: stringResource(R.string.composer_hint)
+        }
+    val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+    // Stop only when there is nothing at all to send: half-typed or uploading, the button waits.
+    val stop = running && text.text.isBlank() && pending.isEmpty()
+
+    Column(Modifier.animateContentSize(CollieMotion.StandardSize).padding(vertical = 2.dp)) {
         if (pending.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp),
             ) {
-                items(pending, key = { it.key }) { file ->
-                    InputChip(
-                        selected = false,
-                        onClick = { model.drop(file.key) },
-                        label = {
-                            Text(
-                                when {
-                                    file.failed != null -> stringResource(R.string.composer_upload_failed, file.name)
-                                    file.uploaded == null -> stringResource(R.string.composer_uploading, file.name)
-                                    else -> file.name
-                                },
-                                maxLines = 1,
-                            )
-                        },
-                        trailingIcon = {
-                            Icon(
-                                painterResource(Icons.drawable.ic_x),
-                                stringResource(R.string.composer_remove),
-                                Modifier.size(16.dp),
-                            )
-                        },
-                    )
-                }
+                items(pending, key = { it.key }) { file -> Attachment(file) { model.drop(file.key) } }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box {
-                IconButton(onClick = { attach = true }) {
-                    Icon(
-                        painterResource(Icons.drawable.ic_paperclip),
-                        stringResource(R.string.composer_attach),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                DropdownMenu(expanded = attach, onDismissRequest = { attach = false }) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.composer_images)) }, onClick = {
-                        attach = false
-                        images.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.composer_files)) }, onClick = {
-                        attach = false
-                        files.launch(arrayOf("*/*"))
-                    })
-                }
-            }
-            val hint =
-                when {
-                    state.approvals.isNotEmpty() -> stringResource(R.string.composer_instead_hint)
-                    running -> stringResource(R.string.composer_steer_hint, state.runningTurn ?: 0)
-                    agent != null -> stringResource(R.string.composer_agent_hint, agent)
-                    else -> stringResource(R.string.composer_hint)
-                }
-            val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
-            BasicTextField(
-                state = text,
-                textStyle = textStyle,
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
-                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
-                decorator = { field ->
-                    Box {
-                        if (text.text.isEmpty()) {
-                            Crossfade(hint, animationSpec = tween(140), label = "hint") {
-                                Text(
-                                    it,
-                                    style = textStyle,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+        Layout(
+            contents =
+                listOf(
+                    {
+                        Box {
+                            IconButton(onClick = { attach = true }) {
+                                Icon(
+                                    painterResource(Icons.drawable.ic_paperclip),
+                                    stringResource(R.string.composer_attach),
+                                    Modifier.size(20.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            DropdownMenu(expanded = attach, onDismissRequest = { attach = false }) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.composer_images)) }, onClick = {
+                                    attach = false
+                                    images.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.composer_files)) }, onClick = {
+                                    attach = false
+                                    files.launch(arrayOf("*/*"))
+                                })
+                            }
                         }
-                        field()
-                    }
-                },
-            )
-            modeName(state.config)?.let { mode ->
-                ModeChip(mode, onSettings)
-            }
-            Spacer(Modifier.width(6.dp))
-            // Stop only when there is nothing at all to send: half-typed or uploading, the button waits.
-            val stop = running && text.text.isBlank() && pending.isEmpty()
-            SendButton(
-                stop = stop,
-                enabled = ready || stop,
-                steer = running,
-                onSend = { send(steer = running) },
-                onStop = model::cancel,
-            )
-            Spacer(Modifier.width(2.dp))
-        }
-        if (running && ready) {
-            TextButton(onClick = { send(steer = false) }, modifier = Modifier.align(Alignment.End)) {
-                Text(stringResource(R.string.composer_queue))
+                    },
+                    {
+                        BasicTextField(
+                            state = text,
+                            textStyle = textStyle,
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                            onTextLayout = { layout -> if ((layout()?.lineCount ?: 1) > 1) wrapped = true },
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
+                            decorator = { field ->
+                                Box {
+                                    if (text.text.isEmpty()) {
+                                        Crossfade(
+                                            hint,
+                                            animationSpec = tween(CollieMotion.FADE_FAST_MS),
+                                            label = "hint",
+                                        ) {
+                                            Text(
+                                                it,
+                                                style = textStyle,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    field()
+                                }
+                            },
+                        )
+                    },
+                    { modeName(state.config)?.let { ModeLabel(it, onSettings) } },
+                    {
+                        if (running && ready) {
+                            QuietButton(
+                                stringResource(R.string.composer_queue_short),
+                                stringResource(R.string.composer_queue),
+                            ) { send(steer = false) }
+                        }
+                    },
+                    {
+                        SendButton(
+                            stop = stop,
+                            enabled = ready || stop,
+                            steer = running,
+                            onSend = { send(steer = running) },
+                            onStop = model::cancel,
+                        )
+                    },
+                ),
+            modifier = Modifier.fillMaxWidth(),
+        ) { (attachSlot, fieldSlot, modeSlot, queueSlot, sendSlot), constraints ->
+            val width = constraints.maxWidth
+            val edge = 6.dp.roundToPx()
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val clip = attachSlot.first().measure(loose)
+            val send = sendSlot.first().measure(loose)
+            val mode = modeSlot.firstOrNull()?.measure(loose)
+            val queue = queueSlot.firstOrNull()?.measure(loose)
+            val modeWidth = mode?.width ?: 0
+            // The draft takes the whole width on its own row, what is left beside the controls on one.
+            val fieldWidth =
+                if (twoRows) width - 2 * 8.dp.roundToPx() else width - 2 * edge - clip.width - modeWidth - send.width
+            val field = fieldSlot.first().measure(Constraints.fixedWidth(fieldWidth.coerceAtLeast(0)))
+            val row = maxOf(52.dp.roundToPx(), field.height)
+            // The controls' row tucks into the draft's bottom padding.
+            val bar = 44.dp.roundToPx()
+            val top = field.height - 6.dp.roundToPx()
+            layout(width, if (twoRows) top + bar else row) {
+                val progress = rows
+
+                fun Placeable.at(
+                    one: IntOffset,
+                    two: IntOffset,
+                ) = place(lerp(one, two, progress))
+
+                fun Placeable.mid(within: Int) = (within - height) / 2
+                val sendX = width - edge - send.width
+                val modeX = sendX - modeWidth
+                clip.at(IntOffset(edge, clip.mid(row)), IntOffset(edge, top + clip.mid(bar)))
+                field.at(IntOffset(edge + clip.width, field.mid(row)), IntOffset(8.dp.roundToPx(), 0))
+                send.at(IntOffset(sendX, send.mid(row)), IntOffset(sendX, top + send.mid(bar)))
+                mode?.at(IntOffset(modeX, mode.mid(row)), IntOffset(modeX, top + mode.mid(bar)))
+                queue?.at(
+                    IntOffset(modeX - queue.width, queue.mid(row)),
+                    IntOffset(modeX - queue.width, top + queue.mid(bar)),
+                )
             }
         }
     }
 }
 
-/** The agent's mode, where the thumb is; it opens the agent's settings. */
+/** A file going with the next prompt: tapped, it is dropped. */
 @Composable
-private fun ModeChip(
-    mode: String,
-    onSettings: (() -> Unit)?,
+private fun Attachment(
+    file: Pending,
+    onDrop: () -> Unit,
 ) {
     Row(
         Modifier
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .clickable(enabled = onSettings != null) { onSettings?.invoke() }
-            .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            .clip(RoundedCornerShape(8.dp))
+            .background(Tokens.colors.inset)
+            .clickable(onClickLabel = stringResource(R.string.composer_remove), onClick = onDrop)
+            .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            when {
+                file.failed != null -> stringResource(R.string.composer_upload_failed, file.name)
+                file.uploaded == null -> stringResource(R.string.composer_uploading, file.name)
+                else -> file.name
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = if (file.failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 180.dp),
+        )
+        Icon(
+            painterResource(Icons.drawable.ic_x),
+            null,
+            Modifier.size(14.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** The agent's mode, quietly, by the thumb; it opens the agent's settings. */
+@Composable
+private fun ModeLabel(
+    mode: String,
+    onSettings: (() -> Unit)?,
+) {
+    Box(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .clickable(enabled = onSettings != null, onClickLabel = stringResource(R.string.session_settings)) {
+                onSettings?.invoke()
+            }.padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
     ) {
         AnimatedContent(
             mode,
             transitionSpec = {
-                (fadeIn(tween(150)) + slideInVertically { it / 3 }) togetherWith
-                    (fadeOut(tween(100)) + slideOutVertically { -it / 3 })
+                (fadeIn(tween(CollieMotion.FADE_FAST_MS)) + slideInVertically { it / 3 }) togetherWith
+                    (fadeOut(tween(CollieMotion.FADE_FAST_MS)) + slideOutVertically { -it / 3 })
             },
             label = "mode",
         ) {
-            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                it.uppercase(),
+                style =
+                    MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = JetBrainsMono,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 120.dp),
+            )
         }
-        Icon(
-            painterResource(Icons.drawable.ic_chevron_down),
-            stringResource(R.string.session_settings),
-            Modifier.size(14.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    }
+}
+
+/** A borderless word that acts: [label] shown, [action] read aloud. */
+@Composable
+private fun QuietButton(
+    label: String,
+    action: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .clickable(onClickLabel = action, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -568,7 +690,8 @@ private fun SendButton(
     val ink = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.outline
     Box(
         Modifier
-            .size(40.dp)
+            .minimumInteractiveComponentSize()
+            .size(36.dp)
             .clip(CircleShape)
             .background(fill)
             .clickable(enabled = enabled) { if (stop) onStop() else onSend() },
@@ -586,7 +709,7 @@ private fun SendButton(
                 Icon(
                     painterResource(Icons.drawable.ic_square),
                     stringResource(R.string.composer_stop),
-                    Modifier.size(16.dp),
+                    Modifier.size(14.dp),
                     tint = ink,
                 )
             } else {
