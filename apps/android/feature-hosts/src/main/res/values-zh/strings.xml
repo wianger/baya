@@ -17,7 +17,7 @@
     <string name="hosts_upgrade">主机运行的协议版本不同，请两端安装同一个版本。</string>
     <string name="hosts_desktop">桌面</string>
     <string name="hosts_desktop_direct_only">桌面需要直连路径。</string>
-    <string name="hosts_version">Collie %1$s</string>
+    <string name="hosts_version">Collie %1$s · 开源许可</string>
     <plurals name="hosts_linked_of">
         <item quantity="other">%2$d 台主机中 %1$d 台已连接</item>
     </plurals>

@@ -42,6 +42,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.wianger.collie.R
+import dev.wianger.collie.app.licences.LicencesScreen
 import dev.wianger.collie.core.Boot
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Got
@@ -227,10 +228,13 @@ private fun App(
                 )
             }
             composable(Tab.Hosts.route) {
-                HostsScreen(collie, onDesktop = { host ->
-                    navigator.navigate("desktop/$host")
-                })
+                HostsScreen(
+                    collie,
+                    onDesktop = { host -> navigator.navigate("desktop/$host") },
+                    onLicences = { navigator.navigate("licences") },
+                )
             }
+            composable("licences") { LicencesScreen(onBack = { navigator.popBackStack() }) }
             composable("desktop/{host}") { back ->
                 DesktopScreen(
                     collie,

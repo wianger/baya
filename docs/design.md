@@ -1195,3 +1195,12 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - **主机保留声音**：手机原先请求把声音只送到手机（`localAudioPlayMode=0`），Sunshine 于是把 Windows 的输出切到它的虚拟声卡，串流期间电脑无声（用户报告）。主机就是用户自己的屏幕，改为 1：Sunshine 直接采集默认输出设备，电脑照常出声，手机同时也收到声音（手机端静音按钮待做）。
 - **需重新运行一次 `collie screen setup`**，清除 Sunshine 配置中指向虚拟显示器的 `output_name`。
 - **待做**：手机端双指缩放与平移，便于看清小字（与触控板手势共存）。
+
+### 2026-12-12 · 打磨 Phase D：开源许可页
+
+- 与 Gemini 讨论后实现。APK 以 GPL-3.0 发布（链接了 moonlight-common-c），此前应用里看不到任何许可。
+- **Rust**：`cargo xtask android-build` 同时生成 `rust.json`：以 `cargo tree -p mobile-ffi -e normal,no-proc-macro` 按 Android 目标取实际链接的 crate（`cargo metadata` 会合并整个 workspace 的特性，把只有 xtask 用到的 uniffi `cli` 依赖也算进来），再从 metadata 取许可表达式、仓库与 crate 自带的 LICENSE/COPYING/NOTICE 全文（Apache-2.0 要求转交 NOTICE），全文去重。154 个 crate、111 份全文。不附全文的 crate 只列表达式与仓库，不编造；`tree-sitter-dockerfile-updated` 用我们随查询文件一起存放的上游 MIT 全文。
+- **JVM**：只用 AboutLibraries 的 Gradle 插件生成清单（`res/raw/aboutlibraries.json`），不用它的 UI 和 core，以平台自带的 `org.json` 解析。93 个库。
+- **原生、字体与图标**：Opus、TF-PSA-Crypto 按固定哈希获取，其许可文件随仓库存放；moonlight-common-c、enet、nanors 的许可与应用自身的 GPL、NOTICE 由 Gradle 在构建时从源文件复制，不留副本。
+- **页面**：主机页底部“Collie 0.1.0 · 开源许可”进入；先是应用自身（GPL-3.0 全文、声明、该版本标签 `collie-v<版本>` 的源代码链接），再按原生库、Rust 库、Android 库、字体与图标分组；点开看全文。许可文件按 80 列硬换行，手机上会每行折两次：显示时按段落重排，列表项保留独立成行。
+- **测试**：两种清单的解析、重排，以及在 Robolectric 下读取 APK 实际携带的全部清单与文本（任一缺失即失败）。

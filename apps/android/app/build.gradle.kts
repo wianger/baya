@@ -1,6 +1,7 @@
 plugins {
     id("collie.android-application")
     id("collie.compose")
+    alias(libs.plugins.aboutlibraries)
 }
 
 // One version for all of Collie: the workspace's, in Cargo.toml. The phone
@@ -53,6 +54,23 @@ android {
     }
 }
 
+// The app's own licence and notice, for its licences screen.
+android.sourceSets
+    .getByName("main")
+    .assets.directories
+    .add("build/generated/licences")
+// The licences test reads the APK's real assets and lists.
+android.testOptions.unitTests.isIncludeAndroidResources = true
+
+val licenceTexts =
+    tasks.register<Sync>("licenceTexts") {
+        from(rootDir.resolve("LICENSE")) { rename { "collie-license.txt" } }
+        from(rootDir.resolve("NOTICE")) { rename { "collie-notice.txt" } }
+        into(layout.buildDirectory.dir("generated/licences/licenses"))
+    }
+
+tasks.named("preBuild") { dependsOn(licenceTexts) }
+
 tasks.matching { it.name == "preReleaseBuild" }.configureEach {
     // A plain value: the configuration cache cannot keep the script itself.
     val missing = releaseKey == null
@@ -77,4 +95,6 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.navigation.compose)
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
 }

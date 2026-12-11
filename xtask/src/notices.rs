@@ -2,7 +2,8 @@
 //! `mobile-ffi` links for Android, with its licence, its repository and the
 //! licence and notice texts it ships (Apache-2.0 asks for NOTICE files to be
 //! passed on). A crate that ships no text is listed by its licence and
-//! repository only: no text is made up for it.
+//! repository only: no text is made up for it, unless the workspace holds
+//! its upstream text ([`SUPPLIED`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -10,6 +11,13 @@ use std::path::Path;
 use std::process::Command;
 
 use cargo_metadata::{Metadata, MetadataCommand};
+
+/// Licence texts the workspace holds for crates that ship none: the
+/// crate, and the file, from the repository's root, with its upstream text.
+const SUPPLIED: &[(&str, &str)] = &[(
+    "tree-sitter-dockerfile-updated",
+    "crates/code-highlight/queries/LICENSE-dockerfile",
+)];
 
 /// A crate the app links.
 #[derive(Debug)]
@@ -73,10 +81,14 @@ pub(crate) fn linked(
         .current_dir(root)
         .exec()
         .map_err(|e| format!("cargo metadata: {e}"))?;
-    Ok(from(&metadata, &wanted))
+    Ok(from(&metadata, &wanted, root))
 }
 
-fn from(metadata: &Metadata, wanted: &HashSet<(String, String)>) -> (Vec<Linked>, Vec<String>) {
+fn from(
+    metadata: &Metadata,
+    wanted: &HashSet<(String, String)>,
+    root: &Path,
+) -> (Vec<Linked>, Vec<String>) {
     let ours: HashSet<_> = metadata.workspace_members.iter().collect();
     let mut texts: Vec<String> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -94,7 +106,16 @@ fn from(metadata: &Metadata, wanted: &HashSet<(String, String)>) -> (Vec<Linked>
             .as_ref()
             .map(|f| dir.join(f).into_std_path_buf());
         let mut ids = Vec::new();
-        for text in shipped(dir.as_std_path(), named) {
+        let mut found = shipped(dir.as_std_path(), named);
+        if found.is_empty() {
+            found = SUPPLIED
+                .iter()
+                .filter(|(name, _)| *name == package.name.as_str())
+                .filter_map(|(_, file)| fs::read_to_string(root.join(file)).ok())
+                .map(|t| t.trim().to_owned())
+                .collect();
+        }
+        for text in found {
             let next = texts.len();
             let at = *index.entry(text.clone()).or_insert(next);
             if at == next {
@@ -210,6 +231,12 @@ mod tests {
             );
             assert!(c.texts.iter().all(|&t| t < texts.len()));
         }
+        // A text the workspace supplies for a crate that ships none.
+        let dockerfile = linked
+            .iter()
+            .find(|c| c.name == "tree-sitter-dockerfile-updated")
+            .unwrap();
+        assert!(texts[dockerfile.texts[0]].contains("Camden Cheek"));
         // Texts are shared, not repeated.
         assert!(texts.len() < linked.iter().map(|c| c.texts.len()).sum());
         let parsed: serde_json::Value = serde_json::from_str(&json(&linked, &texts)).unwrap();

@@ -17,7 +17,7 @@
     <string name="hosts_upgrade">The host runs another protocol version. Install the same release on both.</string>
     <string name="hosts_desktop">Desktop</string>
     <string name="hosts_desktop_direct_only">The desktop needs a direct path.</string>
-    <string name="hosts_version">Collie %1$s</string>
+    <string name="hosts_version">Collie %1$s · Open-source licences</string>
     <plurals name="hosts_linked_of">
         <item quantity="one">%1$d of %2$d host linked</item>
         <item quantity="other">%1$d of %2$d hosts linked</item>

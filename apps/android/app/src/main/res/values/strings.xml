@@ -9,4 +9,17 @@
     <string name="stale_hosts_versions">Stored: %1$s · this version: %2$s</string>
     <string name="stale_hosts_reset">Reset and continue</string>
     <string name="stale_hosts_failed">Not reset: %1$s</string>
+    <string name="licences_title">Open-source licences</string>
+    <string name="licences_back">Back</string>
+    <string name="licences_own_title">Collie is free software under the GNU GPL 3.0</string>
+    <string name="licences_own_text">It links Moonlight\'s streaming core, which is GPL-3.0, so the whole app is GPL-3.0: you may use, study, change and share it, and its source is open to everyone.</string>
+    <string name="licences_licence">Licence</string>
+    <string name="licences_notice">Notice</string>
+    <string name="licences_source">Source</string>
+    <string name="licences_native">Native libraries</string>
+    <string name="licences_rust">Rust crates</string>
+    <string name="licences_android">Android libraries</string>
+    <string name="licences_fonts">Fonts and icons</string>
+    <string name="licences_no_text">It ships no licence text of its own; its makers state %1$s. See its repository.</string>
+    <string name="licences_unstated">no licence</string>
 </resources>

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +56,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -87,6 +89,7 @@ import dev.wianger.collie.ui.R as Icons
 fun HostsScreen(
     collie: Collie,
     onDesktop: (host: String) -> Unit,
+    onLicences: () -> Unit,
 ) {
     val state by collie.hosts.collectAsStateWithLifecycle()
     // Per host, its sessions and how many run: only that, so a session's news redraws no card.
@@ -140,12 +143,18 @@ fun HostsScreen(
                 UnreachedCard(unreached, Modifier.animateItem()) { collie.forgetAddress(unreached.address) }
             }
             item(key = "version") {
+                // Quiet, but plainly something to tap.
                 Text(
                     stringResource(R.string.hosts_version, state.core.removePrefix("core ")),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.outline,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp)
+                            .clickable(role = Role.Button, onClick = onLicences)
+                            .padding(vertical = 12.dp),
                 )
             }
         }

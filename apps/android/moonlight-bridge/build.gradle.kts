@@ -18,7 +18,24 @@ android {
             version = "4.1.2"
         }
     }
+    // Licence texts for the app's licences screen: Opus and TF-PSA-Crypto,
+    // fetched at pinned hashes, are kept in src/main/assets; moonlight-common-c's,
+    // enet's and nanors' are copied from their vendored sources.
+    sourceSets
+        .getByName("main")
+        .assets.directories
+        .add("build/generated/licences")
 }
+
+val licenceTexts =
+    tasks.register<Sync>("licenceTexts") {
+        from("src/main/cpp/moonlight-common-c/LICENSE.txt") { rename { "moonlight-common-c.txt" } }
+        from("src/main/cpp/moonlight-common-c/enet/LICENSE") { rename { "enet.txt" } }
+        from("src/main/cpp/moonlight-common-c/nanors/LICENSE") { rename { "nanors.txt" } }
+        into(layout.buildDirectory.dir("generated/licences/licenses"))
+    }
+
+tasks.named("preBuild") { dependsOn(licenceTexts) }
 
 dependencies {
     implementation(libs.androidx.core.ktx)

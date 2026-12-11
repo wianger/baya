@@ -8,4 +8,17 @@
     <string name="stale_hosts_versions">已保存：%1$s · 本版本：%2$s</string>
     <string name="stale_hosts_reset">重置并继续</string>
     <string name="stale_hosts_failed">未能重置：%1$s</string>
+    <string name="licences_title">开源许可</string>
+    <string name="licences_back">返回</string>
+    <string name="licences_own_title">Collie 是以 GNU GPL 3.0 发布的自由软件</string>
+    <string name="licences_own_text">它链接了 Moonlight 的串流核心（GPL-3.0），整个应用因此以 GPL-3.0 发布：可以自由使用、研究、修改和分享，源代码向所有人公开。</string>
+    <string name="licences_licence">许可全文</string>
+    <string name="licences_notice">声明</string>
+    <string name="licences_source">源代码</string>
+    <string name="licences_native">原生库</string>
+    <string name="licences_rust">Rust 库</string>
+    <string name="licences_android">Android 库</string>
+    <string name="licences_fonts">字体与图标</string>
+    <string name="licences_no_text">它没有附带许可全文；其作者声明的许可为 %1$s，详见其仓库。</string>
+    <string name="licences_unstated">未声明</string>
 </resources>
