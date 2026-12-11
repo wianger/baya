@@ -1,5 +1,5 @@
 //! The fake ACP agent as a process, for tests that run real workers:
-//! `fake-acp-agent <v1|v2> <claim|ask|drive|echo|tour>`.
+//! `fake-acp-agent <v1|v2> <claim|ask|drive|echo|tour|stream N [PER_S]>`.
 //!
 //! - `claim`: every turn claims the resource `shared` through the
 //!   Coordination MCP server and says what it was told.
@@ -7,6 +7,9 @@
 //! - `drive`: every prompt is a Coordination MCP call,
 //!   `{"tool": …, "arguments": {…}}`; the turn says what it was told.
 //! - `echo`: every turn says `echo: <the prompt>`.
+//! - `stream N [PER_S]`: every turn thinks, then says a long reply, each
+//!   in `N` chunks of about a token, `PER_S` chunks a second or as fast as
+//!   it can: the streaming benchmark.
 
 use std::process::ExitCode;
 
@@ -52,6 +55,16 @@ fn main() -> ExitCode {
         Some("drive") => vec![Step::McpFromPrompt],
         Some("echo") => vec![Step::Echo],
         Some("tour") => tour(),
+        Some("stream") => {
+            let number = |i: usize| args.get(i).map(|n| n.parse::<u32>().ok());
+            match (number(2), number(3)) {
+                (Some(Some(n)), None) => stream(n, None),
+                (Some(Some(n)), Some(Some(per_s))) if per_s > 0 => {
+                    stream(n, Some(std::time::Duration::from_secs(1) / per_s))
+                }
+                _ => return ExitCode::FAILURE,
+            }
+        }
         _ => return ExitCode::FAILURE,
     };
     let script = Script {
@@ -171,4 +184,27 @@ fn tour_edit() -> Step {
                 +fn open(link: &Link, gate: Gate) {\n+    spawn(read(link, gate));\n }\n"
             .to_owned(),
     }
+}
+
+/// Thinking and a reply, each `n` chunks of a word or so, `pause` apart:
+/// the shape of a model's output, and its pace when paused.
+fn stream(n: u32, pause: Option<std::time::Duration>) -> Vec<Step> {
+    const WORDS: [&str; 8] = [
+        "the ", "worker ", "folds ", "each ", "chunk ", "into ", "a\n", "`block` ",
+    ];
+    let word = |i: u32| WORDS[i as usize % WORDS.len()].to_owned();
+    let paced = |step: Step| std::iter::once(step).chain(pause.map(Step::Pause));
+    let thought = (0..n).flat_map(|i| {
+        paced(Step::Think {
+            message: "thought".to_owned(),
+            text: word(i),
+        })
+    });
+    let reply = (0..n).flat_map(|i| {
+        paced(Step::Say {
+            message: "reply".to_owned(),
+            text: word(i),
+        })
+    });
+    thought.chain(reply).collect()
 }

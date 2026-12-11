@@ -13,6 +13,7 @@ commands:
   check-layers             enforce the crate layering rules (design §P2)
   e2e [<test>…]            build the host binaries and run the tests that start them
   e2e --agent              the same with the real agent in COLLIE_AGENT
+  bench                    build optimised and run the streaming benchmark (Linux)
   gen-contracts            regenerate the golden vectors in contracts/
   android-build [--release] build mobile-ffi for Android and generate its Kotlin bindings";
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
         ["check-layers"] => check_layers(),
         ["e2e"] => e2e(E2E),
         ["e2e", "--agent"] => e2e(&["agents"]),
+        ["bench"] => bench(),
         ["e2e", tests @ ..] if tests.iter().all(|t| E2E.contains(t)) => e2e(tests),
         ["gen-contracts"] => gen_contracts(),
         ["android-build"] => android::build(false),
@@ -62,6 +64,17 @@ fn main() -> ExitCode {
 /// Builds the host's binaries, then runs the ignored tests of the `tests`
 /// targets, which start them as real processes.
 fn e2e(tests: &[&str]) -> Result<(), String> {
+    ignored(tests, false)
+}
+
+/// The streaming benchmark, everything built optimised.
+fn bench() -> Result<(), String> {
+    ignored(&["stream"], true)
+}
+
+/// Builds the host's binaries, then runs the ignored tests of `tests`
+/// against them.
+fn ignored(tests: &[&str], release: bool) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let root = workspace_root();
     let run = |args: &[&str], bins: Option<&Path>| {
@@ -79,22 +92,25 @@ fn e2e(tests: &[&str]) -> Result<(), String> {
             Err(format!("cargo {} failed", args.join(" ")))
         }
     };
-    run(
-        &[
-            "build",
-            "--locked",
-            "--bins",
-            "-p",
-            "acp-worker",
-            "-p",
-            "collied",
-            "-p",
-            "testkit",
-        ],
-        None,
-    )?;
-    let bins = root.join("target").join("debug");
+    let profile: &[&str] = if release { &["--release"] } else { &[] };
+    let mut build = vec![
+        "build",
+        "--locked",
+        "--bins",
+        "-p",
+        "acp-worker",
+        "-p",
+        "collied",
+        "-p",
+        "testkit",
+    ];
+    build.extend(profile);
+    run(&build, None)?;
+    let bins = root
+        .join("target")
+        .join(if release { "release" } else { "debug" });
     let mut args = vec!["test", "--locked", "-p", "testkit"];
+    args.extend(profile);
     for test in tests {
         args.extend(["--test", test]);
     }

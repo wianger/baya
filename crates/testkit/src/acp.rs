@@ -81,6 +81,9 @@ pub enum Step {
     },
     /// Waits until the client cancels the turn.
     AwaitCancel,
+    /// Waits as long. Blocks the thread: only for the fake agent's own
+    /// process.
+    Pause(std::time::Duration),
     /// Ignores everything until the connection closes.
     Hang,
     /// Calls `tool` on the first stdio MCP server the session was given and
@@ -585,6 +588,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 self.await_cancel().await?;
                 return Ok(false);
             }
+            Step::Pause(pause) => std::thread::sleep(pause),
             Step::Hang => {
                 while self.read_now().await?.is_some() {}
                 return Err(io::ErrorKind::UnexpectedEof.into());
