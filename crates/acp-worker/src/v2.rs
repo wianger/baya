@@ -629,20 +629,24 @@ impl Mapper {
                 id: PlanId(out.id(&removed.plan_id.0)),
                 body: PlanBody::Removed,
             }),
-            v2::SessionUpdate::AvailableCommandsUpdate(update) if child.is_none() => {
-                let (available, gaps) = commands(update.available_commands);
-                out.events
-                    .push(Canonical::State(StateField::Commands(available)));
-                for gap in gaps {
-                    out.gap(gap);
+            v2::SessionUpdate::AvailableCommandsUpdate(update) => {
+                if child.is_none() {
+                    let (available, gaps) = commands(update.available_commands);
+                    out.events
+                        .push(Canonical::State(StateField::Commands(available)));
+                    for gap in gaps {
+                        out.gap(gap);
+                    }
                 }
             }
-            v2::SessionUpdate::ConfigOptionUpdate(update) if child.is_none() => {
-                let (options, gaps) = config_options(update.config_options);
-                out.events
-                    .push(Canonical::State(StateField::ConfigOptions(options)));
-                for gap in gaps {
-                    out.gap(gap);
+            v2::SessionUpdate::ConfigOptionUpdate(update) => {
+                if child.is_none() {
+                    let (options, gaps) = config_options(update.config_options);
+                    out.events
+                        .push(Canonical::State(StateField::ConfigOptions(options)));
+                    for gap in gaps {
+                        out.gap(gap);
+                    }
                 }
             }
             v2::SessionUpdate::SessionInfoUpdate(info) => {
@@ -661,16 +665,18 @@ impl Mapper {
                     }
                 }
             }
-            v2::SessionUpdate::UsageUpdate(usage) if child.is_none() => {
-                out.events
-                    .push(Canonical::State(StateField::Context(ContextUsage {
-                        used: usage.used,
-                        size: usage.size,
-                        cost: mu(usage.cost).flatten().map(|c| Cost {
-                            micros: content::micros(c.amount),
-                            currency: c.currency,
-                        }),
-                    })));
+            v2::SessionUpdate::UsageUpdate(usage) => {
+                if child.is_none() {
+                    out.events
+                        .push(Canonical::State(StateField::Context(ContextUsage {
+                            used: usage.used,
+                            size: usage.size,
+                            cost: mu(usage.cost).flatten().map(|c| Cost {
+                                micros: content::micros(c.amount),
+                                currency: c.currency,
+                            }),
+                        })));
+                }
             }
             v2::SessionUpdate::Notice(notice) => out.events.push(Canonical::Notice {
                 severity: severity(notice.severity),
@@ -708,7 +714,7 @@ impl Mapper {
             v2::SessionUpdate::SubagentUpdate(s) => {
                 let activity = mu(s.state).map(|s| s.map(|s| activity(s).0));
                 out.events.push(Canonical::Subagent(SubagentPatch {
-                    id: SubagentId(out.id(&s.session_id.0)),
+                    id: SubagentId(s.session_id.0.to_string()),
                     title: mu(s.title),
                     description: mu(s.description),
                     activity,
@@ -809,4 +815,39 @@ fn message(
         part,
         blocks,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(mapper: &Mapper, session: &str, update: v2::SessionUpdate) -> Vec<Canonical> {
+        let notification = v2::UpdateSessionNotification::new(session.to_owned(), update);
+        mapper.update(notification, &mut Blobs::default())
+    }
+
+    #[test]
+    fn a_subagents_session_wide_state_is_left_out_quietly() {
+        let mapper = Mapper::new(v2::SessionId::new("s"));
+        let usage = || v2::SessionUpdate::UsageUpdate(v2::UsageUpdate::new(10, 100));
+        assert_eq!(update(&mapper, "sub1", usage()), Vec::new());
+        assert!(matches!(
+            update(&mapper, "s", usage()).as_slice(),
+            [Canonical::State(StateField::Context(_))]
+        ));
+    }
+
+    #[test]
+    fn a_subagent_is_one_entity_whoever_reports_it() {
+        let mapper = Mapper::new(v2::SessionId::new("s"));
+        let told = |by| {
+            let sub = v2::SubagentUpdate::new("sub1").title("research".to_owned());
+            match update(&mapper, by, v2::SessionUpdate::SubagentUpdate(sub)).as_slice() {
+                [Canonical::Subagent(patch)] => patch.id.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(told("s"), SubagentId("sub1".to_owned()));
+        assert_eq!(told("sub1"), SubagentId("sub1".to_owned()));
+    }
 }

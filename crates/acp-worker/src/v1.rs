@@ -803,31 +803,37 @@ impl Mapper {
                 id: PlanId(out.id(&removed.plan_id.0)),
                 body: PlanBody::Removed,
             }),
-            v1::SessionUpdate::AvailableCommandsUpdate(update) if child.is_none() => {
-                let (available, gaps) = commands(update.available_commands);
-                out.events
-                    .push(Canonical::State(StateField::Commands(available)));
-                for gap in gaps {
-                    out.gap(gap);
+            v1::SessionUpdate::AvailableCommandsUpdate(update) => {
+                if child.is_none() {
+                    let (available, gaps) = commands(update.available_commands);
+                    out.events
+                        .push(Canonical::State(StateField::Commands(available)));
+                    for gap in gaps {
+                        out.gap(gap);
+                    }
                 }
             }
-            v1::SessionUpdate::CurrentModeUpdate(update) if child.is_none() => {
-                match &mut self.modes {
-                    Some(modes) => modes.current_mode_id = update.current_mode_id,
-                    None => out.gap(raw(&update)),
+            v1::SessionUpdate::CurrentModeUpdate(update) => {
+                if child.is_none() {
+                    match &mut self.modes {
+                        Some(modes) => modes.current_mode_id = update.current_mode_id,
+                        None => out.gap(raw(&update)),
+                    }
+                    out.events.push(Canonical::State(StateField::ConfigOptions(
+                        self.merged_options(),
+                    )));
                 }
-                out.events.push(Canonical::State(StateField::ConfigOptions(
-                    self.merged_options(),
-                )));
             }
-            v1::SessionUpdate::ConfigOptionUpdate(update) if child.is_none() => {
-                let (options, gaps) = config_options(update.config_options);
-                self.options = options;
-                out.events.push(Canonical::State(StateField::ConfigOptions(
-                    self.merged_options(),
-                )));
-                for gap in gaps {
-                    out.gap(gap);
+            v1::SessionUpdate::ConfigOptionUpdate(update) => {
+                if child.is_none() {
+                    let (options, gaps) = config_options(update.config_options);
+                    self.options = options;
+                    out.events.push(Canonical::State(StateField::ConfigOptions(
+                        self.merged_options(),
+                    )));
+                    for gap in gaps {
+                        out.gap(gap);
+                    }
                 }
             }
             v1::SessionUpdate::SessionInfoUpdate(info) => {
@@ -846,16 +852,18 @@ impl Mapper {
                     }
                 }
             }
-            v1::SessionUpdate::UsageUpdate(usage) if child.is_none() => {
-                out.events
-                    .push(Canonical::State(StateField::Context(ContextUsage {
-                        used: usage.used,
-                        size: usage.size,
-                        cost: usage.cost.map(|c| Cost {
-                            micros: content::micros(c.amount),
-                            currency: c.currency,
-                        }),
-                    })));
+            v1::SessionUpdate::UsageUpdate(usage) => {
+                if child.is_none() {
+                    out.events
+                        .push(Canonical::State(StateField::Context(ContextUsage {
+                            used: usage.used,
+                            size: usage.size,
+                            cost: usage.cost.map(|c| Cost {
+                                micros: content::micros(c.amount),
+                                currency: c.currency,
+                            }),
+                        })));
+                }
             }
             v1::SessionUpdate::Notice(notice) => out.events.push(Canonical::Notice {
                 severity: severity(notice.severity),
@@ -891,7 +899,7 @@ impl Mapper {
             }
             v1::SessionUpdate::SubagentUpdate(s) => {
                 out.events.push(Canonical::Subagent(SubagentPatch {
-                    id: SubagentId(out.id(&s.session_id.0)),
+                    id: SubagentId(s.session_id.0.to_string()),
                     title: mu(s.title),
                     description: mu(s.description),
                     activity: mu(s.state).map(|s| s.map(activity)),
@@ -970,6 +978,34 @@ mod tests {
             git_patch("same", Some("x\n"), "x\n"),
             "diff --git a/same b/same\n--- a/same\n+++ b/same\n"
         );
+    }
+
+    fn update(mapper: &mut Mapper, session: &str, update: v1::SessionUpdate) -> Vec<Canonical> {
+        let notification = v1::SessionNotification::new(session.to_owned(), update);
+        mapper.update(notification, &mut Blobs::default())
+    }
+
+    #[test]
+    fn a_subagents_session_wide_state_is_left_out_quietly() {
+        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"));
+        let usage = || v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(10, 100));
+        assert_eq!(update(&mut mapper, "sub1", usage()), Vec::new());
+        assert!(matches!(
+            update(&mut mapper, "s", usage()).as_slice(),
+            [Canonical::State(StateField::Context(_))]
+        ));
+    }
+
+    #[test]
+    fn a_subagent_is_one_entity_whoever_reports_it() {
+        let mut mapper = Mapper::new(v1::SessionId::new("s"), PathBuf::from("/w"));
+        for by in ["s", "sub1"] {
+            let sub = v1::SessionUpdate::SubagentUpdate(v1::SubagentUpdate::new("sub1"));
+            match update(&mut mapper, by, sub).as_slice() {
+                [Canonical::Subagent(patch)] => assert_eq!(patch.id, SubagentId("sub1".to_owned())),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

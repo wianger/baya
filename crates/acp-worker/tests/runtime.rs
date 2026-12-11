@@ -3,7 +3,9 @@
 
 mod support;
 
-use core_schema::event::{Decision, Event, StopReason};
+use std::time::Duration;
+
+use core_schema::event::{Activity, Decision, Event, StateField, StopReason};
 use core_schema::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, TurnId};
 use core_schema::worker::{
     CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
@@ -331,4 +333,49 @@ async fn a_grant_no_one_waits_for_is_given_back() {
     .await
     .unwrap();
     assert_eq!(holding, ["kept"]);
+}
+
+#[tokio::test]
+async fn a_v1_agent_asking_twice_waits_until_both_are_answered() {
+    let worktree = tempfile::tempdir().unwrap();
+    let both = Step::AskAtOnce {
+        tools: vec!["t1".to_owned(), "t2".to_owned()],
+        options: vec![(
+            "allow".to_owned(),
+            "Allow".to_owned(),
+            "allow_once".to_owned(),
+        )],
+    };
+    let mut h = Harness::start(
+        Protocol::V1,
+        script(vec![vec![both]]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    prompt(&mut h, 1, "go").await;
+    let first = asked(&mut h).await;
+    let second = asked(&mut h).await;
+    let resolve = |(request_id, fence_epoch)| WorkerRequest::Resolve {
+        request_id,
+        fence_epoch,
+        by_device: DeviceId::from_static("d1"),
+        decision: Decision::Selected("allow".to_owned()),
+    };
+    let is_running = |e: &Event| {
+        matches!(
+            e,
+            Event::StateUpdate(StateField::Activity(Activity::Running))
+        )
+        .then_some(())
+    };
+
+    // One answered: the agent still waits on the other.
+    assert_eq!(h.ask(resolve(first)).await, Ok(WorkerReply::Resolved));
+    let early = tokio::time::timeout(Duration::from_millis(500), h.event(is_running)).await;
+    assert!(early.is_err(), "running while the second question waits");
+    // Both answered: running again.
+    assert_eq!(h.ask(resolve(second)).await, Ok(WorkerReply::Resolved));
+    h.event(is_running).await;
+    h.shutdown().await;
 }

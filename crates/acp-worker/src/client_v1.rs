@@ -447,7 +447,8 @@ async fn run(
                     ToAgent::Resolve { handle, decision } => {
                         if let Some(responder) = held.remove(&handle) {
                             let _ = responder.respond(outcome(decision));
-                            if steering.in_flight().is_some() {
+                            // Running again only once nothing else is asked.
+                            if held.is_empty() && steering.in_flight().is_some() {
                                 shared.emit(mapper.permission_settled(), Vec::new());
                             }
                         }
@@ -490,7 +491,7 @@ async fn run(
                         Some(responder) => {
                             let _ = responder.respond(outcome(Decision::Cancelled));
                             let mut events = vec![Canonical::ApprovalWithdrawn(handle)];
-                            if steering.in_flight().is_some() {
+                            if held.is_empty() && steering.in_flight().is_some() {
                                 events.extend(mapper.permission_settled());
                             }
                             events

@@ -66,6 +66,12 @@ pub enum Step {
         tool: String,
         options: Vec<(String, String, String)>,
     },
+    /// Asks permission for each tool at once, then waits for every answer
+    /// (v1: parallel tool calls).
+    AskAtOnce {
+        tools: Vec<String>,
+        options: Vec<(String, String, String)>,
+    },
     /// Entries as `(content, priority, status)`.
     Plan(Vec<(String, String, String)>),
     Title(String),
@@ -511,6 +517,44 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 };
                 self.log.answers.push(answer["outcome"].clone());
                 self.state(json!({ "state": "running" })).await?;
+            }
+            Step::AskAtOnce { tools, options } => {
+                let options: Vec<Value> = options
+                    .iter()
+                    .map(|(id, name, kind)| json!({ "optionId": id, "name": name, "kind": kind }))
+                    .collect();
+                let mut asked = Vec::new();
+                for tool in tools {
+                    self.next_id += 1;
+                    let id = json!(format!("fake-{}", self.next_id));
+                    let params = json!({
+                        "sessionId": SESSION,
+                        "toolCall": { "toolCallId": tool },
+                        "options": options,
+                    });
+                    self.write(&json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "method": "session/request_permission", "params": params,
+                    }))
+                    .await?;
+                    asked.push(id);
+                }
+                while !asked.is_empty() {
+                    let Some(message) = self.read_now().await? else {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    };
+                    match message {
+                        Message::Response { id, result } if asked.contains(&id) => {
+                            asked.retain(|a| *a != id);
+                            self.log.answers.push(result["outcome"].clone());
+                        }
+                        Message::Notification { method, .. } if method == "session/cancel" => {
+                            self.log.cancels += 1;
+                            return Ok(false);
+                        }
+                        other => self.later.push_back(other),
+                    }
+                }
             }
             Step::Plan(entries) => {
                 let entries: Vec<Value> = entries
