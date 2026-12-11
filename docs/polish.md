@@ -35,7 +35,16 @@ Status: ☐ open · ◐ in progress · ☑ done · ✗ rejected (with the reason
 | ☑ | The approvals e2e test checked notices it never read, so it could not fail. The test phone now drains its channel for the window; fails when the winner filter is broken | `testkit/tests/approvals.rs` | fixed |
 | ☑ | With `--log`, the daemon's own notes still went to stderr, which the Windows service has not got. They go to the file as `note …`; e2e test | `collied/src/{main,daemon}.rs` | fixed |
 | ☑ | The identity-mismatch error named `collie reset-store`, which does something else. It now says what does work | `collied/src/network.rs` | fixed |
-| ☐ | The rest of round-0 §3.6, §6.1 and §10.2 (lock leaks, v1/v2 adapter bugs, …) | see the audit | each to be verified |
+| ☑ | A coordination wait the agent cancelled still took the resource when granted, and held it until the worker ended. The MCP server now aborts a cancelled call, and the worker gives back a grant no one is waiting for. Runtime and e2e tests fail without it | `acp-worker/src/{runtime,mcp}.rs` | fixed |
+| ☑ | A probe's late answer could act on a newer connection to the same session; a terminal screen that had ended was handed to the next viewer. The answer now carries its connection's generation; a viewer holds its screen weakly and an ended one is never reused (unit test) | `collied/src/{daemon,sessions}.rs`, `front/terms.rs` | fixed |
+| ☑ | A subagent's session-wide updates (commands, mode, title…) were taken as the main session's; one subagent became two entities under different IDs; a v1 agent asking two permissions at once was shown running after the first answer. Tested in v1, v2 and the runtime | `acp-worker/src/{v1,v2,client_v1}.rs` | fixed |
+| ☑ | v2: one refused prompt of several queued for a turn failed the whole turn while the others ran. It fails only when all are refused; otherwise a warning | `acp-worker/src/client_v2.rs` | fixed |
+| ☑ | A session message streamed without its sender kept "from session ?" after the whole message named it. The role a whole message names is merged in (tested) | `acp-worker/src/fold.rs` | fixed |
+| ☑ | A resumed v1 session dropped its commands, mode, options, title and usage with the replayed history. State updates are taken during replay (tested) | `acp-worker/src/client_v1.rs` | fixed |
+| ☑ | v1 unlabelled chunks shared one open message across subagents and speakers, every user chunk was a message of its own, and an agent started again minted IDs that overwrote the earlier agent's messages. Open messages per session and speaker; minted IDs per agent (tested) | `acp-worker/src/v1.rs` | fixed |
+| ☑ | A v1 agent's terminals were never recorded: a tool call's terminal was a bare placeholder. Each terminal call records what it showed (command, cwd, host terminal, output, exit); the v1 terminal test checks it | `acp-worker/src/{v1,client_v1}.rs` | fixed |
+| ☒ | Gemini: v2 `null` for a config/mode field should be ignored, not clear it. Rejected: the v2 schema says `null` clears or unsets | `acp-worker/src/v2.rs` | rejected |
+| ☒ | Gemini: a worker that died mid-write could look "Starting" while holding claims. Rejected: records are written atomically; only a worker from an older build could | `collied` | rejected |
 
 ## Phase B — performance of the streaming path
 
