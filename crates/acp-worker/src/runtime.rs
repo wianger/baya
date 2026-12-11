@@ -251,11 +251,13 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             for changed in effects.changed {
                 due |= self.batcher.push(changed.key, changed.streamed, now);
             }
-            if due {
-                self.flush().await?;
-            }
+            // Live frames first: a delta follows what subscribers hold,
+            // and a written message would already include it.
             for live in &effects.live {
                 self.broadcast(live);
+            }
+            if due {
+                self.flush().await?;
             }
             for command in effects.agent {
                 self.command(command).await;

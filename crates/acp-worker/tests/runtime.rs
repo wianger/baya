@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use core_schema::event::{Activity, Decision, Event, StateField, StopReason};
 use core_schema::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, TurnId};
+use core_schema::live::LiveBody;
 use core_schema::worker::{
     CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
     WorkerRequest,
@@ -377,5 +378,60 @@ async fn a_v1_agent_asking_twice_waits_until_both_are_answered() {
     // Both answered: running again.
     assert_eq!(h.ask(resolve(second)).await, Ok(WorkerReply::Resolved));
     h.event(is_running).await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_delta_follows_what_a_subscriber_already_has() {
+    let worktree = tempfile::tempdir().unwrap();
+    // 500 bytes a chunk: the 4 KiB batch fills within one reply.
+    let say = Step::Say {
+        message: "m".to_owned(),
+        text: "x".repeat(500),
+    };
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![vec![say; 20]]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    prompt(&mut h, 1, "go").await;
+    // What the subscriber holds of each block: a delta must start where
+    // that ends, as the reducer requires, or it asks for a snapshot.
+    let mut held = std::collections::BTreeMap::<(String, u32), usize>::new();
+    let mut deltas = 0;
+    h.until(|frame| {
+        let FromWorker::Live(body) = frame else {
+            return None;
+        };
+        match body {
+            LiveBody::Event(p) => match &p.event {
+                Event::MessageUpsert(m) => {
+                    for b in &m.blocks {
+                        let len = b.content.text().map_or(0, str::len);
+                        held.insert((m.id.0.clone(), b.id.0), len);
+                    }
+                }
+                Event::TurnEnded { .. } => return Some(()),
+                _ => {}
+            },
+            LiveBody::Delta(d) => {
+                let key = (d.message_id.0.clone(), d.block_id.0);
+                let have = held.get(&key).copied().unwrap_or(0);
+                assert_eq!(
+                    have, d.byte_offset as usize,
+                    "delta {deltas} of {key:?} does not follow what is held"
+                );
+                held.insert(key, have + d.text.len());
+                deltas += 1;
+            }
+            LiveBody::Snapshot(_) => {}
+        }
+        None
+    })
+    .await;
+    assert_eq!(deltas, 20);
+    assert_eq!(held.get(&("m".to_owned(), 0)), Some(&(20 * 500)));
     h.shutdown().await;
 }

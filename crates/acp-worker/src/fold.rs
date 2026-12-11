@@ -145,7 +145,9 @@ impl Entities {
             unreachable!("a message's key names a message");
         };
         let live_kind = live_kind(&content);
-        let streamed = content.text().map_or(0, str::len);
+        // Only text streams; anything else is shown once it is written,
+        // so it is written at once.
+        let streamed = content.text().map(str::len);
         let delta = match (message.blocks.last_mut(), &content) {
             (Some(last), BlockContent::Text(more) | BlockContent::Thinking(more))
                 if same_text_kind(&last.content, &content) =>
@@ -187,10 +189,7 @@ impl Entities {
                 })
             });
         Folded {
-            changed: Some(Changed {
-                key,
-                streamed: Some(streamed),
-            }),
+            changed: Some(Changed { key, streamed }),
             live,
         }
     }
