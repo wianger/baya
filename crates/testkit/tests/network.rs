@@ -191,7 +191,9 @@ async fn another_node_never_serves_this_hosts_data() {
     assert_eq!(daemon.line("host "), "Hold");
     let warning = daemon.line("warning off the network: ");
     assert!(
-        warning.contains("Hnew") && warning.contains("Hold"),
+        warning.contains("Hnew")
+            && warning.contains("Hold")
+            && warning.contains("move the data directory aside"),
         "{warning}"
     );
 }

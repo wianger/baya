@@ -107,8 +107,9 @@ pub async fn run(
     let me = tailnet.me().clone();
     if me.id != host {
         return Err(format!(
-            "this device is {} on the Tailnet, but its data belong to host {host}; \
-             move them aside or run collie reset-store",
+            "this device is {} on the Tailnet, but its data belong to host {host}: \
+             sign this device in as {host} again, or move the data directory aside \
+             to start it as a new host",
             me.id
         ));
     }
