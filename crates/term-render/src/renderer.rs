@@ -291,7 +291,7 @@ impl Renderer {
     /// Follows the screen again, as typing does.
     pub fn to_bottom(&self) {
         let mut shared = lock(&self.shared);
-        if shared.vertical.top.take().is_some() {
+        if shared.vertical.follow() {
             drop(shared);
             self.send(Cmd::Scrolled);
         }
@@ -617,6 +617,12 @@ impl Worker {
                     Target::None => {}
                 }
                 self.all = true;
+                // A view made smaller (the keyboard came) keeps the cursor
+                // in it, unless history is being read or a selection holds
+                // the picture still.
+                if self.frozen.is_none() {
+                    self.follow = true;
+                }
             }
             Cmd::Detach { done } => {
                 if let Target::Gpu(gpu) = &mut self.target {
@@ -868,9 +874,7 @@ impl Worker {
             let scaled = f64::from(fy) / (f64::from(before.cell_h) * f64::from(ry)).max(1.0);
             v.bounds.cell_h = f64::from(after.cell_h);
             let now = at + fingers - scaled;
-            v.top = Some(now);
-            let bounds = v.bounds;
-            v.update(bounds);
+            v.set(now);
         }
         if px != before.px {
             self.resize_font(px);
@@ -1384,6 +1388,28 @@ mod tests {
         assert!(
             settled(&pictures) != plain,
             "thawed, the new screen is not drawn"
+        );
+    }
+
+    #[test]
+    fn a_view_made_smaller_keeps_the_cursor_in_it() {
+        let mut live = screen(
+            ["$ ", "", ""].iter().map(|t| line(t, COLS)).collect(),
+            COLS,
+            Vec::new(),
+        );
+        live.history = history(0);
+        live.cursor.row = 0;
+        let (renderer, pictures) = renderer();
+        renderer.screen(Arc::new(live));
+        settled(&pictures);
+        let (w, h) = lock(&renderer.shared).cell;
+        // The keyboard leaves one row: the prompt's, not the screen's last.
+        renderer.resize(u32::from(COLS) * w, h);
+        settled(&pictures);
+        assert_eq!(
+            lock(&renderer.shared).vertical.at().to_bits(),
+            0f64.to_bits()
         );
     }
 }

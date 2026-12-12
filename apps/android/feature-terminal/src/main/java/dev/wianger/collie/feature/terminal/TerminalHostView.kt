@@ -318,6 +318,18 @@ internal class TerminalHostView(
         terminal.paste(text)
     }
 
+    /**
+     * [key] with the latched modifiers, kept for the next press: a key held
+     * down repeats with them until [letGo].
+     */
+    fun hold(key: Key) {
+        selection.end()
+        terminal.key(key, sticky())
+    }
+
+    /** The held key is let go: its latched modifiers are used. */
+    fun letGo() = used()
+
     /** [key] with the latched modifiers and [held] ones. */
     fun press(
         key: Key,

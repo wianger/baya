@@ -12,6 +12,7 @@ internal class Audio(
     channels: Int,
     sampleRate: Int,
     samplesPerFrame: Int,
+    muted: Boolean,
 ) {
     private val track: AudioTrack
 
@@ -45,7 +46,14 @@ internal class Audio(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
+        // Silent from the first sample: no burst before a mute takes.
+        mute(muted)
         track.play()
+    }
+
+    /** Silences the host's sound here, or lets it be heard; it keeps flowing. */
+    fun mute(muted: Boolean) {
+        track.setVolume(if (muted) 0f else 1f)
     }
 
     fun play(

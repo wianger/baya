@@ -9,6 +9,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -117,16 +118,36 @@ internal class StreamView(
         addView(surface, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
     }
 
-    /** The surface fits the view with the stream's shape. */
+    /** What the camera's cutout takes from each edge. */
+    private var cutout = Edges.NONE
+
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        val taken = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+        val edges = Edges(taken.left, taken.top, taken.right, taken.bottom)
+        if (edges != cutout) {
+            cutout = edges
+            requestLayout()
+        }
+        return super.onApplyWindowInsets(insets)
+    }
+
+    /** Where the surface goes: the stream's shape, clear of the cutout. */
+    private var frame = Frame(0, 0, 0, 0)
+
     override fun onMeasure(
         widthMeasureSpec: Int,
         heightMeasureSpec: Int,
     ) {
-        val width = MeasureSpec.getSize(widthMeasureSpec)
-        val height = MeasureSpec.getSize(heightMeasureSpec)
-        val scale = minOf(width.toFloat() / streamWidth, height.toFloat() / streamHeight)
-        surface.layoutParams.width = (streamWidth * scale).toInt()
-        surface.layoutParams.height = (streamHeight * scale).toInt()
+        frame =
+            fitted(
+                MeasureSpec.getSize(widthMeasureSpec),
+                MeasureSpec.getSize(heightMeasureSpec),
+                streamWidth,
+                streamHeight,
+                cutout,
+            )
+        surface.layoutParams.width = frame.width
+        surface.layoutParams.height = frame.height
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
@@ -138,6 +159,7 @@ internal class StreamView(
         bottom: Int,
     ) {
         super.onLayout(changed, left, top, right, bottom)
+        surface.layout(frame.left, frame.top, frame.left + frame.width, frame.top + frame.height)
         viewport.layout(
             width.toFloat(),
             height.toFloat(),
@@ -421,4 +443,47 @@ internal class StreamView(
             connection?.key(key, false, 0)
         }
     }
+}
+
+/** Pixels taken from each edge of a view. */
+internal data class Edges(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    companion object {
+        val NONE = Edges(0, 0, 0, 0)
+    }
+}
+
+/** A rectangle in a view. */
+internal data class Frame(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * A [streamWidth] × [streamHeight] picture as large as a [width] × [height]
+ * view shows it without the [cutout]'s edges: centred on the panel, moved
+ * only as far as it must to clear the cutout.
+ */
+internal fun fitted(
+    width: Int,
+    height: Int,
+    streamWidth: Int,
+    streamHeight: Int,
+    cutout: Edges,
+): Frame {
+    val room =
+        (width - cutout.left - cutout.right).coerceAtLeast(1) to
+            (height - cutout.top - cutout.bottom).coerceAtLeast(1)
+    val scale = minOf(room.first.toFloat() / streamWidth, room.second.toFloat() / streamHeight)
+    val w = (streamWidth * scale).toInt()
+    val h = (streamHeight * scale).toInt()
+    val x = ((width - w) / 2).coerceIn(cutout.left, (width - cutout.right - w).coerceAtLeast(cutout.left))
+    val y = ((height - h) / 2).coerceIn(cutout.top, (height - cutout.bottom - h).coerceAtLeast(cutout.top))
+    return Frame(x, y, w, h)
 }

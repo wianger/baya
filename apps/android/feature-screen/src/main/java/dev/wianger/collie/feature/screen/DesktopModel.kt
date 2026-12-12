@@ -129,6 +129,15 @@ internal class DesktopModel(
         moonlight.setPrefersTouch(host, on)
     }
 
+    /** Whether the desktop's sound is silenced here. Remembered per host. */
+    val muted = MutableStateFlow(moonlight.prefersMuted(host))
+
+    fun setMuted(on: Boolean) {
+        muted.value = on
+        moonlight.setPrefersMuted(host, on)
+        connection.value?.muted = on
+    }
+
     private val lock = Any()
     private var surface: SurfaceHolder? = null
     private var size: Pair<Int, Int>? = null
@@ -229,8 +238,11 @@ internal class DesktopModel(
                 live = launched
             }
             stateFlow.value = Desktop.Working(Step.Connecting)
+            launched.muted = muted.value
             launched.start(holder.surface, Listener(launched))
             connection.value = launched
+            // A mute chosen while it started.
+            launched.muted = muted.value
             stateFlow.value = Desktop.Streaming(poor = false)
             // Until the link drops or turns to a relay; the host ends the
             // stream then too.

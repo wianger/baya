@@ -14,4 +14,6 @@
     <string name="desktop_to_trackpad">Use the screen as a trackpad</string>
     <string name="desktop_to_touch">Touch the desktop directly</string>
     <string name="desktop_unzoom">Show the whole screen</string>
+    <string name="desktop_mute">Mute the desktop</string>
+    <string name="desktop_unmute">Unmute the desktop</string>
 </resources>

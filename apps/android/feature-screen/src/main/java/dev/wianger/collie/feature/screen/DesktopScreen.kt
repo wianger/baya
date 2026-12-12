@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
@@ -76,6 +77,7 @@ fun DesktopScreen(
     val state by model.state.collectAsStateWithLifecycle()
     val connection by model.connection.collectAsStateWithLifecycle()
     val touch by model.touch.collectAsStateWithLifecycle()
+    val muted by model.muted.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val target = hosts.hosts.firstOrNull { it.id == host }
 
@@ -143,6 +145,8 @@ fun DesktopScreen(
                     // A host that takes no touches is only ever a trackpad.
                     touch = touch.takeIf { connection?.takesTouch == true },
                     onTouch = { model.setTouch(!touch) },
+                    muted = muted,
+                    onMute = { model.setMuted(!muted) },
                     zoomed = zoomed,
                     onUnzoom = { view?.unzoom() },
                     onKeyboard = { if (typing) view?.hideKeyboard() else view?.showKeyboard() },
@@ -161,10 +165,21 @@ private fun Step.label() =
         Step.Connecting -> R.string.desktop_connecting
     }
 
-/** The phone's whole screen, sideways, in pixels. */
+/**
+ * The phone's panel held sideways, less the camera's cutout: what a stream
+ * is shown on, in either sideways turn.
+ */
 private fun phoneSize(activity: Activity): Pair<Int, Int> {
-    val bounds = activity.windowManager.maximumWindowMetrics.bounds
-    return maxOf(bounds.width(), bounds.height()) to minOf(bounds.width(), bounds.height())
+    val metrics = activity.windowManager.maximumWindowMetrics
+    val bounds = metrics.bounds
+    val cut =
+        metrics.windowInsets.getInsetsIgnoringVisibility(
+            android.view.WindowInsets.Type
+                .displayCutout(),
+        )
+    // On a short edge when sideways, however the phone holds it upright.
+    val thickness = maxOf(cut.left, cut.top, cut.right, cut.bottom)
+    return maxOf(bounds.width(), bounds.height()) - thickness to minOf(bounds.width(), bounds.height())
 }
 
 private tailrec fun Context.activity(): Activity =
@@ -193,7 +208,7 @@ private fun Stopped(
     onBack: () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxSize().padding(32.dp),
+        Modifier.fillMaxSize().displayCutoutPadding().padding(32.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -221,13 +236,15 @@ private fun Controls(
     typing: Boolean,
     touch: Boolean?,
     onTouch: () -> Unit,
+    muted: Boolean,
+    onMute: () -> Unit,
     zoomed: Boolean,
     onUnzoom: () -> Unit,
     onKeyboard: () -> Unit,
     onClose: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxSize().padding(8.dp),
+        Modifier.fillMaxSize().displayCutoutPadding().padding(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
         verticalAlignment = Alignment.Top,
     ) {
@@ -262,6 +279,14 @@ private fun Controls(
                         tint = Color.White,
                     )
                 }
+            }
+            // The sound as it is now; tapping switches.
+            IconButton(onClick = onMute) {
+                Icon(
+                    painterResource(if (muted) Icons.drawable.ic_volume_x else Icons.drawable.ic_volume_2),
+                    stringResource(if (muted) R.string.desktop_unmute else R.string.desktop_mute),
+                    tint = Color.White,
+                )
             }
             IconButton(onClick = onKeyboard) {
                 Icon(

@@ -34,10 +34,23 @@ pub(crate) struct Bounds {
     pub(crate) alt: bool,
 }
 
+/// Where the view's top edge is held.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Top {
+    /// Following the screen's bottom.
+    #[default]
+    Bottom,
+    /// Rows below the screen's first, where the cursor was revealed: it
+    /// moves with the screen as output scrolls it.
+    Screen(f64),
+    /// A row, numbered as history is, where the person put it: output
+    /// does not move it.
+    Row(f64),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Vertical {
-    /// The row at the view's top edge; `None` follows the screen's bottom.
-    pub(crate) top: Option<f64>,
+    pub(crate) top: Top,
     pub(crate) bounds: Bounds,
 }
 
@@ -69,14 +82,40 @@ impl Vertical {
 
     /// The row at the view's top now.
     pub(crate) fn at(&self) -> f64 {
-        self.top
-            .map_or_else(|| self.bottom(), |t| t.clamp(self.start(), self.bottom()))
+        let at = match self.top {
+            Top::Bottom => return self.bottom(),
+            Top::Screen(rows) => self.bounds.screen as f64 + rows,
+            Top::Row(row) => row,
+        };
+        at.clamp(self.start(), self.bottom())
     }
 
-    fn set(&mut self, at: f64) {
+    /// Puts the top at row `at`, as the person did; at the bottom it
+    /// follows again.
+    pub(crate) fn set(&mut self, at: f64) {
         let bottom = self.bottom();
         let at = at.clamp(self.start(), bottom);
-        self.top = (at < bottom - 1e-6).then_some(at);
+        self.top = if at < bottom - 1e-6 {
+            Top::Row(at)
+        } else {
+            Top::Bottom
+        };
+    }
+
+    /// Puts the top at row `at` for the cursor: held on the screen.
+    fn hold(&mut self, at: f64) {
+        let bottom = self.bottom();
+        let at = at.clamp(self.start(), bottom);
+        self.top = if at < bottom - 1e-6 {
+            Top::Screen(at - self.bounds.screen as f64)
+        } else {
+            Top::Bottom
+        };
+    }
+
+    /// Follows the bottom again; whether it did not already.
+    pub(crate) fn follow(&mut self) -> bool {
+        std::mem::take(&mut self.top) != Top::Bottom
     }
 
     /// Moves the rows down by `px` (toward older ones): what it moved,
@@ -100,11 +139,13 @@ impl Vertical {
     /// generation) follow the screen again.
     pub(crate) fn update(&mut self, bounds: Bounds) {
         if bounds.generation != self.bounds.generation || bounds.alt != self.bounds.alt {
-            self.top = None;
+            self.top = Top::Bottom;
         }
         self.bounds = bounds;
-        if let Some(top) = self.top {
-            self.set(top);
+        match self.top {
+            Top::Bottom => {}
+            Top::Screen(_) => self.hold(self.at()),
+            Top::Row(row) => self.set(row),
         }
     }
 
@@ -117,9 +158,9 @@ impl Vertical {
         }
         let row = (self.bounds.screen + u64::from(row)) as f64;
         if row < at {
-            self.set(row);
+            self.hold(row);
         } else if row + 1.0 > at + self.view_rows() {
-            self.set(row + 1.0 - self.view_rows());
+            self.hold(row + 1.0 - self.view_rows());
         }
     }
 
@@ -157,7 +198,7 @@ mod tests {
         assert_eq!(v.scroll(10_000.0), 97.5 * 20.0);
         assert_eq!(v.at(), 0.0);
         assert_eq!(v.scroll(-3000.0), -2000.0);
-        assert_eq!(v.top, None, "back at the bottom, it follows");
+        assert_eq!(v.top, Top::Bottom, "back at the bottom, it follows");
         assert_eq!(v.scroll(-10.0), 0.0);
     }
 
@@ -189,7 +230,7 @@ mod tests {
             generation: 2,
             ..bounds(0, 50, false)
         });
-        assert_eq!(v.top, None);
+        assert_eq!(v.top, Top::Bottom);
     }
 
     #[test]
@@ -223,5 +264,28 @@ mod tests {
         v.reveal(0);
         assert_eq!(v.at(), 55.0);
         assert_eq!(v.shown(), (55, 60));
+    }
+
+    #[test]
+    fn a_cursor_revealed_on_the_screen_stays_followed_as_output_scrolls() {
+        let mut v = Vertical::default();
+        let small = |screen| Bounds {
+            view_h: 60.0,
+            ..bounds(0, screen, false)
+        };
+        v.update(small(100));
+        v.reveal(0);
+        assert_eq!(v.at(), 100.0);
+        // Three lines at once push the screen down: the view goes with it,
+        // and the cursor is still followed.
+        v.update(small(103));
+        assert_eq!(v.at(), 103.0);
+        v.reveal(2);
+        assert_eq!(v.at(), 103.0);
+        // Whereas a row the person scrolled to stays put.
+        v.scroll(200.0);
+        let read = v.at();
+        v.update(small(110));
+        assert_eq!(v.at(), read);
     }
 }

@@ -3,24 +3,18 @@ package dev.wianger.collie.feature.terminal
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,7 +26,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -48,13 +41,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Got
-import dev.wianger.collie.core.Key
 import dev.wianger.collie.core.LiveTerminal
 import dev.wianger.collie.core.Mods
 import dev.wianger.collie.core.RenderBackend
 import dev.wianger.collie.core.TerminalFonts
 import dev.wianger.collie.ui.EmptyState
-import dev.wianger.collie.ui.JetBrainsMono
 import kotlin.math.roundToInt
 import dev.wianger.collie.ui.R as Shared
 
@@ -180,6 +171,8 @@ fun TerminalScreen(
                 sticky = sticky,
                 onSticky = { sticky = it },
                 press = { key -> hostView?.press(key) },
+                hold = { key -> hostView?.hold(key) },
+                letGo = { hostView?.letGo() },
                 type = { text -> hostView?.typeText(text) },
                 paste = {
                     context
@@ -202,59 +195,4 @@ fun TerminalScreen(
             }
         }
     }
-}
-
-/** What a phone keyboard lacks: modifiers that latch for one key, and keys. */
-@Composable
-private fun KeyBar(
-    sticky: Mods,
-    onSticky: (Mods) -> Unit,
-    press: (Key) -> Unit,
-    type: (String) -> Unit,
-    paste: () -> Unit,
-    keyboard: () -> Unit,
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        BarKey("⌨", onClick = keyboard)
-        BarKey("Esc") { press(Key.Escape) }
-        BarKey("Tab") { press(Key.Tab) }
-        Latch("Ctrl", sticky.ctrl) { onSticky(sticky.copy(ctrl = !sticky.ctrl)) }
-        Latch("Alt", sticky.alt) { onSticky(sticky.copy(alt = !sticky.alt)) }
-        Latch("Shift", sticky.shift) { onSticky(sticky.copy(shift = !sticky.shift)) }
-        BarKey("←") { press(Key.Left) }
-        BarKey("↓") { press(Key.Down) }
-        BarKey("↑") { press(Key.Up) }
-        BarKey("→") { press(Key.Right) }
-        BarKey("Home") { press(Key.Home) }
-        BarKey("End") { press(Key.End) }
-        BarKey("PgUp") { press(Key.PageUp) }
-        BarKey("PgDn") { press(Key.PageDown) }
-        for (symbol in listOf("|", "~", "/", "-", "_", "`")) BarKey(symbol) { type(symbol) }
-        BarKey(stringResource(R.string.terminal_paste), onClick = paste)
-    }
-}
-
-@Composable
-private fun BarKey(
-    label: String,
-    onClick: () -> Unit,
-) = TextButton(onClick = onClick) { Text(label, fontFamily = JetBrainsMono, fontSize = 13.sp) }
-
-@Composable
-private fun Latch(
-    label: String,
-    on: Boolean,
-    onClick: () -> Unit,
-) = if (on) {
-    FilledTonalButton(onClick = onClick) { Text(label, fontFamily = JetBrainsMono, fontSize = 13.sp) }
-} else {
-    OutlinedButton(onClick = onClick) { Text(label, fontFamily = JetBrainsMono, fontSize = 13.sp) }
 }

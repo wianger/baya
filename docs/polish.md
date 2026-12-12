@@ -173,6 +173,16 @@ highlighting, the footer under each agent message.
 | ☒ | Baseline profile, decided against by measurement. Cold start, median of 10 on the Pixel: verify 222 ms, today's library-only profile 169 ms, everything AOT (`speed`, the ceiling a profile can reach) 205 ms. First use (cold process, open a session, scroll, back): 2–3 janky of ~200 frames either way, p90 8 ms. A generator module would buy nothing measurable | — | `cmd package compile` A/B, `am start -W`, gfxinfo |
 | ☒ | Compose stability config, decided against from the compiler reports (`-Pcollie.composeReports`, kept): every named restartable composable already skips (strong skipping); the unstable parameters are the `Collie` facade and core data classes compared by identity, and the core keeps identity where it counts (only upserted sessions are rebuilt; timeline entries are kept). A blanket config would also have declared stable what is not (`LiveTerminal`, collections) | build-logic | compiler reports |
 
+### Round-0 leftovers (2026-12-12, decided by Claude, Gemini and GPT)
+
+| | What | Where | Checked by |
+|---|---|---|---|
+| ✗ | Remote desktop quality presets. Kept fixed at 60 fps / 20 Mbps: the stream is direct-only, a desktop is mostly static so 20 Mbps is a ceiling, Moonlight latches the bitrate per stream, and nothing in use asks for a data saver; 120 fps would double encode and decode power for little. Revisit only with a measured case | `feature-screen` | — |
+| ☑ | Mute on the remote desktop: a speaker button in the stream's controls silences the host's sound on the phone only (`AudioTrack.setVolume`, the sound keeps flowing, the host's own playback unchanged), remembered per host and set before the first sample, so a muted stream never pops | `moonlight-bridge`, `feature-screen` | build; phone |
+| ☑ | The camera cutout: the picture is fitted to the panel less the cutout, kept centred and moved only as far as it must (a 16:9 desktop on the Pixel does not move), and the stream's resolution is taken from the same safe size; the controls and the stopped screen are padded clear of it | `feature-screen` | unit (`fitted`); phone |
+| ☑ | Special keys: one row that always fits, Esc Tab Ctrl ← ↓ ↑ → ⋯, with no sideways scrolling that hid the arrows; the arrows repeat while held (400 ms, then every 50 ms) with the latched modifiers kept until let go; ⋯ opens a palette above the row (Alt and Shift latches, Home End PgUp PgDn, symbols, F1–F12, keyboard, paste) that closes after a key and is lit while a latch on it is armed. No Ctrl-C key: latched Ctrl then c | `feature-terminal` | build; phone |
+| ☑ | The terminal above the keyboard: the keyboard shrinks only the view, never the program's grid (only Take over resizes it). Found: a smaller view lost a cursor near the top, and a cursor revealed in a short view drifted into "reading history" once output scrolled two lines at a time. A resize now follows the cursor (not while a selection holds the picture), and the view's top is held one of three ways: following the bottom, on the screen where the cursor put it (moving with the screen), or on a row the person scrolled to | `term-render` | unit, pixel |
+
 ## Phase E — architecture (research, then the user decides)
 
 Researched from the code with Gemini (user-facing consequences) and GPT

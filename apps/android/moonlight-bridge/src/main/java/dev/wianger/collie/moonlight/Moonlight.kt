@@ -74,6 +74,14 @@ class Moonlight(
         touch: Boolean,
     ) = prefs.edit { putBoolean(TOUCH + host, touch) }
 
+    /** Whether the sound of [host]'s desktop is silenced here, as last chosen. */
+    fun prefersMuted(host: String): Boolean = prefs.getBoolean(MUTED + host, false)
+
+    fun setPrefersMuted(
+        host: String,
+        muted: Boolean,
+    ) = prefs.edit { putBoolean(MUTED + host, muted) }
+
     private fun pinned(streamer: Streamer): X509Certificate? =
         prefs.getString(CERT + streamer.id, null)?.let {
             CertificateFactory.getInstance("X.509").generateCertificate(
@@ -212,6 +220,18 @@ class Moonlight(
 
         @Volatile
         private var up = false
+
+        /**
+         * Whether the host's sound is silenced here; set before [start],
+         * it holds from the first sample.
+         */
+        var muted = false
+            set(value) {
+                synchronized(lock) {
+                    field = value
+                    audio?.mute(value)
+                }
+            }
 
         /** Whether the host's streamer takes touches; known once the stream is up. */
         @Volatile
@@ -397,7 +417,7 @@ class Moonlight(
                 channels: Int,
                 sampleRate: Int,
                 samplesPerFrame: Int,
-            ) = attempt { audio = Audio(channels, sampleRate, samplesPerFrame) }
+            ) = attempt { synchronized(lock) { audio = Audio(channels, sampleRate, samplesPerFrame, muted) } }
 
             override fun audioPlay(
                 pcm: ShortArray,
@@ -411,8 +431,11 @@ class Moonlight(
             }
 
             override fun audioCleanup() {
-                audio?.release()
-                audio = null
+                // Not while a mute is being set on it.
+                synchronized(lock) {
+                    audio?.release()
+                    audio = null
+                }
             }
 
             override fun stageStarting(stage: Int) {
@@ -462,6 +485,7 @@ class Moonlight(
         private const val UNIQUE_ID_BYTES = 8
         private const val CERT = "cert."
         private const val TOUCH = "touch."
+        private const val MUTED = "muted."
         private const val DESKTOP = "Desktop"
         private const val INPUT_KEY = 16
 
