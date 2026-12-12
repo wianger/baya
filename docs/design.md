@@ -15,7 +15,7 @@
 
 目标：重写为 **单一 Rust 核心 + 原生 Android Compose（UniFFI）+ 后期 ratatui 桌面外壳**，零兼容旧版本、只追求细节打磨。已确认的决策：
 - Agent 仅走 ACP，`acp-worker` 为独立无头进程；records/hooks/Codex app-server/屏幕镜像全部删除；外部会话经 ACP `session/list` + `session/resume`（v2）或 `session/load`（v1 Agent）导入。
-- desktop-tui 后期做，与 collied 平级；此前用 `collie attach <id>` 连 worker IPC 看摘要。
+- desktop-tui（`collie-desktop`）与 collied 平级，直接读会话日志并订阅 worker IPC；它做出后 `collie attach` 即删除。
 - 通知：不用任何第三方推送服务（2026-12-05 用户决定，取代 FCM + Push Relay）。手机在后台保持与主机的连接（前台服务），审批经这条连接到达并在本地发通知（§6、§9）。
 - 终端：**路线 A——VT 权威只在主机侧**（§5）。
 - 仓库：本仓库新分支 `rewrite/cockpit`，从 `origin/main` 在独立 worktree `../baya-cockpit` 开发，不动 `~/baya` 的未提交改动；切换时删除 `host/ app/ core/ .orchestration/`。
@@ -152,7 +152,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 
 ## 6. acp-worker、协调与审批送达
 - **acp-worker**：独立无头进程（Linux `systemd-run --user --scope` 或 `setsid` 脱离；Windows `DETACHED_PROCESS` + Job Object 绑定 Agent 与 worker 的生命周期、collied 不持有其生命周期，仅用于进程树的生命周期清理，见“安全边界”），不进入任何 PTY，无 OSC。
-  - 生命周期、状态、审批、实时流全部经 `WorkerIpc`（postcard 帧，与 Ch1 同构）；`collie attach <id>` 订阅同一 IPC 打印纯文本摘要。
+  - 生命周期、状态、审批、实时流全部经 `WorkerIpc`（postcard 帧，与 Ch1 同构）；`collie-desktop` 订阅同一 IPC。调用方连接关闭时，worker 以 `FromWorker::Withdraw` 撤回其 MCP 调用仍在等的请求。
   - **存活发现**：worker 启动即打开 `run/workers/<session_id>.lock` 并持有 OS 独占文件锁（Linux `flock(LOCK_EX)` / Windows `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)`），内容 `{endpoint: sock 路径 | pipe 名, pid, started_at}`。collied / desktop-tui 启动时扫描目录：试锁失败 = worker 存活，读 endpoint 直连 IPC；试锁成功 = worker 已死（OS 在进程退出瞬间释放锁），清理残留并把会话标记为可恢复。两平台行为一致，不依赖 PID，也不需要枚举 Named Pipe。
   - 作为 ACP client 拉起适配器（agent-client-protocol 唯一出现处）。`protocol_connector().with_v2(..).with_v1(..)` 优先 v2；协商结果写入 `meta.acp_version` 并上报 UI 诊断页。
   - **CanonicalEvent（acp-worker 内部类型，按 ACP v2 思维定义）**：
@@ -1328,3 +1328,24 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - `collie update --check` 在尚无发布时如实说明，不再说"已是最新"。
 - 测试：记录的读写与试运行期间各程序的版本；解析时钉住；更新的安装、清理、被钉住的旧版本保留到进程结束、同一时间只有一个更新、损坏的版本重新取、回退（未起来、因其他原因停下）、因旧库停下仍保留新版本、中途打断后由下一次完成或回退、首次安装（替换下载的 `collie`，没有服务即 proven）；启动器的真实二进制测试：试运行期间 collied 与 collie 各自运行的版本、参数原样传递、退出码、运行中目录确实被钉住（去掉描述符继承时该测试失败）。
 
+
+### 2026-12-13 · Phase F：其余各项（GPT 审计的发现，逐项先证后改）
+
+- 协调：
+  - worker 的回复（Prompt、Steer、Cancel、Abort、Resolve）在其事件写盘之后才发出；写不进时回复 `Refused` 并停止 worker。
+  - 仲裁：同一会话对同一资源只排一次队；释放交接给下一个等待者后，再次查环，由交接关闭环的那次等待以 Deadlock 结束。
+  - `Ticket` 带上 worker 的连接代次：发给已被替换的 worker 的答复丢弃，不会落到接替它的 worker 上。
+  - 后台重探只结束它确实找到的那些边（`Msg::Reprobed{ticket, known, cycle}`）；`Request::Session.asked` 与 `Notice::Withdraw{asked}` 让撤回只针对那一次请求。
+  - 取消：调用方连接关闭时，worker 以 `FromWorker::Withdraw{id}` 撤回仍在等的 MCP 调用；collied 把它从资源队列、会话等待、准入以及转发到的主机（`Notice::CancelWait{caller, asked}`）中一并移除，答复 Cancelled。此前被取消的等待仍在队列与等待图里，造成假死锁，并把同一会话的下一次等待当成重复拒绝。
+  - 等待检查分清"未完"与"读不出"（`Checked::Unreadable`）：目标仍活时每秒重查，目标已去即拒绝；此前读不出日志的已死会话被永远等待。等待的时限从 collied 收到请求时算起，包括探测所用的时间。
+- 实时：`LiveDown::Ended{ending}` 区分 `Stopped` 与 `Failed(why)`（主机在 watch 结束时探测 worker）；手机把失败的 watch 显示为同步中，1 秒后重看，每次翻倍至 30 秒。此前任何结束都显示为已停止，并对仍在运行的 worker 提供"恢复"。
+- 附件：`BlobStore::keep` 刷新仍在的 blob 的时间并报告是否还在；worker 接受 prompt 或 steer 之前保住它引用的每个 blob，已被回收的拒绝（"重新附加"）。此前草稿中等待的上传可能在发送前被回收，prompt 不带附件发出。
+- 网络线：`Reply::Worker` 去掉，命令的结果为 `Reply::Turn{turn, queued}` 或 `Done`，worker 的拒绝由主机映射为 `Refused`；worker IPC 的变化不再改变 `WIRE_HASH`。
+- 终端：`TermUp::Kill{id}` 由 `TermDown::Killed{id, result}` 答复，手机的确认框显示主机的拒绝理由；手机把超过 `MAX_INPUT` 的粘贴分帧发送（此前整条链路被主机关闭）。冻结的选择保留其冻结代次的历史，直到选择结束（缩放后的重排不再顶掉它的行）。
+- Bulk：发送中的 blob 不再让主机停止读取请求：超过四个的 blob 排队，排队中的也可 `Cancel`；手机在应用不再等待（图像滑出屏幕）或主机超发时发送 `Cancel`。
+- 远程桌面：每次 `ScreenStart` 返回一个 hold，`ScreenPair` 与 `ScreenStop` 指明它；快速关闭再打开时，旧视图迟到的停止不再结束新的串流。
+- 手机：选中的文件立即列出（上传中），读取期间不能发送；发送只清除它带走的文件。锁屏决定遇到会过去的拒绝（链路断开、主机或会话启动中、worker 不在）时重试至过期；可能已送达的不说成"已在别处决定"。
+- collie-desktop：被拒绝的 prompt 回到输入框（在其后输入的内容之前）；一批事件在帧到期时即结束，持续输出不再饿死绘制；每次扫描读取在未跟随 worker 期间变化的日志（日志与 WAL 的时间和大小），会话在两次扫描之间开始又结束也能看到。
+- 存储与 vcs：完整重建索引时先以序号 0 写入条目、再写文本、最后写真实序号，中途停下由下一次 reconcile 重建；jj 快照取 jj 报告中以 `templates.commit_summary` 标出的副本，而不是最新的兄弟提交。
+- CLI：`collie screen setup` 在 Sunshine 停止后某步失败时，若它之前在运行就重新启动并说明；Windows 上 doctor 从注册表读取登录时的 PATH（系统的在前、用户的在后、展开变量），并检查已安装版本旁的 acp-worker 与服务 PATH 上的 hc。
+- 测试：每项都有在旧代码上失败的测试（单元或 e2e），例外如下：后台重探的放弃路径与 Android 视图模型（依赖原生核心）没有自动测试，后者留待真机验收。CI 上偶发的 worker 测试失败是测试自身的竞态（写失败开得过早，打到 agent 启动事件的批量写），改为只让 prompt 的写失败。

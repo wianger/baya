@@ -76,28 +76,31 @@ the application:
 A connection that ends without a close or an end marker was lost, never
 finished.
 
-### A link: four connections
+### A link: its connections
 
-Two devices talk over a **link** of exactly four TCP connections, which
-live and end as one (`crates/core-schema/src/net.rs`):
+Two devices talk over a **link** of TCP connections, which live and end
+as one (`crates/core-schema/src/net.rs`). A phone or desktop and a host
+(`LinkKind::ClientHost`) use all four channels; two hosts
+(`LinkKind::HostHost`) only collaborate, over Ch0 alone.
 
 | channel | Nagle | carries |
 |---|---|---|
 | Ch0 Control | off | requests, replies and notices; approvals; the heartbeat |
 | Ch1 Live | off | the tails of watched sessions and the text in flight |
 | Ch2 Terminal | off | every terminal's screen and input, each frame naming its terminal |
-| Bulk | on | history pages and blobs, one request after another |
+| Bulk | on | history pages, terminal history rows, blobs and uploads |
 
 1. The dialer opens Ch0 and, after the Hello, sends `ChannelBind::Primary`.
 2. The acceptor checks the peer (`WhoIs`), numbers the link with a
-   `ConnEpoch` and answers `PrimaryReady { conn_epoch, acceptor }`.
-3. The dialer opens the other three, each sending
+   `ConnEpoch` and answers `PrimaryReady { conn_epoch, acceptor, kind }`:
+   `kind` names the channels the link has, from who the dialer is.
+3. The dialer opens the others, each sending
    `ChannelBind::Secondary { conn_epoch, channel }`.
-4. All four from the same peer within 5 s make the link; otherwise all of
-   them are closed (`Protocol`).
+4. All of them from the same peer within 5 s make the link; otherwise all
+   are closed (`Protocol`).
 
-When any of the four fails, or Ch0's heartbeat goes unanswered, all four
-close together and the link ends once. The heartbeat is a ping every 15 s,
+When any of them fails, or Ch0's heartbeat goes unanswered, all close
+together and the link ends once. The heartbeat is a ping every 15 s,
 with 5 s for its pong. A phone in the background asks for 120 s, so its
 radio can sleep, and goes back to the default when it returns to the
 foreground. A side can only slow the other side's heartbeat, never speed it
@@ -125,17 +128,30 @@ up, and never beyond 300 s.
 
   A client asks to start, resume and delete sessions; to prompt, steer,
   cancel or reconfigure a live one; to search; to decide an approval; and
-  to start, pair and stop the remote desktop.
+  to start, pair and stop the remote desktop. A command to a live session
+  comes to `Turn { turn, queued }` for a prompt or a steer, `Done` for
+  the rest, or a `Refused` naming why: the worker's own IPC replies never
+  reach the network.
 - **Host to host:** sessions working with sessions (`collab.rs`): spawn,
   send, wait and read on behalf of an agent. A spawn budget limits how
   many sessions an agent can start. Edge-chasing probes find wait cycles
   between hosts and break them.
+  - Each `Request::Session` carries `asked`, the asking host's number for
+    it, never reused while it runs. When the agent's call is cancelled,
+    or its worker goes, `Notice::Withdraw { asked }` takes the request
+    back, and `Notice::CancelWait { caller, asked }` takes a wait out of
+    the other host's queues: a cancelled wait holds nothing and closes no
+    cycle.
 
 ### Ch1 Live (`live.rs`)
 
 A client watches a session from the last `updated_seq` it holds. The host
 sends the persisted events after it, then `CaughtUp`, then each event as
 it happens, plus the text the agent is still writing (never stored).
+
+A watch ends with `Ended { session, ending }`: `Stopped` when no worker
+runs the session, `Failed(why)` when the watch failed while its worker
+runs on. A client watches a failed one again, after a while.
 
 Events (`event.rs`) are upserts of whole entities: messages, tool calls,
 plans and approvals. They follow ACP v2's model; the worker upgrades v1
@@ -151,15 +167,27 @@ shows:
 - then diffs of the rows that changed, merged to at most 60 a second, with
   frames dropped when the client falls behind.
 
-The phone draws the rows as they are; keys and resizes go back up.
+The phone draws the rows as they are; keys, pastes and resizes go back
+up. One `Input` frame holds at most `MAX_INPUT` bytes: a longer paste goes
+in several. `Run { id }` and `Kill { id }` are answered by `Ran { id }`
+and `Killed { id }`, with the host's reason if it could not. Rows that
+scrolled off the screen are asked for over Bulk, numbered within the
+terminal's history generation, which a resize's reflow renews.
 
 ### Bulk (`bulk.rs`)
 
-Requests are answered in order:
+Each answer names its request's `id`; answers do not come in order:
 
-- history pages of a session that is not live;
-- blobs (attachments, images), streamed in chunks and ended by `BlobEnd`;
-- uploads, answered with `Stored` or `Failed`.
+- history pages of a session's log, answered at once;
+- rows of a terminal's history (`Rows`), answered at once, or refused
+  when their generation has passed;
+- blobs (attachments, images), read whole, checked against their hash and
+  size, and streamed in chunks ended by `BlobEnd`. Up to four go at once,
+  taking turns chunk by chunk; the rest wait their turn, while every other
+  request is still answered between chunks. `Cancel { id }` stops a blob,
+  on its way or waiting;
+- uploads, collected from their chunks (nothing else may come meanwhile)
+  and answered with `Stored` or `Failed`.
 
 ## Remote desktop
 
@@ -174,17 +202,21 @@ Windows hosts only, and only while the phone's path to the host is direct.
    video never passes through Collie, and Sunshine accepts only Tailnet
    addresses.
 
-The first time, a one-time PIN pairs the phone with Sunshine
-(`ScreenPair`). `ScreenStop`, Ch0 ending or the path turning to a relay
-ends the stream.
+Each `ScreenStart` answers with a `hold`, which `ScreenPair` and
+`ScreenStop` name: a stop meant for an earlier start, as from a view
+closed while the next one opened, never ends a later stream. The first
+time, a one-time PIN pairs the phone with Sunshine (`ScreenPair`).
+`ScreenStop`, Ch0 ending or the path turning to a relay ends the stream.
 
 ## On the host
 
 - **Worker IPC** (`worker.rs`): each session's `acp-worker` is its own
   process. It speaks ACP to the agent and keeps the session's database.
-  collied, `collie-desktop` and `collie attach` talk to it over local
-  IPC. The IPC has its own hash, `WORKER_HASH`, so a worker left
-  running across an update is recognised as older instead of misread.
+  collied and `collie-desktop` talk to it over local IPC. The IPC has
+  its own hash, `WORKER_HASH`, so a worker left running across an update
+  is recognised as older instead of misread. A caller's connection
+  closing withdraws what its MCP calls still wait for
+  (`FromWorker::Withdraw`).
 - **Agents** speak [ACP](https://agentclientprotocol.com), v1 or v2, on the
   worker's stdin and stdout.
 - Sessions reach each other through the worker's Coordination MCP server.

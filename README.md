@@ -45,9 +45,9 @@ them; nothing goes through a server of ours.
   (in place, in a git worktree or in a snapshot), send them work, wait for
   them and read their results. Cycles of sessions waiting on each other are
   detected and broken.
-- **The desktop.** On a Windows host, the phone can show a virtual monitor
-  of the phone's own size, streamed by Sunshine and Moonlight over a direct
-  Tailscale path. The host's own screen is never touched.
+- **The desktop.** On a Windows host, the phone can show the host's main
+  screen as it is, streamed by Sunshine and Moonlight over a direct
+  Tailscale path. The display layout is left alone.
 - **On the computer**, `collie-desktop` is the same inbox and sessions in
   a terminal, with the host's shells beside them and a search over every
   session.
@@ -154,6 +154,16 @@ the `PATH` it was installed with: install again after changing it.
 collie service status | start | stop | logs
 collie service uninstall    # sessions already running carry on
 ```
+
+collied listens on port 27310 of the host's Tailscale address, and only
+there.
+
+**A Windows host and a WSL host on one computer.** Each is a host of its
+own: WSL needs a `tailscaled` of its own, so that it is a Tailnet node
+apart from Windows. Under WSL's mirrored networking the two share one
+table of ports, so the second to start finds 27310 taken; `collie doctor`
+says the line to add to `%UserProfile%\.wslconfig` (`ignoredPorts`) and
+when to restart WSL. Collie never edits that file itself.
 
 ### 3. The phone
 

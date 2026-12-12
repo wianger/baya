@@ -133,41 +133,15 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
     if let Err(e) = backend.stop().await {
         crate::daemon::log(&format!("clearing the remote desktop: {e}"));
     }
-    let mut holder: Option<(Holder, Hold)> = None;
-    let mut holds: Hold = 0;
+    let mut actor = Actor {
+        backend,
+        holder: None,
+        holds: 0,
+    };
     while let Some(call) = calls.recv().await {
         match call {
             Call::Start { peer, done } => {
-                let reply = if holder.is_some_and(|(h, _)| h != peer) {
-                    Reply::Refused(Refusal::new(
-                        Refused::ScreenBusy,
-                        "another device is using the remote desktop",
-                    ))
-                } else {
-                    match backend.start().await {
-                        Ok(screen) => {
-                            holds += 1;
-                            holder = Some((peer, holds));
-                            Reply::Screen {
-                                port: screen.port,
-                                width: screen.width,
-                                height: screen.height,
-                                hold: holds,
-                            }
-                        }
-                        Err(e) => {
-                            // Whatever was up is no use to the holder now.
-                            if holder.take().is_some() {
-                                let _ = backend.stop().await;
-                            }
-                            Reply::Refused(Refusal::new(
-                                Refused::ScreenFailed,
-                                format!("the remote desktop did not start: {e}"),
-                            ))
-                        }
-                    }
-                };
-                let _ = done.send(reply);
+                let _ = done.send(actor.start(peer).await);
             }
             Call::Pair {
                 peer,
@@ -177,53 +151,111 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                 addrs,
                 done,
             } => {
-                let reply = if holder != Some((peer, hold)) {
-                    Reply::Refused(Refusal::new(
-                        Refused::ScreenOff,
-                        "start the remote desktop first",
-                    ))
-                } else if !valid_pin(&pin) {
-                    Reply::Refused(Refusal::new(
-                        Refused::BadPin,
-                        "a pairing PIN is four digits",
-                    ))
-                } else {
-                    match backend.pair(&pin, &name, &addrs).await {
-                        Ok(()) => Reply::Done,
-                        Err(e) => Reply::Refused(Refusal::new(
-                            Refused::PairingFailed,
-                            format!("pairing failed: {e}"),
-                        )),
-                    }
-                };
+                let reply = actor.pair((peer, hold), &pin, &name, &addrs).await;
                 let _ = done.send(reply);
             }
             Call::Stop { peer, hold, done } => {
-                let held =
-                    holder.is_some_and(|(p, h)| p == peer && hold.is_none_or(|hold| hold == h));
-                let reply = if held {
-                    holder = None;
-                    match backend.stop().await {
-                        Ok(()) => Reply::Done,
-                        Err(e) => {
-                            crate::daemon::log(&format!("stopping the remote desktop: {e}"));
-                            Reply::Refused(Refusal::new(
-                                Refused::ScreenFailed,
-                                format!("the stream did not end: {e}"),
-                            ))
-                        }
-                    }
-                } else {
-                    Reply::Done
-                };
+                let reply = actor.stop(peer, hold).await;
                 if let Some(done) = done {
                     let _ = done.send(reply);
                 }
             }
         }
     }
-    if holder.is_some() {
-        let _ = backend.stop().await;
+    if actor.holder.is_some()
+        && let Err(e) = actor.backend.stop().await
+    {
+        crate::daemon::log(&format!("stopping the remote desktop as collied ends: {e}"));
+    }
+}
+
+/// The screen as the actor holds it.
+struct Actor<S> {
+    backend: S,
+    /// Who holds the screen, and by which start.
+    holder: Option<(Holder, Hold)>,
+    /// The starts so far: the last one's hold.
+    holds: Hold,
+}
+
+impl<S: ScreenBackend> Actor<S> {
+    async fn start(&mut self, peer: Holder) -> Reply {
+        if self.holder.is_some_and(|(h, _)| h != peer) {
+            return Reply::Refused(Refusal::new(
+                Refused::ScreenBusy,
+                "another device is using the remote desktop",
+            ));
+        }
+        match self.backend.start().await {
+            Ok(screen) => {
+                self.holds += 1;
+                self.holder = Some((peer, self.holds));
+                Reply::Screen {
+                    port: screen.port,
+                    width: screen.width,
+                    height: screen.height,
+                    hold: self.holds,
+                }
+            }
+            Err(e) => {
+                // Whatever was up is no use to the holder now.
+                if self.holder.take().is_some()
+                    && let Err(e) = self.backend.stop().await
+                {
+                    crate::daemon::log(&format!(
+                        "stopping the remote desktop after a failed start: {e}"
+                    ));
+                }
+                Reply::Refused(Refusal::new(
+                    Refused::ScreenFailed,
+                    format!("the remote desktop did not start: {e}"),
+                ))
+            }
+        }
+    }
+
+    async fn pair(&self, held: (Holder, Hold), pin: &str, name: &str, addrs: &[String]) -> Reply {
+        if self.holder != Some(held) {
+            return Reply::Refused(Refusal::new(
+                Refused::ScreenOff,
+                "start the remote desktop first",
+            ));
+        }
+        if !valid_pin(pin) {
+            return Reply::Refused(Refusal::new(
+                Refused::BadPin,
+                "a pairing PIN is four digits",
+            ));
+        }
+        match self.backend.pair(pin, name, addrs).await {
+            Ok(()) => Reply::Done,
+            Err(e) => Reply::Refused(Refusal::new(
+                Refused::PairingFailed,
+                format!("pairing failed: {e}"),
+            )),
+        }
+    }
+
+    /// Ends `peer`'s hold `hold`, or any of its holds: done also when it
+    /// holds nothing, or a later hold.
+    async fn stop(&mut self, peer: Holder, hold: Option<Hold>) -> Reply {
+        let theirs = self
+            .holder
+            .is_some_and(|(p, h)| p == peer && hold.is_none_or(|hold| hold == h));
+        if !theirs {
+            return Reply::Done;
+        }
+        self.holder = None;
+        match self.backend.stop().await {
+            Ok(()) => Reply::Done,
+            Err(e) => {
+                crate::daemon::log(&format!("stopping the remote desktop: {e}"));
+                Reply::Refused(Refusal::new(
+                    Refused::ScreenFailed,
+                    format!("the stream did not end: {e}"),
+                ))
+            }
+        }
     }
 }
 
