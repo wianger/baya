@@ -1,13 +1,13 @@
 //! The dialing side of a link (design §4): Ch0 first, bound as the
-//! primary, then the other three connections bound to the epoch the
-//! acceptor gave.
+//! primary, then the other connections the acceptor's [`LinkKind`] names,
+//! bound to the epoch it gave.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use core_schema::codec;
 use core_schema::ids::DeviceId;
-use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, PrimaryReady};
+use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, LinkKind, PrimaryReady};
 use tokio::net::{TcpSocket, TcpStream};
 
 use crate::link::{LinkConfig, TcpLink};
@@ -113,33 +113,36 @@ pub async fn dial(addr: SocketAddr, options: &DialOptions) -> Result<TcpLink, Di
             }
             None => return Err(DialError::Protocol("closed before PrimaryReady".to_owned())),
         };
-        let secondary = |channel| {
-            bound(
-                addr,
-                options,
-                ChannelBind::Secondary {
-                    conn_epoch: ready.conn_epoch,
-                    channel,
-                },
+        // The rest at once, each into its place.
+        let mut opening = tokio::task::JoinSet::new();
+        for (n, &channel) in ready.kind.channels().iter().enumerate().skip(1) {
+            let options = *options;
+            let bind = ChannelBind::Secondary {
+                conn_epoch: ready.conn_epoch,
                 channel,
-            )
-        };
-        let (live, terminal, bulk) = tokio::try_join!(
-            secondary(Channel::Live),
-            secondary(Channel::Terminal),
-            secondary(Channel::Bulk),
-        )?;
-        Ok::<(DeviceId, ConnEpoch, [TcpStream; 4]), DialError>((
+            };
+            opening.spawn(async move { (n, bound(addr, &options, bind, channel).await) });
+        }
+        let mut conns: Vec<Option<TcpStream>> = std::iter::once(Some(control))
+            .chain(ready.kind.channels().iter().skip(1).map(|_| None))
+            .collect();
+        while let Some(joined) = opening.join_next().await {
+            let (n, stream) = joined.map_err(|e| DialError::Io(io::Error::other(e)))?;
+            conns[n] = Some(stream?);
+        }
+        let conns = conns.into_iter().flatten().collect();
+        Ok::<(DeviceId, ConnEpoch, LinkKind, Vec<TcpStream>), DialError>((
             ready.acceptor,
             ready.conn_epoch,
-            [control, live, terminal, bulk],
+            ready.kind,
+            conns,
         ))
     };
-    let (acceptor, epoch, conns) = tokio::time::timeout(
+    let (acceptor, epoch, kind, conns) = tokio::time::timeout(
         options.link.connect_timeout + options.link.group_timeout,
         make,
     )
     .await
     .map_err(|_| DialError::Timeout)??;
-    Ok(TcpLink::start(acceptor, epoch, conns, options.link))
+    Ok(TcpLink::start(acceptor, epoch, kind, conns, options.link))
 }

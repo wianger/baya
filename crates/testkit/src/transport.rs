@@ -6,6 +6,7 @@ use core_ports::{
     SplitDuplex, Transport,
 };
 use core_schema::ids::DeviceId;
+use core_schema::net::LinkKind;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
@@ -46,12 +47,13 @@ impl Link {
     }
 }
 
-/// One side of an in-memory link between two devices: four streams, set
-/// up together and ended together.
+/// One side of an in-memory link between two devices: a stream for each
+/// channel of its [`LinkKind`], set up together and ended together.
 #[derive(Debug)]
 pub struct MemTransport {
     side: usize,
     remote: DeviceId,
+    kind: LinkKind,
     link: Arc<Link>,
     streams: Mutex<[Option<MemLinkStream>; 4]>,
 }
@@ -64,9 +66,9 @@ fn index(channel: Channel) -> usize {
 }
 
 impl MemTransport {
-    /// A link between `a` and `b`: the first value is `a`'s side.
+    /// A link of `kind` between `a` and `b`: the first value is `a`'s side.
     #[must_use]
-    pub fn pair(a: DeviceId, b: DeviceId) -> (Self, Self) {
+    pub fn pair(a: DeviceId, b: DeviceId, kind: LinkKind) -> (Self, Self) {
         let (tx, rx) = oneshot::channel();
         let link = Arc::new(Link {
             end: Mutex::new(Some(tx)),
@@ -79,7 +81,7 @@ impl MemTransport {
         });
         let mut ours: [Option<MemLinkStream>; 4] = Default::default();
         let mut theirs: [Option<MemLinkStream>; 4] = Default::default();
-        for channel in Channel::ALL {
+        for &channel in kind.channels() {
             let (x, y) = duplex_pair();
             let wrap = |inner: MemDuplex| {
                 let (sink, source) = inner.split();
@@ -101,12 +103,14 @@ impl MemTransport {
             Self {
                 side: 0,
                 remote: b,
+                kind,
                 link: Arc::clone(&link),
                 streams: Mutex::new(ours),
             },
             Self {
                 side: 1,
                 remote: a,
+                kind,
                 link,
                 streams: Mutex::new(theirs),
             },
@@ -146,6 +150,12 @@ impl Transport for MemTransport {
     }
 
     fn take(&self, channel: Channel) -> PortResult<MemLinkStream> {
+        if !self.kind.has(channel) {
+            return Err(PortError::Refused(format!(
+                "a {:?} link has no {channel:?}",
+                self.kind
+            )));
+        }
         self.streams.lock().unwrap()[index(channel)]
             .take()
             .ok_or_else(|| PortError::Refused(format!("{channel:?} was taken already")))
@@ -265,16 +275,29 @@ mod tests {
     fn mem_transport_meets_the_contract() {
         block_on(async {
             let (a, b) = ids();
-            let (phone, host) = MemTransport::pair(a, b);
+            let (phone, host) = MemTransport::pair(a, b, LinkKind::ClientHost);
             crate::contract::transport(&phone, &host, a, b).await;
         });
+    }
+
+    #[test]
+    fn a_hosts_link_has_control_alone() {
+        let (a, b) = ids();
+        let (one, other) = MemTransport::pair(a, b, LinkKind::HostHost);
+        for side in [&one, &other] {
+            assert!(side.take(Channel::Control).is_ok());
+            assert!(matches!(
+                side.take(Channel::Live),
+                Err(PortError::Refused(_))
+            ));
+        }
     }
 
     #[test]
     fn a_lost_link_is_lost_on_both_sides() {
         block_on(async {
             let (a, b) = ids();
-            let (phone, host) = MemTransport::pair(a, b);
+            let (phone, host) = MemTransport::pair(a, b, LinkKind::ClientHost);
             host.set_path(PathInfo {
                 kind: Some(PathKind::Direct),
                 rtt: None,

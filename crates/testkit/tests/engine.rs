@@ -54,7 +54,8 @@ impl Dialer for MemDialer {
             Err(DialFailure::Failed(format!("{address} does not answer")))
         } else {
             let me = Phone::known(1);
-            let (mine, theirs) = MemTransport::pair(self.host, me.id);
+            let (mine, theirs) =
+                MemTransport::pair(self.host, me.id, core_schema::net::LinkKind::ClientHost);
             self.peers.serve(mine, me);
             Ok(theirs)
         };

@@ -72,7 +72,8 @@ impl Dialer for MemDialer {
         _address: &str,
     ) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
         let me = Phone::known(1);
-        let (mine, theirs) = MemTransport::pair(self.host, me.id);
+        let (mine, theirs) =
+            MemTransport::pair(self.host, me.id, core_schema::net::LinkKind::ClientHost);
         self.peers.serve(mine, me);
         std::future::ready(Ok(theirs))
     }

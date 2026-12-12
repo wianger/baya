@@ -115,7 +115,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 - **前提**：全部设备在同一个个人 Tailnet 内。Tailscale 负责设备身份、WireGuard 加密、NAT 穿透与 DERP 中继；net-tailscale 只在其上跑普通 TCP，零 `quinn`、零 `yamux`、零自研 P2P。
 - **端口**：主机固定监听 `COLLIE_PORT`（常量）。监听**只绑定本机的 Tailscale 地址**（LocalAPI `Status.Self.TailscaleIPs`），绝不绑定 `0.0.0.0` / `::`。Tailscale 未运行时等它进入 `Running` 再绑定。
 - **每条 TCP 的握手**：建立后双方交换冻结 Hello（P1），失配回 Reject 后关闭。之后统一为 `[len u32 BE][payload]` 帧，`len ≤ 8 MiB`。
-- **连接组：4 条常驻 TCP + `ConnEpoch` 原子归组**（零按需短连接）。每个已连对端在上层表现为一个逻辑连接组，固定由 4 条独立 TCP 长连接组成：
+- **连接组：常驻 TCP + `ConnEpoch` 原子归组**（零按需短连接）。每个已连对端在上层表现为一个逻辑连接组，每个通道一条独立 TCP 长连接。通道集合由 `LinkKind` 决定：客户端与主机（`ClientHost`）四条齐全；主机与主机（`HostHost`）只协作，只有 Ch0 一条。接受方按拨号方经 `WhoIs` 认定的角色决定，在 `PrimaryReady{conn_epoch, acceptor, kind}` 里告诉拨号方，拨号方照开；只有 Ch0 的组随 Primary 即完整，不等归组超时。
 
   | 通道 | `TCP_NODELAY` | 内容 |
   |---|---|---|
@@ -124,7 +124,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
   | Ch2 Terminal | 是 | 全部终端多路复用，每条消息带 `term_id`；配合主机 60 Hz 脏行合并与丢帧背压 |
   | Bulk | 否 | 冷历史 `Sync` 分页与 Blob 拉取 / 上传，按请求顺序分块复用；DERP 下也无需再建连 |
 
-  - 归组：拨号方先连 Ch0，通过 Hello 后发 postcard `ChannelBind::Primary`。接受方经 `WhoIs` 鉴权，分配本机唯一的 `ConnEpoch`，回 `PrimaryReady{conn_epoch}`。拨号方随即打开另外 3 条 TCP，各自通过 Hello 后发 `ChannelBind::Secondary{conn_epoch, channel}`。接受方核对每条都来自同一对端，5 s 内 4 条全部到齐才向上层报告连接，否则全部关闭。
+  - 归组：拨号方先连 Ch0，通过 Hello 后发 postcard `ChannelBind::Primary`。接受方经 `WhoIs` 鉴权，分配本机唯一的 `ConnEpoch`，回 `PrimaryReady{conn_epoch, acceptor, kind}`。拨号方随即并行打开 `kind` 的其余通道，各自通过 Hello 后发 `ChannelBind::Secondary{conn_epoch, channel}`。接受方核对每条都来自同一对端、属于该 `kind`，5 s 内全部到齐才向上层报告连接，否则全部关闭。不属于该组的通道（例如主机间的 Bulk）在 `take` 时即被拒绝。
   - 原子销毁：4 条中任一条断开、出错，或 Ch0 心跳超时，立即关闭该 `ConnEpoch` 下的全部 4 条连接，上层只看到一次结束。不会留下僵尸流，也不会在重连时串到别的连接组。
   - 只有拨号方开连接（手机只拨号、不监听）。
   - 流尾：`finish` = TCP 半关闭（FIN），对端 `recv` 得到 `None`。带原因的关闭：长度字 `0xFFFF_FFFF` 后跟 1 字节 `CloseReason`。长度字 `0xFFFF_FFFE` / `0xFFFF_FFFD` 为心跳 ping / pong，`0xFFFF_FFFC` 为流尾，`0xFFFF_FFFB` 后跟 u32 BE 毫秒为心跳节奏（0 = 各用自己的）。保留字都大于 8 MiB，永远不是合法长度，由传输层吞掉，应用看不到。
@@ -1246,3 +1246,8 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 只改控制、实时、终端或 Bulk 消息，会话历史全部保留；改了持久事件或其键才拒绝打开并要求 `collie reset-store`。零兼容不变：不迁移、不读旧行。
 - `Mirror::open` 不再由调用方传哈希，指纹由存储层自己决定。会话分库布局升到 5（`info.events_hash`），镜像升到 2（`meta.events_hash`）。
 - 不做存储私有记录类型：那要镜像约 60 个事件类型与双向转换（约 1500 行），在零兼容下只多买到“线上改名不清历史”，删减冗余的原则更重。真正需要不同的存储语义时再引入。
+
+### 2026-12-12 · Phase E-C：通道集合由对端角色决定（三方决定）
+
+- 四条 TCP 保留（单连接复用有跨通道队头阻塞；QUIC 在 WireGuard 之上再加一层加密、证书与 UDP 经 DERP）。新增 `core_schema::net::LinkKind{ClientHost, HostHost}`：主机之间只开 Ch0。接受方按拨号方角色决定，经 `PrimaryReady.kind` 告知，拨号方照开，传输层之外无人决定通道。
+- 主机间连接不再白开三条闲置 TCP、三次 `WhoIs`，也不等 5 s 归组。testkit 的 `MemTransport::pair` 同样带 `LinkKind`，两主机 e2e 走只有 Ch0 的内存连接。`WIRE_HASH` 与 `hello.bin` 随之更新；`EVENTS_HASH` 不变，会话历史保留。

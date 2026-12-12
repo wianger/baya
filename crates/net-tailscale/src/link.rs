@@ -1,5 +1,5 @@
-//! A link: the four connections of one [`ConnEpoch`], driven as one
-//! (design §4).
+//! A link: the connections of one [`ConnEpoch`], one per channel its
+//! [`LinkKind`] has, driven as one (design §4).
 //!
 //! Each connection has a reader and a writer task; a supervisor owns them
 //! all. The supervisor sends the heartbeat on [`Channel::Control`], at the
@@ -7,9 +7,9 @@
 //! the link exactly once: on [`Transport::close`], on the peer's close
 //! marker, on any connection failing or ending without one, or on a ping
 //! going unanswered. Ending aborts every task, which drops (and so closes)
-//! all four sockets at once. A closing side puts its close marker on all
-//! four connections first, so the peer reads the reason on whichever it
-//! reads first.
+//! every socket at once. A closing side puts its close marker on every
+//! connection first, so the peer reads the reason on whichever it reads
+//! first.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use core_ports::{
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::ids::DeviceId;
-use core_schema::net::{Channel, CloseReason, ConnEpoch};
+use core_schema::net::{Channel, CloseReason, ConnEpoch, LinkKind};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -45,7 +45,7 @@ pub struct LinkConfig {
     pub heartbeat: Duration,
     /// A ping not answered within this ends the link as [`LinkEnd::Lost`].
     pub heartbeat_timeout: Duration,
-    /// All four connections must be bound within this.
+    /// Every connection of a link must be bound within this.
     pub group_timeout: Duration,
     /// Each TCP connect and Hello must finish within this.
     pub connect_timeout: Duration,
@@ -100,6 +100,7 @@ enum Event {
 pub(crate) struct Shared {
     remote: DeviceId,
     epoch: ConnEpoch,
+    link_kind: LinkKind,
     streams: Mutex<[Option<LinkStream>; 4]>,
     kind: Mutex<Option<PathKind>>,
     rtt: Mutex<Option<Duration>>,
@@ -144,14 +145,16 @@ pub struct TcpLink {
 }
 
 impl TcpLink {
-    /// Starts the tasks of a bound group. `conns` are in [`Channel::ALL`]
-    /// order, each past its Hello and bind.
+    /// Starts the tasks of a bound group. `conns` are in the order of
+    /// `kind`'s channels, each past its Hello and bind.
     pub(crate) fn start(
         remote: DeviceId,
         epoch: ConnEpoch,
-        conns: [TcpStream; 4],
+        kind: LinkKind,
+        conns: Vec<TcpStream>,
         config: LinkConfig,
     ) -> Self {
+        debug_assert_eq!(conns.len(), kind.channels().len());
         let (close_tx, close_rx) = mpsc::unbounded_channel();
         let (pace_tx, pace_rx) = mpsc::unbounded_channel();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -159,24 +162,24 @@ impl TcpLink {
         let mut ctls = Vec::with_capacity(4);
         let mut streams: [Option<LinkStream>; 4] = Default::default();
         let mut halves = Vec::with_capacity(4);
-        for (channel, conn) in Channel::ALL.into_iter().zip(conns) {
+        for (&channel, conn) in kind.channels().iter().zip(conns) {
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             ctls.push(ctl_tx);
             halves.push((channel, conn.into_split(), ctl_rx));
         }
-        for (channel, (read, write), ctl_rx) in halves {
+        // Control is first, so the supervisor finds it at 0.
+        for (n, (channel, (read, write), ctl_rx)) in halves.into_iter().enumerate() {
             let (out_tx, out_rx) = mpsc::channel(QUEUE);
             let (in_tx, in_rx) = mpsc::channel(QUEUE);
-            let i = index(channel);
             tasks.spawn(reader(
                 channel,
                 read,
                 in_tx,
-                ctls[i].clone(),
+                ctls[n].clone(),
                 events_tx.clone(),
             ));
             tasks.spawn(writer(write, out_rx, ctl_rx, events_tx.clone()));
-            streams[i] = Some(LinkStream {
+            streams[index(channel)] = Some(LinkStream {
                 sink: LinkSink {
                     tx: out_tx,
                     control: channel == Channel::Control,
@@ -193,6 +196,7 @@ impl TcpLink {
         let shared = Arc::new(Shared {
             remote,
             epoch,
+            link_kind: kind,
             streams: Mutex::new(streams),
             kind: Mutex::new(None),
             rtt: Mutex::new(None),
@@ -241,6 +245,12 @@ impl Transport for TcpLink {
     }
 
     fn take(&self, channel: Channel) -> PortResult<LinkStream> {
+        if !self.shared.link_kind.has(channel) {
+            return Err(PortError::Refused(format!(
+                "a {:?} link has no {channel:?}",
+                self.shared.link_kind
+            )));
+        }
         self.shared
             .streams
             .lock()
@@ -474,12 +484,12 @@ async fn supervise(
             }
         }
     };
-    // Aborts every reader and writer: all four sockets close together.
+    // Aborts every reader and writer: every socket closes at once.
     drop(tasks);
     end.send_replace(Some(outcome));
 }
 
-/// One of a link's four streams.
+/// One of a link's streams.
 #[derive(Debug)]
 pub struct LinkStream {
     sink: LinkSink,

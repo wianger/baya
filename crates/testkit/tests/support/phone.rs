@@ -173,7 +173,8 @@ impl Phone {
     /// Links to the host and takes its welcome.
     pub(crate) async fn connect(n: u8, host: DeviceId, peers: &daemon::Handle) -> Self {
         let device = Self::known(n).id;
-        let (mine, theirs) = MemTransport::pair(host, device);
+        let (mine, theirs) =
+            MemTransport::pair(host, device, core_schema::net::LinkKind::ClientHost);
         peers.serve(mine, Self::known(n));
         let ch0 = theirs.take(Channel::Control).unwrap();
         let mut phone = Self {

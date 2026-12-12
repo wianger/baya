@@ -280,7 +280,8 @@ mod tests {
     async fn spoken() -> (Arc<MemTransport>, MemTransport, DeviceId) {
         let phone = DeviceId::from_static("phone");
         let host = DeviceId::from_static("host");
-        let (ours, theirs) = MemTransport::pair(phone, host);
+        let (ours, theirs) =
+            MemTransport::pair(phone, host, core_schema::net::LinkKind::ClientHost);
         let mut control = theirs.take(Channel::Control).unwrap();
         let notice = Control::Notice(Notice::Agents(vec!["echo".to_owned()]));
         control.send(codec::encode(&notice)).await.unwrap();

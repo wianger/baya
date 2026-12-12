@@ -42,7 +42,8 @@ impl Net for MemNet {
         let ends = hosts.get(&self.me).cloned().zip(hosts.get(&host).cloned());
         Box::pin(std::future::ready(match ends {
             Some(((mine, me), (theirs, them))) => {
-                let (here, there) = MemTransport::pair(me.id, them.id);
+                let (here, there) =
+                    MemTransport::pair(me.id, them.id, core_schema::net::LinkKind::HostHost);
                 theirs.serve(there, me);
                 mine.serve(here, them);
                 Ok(())

@@ -46,7 +46,11 @@ impl Dialer for Scripted {
         if self.down.lock().unwrap().contains(address) {
             return std::future::ready(Err(DialFailure::Failed("down".to_owned())));
         }
-        let (host, phone) = MemTransport::pair(DeviceId::new(address).unwrap(), PHONE);
+        let (host, phone) = MemTransport::pair(
+            DeviceId::new(address).unwrap(),
+            PHONE,
+            core_schema::net::LinkKind::ClientHost,
+        );
         let _ = self.links.send(host);
         std::future::ready(Ok(phone))
     }

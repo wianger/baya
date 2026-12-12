@@ -14,7 +14,7 @@ use core_ports::{PathKind, PortError, PortResult};
 use core_schema::codec;
 use core_schema::control::PeerRole;
 use core_schema::ids::DeviceId;
-use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, PrimaryReady};
+use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, LinkKind, PrimaryReady};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -411,7 +411,36 @@ async fn watch_tailnet(inner: Weak<Inner>) {
 /// A group being bound.
 struct Pending {
     peer: Peer,
+    kind: LinkKind,
+    /// By [`Channel`], so a slot not in `kind` stays empty.
     conns: [Option<TcpStream>; 4],
+}
+
+impl Pending {
+    fn complete(&self) -> bool {
+        self.kind
+            .channels()
+            .iter()
+            .all(|c| self.conns[crate::link::index(*c)].is_some())
+    }
+
+    /// The connections in the order of the kind's channels.
+    fn into_conns(mut self) -> Vec<TcpStream> {
+        self.kind
+            .channels()
+            .iter()
+            .filter_map(|c| self.conns[crate::link::index(*c)].take())
+            .collect()
+    }
+}
+
+/// The channels a link with this peer has: who dials decides, and only
+/// clients dial for every channel; hosts dial each other to collaborate.
+fn kind_for(dialer: PeerRole) -> LinkKind {
+    match dialer {
+        PeerRole::Client => LinkKind::ClientHost,
+        PeerRole::Host => LinkKind::HostHost,
+    }
 }
 
 type Groups = Arc<Mutex<HashMap<ConnEpoch, Pending>>>;
@@ -450,54 +479,58 @@ async fn admit(
         let _ = wire::write_close(&mut stream, CloseReason::Unauthorized).await;
         return;
     };
-    match bind {
+    let complete = match bind {
         ChannelBind::Primary => open_group(&inner, peer, stream, &pending).await,
         ChannelBind::Secondary {
             conn_epoch,
             channel,
-        } => {
-            let group = join_group(peer, stream, conn_epoch, channel, &pending).await;
-            if let Some(group) = group {
-                let [Some(c0), Some(c1), Some(c2), Some(c3)] = group.conns else {
-                    return;
-                };
-                let link = TcpLink::start(group.peer.id, conn_epoch, [c0, c1, c2, c3], config);
-                inner.register(
-                    group.peer.id,
-                    group.peer.role,
-                    Arc::downgrade(link.shared()),
-                );
-                let _ = links.send((link, group.peer)).await;
-            }
-        }
+        } => join_group(peer, stream, conn_epoch, channel, &pending)
+            .await
+            .map(|group| (conn_epoch, group)),
+    };
+    if let Some((epoch, group)) = complete {
+        let (peer, kind) = (group.peer.clone(), group.kind);
+        let link = TcpLink::start(peer.id, epoch, kind, group.into_conns(), config);
+        inner.register(peer.id, peer.role, Arc::downgrade(link.shared()));
+        let _ = links.send((link, peer)).await;
     }
 }
 
-/// A Primary opens a group under a new epoch; one still incomplete when
-/// the group timeout runs out is closed whole.
-async fn open_group(inner: &Inner, peer: Peer, mut stream: TcpStream, pending: &Groups) {
+/// A Primary opens a group under a new epoch, of the kind the dialer's
+/// role calls for. A group of Control alone is complete at once; one still
+/// incomplete when the group timeout runs out is closed whole.
+async fn open_group(
+    inner: &Inner,
+    peer: Peer,
+    mut stream: TcpStream,
+    pending: &Groups,
+) -> Option<(ConnEpoch, Pending)> {
     let epoch = ConnEpoch(inner.epochs.fetch_add(1, Ordering::Relaxed) + 1);
+    let kind = kind_for(peer.role);
     let ready = PrimaryReady {
         conn_epoch: epoch,
         acceptor: inner.me.id,
+        kind,
     };
     if stream.set_nodelay(true).is_err()
         || wire::write_frame(&mut stream, &codec::encode(&ready))
             .await
             .is_err()
     {
-        return;
+        return None;
+    }
+    let group = Pending {
+        peer,
+        kind,
+        conns: [Some(stream), None, None, None],
+    };
+    if group.complete() {
+        return Some((epoch, group));
     }
     pending
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            epoch,
-            Pending {
-                peer,
-                conns: [Some(stream), None, None, None],
-            },
-        );
+        .insert(epoch, group);
     tokio::time::sleep(inner.link.group_timeout).await;
     let late = pending
         .lock()
@@ -506,6 +539,7 @@ async fn open_group(inner: &Inner, peer: Peer, mut stream: TcpStream, pending: &
     for mut conn in late.into_iter().flat_map(|p| p.conns).flatten() {
         let _ = wire::write_close(&mut conn, CloseReason::Protocol).await;
     }
+    None
 }
 
 /// A Secondary takes its place in the group of `conn_epoch`: the group,
@@ -523,9 +557,14 @@ async fn join_group(
     let complete: Result<Option<Pending>, TcpStream> = {
         let mut groups = pending.lock().unwrap_or_else(PoisonError::into_inner);
         match groups.get_mut(&conn_epoch) {
-            Some(group) if fits && group.peer.id == peer.id && group.conns[slot].is_none() => {
+            Some(group)
+                if fits
+                    && group.kind.has(channel)
+                    && group.peer.id == peer.id
+                    && group.conns[slot].is_none() =>
+            {
                 group.conns[slot] = Some(stream);
-                if group.conns.iter().all(Option::is_some) {
+                if group.complete() {
                     Ok(groups.remove(&conn_epoch))
                 } else {
                     Ok(None)

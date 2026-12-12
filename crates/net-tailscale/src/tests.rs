@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use core_ports::{Duplex as _, LinkEnd, PathKind, PortError, Transport as _};
 use core_schema::codec;
 use core_schema::control::PeerRole;
-use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch};
+use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, LinkKind};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -128,6 +128,45 @@ async fn four_channels_form_one_link() {
 }
 
 #[tokio::test]
+async fn hosts_link_over_control_alone_without_waiting_for_more() {
+    let w = World::new(15).await;
+    w.net
+        .upsert(FakeNode::new("G15", ip(15, 3), 99).tagged(HOST_TAG));
+    let other = Tailnet::start_fake(&w.net, "G15", config(), PeerRole::Host, quick())
+        .await
+        .unwrap();
+    let mut listener = w
+        .host
+        .listen(COLLIE_PORT, &[PeerRole::Client, PeerRole::Host])
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let (outbound, accepted) = tokio::join!(other.dial(w.host_addr), listener.accept());
+    let (dialer, peer) = outbound.unwrap();
+    let (acceptor, from) = accepted.unwrap();
+    assert!(
+        started.elapsed() < quick().group_timeout,
+        "a Control-only link is complete with its Primary"
+    );
+    assert_eq!((peer.role, from.role), (PeerRole::Host, PeerRole::Host));
+    for link in [&dialer, &acceptor] {
+        for channel in [Channel::Live, Channel::Terminal, Channel::Bulk] {
+            assert!(matches!(link.take(channel), Err(PortError::Refused(_))));
+        }
+    }
+    let mut out = dialer.take(Channel::Control).unwrap();
+    let mut inbound = acceptor.take(Channel::Control).unwrap();
+    out.send(b"hi".to_vec()).await.unwrap();
+    assert_eq!(
+        within("frame", inbound.recv()).await.unwrap(),
+        Some(b"hi".to_vec())
+    );
+    // The heartbeat keeps it, alone.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!acceptor.shared().ended() && !dialer.shared().ended());
+}
+
+#[tokio::test]
 async fn closing_ends_all_four_at_once() {
     let w = World::new(2).await;
     let mut listener = w
@@ -170,9 +209,11 @@ async fn raw_group(n: u8, config: LinkConfig) -> (TcpLink, Vec<TcpStream>) {
         ours.push(a.unwrap());
         theirs.push(b.unwrap().0);
     }
-    let conns: [TcpStream; 4] = ours.try_into().unwrap();
     let id = core_schema::ids::DeviceId::from_static("raw");
-    (TcpLink::start(id, ConnEpoch(1), conns, config), theirs)
+    (
+        TcpLink::start(id, ConnEpoch(1), LinkKind::ClientHost, ours, config),
+        theirs,
+    )
 }
 
 async fn all_closed(raw: &mut [TcpStream]) {

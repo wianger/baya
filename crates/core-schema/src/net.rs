@@ -61,6 +61,35 @@ pub enum ChannelBind {
     },
 }
 
+/// Who a link joins, which fixes the channels it has. The acceptor decides
+/// from the dialer's identity and names it in [`PrimaryReady`]; the dialer
+/// opens exactly those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum LinkKind {
+    /// A phone or desktop and a host: every channel.
+    ClientHost,
+    /// Two hosts: they only collaborate, over [`Channel::Control`].
+    HostHost,
+}
+
+impl LinkKind {
+    /// The link's channels, in the order it opens them; always
+    /// [`Channel::Control`] first.
+    #[must_use]
+    pub const fn channels(self) -> &'static [Channel] {
+        match self {
+            Self::ClientHost => &Channel::ALL,
+            Self::HostHost => &[Channel::Control],
+        }
+    }
+
+    /// Whether the link has `channel`.
+    #[must_use]
+    pub fn has(self, channel: Channel) -> bool {
+        self.channels().contains(&channel)
+    }
+}
+
 /// The acceptor's answer to [`ChannelBind::Primary`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct PrimaryReady {
@@ -68,6 +97,8 @@ pub struct PrimaryReady {
     /// The acceptor itself: how a dialer that cannot ask the network
     /// learns whom it reached.
     pub acceptor: DeviceId,
+    /// The channels to open, from who the dialer is.
+    pub kind: LinkKind,
 }
 
 /// Why a link was closed on purpose, sent in a close marker before the
@@ -133,6 +164,16 @@ mod tests {
         }
         assert_eq!(CloseReason::from_code(5), None);
         assert_eq!(CloseReason::Removed.code(), 3);
+    }
+
+    #[test]
+    fn every_link_starts_with_control_and_hosts_have_nothing_else() {
+        for kind in [LinkKind::ClientHost, LinkKind::HostHost] {
+            assert_eq!(kind.channels()[0], Channel::Control);
+        }
+        assert_eq!(LinkKind::HostHost.channels(), [Channel::Control]);
+        assert!(!LinkKind::HostHost.has(Channel::Bulk));
+        assert_eq!(LinkKind::ClientHost.channels(), Channel::ALL);
     }
 
     #[test]
