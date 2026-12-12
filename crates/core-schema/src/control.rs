@@ -22,7 +22,7 @@ use crate::event::{ApprovalContext, Block, Decision};
 use crate::ids::{
     DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis,
 };
-use crate::worker::{ConfigValue, CoordOutcome, WorkerError, WorkerReply};
+use crate::worker::{ConfigValue, CoordOutcome};
 
 /// Most hops a probe travels before it is taken for "no cycle", the first
 /// time; a wait probed again goes twice as far each time, up to
@@ -47,7 +47,8 @@ pub enum Request {
         decision: Decision,
     },
     /// A client drives one of the host's live sessions; answered with
-    /// [`Reply::Worker`].
+    /// [`Reply::Turn`] for a prompt or a steer, [`Reply::Done`] for the
+    /// rest, or a refusal.
     Command {
         session: SessionId,
         command: SessionCommand,
@@ -95,8 +96,12 @@ pub enum Reply {
     /// What the session primitive came to.
     Session(CoordOutcome),
     Probed(Probed),
-    /// What the session's worker answered a [`Request::Command`].
-    Worker(Result<WorkerReply, WorkerError>),
+    /// The prompt or steer of a [`Request::Command`] runs as `turn`, or,
+    /// `queued`, waits to.
+    Turn {
+        turn: TurnId,
+        queued: bool,
+    },
     /// The session [`Request::Create`] started, live, its prompt sent.
     Created {
         session: SessionId,

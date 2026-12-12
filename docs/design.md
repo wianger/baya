@@ -759,7 +759,7 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、会话详情与终端所需的数据面（会话清单、Ch1 订阅、Ch2 终端、Bulk 同步）在 schema 与 cockpitd 中都不存在。正文 §4/§7/§9 只定了通道用途，未定消息，因此 P7 先补这一层，再做 mobile-ffi、Android 视图与 GPU 终端。拆分：① 协议 + cockpitd Ch0 客户端部分（本节）；② cockpitd 的 Ch1 / Bulk / Ch2；③ mobile-ffi `CockpitCore`；④ Android 核心视图与锁屏审批；⑤ GPU 终端；⑥ 真机验收。
 
 - **协议**（全部进 `SCHEMA_HASH`）：
-  - Ch0（`Control`）：主机对客户端在 `Welcome`、`Path` 之后依次发 `Agents`、`Repos`、`Sessions(全部 HostSession)`，之后每次变化发 `Session` / `SessionGone`。客户端请求 `Command{session, SessionCommand}`（Prompt / Steer / Cancel / Abort / SetConfig / Shutdown，回 `Reply::Worker(Result<WorkerReply, WorkerError>)`）、`Create(NewSession)`（回 `Created`）、`Resume`、`Delete`（回 `Done`）、`Search`（回 `Hits`）。
+  - Ch0（`Control`）：主机对客户端在 `Welcome`、`Path` 之后依次发 `Agents`、`Repos`、`Sessions(全部 HostSession)`，之后每次变化发 `Session` / `SessionGone`。客户端请求 `Command{session, SessionCommand}`（Prompt / Steer / Cancel / Abort / SetConfig / Shutdown，Prompt / Steer 回 `Turn{turn, queued}`，其余回 `Done`；worker 的拒绝由主机映射为 `Refused`，worker IPC 的类型不上网络线）、`Create(NewSession)`（回 `Created`）、`Resume`、`Delete`（回 `Done`）、`Search`（回 `Hits`）。
   - Ch1：`LiveUp::{Watch{session, after}, Unwatch}`；`LiveDown::{Frame, CaughtUp{seq}, Ended{why}}`。只能订阅存活会话，历史一律走 Bulk；重新 Watch 即重新同步。
   - Ch2：`TermUp::{List, Run{id,…}, Attach, Detach, Input, Resize, Kill}`；`TermDown::{Terms, Ran{id, result}, Frame, Detached}`。Attach 不改尺寸（客户端缩放），Resize 才是接管重排。
   - Bulk：`BulkUp::{Sync{after, limit}, Blob{hash, size}, Put{mime, size}, PutChunk}`；`BulkDown{id, body: Page{events, more} | Chunk | BlobEnd | Stored | Failed}`。分块 1 MiB，单页 4 MiB 封顶。

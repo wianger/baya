@@ -175,7 +175,7 @@ async fn shown(
                     return views;
                 }
             }
-            Update::Answer { reply, .. } if !matches!(reply, Reply::Worker(Ok(_))) => {
+            Update::Answer { reply, .. } if !matches!(reply, Reply::Turn { .. } | Reply::Done) => {
                 panic!("{reply:?}")
             }
             _ => {}
@@ -194,7 +194,7 @@ async fn ended(updates: &mut mpsc::UnboundedReceiver<Update>, session: SessionId
             {
                 return;
             }
-            Update::Answer { reply, .. } if !matches!(reply, Reply::Worker(Ok(_))) => {
+            Update::Answer { reply, .. } if !matches!(reply, Reply::Turn { .. } | Reply::Done) => {
                 panic!("{reply:?}")
             }
             _ => {}

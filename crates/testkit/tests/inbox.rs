@@ -13,7 +13,6 @@ use core_schema::control::{
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::ids::{PromptId, SessionId};
-use core_schema::worker::WorkerReply;
 use support::phone::{Phone, configure_echo, ended, start_daemon, until};
 use support::{Logs, text};
 
@@ -101,7 +100,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
         })
         .await;
     assert!(
-        matches!(reply, Reply::Worker(Ok(WorkerReply::PromptAccepted { .. }))),
+        matches!(reply, Reply::Turn { queued: false, .. }),
         "{reply:?}"
     );
     let after = until(&mut phone, session, ended(2)).await;
@@ -178,10 +177,7 @@ async fn shut_resume_delete(
         session,
         command: SessionCommand::Shutdown,
     };
-    assert!(matches!(
-        phone.ask(shutdown.clone()).await,
-        Reply::Worker(Ok(WorkerReply::ShuttingDown))
-    ));
+    assert!(matches!(phone.ask(shutdown.clone()).await, Reply::Done));
     until(phone, session, |s| s.liveness == Liveness::Dead).await;
     assert_eq!(phone.ask(Request::Resume { session }).await, Reply::Done);
     let resumed = until(phone, session, |s| s.liveness == Liveness::Live).await;

@@ -18,7 +18,7 @@ use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
     BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
 };
-use core_schema::worker::{ConfigValue, WorkerError, WorkerReply};
+use core_schema::worker::ConfigValue;
 use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
@@ -200,29 +200,9 @@ pub(crate) fn answer(reply: Reply) -> Answer {
             width,
             height,
         },
-        Reply::Worker(Ok(reply)) => match reply {
-            WorkerReply::PromptAccepted { turn } | WorkerReply::SteerAccepted { turn } => {
-                Answer::Turn {
-                    turn: turn.0,
-                    queued: false,
-                }
-            }
-            WorkerReply::PromptQueued { turn_target }
-            | WorkerReply::SteerQueued { turn_target } => Answer::Turn {
-                turn: turn_target.0,
-                queued: true,
-            },
-            _ => Answer::Done,
-        },
-        Reply::Worker(Err(e)) => match e {
-            WorkerError::Stale | WorkerError::AlreadyResolved => Answer::Stale,
-            WorkerError::NotFound => refused(Refusal::new(Refused::NoSuchApproval, "not found")),
-            WorkerError::NotRunning => refused(Refusal::new(
-                Refused::TurnNotRunning,
-                "that turn is not running",
-            )),
-            WorkerError::Agent(detail) => refused(Refusal::new(Refused::Agent, detail)),
-            WorkerError::Refused(detail) => refused(Refusal::other(detail)),
+        Reply::Turn { turn, queued } => Answer::Turn {
+            turn: turn.0,
+            queued,
         },
         Reply::Refused(refusal) => refused(refusal),
         other => refused(Refusal::other(format!("unexpected answer {other:?}"))),

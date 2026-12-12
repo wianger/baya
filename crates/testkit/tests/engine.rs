@@ -26,7 +26,6 @@ use core_reducer::{SessionView, TimelineItem};
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, TermId};
-use core_schema::worker::WorkerReply;
 use isolated::Isolated;
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
 use store_sqlite::{Mirror, PhoneHosts};
@@ -404,7 +403,7 @@ async fn drive(engine: &Engine, updates: &mut Updates, host: DeviceId, id: Sessi
     until(updates, |u| match u {
         Update::Answer {
             ticket: 2,
-            reply: Reply::Worker(Ok(WorkerReply::PromptAccepted { .. })),
+            reply: Reply::Turn { queued: false, .. },
         } => Some(()),
         Update::Answer { ticket: 2, reply } => panic!("{reply:?}"),
         _ => None,

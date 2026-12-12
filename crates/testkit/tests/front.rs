@@ -26,7 +26,6 @@ use core_schema::ids::{BlobHash, DeviceId, PromptId, Seq, SessionId, TermId};
 use core_schema::live::{LiveBody, LiveDown, LiveUp};
 use core_schema::net::CloseReason;
 use core_schema::term::{MAX_PAGE_ROWS, RowsRefused, TermDown, TermEntry, TermUp};
-use core_schema::worker::WorkerReply;
 use isolated::Isolated;
 use support::phone::{
     Phone, Stream, configure_echo, ended, start_daemon, start_daemon_with, until,
@@ -97,7 +96,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
         })
         .await;
     assert!(
-        matches!(reply, Reply::Worker(Ok(WorkerReply::PromptAccepted { .. }))),
+        matches!(reply, Reply::Turn { queued: false, .. }),
         "{reply:?}"
     );
     live.until(|down: LiveDown| match down {

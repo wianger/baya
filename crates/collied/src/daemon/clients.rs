@@ -24,7 +24,7 @@ use core_schema::control::{Refusal, Refused};
 use core_schema::event::{Event, Persisted, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, Seq, SessionId, TurnId, UnixMillis};
-use core_schema::worker::{SessionStatus, WorkerRequest};
+use core_schema::worker::{SessionStatus, WorkerError, WorkerReply, WorkerRequest};
 use tokio::time::Instant;
 
 use super::front::{PeerConn, now_ms};
@@ -289,8 +289,8 @@ where
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let reply = match link.call(request).await {
-                Ok(reply) => Reply::Worker(Ok(reply)),
-                Err(CallError::Worker(e)) => Reply::Worker(Err(e)),
+                Ok(reply) => commanded(reply),
+                Err(CallError::Worker(e)) => Reply::Refused(refusal(e)),
                 Err(CallError::Gone) => Reply::Refused(Refusal::new(
                     Refused::WorkerGone,
                     "the session's worker is gone",
@@ -522,5 +522,47 @@ pub(super) fn remove_snapshot(path: &std::path::Path) {
             path.display()
         )),
         Err(e) => log(&format!("removing snapshot {}: {e}", path.display())),
+    }
+}
+
+/// What a client is told of the worker's answer to its command: the wire
+/// carries only what a command can come to, never the worker's own IPC.
+fn commanded(reply: WorkerReply) -> Reply {
+    match reply {
+        WorkerReply::PromptAccepted { turn } | WorkerReply::SteerAccepted { turn } => Reply::Turn {
+            turn,
+            queued: false,
+        },
+        WorkerReply::PromptQueued { turn_target } | WorkerReply::SteerQueued { turn_target } => {
+            Reply::Turn {
+                turn: turn_target,
+                queued: true,
+            }
+        }
+        WorkerReply::CancelSent
+        | WorkerReply::ConfigSet
+        | WorkerReply::ShuttingDown
+        | WorkerReply::Done => Reply::Done,
+        other @ (WorkerReply::CaughtUp { .. }
+        | WorkerReply::Resolved
+        | WorkerReply::Coordination(_)
+        | WorkerReply::Status(_)) => Reply::Refused(Refusal::other(format!(
+            "the worker answered a command with {other:?}"
+        ))),
+    }
+}
+
+/// A worker's refusal of a command, as a client is told it.
+fn refusal(error: WorkerError) -> Refusal {
+    match error {
+        WorkerError::NotRunning => {
+            Refusal::new(Refused::TurnNotRunning, "that turn is not running")
+        }
+        WorkerError::Agent(detail) => Refusal::new(Refused::Agent, detail),
+        WorkerError::Refused(detail) => Refusal::other(detail),
+        // Only an approval's decision comes to these, never a command.
+        other @ (WorkerError::Stale | WorkerError::AlreadyResolved | WorkerError::NotFound) => {
+            Refusal::other(format!("the worker refused a command with {other:?}"))
+        }
     }
 }

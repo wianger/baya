@@ -299,7 +299,7 @@ fixes. Each fix starts from a test that fails without it.
 | ☑ | A jj snapshot took the newest sibling of the duplicated commit; an index rebuild published its sequence before its text. The copy is now the one commit jj's report names through a marked `commit_summary`; a full rebuild writes its entry at sequence 0, then the text, then the real sequence, so one cut short is rebuilt by the next reconcile | `vcs`, `store-sqlite` | unit |
 | ☐ | collie-desktop: Enter dropped a draft the worker refused; sustained output could starve painting; a session that ended between scans stayed stale | `desktop-tui` | unit |
 | ☐ | A failed terminal kill was only logged; a paste over the frame limit closed the whole link; four blob downloads held Bulk shut and nothing sent `Cancel` | `collied`, `mobile-ffi` | engine test |
-| ☐ | `Reply::Worker` put the whole worker IPC reply on the network wire: an IPC-only change moved `WIRE_HASH`. A narrow wire outcome, mapped at the daemon | `core-schema`, `collied` | contracts |
+| ☑ | `Reply::Worker` put the whole worker IPC reply on the network wire: an IPC-only change moved `WIRE_HASH`. Now `Reply::Turn{turn, queued}` for a prompt or steer and `Done` for the other commands; collied maps the worker's refusals to `Refused` kinds | `core-schema`, `collied` | contracts |
 | ☐ | Docs: PROTOCOL.md (host↔host links are Ch0 only; Bulk no longer answers in order; scrollback rows; no `collie attach`), README (the desktop streams the main screen; port 27310; a Windows and a WSL host on one computer); two dropped stop errors in `screen.rs` | docs, `collie-cli`, `collied` | — |
 
 ## Phase G — the features §7 promised (user decision, 2026-12-13)
