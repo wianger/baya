@@ -640,6 +640,7 @@ dependencies = [
  "tokio",
  "ureq",
  "vcs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ vcs = { path = "../vcs" }
 
 [target.'cfg(windows)'.dependencies]
 screen-sunshine = { path = "../screen-sunshine" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
 
 [dev-dependencies]
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

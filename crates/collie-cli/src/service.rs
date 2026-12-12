@@ -534,7 +534,86 @@ pub fn installed_root() -> Result<Option<PathBuf>, String> {
 #[cfg(windows)]
 #[must_use]
 pub fn installed_path() -> Option<OsString> {
-    installed().then(|| std::env::var_os("PATH").unwrap_or_default())
+    installed().then(login_path)
+}
+
+/// The `PATH` a program started at login gets, as Windows keeps it: the
+/// system's, then the user's, their variables expanded. Not this shell's,
+/// which may have changed since.
+#[cfg(windows)]
+fn login_path() -> OsString {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let system = registry_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "Path",
+    );
+    let user = registry_string(HKEY_CURRENT_USER, "Environment", "Path");
+    let mut path = OsString::new();
+    for part in [system, user].into_iter().flatten() {
+        if !path.is_empty() {
+            path.push(";");
+        }
+        path.push(part);
+    }
+    path
+}
+
+/// A string value from the registry, `%VARIABLES%` expanded.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "reading the registry has no safe wrapper in our dependencies"
+)]
+fn registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (key, value) = (wide(key), wide(value));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    // Expanding can need more than a first answer says: asked again larger.
+    let mut buffer = vec![0u16; 2048];
+    loop {
+        let mut bytes = u32::try_from(buffer.len() * 2).ok()?;
+        // SAFETY: the names are NUL-terminated; `buffer` holds `bytes`
+        // bytes, as the call is told.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        match status {
+            0 => {
+                buffer.truncate((bytes as usize) / 2);
+                break;
+            }
+            ERROR_MORE_DATA if buffer.len() < 1 << 20 => {
+                let wanted = (bytes as usize).div_ceil(2).max(buffer.len() * 2);
+                buffer = vec![0u16; wanted];
+            }
+            _ => return None,
+        }
+    }
+    while buffer.last() == Some(&0) {
+        buffer.pop();
+    }
+    Some(OsString::from_wide(&buffer))
 }
 
 /// Starts the installed service, or stops it; what to tell the user.

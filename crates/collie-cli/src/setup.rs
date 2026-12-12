@@ -276,7 +276,7 @@ pub fn doctor(root: &Path, out: &mut impl std::io::Write) -> bool {
 }
 
 fn checks(root: &Path) -> Vec<Check> {
-    let mut checks = vec![installation()];
+    let mut checks = vec![installation(), worker()];
     let file = root.join(collie_config::FILE);
     if !file.exists() {
         checks.push(problem(format!(
@@ -295,7 +295,19 @@ fn checks(root: &Path) -> Vec<Check> {
             return checks;
         }
     };
-    checks.extend(agents(&config));
+    // What collied finds is what its service runs with.
+    let path = match crate::service::installed_path() {
+        Some(path) => Lookup {
+            path,
+            whose: "the service's PATH",
+        },
+        None => Lookup {
+            path: std::env::var_os("PATH").unwrap_or_default(),
+            whose: "PATH",
+        },
+    };
+    checks.extend(agents(&config, &path));
+    checks.push(hc(&config, &path));
     checks.extend(tailnet(&config));
     checks.extend(service(root));
     checks
@@ -328,26 +340,69 @@ fn installation() -> Check {
     }
 }
 
-fn agents(config: &Config) -> Vec<Check> {
+/// The acp-worker beside the collied the installation runs: sessions run
+/// in it.
+fn worker() -> Check {
+    use collie_config::install::{Active, exe, version_dir};
+    let dir = match crate::programs_dir() {
+        Ok(dir) => dir,
+        Err(e) => return problem(e),
+    };
+    let beside = match Active::read(&dir) {
+        Ok(Some(active)) => version_dir(&dir, active.of("collied")),
+        Ok(None) => dir,
+        Err(e) => return problem(format!("{}: {e}", dir.display())),
+    };
+    let worker = beside.join(exe("acp-worker"));
+    if worker.is_file() {
+        ok(format!("acp-worker: {}", worker.display()))
+    } else {
+        problem(format!(
+            "{} is missing: no session can start (collie update installs it)",
+            worker.display()
+        ))
+    }
+}
+
+/// The `PATH` collied looks programs up in, and whose it is.
+struct Lookup {
+    path: std::ffi::OsString,
+    whose: &'static str,
+}
+
+/// herdr's `hc`, which runs every terminal.
+fn hc(config: &Config, path: &Lookup) -> Check {
+    let hc = &config.terminal.hc;
+    match find(&hc.to_string_lossy(), &path.path, cfg!(windows)) {
+        Some(at) => ok(format!("hc: {}", at.display())),
+        None if hc.components().count() > 1 => problem(format!(
+            "hc: {} is not there: no terminal can run ([terminal] hc in collie.toml)",
+            hc.display()
+        )),
+        None => problem(format!(
+            "hc is not on {}: no terminal can run (install herdr, or set [terminal] hc in \
+             collie.toml)",
+            path.whose
+        )),
+    }
+}
+
+fn agents(config: &Config, path: &Lookup) -> Vec<Check> {
     if config.agents.is_empty() {
         return vec![problem(
             "no agents in collie.toml: add one under [agents.<name>]",
         )];
     }
-    // What collied finds is what its service runs with.
-    let (path, whose) = match crate::service::installed_path() {
-        Some(path) => (path, "the service's PATH"),
-        None => (std::env::var_os("PATH").unwrap_or_default(), "PATH"),
-    };
+    let Lookup { path, whose } = path;
     config
         .agents
         .iter()
         .map(|(name, agent)| {
             let program = &agent.command[0];
-            if let Some(at) = find(program, &path, cfg!(windows)) {
+            if let Some(at) = find(program, path, cfg!(windows)) {
                 return ok(format!("agent {name}: {}", at.display()));
             }
-            if cfg!(windows) && find(&format!("{program}.cmd"), &path, true).is_some() {
+            if cfg!(windows) && find(&format!("{program}.cmd"), path, true).is_some() {
                 return problem(format!(
                     "agent {name}: {program} is an npm shim: write \"{program}.cmd\" in its command"
                 ));

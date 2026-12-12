@@ -11,6 +11,9 @@
 //!    directory.
 //! 3. Sunshine's firewall rules let in the Tailnet only.
 //! 4. Sunshine starts, and setup waits until it answers with the account.
+//!
+//! A step that fails while Sunshine is stopped starts it again, if it ran
+//! before: setup never leaves the streamer down.
 
 use std::io::Write;
 use std::path::Path;
@@ -53,23 +56,23 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
         ),
     );
 
-    service(&["stop", "SunshineService"], true)?;
+    let was_running = stop_service()?;
     step(out, "Sunshine stopped");
 
     let files = Files::new(root);
-    web_account(sunshine, &files)?;
-    step(
-        out,
-        &format!(
-            "Sunshine's web account is Collie's, kept in {}",
-            files.dir().display()
-        ),
-    );
+    if let Err(e) = while_stopped(sunshine, &files, out) {
+        if !was_running {
+            return Err(e);
+        }
+        return Err(match start_service() {
+            Ok(()) => format!("{e}; Sunshine runs again as it did"),
+            Err(again) => {
+                format!("{e}; Sunshine stays stopped, as starting it again failed: {again}")
+            }
+        });
+    }
 
-    tailnet_only()?;
-    step(out, "Sunshine is let in from the Tailnet only");
-
-    service(&["start", "SunshineService"], false)?;
+    start_service()?;
     step(
         out,
         "Sunshine started; waiting for it to answer (it tries its encoders first, minutes at most)",
@@ -85,6 +88,27 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
         out,
         "Sunshine answers with Collie's account: the remote desktop is ready",
     );
+    Ok(())
+}
+
+/// What setup changes while Sunshine is stopped: its web account, and its
+/// firewall rules.
+#[cfg(windows)]
+fn while_stopped(
+    sunshine: &Path,
+    files: &screen_sunshine::Files,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    web_account(sunshine, files)?;
+    step(
+        out,
+        &format!(
+            "Sunshine's web account is Collie's, kept in {}",
+            files.dir().display()
+        ),
+    );
+    tailnet_only()?;
+    step(out, "Sunshine is let in from the Tailnet only");
     Ok(())
 }
 
@@ -173,22 +197,35 @@ fn run(program: &Path, args: &[&str], what: &str) -> Result<(), String> {
     }
 }
 
-/// `net stop` / `net start`, which wait for the service. Stopping one
-/// that is not running is no failure when `stopping`.
+/// Stops Sunshine's service, waiting for it: whether it was running.
 #[cfg(windows)]
-fn service(args: &[&str], stopping: bool) -> Result<(), String> {
+fn stop_service() -> Result<bool, String> {
+    match net("stop") {
+        Ok(()) => Ok(true),
+        // NET HELPMSG 3521: the service is not started.
+        Err(text) if text.contains("3521") => Ok(false),
+        Err(text) => Err(format!("net stop SunshineService: {text}")),
+    }
+}
+
+/// Starts Sunshine's service, waiting for it.
+#[cfg(windows)]
+fn start_service() -> Result<(), String> {
+    net("start").map_err(|text| format!("net start SunshineService: {text}"))
+}
+
+/// `net <verb> SunshineService`, which waits for the service: what it
+/// said, if it failed.
+#[cfg(windows)]
+fn net(verb: &str) -> Result<(), String> {
     let output = std::process::Command::new("net")
-        .args(args)
+        .args([verb, "SunshineService"])
         .output()
-        .map_err(|e| format!("net {}: {e}", args.join(" ")))?;
+        .map_err(|e| e.to_string())?;
     if output.status.success() {
         return Ok(());
     }
-    // NET HELPMSG 3521: the service is not started.
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
-    if stopping && text.contains("3521") {
-        return Ok(());
-    }
-    Err(format!("net {}: {}", args.join(" "), text.trim()))
+    Err(text.trim().to_owned())
 }
