@@ -16,12 +16,15 @@
 //!   them (headings, paragraphs, a list, a code block, a table), `N`
 //!   chunks of about a word, `PER_S` a second: what the phone measures its
 //!   timeline with. `stream` stays its worst case, one long paragraph.
+//!
+//! Each keeps three sessions of its own to list: `kept-1` and `kept-2` in
+//! the directory it runs in, `kept-3` in `/elsewhere`.
 
 use std::process::ExitCode;
 
 use futures::io::AllowStdIo;
 use serde_json::json;
-use testkit::acp::{Protocol, Script, Step, serve};
+use testkit::acp::{Kept, Protocol, Script, Step, serve};
 
 /// Turns the script plays; a longer session runs past it.
 const TURNS: usize = 64;
@@ -109,6 +112,7 @@ fn play(protocol: Protocol, turns: Vec<Vec<Step>>) -> ExitCode {
                 ("plan".to_owned(), "Plan".to_owned()),
             ],
         )),
+        kept: kept(),
         ..Script::default()
     };
     let stdin = AllowStdIo::new(std::io::stdin());
@@ -118,6 +122,23 @@ fn play(protocol: Protocol, turns: Vec<Vec<Step>>) -> ExitCode {
         // The worker went away mid-request.
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// The sessions the fake keeps itself.
+fn kept() -> Vec<Kept> {
+    let here = std::env::current_dir()
+        .map_or_else(|_| String::new(), |d| d.to_string_lossy().into_owned());
+    let kept = |n: u8, cwd: &str, updated: &str| Kept {
+        id: format!("kept-{n}"),
+        cwd: cwd.to_owned(),
+        title: Some(format!("Kept session {n}")),
+        updated: Some(updated.to_owned()),
+    };
+    vec![
+        kept(1, &here, "2025-12-13T04:34:56Z"),
+        kept(2, &here, "2025-12-12T04:34:56Z"),
+        kept(3, "/elsewhere", "2025-12-11T04:34:56Z"),
+    ]
 }
 
 /// One turn with everything a session shows, for working on the clients'

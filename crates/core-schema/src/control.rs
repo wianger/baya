@@ -64,6 +64,10 @@ pub enum Request {
     Delete { session: SessionId },
     /// A client searches the text of every session of the host.
     Search { query: String, limit: u32 },
+    /// A client lists the sessions an agent of the host keeps itself, to
+    /// import one (`only`: those of one directory); answered with
+    /// [`Reply::Importable`].
+    Importable { agent: String, only: Option<String> },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -110,6 +114,13 @@ pub enum Reply {
     },
     Done,
     Hits(Vec<SearchHit>),
+    /// What a [`Request::Importable`] found: every session the agent
+    /// listed unless `complete` is false (then too many to take at once:
+    /// one directory's are fewer).
+    Importable {
+        sessions: Vec<Importable>,
+        complete: bool,
+    },
     /// The host's streamer serves its screen, `width` by `height` pixels,
     /// at this HTTP port of the host's network addresses.
     Screen {
@@ -189,6 +200,8 @@ pub enum Refused {
     TurnNotRunning,
     /// The agent refused or failed; `detail` has its words.
     Agent,
+    /// The agent does not list the sessions it keeps.
+    NoListing,
     /// No Collie host goes by this name.
     NoSuchHost {
         host: String,
@@ -255,6 +268,14 @@ pub struct NewSession {
     pub mode: Option<String>,
     /// The first prompt; empty starts the session idle.
     pub prompt: Vec<Block>,
+}
+
+/// A session an agent keeps itself, and the Collie session it already
+/// is, if it was imported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Importable {
+    pub session: AgentSession,
+    pub imported: Option<SessionId>,
 }
 
 /// A session an agent keeps itself, as its ACP `session/list` says.

@@ -193,6 +193,11 @@ where
                     Request::Search { query, limit } if conn.is_client() => {
                         self.search((peer, id), query, limit);
                     }
+                    Request::Importable { agent, only } if conn.is_client() => {
+                        if let Err(why) = self.importable((peer, id), agent, only) {
+                            self.reply(peer, id, Reply::Refused(why));
+                        }
+                    }
                     Request::ScreenStart if conn.is_client() => {
                         // A stream through a relay starves Ch0 and shows
                         // nothing (design §8): direct paths only.

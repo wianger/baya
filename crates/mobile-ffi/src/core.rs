@@ -61,6 +61,19 @@ pub struct SearchHitView {
     pub snippet: String,
 }
 
+/// A session an agent keeps itself, which the host could import.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ImportableView {
+    /// The agent's own ID for it: what importing names.
+    pub id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    /// Unix milliseconds, if the agent said when it was last active.
+    pub updated: Option<u64>,
+    /// The Collie session it already is, if it was imported.
+    pub imported: Option<String>,
+}
+
 /// A host's answer to a call.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Answer {
@@ -76,6 +89,11 @@ pub enum Answer {
     },
     Hits {
         hits: Vec<SearchHitView>,
+    },
+    /// What an agent keeps, all of it unless `complete` is false.
+    Importable {
+        sessions: Vec<ImportableView>,
+        complete: bool,
     },
     /// An approval that moved on: decided elsewhere or superseded.
     Stale,
@@ -118,6 +136,7 @@ pub enum RefusedView {
     NoSuchApproval,
     TurnNotRunning,
     Agent,
+    NoListing,
     NoSuchHost {
         host: String,
     },
@@ -154,6 +173,7 @@ impl From<Refused> for RefusedView {
             Refused::NoSuchApproval => Self::NoSuchApproval,
             Refused::TurnNotRunning => Self::TurnNotRunning,
             Refused::Agent => Self::Agent,
+            Refused::NoListing => Self::NoListing,
             Refused::NoSuchHost { host } => Self::NoSuchHost { host },
             Refused::UnreachableHost { host } => Self::UnreachableHost { host },
             Refused::LinkLost => Self::LinkLost,
@@ -193,6 +213,19 @@ pub(crate) fn answer(reply: Reply) -> Answer {
                     snippet: h.snippet,
                 })
                 .collect(),
+        },
+        Reply::Importable { sessions, complete } => Answer::Importable {
+            sessions: sessions
+                .into_iter()
+                .map(|i| ImportableView {
+                    id: i.session.id,
+                    cwd: i.session.cwd,
+                    title: i.session.title,
+                    updated: i.session.updated.map(|u| u.0),
+                    imported: i.imported.map(|s| hex(&s.0)),
+                })
+                .collect(),
+            complete,
         },
         Reply::Stale => Answer::Stale,
         Reply::Screen {

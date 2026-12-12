@@ -18,13 +18,13 @@ use std::time::Duration;
 use core_ports::{IndexStore as _, PortError, SessionEntry, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{
-    Control, HostSession, NewSession, Notice, Place, Reply, SearchHit, SessionCommand,
+    AgentSession, Control, HostSession, Importable, NewSession, Notice, Place, Refusal, Refused,
+    Reply, SearchHit, SessionCommand,
 };
-use core_schema::control::{Refusal, Refused};
 use core_schema::event::{Event, Persisted, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, Seq, SessionId, TurnId, UnixMillis};
-use core_schema::worker::{SessionStatus, WorkerError, WorkerReply, WorkerRequest};
+use core_schema::worker::{Listing, SessionStatus, WorkerError, WorkerReply, WorkerRequest};
 use tokio::time::Instant;
 
 use super::front::{PeerConn, now_ms};
@@ -305,24 +305,73 @@ where
     ///
     /// Unlike an agent's spawn it need not wait for the start's barrier: a
     /// root session holds nothing and counts against no tree.
+    /// The command line of the host's agent `name`.
+    fn agent_command(&self, name: &str) -> Result<Vec<String>, Refusal> {
+        if let Some(agent) = self.config.agents.get(name) {
+            return Ok(agent.command.clone());
+        }
+        let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
+        Err(Refusal::new(
+            Refused::NoSuchAgent {
+                agent: name.to_owned(),
+            },
+            format!("no agent {name}; this host has: {}", known.join(", ")),
+        ))
+    }
+
+    /// Lists the sessions the agent keeps itself, each with the session
+    /// it already is here if it was imported.
+    pub(super) fn importable(
+        &self,
+        (peer, id): (u64, u32),
+        agent: String,
+        only: Option<String>,
+    ) -> Result<(), Refusal> {
+        let command = self.agent_command(&agent)?;
+        if let Some(path) = &only {
+            let dir = PathBuf::from(path);
+            if !dir.is_absolute() || !dir.is_dir() {
+                let detail = format!("{path} is not a directory of this host");
+                return Err(Refusal::new(
+                    Refused::NotADirectory { path: path.clone() },
+                    detail,
+                ));
+            }
+        }
+        let (index, msgs) = (self.index.clone(), self.msgs.clone());
+        let worker = self.settings.worker.clone();
+        let root = self.root.path().to_owned();
+        tokio::spawn(async move {
+            let listed = crate::launch::list(&worker, &root, only.as_deref(), &command).await;
+            let reply = match listed {
+                Ok(Listing::Listed { sessions, complete }) => match index.sessions().await {
+                    Ok(entries) => Reply::Importable {
+                        sessions: importable(&agent, sessions, &entries),
+                        complete,
+                    },
+                    Err(e) => Reply::Refused(Refusal::other(format!(
+                        "the host's index cannot be read: {e}"
+                    ))),
+                },
+                Ok(Listing::Unsupported) => Reply::Refused(Refusal::new(
+                    Refused::NoListing,
+                    format!("{agent} does not list the sessions it keeps"),
+                )),
+                Ok(Listing::Failed(why)) | Err(why) => {
+                    Reply::Refused(Refusal::new(Refused::Agent, why))
+                }
+            };
+            let _ = msgs.send(Msg::Replied { peer, id, reply });
+        });
+        Ok(())
+    }
+
     pub(super) fn create(
         &mut self,
         (peer, id): (u64, u32),
         new: NewSession,
     ) -> Result<(), Refusal> {
-        let agent = self.config.agents.get(&new.agent).ok_or_else(|| {
-            let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
-            Refusal::new(
-                Refused::NoSuchAgent {
-                    agent: new.agent.clone(),
-                },
-                format!(
-                    "no agent {}; this host has: {}",
-                    new.agent,
-                    known.join(", ")
-                ),
-            )
-        })?;
+        let command = self.agent_command(&new.agent)?;
         let (mode, source, base) = match new.place {
             Place::Directory { path } => {
                 let dir = PathBuf::from(&path);
@@ -347,7 +396,7 @@ where
             worker: self.settings.worker.clone(),
             session,
             agent: new.agent,
-            command: agent.command.clone(),
+            command,
             parent: None,
             budget: None,
             hc: self.config.terminal.hc.clone(),
@@ -565,4 +614,20 @@ fn refusal(error: WorkerError) -> Refusal {
             Refusal::other(format!("the worker refused a command with {other:?}"))
         }
     }
+}
+
+/// `agent`'s listed sessions, each with the session here bound to it.
+fn importable(agent: &str, listed: Vec<AgentSession>, entries: &[SessionEntry]) -> Vec<Importable> {
+    let bound: std::collections::BTreeMap<&str, SessionId> = entries
+        .iter()
+        .filter(|e| e.agent == agent)
+        .filter_map(|e| Some((e.agent_session.as_deref()?, e.id)))
+        .collect();
+    listed
+        .into_iter()
+        .map(|session| Importable {
+            imported: bound.get(session.id.as_str()).copied(),
+            session,
+        })
+        .collect()
 }
