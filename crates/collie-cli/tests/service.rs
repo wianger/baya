@@ -24,6 +24,7 @@ fn the_systemd_unit_runs_collied_alone() {
     // Workers outlive collied: only collied is stopped.
     assert!(unit.contains("\nKillMode=process\n"), "{unit}");
     assert!(unit.contains("\nRestart=on-failure\n"), "{unit}");
+    assert!(unit.contains("\nRestartPreventExitStatus=3\n"), "{unit}");
     assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
     assert_eq!(unit_root(&unit), Some(service.root.clone()));
     assert_eq!(unit_env_path(&unit), Some(service.path.clone()));

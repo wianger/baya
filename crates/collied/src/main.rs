@@ -1,5 +1,5 @@
-//! `collied --root <data dir> [--log <file>]`: the host daemon. So far (P6) it finds the
-//! host's workers, reconnects to them after any restart of its own,
+//! `collied --root <data dir> [--log <file>]`: the host daemon. It finds
+//! the host's workers, reconnects to them after any restart of its own,
 //! arbitrates their coordination and carries out the session primitives.
 //! It prints what it sees, one line each: `host <id>` first, then
 //! `live <session>`, `dead <session>`, `lost <session> <why>`,
@@ -14,6 +14,10 @@
 //! instead (the Windows service has no console to print to); a log over
 //! 8 MiB is moved to `<file>.old` when collied starts. `collied
 //! --version` prints the version.
+//!
+//! When it stops before it can run, it leaves why in `run/stopped.json`
+//! for whoever started it; stores another build wrote stop it with
+//! [`status::STALE_EXIT`] before any is opened.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -21,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use collie_config::status::{self, Network, Status};
+use collie_config::status::{self, Network, Status, Stopped, Why};
 use collied::daemon::{self, Report, Settings};
 use collied::front::Front;
 use core_schema::hex::hex;
@@ -150,6 +154,54 @@ fn stop(log: &mut Log, message: &str) -> ExitCode {
     }
 }
 
+/// This start of collied on a data directory: if it stops before it runs,
+/// why is left in `run/stopped.json`, beside the log.
+struct Start {
+    run: PathBuf,
+    started_at: u64,
+}
+
+impl Start {
+    fn new(root: &std::path::Path) -> Self {
+        Self {
+            run: root.join("run"),
+            started_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    /// Stops collied before it ran, for `why`.
+    fn stop(&self, log: &mut Log, why: Why) -> ExitCode {
+        let code = match why {
+            Why::StaleStores { .. } => ExitCode::from(status::STALE_EXIT),
+            Why::Failed { .. } => ExitCode::FAILURE,
+        };
+        let message = why.to_string();
+        let stopped = Stopped {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            started_at: self.started_at,
+            why,
+        };
+        if let Err(e) = stopped.write(&self.run) {
+            let _ = log.line(&format!("warning cannot write {}: {e}", status::STOPPED));
+        }
+        let _ = stop(log, &message);
+        code
+    }
+
+    /// Stops collied before it ran, as `message` says.
+    fn fail(&self, log: &mut Log, message: impl Into<String>) -> ExitCode {
+        self.stop(
+            log,
+            Why::Failed {
+                message: message.into(),
+            },
+        )
+    }
+}
+
 fn line(report: Report) -> String {
     match report {
         Report::Live(session) => format!("live {}", hex(&session.0)),
@@ -203,12 +255,10 @@ struct Standing {
 }
 
 impl Standing {
-    fn new(root: &std::path::Path, agents: Vec<String>) -> Self {
-        let started_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    fn new(start: &Start, agents: Vec<String>) -> Self {
+        let started_at = start.started_at;
         Self {
-            run: root.join("run"),
+            run: start.run.clone(),
             status: Status {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -285,6 +335,49 @@ fn arguments() -> Result<(PathBuf, Option<PathBuf>), ExitCode> {
     }
 }
 
+/// The configuration, the host's identity and, the first time, the
+/// Tailnet that named it; or how collied stopped.
+async fn prepare(
+    start: &Start,
+    log: &mut Log,
+    root: &std::path::Path,
+) -> Result<
+    (
+        collie_config::Config,
+        core_schema::ids::DeviceId,
+        Option<net_tailscale::Tailnet>,
+    ),
+    ExitCode,
+> {
+    let config = collie_config::Config::load(root).map_err(|e| start.fail(log, e.to_string()))?;
+    let store = store_sqlite::StoreRoot::new(root);
+    // Before any store is opened: one another build wrote is refused, and
+    // nothing changes until `collie reset-store` deletes it.
+    let stale = store
+        .stale_stores()
+        .map_err(|e| start.fail(log, e.to_string()))?;
+    if !stale.is_empty() {
+        return Err(start.stop(
+            log,
+            Why::StaleStores {
+                stores: stale.len(),
+            },
+        ));
+    }
+    let known = store.host().map_err(|e| start.fail(log, e.to_string()))?;
+    if let Some(host) = known {
+        return Ok((config, host, None));
+    }
+    let tailnet = collied::network::join(config.tailnet.clone())
+        .await
+        .map_err(|e| start.fail(log, e))?;
+    let host = tailnet.me().id;
+    store
+        .keep_host(host)
+        .map_err(|e| start.fail(log, e.to_string()))?;
+    Ok((config, host, Some(tailnet)))
+}
+
 fn main() -> ExitCode {
     let (root, log) = match arguments() {
         Ok(parsed) => parsed,
@@ -309,25 +402,11 @@ fn main() -> ExitCode {
         Ok(exe) => exe.with_file_name(format!("acp-worker{}", std::env::consts::EXE_SUFFIX)),
         Err(e) => return stop(&mut log, &format!("cannot find collied itself: {e}")),
     };
+    let start = Start::new(&root);
     runtime.block_on(async move {
-        let config = match collie_config::Config::load(&root) {
-            Ok(config) => config,
-            Err(e) => return stop(&mut log, &e.to_string()),
-        };
-        let store = store_sqlite::StoreRoot::new(&root);
-        let (host, tailnet) = match store.host() {
-            Ok(Some(host)) => (host, None),
-            Ok(None) => match collied::network::join(config.tailnet.clone()).await {
-                Ok(tailnet) => {
-                    let host = tailnet.me().id;
-                    if let Err(e) = store.keep_host(host) {
-                        return stop(&mut log, &e.to_string());
-                    }
-                    (host, Some(tailnet))
-                }
-                Err(e) => return stop(&mut log, &e),
-            },
-            Err(e) => return stop(&mut log, &e.to_string()),
+        let (config, host, tailnet) = match prepare(&start, &mut log, &root).await {
+            Ok(prepared) => prepared,
+            Err(code) => return code,
         };
         let settings = Settings {
             host,
@@ -338,13 +417,14 @@ fn main() -> ExitCode {
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
         let daemon = match daemon::open(LocalIpc, settings, reports.clone()).await {
             Ok(daemon) => daemon,
-            Err(e) => return stop(&mut log, &e),
+            Err(e) => return start.fail(&mut log, e),
         };
+        // It runs: an earlier start's reason to stop is over.
+        if let Err(e) = Stopped::clear(&start.run) {
+            let _ = log.line(&format!("warning cannot remove {}: {e}", status::STOPPED));
+        }
         let daemon = with_remote_desktop(daemon);
-        let mut standing = Standing::new(
-            daemon.root(),
-            daemon.config().agents.keys().cloned().collect(),
-        );
+        let mut standing = Standing::new(&start, daemon.config().agents.keys().cloned().collect());
         let host_line = format!("host {host}");
         let runtime = term_herdr::HerdrRuntime::new(term_herdr::HcCommand {
             program: daemon.config().terminal.hc.clone(),

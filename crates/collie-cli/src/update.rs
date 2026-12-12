@@ -16,11 +16,13 @@
 //! `<program>.<old version>.old` and removed by the next update once
 //! nothing runs them.
 
-use collie_config::status::Network;
+use collie_config::status::Why;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+
+use crate::ready::Back;
 
 /// The release listing: this repository's.
 pub const RELEASES: &str = "https://api.github.com/repos/wianger/baya/releases";
@@ -194,11 +196,11 @@ pub trait Outside {
     /// It does not run.
     fn version_of(&self, path: &Path) -> Result<String, String>;
     /// Restarts the collied service and waits for collied `version` to
-    /// come back; where it stands, or `None` without a service.
+    /// come back or say why it stopped; `None` without a service.
     ///
     /// # Errors
     /// The service manager refuses, or collied does not come back.
-    fn restart(&self, version: &Version) -> Result<Option<Network>, String>;
+    fn restart(&self, version: &Version) -> Result<Option<Back>, String>;
 }
 
 /// The newest release, looking through the first pages of the listing.
@@ -245,12 +247,14 @@ fn fetch(
 pub enum Updated {
     /// Nothing newer than this build.
     Current(Version),
-    /// The programs were replaced; where the restarted service stands,
-    /// or `None` without one.
+    /// The programs were replaced; what the restarted service came to, or
+    /// `None` without one. It may have stopped for stores the old build
+    /// wrote: the new programs stay, and `collie reset-store` (the new
+    /// one) deletes them.
     Installed {
         from: Version,
         to: Version,
-        restarted: Option<Network>,
+        restarted: Option<Back>,
     },
 }
 
@@ -322,7 +326,13 @@ pub fn update(
         return Err(e);
     }
     let swapped = swap(dir, &staged, ours)?;
-    match outside.restart(&release.version) {
+    let restarted = outside
+        .restart(&release.version)
+        .and_then(|back| match back {
+            Some(Back::Stopped(Why::Failed { message })) => Err(message),
+            back => Ok(back),
+        });
+    match restarted {
         Ok(restarted) => Ok(Updated::Installed {
             from: ours,
             to: release.version,
@@ -500,18 +510,20 @@ impl Outside for Internet {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn restart(&self, version: &Version) -> Result<Option<Network>, String> {
+    fn restart(&self, version: &Version) -> Result<Option<Back>, String> {
         use crate::ready;
         let Some(root) = crate::service::installed_root()? else {
             return Ok(None);
         };
         let run = root.join("run");
         let before = ready::running(&run).as_ref().map(ready::which);
+        let since = ready::now_millis();
         crate::service::restart()?;
         ready::wait(
             before,
             &version.to_string(),
-            || ready::running(&run),
+            since,
+            || ready::seen(&run),
             std::thread::sleep,
             std::time::Instant::now,
         )

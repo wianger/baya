@@ -1,7 +1,7 @@
 //! `collie update` against a release served from memory: what it
 //! trusts, what it installs, and what it puts back when anything fails.
 
-use collie_config::status::Network;
+use collie_config::status::{Network, Why};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -9,6 +9,7 @@ use std::path::Path;
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::Engine as _;
+use collie_cli::ready::Back;
 use collie_cli::update::{
     self, DOWNLOADS, Outside, PROGRAMS, RELEASES, Updated, Version, asset, digests, newest,
 };
@@ -19,7 +20,7 @@ const OURS: Version = Version(0, 1, 0);
 struct Fake {
     files: BTreeMap<String, Vec<u8>>,
     /// What each restart answers, in turn.
-    restarts: RefCell<Vec<Result<Option<Network>, String>>>,
+    restarts: RefCell<Vec<Result<Option<Back>, String>>>,
     fetched: RefCell<Vec<String>>,
 }
 
@@ -38,7 +39,7 @@ impl Outside for Fake {
         std::fs::read_to_string(path).map_err(|e| e.to_string())
     }
 
-    fn restart(&self, _: &Version) -> Result<Option<Network>, String> {
+    fn restart(&self, _: &Version) -> Result<Option<Back>, String> {
         self.restarts.borrow_mut().remove(0)
     }
 }
@@ -269,6 +270,51 @@ fn a_collied_that_does_not_start_puts_the_old_programs_back() {
 }
 
 #[test]
+fn a_collied_that_stops_for_stale_stores_keeps_the_new_programs() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    let stale = Back::Stopped(Why::StaleStores { stores: 3 });
+    *fake.restarts.borrow_mut() = vec![Ok(Some(stale.clone()))];
+    let dir = installed();
+    let done = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap();
+    assert_eq!(
+        done,
+        Updated::Installed {
+            from: OURS,
+            to: Version(0, 2, 0),
+            restarted: Some(stale)
+        }
+    );
+    // The new reset-store is in place to delete what the old build wrote.
+    let now = files(dir.path());
+    for program in PROGRAMS {
+        assert_eq!(now[&exe(program)], format!("{program} 0.2.0\n"));
+    }
+}
+
+#[test]
+fn a_collied_that_stops_for_anything_else_puts_the_old_programs_back() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    *fake.restarts.borrow_mut() = vec![
+        Ok(Some(Back::Stopped(Why::Failed {
+            message: "collie.toml: unknown key".to_owned(),
+        }))),
+        Ok(Some(joined())),
+    ];
+    let dir = installed();
+    let error = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap_err();
+    assert!(error.contains("unknown key"), "{error}");
+    assert!(error.contains("the old programs are back"), "{error}");
+    for program in PROGRAMS {
+        assert_eq!(
+            files(dir.path())[&exe(program)],
+            format!("{program} 0.1.0\n")
+        );
+    }
+}
+
+#[test]
 fn versions_and_sums_are_read_strictly() {
     assert_eq!(Version::parse("1.20.3"), Some(Version(1, 20, 3)));
     for bad in [
@@ -347,9 +393,9 @@ fn a_signature_made_by_the_release_workflow_verifies() {
     assert!(update::verify(changed.as_bytes(), signature, &key).is_err());
 }
 
-fn joined() -> Network {
-    Network::Joined {
+fn joined() -> Back {
+    Back::Running(Network::Joined {
         name: "desk".to_owned(),
         addrs: Vec::new(),
-    }
+    })
 }

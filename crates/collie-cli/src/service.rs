@@ -62,6 +62,19 @@ impl Service {
     }
 }
 
+/// Whether `a` and `b` name one directory (on Windows, whatever the
+/// case).
+#[must_use]
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::path::absolute(a), std::path::absolute(b)) {
+        (Ok(a), Ok(b)) if cfg!(windows) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The systemd user unit.
 #[must_use]
 pub fn unit(service: &Service) -> String {
@@ -87,13 +100,17 @@ WorkingDirectory={dir}
 Environment={path}
 Restart=on-failure
 RestartSec=5
+# Stores another build wrote: starting again changes nothing until
+# `collie reset-store`, which starts it.
+RestartPreventExitStatus={stale}
 # Workers and their agents outlive collied: stopping or restarting it
 # must not take the rest of its cgroup along.
 KillMode=process
 
 [Install]
 WantedBy=default.target
-"
+",
+        stale = collie_config::status::STALE_EXIT
     )
 }
 
@@ -414,7 +431,7 @@ pub fn install(service: &Service) -> Result<String, String> {
         &["--user".as_ref(), "restart".as_ref(), name.as_ref()],
     )?;
     Ok(format!(
-        "Installed and started {name} (a systemd user unit). Its lines: journalctl --user -u {NAME}\n\
+        "Installed {name} (a systemd user unit), started now and at login. Its lines: journalctl --user -u {NAME}\n\
          To keep it running while you are logged out: loginctl enable-linger"
     ))
 }
@@ -707,7 +724,7 @@ pub fn install(service: &Service) -> Result<String, String> {
     created?;
     restart()?;
     Ok(format!(
-        "Installed and started the {NAME} scheduled task: it starts at login and again \
+        "Installed the {NAME} scheduled task: started now, at login and again \
          after a crash. Its lines: {}",
         service.log().display()
     ))

@@ -3724,6 +3724,7 @@ dependencies = [
  "mobile-ffi",
  "net-tailscale",
  "ratatui",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

@@ -305,3 +305,54 @@ async fn a_cancelled_wait_takes_nothing() {
     let said = claim(&mut client_k, 1, "shared").await;
     assert!(said.contains("now holds shared"), "{said}");
 }
+
+/// A session log another build wrote stops collied before any store is
+/// opened, with its own exit code and why left behind; once the log is
+/// deleted, collied runs and clears it.
+#[test]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+fn a_store_another_build_wrote_stops_collied_and_says_why() {
+    use collie_config::status::{STALE_EXIT, Stopped, Why};
+    use store_sqlite::{SqliteEventStore, StoreRoot};
+
+    let dir = support::scratch();
+    let root = dir.path();
+    let _logs = Logs(root.to_owned());
+    support::configure(
+        root,
+        &support::tailnet_toml(&support::endpoint(root, "no-tailscaled")),
+    );
+    std::fs::write(root.join("host"), "host1\n").unwrap();
+    let store = StoreRoot::new(root);
+    let old = core_schema::ids::SessionId([0x0d; 16]);
+    drop(SqliteEventStore::create(&store, &testkit::contract::origin(old)).unwrap());
+    rusqlite::Connection::open(store.session_path(old))
+        .unwrap()
+        .execute("UPDATE info SET events_hash = zeroblob(32)", [])
+        .unwrap();
+
+    let log = root.join("collied-file.log");
+    let ran = std::process::Command::new(support::bin("collied"))
+        .arg("--root")
+        .arg(root)
+        .arg("--log")
+        .arg(&log)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(ran.code(), Some(i32::from(STALE_EXIT)));
+    let run = root.join("run");
+    let stopped = Stopped::read(&run).unwrap().expect("why it stopped");
+    assert_eq!(stopped.why, Why::StaleStores { stores: 1 });
+    assert_eq!(stopped.version, env!("CARGO_PKG_VERSION"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("stopped: a session log was written by another build"),
+        "{text}"
+    );
+
+    store.remove_session(old).unwrap();
+    let daemon = Daemon::start(root);
+    daemon.line("host ");
+    assert_eq!(Stopped::read(&run).unwrap(), None);
+}

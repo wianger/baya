@@ -381,7 +381,7 @@ fn tailnet(config: &Config) -> Vec<Check> {
 fn service(root: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     match crate::service::installed_root() {
-        Ok(Some(served)) if paths_match(&served, root) => {
+        Ok(Some(served)) if crate::service::same_dir(&served, root) => {
             checks.push(ok("collied is this user's service"));
         }
         Ok(Some(served)) => checks.push(problem(format!(
@@ -392,7 +392,18 @@ fn service(root: &Path) -> Vec<Check> {
         Err(e) => checks.push(problem(e)),
     }
     let ours = env!("CARGO_PKG_VERSION");
-    checks.push(match crate::ready::running(&root.join("run")) {
+    let status = match crate::ready::seen(&root.join("run")) {
+        crate::ready::Seen::Running(status) => Some(status),
+        crate::ready::Seen::Stopped(stopped) => {
+            checks.push(problem(format!(
+                "collied {} stopped: {}",
+                stopped.version, stopped.why
+            )));
+            return checks;
+        }
+        crate::ready::Seen::Nothing => None,
+    };
+    checks.push(match status {
         None => problem("collied is not running: collie service start, or collie service logs"),
         Some(status) if status.version != ours => problem(format!(
             "collied {} runs, but this collie is {ours}: collie service stop, then start",
@@ -422,14 +433,4 @@ fn service(root: &Path) -> Vec<Check> {
         },
     });
     checks
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    match (std::path::absolute(a), std::path::absolute(b)) {
-        (Ok(a), Ok(b)) if cfg!(windows) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }

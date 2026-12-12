@@ -25,6 +25,7 @@ ipc-local = { path = "../ipc-local" }
 mobile-ffi = { path = "../mobile-ffi" }
 net-tailscale = { path = "../net-tailscale", features = ["fake"] }
 ratatui = "0.30"
+rusqlite = { workspace = true }
 serde = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
 tempfile = { workspace = true }

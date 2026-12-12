@@ -85,22 +85,9 @@ fn update(check: bool) -> Result<String, String> {
                 to,
                 restarted,
             } => {
-                use collie_config::status::Network;
                 let service = match restarted {
                     None => "collied is not a service: start it again yourself".to_owned(),
-                    Some(Network::Joined { name, .. }) => {
-                        format!("collied is back, on the Tailnet as {name}")
-                    }
-                    Some(Network::Joining) => {
-                        "collied is back, still waiting for the Tailnet: collie doctor says why"
-                            .to_owned()
-                    }
-                    Some(Network::PortTaken { port }) => format!(
-                        "collied is back, but another program holds port {port}: collie doctor says what to do"
-                    ),
-                    Some(Network::Offline { why }) => {
-                        format!("collied is back, but off the network: {why}")
-                    }
+                    Some(back) => collie_cli::ready::told(&back),
                 };
                 format!(
                     "Updated {from} → {to} in {}; {service}. Running sessions keep their worker until they end.",
@@ -109,6 +96,20 @@ fn update(check: bool) -> Result<String, String> {
             }
         },
     )
+}
+
+/// `collie service start`: starts collied unless it runs, and waits for it.
+fn start_service() -> Result<String, String> {
+    let Some(root) = collie_cli::service::installed_root()? else {
+        return collie_cli::service::switch(true);
+    };
+    if let Some(status) = collie_cli::ready::running(&root.join("run")) {
+        return Ok(format!(
+            "collied {} already runs (pid {}).",
+            status.version, status.pid
+        ));
+    }
+    collie_cli::ready::started(&root, || collie_cli::service::switch(true))
 }
 
 /// What was asked: the command's words, `--root`, `--user`, and the
@@ -198,14 +199,14 @@ fn main() -> ExitCode {
         ([], ["-h" | "--help"]) if !rooted => return say(HELP),
         (["service", "install"], []) => {
             return outcome(asked.root().and_then(|root| {
-                collie_cli::service::Service::here(&root)
-                    .and_then(|service| collie_cli::service::install(&service))
+                let service = collie_cli::service::Service::here(&root)?;
+                collie_cli::ready::started(&root, || collie_cli::service::install(&service))
             }));
         }
         (["service", "uninstall"], []) if !rooted => {
             return outcome(collie_cli::service::uninstall());
         }
-        (["service", "start"], []) if !rooted => return outcome(collie_cli::service::switch(true)),
+        (["service", "start"], []) if !rooted => return outcome(start_service()),
         (["service", "stop"], []) if !rooted => return outcome(collie_cli::service::switch(false)),
         (["service", "status"], []) if !rooted => return say(&collie_cli::service::status()),
         (["service", "logs"], []) if !rooted => {
@@ -267,11 +268,21 @@ fn reset_store(root: &std::path::Path, yes: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    match plan.carry_out() {
-        Ok(n) => {
-            let _ = writeln!(out, "Deleted {n}. collied can start again.");
-            ExitCode::SUCCESS
-        }
-        Err(e) => fail(&e),
-    }
+    let n = match plan.carry_out() {
+        Ok(n) => n,
+        Err(e) => return fail(&e),
+    };
+    // The service stopped for these stores: it starts again now.
+    let service = collie_cli::service::installed_root()
+        .ok()
+        .flatten()
+        .filter(|installed| collie_cli::service::same_dir(installed, root));
+    let Some(root) = service else {
+        let _ = writeln!(out, "Deleted {n}. collied can start again.");
+        return ExitCode::SUCCESS;
+    };
+    let _ = writeln!(out, "Deleted {n}.");
+    outcome(collie_cli::ready::started(&root, || {
+        collie_cli::service::switch(true)
+    }))
 }
