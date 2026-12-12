@@ -29,30 +29,38 @@ fn check(name: &str, bytes: &[u8]) {
 }
 
 #[test]
-fn schema_hash_is_locked() {
+fn wire_hash_is_locked() {
     check(
-        "schema_hash.txt",
-        format!("{}\n", core_schema::schema_hash_hex()).as_bytes(),
+        "wire_hash.txt",
+        format!("{}\n", core_schema::wire_hash_hex()).as_bytes(),
     );
 }
 
 #[test]
-fn worker_schema_hash_is_locked() {
-    let hex = core_schema::worker::WORKER_SCHEMA_HASH.iter().fold(
-        String::with_capacity(65),
-        |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02x}");
-            s
-        },
+fn events_hash_is_locked() {
+    check(
+        "events_hash.txt",
+        format!("{}\n", core_schema::events_hash_hex()).as_bytes(),
     );
-    check("worker_schema_hash.txt", format!("{hex}\n").as_bytes());
+}
+
+#[test]
+fn worker_hash_is_locked() {
+    let hex =
+        core_schema::worker::WORKER_HASH
+            .iter()
+            .fold(String::with_capacity(65), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+    check("worker_hash.txt", format!("{hex}\n").as_bytes());
 }
 
 #[test]
 fn hello_and_reject() {
     let hello = Hello {
-        schema_hash: core_schema::SCHEMA_HASH,
+        wire_hash: core_schema::WIRE_HASH,
         build_version: BuildVersion::new(BUILD_VERSION).unwrap(),
     };
     let bytes = hello.encode();
@@ -75,13 +83,13 @@ fn hello_and_reject() {
 #[test]
 fn hello_from_another_schema_still_decodes() {
     let foreign = Hello {
-        schema_hash: [0xee; 32],
+        wire_hash: [0xee; 32],
         build_version: BuildVersion::new("99.0.0").unwrap(),
     };
     let bytes = foreign.encode();
     let Partial::Complete(decoded, _) = Hello::decode_partial(&bytes).unwrap() else {
         panic!("incomplete")
     };
-    assert_ne!(decoded.schema_hash, core_schema::SCHEMA_HASH);
+    assert_ne!(decoded.wire_hash, core_schema::WIRE_HASH);
     assert_eq!(decoded.build_version.as_str(), "99.0.0");
 }

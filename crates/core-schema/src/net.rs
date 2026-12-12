@@ -72,7 +72,7 @@ pub struct PrimaryReady {
 
 /// Why a link was closed on purpose, sent in a close marker before the
 /// connections go down. Renaming or reordering variants changes
-/// `SCHEMA_HASH`.
+/// `WIRE_HASH`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Schema)]
 pub enum CloseReason {
     /// Orderly shutdown.

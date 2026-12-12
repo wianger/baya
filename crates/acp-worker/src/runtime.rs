@@ -670,7 +670,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
 #[must_use]
 pub fn hello(session: SessionId) -> core_schema::worker::WorkerHello {
     core_schema::worker::WorkerHello {
-        schema_hash: core_schema::worker::WORKER_SCHEMA_HASH,
+        schema_hash: core_schema::worker::WORKER_HASH,
         build_version: env!("CARGO_PKG_VERSION").to_owned(),
         session: Some(session),
     }

@@ -2,9 +2,9 @@
 //! attach`) say over `WorkerIpc` (design §6).
 //!
 //! Each side's first frame is a [`WorkerHello`]; a client whose
-//! [`WORKER_SCHEMA_HASH`] differs is answered and then closed, so a worker
+//! [`WORKER_HASH`] differs is answered and then closed, so a worker
 //! left running across an update is told apart instead of misread. The
-//! protocol has its own hash: the network's (`SCHEMA_HASH`) does not move
+//! protocol has its own hash: the network's (`WIRE_HASH`) does not move
 //! when only this local one changes, and phones never speak it.
 //!
 //! After the hellos, the client sends [`ToWorker`] frames and the worker
@@ -18,7 +18,7 @@ use crate::event::{Block, ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
 
-pub static WORKER_SCHEMA_HASH: [u8; 32] =
+pub static WORKER_HASH: [u8; 32] =
     crate::schema_hash!(WorkerHello, ToWorker, FromWorker, WorkerRecord);
 
 /// How a live worker is reached, as its presence file says (design §6).

@@ -10,7 +10,7 @@ use core_ports::{
 use core_schema::codec;
 use core_schema::ids::SessionId;
 use core_schema::worker::{
-    FromWorker, ToWorker, WORKER_SCHEMA_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
+    FromWorker, ToWorker, WORKER_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -127,7 +127,7 @@ pub async fn open<I: WorkerIpc>(
 ) -> Result<Halves<I>, PortError> {
     let mut stream = ipc.connect(endpoint).await?;
     let mine = WorkerHello {
-        schema_hash: WORKER_SCHEMA_HASH,
+        schema_hash: WORKER_HASH,
         build_version: env!("CARGO_PKG_VERSION").to_owned(),
         session: None,
     };

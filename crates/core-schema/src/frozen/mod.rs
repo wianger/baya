@@ -1,6 +1,6 @@
 //! Formats frozen independently of the wire schema (design §P1): the Hello
 //! and the Reject. Each has its own magic and a fixed byte layout, is
-//! hand-encoded, and is outside `SCHEMA_HASH`; changing one means
+//! hand-encoded, and is outside `WIRE_HASH`; changing one means
 //! introducing a new format with a new magic. Decoders are strict: a wrong
 //! magic, an overlong field or text that is not printable is an error.
 

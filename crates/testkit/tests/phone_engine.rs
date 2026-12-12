@@ -189,7 +189,7 @@ fn engine_with(
     mpsc::UnboundedReceiver<Update>,
 ) {
     let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
-    let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap();
+    let mirror = Mirror::open(&dir.join("mirror.db")).unwrap();
     let (links, dialed) = mpsc::unbounded_channel();
     let (tx, updates) = mpsc::unbounded_channel();
     let engine = Engine::start(Scripted { links, down }, hosts, mirror, move |u| {

@@ -22,7 +22,7 @@ use core_schema::hex::hex;
 use core_schema::ids::{FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId};
 use core_schema::live::LiveBody;
 use core_schema::worker::{
-    FromWorker, ToWorker, WORKER_SCHEMA_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
+    FromWorker, ToWorker, WORKER_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
 };
 use ipc_local::LocalIpc;
 use ipc_local::presence::{self, Found};
@@ -423,7 +423,7 @@ async fn stop(endpoint: &WorkerEndpoint) {
         return;
     };
     let hello = WorkerHello {
-        schema_hash: WORKER_SCHEMA_HASH,
+        schema_hash: WORKER_HASH,
         build_version: "e2e".to_owned(),
         session: None,
     };
@@ -504,7 +504,7 @@ impl Client {
         };
         let mut stream = LocalIpc.connect(&endpoint).await.unwrap();
         let hello = WorkerHello {
-            schema_hash: WORKER_SCHEMA_HASH,
+            schema_hash: WORKER_HASH,
             build_version: "e2e".to_owned(),
             session: None,
         };

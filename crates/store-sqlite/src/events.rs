@@ -16,15 +16,16 @@ use crate::layout::{Mismatch, OpenError, StoreRoot, hex};
 use crate::lineage;
 
 /// Layout version of a session file. Event bodies are postcard, so a file
-/// is also tied to `SCHEMA_HASH`, which it records.
-pub const SESSION_DB_VERSION: i32 = 4;
+/// is also tied to `EVENTS_HASH`, which it records; the wire is not its
+/// concern.
+pub const SESSION_DB_VERSION: i32 = 5;
 
 /// The `info` table: the session's origin, written once.
 fn info_schema() -> String {
     format!(
         "CREATE TABLE info (
             id INTEGER PRIMARY KEY CHECK (id = 0),
-            schema_hash BLOB NOT NULL,
+            events_hash BLOB NOT NULL,
             session BLOB NOT NULL,
             agent TEXT NOT NULL,
             created_at INTEGER NOT NULL,{}
@@ -78,7 +79,7 @@ fn sqlite_err(path: &Path) -> impl Fn(rusqlite::Error) -> OpenError + '_ {
 }
 
 /// Refuses a log another build wrote: another table layout, or events
-/// encoded for another wire schema.
+/// of another shape.
 fn check_build(conn: &Connection, path: &Path) -> Result<(), OpenError> {
     let err = sqlite_err(path);
     let version: i32 = conn
@@ -91,16 +92,16 @@ fn check_build(conn: &Connection, path: &Path) -> Result<(), OpenError> {
             expected: format!("layout {SESSION_DB_VERSION}"),
         });
     }
-    let schema_hash: Vec<u8> = conn
-        .query_row("SELECT schema_hash FROM info WHERE id = 0", [], |r| {
+    let events_hash: Vec<u8> = conn
+        .query_row("SELECT events_hash FROM info WHERE id = 0", [], |r| {
             r.get(0)
         })
         .map_err(&err)?;
-    if schema_hash != core_schema::SCHEMA_HASH {
+    if events_hash != core_schema::EVENTS_HASH {
         return Err(OpenError::VersionMismatch {
             path: path.to_owned(),
-            found: format!("schema {}", hex(&schema_hash)),
-            expected: format!("schema {}", core_schema::schema_hash_hex()),
+            found: format!("events {}", hex(&events_hash)),
+            expected: format!("events {}", core_schema::events_hash_hex()),
         });
     }
     Ok(())
@@ -212,7 +213,7 @@ impl SqliteEventStore {
                 reason: e.to_string(),
             })?;
         let mut values = vec![
-            Value::Blob(core_schema::SCHEMA_HASH.to_vec()),
+            Value::Blob(core_schema::EVENTS_HASH.to_vec()),
             Value::Blob(origin.session.0.to_vec()),
             Value::Text(origin.agent.clone()),
             Value::Integer(created_at),
@@ -224,7 +225,7 @@ impl SqliteEventStore {
         ));
         tx.execute(
             &format!(
-                "INSERT INTO info (id, schema_hash, session, agent, created_at, {}) VALUES (0, {})",
+                "INSERT INTO info (id, events_hash, session, agent, created_at, {}) VALUES (0, {})",
                 lineage::NAMES,
                 lineage::placeholders(values.len())
             ),

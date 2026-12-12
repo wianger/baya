@@ -84,7 +84,7 @@ COLLIE_AGENT="claude-agent-acp" cargo xtask e2e --agent
 
 ### Wire changes
 
-Changing any wire type changes `SCHEMA_HASH`, and the `contracts` tests fail.
+Changing any wire type changes `WIRE_HASH`; changing a stored event or its key also changes `EVENTS_HASH`, which empties the host session logs (`collie reset-store`) and the phone mirror. Either way the `contracts` tests fail.
 Regenerate the golden vectors with `cargo xtask gen-contracts` and commit
 them with the change (`contracts/README.md`).
 

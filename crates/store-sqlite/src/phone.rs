@@ -6,7 +6,8 @@
 //!   another build is refused.
 //! - [`Mirror`] (`mirror.db`): each session's events as the phone last
 //!   synced them, by `(host, session)`. Derived: a file from another build,
-//!   or written under another wire schema, is deleted and synced again.
+//!   or holding events of another shape (`EVENTS_HASH`), is deleted and
+//!   synced again.
 //!
 //! The phone's stores are small and touched by one process: plain
 //! connections, called synchronously.
@@ -27,7 +28,7 @@ use crate::layout::{OpenError, remove_db};
 /// Layout version of `hosts.db`.
 pub const HOSTS_DB_VERSION: i32 = 2;
 /// Layout version of `mirror.db`.
-pub const MIRROR_DB_VERSION: i32 = 1;
+pub const MIRROR_DB_VERSION: i32 = 2;
 
 const HOSTS_SCHEMA: &str = "
 CREATE TABLE seed (
@@ -46,7 +47,7 @@ CREATE TABLE host (
 const MIRROR_SCHEMA: &str = "
 CREATE TABLE meta (
     only INTEGER PRIMARY KEY CHECK (only = 1),
-    schema_hash BLOB NOT NULL
+    events_hash BLOB NOT NULL
 ) STRICT;
 CREATE TABLE event (
     host_id TEXT NOT NULL,
@@ -257,32 +258,33 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// Opens `path`, starting over when it is from another build or
-    /// another wire schema (`schema_hash`).
+    /// Opens `path`, starting over when it is from another build or holds
+    /// events of another shape.
     ///
     /// # Errors
     /// The file cannot be created, opened or replaced.
-    pub fn open(path: &Path, schema_hash: &[u8; 32]) -> Result<Self, OpenError> {
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
+        let hash = &core_schema::EVENTS_HASH;
         let err = |source| OpenError::Sqlite {
             path: path.to_owned(),
             source,
         };
         let conn = open_versioned(path, MIRROR_SCHEMA, MIRROR_DB_VERSION, Mismatch::Recreate)?;
         let stored: Option<Vec<u8>> = conn
-            .query_row("SELECT schema_hash FROM meta", [], |r| r.get(0))
+            .query_row("SELECT events_hash FROM meta", [], |r| r.get(0))
             .optional()
             .map_err(err)?;
         match stored {
-            Some(hash) if hash == schema_hash => Ok(Self { conn }),
+            Some(stored) if stored == hash => Ok(Self { conn }),
             Some(_) => {
                 drop(conn);
                 remove_db(path)?;
-                Self::open(path, schema_hash)
+                Self::open(path)
             }
             None => {
                 conn.execute(
-                    "INSERT INTO meta (only, schema_hash) VALUES (1, ?1)",
-                    [&schema_hash[..]],
+                    "INSERT INTO meta (only, events_hash) VALUES (1, ?1)",
+                    [&hash[..]],
                 )
                 .map_err(err)?;
                 Ok(Self { conn })

@@ -98,7 +98,7 @@ fn logs_from_another_build_are_refused() {
     let path = root.session_path(ID);
 
     let conn = Connection::open(&path).unwrap();
-    conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+    conn.execute("UPDATE info SET events_hash = zeroblob(32)", [])
         .unwrap();
     drop(conn);
     let err = SqliteEventStore::open(&root, ID, Access::Writer).unwrap_err();
@@ -107,8 +107,8 @@ fn logs_from_another_build_are_refused() {
 
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE info SET schema_hash = ?1",
-        [&core_schema::SCHEMA_HASH[..]],
+        "UPDATE info SET events_hash = ?1",
+        [&core_schema::EVENTS_HASH[..]],
     )
     .unwrap();
     conn.pragma_update(None, "user_version", 99).unwrap();
@@ -129,7 +129,7 @@ fn stale_stores_are_listed_without_touching_them_and_removed_whole() {
     assert_eq!(root.stale_stores().unwrap(), []);
 
     let conn = Connection::open(root.session_path(old)).unwrap();
-    conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+    conn.execute("UPDATE info SET events_hash = zeroblob(32)", [])
         .unwrap();
     drop(conn);
     let bytes = std::fs::read(root.session_path(old)).unwrap();
@@ -138,7 +138,7 @@ fn stale_stores_are_listed_without_touching_them_and_removed_whole() {
     let sessions: Vec<_> = stale.iter().map(|s| s.session).collect();
     assert_eq!(sessions, [old]);
     assert!(
-        stale[0].mismatch.found.starts_with("schema 0000"),
+        stale[0].mismatch.found.starts_with("events 0000"),
         "{:?}",
         stale[0]
     );

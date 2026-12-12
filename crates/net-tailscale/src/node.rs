@@ -428,7 +428,7 @@ async fn admit(
 ) {
     let config = inner.link;
     let handshake = async {
-        wire::exchange(&mut stream, &core_schema::SCHEMA_HASH)
+        wire::exchange(&mut stream, &core_schema::WIRE_HASH)
             .await
             .ok()?;
         let Ok(Some(Wire::Frame(frame))) = wire::read(&mut stream).await else {

@@ -1,6 +1,6 @@
 [package]
 name = "core-schema"
-description = "Wire and event types, the frozen handshake, compile-time SCHEMA_HASH."
+description = "Wire and event types, the frozen handshake, compile-time fingerprints."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

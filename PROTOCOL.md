@@ -48,11 +48,11 @@ Every TCP connection starts with both sides sending the **frozen Hello**
 | bytes | field |
 |---|---|
 | 4 | magic `COLL` |
-| 32 | `SCHEMA_HASH` of the sender |
+| 32 | `WIRE_HASH` of the sender |
 | 2 | build version length, big endian |
 | n | build version, UTF-8 |
 
-`SCHEMA_HASH` is a SHA-256 over the whole wire schema, computed at compile
+`WIRE_HASH` is a SHA-256 over the whole wire schema, computed at compile
 time. If the two hashes differ, each side sends a **Reject** (`COLX`, reason
 1, its build version) and closes: the app then names both versions, and
 neither side tries to read the other's frames. Nothing is negotiated:
@@ -183,7 +183,7 @@ ends the stream.
 - **Worker IPC** (`worker.rs`): each session's `acp-worker` is its own
   process. It speaks ACP to the agent and keeps the session's database.
   collied, `collie-desktop` and `collie attach` talk to it over local
-  IPC. The IPC has its own hash, `WORKER_SCHEMA_HASH`, so a worker left
+  IPC. The IPC has its own hash, `WORKER_HASH`, so a worker left
   running across an update is recognised as older instead of misread.
 - **Agents** speak [ACP](https://agentclientprotocol.com), v1 or v2, on the
   worker's stdin and stdout.
@@ -192,7 +192,7 @@ ends the stream.
 
 ## Changing the protocol
 
-Any change to a wire type changes `SCHEMA_HASH`. The `contracts` test then
+Any change to a wire type changes `WIRE_HASH`. The `contracts` test then
 fails until the golden vectors are regenerated with
 `cargo xtask gen-contracts`. That is intended: a changed schema is a new
 protocol, and older peers are refused, never translated.

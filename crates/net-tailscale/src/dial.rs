@@ -58,7 +58,7 @@ pub struct DialOptions {
 pub(crate) async fn connect(
     addr: SocketAddr,
     bind: Option<IpAddr>,
-    schema_hash: &[u8; 32],
+    wire_hash: &[u8; 32],
     nodelay: bool,
 ) -> Result<TcpStream, DialError> {
     let socket = if addr.is_ipv4() {
@@ -71,7 +71,7 @@ pub(crate) async fn connect(
     }
     let mut stream = socket.connect(addr).await?;
     stream.set_nodelay(nodelay)?;
-    wire::exchange(&mut stream, schema_hash).await?;
+    wire::exchange(&mut stream, wire_hash).await?;
     Ok(stream)
 }
 
@@ -84,7 +84,7 @@ async fn bound(
     let mut stream = connect(
         addr,
         options.bind,
-        &core_schema::SCHEMA_HASH,
+        &core_schema::WIRE_HASH,
         channel.interactive(),
     )
     .await?;

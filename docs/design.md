@@ -26,8 +26,8 @@
 
 ### P1 Fail-Fast 零兼容
 - **冻结外层握手帧**（永不随 schema 变化，`contracts/hello.bin` 锁定）：`[magic "COLL" 4B][schema_hash 32B][ver_len u16 BE][utf8 build_version]`，不带任何证书：对端是谁由 Tailscale 回答（§4）。每条 TCP 连接的双方先交换 Hello；`schema_hash` 不等 → 发冻结帧 `[magic "COLX"][reason u8 = VersionMismatch][对端可读的 build_version]`（`contracts/reject.bin` 锁定）后关闭，UI 显示“主机 X 运行 vY，请同步升级”。通过后才进入 postcard 会话。代码中**不存在**任何协议版本分支、`V1/V2` 变体或兼容字段。
-- **SCHEMA_HASH 生成**：所有线类型 `#[derive(postcard_schema::Schema)]`，得到 `const SCHEMA: &'static NamedType`；在 `core-schema` 内实现一个流式 const fn SHA-256 状态机（`const fn update(state, bytes) -> state`），遍历 schema 树时边走边 update 规范编码（类型名、字段名、类型标签、顺序），不拼定长缓冲 → `pub const SCHEMA_HASH: [u8; 32]`。遍历带深度计数，编译期断言 `depth <= 32`；递归（自引用）线类型被禁止，出现即编译失败。无 build.rs、无重复定义；`contracts/schema_hash.txt` 黄金测试锁定，任何字段名/类型/顺序变化都会让测试失败并要求显式更新。
-- **两套独立的编译期指纹**，由 `core-schema` 用同一个 const 遍历派生、各有黄金向量锁定：`SCHEMA_HASH`（主协议）、`WORKER_SCHEMA_HASH`（本机 WorkerIpc）。改一侧的类型不会打破另一侧的握手。
+- **SCHEMA_HASH 生成**：所有线类型 `#[derive(postcard_schema::Schema)]`，得到 `const SCHEMA: &'static NamedType`；在 `core-schema` 内实现一个流式 const fn SHA-256 状态机（`const fn update(state, bytes) -> state`），遍历 schema 树时边走边 update 规范编码（类型名、字段名、类型标签、顺序），不拼定长缓冲 → `pub static WIRE_HASH: [u8; 32]`。遍历带深度计数，编译期断言 `depth <= 32`；递归（自引用）线类型被禁止，出现即编译失败。无 build.rs、无重复定义；`contracts/wire_hash.txt` 黄金测试锁定，任何字段名/类型/顺序变化都会让测试失败并要求显式更新。
+- **三套独立的编译期指纹**，由 `core-schema` 用同一个 const 遍历派生、各有黄金向量锁定：`WIRE_HASH`（网络各通道，Hello 校验）、`EVENTS_HASH`（`EventKey` 与 `Persisted`：主机会话分库与手机镜像所存的东西）、`WORKER_HASH`（本机 WorkerIpc）。改一侧的类型不会打破另一侧：只改控制、实时、终端或 Bulk 消息时会话历史全部保留；改了持久事件才要 `collie reset-store`（零兼容：不迁移、不读旧格式）。
 - 本地库 `PRAGMA user_version = SCHEMA_DB_VERSION`，不写迁移：
   - 纯派生缓存不匹配即删库重建：手机 `mirror.db` 删库重拉，主机 `index.db` 删库后经 reconcile 重建。
   - 权威数据不匹配则拒绝启动并提示 `collie reset-store`：主机 `sessions/<id>.db`，手机 `hosts.db`（应用内“重置并继续”）。
@@ -495,7 +495,7 @@ P3 修正（P4 的 Windows CI 暴露）：主机丢弃 `Enrolled`（持久化失
 ACP 依据：`agent-client-protocol` 5.6.1（schema 1.22.0），特性 `unstable_protocol_v2`、`unstable_agent_skills`、`unstable_end_turn_token_usage`、`unstable_speed_config_category`、`unstable_session_cursors`。四个真实 Agent 均实测，不移植旧 host 代码。
 
 偏离与补充：
-- **schema 修订**（`core-schema`，SCHEMA_HASH 与 WORKER_SCHEMA_HASH 已重新生成）：
+- **schema 修订**（`core-schema`，SCHEMA_HASH 与 WORKER_HASH 已重新生成）：
   - 计划按 `PlanId` 成实体，正文为 `Items | Markdown | Removed`（墓碑）。
   - `BlockContent` 为 Thinking、Text、Image、Audio、ResourceLink、Resource、Skill；没有任何来源产生的 Code 已删除。
   - `ToolCall` 增加 name；`ToolKind`、`ToolStatus`、`ApprovalKind` 都有 `Other`/`Unknown` 兜底；`ToolContent` = Content | Diff{changes, patch} | Terminal | Session。
@@ -605,7 +605,7 @@ Cockpit 定位为多主机算力驾驶舱与移动端调度壳，完全信任 Ag
 - `core-schema::collab`：`SessionRef`（文本形式 `<host hex>:<session hex>`，Agent 用它称呼会话）、`SpawnBudget`、`WorkspaceMode`、六个原语的请求与结果。`CoordRequest` 拆为 `Resource(ResourceRequest)` 与 `Session(SessionRequest)`，资源归仲裁者、会话归守护进程，两条路在类型上分开。`Deadlock.cycle` 改为 `Vec<SessionRef>`，为跨机环预留。
 - `SessionOrigin` 增加 `workspace`、`parent`、`budget`，分库 `info` 表与 `index.db` 的 `sessions` 表用同一组列存放（`store-sqlite::lineage`），reconcile 由分库恢复血缘。分库布局版本 3，索引版本 2。`index.db` 新增 `coord_claims`。
 - `host_trust.db` 先落地主机身份：Ed25519 私钥（主机的设备与 iroh 节点身份）。正文只说 `host_trust.db` 存 HostCert 等，没写主机私钥放哪；放在这里，因为它同样是不可重建的权威数据。Unix 上文件权限 0600；Windows 上继承用户配置目录的 ACL（只对本用户开放）。版本不符即报错，绝不重建。
-- worker 新增 `Status`（会话现状）与 `Abort`（取消运行中的 turn 并清空队列；队列中的提示记为 `PromptDropped`，重启后不会复活。初版改为把队列等待的 turn 号记为 `Cancelled` 结束，2026-12-11 打磨时废除，见下）请求。`WORKER_SCHEMA_HASH` 改为 `static`：协议变大后，常量求值在每个使用方 crate 都触发 rustc 的 `long_running_const_eval`，`static` 只在 core-schema 内求值一次。
+- worker 新增 `Status`（会话现状）与 `Abort`（取消运行中的 turn 并清空队列；队列中的提示记为 `PromptDropped`，重启后不会复活。初版改为把队列等待的 turn 号记为 `Cancelled` 结束，2026-12-11 打磨时废除，见下）请求。`WORKER_HASH` 改为 `static`：协议变大后，常量求值在每个使用方 crate 都触发 rustc 的 `long_running_const_eval`，`static` 只在 core-schema 内求值一次。
 - cockpitd 重写为 `daemon`：扫描与连接、仲裁、屏障、会话原语都在一个事件循环里，耗时工作（建工作区、查状态、读日志、算 diff）放到任务里，结果回到循环。
 
 正文未写明、按“更严格、更简单”补定的：
@@ -643,7 +643,7 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 ### 2026-12-03 · P6：Ch0 控制面、审批扇出与推送密封
 
 - `host_trust.db`（布局版本 2）补齐：`ring`（Root 公钥、本机 `DeviceCert`、签发它的 `AdminCert`，入网时写一次，主机只入网一次，换环需要新身份）、`admins`（已知 `AdminCert`）、`crl`（合并后的 CRL；冻结格式的 CRL 没有版本号，是只增不减的集合，合并由 `TrustRing` 做，库里存结果）、`peers`（每台主机最新的 `HostCard`，只有更新的 `updated_at` 才替换）、`push`（推送注册）。`TokenInvalidated` 按“设备 + 该 token”删除，设备期间换了新 token 的注册保留。
-- `core-schema::control`：Ch0 帧 `Control{Request{id, body} | Reply{id, body} | Notice}`，进入 `WIRE_ROOTS`，所以 `SCHEMA_HASH` 与 Hello 契约已刷新。`SCHEMA_HASH` 与 `WORKER_SCHEMA_HASH` 一样改为 `static`（编译期哈希在每个使用方 crate 触发 `long_running_const_eval`）。推送明文 `PushMessage{Approval{approval, ttl_secs} | Cancel{host, request_id}}` 同属 `SCHEMA_HASH`：它是主机与手机之间的格式，`PUSH_SCHEMA_HASH` 只覆盖主机与 push-relay 之间的线。
+- `core-schema::control`：Ch0 帧 `Control{Request{id, body} | Reply{id, body} | Notice}`，进入 `WIRE_ROOTS`，所以 `SCHEMA_HASH` 与 Hello 契约已刷新。`SCHEMA_HASH` 与 `WORKER_HASH` 一样改为 `static`（编译期哈希在每个使用方 crate 触发 `long_running_const_eval`）。推送明文 `PushMessage{Approval{approval, ttl_secs} | Cancel{host, request_id}}` 同属 `SCHEMA_HASH`：它是主机与手机之间的格式，`PUSH_SCHEMA_HASH` 只覆盖主机与 push-relay 之间的线。
 - 新 L2 crate `push-seal`：RFC 9180 HPKE base 模式（X25519 / HKDF-SHA256 / ChaCha20Poly1305，单次），基于工作区已锁定的 curve25519-dalek 5、sha2 0.11、chacha20poly1305 0.11 自行实现，HMAC 也在其中：现成的 `hpke` 与 `hkdf` crate 会引入第二代摘要与曲线库，违反 `multiple-versions = "deny"`。以 RFC 9180 A.2.1 的密钥派生、密钥日程与首条密文以及 RFC 4231 的 HMAC 向量验证，并拒绝全零 DH 输出。推送密文 = 封装公钥 32 字节 ‖ 密文，`info = "cockpit-push-v1"`，`kid` 作为附加数据。cockpitd 封装，mobile-ffi（P7）解封。`deny.toml` 为 iroh 的 aes-gcm 0.10 留下的上一代 `aead` / `universal-hash` 加了与既有条目同类的跳过项。
 - `PushSink` 端口：`SealedPush` 带 FCM token（relay 无状态，不认识设备），`send` 返回 `PushOutcome{Delivered | TokenInvalidated}`。
 - `Transport::Stream` 要求 `SplitDuplex`，`IrohStream` 补上拆分：Ch0 要一边等帧一边发帧。
@@ -1239,3 +1239,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 修复：询问被回答或撤回后，主机向所有客户端发 `Notice::Cancel`，回答者自己也收到。原先跳过回答者，而手机核心不会自己移除，于是在会话页回答后收件箱卡片与锁屏通知一直留着（真机复现）。手机的询问列表只跟随主机。
 - 终端页按收件箱的样子重做（Gemini 设计、GPT 审阅）：同时跟随所有已连接主机，按主机分组；行标题依次取名称、程序设的标题（不只是程序名）、所在目录名、程序名，仍相同的加 `#n`；下方为“程序 · 路径”，尺寸去掉；结束终端改到 ••• 菜单并需确认，结果以主机的列表为准；新建改为底部面板。顶栏、卡片行、主机标题抽到 `:ui`，连通说明（直连 · 延迟）抽到 `:core`，收件箱与终端页共用。
 
+
+### 2026-12-12 · Phase E-A：存储指纹与线协议解耦（三方决定）
+
+- `SCHEMA_HASH` 改名 `WIRE_HASH`，只管网络各通道（Hello 校验）；新增 `EVENTS_HASH = schema_hash!(EventKey, Persisted)`，主机会话分库与手机 `mirror.db` 改记它而非线哈希。`WORKER_SCHEMA_HASH` 改名 `WORKER_HASH`。契约文件随之改为 `wire_hash.txt`、`events_hash.txt`、`worker_hash.txt`；`hello.bin` 与线哈希的值不变。
+- 只改控制、实时、终端或 Bulk 消息，会话历史全部保留；改了持久事件或其键才拒绝打开并要求 `collie reset-store`。零兼容不变：不迁移、不读旧行。
+- `Mirror::open` 不再由调用方传哈希，指纹由存储层自己决定。会话分库布局升到 5（`info.events_hash`），镜像升到 2（`meta.events_hash`）。
+- 不做存储私有记录类型：那要镜像约 60 个事件类型与双向转换（约 1500 行），在零兼容下只多买到“线上改名不清历史”，删减冗余的原则更重。真正需要不同的存储语义时再引入。

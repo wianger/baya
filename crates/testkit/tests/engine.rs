@@ -94,7 +94,7 @@ impl Updates {
 /// An engine on the stores under `dir`, and what it reports.
 fn start(dir: &Path, dialer: MemDialer) -> (Engine, Updates) {
     let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
-    let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap();
+    let mirror = Mirror::open(&dir.join("mirror.db")).unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     let engine = Engine::start(dialer, hosts, mirror, move |u| {
         let _ = tx.send(u);

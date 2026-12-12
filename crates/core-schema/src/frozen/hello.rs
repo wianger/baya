@@ -6,7 +6,7 @@
 //! | bytes | field |
 //! |---|---|
 //! | 4 | magic `COLL` |
-//! | 32 | `SCHEMA_HASH` of the sender |
+//! | 32 | `WIRE_HASH` of the sender |
 //! | 2 | build version length, big endian, at most [`MAX_BUILD_VERSION_LEN`] |
 //! | n | build version, UTF-8, no control characters |
 //!
@@ -40,7 +40,7 @@ pub enum Partial<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
-    pub schema_hash: [u8; 32],
+    pub wire_hash: [u8; 32],
     pub build_version: BuildVersion,
 }
 
@@ -105,7 +105,7 @@ impl Hello {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MAX_HELLO_LEN);
         out.extend_from_slice(&HELLO_MAGIC);
-        out.extend_from_slice(&self.schema_hash);
+        out.extend_from_slice(&self.wire_hash);
         self.build_version.encode(&mut out);
         out
     }
@@ -117,10 +117,10 @@ impl Hello {
     pub fn decode_partial(bytes: &[u8]) -> Result<Partial<Self>, FrozenError> {
         partial(bytes, |r| {
             r.magic(HELLO_MAGIC)?;
-            let schema_hash = r.array()?;
+            let wire_hash = r.array()?;
             let build_version = BuildVersion::decode(r)?;
             Ok(Self {
-                schema_hash,
+                wire_hash,
                 build_version,
             })
         })
@@ -176,7 +176,7 @@ mod tests {
 
     fn hello() -> Hello {
         Hello {
-            schema_hash: [9; 32],
+            wire_hash: [9; 32],
             build_version: BuildVersion::new("0.1.0+abc").unwrap(),
         }
     }

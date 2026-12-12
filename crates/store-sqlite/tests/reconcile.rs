@@ -117,7 +117,7 @@ fn a_log_from_another_build_stops_reconcile() {
     drop(SqliteEventStore::create(&root, &testkit::contract::origin(id)).unwrap());
     Connection::open(root.session_path(id))
         .unwrap()
-        .execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+        .execute("UPDATE info SET events_hash = zeroblob(32)", [])
         .unwrap();
     let index = SqliteIndexStore::open(&root).unwrap();
     assert!(matches!(

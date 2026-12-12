@@ -1,4 +1,4 @@
-//! postcard encoding for every type [`SCHEMA_HASH`](crate::SCHEMA_HASH) covers.
+//! postcard encoding for every type [`WIRE_HASH`](crate::WIRE_HASH) covers.
 //! Decoding is exact: a frame with bytes left over is an error, never
 //! silently accepted.
 

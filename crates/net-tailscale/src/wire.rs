@@ -159,11 +159,11 @@ pub(crate) enum HelloError {
 /// sends a Reject too, best effort, and reports the peer's build.
 pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    schema_hash: &[u8; 32],
+    wire_hash: &[u8; 32],
 ) -> Result<(), HelloError> {
     let ours = build_version();
     let hello = Hello {
-        schema_hash: *schema_hash,
+        wire_hash: *wire_hash,
         build_version: ours.clone(),
     };
     stream.write_all(&hello.encode()).await?;
@@ -188,7 +188,7 @@ pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Partial::Incomplete) => return Err(HelloError::Malformed("a short Hello".to_owned())),
         Err(e) => return Err(HelloError::Malformed(e.to_string())),
     };
-    if peer.schema_hash != *schema_hash {
+    if peer.wire_hash != *wire_hash {
         let reject = Reject {
             reason: RejectReason::VersionMismatch,
             build_version: ours,

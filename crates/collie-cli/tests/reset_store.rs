@@ -18,7 +18,7 @@ fn data() -> (tempfile::TempDir, StoreRoot) {
         drop(SqliteEventStore::create(&root, &contract::origin(id)).unwrap());
     }
     let conn = Connection::open(root.session_path(OLD)).unwrap();
-    conn.execute("UPDATE info SET schema_hash = zeroblob(32)", [])
+    conn.execute("UPDATE info SET events_hash = zeroblob(32)", [])
         .unwrap();
     (dir, root)
 }
@@ -39,7 +39,7 @@ fn deletes_what_another_build_wrote_and_keeps_workspaces() {
     );
     assert_eq!(plan.kept, std::slice::from_ref(&workspace));
     assert!(
-        plan.describe().contains("this build: schema"),
+        plan.describe().contains("this build: events"),
         "{}",
         plan.describe()
     );

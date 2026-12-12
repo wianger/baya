@@ -515,8 +515,7 @@ impl CollieCore {
         let start = |reason: String| CoreError::Start { reason };
         let dir = PathBuf::from(data_dir);
         let hosts = open_hosts(&dir)?;
-        let mirror = Mirror::open(&dir.join("mirror.db"), &core_schema::SCHEMA_HASH)
-            .map_err(|e| start(e.to_string()))?;
+        let mirror = Mirror::open(&dir.join("mirror.db")).map_err(|e| start(e.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("collie-core")

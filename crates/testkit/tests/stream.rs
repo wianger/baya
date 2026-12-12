@@ -333,7 +333,7 @@ async fn one_long_reply_reaches_the_phone() {
     let engine = Engine::start(
         MemDialer { host, peers },
         PhoneHosts::open(&phone.join("hosts.db")).unwrap(),
-        Mirror::open(&phone.join("mirror.db"), &core_schema::SCHEMA_HASH).unwrap(),
+        Mirror::open(&phone.join("mirror.db")).unwrap(),
         move |u| {
             let _ = tx.send(u);
         },

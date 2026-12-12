@@ -30,8 +30,8 @@ use core_schema::collab::{
 use core_schema::hex::hex;
 use core_schema::ids::TurnId;
 use core_schema::worker::{
-    CoordOutcome, CoordRequest, FromWorker, ResourceRequest, ToWorker, WORKER_SCHEMA_HASH,
-    WorkerHello, WorkerReply, WorkerRequest,
+    CoordOutcome, CoordRequest, FromWorker, ResourceRequest, ToWorker, WORKER_HASH, WorkerHello,
+    WorkerReply, WorkerRequest,
 };
 use ipc_local::LocalIpc;
 use serde_json::{Value, json};
@@ -427,7 +427,7 @@ fn session_request(name: &str, arguments: &Value) -> Result<SessionRequest, Stri
 async fn ask(endpoint: &WorkerEndpoint, request: CoordRequest) -> Result<CoordOutcome, PortError> {
     let mut stream = LocalIpc.connect(endpoint).await?;
     let mine = WorkerHello {
-        schema_hash: WORKER_SCHEMA_HASH,
+        schema_hash: WORKER_HASH,
         build_version: env!("CARGO_PKG_VERSION").to_owned(),
         session: None,
     };

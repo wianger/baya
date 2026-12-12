@@ -280,7 +280,7 @@ async fn an_incomplete_group_is_closed() {
         .listen(COLLIE_PORT, &[PeerRole::Client])
         .await
         .unwrap();
-    let hash = &core_schema::SCHEMA_HASH;
+    let hash = &core_schema::WIRE_HASH;
     let mut control = connect(w.host_addr, Some(w.phone_ip), hash, true)
         .await
         .unwrap();

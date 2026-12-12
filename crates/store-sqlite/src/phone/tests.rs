@@ -79,7 +79,7 @@ fn hosts_from_another_build_are_refused() {
 #[test]
 fn the_mirror_keeps_the_newest_of_each_entity_in_any_order() {
     let dir = tempfile::tempdir().unwrap();
-    let mut mirror = Mirror::open(&dir.path().join("mirror.db"), &[1; 32]).unwrap();
+    let mut mirror = Mirror::open(&dir.path().join("mirror.db")).unwrap();
     let (host, other) = (
         DeviceId::new("desk").unwrap(),
         DeviceId::new("lap").unwrap(),
@@ -111,15 +111,15 @@ fn the_mirror_keeps_the_newest_of_each_entity_in_any_order() {
 }
 
 #[test]
-fn a_mirror_of_another_schema_or_build_starts_over() {
+fn a_mirror_of_other_events_or_another_build_starts_over() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mirror.db");
     let (host, session) = (DeviceId::new("desk").unwrap(), SessionId([9; 16]));
-    let mut mirror = Mirror::open(&path, &[1; 32]).unwrap();
+    let mut mirror = Mirror::open(&path).unwrap();
     mirror.apply(host, session, &[started(1)]).unwrap();
     drop(mirror);
     assert_eq!(
-        Mirror::open(&path, &[1; 32])
+        Mirror::open(&path)
             .unwrap()
             .events(host, session)
             .unwrap()
@@ -127,14 +127,20 @@ fn a_mirror_of_another_schema_or_build_starts_over() {
         1
     );
 
-    let mut mirror = Mirror::open(&path, &[2; 32]).unwrap();
+    // Events of another shape.
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE meta SET events_hash = zeroblob(32)", [])
+        .unwrap();
+    let mut mirror = Mirror::open(&path).unwrap();
     assert_eq!(mirror.events(host, session).unwrap(), []);
     mirror.apply(host, session, &[started(1)]).unwrap();
     drop(mirror);
+    // Another layout.
     Connection::open(&path)
         .unwrap()
         .pragma_update(None, "user_version", MIRROR_DB_VERSION + 1)
         .unwrap();
-    let mirror = Mirror::open(&path, &[2; 32]).unwrap();
+    let mirror = Mirror::open(&path).unwrap();
     assert_eq!(mirror.events(host, session).unwrap(), []);
 }
