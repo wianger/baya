@@ -2181,6 +2181,28 @@ const _: () = {
     ["Offset of field: TerminalScrollbar::len"]
         [::std::mem::offset_of!(TerminalScrollbar, len) - 16usize];
 };
+#[doc = " Row accounting of the primary screen's history.\n\n The first row kept is the `pruned_rows`th row the screen ever held,\n counting from zero; the screen's top row follows the `scrollback_rows`\n rows of history. Row numbers so counted are comparable only while\n `revision` stays the same: it advances on reset, erasing history and\n resize.\n"]
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct TerminalHistory {
+    #[doc = " Rows pruned from the top to keep within the scrollback limit."]
+    pub pruned_rows: u64,
+    #[doc = " Advances whenever rows are renumbered other than by pruning."]
+    pub revision: u64,
+    #[doc = " Rows of history above the screen."]
+    pub scrollback_rows: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of TerminalHistory"][::std::mem::size_of::<TerminalHistory>() - 24usize];
+    ["Alignment of TerminalHistory"][::std::mem::align_of::<TerminalHistory>() - 8usize];
+    ["Offset of field: TerminalHistory::pruned_rows"]
+        [::std::mem::offset_of!(TerminalHistory, pruned_rows) - 0usize];
+    ["Offset of field: TerminalHistory::revision"]
+        [::std::mem::offset_of!(TerminalHistory, revision) - 8usize];
+    ["Offset of field: TerminalHistory::scrollback_rows"]
+        [::std::mem::offset_of!(TerminalHistory, scrollback_rows) - 16usize];
+};
 #[doc = " Callback function type for bell.\n\n Called when the terminal receives a BEL character (0x07).\n\n"]
 pub type TerminalBellFn = ::std::option::Option<
     unsafe extern "C" fn(terminal: Terminal, userdata: *mut ::std::os::raw::c_void),
@@ -2463,6 +2485,8 @@ pub mod TerminalData {
     pub const SELECTION: Type = 31;
     #[doc = " Whether the viewport is currently pinned to the active area.\n\n This is true when the viewport is following the active terminal area,\n and false when the user has scrolled into history.\n\n Output type: bool *"]
     pub const VIEWPORT_ACTIVE: Type = 32;
+    #[doc = " Row accounting of the primary screen's history, whichever screen is\n active.\n\n Output type: GhosttyTerminalHistory *"]
+    pub const PRIMARY_HISTORY: Type = 33;
     #[doc = " Whether the viewport is currently pinned to the active area.\n\n This is true when the viewport is following the active terminal area,\n and false when the user has scrolled into history.\n\n Output type: bool *"]
     pub const MAX_VALUE: Type = 2147483647;
 }

@@ -52,7 +52,10 @@ allow_attributes_without_reason = "warn"
 lto = "thin"
 codegen-units = 1
 
-# libghostty-vt-sys 0.2.2, building its pinned Ghostty with the backported
-# fixes in vendor/libghostty-vt-sys/patches.
+# libghostty-vt-sys 0.2.2, building its pinned Ghostty with the patches in
+# vendor/libghostty-vt-sys/patches (backported fixes, and the primary
+# screen's history accounting), and libghostty-vt 0.2.2 with that
+# accounting exposed (`Terminal::primary_history`).
 [patch.crates-io]
 libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
+libghostty-vt = { path = "vendor/libghostty-vt" }

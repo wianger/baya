@@ -1,0 +1,172 @@
+Collie's own change, not a backport: exact row numbers for the primary
+screen's history. PageList counts the rows it prunes from the top and has
+a revision that advances whenever rows are renumbered otherwise (reset,
+erasing history, resize); GHOSTTY_TERMINAL_DATA_PRIMARY_HISTORY reads both
+with the scrollback length, for the primary screen whichever is active.
+A host serving history pages by row number needs them; a tracked pin
+cannot tell pruning from erasing.
+
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index 26ee0c0..e1d94d0 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -335,6 +335,28 @@ typedef struct {
+   uint64_t len;
+ } GhosttyTerminalScrollbar;
+ 
++/**
++ * Row accounting of the primary screen's history.
++ *
++ * The first row kept is the `pruned_rows`th row the screen ever held,
++ * counting from zero; the screen's top row follows the `scrollback_rows`
++ * rows of history. Row numbers so counted are comparable only while
++ * `revision` stays the same: it advances on reset, erasing history and
++ * resize.
++ *
++ * @ingroup terminal
++ */
++typedef struct {
++  /** Rows pruned from the top to keep within the scrollback limit. */
++  uint64_t pruned_rows;
++
++  /** Advances whenever rows are renumbered other than by pruning. */
++  uint64_t revision;
++
++  /** Rows of history above the screen. */
++  uint64_t scrollback_rows;
++} GhosttyTerminalHistory;
++
+ /**
+  * Callback function type for bell.
+  *
+@@ -1197,6 +1219,14 @@ typedef enum GHOSTTY_ENUM_TYPED {
+    * Output type: bool *
+    */
+   GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE = 32,
++
++  /**
++   * Row accounting of the primary screen's history, whichever screen is
++   * active.
++   *
++   * Output type: GhosttyTerminalHistory *
++   */
++  GHOSTTY_TERMINAL_DATA_PRIMARY_HISTORY = 33,
+   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalData;
+ 
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 97361b7..86b3682 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -415,6 +415,16 @@ min_max_size: usize,
+ /// specifically for scrollbar information so we can have the total size.
+ total_rows: usize,
+ 
++/// Rows pruned from the top since this list was made: the first row kept
++/// is the `pruned_rows`th row the list ever held, counting from zero.
++/// Only pruning to keep within the size limit adds to it.
++pruned_rows: u64 = 0,
++
++/// Advances whenever rows are renumbered or removed other than by pruning
++/// from the top (reset, erasing history, resize): row numbers counted
++/// from `pruned_rows` are comparable only within one revision.
++history_revision: u64 = 0,
++
+ /// The list of tracked pins. These are kept up to date automatically.
+ tracked_pins: PinSet,
+ 
+@@ -919,6 +929,7 @@ pub fn deinit(self: *PageList) void {
+ /// memory to fit the active area.
+ pub fn reset(self: *PageList) void {
+     defer self.assertIntegrity();
++    self.history_revision += 1;
+ 
+     // Reset discards all scrollback, so there is nothing left to compress.
+     self.page_compression.reset();
+@@ -1221,6 +1232,7 @@ pub const Resize = struct {
+ /// TODO: docs
+ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
+     defer self.assertIntegrity();
++    self.history_revision += 1;
+ 
+     // Resizing forces all nodes to be decompressed today so we need to
+     // reschedule compression.
+@@ -3548,6 +3560,9 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+             break :prune;
+         }
+ 
++        // The page is gone for good: count its rows before it is reused.
++        self.pruned_rows += first.rows();
++
+         // If we have a pin viewport cache then we need to update it.
+         if (self.viewport == .pin) viewport: {
+             if (self.viewport_pin_row_offset) |*v| {
+@@ -4643,6 +4658,7 @@ pub fn eraseHistory(
+     self: *PageList,
+     bl_pt: ?point.Point,
+ ) void {
++    self.history_revision += 1;
+     self.eraseRows(.{ .history = .{} }, bl_pt);
+ }
+ 
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index 1c3b9f0..0cbb8cd 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -721,6 +721,13 @@ pub const TerminalScreen = ScreenSet.Key;
+ /// C: GhosttyTerminalScrollbar
+ pub const TerminalScrollbar = PageList.Scrollbar.C;
+ 
++/// C: GhosttyTerminalHistory
++pub const TerminalHistory = extern struct {
++    pruned_rows: u64,
++    revision: u64,
++    scrollback_rows: u64,
++};
++
+ /// C: GhosttyTerminalData
+ pub const TerminalData = enum(c_int) {
+     invalid = 0,
+@@ -756,6 +763,7 @@ pub const TerminalData = enum(c_int) {
+     kitty_graphics = 30,
+     selection = 31,
+     viewport_active = 32,
++    primary_history = 33,
+ 
+     /// Output type expected for querying the data of the given kind.
+     pub fn OutType(comptime self: TerminalData) type {
+@@ -785,6 +793,7 @@ pub const TerminalData = enum(c_int) {
+             => bool,
+             .kitty_graphics => KittyGraphics,
+             .selection => selection_c.CSelection,
++            .primary_history => TerminalHistory,
+         };
+     }
+ };
+@@ -864,6 +873,14 @@ fn getTyped(
+         },
+         .total_rows => out.* = t.screens.active.pages.total_rows,
+         .scrollback_rows => out.* = t.screens.active.pages.total_rows - t.rows,
++        .primary_history => {
++            const pages = &t.screens.get(.primary).?.pages;
++            out.* = .{
++                .pruned_rows = pages.pruned_rows,
++                .revision = pages.history_revision,
++                .scrollback_rows = pages.total_rows - pages.rows,
++            };
++        },
+         .width_px => out.* = t.width_px,
+         .height_px => out.* = t.height_px,
+         .color_foreground => out.* = (t.colors.foreground.get() orelse return .no_value).cval(),
+diff --git a/src/terminal/c/types.zig b/src/terminal/c/types.zig
+index f160f38..41b2965 100644
+--- a/src/terminal/c/types.zig
++++ b/src/terminal/c/types.zig
+@@ -70,6 +70,7 @@ pub const structs: std.StaticStringMap(StructInfo) = structs: {
+         .{ "GhosttyStyleColor", StructInfo.init(style_c.Color) },
+         .{ "GhosttyTerminalOptions", StructInfo.init(terminal.Options) },
+         .{ "GhosttyTerminalScrollbar", StructInfo.init(terminal.TerminalScrollbar) },
++        .{ "GhosttyTerminalHistory", StructInfo.init(terminal.TerminalHistory) },
+         .{ "GhosttyTerminalScrollViewport", StructInfo.init(terminal.ScrollViewport) },
+     });
+ };
