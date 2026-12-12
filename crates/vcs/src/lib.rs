@@ -180,12 +180,20 @@ fn git_snapshot(parent: &Path, path: &Path) -> Result<Created, Error> {
 fn jj_snapshot(parent: &Path, path: &Path, name: &str) -> Result<Created, Error> {
     // Reading `@` records the parent's working copy first.
     let current = resolve(parent, "@")?;
-    run(jj(parent).args(["duplicate", &current]))?;
-    // The copy just made: a sibling of `@` with the same parents.
-    let copy = resolve(
-        parent,
-        &format!("latest(children(parents({current})) ~ {current})"),
-    )?;
+    // jj names the copy it made through `commit_summary`: marked, it is
+    // told apart from any other sibling, also one made meanwhile.
+    let mut duplicate = jj(parent);
+    duplicate.args([
+        "--config",
+        &format!("templates.commit_summary=\"'{COPY_MARK}' ++ commit_id\""),
+        "duplicate",
+        &current,
+    ]);
+    let said = said(&mut duplicate)?;
+    let copy = copy_named(&said).ok_or_else(|| Error::Command {
+        command: describe(&duplicate),
+        stderr: format!("no copy named in: {}", said.trim()),
+    })?;
     run(jj(parent)
         .args(["workspace", "add", "--name", name, "--revision", &copy])
         .arg(path))?;
@@ -325,6 +333,38 @@ fn run(command: &mut Command) -> Result<(), Error> {
     output(command).map(drop)
 }
 
+/// What marks the commit id of the copy in `jj duplicate`'s report.
+const COPY_MARK: &str = "collie-copy:";
+
+/// The one commit `report` marks with [`COPY_MARK`].
+fn copy_named(report: &str) -> Option<String> {
+    let mut named = report
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix(COPY_MARK))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let copy = named.next()?;
+    named.next().is_none().then(|| copy.to_owned())
+}
+
+/// Everything a command that must succeed said, stdout then stderr: jj
+/// reports what it did on stderr.
+fn said(command: &mut Command) -> Result<String, Error> {
+    let out = command.output().map_err(|source| Error::Command {
+        command: describe(command),
+        stderr: source.to_string(),
+    })?;
+    if out.status.success() {
+        let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&out.stderr));
+        Ok(said)
+    } else {
+        Err(Error::Command {
+            command: describe(command),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
+    }
+}
+
 /// Stdout of a command that must succeed.
 fn output(command: &mut Command) -> Result<String, Error> {
     let out = command.output().map_err(|source| Error::Command {
@@ -338,5 +378,26 @@ fn output(command: &mut Command) -> Result<String, Error> {
             command: describe(command),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::copy_named;
+
+    #[test]
+    fn the_copy_is_the_one_commit_marked() {
+        let id = "fbbeca1a1b51deb0f7c658f0bff38895ecb33a51";
+        assert_eq!(
+            copy_named(&format!("Duplicated aaaeeb238327 as collie-copy:{id}\n")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(copy_named("Duplicated aaaeeb238327 as kxyz 9abc\n"), None);
+        assert_eq!(
+            copy_named(&format!("collie-copy:{id} collie-copy:{id}")),
+            None,
+            "two marked: which is unclear"
+        );
+        assert_eq!(copy_named("collie-copy: x"), None);
     }
 }

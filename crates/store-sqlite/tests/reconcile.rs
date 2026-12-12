@@ -311,3 +311,82 @@ fn an_update_indexes_what_a_rebuild_does() {
         assert_eq!(held(&root), held(&fresh));
     });
 }
+
+/// An index whose text writes fail: a rebuild stopped between its entry
+/// and its text.
+struct TextFails(SqliteIndexStore);
+
+impl IndexStore for TextFails {
+    async fn upsert_session(&self, entry: core_ports::SessionEntry) -> core_ports::PortResult<()> {
+        self.0.upsert_session(entry).await
+    }
+    async fn remove_session(&self, id: SessionId) -> core_ports::PortResult<()> {
+        self.0.remove_session(id).await
+    }
+    async fn sessions(&self) -> core_ports::PortResult<Vec<core_ports::SessionEntry>> {
+        self.0.sessions().await
+    }
+    async fn session(
+        &self,
+        id: SessionId,
+    ) -> core_ports::PortResult<Option<core_ports::SessionEntry>> {
+        self.0.session(id).await
+    }
+    async fn index_text(
+        &self,
+        _: SessionId,
+        _: Vec<(MessageId, String)>,
+    ) -> core_ports::PortResult<()> {
+        Err(core_ports::PortError::Io("the disk is full".to_owned()))
+    }
+    async fn search(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> core_ports::PortResult<Vec<core_ports::SearchHit>> {
+        self.0.search(query, limit).await
+    }
+    async fn claims(&self) -> core_ports::PortResult<Vec<(String, SessionId)>> {
+        self.0.claims().await
+    }
+    async fn grant_claim(
+        &self,
+        resource: String,
+        session: SessionId,
+    ) -> core_ports::PortResult<()> {
+        self.0.grant_claim(resource, session).await
+    }
+    async fn release_claim(&self, resource: String) -> core_ports::PortResult<()> {
+        self.0.release_claim(resource).await
+    }
+    async fn replace_claims(
+        &self,
+        session: SessionId,
+        resources: Vec<String>,
+    ) -> core_ports::PortResult<()> {
+        self.0.replace_claims(session, resources).await
+    }
+}
+
+/// A rebuild that stops before the text leaves an entry the next reconcile
+/// rebuilds, never one that says it is up to date without its text.
+#[test]
+fn a_rebuild_stopped_before_its_text_is_done_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let a = SessionId([0xa; 16]);
+    block_on(async {
+        let log = SqliteEventStore::create(&root, &testkit::contract::origin(a)).unwrap();
+        log.write(vec![message(1, "q", &["needle in a log"])], meta(2))
+            .await
+            .unwrap();
+        let failing = TextFails(SqliteIndexStore::open(&root).unwrap());
+        assert!(store_sqlite::rebuild_session(&log, &failing).await.is_err());
+        drop((failing, log));
+
+        let index = SqliteIndexStore::open(&root).unwrap();
+        let report = reconcile(&root, &index).await.unwrap();
+        assert_eq!(report.rebuilt, vec![a]);
+        assert_eq!(index.search("needle", 10).await.unwrap().len(), 1);
+    });
+}

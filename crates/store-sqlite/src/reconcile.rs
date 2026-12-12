@@ -97,10 +97,18 @@ pub async fn rebuild_session<S: EventStore, I: IndexStore>(store: &S, index: &I)
         Ok(()) | Err(PortError::NotFound) => {}
         Err(e) => return Err(e),
     }
+    // The text needs an entry to hang on, and an entry that says it is up
+    // to date must be: first one at the log's start, which the next
+    // reconcile rebuilds should this stop before the end.
+    index
+        .upsert_session(index_entry(origin, &view, Seq(0), updated_at))
+        .await?;
+    index
+        .index_text(origin.session, indexed_texts(&view))
+        .await?;
     index
         .upsert_session(index_entry(origin, &view, max_updated_seq, updated_at))
-        .await?;
-    index.index_text(origin.session, indexed_texts(&view)).await
+        .await
 }
 
 /// Brings a session's index entry and text up to its log, reading only
