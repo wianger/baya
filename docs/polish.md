@@ -311,3 +311,17 @@ with Gemini and GPT first: importing an agent's own sessions
 (several worktrees compared, then merged or discarded); a session's whole
 diff, and committing or merging its worktree; `@` file mentions and
 viewing the host's files; terminal images (Kitty graphics).
+
+### G-1 Import (Claude's proposal, GPT checked against the code, Gemini on the design; agreed 2026-12-13)
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☐ | v2 message identity: ACP gives user messages, agent messages and agent thoughts separate ID spaces, but the worker used the raw ID for all three, so an answer with the user's ID folded into the prompt, and a thought joined whichever answer shared its number. Every v2 message is keyed by (kind, ID); a thought is a message of its own; `MessagePart` goes | `acp-worker` | unit, fold |
+| ☐ | v2 setup: stdio MCP servers are offered only when the agent advertises them; notifications that came during setup are folded before `Ready` | `acp-worker` | unit |
+| ☐ | Listing: `acp-worker list` (one per browse, kept while the picker pages, idle deadline, killed on cancel) runs `session/list` under the capability v1 or v2 names; collied carries `Request::Importable{agent, cwd, cursor}` → `Reply::Importable{sessions, cursor}`, each with the Collie session already bound to it, if any | `acp-worker`, `core-schema`, `collied` | worker test, e2e |
+| ☐ | `Request::Import{agent, agent_session}` (cwd, title and extra directories taken from the agent's own listing on the host, not the client): a worker stages the session privately, resumes with replay (v2 `replayFrom: start` up to `replay_complete`; v1 `session/load`), folds the history without turn timing or approvals (unfinished tool calls marked interrupted, never succeeded), publishes, then answers `Created`. A refused replay fails the import, and leaves nothing behind | `acp-worker`, `store-sqlite`, `collied` | e2e |
+| ☐ | A bound session never falls back to a fresh agent session on a failed resume: the error is shown and the session stays as it is | `acp-worker` | unit |
+| ☐ | One Collie session per (agent, agent session): the index holds the binding (rebuilt from each log's meta), an import takes a cross-process reservation and returns the existing session instead of a second | `core-ports`, `store-sqlite`, `collied` | contract, e2e |
+| ☐ | Phone: Import on a host → agent → its sessions by directory, newest first (unknown dates last), with a warning to close the session in the agent's own app; collie-desktop runs the same listing itself | `apps/android`, `desktop-tui` | UI |
+
+Decided against: collied speaking ACP (ACP stays in acp-worker); a `from` field on `NewSession` (an import has no place, mode or prompt); a visible `import_pending` session that is deleted when replay fails; refusing an import because the agent's own app may have it open (no protocol tells, so the phone warns).
