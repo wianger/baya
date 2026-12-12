@@ -194,7 +194,8 @@ impl BlockContent {
         }
     }
 
-    fn blobs(&self, out: &mut Vec<BlobHash>) {
+    /// Adds the blobs this block refers to to `out`.
+    pub fn blobs(&self, out: &mut Vec<BlobHash>) {
         match self {
             Self::Image(image) => out.push(image.blob),
             Self::Audio(audio) => out.push(audio.blob),

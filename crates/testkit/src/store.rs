@@ -289,6 +289,17 @@ impl BlobStore for MemBlobStore {
         })
     }
 
+    async fn keep(&self, hash: BlobHash) -> PortResult<bool> {
+        let now = self.clock.now();
+        Ok(self
+            .blobs
+            .lock()
+            .unwrap()
+            .get_mut(&hash)
+            .map(|(_, stored)| *stored = now)
+            .is_some())
+    }
+
     async fn get(&self, hash: BlobHash, size: u64) -> PortResult<Vec<u8>> {
         let bytes = self
             .blobs

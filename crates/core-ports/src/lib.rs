@@ -263,6 +263,10 @@ pub trait BlobStore: Send + Sync {
     /// Reads a blob, failing with [`PortError::Corrupt`] when it would exceed
     /// `size` bytes or does not hash to `hash`.
     fn get(&self, hash: BlobHash, size: u64) -> impl Future<Output = PortResult<Vec<u8>>> + Send;
+    /// Refreshes the age of blob `hash` as storing it again would, if it
+    /// is there: whether it is. A blob kept so is safe from a sweep for its
+    /// grace, the time to persist a reference to it.
+    fn keep(&self, hash: BlobHash) -> impl Future<Output = PortResult<bool>> + Send;
     /// Deletes every blob that is not in `marked` and was last stored more
     /// than `grace` ago, and returns how many it deleted. A `put` racing the
     /// sweep is never lost: storing refreshes a blob's age, and `grace`

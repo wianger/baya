@@ -395,6 +395,25 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         out
     }
 
+    /// Checks that every blob `content` refers to is still stored, and
+    /// keeps each from the next sweep until the prompt that refers to it
+    /// is written: an upload left waiting in a draft may have been swept.
+    async fn attached(&self, content: &[Block]) -> PortResult<Result<(), WorkerError>> {
+        let mut blobs = Vec::new();
+        for block in content {
+            block.content.blobs(&mut blobs);
+        }
+        for hash in blobs {
+            if !self.ports.blobs.keep(hash).await? {
+                return Ok(Err(WorkerError::Refused(format!(
+                    "an attachment ({}) is no longer on the host: attach it again",
+                    core_schema::hex::hex(&hash.0[..6])
+                ))));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     async fn out_block(&self, content: &BlockContent) -> PortResult<Option<OutBlock>> {
         let blobs = &self.ports.blobs;
         Ok(Some(match content {
@@ -579,8 +598,14 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             WorkerRequest::Prompt {
                 id: prompt,
                 content,
-            } => self.core.prompt(prompt, content, now(&self.ports.clock)),
-            WorkerRequest::Steer { turn, content } => self.core.steer(turn, content),
+            } => match self.attached(&content).await? {
+                Ok(()) => self.core.prompt(prompt, content, now(&self.ports.clock)),
+                Err(gone) => Err(gone),
+            },
+            WorkerRequest::Steer { turn, content } => match self.attached(&content).await? {
+                Ok(()) => self.core.steer(turn, content),
+                Err(gone) => Err(gone),
+            },
             WorkerRequest::Cancel { turn } => self.core.cancel(turn),
             WorkerRequest::Abort => Ok(self.core.abort()),
             WorkerRequest::Status => Ok(WorkerReply::Status(self.core.status())),

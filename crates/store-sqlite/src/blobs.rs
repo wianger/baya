@@ -187,6 +187,16 @@ impl Inner {
         }
     }
 
+    fn keep(&self, hash: BlobHash) -> io::Result<bool> {
+        // Shared, so no sweep decides on its age meanwhile.
+        let _shared = self.lock(Lock::Shared)?;
+        match touch(&blob_path(&self.dir, hash)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn get(&self, hash: BlobHash, size: u64) -> PortResult<Vec<u8>> {
         let file = match File::open(blob_path(&self.dir, hash)) {
             Ok(file) => file,
@@ -281,6 +291,11 @@ impl BlobStore for FileBlobStore {
     fn get(&self, hash: BlobHash, size: u64) -> impl Future<Output = PortResult<Vec<u8>>> + Send {
         let inner = self.inner.clone();
         blocking(move || inner.get(hash, size))
+    }
+
+    fn keep(&self, hash: BlobHash) -> impl Future<Output = PortResult<bool>> + Send {
+        let inner = self.inner.clone();
+        blocking(move || inner.keep(hash).map_err(|e| io_err(&e)))
     }
 
     fn sweep(

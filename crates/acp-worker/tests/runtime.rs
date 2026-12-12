@@ -569,3 +569,62 @@ async fn a_prompt_that_cannot_be_written_is_refused() {
         "{reply:?}"
     );
 }
+
+/// A prompt whose attachment was swept from the host (an upload left in a
+/// draft too long) is refused, not sent without it; one still stored is
+/// taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_whose_attachment_is_gone_is_refused() {
+    use core_ports::BlobStore as _;
+    use core_schema::event::{Block, BlockContent, ImageRef};
+    use core_schema::ids::BlockId;
+
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![Vec::new()]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    let stored = h
+        .blobs
+        .put(vec![1, 2, 3], "image/png".to_owned())
+        .await
+        .unwrap();
+    let image = |hash| {
+        vec![Block {
+            id: BlockId(0),
+            content: BlockContent::Image(ImageRef {
+                blob: hash,
+                size: 3,
+                mime: "image/png".to_owned(),
+                pixels: None,
+                uri: None,
+            }),
+        }]
+    };
+    let reply = h
+        .ask(WorkerRequest::Prompt {
+            id: PromptId([1; 16]),
+            content: image(core_schema::ids::BlobHash([9; 32])),
+        })
+        .await;
+    assert!(
+        matches!(&reply, Err(WorkerError::Refused(why)) if why.contains("no longer on the host")),
+        "{reply:?}"
+    );
+    let reply = h
+        .ask(WorkerRequest::Prompt {
+            id: PromptId([2; 16]),
+            content: image(stored.hash),
+        })
+        .await;
+    assert!(
+        matches!(
+            reply,
+            Ok(WorkerReply::PromptAccepted { .. } | WorkerReply::PromptQueued { .. })
+        ),
+        "{reply:?}"
+    );
+}

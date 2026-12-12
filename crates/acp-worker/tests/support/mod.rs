@@ -67,6 +67,7 @@ fn connector(
 
 pub(crate) struct Harness {
     pub(crate) store: MemEventStore,
+    pub(crate) blobs: MemBlobStore,
     pub(crate) logs: Arc<Mutex<Vec<Log>>>,
     inputs: mpsc::UnboundedSender<Input>,
     frames: mpsc::UnboundedReceiver<FromWorker>,
@@ -98,9 +99,10 @@ impl Harness {
         let store = store.unwrap_or_else(|| MemEventStore::new(testkit::contract::origin(SESSION)));
         let logs = Arc::new(Mutex::new(Vec::new()));
         let agents = Agents::default();
+        let blobs = MemBlobStore::new(clock.clone());
         let ports = Ports {
             store: store.clone(),
-            blobs: MemBlobStore::new(clock.clone()),
+            blobs: blobs.clone(),
             clock,
             rng: Arc::new(SeqRng::new(7)),
         };
@@ -119,6 +121,7 @@ impl Harness {
         inputs.send(Input::Opened { conn: 1, sink }).unwrap();
         Self {
             store,
+            blobs,
             logs,
             inputs,
             frames,

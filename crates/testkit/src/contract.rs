@@ -461,6 +461,9 @@ pub async fn blob_store<S: BlobStore>(store: &S) {
     );
     assert_eq!(store.get(empty.hash, 0).await, Err(PortError::NotFound));
     assert_eq!(store.get(a.hash, a.size).await.unwrap(), big);
+    // Kept: only what is there.
+    assert_eq!(store.keep(a.hash).await, Ok(true));
+    assert_eq!(store.keep(empty.hash).await, Ok(false));
     assert_eq!(store.sweep(marked, Duration::ZERO).await.unwrap(), 0);
     // A swept blob can be stored again.
     assert_eq!(
