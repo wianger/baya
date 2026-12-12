@@ -24,7 +24,9 @@ use crate::ids::{
 };
 use crate::worker::{ConfigValue, CoordOutcome, WorkerError, WorkerReply};
 
-/// Most hops a probe travels before it is taken for "no cycle".
+/// Most hops a probe travels before it is taken for "no cycle", the first
+/// time; a wait probed again goes twice as far each time, up to
+/// `u8::MAX`.
 pub const PROBE_HOPS: u8 = 16;
 
 /// One Ch0 frame.
@@ -317,6 +319,15 @@ pub enum Notice {
     /// The agents the host can start, to a client after its first
     /// [`Notice::Welcome`]. [`Notice::Repos`] follows it too.
     Agents(Vec<String>),
+    /// From a host: its session `caller` gives way in `cycle`, a deadlock
+    /// found after its waits were made, and no longer waits for `target`, a
+    /// session of the receiver. The waits it forwarded there end, answered
+    /// as deadlocked.
+    Withdraw {
+        caller: SessionRef,
+        target: SessionRef,
+        cycle: Vec<SessionRef>,
+    },
 }
 
 /// Who the sending host is and which other hosts the receiver can reach.
@@ -379,6 +390,10 @@ pub struct Probe {
     /// Every session the chain went through, `origin` first.
     pub path: Vec<SessionRef>,
     pub hops_left: u8,
+    /// Follow only waits already made: a wait probed again, in the
+    /// background, never acts on a wait still being admitted, which its
+    /// own probes settle.
+    pub settled_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

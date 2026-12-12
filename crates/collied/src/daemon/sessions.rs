@@ -26,7 +26,7 @@ use core_schema::worker::CoordOutcome;
 use tokio::time::Instant;
 
 use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, TREE_QUOTA, Then, To, Wait, random};
-use crate::arbiter::{Answer, Chase, Ticket};
+use crate::arbiter::{Answer, Chase, Ticket, Waits};
 use crate::collab::{self, Until};
 
 /// How much longer than a forwarded wait's limit this host waits for the
@@ -196,9 +196,18 @@ where
         target: SessionRef,
         then: Then,
     ) -> bool {
-        match self.arbiter.chase(target, origin, &[]) {
+        match self.arbiter.chase(target, origin, &[], Waits::All) {
             Chase::Open(paths) if !paths.is_empty() => {
-                let probes = self.probe(origin, &[origin], paths, core_schema::control::PROBE_HOPS);
+                // Proposed while the probes run, so a wait closing the same
+                // cycle at the same moment meets this one in its own chase.
+                self.arbiter.propose(then.ticket(), target);
+                let probes = self.probe(
+                    origin,
+                    &[origin],
+                    paths,
+                    core_schema::control::PROBE_HOPS,
+                    Waits::All,
+                );
                 let msgs = self.msgs.clone();
                 let generation = self.conns.get(&then.ticket().session).map(|c| c.generation);
                 tokio::spawn(async move {
@@ -564,6 +573,7 @@ where
         self.waits.insert(
             caller.to,
             Wait {
+                caller: caller.who,
                 target,
                 until,
                 wake_on_blocked,

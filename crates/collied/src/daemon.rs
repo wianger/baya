@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod clients;
+mod deadlocks;
 mod front;
 mod hosts;
 mod sessions;
@@ -64,6 +65,8 @@ const LAUNCH_SCAN: Duration = Duration::from_millis(100);
 /// a worker stores a blob before it writes the event that references it.
 const GC_EVERY: Duration = Duration::from_hours(1);
 const GC_GRACE: Duration = Duration::from_mins(15);
+/// How often waits are looked over for one due a background probe.
+const REPROBE_TICK: Duration = Duration::from_secs(1);
 
 /// What the daemon saw happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +142,8 @@ struct Retry {
 }
 
 struct Wait {
+    /// The session that waits, here or on the host that asked.
+    caller: SessionRef,
     target: SessionId,
     until: Until,
     wake_on_blocked: bool,
@@ -281,6 +286,11 @@ enum Msg {
     },
     /// Changes to the Inbox have settled: the clients hear of them.
     FlushInbox,
+    /// The background probes of a wait came back.
+    Reprobed {
+        ticket: Ticket,
+        cycle: Option<Vec<SessionRef>>,
+    },
     /// An update of a session's index finished.
     Indexed(SessionId),
     /// Where a session stands, as its worker answered.
@@ -466,6 +476,9 @@ pub struct Daemon<I> {
     /// This host's agents' session waits forwarded to other hosts and not
     /// answered yet, with the asking worker's connection.
     forwards: BTreeMap<Ticket, Option<u64>>,
+    /// This host's waits whose chains leave it, and when each is probed
+    /// again.
+    reprobes: BTreeMap<Ticket, deadlocks::Reprobe>,
     /// The last turn each caller's prompt reached each target in.
     delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
@@ -601,6 +614,7 @@ pub async fn open<I>(
         members,
         waits: BTreeMap::new(),
         forwards: BTreeMap::new(),
+        reprobes: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
         rows,
@@ -683,6 +697,7 @@ where
         let mut scans = tokio::time::interval(self.settings.scan_every);
         let mut launches = tokio::time::interval(LAUNCH_SCAN);
         let mut collections = tokio::time::interval(GC_EVERY);
+        let mut reprobes = tokio::time::interval(REPROBE_TICK);
         loop {
             let barrier = self.barrier.as_ref().map(|(_, deadline)| *deadline);
             tokio::select! {
@@ -694,6 +709,7 @@ where
                 }
                 _ = launches.tick(), if !self.spawning.is_empty() => self.scan().await,
                 _ = collections.tick() => self.collect_garbage(),
+                _ = reprobes.tick() => self.reprobe(),
                 () = sleep_until(barrier), if barrier.is_some() => self.barrier_expired(),
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else { return };
@@ -1021,17 +1037,23 @@ where
             // one makes any more.
             Msg::Chased {
                 then, generation, ..
-            } if self.conns.get(&then.ticket().session).map(|c| c.generation) != generation => {}
-            Msg::Chased { then, cycle, .. } => match (cycle, then) {
-                (Some(cycle), then) => {
-                    self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
+            } if self.conns.get(&then.ticket().session).map(|c| c.generation) != generation => {
+                self.arbiter.settled(then.ticket());
+            }
+            Msg::Chased { then, cycle, .. } => {
+                self.arbiter.settled(then.ticket());
+                match (cycle, then) {
+                    (Some(cycle), then) => {
+                        self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
+                    }
+                    (None, Then::Resource(ticket, request)) => {
+                        self.resource(ticket, request, true).await;
+                    }
+                    (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
                 }
-                (None, Then::Resource(ticket, request)) => {
-                    self.resource(ticket, request, true).await;
-                }
-                (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
-            },
+            }
             Msg::Expired { to, generation } => self.expired(to, generation),
+            Msg::Reprobed { ticket, cycle } => self.reprobed(ticket, cycle),
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
             Msg::Roster { peers, paths } => self.roster_changed(peers, paths),

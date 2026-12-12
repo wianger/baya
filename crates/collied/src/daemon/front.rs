@@ -236,24 +236,37 @@ where
                 }
             }
             Control::Reply { id, body } => self.call_replied(peer, id, body),
-            Control::Notice(Notice::Repos(aliases)) if conn.peer.role == PeerRole::Host => {
-                let host = conn.peer.id;
-                self.repos_heard(host, aliases);
+            Control::Notice(notice) => {
+                let from = (conn.peer.role, conn.peer.id);
+                self.notice(peer, from, notice);
+            }
+        }
+    }
+
+    /// A notice from peer `peer`, of role and ID `from`.
+    fn notice(&mut self, peer: u64, (role, id): (PeerRole, DeviceId), notice: Notice) {
+        match notice {
+            Notice::Repos(aliases) if role == PeerRole::Host => self.repos_heard(id, aliases),
+            Notice::Withdraw {
+                caller,
+                target,
+                cycle,
+            } if role == PeerRole::Host && caller.host == id => {
+                self.withdrawn(peer, caller, target, &cycle);
             }
             // The network tells this host whom it reaches and how; approvals
             // are a host's to tell its clients.
-            Control::Notice(
-                Notice::Welcome(_)
-                | Notice::Path(_)
-                | Notice::Repos(_)
-                | Notice::Approvals(_)
-                | Notice::Approval(_)
-                | Notice::Cancel { .. }
-                | Notice::Sessions(_)
-                | Notice::Session(_)
-                | Notice::SessionGone(_)
-                | Notice::Agents(_),
-            ) => {}
+            Notice::Welcome(_)
+            | Notice::Path(_)
+            | Notice::Repos(_)
+            | Notice::Approvals(_)
+            | Notice::Approval(_)
+            | Notice::Cancel { .. }
+            | Notice::Sessions(_)
+            | Notice::Session(_)
+            | Notice::SessionGone(_)
+            | Notice::Agents(_)
+            | Notice::Withdraw { .. } => {}
         }
     }
 

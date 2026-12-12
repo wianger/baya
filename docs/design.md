@@ -683,9 +683,9 @@ CI 上 term-vt 的 `backlog` proptest 偶发 SIGABRT：Ghostty（固定提交 a8
 - 死锁检测：
   - 等待图的顶点改为 `SessionRef`。一条边归等待者的主机所有：对他机会话的 `session_wait`，在转发出去的等待持续期间，是等待者主机图中的一条边；目标主机不记录它。
   - 新边入图之前由等待者的主机检查，包括本机等待、资源的 `claim` / `wait` 和跨机 `session_wait`。`Arbiter::chase` 从目标（或资源持有者）出发：本机就成环，立即返回 `Deadlock`；走出本机的路径各发一个探针。
-  - 探针为 `Probe{origin, target, path, hops_left}`：`path` 以 `origin` 开头、以 `target` 结尾，`hops_left` 从 16 起。收到探针的主机从 `target` 出发、避开 `path` 上已走过的会话继续走：成环就回答 `Cycle(path + 本机段)`，走出本机就转发，跳数减 1。
+  - 探针为 `Probe{origin, target, path, hops_left, settled_only}`：`path` 以 `origin` 开头、以 `target` 结尾，`hops_left` 从 16 起。收到探针的主机从 `target` 出发、避开 `path` 上已走过的会话继续走：成环就回答 `Cycle(path + 本机段)`，走出本机就转发，跳数减 1。
   - 每个探针的时限是 2 s 乘以它还可走的跳数，相当于每跳 2 s。超时、跳数用尽或连不上，一律按无环处理。
-  - 全部无环后，请求只做本机检查再执行一次（等待期间状态可能已变）。边只在检查通过后才入图，所以并发探针永远看不到一条随后被拒的边：不会误报。两条同时闭合同一环的边可能互相看不见，这是允许的漏报。
+  - 全部无环后，请求只做本机检查再执行一次（等待期间状态可能已变）。准入中的边在探针在途期间登记为“提议”（见 Phase E-D 第二步），其后的漏报由后台重探补上。
 - `Settings.worker`：acp-worker 的路径由进程入口给出（cockpitd 用自身旁边的那个），守护核心不再自己读 `current_exe`。这样测试里在进程内运行的守护进程也能拉起真实 worker。假 Agent 的脚本从 16 轮加到 64 轮，长会话不再跑出脚本。
 - 测试：
   - arbiter 单测：`chase` 在跨机边处停下、跳过已探过的会话、能从远端起点找回环。
@@ -1256,3 +1256,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 
 - `session_wait`、资源 `wait` 与话题 `wait` 都可带 `timeout_s`（1 s 到一天，`WaitLimit`），用完即以 `CoordOutcome::TimedOut` 结束；不带则一直等（人工审批可能要几小时）。只结束等待：会话持有的资源原样保留。
 - 时限由提供等待的主机执行：资源与话题等待在 arbiter（`withdraw` 只撤这一张票），会话等待在服务它的主机（转发的等待带着时限过去）。调用方主机另起一个晚 5 s 的保底计时，对方主机或链路卡住时照样结束；对方的迟到回答随即丢弃。worker 断开或重连时，它转发出去的等待一并作废。
+
+### 2026-12-12 · Phase E-D 第二步：环在事后成形也能发现（三方决定）
+
+- 准入：新等待（资源 `claim` / `wait`、跨机 `session_wait`）的探针在途期间，它在 arbiter 中登记为提议（`propose` / `settled`，按请求票据）。新等待的追踪（`Waits::All`）看得到提议，所以两条同时闭合同一环的边至少一条撞上另一条而拒绝自己；两条都可能被拒，因为都还没入图，拒绝不撤走任何东西。e2e：两台主机上的 R 与 D 同时互相等待，至少一方得到 `Deadlock`，另一方随之结束。
+- 后台重探：本机每条已入图且等待链走出本机的等待，入图 2 s 后重探，此后间隔翻倍到 60 s，跳数从 16 翻倍到 255。重探的探针带 `settled_only`，各主机只沿已入图的等待走（`Waits::Made`）：准入中的等待由它自己的探针负责。补上的是连不上的主机、跳数不够和探针在途时闭合的环。
+- 受害者：重探找到环时，环中最大的 `SessionRef` 让路，无论哪台主机先找到，都是同一个。它所在的主机结束它指向环中下一会话的全部等待（`Arbiter::edges_toward`），以 `Deadlock{cycle}` 回答，持有不变；其中转发出去的会话等待，经 `Notice::Withdraw{caller, target, cycle}` 在对方主机同样以 `Deadlock` 结束（对方的 `Wait` 为此记下 `caller`），迟到的回答由调用方丢弃。环跨机时，环上每条边的等待链都走出各自主机，所以受害者的主机自己也会重探到它。
+- 给 Agent 的文字不再假定是在开始时拒绝：“Not waiting for …: sessions … would wait for each other forever. What this session holds, it still holds.”，工具说明也注明事后发现的死锁会结束等待。`WIRE_HASH` 与 `hello.bin` 随之更新，`EVENTS_HASH` 不变。

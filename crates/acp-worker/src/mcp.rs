@@ -5,8 +5,8 @@
 //! - `claim {resource}`: take a resource now, or learn who holds it;
 //! - `release {resource}`;
 //! - `wait {resource}`: wait until the resource is free and take it
-//!   (refused at once if that would deadlock), or `wait {topic}`: wait for
-//!   the next message posted there;
+//!   (refused at once if that would deadlock, ended if a deadlock is found
+//!   later), or `wait {topic}`: wait for the next message posted there;
 //! - `notify {topic, message}`: post to everyone waiting on the topic.
 //!
 //! Other sessions of the caller's tree, on any host of the Trust Ring:
@@ -213,7 +213,7 @@ fn coord_tools() -> Value {
         },
         {
             "name": "wait",
-            "description": "Wait until a resource is free and take it (refused at once if waiting would deadlock), or wait for the next message on a topic. Give exactly one of resource and topic.",
+            "description": "Wait until a resource is free and take it (refused at once if waiting would deadlock, and ended if a deadlock through it is found later), or wait for the next message on a topic. Give exactly one of resource and topic.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -278,7 +278,7 @@ fn session_tools() -> Value {
         },
         {
             "name": "session_wait",
-            "description": "Wait until a session's turn ends (by default the last one you started there) or until it is idle. With wake_on_blocked, returns early when it needs a person's approval.",
+            "description": "Wait until a session's turn ends (by default the last one you started there) or until it is idle. With wake_on_blocked, returns early when it needs a person's approval. Refused at once if waiting would deadlock, and ended if a deadlock through it is found later.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -527,7 +527,7 @@ fn outcome_text(
             let cycle: Vec<String> = cycle.iter().map(SessionRef::text).collect();
             (
                 format!(
-                    "Refused: waiting for {subject} would deadlock sessions {}.",
+                    "Not waiting for {subject}: sessions {} would wait for each other forever. What this session holds, it still holds.",
                     cycle.join(" → ")
                 ),
                 true,

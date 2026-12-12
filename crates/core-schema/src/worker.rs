@@ -246,8 +246,9 @@ pub enum CoordOutcome {
     Busy {
         holder: SessionId,
     },
-    /// The wait would deadlock, or the claim could never succeed: the
-    /// sessions in the cycle, possibly on several hosts.
+    /// The wait would deadlock, or did and was ended for it, or the claim
+    /// could never succeed: the sessions in the cycle, possibly on several
+    /// hosts.
     Deadlock {
         cycle: Vec<SessionRef>,
     },

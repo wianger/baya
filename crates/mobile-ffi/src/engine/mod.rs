@@ -947,6 +947,8 @@ impl<D: Dialer> State<D> {
                     self.dirty_approvals();
                 }
             }
+            // Between hosts only.
+            Notice::Withdraw { .. } => {}
         }
     }
 

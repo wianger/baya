@@ -245,7 +245,7 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
     for turn in 2..=6_u8 {
         d_client.prompt_text(turn, &claim).await;
         let said = d_client.said(TurnId(turn.into()), "reply-").await;
-        if deadlocked.is_none() && said.contains("would deadlock") {
+        if deadlocked.is_none() && said.contains("would wait for each other forever") {
             deadlocked = Some(said);
         }
     }

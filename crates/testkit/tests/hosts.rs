@@ -392,7 +392,7 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
         let asked = Instant::now();
         e_client.prompt_text(turn, &claim).await;
         let said = e_client.said(TurnId(turn.into()), "reply-").await;
-        if deadlocked.is_none() && said.contains("would deadlock") {
+        if deadlocked.is_none() && said.contains("would wait for each other forever") {
             deadlocked = Some((said, asked.elapsed()));
         }
     }
@@ -413,6 +413,29 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
     assert!(said.contains("turn 2 ended"), "{said}");
     let said = root.call("release", json!({ "resource": "res" })).await;
     assert!(said.starts_with("Released res"), "{said}");
+
+    // R and D, on two hosts, start waiting for each other at once: each
+    // wait, while its probes run, is in the other's way, so at least one
+    // is told; the other ends with it.
+    let r_turn = root
+        .start("session_wait", &json!({ "session": d.text(), "turn": 3 }))
+        .await;
+    d_client
+        .prompt_text(
+            3,
+            &call(
+                "session_wait",
+                &json!({ "session": me.text(), "turn": r_turn }),
+            ),
+        )
+        .await;
+    let r_said = root.client.said(TurnId(r_turn.into()), "reply-").await;
+    let d_said = d_client.said(TurnId(3), "reply-").await;
+    let forever = "would wait for each other forever";
+    assert!(
+        r_said.contains(forever) || d_said.contains(forever),
+        "R: {r_said}\nD: {d_said}"
+    );
 }
 
 /// Each level spawns the next on the other host: the fourth is refused.

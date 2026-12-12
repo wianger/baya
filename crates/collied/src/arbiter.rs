@@ -48,6 +48,27 @@ pub enum Chase {
     Open(Vec<Vec<SessionRef>>),
 }
 
+/// Which waits a chase follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// Made and still being admitted: what a new wait's own probes see, so
+    /// two waits closing one cycle at once cannot both miss it.
+    All,
+    /// Made only: what a wait probed again in the background sees. A wait
+    /// being admitted is its own probes' to settle.
+    Made,
+}
+
+/// A wait of a session of this host: what to end when it is the one a
+/// deadlock found later has to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// A queued resource wait.
+    Resource(Ticket),
+    /// A `session_wait`, here or forwarded.
+    Session(Ticket),
+}
+
 /// A change to the lock table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -64,6 +85,9 @@ pub struct Arbiter {
     listeners: BTreeMap<String, Vec<Ticket>>,
     /// `session_wait`s: who waits for which session, here or elsewhere.
     session_waits: BTreeMap<Ticket, SessionRef>,
+    /// Waits being admitted, while their probes run: who would wait for
+    /// whom.
+    proposed: BTreeMap<Ticket, SessionRef>,
     changes: Vec<Change>,
 }
 
@@ -76,6 +100,7 @@ impl Arbiter {
             queues: BTreeMap::new(),
             listeners: BTreeMap::new(),
             session_waits: BTreeMap::new(),
+            proposed: BTreeMap::new(),
             changes: Vec::new(),
         }
     }
@@ -204,6 +229,53 @@ impl Arbiter {
         found
     }
 
+    /// `ticket` asks to wait for `target`, and its probes go out: until
+    /// [`Self::settled`], other new waits' chases see it.
+    pub fn propose(&mut self, ticket: Ticket, target: SessionRef) {
+        self.proposed.insert(ticket, target);
+    }
+
+    /// The probes of `ticket`'s proposed wait came back.
+    pub fn settled(&mut self, ticket: Ticket) {
+        self.proposed.remove(&ticket);
+    }
+
+    /// Every wait made by a session of this host, with the session it waits
+    /// for: what the background probes go over.
+    #[must_use]
+    pub fn made(&self) -> Vec<(Ticket, SessionRef)> {
+        let queued = self.queues.iter().filter_map(|(resource, waiters)| {
+            let holder = self.me(*self.holders.get(resource)?);
+            Some(waiters.iter().map(move |t| (*t, holder)))
+        });
+        queued
+            .flatten()
+            .chain(self.session_waits.iter().map(|(t, target)| (*t, *target)))
+            .collect()
+    }
+
+    /// The waits of `session` that point at `next`, in ticket order.
+    #[must_use]
+    pub fn edges_toward(&self, session: SessionId, next: SessionRef) -> Vec<Edge> {
+        let mut edges: Vec<Edge> = self
+            .queues
+            .iter()
+            .filter(|(resource, _)| self.holders.get(*resource).map(|h| self.me(*h)) == Some(next))
+            .flat_map(|(_, waiters)| waiters.iter().filter(|t| t.session == session))
+            .map(|t| Edge::Resource(*t))
+            .chain(
+                self.session_waits
+                    .iter()
+                    .filter(|(t, target)| t.session == session && **target == next)
+                    .map(|(t, _)| Edge::Session(*t)),
+            )
+            .collect();
+        edges.sort_by_key(|e| match e {
+            Edge::Resource(t) | Edge::Session(t) => *t,
+        });
+        edges
+    }
+
     /// The `session_wait` behind `ticket` is over.
     pub fn session_waited(&mut self, ticket: Ticket) {
         self.session_waits.remove(&ticket);
@@ -241,6 +313,7 @@ impl Arbiter {
         }
         self.listeners.retain(|_, listeners| !listeners.is_empty());
         self.session_waits.retain(|t, _| t.session != session);
+        self.proposed.retain(|t, _| t.session != session);
         let mut answers = Vec::new();
         for resource in self.held_by(session) {
             answers.extend(self.free(&resource));
@@ -260,6 +333,7 @@ impl Arbiter {
         }
         self.listeners.retain(|_, listeners| !listeners.is_empty());
         self.session_waits.retain(|t, _| t.session != session);
+        self.proposed.retain(|t, _| t.session != session);
     }
 
     fn hold(&mut self, resource: String, to: SessionId) {
@@ -304,8 +378,9 @@ impl Arbiter {
     }
 
     /// The sessions a session of this host waits for, directly: holders of
-    /// what it waits on and the sessions it waits for.
-    fn waits_for(&self, from: SessionId) -> BTreeSet<SessionRef> {
+    /// what it waits on and the sessions it waits for, and with
+    /// [`Waits::All`] those it is about to.
+    fn waits_for(&self, from: SessionId, waits: Waits) -> BTreeSet<SessionRef> {
         let holders = self
             .queues
             .iter()
@@ -316,22 +391,33 @@ impl Arbiter {
             .iter()
             .filter(|(t, _)| t.session == from)
             .map(|(_, target)| *target);
-        holders.chain(targets).collect()
+        let proposed = self
+            .proposed
+            .iter()
+            .filter(|(t, _)| waits == Waits::All && t.session == from)
+            .map(|(_, target)| *target);
+        holders.chain(targets).chain(proposed).collect()
     }
 
     /// A chain of this host's waits from `start` back to `origin`.
     fn cycle(&self, start: SessionRef, origin: SessionId) -> Option<Vec<SessionRef>> {
-        match self.chase(start, self.me(origin), &[]) {
+        match self.chase(start, self.me(origin), &[], Waits::All) {
             Chase::Cycle(path) => Some(path),
             Chase::Open(_) => None,
         }
     }
 
-    /// Follows the waits from `start`, looking for `origin`, never through
-    /// a session of `avoid` (where a probe has been already). A cycle
-    /// found here wins over paths that leave the host.
+    /// Follows `waits` from `start`, looking for `origin`, never through a
+    /// session of `avoid` (where a probe has been already). A cycle found
+    /// here wins over paths that leave the host.
     #[must_use]
-    pub fn chase(&self, start: SessionRef, origin: SessionRef, avoid: &[SessionRef]) -> Chase {
+    pub fn chase(
+        &self,
+        start: SessionRef,
+        origin: SessionRef,
+        avoid: &[SessionRef],
+        waits: Waits,
+    ) -> Chase {
         let mut seen: BTreeSet<SessionRef> = avoid.iter().copied().collect();
         let mut open = Vec::new();
         let mut stack = vec![vec![start]];
@@ -347,7 +433,7 @@ impl Arbiter {
                 open.push(path);
                 continue;
             }
-            for next in self.waits_for(last.session) {
+            for next in self.waits_for(last.session, waits) {
                 let mut longer = path.clone();
                 longer.push(next);
                 stack.push(longer);
@@ -612,20 +698,95 @@ mod tests {
         assert_eq!(arb.request(t(B, 1), wait("x")), Vec::new());
         // From B the waits lead off the host by way of A.
         assert_eq!(
-            arb.chase(r(B), far(B), &[]),
+            arb.chase(r(B), far(B), &[], Waits::All),
             Chase::Open(vec![vec![r(B), r(A), far(C)]])
         );
         // Not past where a probe has been.
-        assert_eq!(arb.chase(r(B), far(B), &[r(A)]), Chase::Open(Vec::new()));
+        assert_eq!(
+            arb.chase(r(B), far(B), &[r(A)], Waits::All),
+            Chase::Open(Vec::new())
+        );
         // A probe from the far session C finds the way back to it.
         assert_eq!(
-            arb.chase(r(B), far(C), &[]),
+            arb.chase(r(B), far(C), &[], Waits::All),
             Chase::Cycle(vec![r(B), r(A), far(C)])
         );
         // On its own, the arbiter sees no cycle through the other host.
         assert_eq!(
             arb.request(t(C, 1), claim("x")),
             vec![answer(t(C, 1), CoordOutcome::Busy { holder: A })]
+        );
+    }
+
+    #[test]
+    fn a_proposed_wait_is_seen_by_new_waits_only() {
+        const ELSEWHERE: DeviceId = DeviceId::from_static("d14");
+        let far = SessionRef {
+            host: ELSEWHERE,
+            session: C,
+        };
+        // Where a probe started.
+        let origin = SessionRef {
+            host: ELSEWHERE,
+            session: B,
+        };
+        let mut arb = Arbiter::new(HOST);
+        // A's wait for the far C is being admitted.
+        arb.propose(t(A, 1), far);
+        assert_eq!(
+            arb.chase(r(A), origin, &[], Waits::All),
+            Chase::Open(vec![vec![r(A), far]])
+        );
+        assert_eq!(
+            arb.chase(r(A), origin, &[], Waits::Made),
+            Chase::Open(Vec::new())
+        );
+        assert_eq!(arb.made(), Vec::new());
+        // Its probes came back: it is made, or not, by the caller.
+        arb.settled(t(A, 1));
+        assert_eq!(
+            arb.chase(r(A), origin, &[], Waits::All),
+            Chase::Open(Vec::new())
+        );
+        assert_eq!(arb.wait_for_session(t(A, 1), far), Ok(()));
+        assert_eq!(arb.made(), vec![(t(A, 1), far)]);
+        // A session that is gone proposes nothing.
+        arb.propose(t(B, 1), far);
+        arb.gone(B);
+        assert_eq!(
+            arb.chase(r(B), origin, &[], Waits::All),
+            Chase::Open(Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_waits_of_a_session_toward_another_are_found() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("x"));
+        arb.request(t(A, 2), claim("y"));
+        assert_eq!(arb.request(t(B, 3), wait("y")), Vec::new());
+        assert_eq!(arb.request(t(B, 1), wait("x")), Vec::new());
+        assert_eq!(arb.wait_for_session(t(B, 2), r(A)), Ok(()));
+        assert_eq!(arb.wait_for_session(t(B, 4), r(C)), Ok(()));
+        assert_eq!(
+            arb.edges_toward(B, r(A)),
+            vec![
+                Edge::Resource(t(B, 1)),
+                Edge::Session(t(B, 2)),
+                Edge::Resource(t(B, 3)),
+            ]
+        );
+        assert_eq!(arb.edges_toward(A, r(B)), Vec::new());
+        let mut made = arb.made();
+        made.sort();
+        assert_eq!(
+            made,
+            vec![
+                (t(B, 1), r(A)),
+                (t(B, 2), r(A)),
+                (t(B, 3), r(A)),
+                (t(B, 4), r(C))
+            ]
         );
     }
 

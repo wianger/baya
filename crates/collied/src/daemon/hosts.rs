@@ -31,7 +31,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use super::{Daemon, Msg};
-use crate::arbiter::Chase;
+use crate::arbiter::{Chase, Waits};
 
 /// How long one hop of a probe may take.
 pub const PROBE_HOP: Duration = Duration::from_secs(2);
@@ -319,6 +319,7 @@ where
         prefix: &[SessionRef],
         paths: Vec<Vec<SessionRef>>,
         hops_left: u8,
+        waits: Waits,
     ) -> impl Future<Output = Option<Vec<SessionRef>>> + Send + 'static {
         let deadline = PROBE_HOP * u32::from(hops_left);
         let mut replies = JoinSet::new();
@@ -332,6 +333,7 @@ where
                     target,
                     path,
                     hops_left,
+                    settled_only: waits == Waits::Made,
                 }),
             );
             replies.spawn(tokio::time::timeout(deadline, reply));
@@ -354,13 +356,21 @@ where
         if *target != probe.target || target.host != self.host || probe.hops_left == 0 {
             return self.replied(peer, id, Reply::Probed(Probed::Clear));
         }
-        match self.arbiter.chase(probe.target, probe.origin, prefix) {
+        let waits = if probe.settled_only {
+            Waits::Made
+        } else {
+            Waits::All
+        };
+        match self
+            .arbiter
+            .chase(probe.target, probe.origin, prefix, waits)
+        {
             Chase::Cycle(path) => {
                 let cycle = prefix.iter().copied().chain(path).collect();
                 self.replied(peer, id, Reply::Probed(Probed::Cycle(cycle)));
             }
             Chase::Open(paths) if !paths.is_empty() && probe.hops_left > 1 => {
-                let probes = self.probe(probe.origin, prefix, paths, probe.hops_left - 1);
+                let probes = self.probe(probe.origin, prefix, paths, probe.hops_left - 1, waits);
                 let msgs = self.msgs.clone();
                 tokio::spawn(async move {
                     let reply = Reply::Probed(probes.await.map_or(Probed::Clear, Probed::Cycle));
