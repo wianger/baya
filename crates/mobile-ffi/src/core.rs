@@ -827,6 +827,13 @@ impl CollieCore {
         Ok(ticket)
     }
 
+    /// No one waits for the blob [`CollieCore::fetch_blob`] returned
+    /// `ticket` for any more: the host stops sending it, and
+    /// [`CoreListener::on_blob`] is not called for it.
+    pub fn cancel_fetch(&self, ticket: u64) {
+        self.engine.cancel_fetch(ticket);
+    }
+
     /// Follows `host`'s terminal list.
     ///
     /// # Errors

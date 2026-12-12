@@ -7,11 +7,15 @@
 //! - A blob is read whole, refused unless it hashes right and has the size
 //!   its reference gives, and sent in [`CHUNK`]s, taking turns with the
 //!   other blobs on their way; requests that come meanwhile are answered
-//!   between chunks. A cancelled blob sends nothing more.
+//!   between chunks. Past [`SENDING`] blobs on their way, the next ones
+//!   wait their turn unread, while every other request is still answered.
+//!   A cancelled blob, on its way or waiting, sends nothing more.
 //! - An upload is collected up to the size announced, which may not pass
 //!   [`MAX_UPLOAD`], and stored; the client references it in its prompt.
 
 use std::collections::VecDeque;
+
+use core_schema::ids::BlobHash;
 
 use core_ports::{BlobStore, EventStore as _, TerminalRuntime};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_PAGE, MAX_UPLOAD, PAGE_BYTES};
@@ -23,8 +27,11 @@ use tokio::sync::mpsc::error::TryRecvError;
 use super::terms::Terms;
 use super::{Pipe, send};
 
-/// The most blobs on their way at once; past them, requests wait.
+/// The most blobs on their way at once; past them, blobs wait.
 const SENDING: usize = 4;
+
+/// The most blobs waiting for their turn: more is a client gone wrong.
+const WAITING: usize = 1024;
 
 /// Serves a client's Bulk until it ends.
 ///
@@ -43,19 +50,31 @@ where
     R::Events: 'static,
 {
     let mut sending: VecDeque<Sending> = VecDeque::new();
+    let mut waiting_blobs: VecDeque<(u32, BlobHash, u64)> = VecDeque::new();
     loop {
-        // While blobs go out, a request is taken only if one is waiting,
-        // and none once [`SENDING`] blobs are on their way.
+        // A blob waiting starts as soon as fewer are on their way.
+        while sending.len() < SENDING
+            && let Some((id, hash, size)) = waiting_blobs.pop_front()
+        {
+            match blobs.get(hash, size).await {
+                Ok(bytes) => sending.push_back(Sending { id, bytes, at: 0 }),
+                Err(e) => {
+                    let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
+                    if !send(&pipe.tx, &BulkDown { id, body }).await {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // While blobs go out, a request is taken only if one is waiting.
         let waiting = if sending.is_empty() {
             Some(pipe.rx.recv().await)
-        } else if sending.len() < SENDING {
+        } else {
             match pipe.rx.try_recv() {
                 Ok(frame) => Some(Some(frame)),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(None),
             }
-        } else {
-            None
         };
         let frame = match waiting {
             Some(Some(frame)) => frame,
@@ -80,16 +99,13 @@ where
                     .unwrap_or_else(BulkBody::Failed);
                 send(&pipe.tx, &BulkDown { id, body }).await
             }
-            BulkUp::Blob { id, hash, size } => match blobs.get(hash, size).await {
-                Ok(bytes) => {
-                    sending.push_back(Sending { id, bytes, at: 0 });
-                    true
+            BulkUp::Blob { id, hash, size } => {
+                if waiting_blobs.len() >= WAITING {
+                    return Err(format!("more than {WAITING} blobs asked for at once"));
                 }
-                Err(e) => {
-                    let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
-                    send(&pipe.tx, &BulkDown { id, body }).await
-                }
-            },
+                waiting_blobs.push_back((id, hash, size));
+                true
+            }
             BulkUp::Put { id, mime, size } => {
                 let bytes = upload(&mut pipe, id, size).await?;
                 let body = match blobs.put(bytes, mime).await {
@@ -116,6 +132,7 @@ where
             }
             BulkUp::Cancel { id } => {
                 sending.retain(|blob| blob.id != id);
+                waiting_blobs.retain(|(waiting, ..)| *waiting != id);
                 true
             }
         };

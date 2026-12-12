@@ -221,6 +221,7 @@ pub(crate) enum Msg {
         hash: BlobHash,
         size: u64,
     },
+    CancelFetch(u64),
     Term(terms::TermMsg),
     // From links.
     DialFailed {
@@ -361,6 +362,12 @@ impl Engine {
             hash,
             size,
         });
+    }
+
+    /// No one waits for the blob [`Engine::fetch`] asked with `ticket` any
+    /// more: the host stops sending it, and nothing is told of it.
+    pub fn cancel_fetch(&self, ticket: u64) {
+        self.send(Msg::CancelFetch(ticket));
     }
 
     /// Follows `host`'s terminal list.
@@ -594,6 +601,7 @@ impl<D: Dialer> State<D> {
                 hash,
                 size,
             } => self.fetch(host, ticket, hash, size),
+            Msg::CancelFetch(ticket) => self.cancel_fetch(ticket),
             Msg::Term(msg) => self.term(msg),
             Msg::DialFailed { target, failure } => {
                 if let Target::Seed(address) = target {

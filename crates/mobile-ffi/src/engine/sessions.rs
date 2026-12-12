@@ -289,6 +289,7 @@ impl<D: Dialer> State<D> {
                 BulkBody::Chunk(chunk),
             ) => {
                 if bytes.len() as u64 + chunk.len() as u64 > size {
+                    self.cancel_bulk(host, down.id);
                     return self.tell(Update::Fetched {
                         ticket,
                         result: Err(format!("the host sent more than {size} bytes")),
@@ -581,6 +582,23 @@ impl<D: Dialer> State<D> {
                 ticket,
                 result: Err("the link to the host ended".to_owned()),
             });
+        }
+    }
+
+    pub(super) fn cancel_fetch(&mut self, ticket: u64) {
+        let Some(&(host, id)) = self.sessions.bulk.iter().find_map(|(key, bulk)| {
+            matches!(bulk, Bulk::Fetch { ticket: t, .. } if *t == ticket).then_some(key)
+        }) else {
+            return;
+        };
+        self.sessions.bulk.remove(&(host, id));
+        self.cancel_bulk(host, id);
+    }
+
+    /// Asks `host` to send no more for Bulk request `id`.
+    fn cancel_bulk(&self, host: DeviceId, id: u32) {
+        if let Some(link) = self.hosts.get(&host).and_then(|h| h.link.as_ref()) {
+            let _ = link.bulk.send(BulkUp::Cancel { id });
         }
     }
 

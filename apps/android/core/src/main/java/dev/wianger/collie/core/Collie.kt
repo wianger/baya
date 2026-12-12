@@ -22,6 +22,7 @@ import dev.wianger.collie.ffi.TerminalException
 import dev.wianger.collie.ffi.UnreachedView
 import dev.wianger.collie.ffi.resetHosts
 import dev.wianger.collie.ffi.setTerminalFonts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -275,7 +276,8 @@ class Collie private constructor(
         cache.get(ref.blob)?.let { return Got.Ok(it) }
         val pulled =
             try {
-                blobs.await { core.fetchBlob(ref.host, ref.blob, ref.size.toULong()) }
+                // Not shown any more: the host stops sending it.
+                blobs.await(cancel = core::cancelFetch) { core.fetchBlob(ref.host, ref.blob, ref.size.toULong()) }
             } catch (e: CoreException) {
                 Got.Failed(e.message.orEmpty())
             }
@@ -370,7 +372,7 @@ class Collie private constructor(
 
     private suspend fun ask(call: () -> ULong): Outcome =
         try {
-            answers.await(call)
+            answers.await(call = call)
         } catch (e: CoreException) {
             Outcome.Refused(Why.Other, e.message.orEmpty())
         }
@@ -555,14 +557,28 @@ private class Waiters<T> {
     private val waiting = HashMap<ULong, CompletableDeferred<T>>()
     private val early = HashMap<ULong, T>()
 
-    suspend fun await(call: () -> ULong): T {
+    /**
+     * What [call]'s ticket comes to. Cancelled meanwhile, [cancel] is told
+     * the ticket no one waits for any more.
+     */
+    suspend fun await(
+        cancel: (ULong) -> Unit = {},
+        call: () -> ULong,
+    ): T {
         val deferred = CompletableDeferred<T>()
+        val ticket: ULong
         synchronized(this) {
-            val ticket = call()
+            ticket = call()
             early.remove(ticket)?.let { return it }
             waiting[ticket] = deferred
         }
-        return deferred.await()
+        try {
+            return deferred.await()
+        } catch (e: CancellationException) {
+            val unanswered = synchronized(this) { waiting.remove(ticket) != null }
+            if (unanswered) cancel(ticket)
+            throw e
+        }
     }
 
     fun settle(

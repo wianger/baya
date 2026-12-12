@@ -466,6 +466,17 @@ async fn drive(engine: &Engine, updates: &mut Updates, host: DeviceId, id: Sessi
     })
     .await;
     assert!(refused, "a wrong size is refused");
+    // Cancelled, a fetch is never answered; the next is.
+    engine.fetch(host, 8, hash, bytes.len() as u64);
+    engine.cancel_fetch(8);
+    engine.fetch(host, 9, hash, bytes.len() as u64);
+    let pulled = until(updates, |u| match u {
+        Update::Fetched { ticket: 8, .. } => panic!("a cancelled fetch was answered"),
+        Update::Fetched { ticket: 9, result } => Some(result.clone().unwrap()),
+        _ => None,
+    })
+    .await;
+    assert!(pulled == bytes, "the blob after a cancelled one");
 }
 
 /// The images agents said in an open session.

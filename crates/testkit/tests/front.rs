@@ -299,8 +299,9 @@ async fn three_chunks(bulk: &mut Stream) -> (BlobHash, u64) {
     (hash, bytes.len() as u64)
 }
 
-/// A page asked for while a blob goes out comes before the blob ends; a
-/// cancelled blob sends nothing more.
+/// A page asked for while a blob goes out comes before the blob ends,
+/// also past the blobs that go at once; a cancelled blob sends nothing
+/// more, on its way or waiting.
 async fn blobs_take_turns(bulk: &mut Stream, session: SessionId) {
     let (hash, size) = three_chunks(bulk).await;
     let sync = |id| BulkUp::Sync {
@@ -336,6 +337,32 @@ async fn blobs_take_turns(bulk: &mut Stream, session: SessionId) {
     // Nothing more of it: the next answer is the next request's.
     bulk.send(&sync(15)).await;
     assert_eq!(bulk.recv::<BulkDown>().await.id, 15);
+
+    // More blobs than go at once: a page still comes before any ends, and
+    // a blob still waiting for its turn can be cancelled.
+    for id in 20..26 {
+        bulk.send(&BulkUp::Blob { id, hash, size }).await;
+    }
+    bulk.send(&BulkUp::Cancel { id: 25 }).await;
+    bulk.send(&sync(30)).await;
+    let mut ended = Vec::new();
+    let mut paged = false;
+    while ended.len() < 5 {
+        let down: BulkDown = bulk.recv().await;
+        match down.body {
+            BulkBody::Chunk(_) => assert_ne!(down.id, 25, "a cancelled blob was sent"),
+            BulkBody::BlobEnd => {
+                assert!(paged, "the page waited for blob {}", down.id);
+                ended.push(down.id);
+            }
+            BulkBody::Page { .. } if down.id == 30 => paged = true,
+            other => panic!("{}: {other:?}", down.id),
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, [20, 21, 22, 23, 24]);
+    bulk.send(&sync(31)).await;
+    assert_eq!(bulk.recv::<BulkDown>().await.id, 31, "blob 25 was sent");
 }
 
 fn shell(unix: &str, windows: &str) -> Vec<String> {
