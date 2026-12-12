@@ -6,17 +6,21 @@ use core_ports::{
     BlobStore, Clock as _, EventStore, IndexStore, PortError, PortResult, SearchHit, SessionEntry,
     SessionMeta, SessionOrigin,
 };
-use core_schema::event::{BlobRef, EventKey, Persisted};
+use core_schema::event::{BlobRef, Event, EventKey, Persisted};
 use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, UnixMillis};
 
 use crate::clock::ManualClock;
+
+/// Which events a failing write has.
+type Picks = fn(&Event) -> bool;
 
 #[derive(Clone, Debug, Default)]
 struct Log {
     events: BTreeMap<EventKey, Persisted>,
     meta: Option<SessionMeta>,
-    /// Every write fails so, while set: a disk that is full or gone.
-    failing: Option<String>,
+    /// A write with an event the test picks fails so, while set: a disk
+    /// that is full or gone, at the moment that matters to the test.
+    failing: Option<(String, Picks)>,
 }
 
 /// One session's log with the same contract the SQLite store must meet
@@ -36,13 +40,13 @@ impl MemEventStore {
         }
     }
 
-    /// Makes every write fail with `why` from now on, or, with `None`,
-    /// succeed again.
+    /// Makes every write with an event `of` picks fail with `why` from now
+    /// on (`|_| true`: every write), or, with `None`, succeed again.
     ///
     /// # Panics
     /// A test holding the log panicked.
-    pub fn fail_writes(&self, why: Option<&str>) {
-        self.log.lock().unwrap().failing = why.map(str::to_owned);
+    pub fn fail_writes(&self, why: Option<&str>, of: Picks) {
+        self.log.lock().unwrap().failing = why.map(|why| (why.to_owned(), of));
     }
 }
 
@@ -74,7 +78,9 @@ impl EventStore for MemEventStore {
 
     async fn write(&self, events: Vec<Persisted>, meta: SessionMeta) -> PortResult<()> {
         let mut log = self.log.lock().unwrap();
-        if let Some(why) = &log.failing {
+        if let Some((why, of)) = &log.failing
+            && events.iter().any(|p| of(&p.event))
+        {
             return Err(PortError::Io(why.clone()));
         }
         check_meta(log.meta.as_ref(), &meta)?;

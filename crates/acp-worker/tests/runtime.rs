@@ -557,7 +557,11 @@ async fn a_prompt_that_cannot_be_written_is_refused() {
         None,
     );
     subscribe(&mut h).await;
-    h.store.fail_writes(Some("the disk is full"));
+    // Only the prompt's write fails: what the agent says as it starts is
+    // written whenever it comes.
+    h.store.fail_writes(Some("the disk is full"), |event| {
+        matches!(event, Event::PromptQueued(_))
+    });
     let reply = h
         .ask(WorkerRequest::Prompt {
             id: PromptId([1; 16]),
