@@ -25,7 +25,10 @@ use store_sqlite::{Stale, StoreRoot};
 pub struct Plan {
     _held: RootLock,
     pub stale: Vec<Stale>,
-    /// Workspaces of sessions about to go: kept, they may hold work.
+    /// Snapshots of sessions about to go: deleted with them, a snapshot is
+    /// disposable (design §6).
+    pub snapshots: Vec<PathBuf>,
+    /// Worktrees of sessions about to go: kept, they may hold work.
     pub kept: Vec<PathBuf>,
 }
 
@@ -65,17 +68,19 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
             "workers still run sessions whose logs would be deleted; stop them first:{running}"
         ));
     }
-    let kept = stale
-        .iter()
-        .flat_map(|s| {
-            ["worktrees", "snapshots"]
-                .map(|kind| root.join("workspaces").join(kind).join(hex(&s.session.0)))
-        })
-        .filter(|dir| dir.exists())
-        .collect();
+    let workspaces = |kind: &str| -> Vec<PathBuf> {
+        stale
+            .iter()
+            .map(|s| root.join("workspaces").join(kind).join(hex(&s.session.0)))
+            .filter(|dir| dir.exists())
+            .collect()
+    };
+    let snapshots = workspaces("snapshots");
+    let kept = workspaces("worktrees");
     Ok(Plan {
         _held: held,
         stale,
+        snapshots,
         kept,
     })
 }
@@ -95,8 +100,14 @@ impl Plan {
                 stale.mismatch.expected
             );
         }
+        if !self.snapshots.is_empty() {
+            text.push_str("Their snapshots, deleted with them:\n");
+            for dir in &self.snapshots {
+                let _ = writeln!(text, "  {}", dir.display());
+            }
+        }
         if !self.kept.is_empty() {
-            text.push_str("Kept, with any work in them:\n");
+            text.push_str("Their worktrees, kept with any work in them:\n");
             for dir in &self.kept {
                 let _ = writeln!(text, "  {}", dir.display());
             }
@@ -104,14 +115,17 @@ impl Plan {
         text
     }
 
-    /// Deletes the stale stores. collied drops their sessions from its
-    /// index when it next starts.
+    /// Deletes the stale stores and their snapshots. collied drops their
+    /// sessions from its index when it next starts.
     ///
     /// # Errors
-    /// A store cannot be deleted; those before it are gone.
+    /// A store or a snapshot cannot be deleted; those before it are gone.
     pub fn carry_out(self) -> Result<usize, String> {
         for stale in &self.stale {
             stale.remove().map_err(|e| e.to_string())?;
+        }
+        for snapshot in &self.snapshots {
+            vcs::discard(snapshot).map_err(|e| format!("the snapshot {e}"))?;
         }
         Ok(self.stale.len())
     }

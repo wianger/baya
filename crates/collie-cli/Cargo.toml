@@ -24,6 +24,7 @@ store-sqlite = { path = "../store-sqlite" }
 rustls-native-certs = "0.8"
 tokio = { workspace = true, features = ["rt", "time"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+vcs = { path = "../vcs" }
 
 [target.'cfg(windows)'.dependencies]
 screen-sunshine = { path = "../screen-sunshine" }

@@ -24,30 +24,51 @@ fn data() -> (tempfile::TempDir, StoreRoot) {
 }
 
 #[test]
-fn deletes_what_another_build_wrote_and_keeps_workspaces() {
+fn deletes_what_another_build_wrote_and_its_snapshots_and_keeps_worktrees() {
     let (dir, root) = data();
-    let workspace = dir
-        .path()
-        .join("workspaces")
-        .join("worktrees")
-        .join(core_schema::hex::hex(&OLD.0));
-    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = |kind: &str, id: SessionId| {
+        let path = dir
+            .path()
+            .join("workspaces")
+            .join(kind)
+            .join(core_schema::hex::hex(&id.0));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("work.txt"), "edited").unwrap();
+        path
+    };
+    let worktree = workspace("worktrees", OLD);
+    let snapshot = workspace("snapshots", OLD);
+    let kept_snapshot = workspace("snapshots", NEW);
     let plan = collie_cli::plan(dir.path()).unwrap();
     assert_eq!(
         plan.stale.iter().map(|s| s.session).collect::<Vec<_>>(),
         [OLD]
     );
-    assert_eq!(plan.kept, std::slice::from_ref(&workspace));
+    assert_eq!(plan.kept, std::slice::from_ref(&worktree));
+    assert_eq!(plan.snapshots, std::slice::from_ref(&snapshot));
+    let told = plan.describe();
+    assert!(told.contains("this build: events"), "{told}");
     assert!(
-        plan.describe().contains("this build: events"),
-        "{}",
-        plan.describe()
+        told.contains(&format!(
+            "Their snapshots, deleted with them:\n  {}",
+            snapshot.display()
+        )),
+        "{told}"
+    );
+    assert!(
+        told.contains(&format!(
+            "Their worktrees, kept with any work in them:\n  {}",
+            worktree.display()
+        )),
+        "{told}"
     );
     // No daemon starts while a reset is planned.
     assert!(RootLock::claim(&dir.path().join("run")).is_err());
     assert_eq!(plan.carry_out().unwrap(), 1);
     assert_eq!(root.session_ids().unwrap(), [NEW]);
-    assert!(workspace.exists());
+    assert!(worktree.join("work.txt").exists());
+    assert!(!snapshot.exists());
+    assert!(kept_snapshot.exists());
     SqliteEventStore::open(&root, NEW, Access::Reader).unwrap();
     assert_eq!(collie_cli::plan(dir.path()).unwrap().stale, []);
 }

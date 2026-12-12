@@ -264,6 +264,27 @@ pub fn remove(workspace: &Path) -> Result<(), Error> {
     }
 }
 
+/// Gets rid of a disposable workspace (a snapshot): as [`remove`] does,
+/// or, when git or jj cannot (the repository is gone, or it was never
+/// registered), by deleting its directory. What `remove` said is returned
+/// with the deletion, so it can be told.
+///
+/// # Errors
+/// The directory is still there.
+pub fn discard(workspace: &Path) -> Result<Option<Error>, Error> {
+    let Err(refused) = remove(workspace) else {
+        return Ok(None);
+    };
+    match std::fs::remove_dir_all(workspace) {
+        Ok(()) => Ok(Some(refused)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(refused)),
+        Err(source) => Err(Error::Io {
+            path: workspace.to_owned(),
+            source,
+        }),
+    }
+}
+
 fn git(dir: &Path) -> Command {
     let mut command = hidden("git");
     command.arg("-C").arg(dir);

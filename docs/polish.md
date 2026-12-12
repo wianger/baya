@@ -273,3 +273,41 @@ The research that led here:
 - **Recommendation: keep, and add** a deadline the calling agent may pass
   to `session_wait` and resource waits, with its own outcome and clean
   cancellation, so the allowed misses end too.
+
+## Phase F — the final round (2026-12-13)
+
+Before release, GPT and Claude each reviewed the whole product from the
+code; Claude checked every claim against the code, and Gemini (on the web:
+the local quota was out) ranked the confirmed list and challenged the
+fixes. Each fix starts from a test that fails without it.
+
+| | What | Where | Checked by |
+|---|---|---|---|
+| ◐ | The release command took every option after `--` as a file to attach, and the last dry run (2026-12-11) had failed. Options now come first; the dry run assembles and checks the exact command and prints it; the notes give the README's setup order (`init` was missing); attestation is tried once more on a transparency-log error; a manual run is a dry run | `release.yml` | dry run |
+| ☑ | A link or word on a wrapped line's later rows: finding the line subtracted below zero (debug panic, release stopped early). Now a pure, tested function in core-reducer | `core-reducer/selection.rs` | unit |
+| ☑ | `reset-store` listed snapshots as "kept, with any work in them", while the spec makes them disposable and collied deletes them. It now deletes a stale session's snapshots itself and says so, and lists its worktrees as kept; `vcs::discard` (git/jj removal, else the directory) serves it and collied alike | `collie-cli`, `vcs` | test |
+| ☐ | The phone's mirror saved each batch on its own blocking task: a later batch could commit before an earlier one, and resuming from the highest sequence skipped the gap for good. One ordered writer, a resume point advanced only past committed batches; sessions deleted while the phone was away are dropped on the next full inbox | `mobile-ffi`, `store-sqlite/phone.rs` | unit, engine test |
+| ☐ | A pending approval read from the store while a newer one arrived live was withdrawn from every phone. Snapshots are stamped and reconciled only against what they cover | `collied` | e2e |
+| ☐ | A store format change made the new collied refuse its stores before it reported ready; `collie update` then rolled back to a build that sees nothing stale. collied leaves a typed startup result that outlives it (with a launch nonce), the service does not restart it for that, and the update keeps the new programs and says to run `collie reset-store` | `collied`, `collie-cli` | update test, e2e |
+| ☐ | An update stopped midway could leave a mixed install that then reports itself current; on Windows `collie` itself can be missing for a moment | `collie-cli/update.rs` | update test |
+| ☐ | Workers replied "accepted" before the write that records it. Prompt, Steer, Cancel, Abort, Resolve and SetConfig now answer after the flush that persists their effect (or, for native steer and cancel, after dispatch) | `acp-worker` | runtime test |
+| ☐ | Coordination: a late reply from a worker's previous incarnation could complete a new request (ids restart at 0); a delayed reprobe could withdraw a newer wait between the same sessions; cancelling an MCP wait left its edge; a failed read turned a wait into forever and deadlines started after admission; a second wait by the same session on the same resource queued behind itself; a hand-over could close a local cycle no one checked | `collied`, `acp-worker` | worker and two-host tests |
+| ☐ | A failed live subscription looked like a stopped session (offering Resume for a live worker) | `collied/front/live.rs`, `mobile-ffi` | engine test |
+| ☐ | An upload not yet in a sent prompt could be collected while its draft waited, and the prompt went out without it | `collied`, `acp-worker` | e2e |
+| ☐ | Android: Send was enabled while an attachment was being read and a send cleared files picked during it; a lock-screen decision whose link dropped mid-send stopped retrying; a quick close and reopen of the desktop could stop the new stream; a frozen selection lost rows across a resize | Android, `mobile-ffi` | unit, phone |
+| ☐ | `collie screen setup` could stop midway with Sunshine stopped; `service install` said "started" when collied exited at once; doctor checked the shell's PATH (not the service's) on Windows and not acp-worker or hc | `collie-cli` | unit, both hosts |
+| ☐ | A jj snapshot took the newest sibling of the duplicated commit; an index rebuild published its sequence before its text | `vcs`, `store-sqlite` | unit |
+| ☐ | collie-desktop: Enter dropped a draft the worker refused; sustained output could starve painting; a session that ended between scans stayed stale | `desktop-tui` | unit |
+| ☐ | A failed terminal kill was only logged; a paste over the frame limit closed the whole link; four blob downloads held Bulk shut and nothing sent `Cancel` | `collied`, `mobile-ffi` | engine test |
+| ☐ | `Reply::Worker` put the whole worker IPC reply on the network wire: an IPC-only change moved `WIRE_HASH`. A narrow wire outcome, mapped at the daemon | `core-schema`, `collied` | contracts |
+| ☐ | Docs: PROTOCOL.md (host↔host links are Ch0 only; Bulk no longer answers in order; scrollback rows; no `collie attach`), README (the desktop streams the main screen; port 27310; a Windows and a WSL host on one computer); `update --check` with nothing published; two dropped stop errors in `screen.rs` | docs, `collie-cli`, `collied` | — |
+
+## Phase G — the features §7 promised (user decision, 2026-12-13)
+
+The final round found that design.md §7 keeps features that were never
+built. The user decided to build them all before release, each designed
+with Gemini and GPT first: importing an agent's own sessions
+(`session/list` + `session/resume` / `session/load`); parallel runs
+(several worktrees compared, then merged or discarded); a session's whole
+diff, and committing or merging its worktree; `@` file mentions and
+viewing the host's files; terminal images (Kitty graphics).

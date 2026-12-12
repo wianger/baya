@@ -515,10 +515,12 @@ where
 
 /// Removes a snapshot's worktree, or at least its directory.
 pub(super) fn remove_snapshot(path: &std::path::Path) {
-    if let Err(e) = vcs::remove(path) {
-        log(&format!("removing snapshot {}: {e}", path.display()));
-        if let Err(e) = std::fs::remove_dir_all(path) {
-            log(&format!("removing {}: {e}", path.display()));
-        }
+    match vcs::discard(path) {
+        Ok(None) => {}
+        Ok(Some(refused)) => log(&format!(
+            "removing snapshot {}: {refused}; its directory was deleted",
+            path.display()
+        )),
+        Err(e) => log(&format!("removing snapshot {}: {e}", path.display())),
     }
 }
