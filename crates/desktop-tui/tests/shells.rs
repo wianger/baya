@@ -6,8 +6,8 @@ use std::time::Duration;
 use core_ports::{RunSpec, TermExit};
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cell, CellWidth, Color, Cursor, CursorShape, Row, Run, Style, StyleEntry, TermModes,
-    TermSnapshot, Underline,
+    Cell, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, Run, Style, StyleEntry,
+    TermModes, TermSnapshot, Underline,
 };
 use desktop_tui::model::{Desk, Effect, Focus, Pane};
 use desktop_tui::shells::{News, Shells};
@@ -201,6 +201,11 @@ fn snapshot(modes: u32) -> TermSnapshot {
             bits: modes,
             kitty_keyboard: 0,
         },
+        history: History {
+            generation: 0,
+            first: RowId(0),
+            top: RowId(0),
+        },
         styles: vec![
             StyleEntry {
                 id: StyleId(0),
@@ -235,6 +240,7 @@ fn snapshot(modes: u32) -> TermSnapshot {
                 },
             ],
             wrapped: false,
+            links: Vec::new(),
         }],
         images: Vec::new(),
     }

@@ -25,7 +25,7 @@ use ratatui::crossterm::{execute, terminal};
 use std::time::Duration;
 use store_sqlite::StoreRoot;
 use term_herdr::{HcCommand, HerdrRuntime};
-use term_vt::GhosttyEngine;
+use term_vt::{Config, GhosttyEngine};
 use tokio::sync::mpsc;
 
 /// The first line of [`HELP`], and where the rest is.
@@ -280,11 +280,23 @@ async fn run(
                         }
                         Vec::new()
                     }
+                    News::Repaint(term, bytes) => {
+                        if let Some(w) = watched.as_mut().filter(|w| w.term == term)
+                            && let Some(engine) = w.engine.as_mut()
+                        {
+                            engine.repaint(&bytes);
+                            w.dirty = true;
+                        }
+                        Vec::new()
+                    }
                     News::Resized { term, cols, rows } => {
                         if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
                             match w.engine.as_mut() {
                                 Some(engine) => engine.resize(cols, rows),
-                                None => w.engine = Some(GhosttyEngine::new(term, cols, rows)),
+                                None => {
+                                    w.engine =
+                                        Some(GhosttyEngine::new(term, cols, rows, Config::new()));
+                                }
                             }
                             w.dirty = true;
                         }

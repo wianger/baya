@@ -400,6 +400,7 @@ enum Control {
 enum Op {
     Resize(u16, u16),
     Feed(Vec<u8>),
+    Repaint(Vec<u8>),
     Frame {
         sent: u64,
         reply: oneshot::Sender<Option<TermFrame>>,
@@ -475,6 +476,9 @@ async fn pump<A: TermAttachment>(
                 Ok(Some(AttachEvent::Output(bytes))) => {
                     let _ = ops.send(Op::Feed(bytes));
                 }
+                Ok(Some(AttachEvent::Repaint(bytes))) => {
+                    let _ = ops.send(Op::Repaint(bytes));
+                }
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
                     let _ = ops.send(Op::Resize(cols, rows));
                 }
@@ -515,6 +519,11 @@ fn render(
             Op::Feed(bytes) => {
                 if let Some(engine) = engine.as_mut() {
                     engine.feed(&bytes);
+                }
+            }
+            Op::Repaint(bytes) => {
+                if let Some(engine) = engine.as_mut() {
+                    engine.repaint(&bytes);
                 }
             }
             Op::Frame { sent, reply } => {

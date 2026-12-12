@@ -19,7 +19,7 @@ fn text(vt: &mut GhosttyEngine) -> String {
 
 #[test]
 fn narrowing_the_alternate_screen_clears_a_wide_char_it_cuts() {
-    let mut vt = GhosttyEngine::new(TermId(1), 4, 2);
+    let mut vt = GhosttyEngine::new(TermId(1), 4, 2, term_vt::Config::new());
     vt.feed(b"\x1b[?1049h");
     vt.feed("ab\u{4e2d}".as_bytes());
     vt.resize(3, 2);

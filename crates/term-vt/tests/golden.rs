@@ -134,7 +134,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn run(size: (u16, u16), steps: &[Step]) -> String {
-    let mut vt = GhosttyEngine::new(TermId(7), size.0, size.1);
+    let mut vt = GhosttyEngine::new(TermId(7), size.0, size.1, term_vt::Config::new());
     let mut receiver = Terminal::default();
     let mut out = String::new();
     let mut sent = None;

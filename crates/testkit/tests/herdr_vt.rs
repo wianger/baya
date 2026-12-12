@@ -35,6 +35,10 @@ impl Viewer {
                     self.fed += bytes.len();
                     self.vt.feed(&bytes);
                 }
+                Some(AttachEvent::Repaint(bytes)) => {
+                    self.fed += bytes.len();
+                    self.vt.repaint(&bytes);
+                }
                 Some(AttachEvent::Resized { cols, rows }) => self.vt.resize(cols, rows),
                 None => panic!("the stream ended"),
             }
@@ -124,7 +128,7 @@ async fn the_engine_shows_what_hc_reads() {
     let mut viewer = Viewer {
         attached: runtime.attach(id).await.unwrap(),
         // Whatever size it starts at, hc announces the real one first.
-        vt: GhosttyEngine::new(id, 1, 1),
+        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new()),
         fed: 0,
     };
 
@@ -180,7 +184,17 @@ async fn a_viewer_that_falls_behind_catches_up() {
         .id;
     let mut viewer = Viewer {
         attached: runtime.attach(id).await.unwrap(),
-        vt: GhosttyEngine::new(id, 1, 1),
+        // No history: this is about the repaint, and a Debug build of
+        // Ghostty checks its whole page list for every row it adds.
+        vt: GhosttyEngine::new(
+            id,
+            1,
+            1,
+            term_vt::Config {
+                scrollback: 0,
+                generation: 0,
+            },
+        ),
         fed: 0,
     };
     viewer.attached.input(b"go\r".to_vec()).await.unwrap();

@@ -10,6 +10,12 @@ use crate::ids::{BlobHash, StyleId, TermId};
 pub const MAX_DIM: u16 = 1000;
 /// The most bytes of one [`TermUp::Input`]: a paste.
 pub const MAX_INPUT: usize = 1 << 20;
+/// The most rows one [`TermRows`] page holds, whatever a client asks for.
+pub const MAX_PAGE_ROWS: u16 = 512;
+/// A [`TermRows`] page stops growing once its rows take about this much.
+pub const PAGE_ROW_BYTES: usize = 256 << 10;
+/// The longest link target a row carries; a longer one is not a link.
+pub const MAX_URI: usize = 2048;
 
 /// What a client sends on Ch2.
 ///
@@ -109,6 +115,7 @@ pub struct TermSnapshot {
     pub rows: u16,
     pub cursor: Cursor,
     pub modes: TermModes,
+    pub history: History,
     /// The full style table referenced by `lines`.
     pub styles: Vec<StyleEntry>,
     /// Exactly `rows` lines.
@@ -125,6 +132,7 @@ pub struct TermDiff {
     pub frame_no: u64,
     pub cursor: Cursor,
     pub modes: TermModes,
+    pub history: History,
     /// Every style the changed rows use, whatever the receiver saw before.
     pub styles: Vec<StyleEntry>,
     pub changed: Vec<ChangedRow>,
@@ -138,12 +146,77 @@ pub struct ChangedRow {
     pub row: Row,
 }
 
+/// The rows above the screen, of the primary screen whichever is shown.
+///
+/// Rows are numbered from the first the terminal ever had: history is
+/// rows `first..top`, and the screen's row `i` is row `top + i`. Numbers
+/// name the same row only within one `generation`: a resize, a reset, an
+/// erase of history or another engine starts a new one, and rows fetched
+/// before it no longer apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct History {
+    pub generation: u64,
+    /// The oldest row kept.
+    pub first: RowId,
+    /// The screen's top row.
+    pub top: RowId,
+}
+
+/// A row's number, from the first row the terminal ever had.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Schema,
+)]
+pub struct RowId(pub u64);
+
+/// A page of history rows, from a Bulk request: `rows[i]` is row
+/// `from + i`. Its styles are its own: `rows` use only the IDs in
+/// `styles`, which mean nothing outside the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermRows {
+    pub generation: u64,
+    pub from: RowId,
+    pub rows: Vec<Row>,
+    pub styles: Vec<StyleEntry>,
+}
+
+/// Why history rows were not served; the bounds are the history now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum RowsRefused {
+    /// The rows were numbered in another generation.
+    Stale(History),
+    /// They are no longer kept, or not history (yet).
+    Outside(History),
+    /// The alternate screen is shown, or the terminal is not attached.
+    Unavailable(String),
+}
+
 /// A line as runs of identical cells.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct Row {
     pub runs: Vec<Run>,
     /// The line continues on the next row (soft wrap).
     pub wrapped: bool,
+    /// Its hyperlinks (OSC 8), in column order, apart.
+    pub links: Vec<Link>,
+}
+
+/// Columns `from..to` of a row link to `uri`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Link {
+    pub from: u16,
+    pub to: u16,
+    pub uri: String,
 }
 
 impl Row {
@@ -176,13 +249,16 @@ pub struct Cell {
 pub enum CellWidth {
     Narrow,
     Wide,
+    /// The last column of a row whose wide character went on to the next
+    /// row: blank, and not text (copying leaves it out).
+    WrapPad,
 }
 
 impl CellWidth {
     #[must_use]
     pub const fn columns(self) -> usize {
         match self {
-            Self::Narrow => 1,
+            Self::Narrow | Self::WrapPad => 1,
             Self::Wide => 2,
         }
     }
@@ -270,6 +346,8 @@ impl TermModes {
     pub const MOUSE_BUTTON: u32 = 1 << 7;
     pub const MOUSE_ANY: u32 = 1 << 8;
     pub const MOUSE_SGR: u32 = 1 << 9;
+    /// On the alternate screen, scrolling is sent as cursor keys (1007).
+    pub const ALT_SCROLL: u32 = 1 << 10;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

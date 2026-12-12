@@ -14,7 +14,7 @@ use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
     BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
-use core_schema::term::{TermFrame, TermSnapshot};
+use core_schema::term::{RowId, RowsRefused, TermFrame, TermRows, TermSnapshot};
 
 /// Failure of an adapter, reduced to what callers act on.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -335,6 +335,11 @@ pub enum TermWait {
 pub enum AttachEvent {
     /// Program output, for a [`VtEngine`].
     Output(Vec<u8>),
+    /// Output that draws the whole screen again (the runtime repaints after
+    /// a resize, or after a viewer fell behind and output was dropped):
+    /// what it replaces is not history. The first one may bring history
+    /// with it, which is.
+    Repaint(Vec<u8>),
     /// The terminal has this size now; the output that follows paints the
     /// screen at it.
     Resized { cols: u16, rows: u16 },
@@ -403,17 +408,36 @@ pub trait TerminalRuntime: Send + Sync {
 /// [`AttachEvent`]s. Synchronous and not `Send`: it lives on one thread.
 /// Query replies are the runtime's business (herdr answers them), so an
 /// engine never writes back to the program.
+///
+/// An engine takes in every byte of its terminal for as long as the
+/// terminal lives, keeping its history; it builds frames only while
+/// [`VtEngine::watch`]ed, so a terminal nobody watches costs parsing only.
 pub trait VtEngine {
+    /// Program output.
     fn feed(&mut self, bytes: &[u8]);
-    /// The next frame is a snapshot.
+    /// Output that draws the whole screen again ([`AttachEvent::Repaint`]):
+    /// the screen it replaces does not go into history.
+    fn repaint(&mut self, bytes: &[u8]);
+    /// The next frame is a snapshot, of a new history generation.
     fn resize(&mut self, cols: u16, rows: u16);
-    /// Advances whenever anything a frame carries changes.
+    /// Whether frames are wanted. Frame numbers keep counting while not:
+    /// the first frame after is a snapshot.
+    fn watch(&mut self, watched: bool);
+    /// Advances whenever anything a frame carries changes, while watched.
     fn frame_no(&self) -> u64;
     fn snapshot(&mut self) -> TermSnapshot;
     /// What brings a receiver at frame `sent` to the current screen: `None`
     /// when it is current, a diff while every change since `sent` is
     /// known, otherwise a snapshot.
     fn frame_since(&mut self, sent: u64) -> Option<TermFrame>;
+    /// History rows from `from`, at most `count` and
+    /// [`core_schema::term::MAX_PAGE_ROWS`], stopping once they take about
+    /// [`core_schema::term::PAGE_ROW_BYTES`] (at least one row).
+    ///
+    /// # Errors
+    /// The rows were numbered in another generation, are not history, or
+    /// the alternate screen is shown.
+    fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused>;
 }
 
 // ---------------------------------------------------------------- remote desktop

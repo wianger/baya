@@ -466,6 +466,7 @@ fn row(text: &str) -> Row {
     Row {
         runs,
         wrapped: false,
+        links: Vec::new(),
     }
 }
 
@@ -494,6 +495,7 @@ fn snapshot(frame_no: u64, lines: &[Row]) -> TermFrame {
         rows: ROWS,
         cursor: cursor(),
         modes: modes(),
+        history: history(),
         styles: vec![StyleEntry {
             id: StyleId(0),
             style: style(),
@@ -522,6 +524,7 @@ proptest! {
                 frame_no: i as u64 + 1,
                 cursor: cursor(),
                 modes: modes(),
+                history: history(),
                 styles: Vec::new(),
                 changed: vec![ChangedRow { index: *index, row: row(text) }],
                 images: None,
@@ -567,6 +570,7 @@ fn inconsistent_frames_are_rejected() {
             frame_no: 1,
             cursor: cursor(),
             modes: modes(),
+            history: history(),
             styles,
             changed,
             images: None,
@@ -582,6 +586,7 @@ fn inconsistent_frames_are_rejected() {
             count: 4,
         }],
         wrapped: false,
+        links: Vec::new(),
     };
     assert_eq!(
         terminal
@@ -620,4 +625,12 @@ fn inconsistent_frames_are_rejected() {
         terminal.apply(diff(Vec::new(), vec![restyled])).1,
         TermOutcome::Rejected("style redefined")
     );
+}
+
+fn history() -> core_schema::term::History {
+    core_schema::term::History {
+        generation: 0,
+        first: core_schema::term::RowId(0),
+        top: core_schema::term::RowId(0),
+    }
 }

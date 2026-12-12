@@ -61,8 +61,9 @@ pub(crate) async fn start_daemon_with(
         None => daemon,
     };
     let host = daemon.host();
-    let engines: Engines =
-        Arc::new(|term, cols, rows| Box::new(GhosttyEngine::new(term, cols, rows)));
+    let engines: Engines = Arc::new(|term, cols, rows| {
+        Box::new(GhosttyEngine::new(term, cols, rows, term_vt::Config::new()))
+    });
     let front = Front::new(
         LocalIpc,
         store_sqlite::StoreRoot::new(root),

@@ -7,8 +7,9 @@ use core_ports::{
 };
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, Row, Run, Style, StyleEntry, TermDiff,
-    TermFrame, TermModes, TermSnapshot, Underline,
+    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, MAX_PAGE_ROWS, Row, RowId,
+    RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermRows, TermSnapshot,
+    Underline,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -339,7 +340,9 @@ impl TerminalRuntime for FakeTerminalRuntime {
 
 /// A text-only screen: printable characters, `\r`, `\n` and backspace; every
 /// other control byte is ignored. Remembers the frame each row last changed
-/// in, so diffs reach back to the last resize.
+/// in, so diffs reach back to the last resize. Lines scrolled off the top
+/// are its history, all of them; a resize starts it again, in the next
+/// generation. A repaint is output.
 #[derive(Debug)]
 pub struct FakeVtEngine {
     term_id: TermId,
@@ -351,6 +354,10 @@ pub struct FakeVtEngine {
     changed_at: Vec<u64>,
     /// Frames before this one cannot be diffed against.
     resized_at: u64,
+    /// Every line scrolled off the top, oldest first.
+    history: Vec<Vec<char>>,
+    generation: u64,
+    watched: bool,
 }
 
 impl FakeVtEngine {
@@ -365,12 +372,27 @@ impl FakeVtEngine {
             frame_no: 0,
             changed_at: vec![0; usize::from(rows)],
             resized_at: 0,
+            history: Vec::new(),
+            generation: 0,
+            watched: true,
         }
     }
 
     fn row(&self, index: u16) -> Row {
+        Self::line(&self.lines[usize::from(index)])
+    }
+
+    fn history_now(&self) -> History {
+        History {
+            generation: self.generation,
+            first: RowId(0),
+            top: RowId(self.history.len() as u64),
+        }
+    }
+
+    fn line(chars: &[char]) -> Row {
         let mut runs: Vec<Run> = Vec::new();
-        for c in &self.lines[usize::from(index)] {
+        for c in chars {
             let cell = Cell {
                 grapheme: if *c == ' ' {
                     String::new()
@@ -388,6 +410,7 @@ impl FakeVtEngine {
         Row {
             runs,
             wrapped: false,
+            links: Vec::new(),
         }
     }
 
@@ -423,7 +446,7 @@ impl FakeVtEngine {
         if self.cursor.1 + 1 < self.rows {
             self.cursor.1 += 1;
         } else {
-            self.lines.remove(0);
+            self.history.push(self.lines.remove(0));
             self.lines.push(vec![' '; usize::from(self.cols)]);
             dirty.extend(0..self.rows);
         }
@@ -452,7 +475,7 @@ impl VtEngine for FakeVtEngine {
             }
         }
         self.cursor.0 = self.cursor.0.min(self.cols - 1);
-        if !dirty.is_empty() || self.cursor != before {
+        if self.watched && (!dirty.is_empty() || self.cursor != before) {
             self.frame_no += 1;
             for row in dirty {
                 self.changed_at[usize::from(row)] = self.frame_no;
@@ -460,12 +483,28 @@ impl VtEngine for FakeVtEngine {
         }
     }
 
+    fn repaint(&mut self, bytes: &[u8]) {
+        self.feed(bytes);
+    }
+
     fn resize(&mut self, cols: u16, rows: u16) {
         let frame_no = self.frame_no + 1;
+        let (generation, watched) = (self.generation + 1, self.watched);
         *self = Self::new(self.term_id, cols, rows);
         self.frame_no = frame_no;
         self.resized_at = frame_no;
         self.changed_at.fill(frame_no);
+        self.generation = generation;
+        self.watched = watched;
+    }
+
+    fn watch(&mut self, watched: bool) {
+        if watched && !self.watched {
+            self.frame_no += 1;
+            self.resized_at = self.frame_no;
+            self.changed_at.fill(self.frame_no);
+        }
+        self.watched = watched;
     }
 
     fn frame_no(&self) -> u64 {
@@ -480,6 +519,7 @@ impl VtEngine for FakeVtEngine {
             rows: self.rows,
             cursor: self.cursor(),
             modes: Self::MODES,
+            history: self.history_now(),
             styles: Self::style_table(),
             lines: (0..self.rows).map(|r| self.row(r)).collect(),
             images: Vec::new(),
@@ -499,6 +539,7 @@ impl VtEngine for FakeVtEngine {
             frame_no: self.frame_no,
             cursor: self.cursor(),
             modes: Self::MODES,
+            history: self.history_now(),
             styles: Vec::new(),
             changed: (0..self.rows)
                 .filter(|r| self.changed_at[usize::from(*r)] > sent)
@@ -509,6 +550,27 @@ impl VtEngine for FakeVtEngine {
                 .collect(),
             images: None,
         }))
+    }
+
+    fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused> {
+        let history = self.history_now();
+        if generation != history.generation {
+            return Err(RowsRefused::Stale(history));
+        }
+        if from >= history.top {
+            return Err(RowsRefused::Outside(history));
+        }
+        let start = usize::try_from(from.0).expect("small");
+        let end = (start + usize::from(count.clamp(1, MAX_PAGE_ROWS))).min(self.history.len());
+        Ok(TermRows {
+            generation,
+            from,
+            rows: self.history[start..end]
+                .iter()
+                .map(|l| Self::line(l))
+                .collect(),
+            styles: Self::style_table(),
+        })
     }
 }
 

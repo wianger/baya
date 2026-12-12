@@ -173,7 +173,7 @@ pub fn paint(buffer: &mut Buffer, area: Rect, screen: &TermSnapshot) {
         'row: for run in &row.runs {
             let cell_style = styles.get(&run.cell.style).copied().unwrap_or_default();
             let width: u16 = match run.cell.width {
-                CellWidth::Narrow => 1,
+                CellWidth::Narrow | CellWidth::WrapPad => 1,
                 CellWidth::Wide => 2,
             };
             for _ in 0..run.count {

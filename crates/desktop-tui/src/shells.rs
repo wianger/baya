@@ -37,6 +37,8 @@ pub enum News {
     Unavailable(String),
     /// The attached terminal's output.
     Output(TermId, Vec<u8>),
+    /// Output that draws its whole screen again.
+    Repaint(TermId, Vec<u8>),
     /// The attached terminal has this size now.
     Resized {
         term: TermId,
@@ -180,6 +182,9 @@ async fn pump<A: core_ports::TermAttachment>(
             event = attachment.next() => match event {
                 Ok(Some(AttachEvent::Output(bytes))) => {
                     let _ = news.send(News::Output(term, bytes));
+                }
+                Ok(Some(AttachEvent::Repaint(bytes))) => {
+                    let _ = news.send(News::Repaint(term, bytes));
                 }
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
                     let _ = news.send(News::Resized { term, cols, rows });

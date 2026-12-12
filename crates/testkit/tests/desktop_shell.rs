@@ -119,9 +119,19 @@ impl Loop {
                         self.desk.screen(term, screen);
                     }
                 }
+                News::Repaint(term, bytes) => {
+                    if let Some(engine) = self.engine.as_mut() {
+                        engine.repaint(&bytes);
+                        let screen = engine.snapshot();
+                        self.desk.screen(term, screen);
+                    }
+                }
                 News::Resized { term, cols, rows } => match self.engine.as_mut() {
                     Some(engine) => engine.resize(cols, rows),
-                    None => self.engine = Some(GhosttyEngine::new(term, cols, rows)),
+                    None => {
+                        self.engine =
+                            Some(GhosttyEngine::new(term, cols, rows, term_vt::Config::new()));
+                    }
                 },
                 other => {
                     let effects = self.desk.terms_news(other);

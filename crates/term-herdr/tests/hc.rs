@@ -83,7 +83,7 @@ async fn output_flows_past_the_first_window() {
     patiently("all output", async {
         loop {
             match attached.next().await.unwrap() {
-                Some(AttachEvent::Output(bytes)) => {
+                Some(AttachEvent::Output(bytes) | AttachEvent::Repaint(bytes)) => {
                     seen += bytes.len();
                     tail.extend_from_slice(&bytes);
                     if tail.windows(4).any(|w| w == b"DONE") {

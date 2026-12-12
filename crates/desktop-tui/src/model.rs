@@ -838,7 +838,7 @@ impl Desk {
                 }
             }
             // The engine's business: the screen comes as `screen`.
-            News::Output(..) | News::Resized { .. } => {}
+            News::Output(..) | News::Repaint(..) | News::Resized { .. } => {}
         }
         self.term_cursor = self.term_cursor.min(self.terms.len());
         Vec::new()

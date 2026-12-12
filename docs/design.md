@@ -1263,3 +1263,13 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 后台重探：本机每条已入图且等待链走出本机的等待，入图 2 s 后重探，此后间隔翻倍到 60 s，跳数从 16 翻倍到 255。重探的探针带 `settled_only`，各主机只沿已入图的等待走（`Waits::Made`）：准入中的等待由它自己的探针负责。补上的是连不上的主机、跳数不够和探针在途时闭合的环。
 - 受害者：重探找到环时，环中最大的 `SessionRef` 让路，无论哪台主机先找到，都是同一个。它所在的主机结束它指向环中下一会话的全部等待（`Arbiter::edges_toward`），以 `Deadlock{cycle}` 回答，持有不变；其中转发出去的会话等待，经 `Notice::Withdraw{caller, target, cycle}` 在对方主机同样以 `Deadlock` 结束（对方的 `Wait` 为此记下 `caller`），迟到的回答由调用方丢弃。环跨机时，环上每条边的等待链都走出各自主机，所以受害者的主机自己也会重探到它。
 - 给 Agent 的文字不再假定是在开始时拒绝：“Not waiting for …: sessions … would wait for each other forever. What this session holds, it still holds.”，工具说明也注明事后发现的死锁会结束等待。`WIRE_HASH` 与 `hello.bin` 随之更新，`EVENTS_HASH` 不变。
+
+### 2026-12-12 · Phase E-B1 第一步：引擎保留历史并按行号供页（三方决定）
+
+- hc 0.1.23 实测（隔离会话）：带 `history` 的 attach 以“软重置 + 清屏 + 按 SGR 重绘全部行”回放历史，软换行变硬换行，OSC 8 全部丢失；之后是原始 pty 输出。resize 后 hc 只重绘可见屏（同样以 CAN + DECSTR 开头），同尺寸 resize 不发任何东西；观察者不给 credit 时 hc 丢弃积压并重绘可见屏（打印 40 万行，到达约 9.5 万行）：慢消费者得到的是历史缺口，不是重复。
+- Ghostty 在 shell 提示行（OSC 133）上收到整屏清除会把屏幕推进历史（这是用户 Ctrl+L 时应有的行为），所以 hc 每次重绘都会多出一屏重复历史。端口因此区分 `AttachEvent::Repaint`：“这些字节重画整屏，被替换的不是历史”；引擎先以 CAN、离开备用屏、回到左上、向下擦除（从不推进历史的擦除）清掉主屏，再喂入原字节。识别 hc 重绘（帧首的 CAN + DECSTR）是 term-herdr 的事（下一步）。
+- 行号：给 vendored Ghostty 打补丁 0002，页表记录从顶部裁掉的行数 `pruned_rows` 与修订号 `history_revision`（reset、擦除历史、resize 时前进），经 `GHOSTTY_TERMINAL_DATA_PRIMARY_HISTORY` 读取主屏的这两个数与回滚行数；libghostty-vt 一并 vendored 以暴露 `Terminal::primary_history`。行号 = 自终端第一行起的序号，历史为 `first..top`。追踪 pin 无法区分裁剪与擦除，故不用。测试对照 2 万行裁剪中的实际文本。
+- 线协议：快照与差分都带 `History{generation, first, top}`；`generation` 由引擎起始值（每个引擎唯一）加上 Ghostty 修订号的变化次数构成，resize、reset、擦除历史即换代。只有历史移动（滚动相同的行）也推进帧号。`Row` 增加 `links`（OSC 8，半开列区间，URI 内联，最长 2048 字节），`CellWidth::WrapPad` 表示宽字符换到下一行时留下的末列（复制时不计）。`TermModes::ALT_SCROLL`（1007）。`TermRows{generation, from, rows, styles}` 页自带样式表，与实时样式表的重编号无关；`RowsRefused::{Stale, Outside, Unavailable}` 带当前历史范围。
+- `VtEngine` 增加 `repaint`、`watch`（不被观看时只解析，不构建行；重新观看时快照）与 `rows`：先吸收实时变化，再把视口滚到所求行、按页读取（最多 512 行、约 256 KiB，至少一行），滚回底部，再吸收一次（全部视为改变、实际无差异）。备用屏显示时拒绝。
+- 测试：随机分块喂入、穿插历史读取的引擎，与只喂不读的对照引擎逐帧一致；重绘不增加历史而同样字节作为输出会增加；换代、越界、备用屏的拒绝；OSC 8 在屏上与历史中一致；宽字符换行留 WrapPad；不被观看时照样记录历史。Debug 构建的 Ghostty 每加一行都校验整张页表，历史越长越慢（只在 Debug 下），所以与历史无关的洪泛测试（hc 落后重绘）不留历史。
+

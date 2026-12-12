@@ -348,8 +348,14 @@ fn main() -> ExitCode {
             program: daemon.config().terminal.hc.clone(),
             ..term_herdr::HcCommand::default()
         });
-        let engines: collied::front::terms::Engines =
-            Arc::new(|term, cols, rows| Box::new(term_vt::GhosttyEngine::new(term, cols, rows)));
+        let engines: collied::front::terms::Engines = Arc::new(|term, cols, rows| {
+            Box::new(term_vt::GhosttyEngine::new(
+                term,
+                cols,
+                rows,
+                term_vt::Config::new(),
+            ))
+        });
         let front = Front::new(
             LocalIpc,
             store_sqlite::StoreRoot::new(daemon.root()),

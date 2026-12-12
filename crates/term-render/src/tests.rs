@@ -90,6 +90,7 @@ fn row(mut runs: Vec<Run>, cols: u16) -> Row {
     Row {
         runs,
         wrapped: false,
+        links: Vec::new(),
     }
 }
 

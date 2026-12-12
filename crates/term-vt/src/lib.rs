@@ -8,27 +8,72 @@
 //! the rows that changed after its frame; an older receiver gets a
 //! snapshot. Memory stays constant however far a receiver falls behind.
 //!
-//! Not carried (yet): scrollback (the stream repaints the screen),
-//! hyperlinks, the palette and default colors (clients draw indexed colors
-//! with their own theme), and images (P7).
+//! History: the engine keeps the primary screen's scrollback, up to
+//! [`Config::scrollback`] bytes, and numbers its rows exactly (Ghostty
+//! counts what it prunes; see the vendored patch). Frames say where
+//! history is ([`History`]); pages of it are read on request
+//! ([`VtEngine::rows`]) by scrolling the viewport there and back within one
+//! call, after the live screen was taken in.
+//!
+//! Not carried (yet): the palette and default colors (clients draw indexed
+//! colors with their own theme), and images (P7).
 
 use std::collections::{BTreeSet, HashMap};
 
 use core_ports::VtEngine;
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, Row, Run, Style, StyleEntry, TermDiff,
-    TermFrame, TermModes, TermSnapshot, Underline,
+    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, Link, MAX_PAGE_ROWS, MAX_URI,
+    PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame,
+    TermModes, TermRows, TermSnapshot, Underline,
 };
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIteration, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use libghostty_vt::style::{self as gstyle, StyleColor};
-use libghostty_vt::terminal::{Mode, Options};
+use libghostty_vt::terminal::{Mode, Options, Point, PointCoordinate, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
 
 /// The style table is renumbered once it holds this many styles, so it
 /// cannot grow without bound under a program that keeps inventing colors.
 const COMPACT_AT: usize = 4096;
+
+/// What a repaint is preceded by: CAN ends any sequence the output before
+/// left open; then the primary screen is erased in place, with an erase
+/// that never pushes it into history (an erase of the whole display does
+/// when the cursor sits on a shell's prompt).
+const BEFORE_REPAINT: &[u8] = b"\x18\x1b[?1049l\x1b[H\x1b[J";
+
+/// How an engine keeps history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The most bytes of history kept; the oldest rows go first.
+    pub scrollback: usize,
+    /// The engine's first history generation: unique to it, so that rows
+    /// numbered by another engine for the same terminal never pass for its
+    /// own.
+    pub generation: u64,
+}
+
+impl Config {
+    /// [`DEFAULT_SCROLLBACK`], from generation 0.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            scrollback: DEFAULT_SCROLLBACK,
+            generation: 0,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// History kept unless configured otherwise: about 9,000 rows of 110
+/// columns (Ghostty takes 8 bytes a cell).
+pub const DEFAULT_SCROLLBACK: usize = 8 << 20;
 
 /// RIS, full reset: `ESC c`. An ESC aborts whatever sequence was in
 /// progress, so these two bytes are a reset wherever they appear.
@@ -133,6 +178,19 @@ struct RawCell {
     wide: CellWide,
     grapheme: String,
     style: StyleId,
+    link: Option<String>,
+}
+
+/// The target of the hyperlink at viewport cell `(x, y)`, unless it is
+/// longer than [`MAX_URI`].
+fn link_at(terminal: &Terminal<'static, 'static>, x: u16, y: u16) -> Option<String> {
+    let cell = terminal
+        .grid_ref(Point::Viewport(PointCoordinate { x, y: u32::from(y) }))
+        .expect(GHOSTTY);
+    let mut buf = [0; MAX_URI];
+    let len = cell.hyperlink_uri(&mut buf).ok()?;
+    let uri = std::str::from_utf8(&buf[..len]).ok()?;
+    (!uri.is_empty()).then(|| uri.to_owned())
 }
 
 /// One row of the render state as cells covering exactly `cols` columns, a
@@ -141,7 +199,8 @@ struct RawCell {
 /// screen does not reflow, so resizing it cuts wide characters at the
 /// right edge and leaves halves behind when it widens again.
 fn render_row(
-    row: &RowIteration<'static, '_>,
+    terminal: &Terminal<'static, 'static>,
+    (row, y): (&RowIteration<'static, '_>, u16),
     cols: u16,
     cells: &mut CellIterator<'static>,
     styles: &mut StyleTable,
@@ -151,6 +210,12 @@ fn render_row(
     let mut iteration = cells.update(row).expect(GHOSTTY);
     while let Some(cell) = iteration.next() {
         let raw = cell.raw_cell().expect(GHOSTTY);
+        let x = u16::try_from(read.len()).expect("a row of at most MAX_DIM cells");
+        let link = if raw.has_hyperlink().expect(GHOSTTY) {
+            link_at(terminal, x, y)
+        } else {
+            None
+        };
         let mut grapheme = String::new();
         if raw.has_text().expect(GHOSTTY) {
             cell.graphemes_utf8(&mut grapheme).expect(GHOSTTY);
@@ -175,6 +240,7 @@ fn render_row(
             wide: raw.wide().expect(GHOSTTY),
             grapheme,
             style: styles.intern(look),
+            link,
         });
     }
     assert_eq!(
@@ -184,6 +250,7 @@ fn render_row(
     );
 
     let mut runs: Vec<Run> = Vec::new();
+    let mut links: Vec<Link> = Vec::new();
     let mut at = 0;
     while at < read.len() {
         let cell = &read[at];
@@ -202,6 +269,11 @@ fn render_row(
                 width: CellWidth::Narrow,
                 style: cell.style,
             },
+            (false, CellWide::SpacerHead) => Cell {
+                grapheme: String::new(),
+                width: CellWidth::WrapPad,
+                style: cell.style,
+            },
             // A spacer, or half a wide character.
             (false, _) => Cell {
                 grapheme: String::new(),
@@ -209,7 +281,19 @@ fn render_row(
                 style: cell.style,
             },
         };
+        let link = read[at].link.as_ref();
+        let from = u16::try_from(at).expect("a row of at most MAX_DIM cells");
         at += cell.width.columns();
+        let to = u16::try_from(at.min(read.len())).expect("a row of at most MAX_DIM cells");
+        match (links.last_mut(), link) {
+            (Some(last), Some(uri)) if last.to == from && last.uri == *uri => last.to = to,
+            (_, Some(uri)) => links.push(Link {
+                from,
+                to,
+                uri: uri.clone(),
+            }),
+            (_, None) => {}
+        }
         match runs.last_mut() {
             Some(run) if run.cell == cell => run.count += 1,
             _ => runs.push(Run { cell, count: 1 }),
@@ -221,7 +305,15 @@ fn render_row(
             .raw_row()
             .and_then(libghostty_vt::screen::Row::is_wrapped)
             .expect(GHOSTTY),
+        links,
     }
+}
+
+/// About how many bytes `row` takes on the wire.
+fn row_bytes(row: &Row) -> usize {
+    let runs: usize = row.runs.iter().map(|r| r.cell.grapheme.len() + 8).sum();
+    let links: usize = row.links.iter().map(|l| l.uri.len() + 8).sum();
+    runs + links + 4
 }
 
 /// libghostty-vt behind [`VtEngine`].
@@ -246,6 +338,11 @@ pub struct GhosttyEngine {
     cut_at: u64,
     /// The last byte fed was ESC: a `c` next completes a reset.
     pending_esc: bool,
+    /// Frames are wanted: lines are kept up with every feed.
+    watched: bool,
+    history: History,
+    /// Ghostty's history revision when `history` was last read.
+    revision: u64,
 }
 
 impl std::fmt::Debug for GhosttyEngine {
@@ -265,14 +362,15 @@ impl GhosttyEngine {
     /// # Panics
     /// When libghostty-vt cannot allocate the terminal.
     #[must_use]
-    pub fn new(term_id: TermId, cols: u16, rows: u16) -> Self {
+    pub fn new(term_id: TermId, cols: u16, rows: u16, config: Config) -> Self {
         let (cols, rows) = (cols.max(1), rows.max(1));
         let terminal = Terminal::new(Options {
             cols,
             rows,
-            max_scrollback: 0,
+            max_scrollback: config.scrollback,
         })
         .expect(GHOSTTY);
+        let revision = terminal.primary_history().expect(GHOSTTY).revision;
         let mut engine = Self {
             term_id,
             terminal,
@@ -299,6 +397,13 @@ impl GhosttyEngine {
             frame_no: 0,
             cut_at: 0,
             pending_esc: false,
+            watched: true,
+            history: History {
+                generation: config.generation,
+                first: RowId(0),
+                top: RowId(0),
+            },
+            revision,
         };
         engine.cluster_graphemes();
         engine.rebuild();
@@ -354,8 +459,10 @@ impl GhosttyEngine {
         let mut index = 0;
         while let Some(row) = rows.next() {
             if all || row.dirty().expect(GHOSTTY) {
+                let y = u16::try_from(index).expect("at most MAX_DIM rows");
                 let line = render_row(
-                    row,
+                    &self.terminal,
+                    (row, y),
                     self.cols,
                     &mut self.cell_iter,
                     &mut self.styles,
@@ -396,7 +503,85 @@ impl GhosttyEngine {
         let other = cursor != self.cursor || modes != self.modes;
         self.cursor = cursor;
         self.modes = modes;
-        (changed, other)
+        let moved = self.read_history();
+        (changed, other || moved)
+    }
+
+    /// Takes in where history is now: true if it moved. Rows renumbered
+    /// (Ghostty's revision moved) start a new generation.
+    fn read_history(&mut self) -> bool {
+        let now = self.terminal.primary_history().expect(GHOSTTY);
+        let mut generation = self.history.generation;
+        if now.revision != self.revision {
+            self.revision = now.revision;
+            generation += 1;
+        }
+        let history = History {
+            generation,
+            first: RowId(now.pruned_rows),
+            top: RowId(now.pruned_rows + now.scrollback_rows),
+        };
+        let moved = history != self.history;
+        self.history = history;
+        moved
+    }
+
+    /// Takes in what output changed, as frames.
+    fn take_in(&mut self) {
+        let (changed, other) = self.scan(false);
+        if changed.is_empty() && !other {
+            return;
+        }
+        if self.styles.styles.len() > COMPACT_AT {
+            // Renumbering changes what IDs mean: a cut, like a resize.
+            self.rebuild();
+            self.cut();
+            return;
+        }
+        self.frame_no += 1;
+        for index in changed {
+            self.changed_at[index] = self.frame_no;
+        }
+    }
+
+    /// Up to `want` rows of history from `from`, read by scrolling the
+    /// viewport there, within one page's bytes.
+    fn read_rows(&mut self, from: RowId, want: usize) -> TermRows {
+        let first = self.history.first;
+        let mut styles = StyleTable::new();
+        let mut rows: Vec<Row> = Vec::with_capacity(want);
+        let mut bytes = 0;
+        while rows.len() < want && bytes < PAGE_ROW_BYTES {
+            let at = from.0 + rows.len() as u64;
+            let offset = usize::try_from(at - first.0).expect("history fits in memory");
+            self.terminal.scroll_viewport(ScrollViewport::Row(offset));
+            let snapshot = self.render.update(&self.terminal).expect(GHOSTTY);
+            let mut lines = self.row_iter.update(&snapshot).expect(GHOSTTY);
+            let mut y = 0;
+            while let Some(row) = lines.next() {
+                if rows.len() == want || bytes >= PAGE_ROW_BYTES {
+                    break;
+                }
+                let line = render_row(
+                    &self.terminal,
+                    (row, y),
+                    self.cols,
+                    &mut self.cell_iter,
+                    &mut styles,
+                    &mut self.read,
+                );
+                bytes += row_bytes(&line);
+                rows.push(line);
+                y += 1;
+            }
+        }
+        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        TermRows {
+            generation: self.history.generation,
+            from,
+            styles: styles.entries(Self::style_ids(&rows)),
+            rows,
+        }
     }
 
     /// Starts a frame in which every line counts as changed and older
@@ -419,6 +604,7 @@ impl GhosttyEngine {
             (Mode::BUTTON_MOUSE, TermModes::MOUSE_BUTTON),
             (Mode::ANY_MOUSE, TermModes::MOUSE_ANY),
             (Mode::SGR_MOUSE, TermModes::MOUSE_SGR),
+            (Mode::ALT_SCROLL, TermModes::ALT_SCROLL),
         ] {
             if self.terminal.mode(mode).expect(GHOSTTY) {
                 bits |= bit;
@@ -443,20 +629,14 @@ impl GhosttyEngine {
 impl VtEngine for GhosttyEngine {
     fn feed(&mut self, bytes: &[u8]) {
         self.write(bytes);
-        let (changed, other) = self.scan(false);
-        if changed.is_empty() && !other {
-            return;
+        if self.watched {
+            self.take_in();
         }
-        if self.styles.styles.len() > COMPACT_AT {
-            // Renumbering changes what IDs mean: a cut, like a resize.
-            self.rebuild();
-            self.cut();
-            return;
-        }
-        self.frame_no += 1;
-        for index in changed {
-            self.changed_at[index] = self.frame_no;
-        }
+    }
+
+    fn repaint(&mut self, bytes: &[u8]) {
+        self.write(BEFORE_REPAINT);
+        self.feed(bytes);
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -464,8 +644,19 @@ impl VtEngine for GhosttyEngine {
         self.terminal.resize(cols, rows, 1, 1).expect(GHOSTTY);
         self.cols = cols;
         self.rows = rows;
-        self.rebuild();
-        self.cut();
+        if self.watched {
+            self.rebuild();
+            self.cut();
+        }
+    }
+
+    fn watch(&mut self, watched: bool) {
+        if watched && !self.watched {
+            self.watched = true;
+            self.rebuild();
+            self.cut();
+        }
+        self.watched = watched;
     }
 
     fn frame_no(&self) -> u64 {
@@ -473,6 +664,7 @@ impl VtEngine for GhosttyEngine {
     }
 
     fn snapshot(&mut self) -> TermSnapshot {
+        assert!(self.watched, "a frame of an engine nobody watches");
         TermSnapshot {
             term_id: self.term_id,
             frame_no: self.frame_no,
@@ -480,6 +672,7 @@ impl VtEngine for GhosttyEngine {
             rows: self.rows,
             cursor: self.cursor,
             modes: self.modes,
+            history: self.history,
             styles: self.styles.entries(Self::style_ids(&self.lines)),
             lines: self.lines.clone(),
             images: Vec::new(),
@@ -487,6 +680,7 @@ impl VtEngine for GhosttyEngine {
     }
 
     fn frame_since(&mut self, sent: u64) -> Option<TermFrame> {
+        assert!(self.watched, "a frame of an engine nobody watches");
         if sent == self.frame_no {
             return None;
         }
@@ -512,9 +706,40 @@ impl VtEngine for GhosttyEngine {
             frame_no: self.frame_no,
             cursor: self.cursor,
             modes: self.modes,
+            history: self.history,
             styles,
             changed,
             images: None,
         }))
+    }
+
+    fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused> {
+        if self.terminal.active_screen().expect(GHOSTTY) == Screen::Alternate {
+            return Err(RowsRefused::Unavailable(
+                "the alternate screen is shown".to_owned(),
+            ));
+        }
+        // The live screen first, so the viewport moves over nothing pending.
+        if self.watched {
+            self.take_in();
+        } else {
+            self.read_history();
+        }
+        let history = self.history;
+        if generation != history.generation {
+            return Err(RowsRefused::Stale(history));
+        }
+        if from < history.first || from >= history.top {
+            return Err(RowsRefused::Outside(history));
+        }
+        let left = usize::try_from(history.top.0 - from.0).unwrap_or(usize::MAX);
+        let want = usize::from(count.clamp(1, MAX_PAGE_ROWS)).min(left);
+        let rows = self.read_rows(from, want);
+        // Back at the live screen, which now reads as all changed: taking it
+        // in again finds what differs, which is nothing.
+        if self.watched {
+            self.take_in();
+        }
+        Ok(rows)
     }
 }

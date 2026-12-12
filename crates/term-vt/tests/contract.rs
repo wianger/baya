@@ -5,5 +5,7 @@ use term_vt::GhosttyEngine;
 
 #[test]
 fn ghostty_engine_meets_the_contract() {
-    testkit::contract::vt_engine(|cols, rows| GhosttyEngine::new(TermId(1), cols, rows));
+    testkit::contract::vt_engine(|cols, rows| {
+        GhosttyEngine::new(TermId(1), cols, rows, term_vt::Config::new())
+    });
 }

@@ -290,7 +290,7 @@ fn build_row(
     let mut col = 0u32;
     for (run, style) in cells.runs.iter().zip(styles) {
         let cols = match run.cell.width {
-            CellWidth::Narrow => 1,
+            CellWidth::Narrow | CellWidth::WrapPad => 1,
             CellWidth::Wide => 2,
         };
         let (fg, bg) = theme.cell(style);
@@ -546,6 +546,7 @@ pub(crate) mod tests {
         Row {
             runs,
             wrapped: false,
+            links: Vec::new(),
         }
     }
 

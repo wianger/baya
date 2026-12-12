@@ -183,7 +183,7 @@ proptest! {
         size in (1u16..40, 1u16..16),
         script in ops(),
     ) {
-        let mut vt = GhosttyEngine::new(TermId(3), size.0, size.1);
+        let mut vt = GhosttyEngine::new(TermId(3), size.0, size.1, term_vt::Config::new());
         let mut receiver = Terminal::default();
         let mut sender = Sender { sent: None };
         let mut open = true;
@@ -206,7 +206,7 @@ proptest! {
 
 #[test]
 fn a_flood_of_new_styles_renumbers_the_table_behind_a_cut() {
-    let mut vt = GhosttyEngine::new(TermId(3), 80, 24);
+    let mut vt = GhosttyEngine::new(TermId(3), 80, 24, term_vt::Config::new());
     let mut follower = Terminal::default();
     let mut sender = Sender { sent: None };
     sender.send(&mut vt, &mut follower);
