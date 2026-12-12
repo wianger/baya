@@ -339,11 +339,9 @@ where
                 };
                 self.ask(approval);
             }
-            Event::ApprovalResolved(ApprovalResolved {
-                request_id,
-                by_device,
-                ..
-            }) => self.cancel(session, *request_id, *by_device),
+            Event::ApprovalResolved(ApprovalResolved { request_id, .. }) => {
+                self.cancel(session, *request_id);
+            }
             _ => {}
         }
     }
@@ -360,9 +358,11 @@ where
         self.pending.insert(key, approval);
     }
 
-    /// The approval was decided (by `by`, unless it was withdrawn): the
-    /// other devices drop it.
-    fn cancel(&mut self, session: SessionId, request_id: RequestId, by: Option<DeviceId>) {
+    /// The approval was decided or withdrawn: every device drops it, the
+    /// one that decided too. A device shows a question in several places
+    /// (a list, a session, a notification), and answering in one must
+    /// take it from the others; the host's word is the one source.
+    fn cancel(&mut self, session: SessionId, request_id: RequestId) {
         if self.pending.remove(&(session, request_id)).is_none() {
             self.settled.insert((session, request_id));
             return;
@@ -372,11 +372,7 @@ where
             host: self.host,
             request_id,
         };
-        for conn in self
-            .peers
-            .values()
-            .filter(|c| c.is_client() && Some(c.peer.id) != by)
-        {
+        for conn in self.peers.values().filter(|c| c.is_client()) {
             conn.send(Control::Notice(notice.clone()));
         }
     }
@@ -392,7 +388,7 @@ where
             .map(|(_, r)| *r)
             .collect();
         for request_id in gone {
-            self.cancel(session, request_id, None);
+            self.cancel(session, request_id);
         }
         for approval in approvals {
             let key = (approval.session, approval.request_id);
@@ -416,7 +412,7 @@ where
             .map(|(_, r)| *r)
             .collect();
         for request_id in gone {
-            self.cancel(session, request_id, None);
+            self.cancel(session, request_id);
         }
     }
 }

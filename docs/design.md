@@ -1236,4 +1236,5 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 修复：Windows 主机上会话目录经 `canonicalize` 变成 `\\?\C:\…`，收件箱这样显示，Agent 也以它为工作目录（很多程序处理不了这种形式）。worker 改用 `dunce::canonicalize`，只在必要时保留该前缀。
 - 回合时间（与 Gemini、GPT 讨论后）：`TurnStarted`/`TurnEnded` 带主机墙钟 `at`；`TurnEnded` 另带 `elapsed_ms`，由 worker 的单调钟量出（墙钟在回合中跳变不影响），重启后补记的回合结束为 `None`。worker 的 core 仍是纯状态机，时间以 `Now { wall, mono }` 从入口传入。`TurnEnded` 留在时间线里（reducer 照旧据它更新运行状态），手机经 `EntryView::TurnEnd` 收到、不画行，以它而非用户消息划分回合：插入运行中回合的提示属于该回合。回合末条回复的页脚为“结束时刻（不是今天则带日期）· 用时 · 编辑了 N 个文件 +A −D”。没有时间的回合（历史导入）只显示有的部分。schema 哈希随之变化，旧的主机会话日志须 `collie reset-store`。
 - 拒绝带类型（与 Gemini、GPT 讨论后）：`Reply::Refused(Refusal { why: Refused, detail })`。`Refused` 是枚举，只在用户需要看到时带字段（Agent 名、路径、仓库、主机）；`detail` 是主机的英文说明，供日志使用，手机只在它就是全部可说的内容时显示（Agent 的原话、启动或远程桌面失败、`Other`）。手机由 `:core` 的 `Outcome.Refused.describe(resources)` 统一译成用户的语言；远程桌面的拒绝成为 `Desktop.Refused` 状态。主机之间的会话原语（`CoordOutcome::Refused`）面向 Agent，仍是英文字符串。
+- 修复：询问被回答或撤回后，主机向所有客户端发 `Notice::Cancel`，回答者自己也收到。原先跳过回答者，而手机核心不会自己移除，于是在会话页回答后收件箱卡片与锁屏通知一直留着（真机复现）。手机的询问列表只跟随主机。
 

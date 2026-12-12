@@ -6,8 +6,6 @@
 
 mod support;
 
-use std::time::Duration;
-
 use collied::daemon::Report;
 use core_schema::control::{Notice, PendingApproval, Reply, Request};
 use core_schema::event::Decision;
@@ -76,20 +74,15 @@ async fn one_decision_wins_and_the_other_device_lets_go() {
         (&mut b, &mut a)
     };
 
-    // The other device is told to let go.
-    let cancelled = loser
-        .notice(|n| match n {
-            Notice::Cancel { host, request_id } => Some((*host, *request_id)),
-            _ => None,
-        })
-        .await;
-    assert_eq!(cancelled, (host, request_id));
-    winner.drain(Duration::from_millis(300)).await;
-    assert!(
-        !winner
-            .notices
-            .iter()
-            .any(|n| matches!(n, Notice::Cancel { .. })),
-        "the winner was told to cancel"
-    );
+    // Both devices are told to let go, the winner too: it shows the
+    // question in more than one place, and each must drop it.
+    for device in [loser, winner] {
+        let cancelled = device
+            .notice(|n| match n {
+                Notice::Cancel { host, request_id } => Some((*host, *request_id)),
+                _ => None,
+            })
+            .await;
+        assert_eq!(cancelled, (host, request_id));
+    }
 }
