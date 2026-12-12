@@ -335,29 +335,9 @@ impl Shown {
         held.or_else(|| selecting?.pinned.get(&id.0))
     }
 
-    /// The logical line around row `id`: its rows, the first one's number,
-    /// and where `id` is among them.
+    /// The logical line around row `id`, as drawn.
     fn line(&self, id: RowId) -> Option<(Vec<&Row>, RowId, usize)> {
-        let mut start = id.0;
-        while start > 0
-            && id.0 - start < LINE_ROWS
-            && self.row(RowId(start - 1)).is_some_and(|r| r.wrapped)
-        {
-            start -= 1;
-        }
-        let mut rows = Vec::new();
-        let mut at = start;
-        while let Some(r) = self.row(RowId(at)) {
-            rows.push(r);
-            if !r.wrapped || at - id.0 >= LINE_ROWS {
-                break;
-            }
-            at += 1;
-        }
-        if at < id.0 {
-            return None;
-        }
-        Some((rows, RowId(start), usize::try_from(id.0 - start).ok()?))
+        selection::line(id, |id| self.row(id))
     }
 
     /// Keeps the history rows of the span that are held now.
@@ -387,9 +367,6 @@ pub struct SelectionHandles {
     /// A row's height, as drawn.
     pub line_height: f32,
 }
-
-/// The most rows a logical line is followed over to find a link in it.
-const LINE_ROWS: u64 = 16;
 
 impl std::fmt::Debug for TerminalView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

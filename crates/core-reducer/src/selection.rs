@@ -98,6 +98,37 @@ fn wordy(text: Option<&str>) -> bool {
     })
 }
 
+/// The most rows a logical line is followed over, either way from a row.
+pub const LINE_ROWS: u64 = 16;
+
+/// The logical line around row `id`: its rows (each found by `row`), the
+/// first one's number, and where `id` is among them. A line is followed at
+/// most [`LINE_ROWS`] rows back and forward from `id`, and only over rows
+/// at hand. `None` if `id` itself is not.
+pub fn line<'a>(
+    id: RowId,
+    row: impl Fn(RowId) -> Option<&'a Row>,
+) -> Option<(Vec<&'a Row>, RowId, usize)> {
+    let mut start = id.0;
+    while id.0 - start < LINE_ROWS
+        && let Some(before) = start.checked_sub(1)
+        && row(RowId(before)).is_some_and(|r| r.wrapped)
+    {
+        start = before;
+    }
+    let mut rows = Vec::new();
+    let mut at = start;
+    while let Some(r) = row(RowId(at)) {
+        rows.push(r);
+        if !r.wrapped || at.saturating_sub(id.0) >= LINE_ROWS {
+            break;
+        }
+        at += 1;
+    }
+    let index = usize::try_from(id.0 - start).ok()?;
+    (index < rows.len()).then_some((rows, RowId(start), index))
+}
+
 /// The span a long press on column `col` of `rows[row]` takes: the link
 /// there, or the word, or the one cell. `rows` are consecutive and numbered
 /// from `first`; a word follows wraps within them.
@@ -276,6 +307,53 @@ mod tests {
         let quoted: Vec<&Row> = quoted.iter().collect();
         let hi = word(&quoted, RowId(0), 0, 5).unwrap();
         assert_eq!(text(&hi, &quoted), "hi");
+    }
+
+    #[test]
+    fn a_line_is_found_from_any_of_its_rows() {
+        let rows = [
+            row("before", 6, false),
+            row("go https", 8, true),
+            row("://e.x/a", 8, true),
+            row(".b c", 8, false),
+            row("after", 6, false),
+        ];
+        let at = |id: RowId| rows.get(usize::try_from(id.0.checked_sub(10)?).ok()?);
+        for (id, index) in [(11, 0), (12, 1), (13, 2)] {
+            let (found, first, i) = line(RowId(id), at).unwrap();
+            assert_eq!(
+                (found.len(), first, i),
+                (3, RowId(11), index),
+                "from row {id}"
+            );
+        }
+        assert_eq!(
+            line(RowId(10), at).map(|(r, f, i)| (r.len(), f, i)),
+            Some((1, RowId(10), 0))
+        );
+        // From a continuation row, the link is the whole of it.
+        let (found, first, i) = line(RowId(13), at).unwrap();
+        let span = word(&found, first, i, 1).unwrap();
+        assert_eq!(text(&span, &found), "https://e.x/a.b");
+        // A row not at hand has no line.
+        assert!(line(RowId(15), at).is_none());
+        // Row 0 wrapped from nothing before it.
+        let top = [row("ab", 2, true), row("cd", 2, false)];
+        let at = |id: RowId| top.get(usize::try_from(id.0).ok()?);
+        assert_eq!(
+            line(RowId(1), at).map(|(r, f, i)| (r.len(), f, i)),
+            Some((2, RowId(0), 1))
+        );
+    }
+
+    #[test]
+    fn a_line_longer_than_the_bound_is_cut_around_the_row() {
+        let rows: Vec<Row> = (0..60).map(|_| row("x", 1, true)).collect();
+        let at = |id: RowId| rows.get(usize::try_from(id.0).ok()?);
+        let (found, first, i) = line(RowId(30), at).unwrap();
+        assert_eq!(first, RowId(30 - LINE_ROWS));
+        assert_eq!(i, usize::try_from(LINE_ROWS).unwrap());
+        assert_eq!(found.len(), usize::try_from(2 * LINE_ROWS + 1).unwrap());
     }
 
     #[test]
