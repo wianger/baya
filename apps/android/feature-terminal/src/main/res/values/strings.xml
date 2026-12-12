@@ -34,4 +34,6 @@
     <string name="terminals_end">End terminal</string>
     <string name="terminals_end_title">End %1$s?</string>
     <string name="terminals_end_text">What runs in it on %1$s stops.</string>
+    <string name="terminal_copy_loading">Part of the selection is still coming from the host. Copy again in a moment.</string>
+    <string name="terminal_copy_label">Terminal text</string>
 </resources>

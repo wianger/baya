@@ -136,6 +136,16 @@ data class Mods(
     }
 }
 
+/** Where a selection's ends are: the foot of each, in view pixels. */
+data class SelectionEnds(
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    /** A row's height, as drawn. */
+    val lineHeight: Float,
+)
+
 /**
  * A host's terminal on screen: attached while this lives, drawn by its own
  * render thread into a window, or into [picture]s when no GPU will draw.
@@ -243,6 +253,31 @@ class LiveTerminal internal constructor(
         x: Float,
         y: Float,
     ): String? = view.linkAt(x, y)
+
+    /**
+     * Starts selecting the word or link at [x], [y]; the picture holds
+     * still until [selectNone]. False if there is nothing there.
+     */
+    fun selectWord(
+        x: Float,
+        y: Float,
+    ): Boolean = view.selectWord(x, y)
+
+    /** Moves the selection's first end, or its [last], to [x], [y]. */
+    fun selectMove(
+        last: Boolean,
+        x: Float,
+        y: Float,
+    ) = view.selectMove(last, x, y)
+
+    /** Where the selection's ends are: the foot of each, in pixels. */
+    fun selectionHandles(): SelectionEnds? =
+        view.selectionHandles()?.let { SelectionEnds(it.startX, it.startY, it.endX, it.endY, it.lineHeight) }
+
+    /** The selected text; null while some of it is still on its way. */
+    fun selectedText(): String? = view.selectedText()
+
+    fun selectNone() = view.selectNone()
 
     fun settings(
         fontPx: Int,

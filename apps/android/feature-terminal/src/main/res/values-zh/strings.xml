@@ -34,4 +34,6 @@
     <string name="terminals_end">结束终端</string>
     <string name="terminals_end_title">结束 %1$s？</string>
     <string name="terminals_end_text">它在 %1$s 上运行的程序会停止。</string>
+    <string name="terminal_copy_loading">所选内容有一部分还在从主机传来，稍后再复制一次。</string>
+    <string name="terminal_copy_label">终端文本</string>
 </resources>

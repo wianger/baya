@@ -128,6 +128,8 @@ pub(crate) struct Grid {
     pub(crate) rows: Vec<(Row, Vec<Style>)>,
     /// Its row counted in `rows`; `None` while it is not among them.
     pub(crate) cursor: Option<Cursor>,
+    /// The columns of each row that are selected.
+    pub(crate) selected: Vec<(usize, std::ops::Range<u16>)>,
 }
 
 #[cfg(test)]
@@ -142,6 +144,7 @@ impl Grid {
                 .map(|row| styled(row, &screen.styles))
                 .collect(),
             cursor: Some(screen.cursor),
+            selected: Vec::new(),
         }
     }
 }
@@ -264,6 +267,9 @@ impl Layout {
         changed
     }
 }
+
+/// How strongly selected cells are tinted.
+const SELECTED_ALPHA: u8 = 0x5c;
 
 const DEFAULT_STYLE: Style = Style {
     fg: core_schema::term::Color::Default,
@@ -445,6 +451,19 @@ fn build_overlay(grid: &Grid, overlay: &Overlay, tools: &mut Tools<'_>) -> Vec<Q
     let m = tools.fonts.metrics;
     let theme = *tools.theme;
     let mut quads = Vec::new();
+    // Selected cells: the cursor's colour, faint, over the text.
+    let mark = Rgba([
+        theme.cursor.0[0],
+        theme.cursor.0[1],
+        theme.cursor.0[2],
+        SELECTED_ALPHA,
+    ]);
+    for (row, cols) in &grid.selected {
+        let y = u32::try_from(*row).unwrap_or(u32::MAX) * m.cell_h;
+        let x = u32::from(cols.start) * m.cell_w;
+        let w = u32::from(cols.end - cols.start) * m.cell_w;
+        quads.push(Quad::solid(x, y, w, m.cell_h, mark));
+    }
     let Some(cursor) = grid.cursor else {
         return quads;
     };

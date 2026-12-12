@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.text.InputType
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -130,6 +131,21 @@ internal class TerminalHostView(
 
     private var pinchScale = 1f
 
+    private val selection = TerminalSelection(this, terminal)
+
+    /** The touches of this gesture go to a selection handle. */
+    private var onHandle = false
+
+    /** Moves the picture and the rows, and the selection's handles with them. */
+    private fun pan(
+        dx: Float,
+        dy: Float,
+    ): Float {
+        val moved = terminal.pan(dx, dy)
+        selection.place()
+        return moved
+    }
+
     /** The platform's fling, fed to the terminal frame by frame. */
     private val fling = OverScroller(context)
     private var flungTo = 0
@@ -141,7 +157,7 @@ internal class TerminalHostView(
                 val step = (fling.currY - flungTo).toFloat()
                 flungTo = fling.currY
                 // An edge stops it, as at the end of a list.
-                if (step != 0f && terminal.pan(0f, step) != step) {
+                if (step != 0f && pan(0f, step) != step) {
                     fling.forceFinished(true)
                     return
                 }
@@ -183,9 +199,18 @@ internal class TerminalHostView(
                 }
 
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (selection.active) {
+                        selection.end()
+                        return true
+                    }
                     val link = terminal.linkAt(e.x, e.y)
                     if (link == null) showKeyboard() else open(link)
                     return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    if (scaler.isInProgress) return
+                    if (selection.start(e.x, e.y)) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 }
 
                 override fun onFling(
@@ -208,7 +233,7 @@ internal class TerminalHostView(
                     distanceY: Float,
                 ): Boolean {
                     if (scaler.isInProgress) return false
-                    terminal.pan(-distanceX, -distanceY)
+                    pan(-distanceX, -distanceY)
                     return true
                 }
             },
@@ -227,6 +252,7 @@ internal class TerminalHostView(
 
     override fun onDetachedFromWindow() {
         stopFling()
+        selection.end()
         super.onDetachedFromWindow()
     }
 
@@ -237,7 +263,11 @@ internal class TerminalHostView(
         return true
     }
 
-    override fun onInterceptTouchEvent(ev: MotionEvent) = true
+    /** Every touch is the terminal's, but those that take a handle. */
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) onHandle = selection.owns(ev)
+        return !onHandle
+    }
 
     /**
      * Whether the person wants the keyboard: set by a tap, kept from when
@@ -272,6 +302,7 @@ internal class TerminalHostView(
 
     /** Text with the latched modifiers: one character keeps them, as a key. */
     fun typeText(text: String) {
+        selection.end()
         val mods = sticky()
         if (mods.any && text.codePointCount(0, text.length) == 1) {
             terminal.key(Key.Text(text), mods)
@@ -281,11 +312,18 @@ internal class TerminalHostView(
         }
     }
 
+    /** Pastes [text], as the program asked for pastes to come. */
+    fun paste(text: String) {
+        selection.end()
+        terminal.paste(text)
+    }
+
     /** [key] with the latched modifiers and [held] ones. */
     fun press(
         key: Key,
         held: Mods = Mods.NONE,
     ) {
+        selection.end()
         terminal.key(key, held + sticky())
         used()
     }
@@ -391,6 +429,7 @@ internal class TerminalHostView(
         // Shift is in the character already.
         val mods = held.copy(shift = false) + sticky().copy(shift = false)
         if (mods.any) {
+            selection.end()
             terminal.key(Key.Text(text), mods)
             used()
         } else {

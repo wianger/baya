@@ -86,6 +86,16 @@ impl Bell {
     }
 }
 
+/// Rings a bell once it goes: declared after a sender, so the sender is
+/// gone first and the thread woken finds it so.
+struct Ringer(Arc<Bell>);
+
+impl Drop for Ringer {
+    fn drop(&mut self) {
+        self.0.ring();
+    }
+}
+
 struct Thread {
     slots: std::sync::mpsc::Sender<Lane>,
     bell: Arc<Bell>,
@@ -141,11 +151,11 @@ impl Pool {
         thread.bell.ring();
         let feed = Feed {
             input,
-            bell: thread.bell.clone(),
+            bell: Ringer(thread.bell.clone()),
         };
         let engine = Engine {
             asks,
-            bell: thread.bell.clone(),
+            bell: Ringer(thread.bell.clone()),
             frames,
         };
         (feed, engine)
@@ -174,28 +184,22 @@ impl std::fmt::Debug for Pool {
 /// What feeds an engine.
 pub(super) struct Feed {
     input: mpsc::Sender<Input>,
-    bell: Arc<Bell>,
+    bell: Ringer,
 }
 
 impl Feed {
     /// Waits for room, then queues `input`: false once the engine went.
     pub(super) async fn put(&self, input: Input) -> bool {
         let queued = self.input.send(input).await.is_ok();
-        self.bell.ring();
+        self.bell.0.ring();
         queued
-    }
-}
-
-impl Drop for Feed {
-    fn drop(&mut self) {
-        self.bell.ring();
     }
 }
 
 /// What asks an engine.
 pub(super) struct Engine {
     asks: std::sync::mpsc::Sender<Ask>,
-    bell: Arc<Bell>,
+    bell: Ringer,
     /// The engine's frame number.
     pub(super) frames: watch::Receiver<u64>,
 }
@@ -204,7 +208,7 @@ impl Engine {
     fn ask(&self, ask: Ask) {
         // Answered with a dropped reply once the engine went.
         let _ = self.asks.send(ask);
-        self.bell.ring();
+        self.bell.0.ring();
     }
 
     /// What brings a viewer from frame `sent` to the screen now.
@@ -235,12 +239,6 @@ impl Engine {
     /// Whether anyone watches: an engine nobody watches only keeps track.
     pub(super) fn watch(&self, watched: bool) {
         self.ask(Ask::Watch(watched));
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        self.bell.ring();
     }
 }
 
@@ -457,6 +455,26 @@ mod tests {
         assert!(answered.is_some());
         assert!(!flooding.is_finished(), "the flood stopped");
         flooding.abort();
+    }
+
+    /// An engine let go is let go on its thread too, however its going
+    /// and the thread's turns fall.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_engine_let_go_is_gone() {
+        let pool = pool(1);
+        for i in 0..500 {
+            let (feed, engine) = pool.open(TermId(i));
+            let mut frames = engine.frames.clone();
+            if i % 2 == 0 {
+                assert!(feed.put(Input::Resize(4, 1)).await);
+            }
+            drop((feed, engine));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while frames.changed().await.is_ok() {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("engine {i} was never let go"));
+        }
     }
 
     /// A thread ends once the pool and its engines went.

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_reducer::Screen;
 use core_reducer::backlog::Backlog;
+use core_reducer::selection::{self, Point, Span};
 use core_schema::ids::{DeviceId, TermId};
 use core_schema::term::{Row, RowId, TermModes};
 use term_render::{
@@ -300,6 +301,91 @@ pub struct TerminalView {
 struct Shown {
     screen: Option<Arc<Screen>>,
     backlog: Option<Arc<Backlog>>,
+    selecting: Option<Selecting>,
+}
+
+/// A selection under way.
+struct Selecting {
+    /// The screen as it stood when it began, drawn until it ends.
+    frozen: Arc<Screen>,
+    span: Span,
+    /// History rows in the span, kept while the view moves away.
+    pinned: BTreeMap<u64, Row>,
+}
+
+impl Shown {
+    /// Row `id` as drawn: of the frozen screen while selecting, else of the
+    /// screen; then of history held, or pinned.
+    fn row(&self, id: RowId) -> Option<&Row> {
+        let selecting = self.selecting.as_ref();
+        let screen = selecting.map(|s| &s.frozen).or(self.screen.as_ref())?;
+        let top = screen.history.top.0;
+        if id.0 >= top {
+            return screen.lines.get(usize::try_from(id.0 - top).ok()?);
+        }
+        let held = self
+            .backlog
+            .as_ref()
+            .filter(|b| {
+                b.history()
+                    .is_some_and(|h| h.generation == screen.history.generation)
+            })
+            .and_then(|b| b.row(id))
+            .map(|(row, _)| row);
+        held.or_else(|| selecting?.pinned.get(&id.0))
+    }
+
+    /// The logical line around row `id`: its rows, the first one's number,
+    /// and where `id` is among them.
+    fn line(&self, id: RowId) -> Option<(Vec<&Row>, RowId, usize)> {
+        let mut start = id.0;
+        while start > 0
+            && id.0 - start < LINE_ROWS
+            && self.row(RowId(start - 1)).is_some_and(|r| r.wrapped)
+        {
+            start -= 1;
+        }
+        let mut rows = Vec::new();
+        let mut at = start;
+        while let Some(r) = self.row(RowId(at)) {
+            rows.push(r);
+            if !r.wrapped || at - id.0 >= LINE_ROWS {
+                break;
+            }
+            at += 1;
+        }
+        if at < id.0 {
+            return None;
+        }
+        Some((rows, RowId(start), usize::try_from(id.0 - start).ok()?))
+    }
+
+    /// Keeps the history rows of the span that are held now.
+    fn pin(&mut self) {
+        let Some(selecting) = self.selecting.as_ref() else {
+            return;
+        };
+        let (start, end) = selecting.span.ordered();
+        let top = selecting.frozen.history.top.0;
+        let rows: Vec<(u64, Row)> = (start.row.0..=end.row.0.min(top.saturating_sub(1)))
+            .filter(|id| *id < top && !selecting.pinned.contains_key(id))
+            .filter_map(|id| Some((id, self.row(RowId(id))?.clone())))
+            .collect();
+        if let Some(selecting) = self.selecting.as_mut() {
+            selecting.pinned.extend(rows);
+        }
+    }
+}
+
+/// Where the selection's ends are drawn, in view pixels: the foot of each.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct SelectionHandles {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+    /// A row's height, as drawn.
+    pub line_height: f32,
 }
 
 /// The most rows a logical line is followed over to find a link in it.
@@ -360,7 +446,10 @@ impl TerminalView {
     }
 
     fn backlog(&self, backlog: Arc<Backlog>) {
-        self.shown().backlog = Some(backlog.clone());
+        let mut shown = self.shown();
+        shown.backlog = Some(backlog.clone());
+        shown.pin();
+        drop(shown);
         self.renderer.backlog(backlog);
     }
 
@@ -407,20 +496,6 @@ impl TerminalView {
         }
         drop(left);
         self.send(bytes);
-    }
-
-    /// Row `id` of what was last drawn.
-    fn row(shown: &Shown, id: RowId) -> Option<&Row> {
-        let screen = shown.screen.as_ref()?;
-        let top = screen.history.top.0;
-        if id.0 >= top {
-            return screen.lines.get(usize::try_from(id.0 - top).ok()?);
-        }
-        let backlog = shown.backlog.as_ref().filter(|b| {
-            b.history()
-                .is_some_and(|h| h.generation == screen.history.generation)
-        })?;
-        backlog.row(id).map(|(row, _)| row)
     }
 }
 
@@ -510,25 +585,104 @@ impl TerminalView {
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
         let (id, col) = self.renderer.cell_at(x, y)?;
         let shown = self.shown();
-        let row = |r: u64| Self::row(&shown, RowId(r));
-        let mut start = id.0;
-        while start > 0 && id.0 - start < LINE_ROWS && row(start - 1).is_some_and(|r| r.wrapped) {
-            start -= 1;
-        }
-        let mut rows = Vec::new();
-        let mut at = start;
-        while let Some(r) = row(at) {
-            rows.push(r);
-            if !r.wrapped || at - id.0 >= LINE_ROWS {
-                break;
-            }
-            at += 1;
-        }
-        if at < id.0 {
-            return None;
-        }
-        let index = usize::try_from(id.0 - start).ok()?;
+        let (rows, _, index) = shown.line(id)?;
         core_reducer::links::link_at(&rows, index, col)
+    }
+
+    /// Starts selecting at point `x`, `y`: the word or link there. The view
+    /// holds still on the screen as it stands until the selection ends.
+    /// False if there is nothing there.
+    pub fn select_word(&self, x: f32, y: f32) -> bool {
+        let Some((id, col)) = self.renderer.cell_at(x, y) else {
+            return false;
+        };
+        let mut shown = self.shown();
+        let span = shown
+            .line(id)
+            .and_then(|(rows, first, index)| selection::word(&rows, first, index, col));
+        let (Some(span), Some(screen)) = (span, shown.screen.clone()) else {
+            return false;
+        };
+        shown.selecting = Some(Selecting {
+            frozen: screen.clone(),
+            span,
+            pinned: BTreeMap::new(),
+        });
+        shown.pin();
+        drop(shown);
+        self.renderer.freeze(Some(screen));
+        self.renderer.select(Some(span));
+        true
+    }
+
+    /// Moves one end of the selection (the first, or the last) to the
+    /// boundary nearest point `x`, `y`.
+    pub fn select_move(&self, last: bool, x: f32, y: f32) {
+        let Some(point) = self.renderer.point_at(x, y) else {
+            return;
+        };
+        let mut shown = self.shown();
+        let Some(selecting) = shown.selecting.as_mut() else {
+            return;
+        };
+        let (start, end) = selecting.span.ordered();
+        let (anchor, cols) = (if last { start } else { end }, selecting.frozen.cols);
+        let point = Point {
+            col: point.col.min(cols),
+            ..point
+        };
+        selecting.span = Span {
+            anchor,
+            head: point,
+        };
+        let span = selecting.span;
+        shown.pin();
+        drop(shown);
+        self.renderer.select(Some(span));
+    }
+
+    /// Where the selection's ends are, while selecting.
+    #[must_use]
+    pub fn selection_handles(&self) -> Option<SelectionHandles> {
+        let span = self.shown().selecting.as_ref()?.span;
+        let (start, end) = span.ordered();
+        let (start_x, start_y) = self.renderer.place_of(start);
+        let (end_x, end_y) = self.renderer.place_of(end);
+        Some(SelectionHandles {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            line_height: self.renderer.cell_height(),
+        })
+    }
+
+    /// The selected text. `None` while rows of it are not at hand: they
+    /// are asked for, and copying again takes them.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let shown = self.shown();
+        let span = shown.selecting.as_ref()?.span;
+        let (start, end) = span.ordered();
+        let rows: Option<Vec<&Row>> = (start.row.0..=end.row.0)
+            .map(|id| shown.row(RowId(id)))
+            .collect();
+        if let Some(rows) = rows {
+            return Some(selection::text(&span, &rows));
+        }
+        drop(shown);
+        self.core
+            .engine()
+            .look(self.host, self.term, start.row, RowId(end.row.0 + 1));
+        None
+    }
+
+    /// Ends the selection: the view follows the screen again.
+    pub fn select_none(&self) {
+        if self.shown().selecting.take().is_some() {
+            self.renderer.select(None);
+            self.renderer.freeze(None);
+        }
     }
 
     pub fn settings(&self, settings_view: RenderSettings) {

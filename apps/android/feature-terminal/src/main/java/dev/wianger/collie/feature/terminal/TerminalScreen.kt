@@ -188,7 +188,7 @@ fun TerminalScreen(
                         ?.takeIf { it.itemCount > 0 }
                         ?.getItemAt(0)
                         ?.coerceToText(context)
-                        ?.let { live.paste(it.toString()) }
+                        ?.let { hostView?.paste(it.toString()) }
                 },
                 keyboard = { hostView?.showKeyboard() },
             )

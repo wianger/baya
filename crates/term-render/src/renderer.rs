@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use core_reducer::Screen;
 use core_reducer::backlog::Backlog;
+use core_reducer::selection::{Point, Span};
 use core_schema::term::{RowId, TermModes};
 
 use crate::atlas::{Atlas, AtlasStats};
@@ -117,6 +118,8 @@ enum Cmd {
     },
     Screen(Arc<Screen>),
     Backlog(Arc<Backlog>),
+    Freeze(Option<Arc<Screen>>),
+    Select(Option<Span>),
     Preedit(String),
     Focus(bool),
     Pinch {
@@ -141,8 +144,9 @@ struct Shared {
     cell: (u32, u32),
     /// Up and down, moved by the caller and drawn by the thread.
     vertical: Vertical,
-    /// Across, as last drawn: the grid's left edge and the cell width.
-    across: (f32, u32),
+    /// Across, as last drawn: the grid's left edge, the cell width and the
+    /// columns.
+    across: (f32, u32, u16),
 }
 
 /// A terminal view's renderer.
@@ -182,7 +186,7 @@ impl Renderer {
             diagnostics: Diagnostics::default(),
             cell: (m.cell_w, m.cell_h),
             vertical: Vertical::default(),
-            across: (0.0, m.cell_w),
+            across: (0.0, m.cell_w, 0),
         }));
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(fonts, settings, events, Arc::clone(&shared));
@@ -298,7 +302,7 @@ impl Renderer {
     #[must_use]
     pub fn cell_at(&self, x: f32, y: f32) -> Option<(RowId, u16)> {
         let shared = lock(&self.shared);
-        let (left, cell_w) = shared.across;
+        let (left, cell_w, _) = shared.across;
         let v = shared.vertical;
         if cell_w == 0 || v.bounds.cell_h <= 0.0 {
             return None;
@@ -313,6 +317,50 @@ impl Renderer {
         let cell = (col >= 0.0 && col < f32::from(u16::MAX) && row >= 0.0 && row < v.end())
             .then_some((RowId(row as u64), col as u16));
         cell
+    }
+
+    /// The boundary between cells nearest point `x`, `y` of the view, on
+    /// the row under it.
+    #[must_use]
+    pub fn point_at(&self, x: f32, y: f32) -> Option<Point> {
+        let (row, _) = self.cell_at(x.max(0.0), y)?;
+        let (left, cell_w, cols) = lock(&self.shared).across;
+        let col = ((x - left) / cell_w.max(1) as f32)
+            .round()
+            .clamp(0.0, f32::from(cols));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped"
+        )]
+        let col = col as u16;
+        Some(Point { row, col })
+    }
+
+    /// Where `point` is in the view: its foot, in pixels.
+    #[must_use]
+    pub fn place_of(&self, point: Point) -> (f32, f32) {
+        let shared = lock(&self.shared);
+        let (left, cell_w, _) = shared.across;
+        let v = shared.vertical;
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "pixels"
+        )]
+        let y = ((point.row.0 as f64 - v.at() + 1.0) * v.bounds.cell_h) as f32;
+        (left + f32::from(point.col) * cell_w as f32, y)
+    }
+
+    /// Draws `screen` instead of the screens that come, until thawed with
+    /// `None`: what is selected stays put while output goes on.
+    pub fn freeze(&self, screen: Option<Arc<Screen>>) {
+        self.send(Cmd::Freeze(screen));
+    }
+
+    /// Marks `span` as selected, or nothing.
+    pub fn select(&self, span: Option<Span>) {
+        self.send(Cmd::Select(span));
     }
 
     /// The rows of history in view, `from..to`, while any are.
@@ -385,6 +433,9 @@ struct Worker {
     events: Arc<dyn Events>,
     shared: Arc<Mutex<Shared>>,
     screen: Option<Arc<Screen>>,
+    /// Drawn instead of `screen` while set.
+    frozen: Option<Arc<Screen>>,
+    selection: Option<Span>,
     backlog: Option<Arc<Backlog>>,
     overlay: Overlay,
     view: View,
@@ -438,6 +489,8 @@ impl Worker {
             events,
             shared,
             screen: None,
+            frozen: None,
+            selection: None,
             backlog: None,
             offset_y: 0.0,
             overlay: Overlay {
@@ -583,6 +636,11 @@ impl Worker {
                 self.screen = Some(screen);
             }
             Cmd::Backlog(backlog) => self.backlog = Some(backlog),
+            Cmd::Freeze(screen) => {
+                self.frozen = screen;
+                self.all = true;
+            }
+            Cmd::Select(span) => self.selection = span,
             Cmd::Scrolled => self.all = true,
             Cmd::Preedit(text) => {
                 self.overlay.preedit = text;
@@ -837,7 +895,7 @@ impl Worker {
             return;
         }
         let started = Instant::now();
-        let changed = match self.screen.clone() {
+        let changed = match self.frozen.clone().or_else(|| self.screen.clone()) {
             Some(screen) => {
                 let px = self.wanted_px(screen.cols);
                 if px != self.fonts.metrics.px {
@@ -957,13 +1015,25 @@ impl Worker {
             .checked_sub(first)
             .filter(|r| *r < count)
             .and_then(|r| u16::try_from(r).ok());
+        let selected = self.selection.map_or_else(Vec::new, |span| {
+            (0..count)
+                .filter_map(|i| {
+                    let cols = span.on(RowId(first + i), screen.cols)?;
+                    Some((usize::try_from(i).ok()?, cols))
+                })
+                .collect()
+        });
         Grid {
             cols: screen.cols,
             rows,
-            cursor: cursor_row.map(|row| core_schema::term::Cursor {
-                row,
-                ..screen.cursor
+            // A frozen screen's cursor would be where it no longer is.
+            cursor: cursor_row.filter(|_| self.frozen.is_none()).map(|row| {
+                core_schema::term::Cursor {
+                    row,
+                    ..screen.cursor
+                }
             }),
+            selected,
         }
     }
 
@@ -981,7 +1051,7 @@ impl Worker {
             self.all = true;
         }
         self.view.x = x;
-        lock(&self.shared).across = (x, m.cell_w);
+        lock(&self.shared).across = (x, m.cell_w, screen.cols);
     }
 
     fn transform(&self) -> Transform {
@@ -1262,5 +1332,58 @@ mod tests {
         // Back down, the screen is followed again.
         assert_eq!(scrolled.pan(0.0, -2.0 * rows), -rows);
         assert_eq!(scrolled.history_shown(), None);
+    }
+    #[test]
+    fn a_selection_is_tinted_and_holds_its_screen_still() {
+        let shows = |texts: [&str; 3]| {
+            let mut s = screen(
+                texts.iter().map(|t| line(t, COLS)).collect(),
+                COLS,
+                Vec::new(),
+            );
+            s.history = history(0);
+            s.cursor.visible = false;
+            Arc::new(s)
+        };
+        let before = shows(["one", "two", "three"]);
+        let (renderer, pictures) = renderer();
+        renderer.screen(before.clone());
+        let plain = settled(&pictures);
+
+        renderer.freeze(Some(before.clone()));
+        renderer.screen(shows(["four", "five", "six"]));
+        assert!(settled(&pictures) == plain, "the frozen screen moved");
+
+        renderer.select(Some(Span {
+            anchor: Point {
+                row: RowId(0),
+                col: 1,
+            },
+            head: Point {
+                row: RowId(1),
+                col: 2,
+            },
+        }));
+        let tinted = settled(&pictures);
+        assert!(tinted != plain, "nothing is marked as selected");
+        let (cell_w, cell_h) = lock(&renderer.shared).cell;
+        let pixel = |p: &Picture, col: u32, row: u32| {
+            let (x, y) = (col * cell_w + cell_w / 2, row * cell_h + 1);
+            let at = ((y * p.width + x) * 4) as usize;
+            p.pixels[at..at + 4].to_vec()
+        };
+        // Outside the span nothing changed; inside, the background did.
+        assert_eq!(pixel(&tinted, 0, 0), pixel(&plain, 0, 0));
+        assert_ne!(pixel(&tinted, 1, 0), pixel(&plain, 1, 0));
+        assert_ne!(pixel(&tinted, 1, 1), pixel(&plain, 1, 1));
+        assert_eq!(pixel(&tinted, 2, 1), pixel(&plain, 2, 1));
+        assert_eq!(pixel(&tinted, 0, 2), pixel(&plain, 0, 2));
+
+        renderer.select(None);
+        renderer.freeze(None);
+        assert!(
+            settled(&pictures) != plain,
+            "thawed, the new screen is not drawn"
+        );
     }
 }
