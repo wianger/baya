@@ -31,6 +31,8 @@ pub struct Script {
     /// Turns played so far, by every connection: an agent started again
     /// goes on with the next turn.
     pub played: Arc<AtomicUsize>,
+    /// As v2, it does not advertise stdio MCP servers.
+    pub no_stdio_mcp: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +122,8 @@ pub struct Log {
     pub cancels: u32,
     /// Session IDs the client asked to resume.
     pub resumed: Vec<String>,
+    /// The MCP servers' names each new or resumed session was given.
+    pub mcp_offered: Vec<Vec<String>>,
 }
 
 /// The session the fake hands out.
@@ -286,7 +290,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     Protocol::V2 => json!({
                         "protocolVersion": 2,
                         "info": { "name": "fake-agent", "version": "1.0.0" },
-                        "capabilities": {},
+                        "capabilities": if self.script.no_stdio_mcp {
+                            json!({})
+                        } else {
+                            json!({ "session": { "mcp": { "stdio": {} } } })
+                        },
                     }),
                     Protocol::V1 => json!({
                         "protocolVersion": 1,
@@ -303,6 +311,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .unwrap_or_default()
                     .clone_into(&mut self.cwd);
                 self.mcp = mcp_servers(&params);
+                self.log.mcp_offered.push(mcp_names(&params));
                 let result = self.session_setup();
                 self.respond(id, result).await?;
                 self.v1_commands().await
@@ -320,6 +329,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .to_owned();
                 self.log.resumed.push(session);
                 self.mcp = mcp_servers(&params);
+                self.log.mcp_offered.push(mcp_names(&params));
                 let mut result = self.session_setup();
                 if let Some(o) = result.as_object_mut() {
                     o.remove("sessionId");
@@ -791,6 +801,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
         self.later = later;
         message
     }
+}
+
+fn mcp_names(params: &Value) -> Vec<String> {
+    params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 fn mcp_servers(params: &Value) -> Vec<(String, Vec<String>)> {

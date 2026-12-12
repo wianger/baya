@@ -137,21 +137,40 @@ async fn run(
         .block_task()
         .await?;
     let cwd = config.cwd.clone();
-    let mcp: Vec<v2::McpServer> = config
-        .mcp
-        .iter()
-        .map(|m| {
-            v2::McpServer::Stdio(
-                v2::McpServerStdio::new(m.name.clone(), m.command.clone()).args(m.args.clone()),
-            )
-        })
-        .collect();
+    let mut notices = Vec::new();
+    // A v2 agent may take no stdio MCP servers: it is offered none then.
+    let stdio = initialized
+        .capabilities
+        .session
+        .as_ref()
+        .and_then(|s| s.mcp.as_ref())
+        .is_some_and(|m| m.stdio.is_some());
+    let mcp: Vec<v2::McpServer> = if stdio {
+        config
+            .mcp
+            .iter()
+            .map(|m| {
+                v2::McpServer::Stdio(
+                    v2::McpServerStdio::new(m.name.clone(), m.command.clone()).args(m.args.clone()),
+                )
+            })
+            .collect()
+    } else {
+        if !config.mcp.is_empty() {
+            notices.push(Canonical::Notice {
+                severity: Severity::Warning,
+                title: "The agent takes no stdio MCP servers: it cannot work with other sessions"
+                    .to_owned(),
+                description: None,
+            });
+        }
+        Vec::new()
+    };
     let resume = shared
         .agent_session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let mut notices = Vec::new();
     let resumed = match resume {
         Some(id) => {
             let request =
@@ -203,7 +222,9 @@ async fn run(
     let mut setup = mapper.setup(options, commands);
     setup.extend(notices);
     shared.emit(setup, Vec::new());
-    shared.send(FromAgent::Ready {
+    // What the agent said while the session was set up comes first: Ready
+    // goes once it is folded, and no command is taken before.
+    let mut ready = Some(FromAgent::Ready {
         info: AgentInfo {
             name: initialized.info.name.clone(),
             title: initialized.info.title.clone(),
@@ -218,8 +239,13 @@ async fn run(
         BTreeMap::new();
     let mut commands = shared.commands.lock().await;
     loop {
+        if inbox.is_empty()
+            && let Some(ready) = ready.take()
+        {
+            shared.send(ready);
+        }
         tokio::select! {
-            command = commands.recv() => {
+            command = commands.recv(), if ready.is_none() => {
                 let Some(command) = command else {
                     shared.end(Ended::Shutdown);
                     let _ = session.close().block_task().await;

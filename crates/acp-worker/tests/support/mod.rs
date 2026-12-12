@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acp_worker::core::SteerPolicy;
-use acp_worker::link::{AgentRead, AgentSpawn, AgentWrite, LinkConfig};
+use acp_worker::link::{AgentRead, AgentSpawn, AgentWrite, LinkConfig, McpStdio};
 use acp_worker::runtime::{self, Input, Ports, Stopped};
 use core_ports::PortResult;
 use core_schema::event::{Block, BlockContent, Event};
@@ -109,7 +109,12 @@ impl Harness {
         let config = LinkConfig {
             agent: connector(protocol, Arc::new(script), logs.clone(), agents.clone()),
             cwd: worktree.to_owned(),
-            mcp: Vec::new(),
+            // The fake records what it is offered and never runs it.
+            mcp: vec![McpStdio {
+                name: "collie".to_owned(),
+                command: "collie-mcp".into(),
+                args: Vec::new(),
+            }],
             v1_steering: SteerPolicy::CancelAndMerge,
             terminals,
             client_name: "collie".to_owned(),

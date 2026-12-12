@@ -632,3 +632,40 @@ async fn a_prompt_whose_attachment_is_gone_is_refused() {
         "{reply:?}"
     );
 }
+
+/// A v2 agent that takes no stdio MCP servers is offered none, and the
+/// session says it cannot work with other sessions; one that does gets
+/// Collie's.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_mcp_servers_go_only_to_an_agent_that_takes_them() {
+    for takes in [true, false] {
+        let worktree = tempfile::tempdir().unwrap();
+        let script = Script {
+            no_stdio_mcp: !takes,
+            ..script(Vec::new())
+        };
+        let mut h = Harness::start(Protocol::V2, script, worktree.path(), None);
+        subscribe(&mut h).await;
+        // A prompt goes after Ready, so once its turn ends the setup is in.
+        prompt(&mut h, 1, "go").await;
+        ended(&mut h, TurnId(1)).await;
+        let logs = h.logs.clone();
+        let store = h.shutdown().await;
+        let offered: Vec<Vec<String>> = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|l| l.mcp_offered.clone())
+            .collect();
+        let expected = if takes {
+            vec![vec!["collie".to_owned()]]
+        } else {
+            vec![Vec::new()]
+        };
+        assert_eq!(offered, expected);
+        let warned = store_sqlite::read_all(&store).await.unwrap().iter().any(
+            |p| matches!(&p.event, Event::Notice(n) if n.title.contains("no stdio MCP servers")),
+        );
+        assert_eq!(warned, !takes);
+    }
+}
