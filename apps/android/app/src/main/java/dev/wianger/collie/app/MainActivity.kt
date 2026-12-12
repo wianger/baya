@@ -4,21 +4,25 @@ import android.Manifest
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -29,17 +33,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.navigation.NavBackStackEntry
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.wianger.collie.R
 import dev.wianger.collie.app.licences.LicencesScreen
@@ -58,7 +60,6 @@ import dev.wianger.collie.feature.terminal.TerminalsScreen
 import dev.wianger.collie.ui.CodeHighlighter
 import dev.wianger.collie.ui.CodeKind
 import dev.wianger.collie.ui.CodeRun
-import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.CollieTheme
 import dev.wianger.collie.ui.LocalCodeHighlighter
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -123,13 +124,12 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Tab(
-    val route: String,
     val label: Int,
     val icon: Int,
 ) {
-    Inbox("inbox", R.string.tab_inbox, Icons.drawable.ic_inbox),
-    Terminals("terminals", R.string.tab_terminals, Icons.drawable.ic_square_terminal),
-    Hosts("hosts", R.string.tab_hosts, Icons.drawable.ic_server),
+    Inbox(R.string.tab_inbox, Icons.drawable.ic_inbox),
+    Terminals(R.string.tab_terminals, Icons.drawable.ic_square_terminal),
+    Hosts(R.string.tab_hosts, Icons.drawable.ic_server),
 }
 
 private fun sessionRoute(
@@ -137,89 +137,40 @@ private fun sessionRoute(
     session: String,
 ) = "session/$host/$session"
 
+private const val HOME = "home"
+
 private const val TAB_FADE_MS = 150
 
-private fun tabs(
-    from: NavBackStackEntry,
-    to: NavBackStackEntry,
-) = Tab.entries.any { it.route == from.destination.route } && Tab.entries.any { it.route == to.destination.route }
-
-private fun fade() = fadeIn(tween(TAB_FADE_MS))
-
-/** About 28 dp on a phone, as a share of the width. */
-private fun push(forward: Boolean) =
-    slideInHorizontally(CollieMotion.StandardOffset) { if (forward) it / 14 else -it / 28 } +
-        fadeIn(tween(CollieMotion.FADE_STANDARD_MS))
-
-private fun leave(forward: Boolean) =
-    slideOutHorizontally(CollieMotion.StandardOffset) { if (forward) -it / 28 else it / 14 } +
-        fadeOut(tween(CollieMotion.FADE_FAST_MS))
-
+/**
+ * The three tabs and their bar are one destination, so a screen opened from
+ * a tab covers the bar and going back, by button or gesture, uncovers home
+ * already laid out: nothing appears or moves when the back lands.
+ */
 @Composable
 private fun App(
     collie: Collie,
     navigator: NavHostController,
 ) {
-    val entry by navigator.currentBackStackEntryAsState()
-    val route = entry?.destination?.route
-    Scaffold(
-        bottomBar = {
-            // It slides away under a screen opened from a tab, rather than vanishing in a frame.
-            AnimatedVisibility(
-                visible = Tab.entries.any { it.route == route },
-                enter = expandVertically(CollieMotion.StandardSize, expandFrom = Alignment.Top) + fadeIn(),
-                exit = shrinkVertically(CollieMotion.StandardSize, shrinkTowards = Alignment.Top) + fadeOut(),
-            ) {
-                NavigationBar {
-                    for (tab in Tab.entries) {
-                        NavigationBarItem(
-                            selected = route == tab.route,
-                            onClick = {
-                                navigator.navigate(tab.route) {
-                                    popUpTo(navigator.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = { Icon(painterResource(tab.icon), null) },
-                            label = { Text(stringResource(tab.label)) },
-                        )
-                    }
-                }
-            }
-        },
-    ) { padding ->
-        NavHost(
-            navigator,
-            startDestination = Tab.Inbox.route,
-            // Tabs cross-fade in place; a screen opened from one slides in a
-            // little from the side, and back reverses it.
-            enterTransition = {
-                if (tabs(initialState, targetState)) fade() else push(forward = true)
-            },
-            exitTransition = {
-                if (tabs(initialState, targetState)) fadeOut(tween(TAB_FADE_MS)) else leave(forward = true)
-            },
-            popEnterTransition = {
-                if (tabs(initialState, targetState)) fade() else push(forward = false)
-            },
-            popExitTransition = {
-                if (tabs(initialState, targetState)) fadeOut(tween(TAB_FADE_MS)) else leave(forward = false)
-            },
-            // Only the bottom bar's inset is taken here; screens draw their own top bars.
-            modifier =
-                PaddingValues(bottom = padding.calculateBottomPadding()).let {
-                    Modifier.padding(it).consumeWindowInsets(it)
-                },
-        ) {
-            composable(Tab.Inbox.route) {
-                InboxScreen(collie, onOpen = { host, session -> navigator.navigate(sessionRoute(host, session)) })
-            }
-            composable(Tab.Terminals.route) {
-                TerminalsScreen(collie, onOpen = { host, terminal -> navigator.navigate("terminal/$host/$terminal") })
-            }
-            composable("terminal/{host}/{terminal}") { back ->
-                val args = back.arguments
+    NavHost(
+        navigator,
+        startDestination = HOME,
+        enterTransition = { openEnter() },
+        exitTransition = { openExit() },
+        popEnterTransition = { backEnter() },
+        popExitTransition = { backExit() },
+    ) {
+        composable(HOME) {
+            Home(
+                collie,
+                openSession = { host, session -> navigator.navigate(sessionRoute(host, session)) },
+                openTerminal = { host, terminal -> navigator.navigate("terminal/$host/$terminal") },
+                openDesktop = { host -> navigator.navigate("desktop/$host") },
+                openLicences = { navigator.navigate("licences") },
+            )
+        }
+        composable("terminal/{host}/{terminal}") { back ->
+            val args = back.arguments
+            Pushed {
                 TerminalScreen(
                     collie,
                     host = args?.getString("host").orEmpty(),
@@ -227,29 +178,84 @@ private fun App(
                     onBack = { navigator.popBackStack() },
                 )
             }
-            composable(Tab.Hosts.route) {
-                HostsScreen(
-                    collie,
-                    onDesktop = { host -> navigator.navigate("desktop/$host") },
-                    onLicences = { navigator.navigate("licences") },
-                )
-            }
-            composable("licences") { LicencesScreen(onBack = { navigator.popBackStack() }) }
-            composable("desktop/{host}") { back ->
+        }
+        composable("licences") { Pushed { LicencesScreen(onBack = { navigator.popBackStack() }) } }
+        composable("desktop/{host}") { back ->
+            Pushed {
                 DesktopScreen(
                     collie,
                     host = back.arguments?.getString("host").orEmpty(),
                     onBack = { navigator.popBackStack() },
                 )
             }
-            composable("session/{host}/{session}") { back ->
-                val args = back.arguments
+        }
+        composable("session/{host}/{session}") { back ->
+            val args = back.arguments
+            Pushed {
                 SessionScreen(
                     collie,
                     host = args?.getString("host").orEmpty(),
                     session = args?.getString("session").orEmpty(),
                     onBack = { navigator.popBackStack() },
                 )
+            }
+        }
+    }
+}
+
+/**
+ * A screen opened over home: opaque to the window's bottom edge, so home
+ * never shows through under the gesture bar, with the bar's inset taken
+ * here once. Screens draw their own top bars.
+ */
+@Composable
+private fun Pushed(content: @Composable () -> Unit) {
+    val bottom = WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(bottom)
+            .consumeWindowInsets(bottom),
+    ) { content() }
+}
+
+@Composable
+private fun Home(
+    collie: Collie,
+    openSession: (String, String) -> Unit,
+    openTerminal: (String, Int) -> Unit,
+    openDesktop: (String) -> Unit,
+    openLicences: () -> Unit,
+) {
+    var tab by rememberSaveable { mutableStateOf(Tab.Inbox) }
+    // Each tab keeps its scroll and fields while another is shown.
+    val saved = rememberSaveableStateHolder()
+    // Back from another tab returns to the inbox; from the inbox it leaves.
+    BackHandler(enabled = tab != Tab.Inbox) { tab = Tab.Inbox }
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                for (each in Tab.entries) {
+                    NavigationBarItem(
+                        selected = tab == each,
+                        onClick = { tab = each },
+                        icon = { Icon(painterResource(each.icon), null) },
+                        label = { Text(stringResource(each.label)) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        // Only the bar's inset is taken here; tabs draw their own top bars.
+        val inset = PaddingValues(bottom = padding.calculateBottomPadding())
+        Crossfade(tab, Modifier.padding(inset).consumeWindowInsets(inset), tween(TAB_FADE_MS), label = "tab") {
+            saved.SaveableStateProvider(it.name) {
+                when (it) {
+                    Tab.Inbox -> InboxScreen(collie, onOpen = openSession)
+                    Tab.Terminals -> TerminalsScreen(collie, onOpen = openTerminal)
+                    Tab.Hosts -> HostsScreen(collie, onDesktop = openDesktop, onLicences = openLicences)
+                }
             }
         }
     }

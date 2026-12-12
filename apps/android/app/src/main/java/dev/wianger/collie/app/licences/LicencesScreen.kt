@@ -1,7 +1,11 @@
 package dev.wianger.collie.app.licences
 
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -44,8 +49,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.wianger.collie.R
+import dev.wianger.collie.app.backEnter
+import dev.wianger.collie.app.backExit
+import dev.wianger.collie.app.openEnter
+import dev.wianger.collie.app.openExit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.cancellation.CancellationException
 import dev.wianger.collie.ui.R as Icons
 
 /** Where the source of each release lives: its tag. */
@@ -87,7 +97,6 @@ fun LicencesScreen(onBack: () -> Unit) {
     }
     var saved by rememberSaveable { mutableStateOf<String?>(null) }
     val opened = Opened.of(saved)
-    BackHandler(enabled = opened != null) { saved = null }
 
     val shown =
         licences?.let { all ->
@@ -133,11 +142,36 @@ fun LicencesScreen(onBack: () -> Unit) {
         }
         // The list keeps its place while a text is open.
         val listState = rememberLazyListState()
-        AnimatedContent(shown, label = "licence", modifier = Modifier.padding(padding)) { notice ->
-            if (notice == null) {
-                Overview(all, version, listState) { saved = it.saved() }
-            } else {
-                Terms(notice, all.texts)
+        // A back gesture scrubs from the text to the list, and lets go to either.
+        val seekable = remember { SeekableTransitionState(shown) }
+        LaunchedEffect(shown) { seekable.animateTo(shown) }
+        PredictiveBackHandler(enabled = opened != null) { gesture ->
+            try {
+                gesture.collect { seekable.seekTo(it.progress, targetState = null) }
+                saved = null
+            } catch (e: CancellationException) {
+                seekable.animateTo(seekable.currentState)
+                throw e
+            }
+        }
+        rememberTransition(seekable, label = "licence").AnimatedContent(
+            modifier = Modifier.padding(padding),
+            transitionSpec = {
+                if (targetState == null) {
+                    // The text shrinks away over the list, not under it.
+                    (backEnter() togetherWith backExit()).apply { targetContentZIndex = -1f }
+                } else {
+                    openEnter() togetherWith openExit()
+                }
+            },
+        ) { notice ->
+            // Opaque, so the two never show through each other mid-gesture.
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                if (notice == null) {
+                    Overview(all, version, listState) { saved = it.saved() }
+                } else {
+                    Terms(notice, all.texts)
+                }
             }
         }
     }

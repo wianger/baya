@@ -169,6 +169,7 @@ highlighting, the footer under each agent message.
 | ☑ | Streaming reply: Markdown parts compared by source (+ link definitions) so unchanged blocks skip; selectable only once complete. Worst case 35% → 4.6% janky, realistic 0.76% → 0.54% | `ui`, `feature-session`, `testkit` | unit (parts), gfxinfo on the phone |
 | ☑ | Remote desktop zoom: pinch 1–4× in both modes (trackpad: pinch or scroll decided once), phone-owned absolute pointer, view follows it out of an 18% band, Fit button while zoomed | `feature-screen`, `moonlight-bridge` | unit (viewport, gestures), mutation, phone |
 | ☑ | Remote desktop streams the host's screen as it is (was an empty virtual monitor); the PC keeps its sound | `screen-sunshine`, `feature-screen` | e2e, Windows, on the phone |
+| ☑ | Predictive back: the system gesture previews going back (the screen shrinks and slides over the one beneath, solid until the last stretch). The three tabs and their bar are one destination, so the inbox under a gesture is already laid out with its bar; the licence text scrubs back to the list. Open and back motion live in one place | `app` | screen recordings on the phone (commit, cancel, tab back, licences) |
 
 ## Phase E — architecture (research, then the user decides)
 
