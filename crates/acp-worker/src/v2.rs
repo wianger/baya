@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::content::{self, Blobs, Unmapped, Wire};
 use crate::patch::{
-    AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, CompactionPatch, MessagePart,
+    AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, CompactionPatch, MessageKind as Kind,
     SubagentPatch, TerminalPatch, ToolCallPatch,
 };
 
@@ -65,8 +65,10 @@ impl Out<'_> {
         }
     }
 
-    fn message_id(&self, id: &v2::MessageId) -> MessageId {
-        MessageId(self.id(&id.0))
+    /// Each kind of message has IDs of its own: `kind` keeps a user's
+    /// message and an answer that share a number apart.
+    fn message_id(&self, kind: Kind, id: &v2::MessageId) -> MessageId {
+        MessageId(self.id(&kind.id(&id.0)))
     }
 
     fn tool_id(&self, id: &v2::ToolCallId) -> ToolCallId {
@@ -493,38 +495,38 @@ impl Mapper {
         let update = notification.update;
         match update {
             v2::SessionUpdate::UserMessageChunk(c) => {
-                message_chunk(&mut out, &c.message_id, Role::User, &c.content, false);
+                message_chunk(&mut out, Kind::User, &c.message_id, Role::User, &c.content);
             }
             v2::SessionUpdate::AgentMessageChunk(c) => {
-                message_chunk(&mut out, &c.message_id, Role::Agent, &c.content, false);
+                message_chunk(
+                    &mut out,
+                    Kind::Agent,
+                    &c.message_id,
+                    Role::Agent,
+                    &c.content,
+                );
             }
             v2::SessionUpdate::AgentThoughtChunk(c) => {
-                message_chunk(&mut out, &c.message_id, Role::Agent, &c.content, true);
+                message_chunk(
+                    &mut out,
+                    Kind::Thought,
+                    &c.message_id,
+                    Role::Agent,
+                    &c.content,
+                );
             }
             v2::SessionUpdate::UserMessage(m) => {
-                message(
-                    &mut out,
-                    &m.message_id,
-                    Role::User,
-                    MessagePart::Message,
-                    m.content,
-                );
+                message(&mut out, Kind::User, &m.message_id, Role::User, m.content);
             }
             v2::SessionUpdate::AgentMessage(m) => {
-                message(
-                    &mut out,
-                    &m.message_id,
-                    Role::Agent,
-                    MessagePart::Message,
-                    m.content,
-                );
+                message(&mut out, Kind::Agent, &m.message_id, Role::Agent, m.content);
             }
             v2::SessionUpdate::AgentThought(m) => {
                 message(
                     &mut out,
+                    Kind::Thought,
                     &m.message_id,
                     Role::Agent,
-                    MessagePart::Thought,
                     m.content,
                 );
             }
@@ -535,20 +537,14 @@ impl Mapper {
                         .flatten()
                         .map(|s| s.0.to_string()),
                 };
-                message(
-                    &mut out,
-                    &m.message_id,
-                    role,
-                    MessagePart::Message,
-                    m.content,
-                );
+                message(&mut out, Kind::Session, &m.message_id, role, m.content);
             }
             v2::SessionUpdate::SessionMessageChunk(c) => {
                 let role = Role::Session {
                     from: None,
                     to: None,
                 };
-                message_chunk(&mut out, &c.message_id, role, &c.content, false);
+                message_chunk(&mut out, Kind::Session, &c.message_id, role, &c.content);
             }
             v2::SessionUpdate::StateUpdate(state) => {
                 let (activity, usage) = activity(state);
@@ -777,14 +773,14 @@ impl Mapper {
 
 fn message_chunk(
     out: &mut Out<'_>,
+    kind: Kind,
     id: &v2::MessageId,
     role: Role,
     block: &v2::ContentBlock,
-    is_thought: bool,
 ) {
-    let id = out.message_id(id);
+    let id = out.message_id(kind, id);
     if let Some(content) = out.content(block) {
-        let content = if is_thought {
+        let content = if kind == Kind::Thought {
             thought(content)
         } else {
             content
@@ -796,25 +792,22 @@ fn message_chunk(
 
 fn message(
     out: &mut Out<'_>,
+    kind: Kind,
     id: &v2::MessageId,
     role: Role,
-    part: MessagePart,
     content: MaybeUndefined<Vec<v2::ContentBlock>>,
 ) {
-    let id = out.message_id(id);
+    let id = out.message_id(kind, id);
     let blocks = mu(content).map(|c| {
         let blocks = out.contents(c.unwrap_or_default());
-        match part {
-            MessagePart::Thought => blocks.into_iter().map(thought).collect(),
-            MessagePart::Message => blocks,
+        if kind == Kind::Thought {
+            blocks.into_iter().map(thought).collect()
+        } else {
+            blocks
         }
     });
-    out.events.push(Canonical::MessageContent {
-        id,
-        role,
-        part,
-        blocks,
-    });
+    out.events
+        .push(Canonical::MessageContent { id, role, blocks });
 }
 
 #[cfg(test)]
@@ -824,6 +817,29 @@ mod tests {
     fn update(mapper: &Mapper, session: &str, update: v2::SessionUpdate) -> Vec<Canonical> {
         let notification = v2::UpdateSessionNotification::new(session.to_owned(), update);
         mapper.update(notification, &mut Blobs::default())
+    }
+
+    /// ACP v2 numbers users' messages, answers and thoughts apart: the
+    /// same number in two of them is two messages.
+    #[test]
+    fn each_kind_of_message_has_its_own_ids() {
+        let mapper = Mapper::new(v2::SessionId::new("s"));
+        let chunk = |text: &str, id: &str| {
+            v2::ContentChunk::new(
+                v2::ContentBlock::Text(v2::TextContent::new(text.to_owned())),
+                id.to_owned(),
+            )
+        };
+        let id_of = |u: v2::SessionUpdate| match update(&mapper, "s", u).as_slice() {
+            [Canonical::MessageChunk { id, .. }] => id.clone(),
+            other => panic!("{other:?}"),
+        };
+        let asked = id_of(v2::SessionUpdate::UserMessageChunk(chunk("fix it", "1")));
+        let answer = id_of(v2::SessionUpdate::AgentMessageChunk(chunk("done", "1")));
+        let thought = id_of(v2::SessionUpdate::AgentThoughtChunk(chunk("hm", "1")));
+        assert_ne!(asked, answer);
+        assert_ne!(answer, thought);
+        assert_ne!(asked, thought);
     }
 
     #[test]

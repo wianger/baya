@@ -109,7 +109,7 @@ async fn a_limited_wait_ends_and_takes_nothing_away() {
         let asked = std::time::Instant::now();
         let call = serde_json::json!({ "tool": "wait", "arguments": arguments });
         client_w.prompt_text(turn, &call.to_string()).await;
-        let said = client_w.said(TurnId(turn.into()), "reply-").await;
+        let said = client_w.said(TurnId(turn.into()), "a:reply-").await;
         assert!(said.contains("the time limit ran out"), "{said}");
         assert!(asked.elapsed() >= std::time::Duration::from_secs(1));
     }
@@ -128,7 +128,7 @@ async fn a_limited_wait_ends_and_takes_nothing_away() {
 async fn claim(client: &mut Client, turn: u8, resource: &str) -> String {
     let call = serde_json::json!({ "tool": "claim", "arguments": { "resource": resource } });
     client.prompt_text(turn, &call.to_string()).await;
-    client.said(TurnId(turn.into()), "reply-").await
+    client.said(TurnId(turn.into()), "a:reply-").await
 }
 
 #[tokio::test(flavor = "multi_thread")]

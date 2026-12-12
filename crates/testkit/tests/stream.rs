@@ -128,7 +128,7 @@ fn threads(pid: &str) -> Vec<(String, Duration)> {
 /// The length of `turn`'s reply, if what changed in an open session has
 /// it.
 fn reply(open: &OpenSession, turn: u32) -> Option<usize> {
-    let id = format!("reply-{turn}");
+    let id = format!("a:reply-{turn}");
     open.changes.items.iter().find_map(|item| match item {
         TimelineItem::Message(m) if m.id.0 == id => Some(
             m.blocks

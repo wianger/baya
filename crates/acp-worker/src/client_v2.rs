@@ -16,7 +16,7 @@ use crate::content::{Blobs, encode};
 use crate::core::Steering;
 use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::{AgentApproval, Canonical};
-use crate::v1::prompt_message_id;
+use crate::v1::prompt_key;
 use crate::v2::{Mapper, config_options};
 
 #[derive(Debug)]
@@ -232,7 +232,7 @@ async fn run(
                             .map(|OutPrompt { id, blocks, .. }| {
                                 let blocks = blocks.into_iter().map(out_block).collect();
                                 // A UUID is always a valid key.
-                                match v2::IdempotencyKey::new(prompt_message_id(id).0) {
+                                match v2::IdempotencyKey::new(prompt_key(id)) {
                                     Ok(key) => session.send_prompt_blocks_with_key(blocks, key),
                                     Err(_) => session.send_prompt_blocks(blocks),
                                 }

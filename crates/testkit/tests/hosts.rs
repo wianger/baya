@@ -183,7 +183,7 @@ impl Driver {
     /// Has the agent call `tool`; what it was told.
     async fn call(&mut self, tool: &str, arguments: Value) -> String {
         let n = self.start(tool, &arguments).await;
-        self.client.said(TurnId(n.into()), "reply-").await
+        self.client.said(TurnId(n.into()), "a:reply-").await
     }
 
     /// Has the agent call `tool` without waiting: the turn it runs in.
@@ -392,7 +392,7 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
     for turn in 2..=6_u8 {
         let asked = Instant::now();
         e_client.prompt_text(turn, &claim).await;
-        let said = e_client.said(TurnId(turn.into()), "reply-").await;
+        let said = e_client.said(TurnId(turn.into()), "a:reply-").await;
         if deadlocked.is_none() && said.contains("would wait for each other forever") {
             deadlocked = Some((said, asked.elapsed()));
         }
@@ -410,7 +410,7 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
     );
     assert!(took < daemon::PROBE_HOP, "the probes took {took:?}");
     // E's turn 6 ended: D's wait, D's turn 2 and with them R's wait end.
-    let said = root.client.said(TurnId(r_waits.into()), "reply-").await;
+    let said = root.client.said(TurnId(r_waits.into()), "a:reply-").await;
     assert!(said.contains("turn 2 ended"), "{said}");
     let said = root.call("release", json!({ "resource": "res" })).await;
     assert!(said.starts_with("Released res"), "{said}");
@@ -430,8 +430,8 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
             ),
         )
         .await;
-    let r_said = root.client.said(TurnId(r_turn.into()), "reply-").await;
-    let d_said = d_client.said(TurnId(3), "reply-").await;
+    let r_said = root.client.said(TurnId(r_turn.into()), "a:reply-").await;
+    let d_said = d_client.said(TurnId(3), "a:reply-").await;
     let forever = "would wait for each other forever";
     assert!(
         r_said.contains(forever) || d_said.contains(forever),
@@ -511,7 +511,7 @@ async fn a_late_answer_misses_the_next_worker(root: &mut Driver, alpha: &mut Hos
     c_client.said(TurnId(2), "echo-").await;
     let early = tokio::time::timeout(
         Duration::from_secs(2),
-        next.client.said(TurnId(waits.into()), "reply-"),
+        next.client.said(TurnId(waits.into()), "a:reply-"),
     )
     .await;
     assert!(
@@ -520,7 +520,7 @@ async fn a_late_answer_misses_the_next_worker(root: &mut Driver, alpha: &mut Hos
     );
     let mut d_client = Client::connect(&beta.root, two.session).await;
     d_client.prompt_text(2, "two").await;
-    let said = next.client.said(TurnId(waits.into()), "reply-").await;
+    let said = next.client.said(TurnId(waits.into()), "a:reply-").await;
     assert!(said.contains("turn 2 ended"), "{said}");
 }
 

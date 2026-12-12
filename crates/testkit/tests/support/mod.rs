@@ -630,7 +630,7 @@ impl Client {
 
     /// The text the fake agent said about coordination in `turn`.
     pub(crate) async fn coordination(&mut self, turn: TurnId) -> String {
-        self.said(turn, "coordination").await
+        self.said(turn, "a:coordination").await
     }
 
     /// The text of the last message whose ID starts with `prefix`, said

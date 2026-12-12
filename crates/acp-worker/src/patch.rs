@@ -27,12 +27,11 @@ pub enum Canonical {
         role: Role,
         content: BlockContent,
     },
-    /// The whole of one part of a message, replacing what that part had;
-    /// `None` only establishes the message (and so its place).
+    /// The whole of a message, replacing what it had; `None` only
+    /// establishes the message (and so its place).
     MessageContent {
         id: MessageId,
         role: Role,
-        part: MessagePart,
         blocks: Option<Vec<BlockContent>>,
     },
     ToolCall(ToolCallPatch),
@@ -78,14 +77,31 @@ pub enum Canonical {
     },
 }
 
-/// Which blocks of a message a replacement covers: ACP keeps a message's
-/// thought and its content apart under the same ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessagePart {
-    /// The [`BlockContent::Thinking`] blocks.
+/// The kinds of message an agent numbers apart (ACP v2 says so; a v1
+/// agent's IDs are unique across them, so keeping them apart changes
+/// nothing there). What an agent thinks is a message of its own, of
+/// thinking blocks, in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MessageKind {
+    User,
+    Agent,
     Thought,
-    /// Every other block.
-    Message,
+    /// One session's message to another.
+    Session,
+}
+
+impl MessageKind {
+    /// The message ID for the agent's `id` of this kind.
+    #[must_use]
+    pub fn id(self, id: &str) -> String {
+        let tag = match self {
+            Self::User => "u",
+            Self::Agent => "a",
+            Self::Thought => "t",
+            Self::Session => "s",
+        };
+        format!("{tag}:{id}")
+    }
 }
 
 /// `Some(None)` clears a field that can be empty.

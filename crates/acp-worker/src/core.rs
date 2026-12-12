@@ -325,13 +325,8 @@ impl Core {
                 let folded = self.entities.message_chunk(id, role, content);
                 self.folded(folded);
             }
-            Canonical::MessageContent {
-                id,
-                role,
-                part,
-                blocks,
-            } => {
-                let folded = self.entities.message_content(id, role, part, blocks);
+            Canonical::MessageContent { id, role, blocks } => {
+                let folded = self.entities.message_content(id, role, blocks);
                 self.folded(folded);
             }
             Canonical::ToolCall(patch) => {

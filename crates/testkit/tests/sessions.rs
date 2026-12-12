@@ -88,7 +88,7 @@ impl Driver {
         self.turn += 1;
         let n = u8::try_from(self.turn).unwrap();
         self.client.prompt_text(n, &call(tool, &arguments)).await;
-        self.client.said(TurnId(self.turn), "reply-").await
+        self.client.said(TurnId(self.turn), "a:reply-").await
     }
 }
 
@@ -244,7 +244,7 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
     let mut deadlocked = None;
     for turn in 2..=6_u8 {
         d_client.prompt_text(turn, &claim).await;
-        let said = d_client.said(TurnId(turn.into()), "reply-").await;
+        let said = d_client.said(TurnId(turn.into()), "a:reply-").await;
         if deadlocked.is_none() && said.contains("would wait for each other forever") {
             deadlocked = Some(said);
         }
@@ -255,10 +255,10 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
         "{said}"
     );
     // D's turn 6 ended: R's wait is over, and with it the cycle.
-    let said = driver.client.said(TurnId(waiting), "reply-").await;
+    let said = driver.client.said(TurnId(waiting), "a:reply-").await;
     assert!(said.contains("turn 6 ended"), "{said}");
     d_client.prompt_text(7, &claim).await;
-    let said = d_client.said(TurnId(7), "reply-").await;
+    let said = d_client.said(TurnId(7), "a:reply-").await;
     assert!(
         said.contains(&format!(
             "res is held by session {}",

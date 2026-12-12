@@ -37,7 +37,7 @@ use serde::Serialize;
 
 use crate::content::{self, Blobs, Unmapped, Wire};
 use crate::patch::{
-    AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, CompactionPatch, MessagePart,
+    AgentApproval, ApprovalChoice, ApprovalPatch, Canonical, CompactionPatch, MessageKind,
     SubagentPatch, TerminalPatch, ToolCallPatch,
 };
 
@@ -46,22 +46,29 @@ pub const LEGACY_PLAN: &str = "plan";
 /// The config option v1 session modes become.
 pub const MODE_OPTION: &str = "mode";
 
-/// The message a prompt becomes: its ID as a UUID. A v2 agent is sent the
-/// same text as the prompt's idempotency key.
+/// A prompt's ID as a UUID: a v2 agent's idempotency key for it, and the
+/// ID of the user's message it becomes.
 #[must_use]
-pub fn prompt_message_id(id: PromptId) -> MessageId {
+pub fn prompt_key(id: PromptId) -> String {
     let h = id.0.iter().fold(String::with_capacity(32), |mut h, b| {
         let _ = write!(h, "{b:02x}");
         h
     });
-    MessageId(format!(
+    format!(
         "{}-{}-{}-{}-{}",
         &h[..8],
         &h[8..12],
         &h[12..16],
         &h[16..20],
         &h[20..]
-    ))
+    )
+}
+
+/// The user's message a prompt becomes: the one a v2 agent writes under
+/// the prompt's key.
+#[must_use]
+pub fn prompt_message_id(id: PromptId) -> MessageId {
+    MessageId(MessageKind::User.id(&prompt_key(id)))
 }
 
 #[expect(
@@ -107,7 +114,7 @@ pub struct Mapper {
     minted: u32,
     /// The message unlabelled chunks continue, per session (the main one
     /// is `None`) and whether the user or the agent speaks.
-    open: BTreeMap<(Option<String>, Speaker), MessageId>,
+    open: BTreeMap<(Option<String>, MessageKind), MessageId>,
     modes: Option<v1::SessionModeState>,
     options: Vec<ConfigOption>,
     titles: BTreeMap<ToolCallId, String>,
@@ -425,13 +432,6 @@ pub enum TermSeen {
     Exited(crate::terminal::ExitStatus),
 }
 
-/// Who an unlabelled chunk is from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Speaker {
-    User,
-    Agent,
-}
-
 impl Mapper {
     /// `mint`: what sets apart the message IDs this mapper makes up; unique
     /// to each agent the session has (random, in practice).
@@ -542,7 +542,6 @@ impl Mapper {
             .map(|(id, blocks)| Canonical::MessageContent {
                 id: prompt_message_id(*id),
                 role: Role::User,
-                part: MessagePart::Message,
                 blocks: Some(blocks.clone()),
             })
             .collect();
@@ -636,24 +635,25 @@ impl Mapper {
         vec![Canonical::Activity(Activity::Running)]
     }
 
-    /// The message a chunk from `speaker` belongs to: the one it names,
-    /// or else the one such chunks of its session are continuing, or else
-    /// a new one.
+    /// The message a chunk of `kind` belongs to: the one it names, or else
+    /// the one such chunks of its session are continuing, or else a new
+    /// one.
     fn message_id(
         &mut self,
         labelled: Option<v1::MessageId>,
-        speaker: Speaker,
+        kind: MessageKind,
         out: &Out<'_>,
     ) -> MessageId {
-        let key = (out.child.clone(), speaker);
+        let key = (out.child.clone(), kind);
         if let Some(id) = labelled {
             self.open.remove(&key);
-            return MessageId(out.id(&id.0));
+            return MessageId(out.id(&kind.id(&id.0)));
         }
         if let Some(open) = self.open.get(&key) {
             return open.clone();
         }
-        let id = MessageId(out.id(&format!("{}.{}.{}", self.mint, self.turn.0, self.minted)));
+        let minted = format!("{}.{}.{}", self.mint, self.turn.0, self.minted);
+        let id = MessageId(out.id(&kind.id(&minted)));
         self.minted += 1;
         self.open.insert(key, id.clone());
         id
@@ -746,17 +746,16 @@ impl Mapper {
         // Anything else a session says ends the messages it was streaming;
         // a user's chunk ends the agent's, and the other way round.
         let speaking = match update {
-            v1::SessionUpdate::AgentMessageChunk(_) | v1::SessionUpdate::AgentThoughtChunk(_) => {
-                Some(Speaker::Agent)
-            }
-            v1::SessionUpdate::UserMessageChunk(_) => Some(Speaker::User),
+            v1::SessionUpdate::AgentMessageChunk(_) => Some(MessageKind::Agent),
+            v1::SessionUpdate::AgentThoughtChunk(_) => Some(MessageKind::Thought),
+            v1::SessionUpdate::UserMessageChunk(_) => Some(MessageKind::User),
             _ => None,
         };
         self.open
-            .retain(|(session, speaker), _| *session != child || Some(*speaker) == speaking);
+            .retain(|(session, kind), _| *session != child || Some(*kind) == speaking);
         match update {
             v1::SessionUpdate::AgentMessageChunk(c) => {
-                let id = self.message_id(c.message_id, Speaker::Agent, &out);
+                let id = self.message_id(c.message_id, MessageKind::Agent, &out);
                 if let Some(content) = out.content(&c.content) {
                     out.events.push(Canonical::MessageChunk {
                         id,
@@ -766,7 +765,7 @@ impl Mapper {
                 }
             }
             v1::SessionUpdate::AgentThoughtChunk(c) => {
-                let id = self.message_id(c.message_id, Speaker::Agent, &out);
+                let id = self.message_id(c.message_id, MessageKind::Thought, &out);
                 if let Some(content) = out.content(&c.content) {
                     let content = match content {
                         BlockContent::Text(t) => BlockContent::Thinking(t),
@@ -780,7 +779,7 @@ impl Mapper {
                 }
             }
             v1::SessionUpdate::UserMessageChunk(c) => {
-                let id = self.message_id(c.message_id, Speaker::User, &out);
+                let id = self.message_id(c.message_id, MessageKind::User, &out);
                 if let Some(content) = out.content(&c.content) {
                     out.events.push(Canonical::MessageChunk {
                         id,
@@ -790,7 +789,7 @@ impl Mapper {
                 }
             }
             v1::SessionUpdate::SessionMessage(m) => {
-                let id = MessageId(out.id(&m.message_id.0));
+                let id = MessageId(out.id(&MessageKind::Session.id(&m.message_id.0)));
                 let role = Role::Session {
                     from: mu(m.sender_session_id).flatten().map(|s| s.0.to_string()),
                     to: mu(m.recipient_session_id)
@@ -803,15 +802,11 @@ impl Mapper {
                         .filter_map(|b| out.content(&b))
                         .collect()
                 });
-                out.events.push(Canonical::MessageContent {
-                    id,
-                    role,
-                    part: MessagePart::Message,
-                    blocks,
-                });
+                out.events
+                    .push(Canonical::MessageContent { id, role, blocks });
             }
             v1::SessionUpdate::SessionMessageChunk(c) => {
-                let id = MessageId(out.id(&c.message_id.0));
+                let id = MessageId(out.id(&MessageKind::Session.id(&c.message_id.0)));
                 if let Some(content) = out.content(&c.content) {
                     out.events.push(Canonical::MessageChunk {
                         id,
@@ -1034,8 +1029,12 @@ mod tests {
 
     #[test]
     fn prompt_ids_read_as_uuids() {
-        let id = prompt_message_id(PromptId([0xab; 16]));
-        assert_eq!(id.0, "abababab-abab-abab-abab-abababababab");
+        let id = PromptId([0xab; 16]);
+        assert_eq!(prompt_key(id), "abababab-abab-abab-abab-abababababab");
+        assert_eq!(
+            prompt_message_id(id).0,
+            "u:abababab-abab-abab-abab-abababababab"
+        );
     }
 
     #[test]

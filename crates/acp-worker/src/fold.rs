@@ -12,7 +12,7 @@ use core_schema::event::{
 use core_schema::ids::{AgentTermId, BlockId, MessageId, Seq};
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta, LiveSnapshot};
 
-use crate::patch::{CompactionPatch, MessagePart, SubagentPatch, TerminalPatch, ToolCallPatch};
+use crate::patch::{CompactionPatch, SubagentPatch, TerminalPatch, ToolCallPatch};
 
 /// What one fold produced: the entity it changed, if any, and what live
 /// subscribers see ahead of it.
@@ -194,14 +194,12 @@ impl Entities {
         }
     }
 
-    /// Replaces one part of a message: its thinking or the rest. Live
-    /// subscribers get a snapshot, so text they streamed that the
-    /// replacement dropped does not linger.
+    /// Replaces a message's content. Live subscribers get a snapshot, so
+    /// text they streamed that the replacement dropped does not linger.
     pub fn message_content(
         &mut self,
         id: MessageId,
         role: Role,
-        part: MessagePart,
         blocks: Option<Vec<BlockContent>>,
     ) -> Folded {
         // What a whole message says of its sessions is kept, though its
@@ -228,19 +226,17 @@ impl Entities {
         if let Some(role) = told.clone() {
             message.role = role;
         }
-        let mut next = next_block_id(&message.blocks).0;
-        let in_part = |b: &Block| {
-            matches!(b.content, BlockContent::Thinking(_)) == (part == MessagePart::Thought)
-        };
-        // Thinking stays ahead of what it led to.
-        let (mut kept, replaced): (Vec<Block>, Vec<Block>) =
-            message.blocks.drain(..).partition(|b| !in_part(b));
-        let unchanged = replaced.len() == blocks.len()
-            && replaced.iter().zip(&blocks).all(|(b, c)| b.content == *c);
+        let unchanged = message.blocks.len() == blocks.len()
+            && message
+                .blocks
+                .iter()
+                .zip(&blocks)
+                .all(|(b, c)| b.content == *c);
         if unchanged && let Some(stored) = self.message(&id) {
             return self.retold(stored.clone(), told);
         }
-        let fresh: Vec<Block> = blocks
+        let mut next = next_block_id(&message.blocks).0;
+        message.blocks = blocks
             .into_iter()
             .map(|content| {
                 let block = Block {
@@ -251,17 +247,6 @@ impl Entities {
                 block
             })
             .collect();
-        message.blocks = match part {
-            MessagePart::Thought => {
-                let mut all = fresh;
-                all.append(&mut kept);
-                all
-            }
-            MessagePart::Message => {
-                kept.extend(fresh);
-                kept
-            }
-        };
         let snapshot = LiveSnapshot {
             message_id: id,
             blocks: message.blocks.clone(),
@@ -605,11 +590,11 @@ mod tests {
         for whole in [None, Some(vec![text("hi")])] {
             let mut e = Entities::load(Vec::new(), Seq(1));
             e.message_chunk(mid("m"), anyone.clone(), text("hi"));
-            let told = e.message_content(mid("m"), from("s2"), MessagePart::Message, whole.clone());
+            let told = e.message_content(mid("m"), from("s2"), whole.clone());
             assert!(told.changed.is_some(), "{whole:?}");
             assert_eq!(role(&e), from("s2"));
             // Said again without it: kept.
-            let again = e.message_content(mid("m"), anyone.clone(), MessagePart::Message, whole);
+            let again = e.message_content(mid("m"), anyone.clone(), whole);
             assert!(again.changed.is_none());
             assert_eq!(role(&e), from("s2"));
         }
@@ -655,38 +640,15 @@ mod tests {
     }
 
     #[test]
-    fn replacing_one_part_keeps_the_other() {
+    fn replacing_a_message_replaces_all_of_it() {
         let mut e = Entities::load(Vec::new(), Seq(1));
-        e.message_chunk(mid("m"), Role::Agent, BlockContent::Thinking("a".into()));
-        e.message_chunk(mid("m"), Role::Agent, text("draft"));
-        let replaced = e.message_content(
-            mid("m"),
-            Role::Agent,
-            MessagePart::Message,
-            Some(vec![text("final")]),
-        );
+        e.message_chunk(mid("m"), Role::Agent, text("dr"));
+        e.message_chunk(mid("m"), Role::Agent, text("aft"));
+        let replaced = e.message_content(mid("m"), Role::Agent, Some(vec![text("final")]));
         assert!(matches!(replaced.live, Some(LiveBody::Snapshot(_))));
-        assert_eq!(
-            blocks(&e, "m"),
-            vec![BlockContent::Thinking("a".into()), text("final")]
-        );
-        e.message_content(
-            mid("m"),
-            Role::Agent,
-            MessagePart::Thought,
-            Some(vec![BlockContent::Thinking("b".into())]),
-        );
-        assert_eq!(
-            blocks(&e, "m"),
-            vec![BlockContent::Thinking("b".into()), text("final")]
-        );
+        assert_eq!(blocks(&e, "m"), vec![text("final")]);
         // The same content again is not a write.
-        let again = e.message_content(
-            mid("m"),
-            Role::Agent,
-            MessagePart::Message,
-            Some(vec![text("final")]),
-        );
+        let again = e.message_content(mid("m"), Role::Agent, Some(vec![text("final")]));
         assert_eq!(again, Folded::default());
     }
 
