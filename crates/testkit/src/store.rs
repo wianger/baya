@@ -15,6 +15,8 @@ use crate::clock::ManualClock;
 struct Log {
     events: BTreeMap<EventKey, Persisted>,
     meta: Option<SessionMeta>,
+    /// Every write fails so, while set: a disk that is full or gone.
+    failing: Option<String>,
 }
 
 /// One session's log with the same contract the SQLite store must meet
@@ -32,6 +34,12 @@ impl MemEventStore {
             origin,
             log: Arc::default(),
         }
+    }
+
+    /// Makes every write fail with `why` from now on, or, with `None`,
+    /// succeed again.
+    pub fn fail_writes(&self, why: Option<&str>) {
+        self.log.lock().unwrap().failing = why.map(str::to_owned);
     }
 }
 
@@ -63,6 +71,9 @@ impl EventStore for MemEventStore {
 
     async fn write(&self, events: Vec<Persisted>, meta: SessionMeta) -> PortResult<()> {
         let mut log = self.log.lock().unwrap();
+        if let Some(why) = &log.failing {
+            return Err(PortError::Io(why.clone()));
+        }
         check_meta(log.meta.as_ref(), &meta)?;
         // Stage the whole batch: a write is all or nothing.
         let mut staged = log.events.clone();
@@ -98,10 +109,8 @@ impl EventStore for MemEventStore {
             }
             staged.insert(key, event);
         }
-        *log = Log {
-            events: staged,
-            meta: Some(meta),
-        };
+        log.events = staged;
+        log.meta = Some(meta);
         Ok(())
     }
 

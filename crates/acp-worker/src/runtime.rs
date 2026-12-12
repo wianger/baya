@@ -108,6 +108,9 @@ struct Runtime<S, B, C> {
     /// Resources the session holds, as the arbiter granted them.
     holding: BTreeSet<String>,
     to_agent: Option<mpsc::UnboundedSender<ToAgent>>,
+    /// Replies that say a request was carried out, held until the write
+    /// that records what it did has committed and the agent has been told.
+    held: Vec<(ConnId, u32, WorkerReply)>,
 }
 
 /// How the runtime stopped.
@@ -163,6 +166,7 @@ where
         next_ask: 0,
         holding: BTreeSet::new(),
         to_agent: Some(to_agent),
+        held: Vec::new(),
     };
     rt.settle().await?;
     let stopped = loop {
@@ -188,7 +192,8 @@ where
             }
             () = rt.ports.clock.sleep(wait.unwrap_or_default()), if wait.is_some() => {}
         }
-        rt.settle().await?;
+        let settled = rt.settle().await;
+        rt.release(settled).await?;
         let now = rt.ports.clock.monotonic();
         if rt.streamed.is_due(now) {
             rt.stream();
@@ -231,6 +236,30 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
 
     fn reply(&self, conn: ConnId, id: u32, outcome: Result<WorkerReply, WorkerError>) {
         self.send(conn, FromWorker::Reply { id, outcome });
+    }
+
+    /// Sends the held replies once what their requests did is written
+    /// (`settled` says whether carrying them out could be): a caller told a
+    /// prompt or a decision was taken can rely on it. If a write fails,
+    /// they are told so, and the worker stops.
+    async fn release(&mut self, settled: PortResult<()>) -> PortResult<()> {
+        if self.held.is_empty() {
+            return settled;
+        }
+        let written = match settled {
+            Ok(()) => self.flush().await,
+            Err(e) => Err(e),
+        };
+        for (conn, id, reply) in std::mem::take(&mut self.held) {
+            let outcome = match &written {
+                Ok(()) => Ok(reply),
+                Err(e) => Err(WorkerError::Refused(format!(
+                    "the session's log could not be written: {e}"
+                ))),
+            };
+            self.reply(conn, id, outcome);
+        }
+        written
     }
 
     /// Shows `body` to who follows the session: a delta after a moment,
@@ -517,6 +546,14 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
     }
 
     async fn call(&mut self, conn: ConnId, id: u32, request: WorkerRequest) -> PortResult<bool> {
+        let carries_out = matches!(
+            request,
+            WorkerRequest::Prompt { .. }
+                | WorkerRequest::Steer { .. }
+                | WorkerRequest::Cancel { .. }
+                | WorkerRequest::Abort
+                | WorkerRequest::Resolve { .. }
+        );
         let outcome = match request {
             WorkerRequest::Subscribe {
                 after,
@@ -599,7 +636,11 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 return Ok(true);
             }
         };
-        self.reply(conn, id, outcome);
+        match outcome {
+            // Carried out: said once it is written (see `release`).
+            Ok(reply) if carries_out => self.held.push((conn, id, reply)),
+            outcome => self.reply(conn, id, outcome),
+        }
         Ok(false)
     }
 

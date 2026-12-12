@@ -492,3 +492,67 @@ async fn a_subscriber_of_events_is_not_sent_what_streams() {
     assert_eq!(text, 20 * 500);
     h.shutdown().await;
 }
+
+/// A prompt is said to be taken only once the log holds it, and a decision
+/// only once it is recorded: a caller told so can rely on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_said_carried_out_is_already_written() {
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![vec![ask()]]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    prompt(&mut h, 1, "go").await;
+    let said = |events: &[Event]| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::PromptQueued(p) if p.id == PromptId([1; 16])))
+    };
+    let now = log(&h.store).await;
+    assert!(said(&now), "the prompt is not in the log yet: {now:#?}");
+    let (request_id, fence_epoch) = asked(&mut h).await;
+    let decided = h
+        .ask(WorkerRequest::Resolve {
+            request_id,
+            fence_epoch,
+            by_device: DeviceId::from_static("d1"),
+            decision: Decision::Selected("allow".to_owned()),
+        })
+        .await;
+    assert_eq!(decided, Ok(WorkerReply::Resolved));
+    assert!(
+        log(&h.store).await.iter().any(|e| matches!(
+            e,
+            Event::ApprovalResolved(r) if r.request_id == request_id && r.by_device.is_some()
+        )),
+        "the decision is not in the log yet"
+    );
+    h.shutdown().await;
+}
+
+/// When the log cannot be written, a prompt is refused, never taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_that_cannot_be_written_is_refused() {
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![Vec::new()]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    h.store.fail_writes(Some("the disk is full"));
+    let reply = h
+        .ask(WorkerRequest::Prompt {
+            id: PromptId([1; 16]),
+            content: text("go"),
+        })
+        .await;
+    assert!(
+        matches!(&reply, Err(WorkerError::Refused(why)) if why.contains("the disk is full")),
+        "{reply:?}"
+    );
+}
