@@ -4,7 +4,11 @@
 //! The wait graph has two kinds of edge: a `wait` for a resource points at
 //! its holder, a `session_wait` at its target. A wait that would close a
 //! cycle is refused at once, and so is a claim whose holder already waits,
-//! through the graph, for the claimant: retrying could never succeed.
+//! through the graph, for the claimant: retrying could never succeed. A
+//! resource handed to its next waiter moves the edges of the waiters
+//! behind it to the new holder; one that closes a cycle so is ended then.
+//! A session waits for a resource once: a second wait of its own would
+//! queue behind the first and could never be granted while it holds it.
 //!
 //! A `session_wait` may point at a session on another host. This host
 //! knows where such a session's own waits lead only by asking its host:
@@ -158,6 +162,16 @@ impl Arbiter {
                     now(CoordOutcome::Held)
                 }
                 Some(&holder) if holder == from.session => now(CoordOutcome::Held),
+                Some(_)
+                    if self
+                        .queues
+                        .get(&resource)
+                        .is_some_and(|q| q.iter().any(|t| t.session == from.session)) =>
+                {
+                    now(CoordOutcome::Refused(format!(
+                        "this session already waits for {resource}"
+                    )))
+                }
                 Some(&holder) => {
                     if let Some(path) = self.cycle(self.me(holder), from.session) {
                         return now(self.deadlock(from.session, path));
@@ -341,28 +355,41 @@ impl Arbiter {
         self.changes.push(Change::Granted { resource, to });
     }
 
-    /// Frees a resource and gives it to its first waiter.
+    /// Frees a resource and gives it to its first waiter. The waiters
+    /// behind it now wait for the new holder: one whose wait closes a
+    /// cycle so is ended with the deadlock.
     fn free(&mut self, resource: &str) -> Vec<Answer> {
         self.holders.remove(resource);
         self.changes.push(Change::Freed {
             resource: resource.to_owned(),
         });
-        let Some(waiters) = self.queues.get_mut(resource) else {
+        let Some(next) = self.queues.get_mut(resource).and_then(VecDeque::pop_front) else {
             return Vec::new();
         };
-        let next = waiters.pop_front();
-        if waiters.is_empty() {
+        self.hold(resource.to_owned(), next.session);
+        let mut answers = vec![Answer {
+            to: next,
+            outcome: CoordOutcome::Held,
+        }];
+        let behind: Vec<Ticket> = self
+            .queues
+            .get(resource)
+            .map_or_else(Vec::new, |q| q.iter().copied().collect());
+        for waiter in behind {
+            if let Some(path) = self.cycle(self.me(next.session), waiter.session) {
+                if let Some(queue) = self.queues.get_mut(resource) {
+                    queue.retain(|t| *t != waiter);
+                }
+                answers.push(Answer {
+                    to: waiter,
+                    outcome: self.deadlock(waiter.session, path),
+                });
+            }
+        }
+        if self.queues.get(resource).is_some_and(VecDeque::is_empty) {
             self.queues.remove(resource);
         }
-        next.map(|to| {
-            self.hold(resource.to_owned(), to.session);
-            Answer {
-                to,
-                outcome: CoordOutcome::Held,
-            }
-        })
-        .into_iter()
-        .collect()
+        answers
     }
 
     fn me(&self, session: SessionId) -> SessionRef {
@@ -575,6 +602,51 @@ mod tests {
                 answer(t(B, 2), CoordOutcome::Held)
             ]
         );
+    }
+
+    #[test]
+    fn a_session_waits_for_a_resource_once() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("r"));
+        assert_eq!(arb.request(t(B, 1), wait("r")), Vec::new());
+        assert!(matches!(
+            &arb.request(t(B, 2), wait("r"))[0],
+            Answer { to, outcome: CoordOutcome::Refused(why) }
+                if *to == t(B, 2) && why.contains("already waits")
+        ));
+        assert_eq!(
+            arb.request(t(A, 2), release("r")),
+            vec![
+                answer(t(A, 2), CoordOutcome::Released),
+                answer(t(B, 1), CoordOutcome::Held)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hand_over_that_closes_a_cycle_ends_the_wait_that_closed_it() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("r"));
+        arb.request(t(C, 1), claim("s"));
+        // B waits for r (held by A) and s (held by C); C waits for r.
+        assert_eq!(arb.request(t(B, 1), wait("r")), Vec::new());
+        assert_eq!(arb.request(t(B, 2), wait("s")), Vec::new());
+        assert_eq!(arb.request(t(C, 2), wait("r")), Vec::new());
+        // A lets r go to B: C now waits for B, which waits for C.
+        assert_eq!(
+            arb.request(t(A, 2), release("r")),
+            vec![
+                answer(t(A, 2), CoordOutcome::Released),
+                answer(t(B, 1), CoordOutcome::Held),
+                answer(
+                    t(C, 2),
+                    CoordOutcome::Deadlock {
+                        cycle: vec![r(C), r(B), r(C)]
+                    }
+                ),
+            ]
+        );
+        assert_eq!(arb.made(), vec![(t(B, 2), r(C))]);
     }
 
     #[test]
