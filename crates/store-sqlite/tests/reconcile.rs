@@ -392,3 +392,45 @@ fn a_rebuild_stopped_before_its_text_is_done_again() {
         assert_eq!(index.search("needle", 10).await.unwrap().len(), 1);
     });
 }
+
+/// The agent session the index says `a` is bound to.
+async fn bound(index: &SqliteIndexStore, a: SessionId) -> Option<String> {
+    index
+        .session(a)
+        .await
+        .unwrap()
+        .and_then(|e| e.agent_session)
+}
+
+/// A worker binds its session to the agent's own one in the log's meta,
+/// with no event of its own: the index follows, by an update and by
+/// reconcile, and keeps it across a rebuild.
+#[test]
+fn the_binding_to_the_agents_session_reaches_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let a = SessionId([0xa; 16]);
+    block_on(async {
+        let log = SqliteEventStore::create(&root, &testkit::contract::origin(a)).unwrap();
+        log.write(vec![title(1, "t")], meta(2)).await.unwrap();
+        let index = SqliteIndexStore::open(&root).unwrap();
+        store_sqlite::update_session(&log, &index).await.unwrap();
+        assert_eq!(bound(&index, a).await, None);
+
+        let with = |id: &str| SessionMeta {
+            agent_session: Some(id.to_owned()),
+            ..meta(2)
+        };
+        log.write(Vec::new(), with("agent-1")).await.unwrap();
+        store_sqlite::update_session(&log, &index).await.unwrap();
+        assert_eq!(bound(&index, a).await.as_deref(), Some("agent-1"));
+
+        // collied was not running when it changed.
+        log.write(Vec::new(), with("agent-2")).await.unwrap();
+        let report = reconcile(&root, &index).await.unwrap();
+        assert_eq!(report.rebuilt, vec![a]);
+        assert_eq!(bound(&index, a).await.as_deref(), Some("agent-2"));
+        store_sqlite::rebuild_session(&log, &index).await.unwrap();
+        assert_eq!(bound(&index, a).await.as_deref(), Some("agent-2"));
+    });
+}

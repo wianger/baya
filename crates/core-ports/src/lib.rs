@@ -206,6 +206,10 @@ pub struct SessionEntry {
     pub workspace: Workspace,
     pub parent: Option<SessionRef>,
     pub budget: Option<SpawnBudget>,
+    /// The agent's own ID for the session, once it has one
+    /// ([`SessionMeta::agent_session`]): one Collie session per agent
+    /// session.
+    pub agent_session: Option<String>,
     pub max_updated_seq: Seq,
     pub updated_at: UnixMillis,
 }

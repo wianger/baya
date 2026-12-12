@@ -12,7 +12,7 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 3;
+pub const INDEX_DB_VERSION: i32 = 4;
 
 fn sessions_schema() -> String {
     format!(
@@ -20,6 +20,7 @@ fn sessions_schema() -> String {
             id BLOB PRIMARY KEY,
             title TEXT NOT NULL,
             agent TEXT NOT NULL,
+            agent_session TEXT,
             max_updated_seq INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,{}
         ) STRICT, WITHOUT ROWID;",
@@ -29,6 +30,9 @@ fn sessions_schema() -> String {
 
 const SCHEMA: &str = "
 CREATE INDEX sessions_by_update ON sessions (updated_at DESC, id);
+-- Which Collie session an agent's own session is bound to.
+CREATE INDEX sessions_by_agent_session ON sessions (agent, agent_session)
+    WHERE agent_session IS NOT NULL;
 -- What live workers hold (design §6): written before a claim is granted,
 -- replaced by each Holding report, deleted on release or death.
 CREATE TABLE coord_claims (
@@ -168,12 +172,21 @@ pub fn search_index(root: &StoreRoot, query: &str, limit: u32) -> PortResult<Vec
 /// A query for session entries, as [`raw_entry`] reads them.
 fn select_entries(rest: &str) -> String {
     format!(
-        "SELECT id, title, agent, max_updated_seq, updated_at, {} FROM sessions {rest}",
+        "SELECT id, title, agent, agent_session, max_updated_seq, updated_at, {} \
+         FROM sessions {rest}",
         lineage::NAMES
     )
 }
 
-type RawEntry = (Vec<u8>, String, String, i64, i64, lineage::Raw);
+type RawEntry = (
+    Vec<u8>,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    lineage::Raw,
+);
 
 fn raw_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntry> {
     Ok((
@@ -182,11 +195,14 @@ fn raw_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntry> {
         r.get(2)?,
         r.get(3)?,
         r.get(4)?,
-        lineage::raw(r, 5)?,
+        r.get(5)?,
+        lineage::raw(r, 6)?,
     ))
 }
 
-fn entry((id, title, agent, max, updated, raw): RawEntry) -> PortResult<SessionEntry> {
+fn entry(
+    (id, title, agent, agent_session, max, updated, raw): RawEntry,
+) -> PortResult<SessionEntry> {
     let (workspace, parent, budget) = lineage::decode(raw)?;
     Ok(SessionEntry {
         id: session_id(id)?,
@@ -195,6 +211,7 @@ fn entry((id, title, agent, max, updated, raw): RawEntry) -> PortResult<SessionE
         workspace,
         parent,
         budget,
+        agent_session,
         max_updated_seq: Seq(from_sql(max, "max_updated_seq")?),
         updated_at: UnixMillis(from_sql(updated, "updated_at")?),
     })
@@ -316,6 +333,7 @@ impl IndexStore for SqliteIndexStore {
                 Value::Blob(entry.id.0.to_vec()),
                 Value::Text(entry.title),
                 Value::Text(entry.agent),
+                entry.agent_session.map_or(Value::Null, Value::Text),
                 Value::Integer(to_sql(entry.max_updated_seq.0, "max_updated_seq")?),
                 Value::Integer(to_sql(entry.updated_at.0, "updated_at")?),
             ];
@@ -324,15 +342,22 @@ impl IndexStore for SqliteIndexStore {
                 entry.parent,
                 entry.budget,
             ));
-            let updates = ["title", "agent", "max_updated_seq", "updated_at"]
-                .into_iter()
-                .chain(lineage::NAMES.split(',').map(str::trim))
-                .map(|c| format!("{c} = excluded.{c}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let updates = [
+                "title",
+                "agent",
+                "agent_session",
+                "max_updated_seq",
+                "updated_at",
+            ]
+            .into_iter()
+            .chain(lineage::NAMES.split(',').map(str::trim))
+            .map(|c| format!("{c} = excluded.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
             conn.execute(
                 &format!(
-                    "INSERT INTO sessions (id, title, agent, max_updated_seq, updated_at, {})
+                    "INSERT INTO sessions
+                     (id, title, agent, agent_session, max_updated_seq, updated_at, {})
                      VALUES ({}) ON CONFLICT (id) DO UPDATE SET {updates}",
                     lineage::NAMES,
                     lineage::placeholders(values.len())

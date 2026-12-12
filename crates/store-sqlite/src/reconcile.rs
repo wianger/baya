@@ -33,6 +33,7 @@ pub enum ReconcileError {
 pub fn index_entry(
     store_origin: &core_ports::SessionOrigin,
     view: &SessionView,
+    agent_session: Option<String>,
     max_updated_seq: Seq,
     updated_at: core_schema::ids::UnixMillis,
 ) -> SessionEntry {
@@ -47,6 +48,7 @@ pub fn index_entry(
         workspace: store_origin.workspace.clone(),
         parent: store_origin.parent,
         budget: store_origin.budget,
+        agent_session,
         max_updated_seq,
         updated_at,
     }
@@ -89,10 +91,9 @@ pub async fn rebuild_session<S: EventStore, I: IndexStore>(store: &S, index: &I)
         .fold(Session::default(), Session::reduce)
         .view();
     let origin = store.origin();
-    let updated_at = store
-        .meta()
-        .await?
-        .map_or(origin.created_at, |m| m.updated_at);
+    let meta = store.meta().await?;
+    let updated_at = meta.as_ref().map_or(origin.created_at, |m| m.updated_at);
+    let bound = meta.and_then(|m| m.agent_session);
     match index.remove_session(origin.session).await {
         Ok(()) | Err(PortError::NotFound) => {}
         Err(e) => return Err(e),
@@ -101,13 +102,25 @@ pub async fn rebuild_session<S: EventStore, I: IndexStore>(store: &S, index: &I)
     // to date must be: first one at the log's start, which the next
     // reconcile rebuilds should this stop before the end.
     index
-        .upsert_session(index_entry(origin, &view, Seq(0), updated_at))
+        .upsert_session(index_entry(
+            origin,
+            &view,
+            bound.clone(),
+            Seq(0),
+            updated_at,
+        ))
         .await?;
     index
         .index_text(origin.session, indexed_texts(&view))
         .await?;
     index
-        .upsert_session(index_entry(origin, &view, max_updated_seq, updated_at))
+        .upsert_session(index_entry(
+            origin,
+            &view,
+            bound,
+            max_updated_seq,
+            updated_at,
+        ))
         .await
 }
 
@@ -124,10 +137,16 @@ pub async fn update_session<S: EventStore, I: IndexStore>(store: &S, index: &I) 
         return rebuild_session(store, index).await;
     };
     let events = read_after(store, entry.max_updated_seq).await?;
+    let meta = store.meta().await?;
+    let bound = meta.as_ref().and_then(|m| m.agent_session.clone());
     let Some(last) = events.last().map(|p| p.updated_seq) else {
         let max = store.max_updated_seq().await?.unwrap_or(Seq(0));
         return if max < entry.max_updated_seq {
             rebuild_session(store, index).await
+        } else if entry.agent_session != bound {
+            // A binding written with no event of its own.
+            entry.agent_session = bound;
+            index.upsert_session(entry).await
         } else {
             Ok(())
         };
@@ -143,7 +162,8 @@ pub async fn update_session<S: EventStore, I: IndexStore>(store: &S, index: &I) 
     // The text first: an entry that says it is up to date is.
     index.index_text(entry.id, texts).await?;
     entry.max_updated_seq = last;
-    if let Some(meta) = store.meta().await? {
+    entry.agent_session = bound;
+    if let Some(meta) = meta {
         entry.updated_at = meta.updated_at;
     }
     index.upsert_session(entry).await
@@ -177,9 +197,10 @@ pub async fn reconcile<I: IndexStore>(
             Err(e) => return Err(e.into()),
         };
         let max = store.max_updated_seq().await?.unwrap_or(Seq(0));
+        let bound = store.meta().await?.and_then(|m| m.agent_session);
         if indexed
             .iter()
-            .any(|e| e.id == id && e.max_updated_seq == max)
+            .any(|e| e.id == id && e.max_updated_seq == max && e.agent_session == bound)
         {
             report.unchanged += 1;
         } else {

@@ -183,6 +183,7 @@ fn an_index_from_another_build_is_recreated_empty() {
                 },
                 parent: None,
                 budget: None,
+                agent_session: None,
                 max_updated_seq: Seq(1),
                 updated_at: UnixMillis(1),
             })
@@ -220,6 +221,7 @@ fn a_reader_searches_the_index_beside_collied() {
                 },
                 parent: None,
                 budget: None,
+                agent_session: None,
                 max_updated_seq: Seq(1),
                 updated_at: UnixMillis(1),
             })

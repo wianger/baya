@@ -257,6 +257,8 @@ fn entry(id: u8, updated_at: u64) -> SessionEntry {
             remaining_depth: 2,
             root,
         }),
+        // Bound to the agent's own session, for the roots.
+        agent_session: (!child).then(|| format!("agent-{id}")),
         max_updated_seq: Seq(u64::from(id)),
         updated_at: UnixMillis(updated_at),
     }
