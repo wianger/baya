@@ -308,9 +308,21 @@ struct Shown {
 struct Selecting {
     /// The screen as it stood when it began, drawn until it ends.
     frozen: Arc<Screen>,
+    /// The newest history held of the frozen screen's generation: drawn
+    /// and selected from while a resize moves the host's on to another.
+    backlog: Option<Arc<Backlog>>,
     span: Span,
     /// History rows in the span, kept while the view moves away.
     pinned: BTreeMap<u64, Row>,
+}
+
+impl Selecting {
+    /// Whether `backlog` is history of the frozen screen.
+    fn matches(&self, backlog: &Backlog) -> bool {
+        backlog
+            .history()
+            .is_some_and(|h| h.generation == self.frozen.history.generation)
+    }
 }
 
 impl Shown {
@@ -323,9 +335,11 @@ impl Shown {
         if id.0 >= top {
             return screen.lines.get(usize::try_from(id.0 - top).ok()?);
         }
-        let held = self
-            .backlog
-            .as_ref()
+        let backlog = match selecting {
+            Some(selecting) => selecting.backlog.as_ref(),
+            None => self.backlog.as_ref(),
+        };
+        let held = backlog
             .filter(|b| {
                 b.history()
                     .is_some_and(|h| h.generation == screen.history.generation)
@@ -425,9 +439,21 @@ impl TerminalView {
     fn backlog(&self, backlog: Arc<Backlog>) {
         let mut shown = self.shown();
         shown.backlog = Some(backlog.clone());
+        // While selecting, only history of the frozen screen is drawn: a
+        // resize's reflowed history waits for the selection to end.
+        let drawn = match shown.selecting.as_mut() {
+            Some(selecting) if selecting.matches(&backlog) => {
+                selecting.backlog = Some(backlog.clone());
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
         shown.pin();
         drop(shown);
-        self.renderer.backlog(backlog);
+        if drawn {
+            self.renderer.backlog(backlog);
+        }
     }
 
     fn modes(&self) -> TermModes {
@@ -580,8 +606,13 @@ impl TerminalView {
         let (Some(span), Some(screen)) = (span, shown.screen.clone()) else {
             return false;
         };
+        let backlog = shown.backlog.clone().filter(|b| {
+            b.history()
+                .is_some_and(|h| h.generation == screen.history.generation)
+        });
         shown.selecting = Some(Selecting {
             frozen: screen.clone(),
+            backlog,
             span,
             pinned: BTreeMap::new(),
         });
@@ -656,9 +687,16 @@ impl TerminalView {
 
     /// Ends the selection: the view follows the screen again.
     pub fn select_none(&self) {
-        if self.shown().selecting.take().is_some() {
+        let mut shown = self.shown();
+        if shown.selecting.take().is_some() {
+            let backlog = shown.backlog.clone();
+            drop(shown);
             self.renderer.select(None);
             self.renderer.freeze(None);
+            // The history that came meanwhile, of the screen as it is now.
+            if let Some(backlog) = backlog {
+                self.renderer.backlog(backlog);
+            }
         }
     }
 
@@ -691,5 +729,137 @@ impl Drop for TerminalView {
     fn drop(&mut self) {
         self.core.views().remove(self.host, self.term, self);
         self.core.engine().detach(self.host, self.term);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_schema::ids::StyleId;
+    use core_schema::term::{
+        Cell, CellWidth, Color, Cursor, CursorShape, History, Run, Style, StyleEntry, TermRows,
+        Underline,
+    };
+
+    /// A row of four cells of `text`, one grapheme.
+    fn row(text: &str) -> Row {
+        Row {
+            runs: vec![Run {
+                cell: Cell {
+                    grapheme: text.to_owned(),
+                    width: CellWidth::Narrow,
+                    style: StyleId(0),
+                },
+                count: 4,
+            }],
+            wrapped: false,
+            links: Vec::new(),
+        }
+    }
+
+    /// A screen of generation `generation` whose top row is row 10.
+    fn screen(generation: u64) -> Arc<Screen> {
+        Arc::new(Screen {
+            term_id: TermId(1),
+            frame_no: 1,
+            cols: 4,
+            rows: 1,
+            cursor: Cursor {
+                col: 0,
+                row: 0,
+                visible: true,
+                blinking: false,
+                shape: CursorShape::Block,
+            },
+            modes: TermModes {
+                bits: 0,
+                kitty_keyboard: 0,
+            },
+            history: History {
+                generation,
+                first: RowId(0),
+                top: RowId(10),
+            },
+            styles: BTreeMap::new(),
+            lines: vec![row("s")],
+            images: Vec::new(),
+        })
+    }
+
+    /// History of `generation` holding row 5 as `text`.
+    fn backlog(generation: u64, text: &str) -> Arc<Backlog> {
+        let mut backlog = Backlog::default();
+        backlog.follow(
+            History {
+                generation,
+                first: RowId(0),
+                top: RowId(10),
+            },
+            4,
+        );
+        for ask in backlog.look(RowId(5), RowId(6)) {
+            let rows = (ask.from.0..ask.from.0 + u64::from(ask.count))
+                .map(|id| row(if id == 5 { text } else { "-" }))
+                .collect();
+            let style = Style {
+                fg: Color::Default,
+                bg: Color::Default,
+                underline_color: Color::Default,
+                underline: Underline::None,
+                attrs: 0,
+            };
+            let held = backlog.took(
+                ask.from,
+                Ok(TermRows {
+                    generation,
+                    from: ask.from,
+                    rows,
+                    styles: vec![StyleEntry {
+                        id: StyleId(0),
+                        style,
+                    }],
+                }),
+            );
+            assert!(held, "the page was refused");
+        }
+        Arc::new(backlog)
+    }
+
+    /// A resize renumbers the host's history: the selection still reads
+    /// the rows of the screen it froze, not the reflowed ones.
+    #[test]
+    fn a_resize_leaves_a_frozen_selection_its_rows() {
+        let frozen = screen(1);
+        let mut shown = Shown {
+            screen: Some(frozen.clone()),
+            backlog: Some(backlog(1, "o")),
+            selecting: None,
+        };
+        let point = Point {
+            row: RowId(5),
+            col: 0,
+        };
+        shown.selecting = Some(Selecting {
+            frozen,
+            backlog: shown.backlog.clone(),
+            span: Span {
+                anchor: point,
+                head: point,
+            },
+            pinned: BTreeMap::new(),
+        });
+        // Reflowed history comes, as the view's backlog does.
+        let reflowed = backlog(2, "n");
+        shown.backlog = Some(reflowed.clone());
+        if let Some(selecting) = shown.selecting.as_mut()
+            && selecting.matches(&reflowed)
+        {
+            selecting.backlog = Some(reflowed);
+        }
+        assert_eq!(shown.row(RowId(5)), Some(&row("o")));
+        // Done selecting: the screen as it is now, and its history.
+        shown.selecting = None;
+        shown.screen = Some(screen(2));
+        assert_eq!(shown.row(RowId(5)), Some(&row("n")));
     }
 }

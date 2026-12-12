@@ -663,15 +663,17 @@ async fn the_engine_asks_for_the_desktop() {
     let asks = [
         Ask::ScreenStart,
         Ask::ScreenPair {
+            hold: 1,
             pin: "0427".to_owned(),
         },
-        Ask::ScreenStop,
+        Ask::ScreenStop { hold: 1 },
     ];
     let wanted = [
         Reply::Screen {
             port: FAKE_SCREEN_PORT,
             width: FAKE_SCREEN_SIZE.0,
             height: FAKE_SCREEN_SIZE.1,
+            hold: 1,
         },
         Reply::Done,
         Reply::Done,

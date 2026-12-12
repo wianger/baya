@@ -103,15 +103,27 @@ class SessionViewModel(
 
     override fun onCleared() = collie.close(host, session)
 
-    /** Reads and uploads a picked file. */
+    /**
+     * Reads and uploads a picked file. It is listed at once, so nothing is
+     * sent without it while it is read; dropped meanwhile, it goes no further.
+     */
     fun attach(
         resolver: ContentResolver,
         uri: Uri,
     ) {
         val key = nextKey++
         val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val guessed = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+        pendingState.update { it + Pending(key, guessed, mime, size = 0) }
+
+        fun picked() = pendingState.value.any { it.key == key }
+
+        fun change(how: (Pending) -> Pending) {
+            pendingState.update { list -> list.map { file -> if (file.key == key) how(file) else file } }
+        }
         viewModelScope.launch {
             val (name, size) = withContext(Dispatchers.IO) { described(resolver, uri) }
+            change { it.copy(name = name) }
             // Said to be too large: refused before reading. A provider that does
             // not say is held to the limit while reading.
             val bytes =
@@ -126,21 +138,17 @@ class SessionViewModel(
                     }
                 }
             if (bytes == null) {
+                drop(key)
                 notices.send(Notice.TooLarge(name))
                 return@launch
             }
-            pendingState.update { it + Pending(key, name, mime, bytes.size.toLong()) }
+            if (!picked()) return@launch
+            change { it.copy(size = bytes.size.toLong()) }
             val result = collie.upload(host, mime, bytes)
-            pendingState.update { list ->
-                list.map {
-                    if (it.key != key) {
-                        it
-                    } else {
-                        when (result) {
-                            is Got.Ok -> it.copy(uploaded = Attachment(result.value, bytes.size.toLong(), mime, name))
-                            is Got.Failed -> it.copy(failed = result.why)
-                        }
-                    }
+            change {
+                when (result) {
+                    is Got.Ok -> it.copy(uploaded = Attachment(result.value, bytes.size.toLong(), mime, name))
+                    is Got.Failed -> it.copy(failed = result.why)
                 }
             }
         }
@@ -156,6 +164,7 @@ class SessionViewModel(
         val files = pendingState.value
         if (files.any { it.uploaded == null }) return false
         val attachments = files.mapNotNull { it.uploaded }
+        val sent = files.map { it.key }.toSet()
         val turn = state.value.runningTurn
         run(SEND) {
             if (steer && turn != null) {
@@ -163,10 +172,11 @@ class SessionViewModel(
             } else {
                 collie.prompt(host, session, text, attachments)
             }.also { outcome ->
-                // Sent: the files went with it. Not sent: nothing is lost, the
-                // text goes back to the composer and the files stay.
+                // Sent: the files that went with it leave, not those picked
+                // since. Not sent: nothing is lost, the text goes back to the
+                // composer and the files stay.
                 if (outcome is Outcome.Turn) {
-                    pendingState.value = emptyList()
+                    pendingState.update { list -> list.filterNot { it.key in sent } }
                 } else if (text.isNotBlank()) {
                     unsentState.update { earlier -> listOfNotNull(earlier, text).joinToString("\n\n") }
                 }

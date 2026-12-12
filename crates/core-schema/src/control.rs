@@ -80,11 +80,13 @@ pub enum Request {
     /// it is, while the client holds it. Answered with [`Reply::Screen`].
     ScreenStart,
     /// The client asked the host's streamer to pair with this PIN, which
-    /// it made up: the host enters it there. Answered with [`Reply::Done`].
-    ScreenPair { pin: String },
-    /// The client is done with the screen: the stream ends; also when its
-    /// link drops. Answered with [`Reply::Done`].
-    ScreenStop,
+    /// it made up: the host enters it there, while `hold` is the screen's.
+    /// Answered with [`Reply::Done`].
+    ScreenPair { hold: u64, pin: String },
+    /// The client is done with the screen it holds by `hold`: the stream
+    /// ends, unless a later start holds it now; also when its link drops.
+    /// Answered with [`Reply::Done`].
+    ScreenStop { hold: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -114,6 +116,9 @@ pub enum Reply {
         port: u16,
         width: u16,
         height: u16,
+        /// This start's hold on the screen, which pairing and stopping
+        /// name: a stop meant for an earlier start never ends a later one.
+        hold: u64,
     },
     /// The request cannot be carried out here, and why.
     Refused(Refusal),

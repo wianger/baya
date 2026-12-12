@@ -91,11 +91,16 @@ pub enum Ask {
     },
     /// The host's desktop: its main screen, as it is (design §8).
     ScreenStart,
-    /// The PIN the phone's streaming client pairs with.
+    /// The PIN the phone's streaming client pairs with, under the hold the
+    /// start gave.
     ScreenPair {
+        hold: u64,
         pin: String,
     },
-    ScreenStop,
+    /// Done with the screen held by `hold`.
+    ScreenStop {
+        hold: u64,
+    },
 }
 
 /// A host as the phone sees it.
@@ -869,8 +874,8 @@ impl<D: Dialer> State<D> {
                 decision,
             },
             Ask::ScreenStart => Request::ScreenStart,
-            Ask::ScreenPair { pin } => Request::ScreenPair { pin },
-            Ask::ScreenStop => Request::ScreenStop,
+            Ask::ScreenPair { hold, pin } => Request::ScreenPair { hold, pin },
+            Ask::ScreenStop { hold } => Request::ScreenStop { hold },
         };
         if !self.request(host, body, ticket) {
             self.answer(

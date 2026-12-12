@@ -85,6 +85,8 @@ pub enum Answer {
         port: u16,
         width: u16,
         height: u16,
+        /// What pairing and stopping name.
+        hold: u64,
     },
     Refused {
         why: RefusedView,
@@ -197,10 +199,12 @@ pub(crate) fn answer(reply: Reply) -> Answer {
             port,
             width,
             height,
+            hold,
         } => Answer::Screen {
             port,
             width,
             height,
+            hold,
         },
         Reply::Turn { turn, queued } => Answer::Turn {
             turn: turn.0,
@@ -735,20 +739,22 @@ impl CollieCore {
         self.ask(host, Ask::ScreenStart)
     }
 
-    /// Has `host` enter `pin` for this phone's pairing with its streamer.
+    /// Has `host` enter `pin` for this phone's pairing with its streamer,
+    /// under the `hold` its start gave.
     ///
     /// # Errors
     /// An unknown host.
-    pub fn screen_pair(&self, host: &str, pin: String) -> Result<u64, CoreError> {
-        self.ask(host, Ask::ScreenPair { pin })
+    pub fn screen_pair(&self, host: &str, hold: u64, pin: String) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenPair { hold, pin })
     }
 
-    /// Done with `host`'s desktop.
+    /// Done with `host`'s desktop held by `hold`: a later start's stream
+    /// goes on.
     ///
     /// # Errors
     /// An unknown host.
-    pub fn screen_stop(&self, host: &str) -> Result<u64, CoreError> {
-        self.ask(host, Ask::ScreenStop)
+    pub fn screen_stop(&self, host: &str, hold: u64) -> Result<u64, CoreError> {
+        self.ask(host, Ask::ScreenStop { hold })
     }
 
     /// Searches `host`'s sessions' text.

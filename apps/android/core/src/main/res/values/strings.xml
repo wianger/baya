@@ -6,6 +6,7 @@
     <string name="approval_deciding">Sending “%1$s”…</string>
     <string name="approval_sent">Sent: %1$s</string>
     <string name="approval_stale">Already decided elsewhere</string>
+    <string name="approval_settled">Decided: this answer, or one from elsewhere</string>
     <string name="approval_expired">Expired before it could be sent</string>
     <string name="approval_failed">Not sent: %1$s</string>
     <string name="approval_stale_hosts">open Collie first</string>

@@ -197,7 +197,7 @@ internal class DesktopModel(
         width: Int,
         height: Int,
     ) {
-        var screen = false
+        var hold: ULong? = null
         var prepared: Moonlight.Connection? = null
         try {
             stateFlow.value = Desktop.Working(Step.Starting)
@@ -211,7 +211,7 @@ internal class DesktopModel(
             val started = withContext(NonCancellable) { collie.screenStart(host) }
             val shown =
                 when (started) {
-                    is Outcome.Screen -> started.also { screen = true }
+                    is Outcome.Screen -> started.also { hold = it.hold }
                     is Outcome.Refused -> throw HostRefused(started)
                     else -> throw MoonlightException("the host answered $started")
                 }
@@ -226,7 +226,7 @@ internal class DesktopModel(
 
             if (!moonlight.paired(streamer)) {
                 stateFlow.value = Desktop.Working(Step.Pairing)
-                pair(streamer)
+                pair(streamer, shown.hold)
             }
 
             stateFlow.value = Desktop.Working(Step.Launching)
@@ -267,32 +267,35 @@ internal class DesktopModel(
             stopped(Desktop.Relayed)
         } finally {
             connection.value = null
-            withContext(NonCancellable) { cleanUp(prepared, screen) }
+            withContext(NonCancellable) { cleanUp(prepared, hold) }
         }
     }
 
     /** Pairs with a PIN the phone makes up, which the host hands its streamer. */
-    private suspend fun pair(streamer: Streamer) =
-        try {
-            withTimeout(PAIRING) {
-                coroutineScope {
-                    val pin = Moonlight.newPin()
-                    val pairing = async { moonlight.pair(streamer, pin) }
-                    when (val handed = collie.screenPair(host, pin)) {
-                        Outcome.Done -> Unit
-                        is Outcome.Refused -> throw HostRefused(handed)
-                        else -> throw MoonlightException("the host answered $handed")
-                    }
-                    pairing.await()
+    private suspend fun pair(
+        streamer: Streamer,
+        hold: ULong,
+    ) = try {
+        withTimeout(PAIRING) {
+            coroutineScope {
+                val pin = Moonlight.newPin()
+                val pairing = async { moonlight.pair(streamer, pin) }
+                when (val handed = collie.screenPair(host, hold, pin)) {
+                    Outcome.Done -> Unit
+                    is Outcome.Refused -> throw HostRefused(handed)
+                    else -> throw MoonlightException("the host answered $handed")
                 }
+                pairing.await()
             }
-        } catch (_: TimeoutCancellationException) {
-            throw MoonlightException("pairing took too long")
         }
+    } catch (_: TimeoutCancellationException) {
+        throw MoonlightException("pairing took too long")
+    }
 
+    /** Ends this start's stream and, if it got one, its [hold] on the host's screen. */
     private suspend fun cleanUp(
         prepared: Moonlight.Connection?,
-        screen: Boolean,
+        hold: ULong?,
     ) {
         synchronized(lock) { if (live === prepared) live = null }
         if (prepared != null) {
@@ -303,8 +306,8 @@ internal class DesktopModel(
                 Log.w(TAG, "the host's desktop did not quit", e)
             }
         }
-        if (screen) {
-            val stopped = collie.screenStop(host)
+        if (hold != null) {
+            val stopped = collie.screenStop(host, hold)
             if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.detail}")
         }
     }

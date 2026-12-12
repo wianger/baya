@@ -425,6 +425,8 @@ sealed interface Outcome {
         val port: Int,
         val width: Int,
         val height: Int,
+        /** This start's hold on the screen, which pairing and stopping name. */
+        val hold: ULong,
     ) : Outcome
 
     /** Refused, for [why]; [detail] is the host's own account, in English, for logs. */

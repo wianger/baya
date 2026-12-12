@@ -209,12 +209,14 @@ where
                             );
                         }
                     }
-                    Request::ScreenPair { pin } if conn.is_client() => {
+                    Request::ScreenPair { hold, pin } if conn.is_client() => {
                         let (name, addrs) = (conn.peer.label.clone(), conn.peer.addrs.clone());
-                        self.screen_call(peer, id, |screens| screens.pair(peer, pin, name, addrs));
+                        self.screen_call(peer, id, |screens| {
+                            screens.pair((peer, hold), pin, name, addrs)
+                        });
                     }
-                    Request::ScreenStop if conn.is_client() => {
-                        self.screen_call(peer, id, |screens| screens.stop(peer));
+                    Request::ScreenStop { hold } if conn.is_client() => {
+                        self.screen_call(peer, id, |screens| screens.stop(peer, hold));
                     }
                     // A host speaks for its own sessions only.
                     Request::Session {

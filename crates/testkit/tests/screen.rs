@@ -26,6 +26,14 @@ fn paths(ns: &[u8], path: &PathKind) -> BTreeMap<DeviceId, PathKind> {
         .collect()
 }
 
+/// The hold a start gave.
+fn hold(reply: &Reply) -> u64 {
+    match reply {
+        Reply::Screen { hold, .. } => *hold,
+        other => panic!("not started: {other:?}"),
+    }
+}
+
 fn no_hc(root: &std::path::Path) -> HcCommand {
     HcCommand {
         program: root.join("no-hc"),
@@ -64,6 +72,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     // Pairing before there is a screen is refused.
     let early = a
         .ask(Request::ScreenPair {
+            hold: 1,
             pin: "1234".to_owned(),
         })
         .await;
@@ -79,6 +88,7 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
             port: FAKE_SCREEN_PORT,
             width: FAKE_SCREEN_SIZE.0,
             height: FAKE_SCREEN_SIZE.1,
+            hold: 1,
         }
     );
     assert!(backend.up());
@@ -90,13 +100,14 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
         matches!(&refused, Reply::Refused(r) if r.why == Refused::ScreenBusy),
         "{refused:?}"
     );
-    assert_eq!(b.ask(Request::ScreenStop).await, Reply::Done);
+    assert_eq!(b.ask(Request::ScreenStop { hold: 1 }).await, Reply::Done);
     assert!(backend.up());
 
     // Pairing enters the PIN under the phone's name; a malformed PIN never
     // reaches the streamer.
     let bad = a
         .ask(Request::ScreenPair {
+            hold: 1,
             pin: "12345".to_owned(),
         })
         .await;
@@ -106,22 +117,38 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     );
     assert_eq!(
         a.ask(Request::ScreenPair {
+            hold: 1,
             pin: "0042".to_owned(),
         })
         .await,
         Reply::Done
     );
 
-    // Asked again by its holder, it starts again.
-    assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
+    // Asked again by its holder, it starts again, under a hold of its own:
+    // the stop meant for the first start (a view closed as the next one
+    // opened) leaves it be, and so does a pairing under the old hold.
+    let second = hold(&a.ask(START).await);
+    assert_ne!(second, 1);
+    assert_eq!(a.ask(Request::ScreenStop { hold: 1 }).await, Reply::Done);
+    assert!(backend.up(), "a stop for an earlier start ended the stream");
+    let stale = a
+        .ask(Request::ScreenPair {
+            hold: 1,
+            pin: "0042".to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(&stale, Reply::Refused(r) if r.why == Refused::ScreenOff),
+        "{stale:?}"
+    );
 
     // The holder's link drops: the stream ends, and the other phone can
     // have it.
     a.lose();
     calls_until(&backend, |c| c.last() == Some(&ScreenCall::Stop)).await;
     assert!(!backend.up());
-    assert!(matches!(b.ask(START).await, Reply::Screen { .. }));
-    assert_eq!(b.ask(Request::ScreenStop).await, Reply::Done);
+    let held = hold(&b.ask(START).await);
+    assert_eq!(b.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
 
     assert_eq!(
         backend.calls(),
@@ -166,9 +193,10 @@ async fn a_failed_pairing_is_reported() {
     let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
     peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
     let mut a = Phone::connect(1, host, &peers).await;
-    assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
+    let held = hold(&a.ask(START).await);
     let refused = a
         .ask(Request::ScreenPair {
+            hold: held,
             pin: "0042".to_owned(),
         })
         .await;
@@ -210,12 +238,12 @@ async fn the_screen_streams_over_a_direct_path_only() {
     // Direct, it streams; the path turning to a relay ends the stream,
     // with the phone still linked.
     peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
-    assert!(matches!(a.ask(START).await, Reply::Screen { .. }));
+    let held = hold(&a.ask(START).await);
     peers.roster([Phone::known(1)].into(), paths(&[1], &relay));
     calls_until(&backend, |c| {
         c.last() == Some(&ScreenCall::Stop) && c.len() == 3
     })
     .await;
     assert!(!backend.up());
-    assert_eq!(a.ask(Request::ScreenStop).await, Reply::Done);
+    assert_eq!(a.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
 }

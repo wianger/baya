@@ -229,14 +229,18 @@ class Collie private constructor(
     /** Asks [host] for its desktop, its main screen as it is: [Outcome.Screen] once its streamer is ready. */
     suspend fun screenStart(host: String) = ask { core.screenStart(host) }
 
-    /** Has [host] enter [pin] for this phone's pairing with its streamer. */
+    /** Has [host] enter [pin] for this phone's pairing with its streamer, under the [hold] its start gave. */
     suspend fun screenPair(
         host: String,
+        hold: ULong,
         pin: String,
-    ) = ask { core.screenPair(host, pin) }
+    ) = ask { core.screenPair(host, hold, pin) }
 
-    /** Done with [host]'s desktop. */
-    suspend fun screenStop(host: String) = ask { core.screenStop(host) }
+    /** Done with [host]'s desktop held by [hold]: a later start's stream goes on. */
+    suspend fun screenStop(
+        host: String,
+        hold: ULong,
+    ) = ask { core.screenStop(host, hold) }
 
     suspend fun search(
         host: String,

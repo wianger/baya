@@ -3,7 +3,9 @@
 //!
 //! An actor owns the [`ScreenBackend`] and runs its calls one at a time;
 //! the daemon reaches it only through [`Screens`]. Another client is
-//! refused while one holds the screen. The holder's link dropping, or
+//! refused while one holds the screen. Each start is a hold of its own,
+//! which pairing and stopping name: a stop meant for an earlier start,
+//! as from a view closed while the next opened, never ends a later one. The holder's link dropping, or
 //! turning to a relay, ends its stream, as does the daemon starting: a
 //! stream left over from a daemon that died is no one's.
 //!
@@ -18,6 +20,9 @@ use tokio::sync::{mpsc, oneshot};
 /// Who holds the screen: a peer of the daemon's, by its connection.
 type Holder = u64;
 
+/// A start's hold on the screen.
+type Hold = u64;
+
 enum Call {
     Start {
         peer: Holder,
@@ -25,13 +30,16 @@ enum Call {
     },
     Pair {
         peer: Holder,
+        hold: Hold,
         pin: String,
         name: String,
         addrs: Vec<String>,
         done: oneshot::Sender<Reply>,
     },
+    /// Ends `peer`'s hold `hold`, or, `None`, any hold of `peer`'s.
     Stop {
         peer: Holder,
+        hold: Option<Hold>,
         done: Option<oneshot::Sender<Reply>>,
     },
 }
@@ -75,7 +83,7 @@ impl Screens {
     /// `peer`, known to the network as `name` at `addrs`, pairs with `pin`.
     pub(crate) fn pair(
         &self,
-        peer: Holder,
+        (peer, hold): (Holder, Hold),
         pin: String,
         name: String,
         addrs: Vec<String>,
@@ -84,6 +92,7 @@ impl Screens {
         self.ask(
             Call::Pair {
                 peer,
+                hold,
                 pin,
                 name,
                 addrs,
@@ -93,11 +102,12 @@ impl Screens {
         )
     }
 
-    pub(crate) fn stop(&self, peer: Holder) -> impl Future<Output = Reply> + use<> {
+    pub(crate) fn stop(&self, peer: Holder, hold: Hold) -> impl Future<Output = Reply> + use<> {
         let (done, answer) = oneshot::channel();
         self.ask(
             Call::Stop {
                 peer,
+                hold: Some(hold),
                 done: Some(done),
             },
             answer,
@@ -106,7 +116,11 @@ impl Screens {
 
     /// `peer`'s link is gone, or no longer direct: a screen it holds goes.
     pub(crate) fn gone(&self, peer: Holder) {
-        let _ = self.calls.send(Call::Stop { peer, done: None });
+        let _ = self.calls.send(Call::Stop {
+            peer,
+            hold: None,
+            done: None,
+        });
     }
 }
 
@@ -119,11 +133,12 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
     if let Err(e) = backend.stop().await {
         crate::daemon::log(&format!("clearing the remote desktop: {e}"));
     }
-    let mut holder: Option<Holder> = None;
+    let mut holder: Option<(Holder, Hold)> = None;
+    let mut holds: Hold = 0;
     while let Some(call) = calls.recv().await {
         match call {
             Call::Start { peer, done } => {
-                let reply = if holder.is_some_and(|h| h != peer) {
+                let reply = if holder.is_some_and(|(h, _)| h != peer) {
                     Reply::Refused(Refusal::new(
                         Refused::ScreenBusy,
                         "another device is using the remote desktop",
@@ -131,11 +146,13 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                 } else {
                     match backend.start().await {
                         Ok(screen) => {
-                            holder = Some(peer);
+                            holds += 1;
+                            holder = Some((peer, holds));
                             Reply::Screen {
                                 port: screen.port,
                                 width: screen.width,
                                 height: screen.height,
+                                hold: holds,
                             }
                         }
                         Err(e) => {
@@ -154,12 +171,13 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
             }
             Call::Pair {
                 peer,
+                hold,
                 pin,
                 name,
                 addrs,
                 done,
             } => {
-                let reply = if holder != Some(peer) {
+                let reply = if holder != Some((peer, hold)) {
                     Reply::Refused(Refusal::new(
                         Refused::ScreenOff,
                         "start the remote desktop first",
@@ -180,8 +198,10 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                 };
                 let _ = done.send(reply);
             }
-            Call::Stop { peer, done } => {
-                let reply = if holder == Some(peer) {
+            Call::Stop { peer, hold, done } => {
+                let held =
+                    holder.is_some_and(|(p, h)| p == peer && hold.is_none_or(|hold| hold == h));
+                let reply = if held {
                     holder = None;
                     match backend.stop().await {
                         Ok(()) => Reply::Done,
