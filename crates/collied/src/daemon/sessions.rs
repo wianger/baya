@@ -32,6 +32,8 @@ use crate::collab::{self, Until};
 /// How much longer than a forwarded wait's limit this host waits for the
 /// other host's answer before it ends the wait itself.
 const FORWARD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How soon a wait whose target could not be read is checked again.
+const RECHECK_UNREAD: std::time::Duration = std::time::Duration::from_secs(1);
 use crate::launch::{Launch, Plan};
 use crate::link::Link;
 
@@ -232,7 +234,7 @@ where
             if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
                 return self.answer(caller.to, deadlock);
             }
-            self.forwards.insert(ticket, asked);
+            self.forwards.insert(ticket, super::Forward { host, asked });
             // The other host ends it at its limit; this host too, a little
             // later, in case the link or that host stalls.
             if let Some(limit) = limit {
@@ -600,8 +602,8 @@ where
         );
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
-            let result = collab::check(&root, target, link.as_ref(), until, wake, gone).await;
-            let _ = msgs.send(Msg::WaitChecked { to, result });
+            let checked = collab::check(&root, target, link.as_ref(), until, wake, gone).await;
+            let _ = msgs.send(Msg::WaitChecked { to, checked });
         });
     }
 
@@ -614,13 +616,37 @@ where
         }
     }
 
-    /// A wait is over.
-    pub(super) fn wait_checked(&mut self, to: To, waited: core_schema::collab::Waited) {
+    /// Where a wait stands, checked: over, still waiting, or unread. One
+    /// whose target could not be read is checked again in a moment while
+    /// the target lives (nothing else may come to wake it); once the
+    /// target is gone, it ends, refused.
+    pub(super) fn wait_checked(&mut self, to: To, checked: collab::Checked) {
+        let outcome = match checked {
+            collab::Checked::Pending => return,
+            collab::Checked::Over(waited) => CoordOutcome::Waited(waited),
+            collab::Checked::Unreadable(why) => {
+                let Some(wait) = self.waits.get(&to) else {
+                    return;
+                };
+                let lives = self.conns.contains_key(&wait.target)
+                    || self.unresponsive.contains_key(&wait.target)
+                    || self.spawning.contains_key(&wait.target);
+                if lives {
+                    let msgs = self.msgs.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RECHECK_UNREAD).await;
+                        let _ = msgs.send(Msg::Recheck(to));
+                    });
+                    return;
+                }
+                CoordOutcome::Refused(format!("the session it waits for is gone, and {why}"))
+            }
+        };
         if self.waits.remove(&to).is_some() {
             if let To::Worker(ticket) = to {
                 self.arbiter.session_waited(ticket);
             }
-            self.answer(to, CoordOutcome::Waited(waited));
+            self.answer(to, outcome);
         }
     }
 

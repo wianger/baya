@@ -119,6 +119,7 @@ where
             } => return Err(format!("the worker refused the subscription: {e:?}")),
             FromWorker::Reply { .. }
             | FromWorker::Coordinate { .. }
+            | FromWorker::Withdraw { .. }
             | FromWorker::Holding { .. } => {
                 continue;
             }

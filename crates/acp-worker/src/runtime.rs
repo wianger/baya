@@ -489,6 +489,19 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             }
             Input::Closed { conn } => {
                 self.clients.remove(&conn);
+                // Its calls are over: what they still wait for is withdrawn
+                // (and kept in `asked`, to give back a grant on its way).
+                if let Some(arbiter) = self.arbiter.filter(|a| *a != conn) {
+                    let withdrawn: Vec<u32> = self
+                        .asked
+                        .iter()
+                        .filter(|(_, asked)| asked.conn == conn)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in withdrawn {
+                        self.send(arbiter, FromWorker::Withdraw { id });
+                    }
+                }
                 if self.arbiter == Some(conn) {
                     self.arbiter = None;
                     for (_, asked) in std::mem::take(&mut self.asked) {

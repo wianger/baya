@@ -184,6 +184,16 @@ fn last_ended(events: &[Persisted]) -> Option<(TurnId, Option<StopReason>)> {
         .max_by_key(|(turn, _)| *turn)
 }
 
+/// Where a wait stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Checked {
+    Over(Waited),
+    /// Not yet: what ends it will be heard of.
+    Pending,
+    /// The target's state could not be read: why.
+    Unreadable(String),
+}
+
 /// Whether a wait is over, and how. `link` is `None` when the target's
 /// worker is not connected: its log alone decides, and a turn that has not
 /// ended there never will unless the worker comes back.
@@ -194,24 +204,30 @@ pub async fn check(
     until: Until,
     wake_on_blocked: bool,
     dead: bool,
-) -> Option<Waited> {
+) -> Checked {
     let status = match link {
-        Some(link) => status(link).await.ok(),
+        Some(link) => match status(link).await {
+            Ok(status) => Some(status),
+            Err(e) => return Checked::Unreadable(format!("its worker did not answer: {e}")),
+        },
         None => None,
     };
     if wake_on_blocked
         && let Some((request_id, title)) = status.as_ref().and_then(|s| s.approvals.first())
     {
-        return Some(Waited::Blocked {
+        return Checked::Over(Waited::Blocked {
             request_id: *request_id,
             title: title.clone(),
         });
     }
-    let log = events(root, target).await.ok()?;
+    let log = match events(root, target).await {
+        Ok(log) => log,
+        Err(e) => return Checked::Unreadable(format!("its log cannot be read: {e}")),
+    };
     match until {
         Until::Turn(turn) => {
             if let Some(ended) = ended(&log, turn) {
-                return Some(ended);
+                return Checked::Over(ended);
             }
         }
         Until::Idle => {
@@ -220,11 +236,15 @@ pub async fn check(
                 && status.queued == 0
             {
                 let (turn, stop) = last_ended(&log).unwrap_or((TurnId(0), None));
-                return Some(Waited::Ended { turn, stop });
+                return Checked::Over(Waited::Ended { turn, stop });
             }
         }
     }
-    dead.then_some(Waited::Lost)
+    if dead {
+        Checked::Over(Waited::Lost)
+    } else {
+        Checked::Pending
+    }
 }
 
 /// The text of a message's text blocks.
@@ -347,6 +367,24 @@ mod tests {
     use super::*;
     use core_schema::event::MessageUpsert;
     use core_schema::ids::{MessageId, Seq, UnixMillis};
+
+    /// A log that cannot be read says so: neither over nor waiting on,
+    /// even for a target that is gone.
+    #[tokio::test]
+    async fn an_unreadable_log_is_not_a_pending_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoreRoot::new(dir.path());
+        let checked = check(
+            &root,
+            SessionId([5; 16]),
+            None,
+            Until::Turn(TurnId(1)),
+            false,
+            true,
+        )
+        .await;
+        assert!(matches!(checked, Checked::Unreadable(_)), "{checked:?}");
+    }
 
     fn at(seq: u64, event: Event) -> Persisted {
         Persisted {

@@ -332,6 +332,13 @@ pub enum Notice {
         cycle: Vec<SessionRef>,
         asked: Vec<u64>,
     },
+    /// From a host: its agent `caller` no longer waits for the request it
+    /// forwarded as `asked` (the call was cancelled). It ends, answered as
+    /// cancelled.
+    CancelWait {
+        caller: SessionRef,
+        asked: u64,
+    },
 }
 
 /// Who the sending host is and which other hosts the receiver can reach.

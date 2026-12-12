@@ -129,6 +129,11 @@ pub enum FromWorker {
     /// [`WorkerRequest::Coordinated`]. Sent to the subscriber that declared
     /// itself the arbiter.
     Coordinate { id: u32, request: CoordRequest },
+    /// The agent no longer waits for its coordination request `id` (the
+    /// call was cancelled, or its MCP server went): the arbiter ends it
+    /// wherever it waits, answering [`CoordOutcome::Cancelled`]. A grant
+    /// already on its way is given back by the worker.
+    Withdraw { id: u32 },
     /// Sent to a new arbiter right after it caught up: what the session
     /// holds already. An arbiter keeps its table in memory, so one that
     /// restarted learns it again from the holders.

@@ -252,9 +252,10 @@ impl Arbiter {
         self.proposed.insert(ticket, target);
     }
 
-    /// The probes of `ticket`'s proposed wait came back.
-    pub fn settled(&mut self, ticket: Ticket) {
-        self.proposed.remove(&ticket);
+    /// The probes of `ticket`'s proposed wait came back, or it was
+    /// withdrawn: whether it was still proposed.
+    pub fn settled(&mut self, ticket: Ticket) -> bool {
+        self.proposed.remove(&ticket).is_some()
     }
 
     /// Every wait made by a session of this host, with the session it waits

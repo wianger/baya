@@ -138,8 +138,8 @@ where
                     ticket
                 }
                 Edge::Session(ticket) if self.forwards.contains_key(&ticket) => {
-                    if let Some(asked) = self.forwards.remove(&ticket) {
-                        forwarded.push(asked);
+                    if let Some(forward) = self.forwards.remove(&ticket) {
+                        forwarded.push(forward.asked);
                     }
                     self.arbiter.session_waited(ticket);
                     ticket

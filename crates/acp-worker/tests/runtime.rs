@@ -306,6 +306,19 @@ async fn a_grant_no_one_waits_for_is_given_back() {
     let (wanted, _) = asks_arbiter(&mut h).await;
     let (kept, _) = asks_arbiter(&mut h).await;
     h.close(3);
+    // Both are withdrawn at the arbiter, so they leave its queues.
+    let mut withdrawn = Vec::new();
+    while withdrawn.len() < 2 {
+        withdrawn.push(
+            h.until(|frame| match frame {
+                FromWorker::Withdraw { id } => Some(*id),
+                _ => None,
+            })
+            .await,
+        );
+    }
+    withdrawn.sort_unstable();
+    assert_eq!(withdrawn, [wanted, kept]);
     grant(&h, wanted);
     grant(&h, kept);
 

@@ -243,7 +243,7 @@ fn endpoint_of(root: &std::path::Path, session: core_schema::ids::SessionId) -> 
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
-async fn a_cancelled_wait_takes_nothing() {
+async fn a_cancelled_wait_leaves_the_queue() {
     use std::io::{BufRead as _, BufReader, Write as _};
 
     let dir = support::scratch();
@@ -295,15 +295,29 @@ async fn a_cancelled_wait_takes_nothing() {
         "params": { "requestId": 2, "reason": "the turn was cancelled" },
     }));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The cancelled wait is gone from the queue, not only unanswered: a
+    // new wait of G's for `shared` is not refused as its second.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "resource": "shared" } },
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    // H dies: `shared` is free, and G, which no longer waits, takes nothing.
+    // H dies: `shared` is free, and goes to G's new wait, not to the
+    // cancelled one.
     worker_h.kill();
     daemon.expect(&format!("dead {}", hex(&h.0)));
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("\"id\":3") && line.contains("now holds shared"),
+        "{line}"
+    );
     let _worker_k = start_worker(root, cwd.path(), k, &fake("v1", "drive"));
     let mut client_k = Client::connect(root, k).await;
     daemon.expect(&format!("live {}", hex(&k.0)));
     let said = claim(&mut client_k, 1, "shared").await;
-    assert!(said.contains("now holds shared"), "{said}");
+    assert!(!said.contains("now holds shared"), "{said}");
 }
 
 /// A session log another build wrote stops collied before any store is

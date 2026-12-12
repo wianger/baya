@@ -25,6 +25,8 @@ pub enum Heard {
         id: u32,
         request: CoordRequest,
     },
+    /// The agent no longer waits for coordination request `id`.
+    Withdraw(u32),
     Event(Persisted),
 }
 
@@ -84,6 +86,7 @@ where
         worker::Heard::Said(said) => match *said {
             FromWorker::Holding { resources } => heard(Heard::Holding(resources)),
             FromWorker::Coordinate { id, request } => heard(Heard::Coordinate { id, request }),
+            FromWorker::Withdraw { id } => heard(Heard::Withdraw(id)),
             FromWorker::Live(LiveBody::Event(event)) => heard(Heard::Event(event)),
             FromWorker::Live(_) | FromWorker::Reply { .. } => {}
         },

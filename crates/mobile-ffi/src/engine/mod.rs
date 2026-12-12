@@ -975,7 +975,7 @@ impl<D: Dialer> State<D> {
                 }
             }
             // Between hosts only.
-            Notice::Withdraw { .. } => {}
+            Notice::Withdraw { .. } | Notice::CancelWait { .. } => {}
         }
     }
 

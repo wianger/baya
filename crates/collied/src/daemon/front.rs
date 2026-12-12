@@ -255,6 +255,9 @@ where
             } if role == PeerRole::Host && caller.host == id => {
                 self.withdrawn(peer, caller, target, &cycle, &asked);
             }
+            Notice::CancelWait { caller, asked } if role == PeerRole::Host && caller.host == id => {
+                self.cancelled(peer, asked);
+            }
             // The network tells this host whom it reaches and how; approvals
             // are a host's to tell its clients.
             Notice::Welcome(_)
@@ -267,7 +270,8 @@ where
             | Notice::Session(_)
             | Notice::SessionGone(_)
             | Notice::Agents(_)
-            | Notice::Withdraw { .. } => {}
+            | Notice::Withdraw { .. }
+            | Notice::CancelWait { .. } => {}
         }
     }
 
