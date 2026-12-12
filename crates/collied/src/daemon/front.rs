@@ -21,6 +21,7 @@ use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
 use tokio::sync::mpsc;
 
+use super::approvals::Told;
 use super::{Daemon, Msg, log};
 use crate::link::CallError;
 use crate::screen::Screens;
@@ -119,9 +120,7 @@ where
                 self.greet(&conn);
                 if conn.is_client() {
                     self.greet_client(&conn);
-                    conn.send(Control::Notice(Notice::Approvals(
-                        self.pending.values().cloned().collect(),
-                    )));
+                    conn.send(Control::Notice(Notice::Approvals(self.approvals.all())));
                 }
                 let host = (conn.peer.role == PeerRole::Host).then_some(conn.peer.id);
                 self.peers.insert(id, conn);
@@ -341,91 +340,45 @@ where
 
     /// An event of `session`'s, as it was persisted.
     pub(super) fn approval_event(&mut self, session: SessionId, event: &Event) {
-        match event {
-            Event::ApprovalRequested(requested) => {
-                let approval = PendingApproval {
-                    host: self.host,
-                    session,
-                    request_id: requested.request_id,
-                    fence_epoch: requested.fence_epoch,
-                    context: requested.context.clone(),
-                };
-                self.ask(approval);
-            }
+        let told = match event {
+            Event::ApprovalRequested(requested) => self.approvals.asked(PendingApproval {
+                host: self.host,
+                session,
+                request_id: requested.request_id,
+                fence_epoch: requested.fence_epoch,
+                context: requested.context.clone(),
+            }),
             Event::ApprovalResolved(ApprovalResolved { request_id, .. }) => {
-                self.cancel(session, *request_id);
+                self.approvals.decided(session, *request_id)
             }
-            _ => {}
-        }
-    }
-
-    fn ask(&mut self, approval: PendingApproval) {
-        let key = (approval.session, approval.request_id);
-        if self.pending.contains_key(&key) {
-            return;
-        }
-        for conn in self.peers.values().filter(|c| c.is_client()) {
-            conn.send(Control::Notice(Notice::Approval(approval.clone())));
-        }
-        self.touch(approval.session);
-        self.pending.insert(key, approval);
-    }
-
-    /// The approval was decided or withdrawn: every device drops it, the
-    /// one that decided too. A device shows a question in several places
-    /// (a list, a session, a notification), and answering in one must
-    /// take it from the others; the host's word is the one source.
-    fn cancel(&mut self, session: SessionId, request_id: RequestId) {
-        if self.pending.remove(&(session, request_id)).is_none() {
-            self.settled.insert((session, request_id));
-            return;
-        }
-        self.touch(session);
-        let notice = Notice::Cancel {
-            host: self.host,
-            request_id,
+            _ => None,
         };
-        for conn in self.peers.values().filter(|c| c.is_client()) {
-            conn.send(Control::Notice(notice.clone()));
-        }
+        self.tell_approvals(told);
     }
 
-    /// What the log says is pending, found when `session`'s worker
-    /// connects: anything this host still shows that the log does not is
-    /// over.
-    pub(super) fn pending_found(&mut self, session: SessionId, approvals: Vec<PendingApproval>) {
-        let gone: Vec<RequestId> = self
-            .pending
-            .keys()
-            .filter(|(s, r)| *s == session && !approvals.iter().any(|a| a.request_id == *r))
-            .map(|(_, r)| *r)
-            .collect();
-        for request_id in gone {
-            self.cancel(session, request_id);
-        }
-        for approval in approvals {
-            let key = (approval.session, approval.request_id);
-            if !self.pending.contains_key(&key) {
-                // Asked before this daemon started.
-                for conn in self.peers.values().filter(|c| c.is_client()) {
-                    conn.send(Control::Notice(Notice::Approval(approval.clone())));
-                }
-                self.touch(session);
-                self.pending.insert(key, approval);
+    /// Tells every device what it must show or take down. A device shows a
+    /// question in several places (a list, a session, a notification), and
+    /// answering in one must take it from the others: the host's word is
+    /// the one source, also for the device that decided.
+    pub(super) fn tell_approvals(&mut self, told: impl IntoIterator<Item = Told>) {
+        for told in told {
+            let (session, notice) = match told {
+                Told::Ask(approval) => (approval.session, Notice::Approval(*approval)),
+                Told::Cancel {
+                    session,
+                    request_id,
+                } => (
+                    session,
+                    Notice::Cancel {
+                        host: self.host,
+                        request_id,
+                    },
+                ),
+            };
+            for conn in self.peers.values().filter(|c| c.is_client()) {
+                conn.send(Control::Notice(notice.clone()));
             }
-        }
-    }
-
-    /// `session`'s worker died: its questions can no longer be answered.
-    pub(super) fn approvals_gone(&mut self, session: SessionId) {
-        let gone: Vec<RequestId> = self
-            .pending
-            .keys()
-            .filter(|(s, _)| *s == session)
-            .map(|(_, r)| *r)
-            .collect();
-        for request_id in gone {
-            self.cancel(session, request_id);
+            self.touch(session);
         }
     }
 }

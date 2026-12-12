@@ -94,7 +94,7 @@ where
     fn host_session(&self, session: SessionId) -> Option<HostSession> {
         let member = self.members.get(&session)?;
         let row = self.rows.get(&session)?;
-        let approvals = self.pending.keys().filter(|(s, _)| *s == session).count();
+        let approvals = self.approvals.waiting(session);
         Some(HostSession {
             id: session,
             title: row.title.clone(),

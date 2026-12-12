@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod approvals;
 mod clients;
 mod deadlocks;
 mod front;
@@ -34,7 +35,7 @@ use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
 use core_schema::event::Event;
 use core_schema::hex::{hex, unhex};
-use core_schema::ids::{DeviceId, PromptId, RequestId, SessionId, TurnId};
+use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
 use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, StoreRoot};
@@ -453,11 +454,8 @@ pub struct Daemon<I> {
     next_peer: Arc<AtomicU64>,
     /// Set once the host is on the network.
     net: Option<Arc<dyn Net>>,
-    /// Approvals waiting for a decision, by session and request.
-    pending: BTreeMap<(SessionId, RequestId), PendingApproval>,
-    /// Decided while a log read for pending approvals ran: the read must
-    /// not bring them back.
-    settled: BTreeSet<(SessionId, RequestId)>,
+    /// Approvals waiting for a decision, as the devices are shown them.
+    approvals: approvals::Approvals,
     root: StoreRoot,
     workers_dir: PathBuf,
     config: Config,
@@ -599,8 +597,7 @@ pub async fn open<I>(
         queued: BTreeMap::new(),
         next_peer: Arc::new(AtomicU64::new(0)),
         net: None,
-        pending: BTreeMap::new(),
-        settled: BTreeSet::new(),
+        approvals: approvals::Approvals::default(),
         workers_dir: root.path().join("run").join("workers"),
         root,
         config,
@@ -961,15 +958,15 @@ where
         }
         self.spawn_failed(session, "the worker exited before it was ready");
         self.recheck(session);
-        self.approvals_gone(session);
-        self.settled.retain(|(s, _)| *s != session);
+        let told = self.approvals.gone(session);
+        self.tell_approvals(told);
         self.report(Report::Dead(session));
     }
 
     /// Reads which approvals `session`'s log shows waiting. Started once
     /// its live events flow, so nothing decided from then on is missed.
     fn read_pending(&mut self, session: SessionId) {
-        self.settled.retain(|(s, _)| *s != session);
+        self.approvals.reading(session);
         let (root, msgs, host) = (self.root.clone(), self.msgs.clone(), self.host);
         tokio::spawn(async move {
             let Ok(store) = SqliteEventStore::open(&root, session, Access::Reader) else {
@@ -1070,12 +1067,8 @@ where
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
             Msg::Pending { session, approvals } => {
-                let settled = &self.settled;
-                let approvals = approvals
-                    .into_iter()
-                    .filter(|a| !settled.contains(&(session, a.request_id)))
-                    .collect();
-                self.pending_found(session, approvals);
+                let told = self.approvals.found(session, approvals);
+                self.tell_approvals(told);
             }
             Msg::WaitChecked { to, result } => {
                 if let Some(waited) = result {
