@@ -174,7 +174,7 @@ pub enum Refused {
     TurnNotRunning,
     /// The agent refused or failed; `detail` has its words.
     Agent,
-    /// No Collie host by this name in the Tailnet.
+    /// No Collie host goes by this name.
     NoSuchHost {
         host: String,
     },
