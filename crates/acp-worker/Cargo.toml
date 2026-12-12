@@ -23,6 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 store-sqlite = { path = "../store-sqlite" }
+time = { version = "0.3.55", default-features = false, features = ["parsing"] }
 term-herdr = { path = "../term-herdr" }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["process", "io-util", "io-std", "net", "fs", "rt-multi-thread"] }

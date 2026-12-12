@@ -9,6 +9,7 @@ pub mod detach;
 pub mod fold;
 pub mod fs;
 pub mod link;
+pub mod list;
 pub mod mcp;
 pub mod patch;
 pub mod runtime;

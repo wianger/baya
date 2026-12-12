@@ -27,6 +27,7 @@ dependencies = [
  "term-herdr",
  "testkit",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",

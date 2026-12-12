@@ -243,25 +243,30 @@ impl Shared {
     }
 
     fn stderr_tail(&self) -> String {
-        let tail = self
-            .stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        String::from_utf8_lossy(&tail).trim().to_owned()
+        tail_text(&self.stderr)
     }
 }
 
 /// How much of the agent's stderr is kept.
 const STDERR_TAIL: usize = 4 * 1024;
+
+/// The stderr tail an [`AgentProcess`] kept, as text.
+pub(crate) fn tail_text(stderr: &Mutex<Vec<u8>>) -> String {
+    let tail = stderr
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    String::from_utf8_lossy(&tail).trim().to_owned()
+}
 /// Longest wait between restarts of an agent that keeps dying.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// The agent as an ACP transport. A process is killed when dropped, so a
 /// fallback to v1 on a fresh connection does not leave the probe running.
-struct AgentProcess {
-    spawn: AgentSpawn,
-    cwd: PathBuf,
-    stderr: Arc<Mutex<Vec<u8>>>,
+pub(crate) struct AgentProcess {
+    pub(crate) spawn: AgentSpawn,
+    pub(crate) cwd: PathBuf,
+    /// The end of what it wrote on stderr, at most [`STDERR_TAIL`] bytes.
+    pub(crate) stderr: Arc<Mutex<Vec<u8>>>,
 }
 
 /// Windows' `CREATE_NO_WINDOW`: a console program started with it gets a hidden console.

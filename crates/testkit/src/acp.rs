@@ -33,6 +33,19 @@ pub struct Script {
     pub played: Arc<AtomicUsize>,
     /// As v2, it does not advertise stdio MCP servers.
     pub no_stdio_mcp: bool,
+    /// The sessions it keeps itself, as `session/list` gives them, two to
+    /// a page. With none, a v1 agent does not offer listing.
+    pub kept: Vec<Kept>,
+}
+
+/// A session the fake keeps itself.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    /// As the agent writes it: any text.
+    pub updated: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -296,12 +309,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                             json!({ "session": { "mcp": { "stdio": {} } } })
                         },
                     }),
-                    Protocol::V1 => json!({
-                        "protocolVersion": 1,
-                        "agentCapabilities": { "loadSession": true },
-                        "agentInfo": { "name": "fake-agent", "version": "1.0.0" },
-                    }),
+                    Protocol::V1 => {
+                        let mut capabilities = json!({ "loadSession": true });
+                        if !self.script.kept.is_empty() {
+                            capabilities["sessionCapabilities"] = json!({ "list": {} });
+                        }
+                        json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": capabilities,
+                            "agentInfo": { "name": "fake-agent", "version": "1.0.0" },
+                        })
+                    }
                 };
+                self.respond(id, result).await
+            }
+            "session/list" => {
+                let result = self.listed(&params);
                 self.respond(id, result).await
             }
             "session/new" => {
@@ -376,6 +399,40 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     });
                 }
             }
+        }
+        result
+    }
+
+    /// One page of `session/list`: two sessions, from the cursor on.
+    fn listed(&self, params: &Value) -> Value {
+        let only = params.get("cwd").and_then(Value::as_str);
+        let from = params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
+        let kept: Vec<&Kept> = self
+            .script
+            .kept
+            .iter()
+            .filter(|k| only.is_none_or(|only| k.cwd == only))
+            .collect();
+        let page: Vec<Value> = kept
+            .iter()
+            .skip(from)
+            .take(2)
+            .map(|k| {
+                json!({
+                    "sessionId": k.id,
+                    "cwd": k.cwd,
+                    "title": k.title,
+                    "updatedAt": k.updated,
+                })
+            })
+            .collect();
+        let mut result = json!({ "sessions": page });
+        if from + 2 < kept.len() {
+            result["nextCursor"] = json!((from + 2).to_string());
         }
         result
     }

@@ -257,6 +257,20 @@ pub struct NewSession {
     pub prompt: Vec<Block>,
 }
 
+/// A session an agent keeps itself, as its ACP `session/list` says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct AgentSession {
+    /// The agent's own ID for it.
+    pub id: String,
+    /// Its working directory, absolute.
+    pub cwd: String,
+    pub title: Option<String>,
+    /// When it was last active, if the agent says and it reads as a time.
+    pub updated: Option<UnixMillis>,
+    /// The other directories it works in, in the agent's order.
+    pub dirs: Vec<String>,
+}
+
 /// Where a new session works.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum Place {

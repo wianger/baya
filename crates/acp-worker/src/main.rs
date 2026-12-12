@@ -29,7 +29,7 @@ use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
-use core_schema::worker::WorkerRecord;
+use core_schema::worker::{Listing, WorkerRecord};
 use ipc_local::LocalIpc;
 use ipc_local::presence::Presence;
 use store_sqlite::{Access, FileBlobStore, OpenError, SqliteEventStore, StoreRoot};
@@ -43,6 +43,7 @@ usage:
 [--workspace direct|worktree|snapshot] [--base <commit>] [--parent <host>:<session>] \
 [--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
 -- <agent program> [args...]
+  acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args...]
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -114,6 +115,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "run" => run(args),
+        "list" => list(args),
         "mcp" => mcp(args),
         _ => Err(USAGE.to_owned()),
     };
@@ -216,6 +218,34 @@ fn lineage(
 }
 
 /// The named arguments of `run`.
+/// Writes the agent's own sessions on stdout, a postcard [`Listing`]
+/// (`--only`: those of one directory). The agent runs in `--cwd`.
+fn list(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(args, &["cwd", "only"])?;
+    let cwd = PathBuf::from(args.need("cwd")?);
+    let (program, agent_args) = args
+        .rest
+        .split_first()
+        .ok_or("the agent's command follows --")?;
+    let ask = acp_worker::list::Ask {
+        agent: AgentSpawn::Process(Launch {
+            program: PathBuf::from(program),
+            args: agent_args.to_vec(),
+            env: Vec::new(),
+        }),
+        cwd,
+        only: args.get("only").map(PathBuf::from),
+        client_name: "collie".to_owned(),
+        client_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let listing: Listing = runtime()?.block_on(acp_worker::list::list(ask));
+    let bytes = core_schema::codec::encode(&listing);
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("cannot write the listing: {e}"))
+}
+
 const RUN_ARGS: &[&str] = &[
     "root",
     "session",

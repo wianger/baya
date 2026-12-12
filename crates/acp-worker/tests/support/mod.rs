@@ -31,10 +31,10 @@ pub(crate) fn text(s: &str) -> Vec<Block> {
 }
 
 /// The fake agents' tasks, each done once its log is in.
-type Agents = Arc<Mutex<Vec<JoinHandle<()>>>>;
+pub(crate) type Agents = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 /// The fake agent, connected afresh each time the worker starts it.
-fn connector(
+pub(crate) fn connector(
     protocol: Protocol,
     script: Arc<Script>,
     logs: Arc<Mutex<Vec<Log>>>,

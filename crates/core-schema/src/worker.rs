@@ -1,5 +1,5 @@
-//! What acp-worker and its clients (collied, desktop-tui, `collie
-//! attach`) say over `WorkerIpc` (design §6).
+//! What acp-worker and its clients (collied, desktop-tui) say over
+//! `WorkerIpc` (design §6), and what `acp-worker list` answers.
 //!
 //! Each side's first frame is a [`WorkerHello`]; a client whose
 //! [`WORKER_HASH`] differs is answered and then closed, so a worker
@@ -16,12 +16,30 @@ use serde::{Deserialize, Serialize};
 use crate::collab::{
     Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, WaitLimit, Waited,
 };
+use crate::control::AgentSession;
 use crate::event::{Block, ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
 
 pub static WORKER_HASH: [u8; 32] =
-    crate::schema_hash!(WorkerHello, ToWorker, FromWorker, WorkerRecord);
+    crate::schema_hash!(WorkerHello, ToWorker, FromWorker, WorkerRecord, Listing);
+
+/// What `acp-worker list` writes on its stdout, one postcard frame: the
+/// sessions an agent keeps itself (ACP `session/list`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Listing {
+    /// What the agent listed, every page of it unless `complete` is false:
+    /// there were more than one listing takes.
+    Listed {
+        sessions: Vec<AgentSession>,
+        complete: bool,
+    },
+    /// The agent does not list its sessions.
+    Unsupported,
+    /// The agent could not be started or failed; why, with the end of what
+    /// it wrote on stderr.
+    Failed(String),
+}
 
 /// How a live worker is reached, as its presence file says (design §6).
 /// Readers find workers by their locks, never by this file alone: a worker
