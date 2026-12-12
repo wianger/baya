@@ -112,7 +112,7 @@ where
                     self.arbiter.session_waited(ticket);
                     ticket
                 }
-                Edge::Session(ticket) if self.forwards.remove(&ticket).is_some() => {
+                Edge::Session(ticket) if self.forwards.remove(&ticket) => {
                     self.arbiter.session_waited(ticket);
                     forwarded = true;
                     ticket

@@ -320,6 +320,7 @@ async fn two_hosts_work_together() {
 
     deadlock_across_hosts(&mut root, &a, &b, me).await;
     budget_across_hosts(&mut root, me).await;
+    a_late_answer_misses_the_next_worker(&mut root, &mut a, &b).await;
     left(&mut root, &a, &hosts).await;
 }
 
@@ -436,6 +437,103 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
         r_said.contains(forever) || d_said.contains(forever),
         "R: {r_said}\nD: {d_said}"
     );
+}
+
+/// A session's worker waits on beta and is replaced before the answer
+/// comes: its successor numbers requests from the start again, and its
+/// own wait on beta is not completed by the answer meant for the first.
+async fn a_late_answer_misses_the_next_worker(root: &mut Driver, alpha: &mut Host, beta: &Host) {
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let child = started(
+            &root
+                .call("session_spawn", spawn_on("beta", "echo", "one"))
+                .await,
+        );
+        let said = root
+            .call("session_wait", json!({ "session": child.text() }))
+            .await;
+        assert!(said.contains("turn 1 ended"), "{said}");
+        children.push(child);
+    }
+    let (one, two) = (children[0], children[1]);
+    // A waiter on alpha: its first prompt, so its worker's first request, is a
+    // wait on beta for the first child's turn 2.
+    let waiter = started(
+        &root
+            .call(
+                "session_spawn",
+                spawn_on(
+                    "alpha",
+                    "drive",
+                    &call("session_wait", &json!({ "session": one.text(), "turn": 2 })),
+                ),
+            )
+            .await,
+    );
+    alpha.live(waiter.session).await;
+    let workers = alpha.root.join("run").join("workers");
+    let pid = loop {
+        if let Ok(ipc_local::presence::Found::Live { record, .. }) =
+            ipc_local::presence::probe(&workers, waiter.session)
+        {
+            break record.pid;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    kill(pid);
+    while !matches!(
+        ipc_local::presence::probe(&workers, waiter.session),
+        Ok(ipc_local::presence::Found::Dead { .. })
+    ) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let _worker = start_worker(
+        &alpha.root,
+        cwd.path(),
+        waiter.session,
+        &fake("v1", "drive"),
+    );
+    let mut next = Driver {
+        client: Client::connect(&alpha.root, waiter.session).await,
+        turn: 1,
+    };
+    alpha.live(waiter.session).await;
+    // The first request of the next: a wait on beta for the second child's turn 2.
+    let waits = next
+        .start("session_wait", &json!({ "session": two.text(), "turn": 2 }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut c_client = Client::connect(&beta.root, one.session).await;
+    c_client.prompt_text(2, "two").await;
+    c_client.said(TurnId(2), "echo-").await;
+    let early = tokio::time::timeout(
+        Duration::from_secs(2),
+        next.client.said(TurnId(waits.into()), "reply-"),
+    )
+    .await;
+    assert!(
+        early.is_err(),
+        "the first child's answer reached the next worker: {early:?}"
+    );
+    let mut d_client = Client::connect(&beta.root, two.session).await;
+    d_client.prompt_text(2, "two").await;
+    let said = next.client.said(TurnId(waits.into()), "reply-").await;
+    assert!(said.contains("turn 2 ended"), "{said}");
+}
+
+/// Kills process `pid` at once.
+fn kill(pid: u32) {
+    let status = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status()
+    } else {
+        Command::new("kill").args(["-9", &pid.to_string()]).status()
+    };
+    assert!(status.unwrap().success());
 }
 
 /// Each level spawns the next on the other host: the fourth is refused.

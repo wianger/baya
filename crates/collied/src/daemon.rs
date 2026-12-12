@@ -237,17 +237,13 @@ enum Msg {
         result: Option<core_schema::collab::Waited>,
     },
     /// The probes before `then` came back: the cycle one found, if any.
-    /// `generation`: the asking worker's connection when it asked.
     Chased {
         then: Then,
-        generation: Option<u64>,
         cycle: Option<Vec<SessionRef>>,
     },
-    /// A wait's limit ran out. `generation`: the asking worker's
-    /// connection when it asked, for this host's agents.
+    /// A wait's limit ran out.
     Expired {
         to: To,
-        generation: Option<u64>,
     },
     /// Another host's answer to a primitive forwarded there; `wait` is
     /// the edge it held in this host's graph.
@@ -475,7 +471,7 @@ pub struct Daemon<I> {
     waits: BTreeMap<To, Wait>,
     /// This host's agents' session waits forwarded to other hosts and not
     /// answered yet, with the asking worker's connection.
-    forwards: BTreeMap<Ticket, Option<u64>>,
+    forwards: BTreeSet<Ticket>,
     /// This host's waits whose chains leave it, and when each is probed
     /// again.
     reprobes: BTreeMap<Ticket, deadlocks::Reprobe>,
@@ -612,7 +608,7 @@ pub async fn open<I>(
         barrier: None,
         members,
         waits: BTreeMap::new(),
-        forwards: BTreeMap::new(),
+        forwards: BTreeSet::new(),
         reprobes: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
@@ -906,7 +902,7 @@ where
         }
         self.arbiter.frozen(session);
         self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t, _| t.session != session);
+        self.forwards.retain(|t| t.session != session);
         let retry = if let Some(retry) = self.unresponsive.get(&session) {
             Retry {
                 at: Instant::now() + retry.delay,
@@ -950,7 +946,7 @@ where
             }
         }
         self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t, _| t.session != session);
+        self.forwards.retain(|t| t.session != session);
         let answers = self.arbiter.gone(session);
         self.settle(answers).await;
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
@@ -1037,9 +1033,7 @@ where
             // The worker that asked is gone, or was replaced, while the
             // probes ran: nothing is granted to, or waited for, a request no
             // one makes any more.
-            Msg::Chased {
-                then, generation, ..
-            } if self.conns.get(&then.ticket().session).map(|c| c.generation) != generation => {
+            Msg::Chased { then, .. } if !self.asks(then.ticket()) => {
                 self.arbiter.settled(then.ticket());
             }
             Msg::Chased { then, cycle, .. } => {
@@ -1054,7 +1048,7 @@ where
                     (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
                 }
             }
-            Msg::Expired { to, generation } => self.expired(to, generation),
+            Msg::Expired { to } => self.expired(to),
             Msg::Reprobed { ticket, cycle } => self.reprobed(ticket, cycle),
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
@@ -1110,7 +1104,14 @@ where
                 self.read_pending(session);
             }
             Heard::Coordinate { id, request } => {
-                let ticket = Ticket { session, id };
+                let Some(worker) = self.conns.get(&session).map(|c| c.generation) else {
+                    return;
+                };
+                let ticket = Ticket {
+                    session,
+                    worker,
+                    id,
+                };
                 if !self.ready() {
                     self.deliver(vec![Answer {
                         to: ticket,
@@ -1168,31 +1169,32 @@ where
 
     /// Sends [`Msg::Expired`] for `to` after `after`.
     fn expire_after(&self, to: To, after: Duration) {
-        let generation = match to {
-            To::Worker(ticket) => self.conns.get(&ticket.session).map(|c| c.generation),
-            _ => None,
-        };
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
-            let _ = msgs.send(Msg::Expired { to, generation });
+            let _ = msgs.send(Msg::Expired { to });
         });
+    }
+
+    /// Whether the worker that asked `ticket` is still the session's.
+    fn asks(&self, ticket: Ticket) -> bool {
+        self.conns
+            .get(&ticket.session)
+            .is_some_and(|c| c.generation == ticket.worker)
     }
 
     /// A wait's limit ran out: it ends as `TimedOut` if it still waits, on
     /// a resource, a topic, a session here, or a session elsewhere. Nothing
     /// the session holds is released.
-    fn expired(&mut self, to: To, generation: Option<u64>) {
+    fn expired(&mut self, to: To) {
         let ended = match to {
             To::Worker(ticket) => {
-                if self.conns.get(&ticket.session).map(|c| c.generation) != generation {
+                if !self.asks(ticket) {
                     return;
                 }
                 if self.arbiter.withdraw(ticket) {
                     true
-                } else if self.waits.remove(&to).is_some()
-                    || self.forwards.remove(&ticket).is_some()
-                {
+                } else if self.waits.remove(&to).is_some() || self.forwards.remove(&ticket) {
                     self.arbiter.session_waited(ticket);
                     true
                 } else {
@@ -1215,7 +1217,7 @@ where
             self.conns.remove(&session);
             self.arbiter.frozen(session);
             self.waits.retain(|to, _| !to.is_from(session));
-            self.forwards.retain(|t, _| t.session != session);
+            self.forwards.retain(|t| t.session != session);
             self.unresponsive.insert(
                 session,
                 Retry {
@@ -1246,6 +1248,10 @@ where
 
     fn deliver(&self, answers: Vec<Answer>) {
         for Answer { to, outcome } in answers {
+            // Meant for a worker since replaced: its successor reuses IDs.
+            if !self.asks(to) {
+                continue;
+            }
             if let Some(link) = self.conns.get(&to.session).and_then(|c| c.link.as_ref()) {
                 link.tell(WorkerRequest::Coordinated { id: to.id, outcome });
             }

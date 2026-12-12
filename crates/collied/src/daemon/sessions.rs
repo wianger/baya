@@ -209,14 +209,9 @@ where
                     Waits::All,
                 );
                 let msgs = self.msgs.clone();
-                let generation = self.conns.get(&then.ticket().session).map(|c| c.generation);
                 tokio::spawn(async move {
                     let cycle = probes.await;
-                    let _ = msgs.send(Msg::Chased {
-                        then,
-                        generation,
-                        cycle,
-                    });
+                    let _ = msgs.send(Msg::Chased { then, cycle });
                 });
                 true
             }
@@ -235,8 +230,7 @@ where
             if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
                 return self.answer(caller.to, deadlock);
             }
-            let generation = self.conns.get(&ticket.session).map(|c| c.generation);
-            self.forwards.insert(ticket, generation);
+            self.forwards.insert(ticket);
             // The other host ends it at its limit; this host too, a little
             // later, in case the link or that host stalls.
             if let Some(limit) = limit {
@@ -269,7 +263,7 @@ where
     pub(super) fn forwarded(&mut self, to: To, wait: Option<Ticket>, reply: Reply) {
         if let Some(ticket) = wait {
             // Answered already: it timed out here, or its worker is gone.
-            if self.forwards.remove(&ticket).is_none() {
+            if !self.forwards.remove(&ticket) {
                 return;
             }
             self.arbiter.session_waited(ticket);

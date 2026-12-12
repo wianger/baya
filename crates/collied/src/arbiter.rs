@@ -27,10 +27,13 @@ use core_schema::collab::SessionRef;
 use core_schema::ids::{DeviceId, SessionId};
 use core_schema::worker::{CoordOutcome, ResourceRequest};
 
-/// A request waiting for its answer: the worker's ID for it.
+/// A request waiting for its answer: the worker's ID for it, and which
+/// of the session's workers asked (its connection: IDs start again with
+/// each), so that nothing meant for one reaches the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ticket {
     pub session: SessionId,
+    pub worker: u64,
     pub id: u32,
 }
 
@@ -480,7 +483,11 @@ mod tests {
     const C: SessionId = SessionId([0xc; 16]);
 
     fn t(session: SessionId, id: u32) -> Ticket {
-        Ticket { session, id }
+        Ticket {
+            session,
+            worker: 0,
+            id,
+        }
     }
 
     fn r(session: SessionId) -> SessionRef {
