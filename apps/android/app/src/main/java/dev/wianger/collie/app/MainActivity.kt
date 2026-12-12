@@ -158,6 +158,10 @@ private fun App(
         exitTransition = { openExit() },
         popEnterTransition = { backEnter() },
         popExitTransition = { backExit() },
+        // Navigation's own gesture default shrinks to 70% and cuts at the
+        // end: the gesture scrubs the same motion the button plays.
+        predictivePopEnterTransition = { backEnter() },
+        predictivePopExitTransition = { backExit() },
     ) {
         composable(HOME) {
             Home(
