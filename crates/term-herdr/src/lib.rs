@@ -212,7 +212,7 @@ impl TerminalRuntime for HerdrRuntime {
         wire::local(self.call("terminal.get", terminal(id)?, ANSWER).await?)
     }
 
-    async fn attach(&self, id: TermId) -> PortResult<HerdrAttachment> {
+    async fn attach(&self, id: TermId, history: u32) -> PortResult<HerdrAttachment> {
         #[derive(Deserialize)]
         struct Reply {
             resize_notifications: bool,
@@ -223,7 +223,13 @@ impl TerminalRuntime for HerdrRuntime {
         // An observer never sets the size; hc wants one all the same.
         let params = with(
             id,
-            json!({"cols": 1, "rows": 1, "observe": true, "resize_notifications": true}),
+            json!({
+                "cols": 1,
+                "rows": 1,
+                "observe": true,
+                "resize_notifications": true,
+                "history": history,
+            }),
         )?;
         let (channel, reply) = conn
             .open_channel("terminal.attach", params, Sink::Forward(tx), ANSWER)

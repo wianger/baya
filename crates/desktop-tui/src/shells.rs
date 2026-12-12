@@ -123,7 +123,7 @@ where
         let runtime = self.runtime.clone();
         let news = self.news.clone();
         let pump = tokio::spawn(async move {
-            let why = match runtime.attach(term).await {
+            let why = match runtime.attach(term, 0).await {
                 Ok(attachment) => pump(term, attachment, controls, &news).await,
                 Err(e) => format!("cannot attach: {e}"),
             };

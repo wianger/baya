@@ -245,7 +245,8 @@ impl TerminalRuntime for FakeTerminalRuntime {
         Ok(self.state().term(id)?.info.clone())
     }
 
-    async fn attach(&self, id: TermId) -> PortResult<FakeAttachment> {
+    /// The fake keeps no history: `history` brings nothing.
+    async fn attach(&self, id: TermId, _history: u32) -> PortResult<FakeAttachment> {
         let mut state = self.state();
         let term = state.live(id)?;
         let (tx, rx) = unbounded();
@@ -609,7 +610,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let mut attached = runtime.attach(info.id).await.unwrap();
+            let mut attached = runtime.attach(info.id, 0).await.unwrap();
             assert_eq!(
                 attached.next().await.unwrap(),
                 Some(AttachEvent::Resized { cols: 80, rows: 24 })

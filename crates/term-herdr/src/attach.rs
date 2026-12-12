@@ -23,6 +23,12 @@ use crate::frame::{self, Frame, kind};
 /// Input is sent in frames of at most this many bytes.
 const INPUT_CHUNK: usize = 1 << 20;
 
+/// How hc starts drawing a viewer's screen again, on attaching, after a
+/// resize, or after dropping output the viewer fell behind on: CAN (ending
+/// any sequence left open), then a soft reset. Always at the start of a
+/// frame (measured with hc 0.1.23; the contract tests watch for a change).
+const REPAINT: &[u8] = b"\x18\x1b[!p";
+
 #[derive(Debug)]
 pub struct HerdrAttachment {
     conn: Arc<Connection>,
@@ -98,7 +104,11 @@ impl TermAttachment for HerdrAttachment {
                     let _ =
                         self.conn
                             .send_frame(self.observer, kind::CREDIT, &consumed.to_le_bytes());
-                    return Ok(Some(AttachEvent::Output(frame.payload)));
+                    return Ok(Some(if frame.payload.starts_with(REPAINT) {
+                        AttachEvent::Repaint(frame.payload)
+                    } else {
+                        AttachEvent::Output(frame.payload)
+                    }));
                 }
                 kind::RESIZE => {
                     let (cols, rows) = frame::parse_size(&frame.payload).ok_or_else(|| {

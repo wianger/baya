@@ -614,11 +614,11 @@ pub async fn worker_ipc<I: WorkerIpc>(ipc: &I, endpoint: &WorkerEndpoint) {
     assert_eq!(client.recv().await.unwrap(), None);
 }
 
-/// The next attachment event that is not output.
+/// The next attachment event that is not output (nor a repaint).
 async fn next_change<A: TermAttachment>(attachment: &mut A) -> Option<AttachEvent> {
     loop {
         match attachment.next().await.unwrap() {
-            Some(AttachEvent::Output(_)) => {}
+            Some(AttachEvent::Output(_) | AttachEvent::Repaint(_)) => {}
             other => return other,
         }
     }
@@ -672,7 +672,7 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
     event_about(&mut events, id, |e| matches!(e, TermEvent::Upsert(_))).await;
 
     // An attachment starts with the size, then follows every change.
-    let mut attached = runtime.attach(id).await.unwrap();
+    let mut attached = runtime.attach(id, 0).await.unwrap();
     assert_eq!(
         next_change(&mut attached).await,
         Some(AttachEvent::Resized { cols: 40, rows: 10 })
@@ -731,7 +731,7 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
         )
     })
     .await;
-    assert!(runtime.attach(id).await.is_err());
+    assert!(runtime.attach(id, 0).await.is_err());
     assert!(matches!(
         runtime.send(id, "late".to_owned()).await,
         Err(PortError::Refused(_))

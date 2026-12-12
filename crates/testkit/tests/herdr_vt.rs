@@ -126,7 +126,7 @@ async fn the_engine_shows_what_hc_reads() {
         .unwrap();
     let id = info.id;
     let mut viewer = Viewer {
-        attached: runtime.attach(id).await.unwrap(),
+        attached: runtime.attach(id, 0).await.unwrap(),
         // Whatever size it starts at, hc announces the real one first.
         vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new()),
         fed: 0,
@@ -145,7 +145,7 @@ async fn the_engine_shows_what_hc_reads() {
         assert_eq!((snapshot.cols, snapshot.rows), (24, 6));
 
         // Another viewer typing at its own size takes the size over.
-        let mut other = runtime.attach(id).await.unwrap();
+        let mut other = runtime.attach(id, 0).await.unwrap();
         other.resize(60, 14).await.unwrap();
         other.input(b"other\r".to_vec()).await.unwrap();
         agrees(&mut viewer, &runtime, id, "widened by another viewer").await;
@@ -183,7 +183,7 @@ async fn a_viewer_that_falls_behind_catches_up() {
         .unwrap()
         .id;
     let mut viewer = Viewer {
-        attached: runtime.attach(id).await.unwrap(),
+        attached: runtime.attach(id, 0).await.unwrap(),
         // No history: this is about the repaint, and a Debug build of
         // Ghostty checks its whole page list for every row it adds.
         vt: GhosttyEngine::new(

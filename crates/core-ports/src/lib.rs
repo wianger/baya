@@ -382,7 +382,13 @@ pub trait TerminalRuntime: Send + Sync {
     fn list(&self) -> impl Future<Output = PortResult<Vec<TermInfo>>> + Send;
     fn run(&self, spec: RunSpec) -> impl Future<Output = PortResult<TermInfo>> + Send;
     fn get(&self, id: TermId) -> impl Future<Output = PortResult<TermInfo>> + Send;
-    fn attach(&self, id: TermId) -> impl Future<Output = PortResult<Self::Attachment>> + Send;
+    /// Watches a terminal. Its first [`AttachEvent::Repaint`] brings up to
+    /// `history` lines of what scrolled off before, as output.
+    fn attach(
+        &self,
+        id: TermId,
+        history: u32,
+    ) -> impl Future<Output = PortResult<Self::Attachment>> + Send;
     fn events(&self) -> impl Future<Output = PortResult<Self::Events>> + Send;
     /// Pastes `text` and presses Enter once the program is ready for it.
     fn send(&self, id: TermId, text: String) -> impl Future<Output = PortResult<()>> + Send;

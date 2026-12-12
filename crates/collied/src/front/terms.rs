@@ -35,6 +35,8 @@ pub const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 /// The first and the longest wait before the runtime is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// The lines of hc's history a new engine starts from.
+const SEED_LINES: u32 = 10_000;
 /// What a viewer that has sent nothing yet asks for: a snapshot.
 const NOTHING_SENT: u64 = u64::MAX;
 
@@ -242,7 +244,7 @@ where
         }
         let attachment = self
             .runtime
-            .attach(term)
+            .attach(term, SEED_LINES)
             .await
             .map_err(|e| format!("it cannot be attached: {e}"))?;
         let screen = Arc::new(Screen::open(term, attachment, self.engines.clone()));

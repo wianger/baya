@@ -76,7 +76,7 @@ async fn output_flows_past_the_first_window() {
         ),
     );
     let id = runtime.run(spec(argv, &core)).await.unwrap().id;
-    let mut attached = runtime.attach(id).await.unwrap();
+    let mut attached = runtime.attach(id, 0).await.unwrap();
     attached.input(b"go\r".to_vec()).await.unwrap();
     let mut seen = 0;
     let mut tail = Vec::new();
@@ -120,7 +120,7 @@ async fn events_carry_whole_records() {
     let mut run = spec(argv, &core);
     run.labels.insert("k".to_owned(), "v".to_owned());
     let id = runtime.run(run).await.unwrap().id;
-    let mut attached = runtime.attach(id).await.unwrap();
+    let mut attached = runtime.attach(id, 0).await.unwrap();
     attached.input(b"go\r".to_vec()).await.unwrap();
     let wanted = |info: &TermInfo| info.id == id && info.title == "named";
     let titled = patiently("title", async {
@@ -159,7 +159,7 @@ async fn a_lost_connection_is_replaced() {
     let runtime = HerdrRuntime::new(core.command.clone());
     let argv = shell("sleep 600", "Start-Sleep 600");
     let id = runtime.run(spec(argv, &core)).await.unwrap().id;
-    let mut attached = runtime.attach(id).await.unwrap();
+    let mut attached = runtime.attach(id, 0).await.unwrap();
     let mut events = runtime.events().await.unwrap();
     runtime.stop_server().await.unwrap();
     patiently("attachment ends", async {
@@ -198,4 +198,58 @@ async fn terminals_past_nineteen_keep_their_numbers() {
         runtime.get(core_schema::ids::TermId(0)).await.err(),
         Some(PortError::NotFound)
     );
+}
+
+/// The next event that is output or a repaint, with which it was.
+async fn next_bytes(attached: &mut term_herdr::HerdrAttachment) -> (bool, Vec<u8>) {
+    loop {
+        match attached.next().await.unwrap() {
+            Some(AttachEvent::Repaint(bytes)) => return (true, bytes),
+            Some(AttachEvent::Output(bytes)) => return (false, bytes),
+            Some(AttachEvent::Resized { .. }) => {}
+            None => panic!("the stream ended"),
+        }
+    }
+}
+
+/// hc draws a viewer's screen again on attaching (bringing the history
+/// asked for) and after a resize; those come as repaints, the program's
+/// own output as output.
+#[tokio::test(flavor = "multi_thread")]
+async fn repaints_are_told_from_output() {
+    let core = Isolated::start("repaint");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell(
+        "i=1; while [ $i -le 40 ]; do echo line $i; i=$((i+1)); done; read x; echo after; sleep 600",
+        "1..40 | % { \"line $_\" }; $null = [Console]::ReadLine(); 'after'; Start-Sleep 600",
+    );
+    let id = runtime.run(spec(argv, &core)).await.unwrap().id;
+    patiently("the lines", async {
+        while !runtime.read(id, 0).await.unwrap().contains("line 40") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let mut attached = runtime.attach(id, 100).await.unwrap();
+    let (repaint, bytes) = patiently("the first paint", next_bytes(&mut attached)).await;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(repaint, "the first paint came as output");
+    // The history asked for came with it: line 1 has long left the screen.
+    assert!(text.contains("line 1\r"), "{text:?}");
+
+    attached.resize(70, 20).await.unwrap();
+    let (repaint, _) = patiently("the paint after resizing", next_bytes(&mut attached)).await;
+    assert!(repaint, "the paint after resizing came as output");
+
+    attached.input(b"go\r".to_vec()).await.unwrap();
+    let mut said = String::new();
+    patiently("the program's output", async {
+        while !said.contains("after") {
+            let (repaint, bytes) = next_bytes(&mut attached).await;
+            assert!(!repaint, "output came as a repaint");
+            said.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    })
+    .await;
+    runtime.kill(id).await.unwrap();
 }
