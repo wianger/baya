@@ -175,16 +175,86 @@ highlighting, the footer under each agent message.
 
 ## Phase E — architecture (research, then the user decides)
 
-These would reverse decisions the user confirmed in `design.md`; each gets a
-written comparison (measured where possible) and a recommendation before
-anything changes:
+These would reverse decisions the user confirmed in `design.md`. Each was
+researched from the code with Gemini (user-facing consequences) and GPT
+(counts from the code), 2026-12-12. Nothing changes until the user decides.
 
-- **Terminal route A**: the VT on the host (libghostty-vt, Zig) and row
-  diffs, against a pure-Rust VT on the clients over hc's byte stream
-  (scrollback, selection and links come for free; Zig goes).
-- **The link**: four TCP connections per peer, against one connection with
-  a prioritised mux.
-- **Schema and storage**: one `SCHEMA_HASH` for the wire and the session
-  databases (a wire change empties every history), against separate wire
-  and storage versions, and how strict the wire should stay.
-- **Cross-host deadlock probing**: keep it, or replace it with bounded waits.
+| Question | Recommendation |
+|---|---|
+| 1. Terminal VT on the host or on each client | **Keep** on the host; build scrollback, copy and links on top |
+| 2. Four TCP links per peer or one muxed link | **Keep** four |
+| 3. One `SCHEMA_HASH` for wire and storage | **Change**: separate wire and storage fingerprints |
+| 4. Cross-host deadlock probing or bounded waits | **Keep** probing, **add** a caller's wait deadline |
+
+### 1. Terminal: libghostty-vt on the host, or a pure-Rust VT on each client
+
+- **Today.** `term-vt` (520 lines over libghostty-vt 0.2.2) keeps the one
+  screen; clients get `TermSnapshot`/`TermDiff` rows at up to 60 Hz and only
+  rasterise. Cost: Zig 0.15.2 in CI, a vendored resize fix, Windows 2022
+  runners, about 144 s of release build-script time.
+- **The alternative.** `alacritty_terminal` or `wezterm-term` on the phone
+  and in collie-desktop, fed hc's raw bytes. Scrollback and selection come as
+  library primitives; Zig goes.
+- **What the alternative costs.** A flood (a build log) travels byte for
+  byte over cellular or DERP instead of collapsing to dirty rows; a reconnect
+  replays a byte backlog instead of one snapshot; resize ordering, slow
+  readers and hc's grapheme widths must be matched on every client, so CJK
+  and wide characters can render differently on phone and desktop. Android
+  still needs its own selection gestures and clipboard either way.
+- **Bytes.** In the golden fixtures, 667 raw bytes became 1,660 frame bytes
+  (a 1-byte echo is 57 bytes; a 139-byte repaint is 54). Small interactive
+  output costs more as rows, floods cost far less; the fixtures are too small
+  to settle DERP bandwidth.
+- **Recommendation: keep.** Scrollback (bounded `terminal.read` history as
+  pages), selection on the existing grapheme and wrap data, and OSC 8 links
+  fit on top of the row protocol. If Zig itself becomes the problem, compare
+  a pure-Rust engine *on the host* against the golden tests; that changes no
+  wire.
+
+### 2. The link: four resident TCP connections, or one with a mux
+
+- **Today.** Ch0 control, Ch1 live, Ch2 terminal, Bulk; grouped by
+  `ConnEpoch`, torn down together. Cost: four handshakes and `WhoIs` checks,
+  eight reader/writer tasks and a supervisor per peer. Only Ch0 heartbeats
+  (15 s in front, 120 s in the background), so idle links cost the radio
+  nothing extra.
+- **One mux.** Simpler grouping and teardown, but needs fragmentation,
+  per-channel flow control and fairness, and a lost packet stalls every
+  channel at once: a 1 MiB blob chunk holds the line for about 840 ms at
+  10 Mbps, during which keystrokes and approval answers wait.
+- **Evidence.** The loopback test moves 256 MiB on Bulk while all 40
+  control/terminal echoes stay under 100 ms. DERP already shares one path
+  underneath, so the gain there is smaller, but direct paths keep it.
+- **Recommendation: keep.** It is built, tested, and isolates what the user
+  feels (typing, approvals) from what they wait for (history, files).
+
+### 3. One `SCHEMA_HASH`, or separate wire and storage versions
+
+- **Today.** One hash over ten wire roots also stamps every host session
+  database (`store-sqlite/src/events.rs`). 19 commits have changed the
+  contract; recent ones (refusal codes, desktop controls) touched only
+  control messages, yet each emptied every history through `collie
+  reset-store`.
+- **The change.** Keep the wire exact (Hello still refuses any mismatch),
+  and keep the worker's own hash. Add a storage fingerprint over what is
+  persisted (`EventKey`, `Event`) for the host databases, and one for the
+  phone's mirror. A control-only change then keeps every history; a change
+  to persisted events still refuses and resets, as now.
+- **Zero compatibility still holds**: no migrations, no reading old
+  formats; the split itself costs one last reset.
+- **Recommendation: change.** It is the one current choice users would feel
+  at every update.
+
+### 4. Cross-host deadlock probing, or bounded waits only
+
+- **Today.** Before a wait edge is added, `Arbiter::chase` walks the wait
+  graph; paths leaving the host send a `Probe` (16 hops, 2 s a hop, about 60
+  lines of forwarding in `hosts.rs`). The two-host e2e finds `E → R → D → E`
+  in under 2 s. Timeouts, exhausted hops and two edges closing one cycle at
+  once are allowed misses.
+- **Timeouts only.** Less code, but a cycle shows up minutes later as a
+  plain timeout, indistinguishable from a slow test run, and a fixed limit
+  interrupts legitimate long work and approvals.
+- **Recommendation: keep, and add** a deadline the calling agent may pass
+  to `session_wait` and resource waits, with its own outcome and clean
+  cancellation, so the allowed misses end too.
