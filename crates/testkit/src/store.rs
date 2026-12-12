@@ -38,6 +38,9 @@ impl MemEventStore {
 
     /// Makes every write fail with `why` from now on, or, with `None`,
     /// succeed again.
+    ///
+    /// # Panics
+    /// A test holding the log panicked.
     pub fn fail_writes(&self, why: Option<&str>) {
         self.log.lock().unwrap().failing = why.map(str::to_owned);
     }
