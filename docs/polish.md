@@ -175,16 +175,21 @@ highlighting, the footer under each agent message.
 
 ## Phase E — architecture (research, then the user decides)
 
-These would reverse decisions the user confirmed in `design.md`. Each was
-researched from the code with Gemini (user-facing consequences) and GPT
-(counts from the code), 2026-12-12. Nothing changes until the user decides.
+Researched from the code with Gemini (user-facing consequences) and GPT
+(counts from the code), 2026-12-12. The user then asked the three of us to
+decide, strictly by the principles and without regard to what was already
+built. Three rounds, with QUIC, a host-side pure-Rust VT and self-describing
+storage put on the table, ended in this, which is what gets built, in the
+order A, C, D, B:
 
-| Question | Recommendation |
+| | Decision |
 |---|---|
-| 1. Terminal VT on the host or on each client | **Keep** on the host; build scrollback, copy and links on top |
-| 2. Four TCP links per peer or one muxed link | **Keep** four |
-| 3. One `SCHEMA_HASH` for wire and storage | **Change**: separate wire and storage fingerprints |
-| 4. Cross-host deadlock probing or bounded waits | **Keep** probing, **add** a caller's wait deadline |
+| **A** Storage | `store-sqlite` keeps private record types, mapped exhaustively from `core-schema` events, under its own `STORE` fingerprint (records, `EventKey` and SQLite layout); the phone mirror gets its own. The wire keeps `core-schema` types and its exact hash. A mismatch refuses and `reset-store`: no migration, no defaults, no reading old rows (JSON with `serde(default)` was proposed and rejected as backward compatibility). No third domain layer: `core-schema` already is the model both reducers run on. |
+| **C** Link | Four TCP connections stay (one mux has cross-channel head-of-line blocking; QUIC adds a second encryption layer, certificates and UDP-over-DERP). The channel set becomes a property of the peer's role in the transport: host to host carries only Control, so hosts open one connection, not four. |
+| **D** Coordination | Probing stays: a cycle tells an agent which dependency to break, a timeout does not. Waits take an optional deadline with its own outcome (a human approval may legitimately take hours). Pending waits are registered, under their own request identity, before probing, so two edges closing one cycle see each other; the cycle is revalidated and only a deterministic victim's host withdraws its edge, never both. Inconclusive cross-host waits are re-probed with backoff. A timeout never releases a resource its owner still holds. |
+| **B** Terminal | Ghostty stays on the host: it clusters graphemes as hc does (mode 2027) and has Kitty graphics and hyperlinks; Alacritty measures width per scalar. Scrollback, selection and links are built now: hc owns durable history (`terminal.attach` with history), the host VT is seeded from it and owns the row model (wrap bits, graphemes, links computed once); Ch2 carries live diffs and a history generation (invalidated by resize, repaint and reconnect); Bulk serves bounded, interruptible history pages by stable row id, so a long scroll never delays keystrokes; the phone caches nearby pages, selects by long-press with handles across pages, and freezes the selection while output continues. |
+
+The research that led here:
 
 ### 1. Terminal: libghostty-vt on the host, or a pure-Rust VT on each client
 
