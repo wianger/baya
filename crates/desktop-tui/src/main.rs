@@ -52,6 +52,8 @@ fn fail(message: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Its programs stay while it runs (design §7, `collie update`).
+    let _pinned = collie_config::install::pin_self();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let said = |text: &str| {
         let _ = writeln!(std::io::stdout(), "{text}");

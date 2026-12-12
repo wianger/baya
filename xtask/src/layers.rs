@@ -33,7 +33,8 @@ impl Layer {
             | "screen-sunshine" | "ipc-local" | "vcs" | "collie-config" | "code-highlight" => {
                 Self::L2
             }
-            "acp-worker" | "collied" | "collie-cli" | "desktop-tui" | "mobile-ffi" => Self::L3,
+            "acp-worker" | "collied" | "collie-cli" | "collie-launch" | "desktop-tui"
+            | "mobile-ffi" => Self::L3,
             "testkit" => Self::Testkit,
             "xtask" => Self::Tooling,
             _ => return None,

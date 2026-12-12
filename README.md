@@ -92,12 +92,16 @@ the directory the programs will live in. Rename it to `collie` (or
 `collie.exe`); on Linux, also `chmod +x` it. Then:
 
 ```sh
-collie update      # fetches collied, acp-worker and collie-desktop beside it
+collie update      # installs the release in versions/<x.y.z>/ beside it
 ```
 
 `collie update` trusts a release only when it is signed with the key built
-into `collie` (see [releasing](docs/releasing.md)). Run it again at any
-time to update; running sessions keep their worker until they end.
+into `collie` (see [releasing](docs/releasing.md)). It leaves `collie`,
+`collied` and `collie-desktop` in the directory as small launchers that run
+the version installed. Run it again at any time to update: the old version
+stays until no process runs it, so running sessions keep their worker until
+they end. If collied does not come up on the new version, the old one runs
+again.
 
 Then write the host's configuration and start it:
 

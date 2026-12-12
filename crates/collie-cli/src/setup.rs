@@ -276,7 +276,7 @@ pub fn doctor(root: &Path, out: &mut impl std::io::Write) -> bool {
 }
 
 fn checks(root: &Path) -> Vec<Check> {
-    let mut checks = Vec::new();
+    let mut checks = vec![installation()];
     let file = root.join(collie_config::FILE);
     if !file.exists() {
         checks.push(problem(format!(
@@ -299,6 +299,33 @@ fn checks(root: &Path) -> Vec<Check> {
     checks.extend(tailnet(&config));
     checks.extend(service(root));
     checks
+}
+
+/// Which version is installed, and whether an update was left undecided.
+fn installation() -> Check {
+    use collie_config::install::Active;
+    let dir = match crate::programs_dir() {
+        Ok(dir) => dir,
+        Err(e) => return problem(e),
+    };
+    match Active::read(&dir) {
+        Ok(Some(active)) if active.proven => ok(format!(
+            "collie {} is installed in {}",
+            active.version,
+            dir.display()
+        )),
+        Ok(Some(active)) => problem(format!(
+            "the update to {} in {} is not finished: collie update finishes it",
+            active.version,
+            dir.display()
+        )),
+        Ok(None) => ok(format!(
+            "collie {} runs from {}, not installed by collie update",
+            env!("CARGO_PKG_VERSION"),
+            dir.display()
+        )),
+        Err(e) => problem(format!("{}: {e}", dir.display())),
+    }
 }
 
 fn agents(config: &Config) -> Vec<Check> {

@@ -1,0 +1,87 @@
+//! The launcher as installed: it runs the version `active.json` names,
+//! with the arguments it was given, the version pinned all along.
+
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::Command;
+
+use collie_config::install::{Active, version_dir};
+
+/// A program that says which version it is, its arguments, and whether
+/// its version directory is pinned, then exits with 7.
+fn program(dir: &Path, version: &str, name: &str) {
+    let path = version_dir(dir, version).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             if flock -n -x \"$(dirname \"$0\")/.pin\" true; then pin=unpinned; else pin=pinned; fi\n\
+             echo \"{version} $pin $*\"\n\
+             exit 7\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn launcher(dir: &Path, name: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::copy(env!("CARGO_BIN_EXE_collie-launch"), &path).unwrap();
+    path
+}
+
+#[test]
+fn each_program_runs_its_version_pinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for version in ["0.1.0", "0.2.0"] {
+        program(dir, version, "collie");
+        program(dir, version, "collied");
+    }
+    Active {
+        version: "0.2.0".to_owned(),
+        previous: Some("0.1.0".to_owned()),
+        proven: false,
+    }
+    .write(dir)
+    .unwrap();
+    let run = |name: &str| {
+        let out = Command::new(launcher(dir, name))
+            .args(["doctor", "a b"])
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    // On trial: collied runs the new version, collie the old.
+    assert_eq!(
+        run("collied"),
+        (Some(7), "0.2.0 pinned doctor a b\n".to_owned())
+    );
+    assert_eq!(
+        run("collie"),
+        (Some(7), "0.1.0 pinned doctor a b\n".to_owned())
+    );
+}
+
+#[test]
+fn without_an_installation_it_says_what_to_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(launcher(tmp.path(), "collie"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("run collie update"), "{said}");
+    // As shipped, it only says what it is.
+    let out = Command::new(env!("CARGO_BIN_EXE_collie-launch"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("collie-launch {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}

@@ -26,18 +26,17 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service for `root`, running the collied beside this program
-    /// with the `PATH` this command runs with.
+    /// The service for `root`, running the installation's collied (its
+    /// launcher, which runs the version installed) with the `PATH` this
+    /// command runs with.
     ///
     /// # Errors
-    /// collied is not beside this program, or `root` cannot be made
-    /// absolute.
+    /// collied is not installed, or `root` cannot be made absolute.
     pub fn here(root: &Path) -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot find collie itself: {e}"))?;
-        let collied = exe.with_file_name(format!("collied{}", std::env::consts::EXE_SUFFIX));
+        let collied = crate::programs_dir()?.join(collie_config::install::exe("collied"));
         if !collied.is_file() {
             return Err(format!(
-                "{} is missing: install collied beside collie",
+                "{} is missing: run collie update first",
                 collied.display()
             ));
         }

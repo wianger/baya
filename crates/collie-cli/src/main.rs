@@ -57,28 +57,34 @@ fn outcome(result: Result<String, String>) -> ExitCode {
 /// `collie update`, or with `check` only what it would do.
 fn update(check: bool) -> Result<String, String> {
     use collie_cli::update::{self, Updated, Version};
+    use collie_config::install::Active;
     let platform =
         update::platform().ok_or("releases are built for x86-64 Linux and Windows only")?;
     let internet = update::Internet::new()?;
-    let ours = Version::ours();
+    let dir = collie_cli::programs_dir()?;
     if check {
-        return Ok(match update::latest(&internet)? {
-            Some(release) if release.version > ours => {
-                format!(
-                    "{} is out (this is {ours}): collie update installs it",
-                    release.version
-                )
+        let installed = Active::read(&dir)
+            .ok()
+            .flatten()
+            .and_then(|active| Version::parse(&active.version));
+        return Ok(match (update::latest(&internet)?, installed) {
+            (None, _) => format!("No {}* release is published yet.", update::TAG),
+            (Some(release), Some(installed)) if release.version <= installed => {
+                format!("{installed} is the newest.")
             }
-            Some(_) | None => format!("{ours} is the newest."),
+            (Some(release), Some(installed)) => format!(
+                "{} is out (this host runs {installed}): collie update installs it",
+                release.version
+            ),
+            (Some(release), None) => format!(
+                "{} is out, and nothing is installed in {}: collie update installs it",
+                release.version,
+                dir.display()
+            ),
         });
     }
-    let dir = std::env::current_exe()
-        .map_err(|e| format!("cannot find collie itself: {e}"))?
-        .parent()
-        .ok_or("collie is not in a directory")?
-        .to_owned();
     Ok(
-        match update::update(&internet, &dir, ours, platform, &update::KEY)? {
+        match update::update(&internet, &dir, platform, &update::KEY)? {
             Updated::Current(version) => format!("{version} is the newest."),
             Updated::Installed {
                 from,
@@ -89,10 +95,13 @@ fn update(check: bool) -> Result<String, String> {
                     None => "collied is not a service: start it again yourself".to_owned(),
                     Some(back) => collie_cli::ready::told(&back),
                 };
-                format!(
-                    "Updated {from} → {to} in {}; {service}. Running sessions keep their worker until they end.",
-                    dir.display()
-                )
+                match from {
+                    None => format!("Installed {to} in {}; {service}.", dir.display()),
+                    Some(from) => format!(
+                        "Updated {from} → {to} in {}; {service}. Running sessions keep their worker until they end.",
+                        dir.display()
+                    ),
+                }
             }
         },
     )
@@ -164,6 +173,8 @@ impl Asked {
 }
 
 fn main() -> ExitCode {
+    // Its programs stay while it runs (design §7, `collie update`).
+    let _pinned = collie_config::install::pin_self();
     let asked = match Asked::parse(std::env::args().skip(1)) {
         Ok(asked) => asked,
         Err(e) => return fail(&e),
@@ -239,6 +250,9 @@ fn main() -> ExitCode {
 /// `collie reset-store`: shows what another build wrote, asks unless
 /// `yes`, deletes it.
 fn reset_store(root: &std::path::Path, yes: bool) -> ExitCode {
+    if let Err(e) = collie_cli::this_version_runs() {
+        return fail(&e);
+    }
     let plan = match collie_cli::plan(root) {
         Ok(plan) => plan,
         Err(e) => return fail(&e),

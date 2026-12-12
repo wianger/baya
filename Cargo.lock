@@ -9,6 +9,7 @@ dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
  "blake3",
+ "collie-config",
  "core-ports",
  "core-schema",
  "dunce",
@@ -650,6 +651,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+]
+
+[[package]]
+name = "collie-launch"
+version = "0.1.0"
+dependencies = [
+ "collie-config",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

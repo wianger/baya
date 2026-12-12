@@ -19,6 +19,48 @@ use core_schema::hex::hex;
 use ipc_local::presence::{self, Found, RootLock};
 use store_sqlite::{Stale, StoreRoot};
 
+/// Where this host's programs are installed: the directory holding the
+/// launchers when this program runs from a version directory, else its own
+/// (a first install, or a build run in place).
+///
+/// # Errors
+/// This program cannot be found.
+pub fn programs_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find collie itself: {e}"))?;
+    if let Some((dir, _)) = collie_config::install::installed(&exe) {
+        return Ok(dir);
+    }
+    exe.parent()
+        .map(Path::to_owned)
+        .ok_or_else(|| "collie is not in a directory".to_owned())
+}
+
+/// Refuses to change a data directory from a `collie` that is not the
+/// version the host runs: another version may read its stores otherwise.
+///
+/// # Errors
+/// What to run instead.
+pub fn this_version_runs() -> Result<(), String> {
+    use collie_config::install::{Active, installed};
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find collie itself: {e}"))?;
+    let Some((dir, version)) = installed(&exe) else {
+        return Ok(());
+    };
+    let active = Active::read(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match active {
+        Some(active) if !active.proven => Err(format!(
+            "an update to {} is not finished: run collie update first",
+            active.version
+        )),
+        Some(active) if active.version != version => Err(format!(
+            "this is collie {version}, and the host runs {}: run {} instead",
+            active.version,
+            dir.join(collie_config::install::exe("collie")).display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// What `reset-store` would delete under a data directory, found while
 /// holding it: no collied starts until the plan is carried out or dropped.
 #[derive(Debug)]

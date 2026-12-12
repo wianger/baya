@@ -88,7 +88,8 @@ base64 -w0 release.jks | gh secret set ANDROID_KEYSTORE
 - It refuses a release unless `SHA256SUMS.sig` verifies with that key.
 - It downloads only from this repository's releases, and checks every
   program against `SHA256SUMS`. It runs each one with `--version` before
-  replacing anything.
+  its version directory is put in place, and switches to it only after
+  that.
 - There is no trust on first use and no override.
 
 Replacing the key therefore takes a release signed with the old key whose

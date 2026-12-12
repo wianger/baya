@@ -1,0 +1,323 @@
+//! How a host's programs are installed (design §7, `collie update`): each
+//! release in a directory of its own, never changed once it is in place,
+//! and one record of which of them runs.
+//!
+//! ```text
+//! <dir>/collie, collied, collie-desktop   launchers: run what active.json names
+//! <dir>/active.json                       { version, previous, proven }
+//! <dir>/install.lock                      held by whoever changes the above
+//! <dir>/versions/<x.y.z>/                 collied, acp-worker, collie,
+//!                                         collie-desktop, collie-launch, .pin
+//! ```
+//!
+//! A version is on trial until it is proven: the service's collied runs
+//! it, while `collie` and `collie-desktop` still run the version before
+//! it, so an update stopped midway is finished (or undone) by the `collie`
+//! that started it. Every process run from a version directory holds a
+//! shared lock on its `.pin`, and a directory is removed only by whoever
+//! can lock that exclusively: no program is taken from under a process
+//! still running it.
+//!
+//! The launchers are installed once, with the first version, and never
+//! replaced: what they do here (read `active.json`, pin, run) is
+//! permanent.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Which version runs.
+pub const MANIFEST: &str = "active.json";
+/// The directory of the versions.
+pub const VERSIONS: &str = "versions";
+/// The lock every process run from a version directory holds, shared.
+pub const PIN: &str = ".pin";
+/// The lock whoever changes the installation holds.
+pub const LOCK: &str = "install.lock";
+/// The launcher's own name in a version directory.
+pub const LAUNCHER: &str = "collie-launch";
+/// The programs a launcher stands in for, by its file name.
+pub const LAUNCHED: [&str; 3] = ["collie", "collied", "collie-desktop"];
+/// Every program of a version.
+pub const PROGRAMS: [&str; 5] = [
+    "collied",
+    "acp-worker",
+    "collie",
+    "collie-desktop",
+    LAUNCHER,
+];
+
+/// `<dir>/active.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Active {
+    /// The version installed last.
+    pub version: String,
+    /// The version that ran before it, if any.
+    pub previous: Option<String>,
+    /// Whether `version` came up (or there is no service to bring it up).
+    pub proven: bool,
+}
+
+impl Active {
+    /// The version `program` runs as: the one installed last, except that
+    /// while it is on trial only collied does.
+    #[must_use]
+    pub fn of(&self, program: &str) -> &str {
+        match (&self.previous, self.proven) {
+            (Some(previous), false) if program != "collied" => previous,
+            _ => &self.version,
+        }
+    }
+
+    /// The record in the installation `dir`; `None` without one.
+    ///
+    /// # Errors
+    /// It cannot be read, or does not parse.
+    pub fn read(dir: &Path) -> io::Result<Option<Self>> {
+        match std::fs::read_to_string(dir.join(MANIFEST)) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the record in `dir` whole.
+    ///
+    /// # Errors
+    /// It cannot be written.
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        let staged = dir.join(format!("{MANIFEST}.{}", std::process::id()));
+        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        std::fs::write(&staged, text)?;
+        File::open(&staged)?.sync_all()?;
+        std::fs::rename(&staged, dir.join(MANIFEST))
+    }
+}
+
+/// Version `version`'s directory in the installation `dir`.
+#[must_use]
+pub fn version_dir(dir: &Path, version: &str) -> PathBuf {
+    dir.join(VERSIONS).join(version)
+}
+
+/// The file `program` is on this platform.
+#[must_use]
+pub fn exe(program: &str) -> String {
+    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The program `program` runs as in the installation `dir`, pinned.
+///
+/// # Errors
+/// Nothing is installed there, the version is missing, or `active.json`
+/// keeps changing.
+pub fn resolve(dir: &Path, program: &str) -> io::Result<(PathBuf, Pin)> {
+    for _ in 0..8 {
+        let Some(active) = Active::read(dir)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no version is installed in {}: run collie update",
+                    dir.display()
+                ),
+            ));
+        };
+        let version = version_dir(dir, active.of(program));
+        let pin = Pin::take(&version)?;
+        // Pinned before it could be removed only if it is still the one:
+        // what is removed is never named.
+        if Active::read(dir)?.as_ref() == Some(&active) {
+            return Ok((version.join(exe(program)), pin));
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} keeps changing: try again",
+        dir.join(MANIFEST).display()
+    )))
+}
+
+/// The installation a program at `exe` runs from, and its version: `Some`
+/// when it is in `<dir>/versions/<version>/`.
+#[must_use]
+pub fn installed(exe: &Path) -> Option<(PathBuf, String)> {
+    let version_dir = exe.parent()?;
+    let versions = version_dir.parent()?;
+    if versions.file_name()? != VERSIONS {
+        return None;
+    }
+    let version = version_dir.file_name()?.to_str()?.to_owned();
+    Some((versions.parent()?.to_owned(), version))
+}
+
+/// Pins the version directory this program runs from, if it runs from
+/// one: to be held for as long as it runs.
+#[must_use]
+pub fn pin_self() -> Option<Pin> {
+    let exe = std::env::current_exe().ok()?;
+    let (dir, version) = installed(&exe)?;
+    Pin::take(&version_dir(&dir, &version)).ok()
+}
+
+/// A shared hold on a version directory: while any is held, the directory
+/// stays.
+#[derive(Debug)]
+pub struct Pin(File);
+
+impl Pin {
+    /// Pins the version directory `dir`.
+    ///
+    /// # Errors
+    /// It is not there, or cannot be locked.
+    pub fn take(dir: &Path) -> io::Result<Self> {
+        if !dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not there", dir.display()),
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(PIN))?;
+        file.lock_shared()?;
+        Ok(Self(file))
+    }
+
+    /// The file holding the lock.
+    #[must_use]
+    pub const fn file(&self) -> &File {
+        &self.0
+    }
+
+    /// Whether no process holds the version directory `dir`; if so, it is
+    /// held exclusively until the returned file is dropped, and may be
+    /// removed.
+    ///
+    /// # Errors
+    /// The lock file cannot be opened.
+    pub fn unheld(dir: &Path) -> io::Result<Option<File>> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(PIN))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_on_trial_runs_collied_alone() {
+        let mut active = Active {
+            version: "0.2.0".to_owned(),
+            previous: Some("0.1.0".to_owned()),
+            proven: false,
+        };
+        assert_eq!(active.of("collied"), "0.2.0");
+        assert_eq!(active.of("collie"), "0.1.0");
+        assert_eq!(active.of("collie-desktop"), "0.1.0");
+        active.proven = true;
+        assert_eq!(active.of("collie"), "0.2.0");
+        // Nothing before it: the first install runs as it is.
+        let first = Active {
+            version: "0.1.0".to_owned(),
+            previous: None,
+            proven: false,
+        };
+        assert_eq!(first.of("collie"), "0.1.0");
+    }
+
+    #[test]
+    fn a_program_resolves_to_its_version_pinned() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve(tmp.path(), "collie").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Active {
+            version: "0.2.0".to_owned(),
+            previous: Some("0.1.0".to_owned()),
+            proven: false,
+        }
+        .write(tmp.path())
+        .unwrap();
+        // The version before is gone: nothing to run.
+        assert!(resolve(tmp.path(), "collie").is_err());
+        for version in ["0.1.0", "0.2.0"] {
+            std::fs::create_dir_all(version_dir(tmp.path(), version)).unwrap();
+        }
+        let (program, pin) = resolve(tmp.path(), "collie").unwrap();
+        assert_eq!(
+            program,
+            version_dir(tmp.path(), "0.1.0").join(exe("collie"))
+        );
+        assert!(
+            Pin::unheld(&version_dir(tmp.path(), "0.1.0"))
+                .unwrap()
+                .is_none()
+        );
+        drop(pin);
+        let (program, _pin) = resolve(tmp.path(), "collied").unwrap();
+        assert_eq!(
+            program,
+            version_dir(tmp.path(), "0.2.0").join(exe("collied"))
+        );
+    }
+
+    #[test]
+    fn the_record_reads_back_and_a_program_knows_its_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(Active::read(tmp.path()).unwrap(), None);
+        let active = Active {
+            version: "0.2.0".to_owned(),
+            previous: None,
+            proven: true,
+        };
+        active.write(tmp.path()).unwrap();
+        assert_eq!(Active::read(tmp.path()).unwrap(), Some(active));
+        let exe = version_dir(tmp.path(), "0.2.0").join("collied");
+        assert_eq!(
+            installed(&exe),
+            Some((tmp.path().to_owned(), "0.2.0".to_owned()))
+        );
+        assert_eq!(installed(&tmp.path().join("collied")), None);
+    }
+
+    #[test]
+    fn a_pinned_version_is_not_free_to_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = version_dir(tmp.path(), "0.1.0");
+        assert!(Pin::take(&dir).is_err());
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin = Pin::take(&dir).unwrap();
+        let second = Pin::take(&dir).unwrap();
+        assert!(Pin::unheld(&dir).unwrap().is_none());
+        drop(pin);
+        assert!(Pin::unheld(&dir).unwrap().is_none());
+        drop(second);
+        let held = Pin::unheld(&dir).unwrap().expect("free");
+        // Held exclusively: no one pins it meanwhile.
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(PIN))
+                .unwrap()
+                .try_lock_shared()
+                .is_err()
+        );
+        drop(held);
+    }
+}

@@ -111,14 +111,14 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ steps.zig.outputs.version }}
-      - run: cargo build --release --locked -p collied -p acp-worker -p collie-cli -p desktop-tui
+      - run: cargo build --release --locked -p collied -p acp-worker -p collie-cli -p desktop-tui -p collie-launch
       - name: Name, check and collect the programs
         shell: bash
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           mkdir out
-          for program in collied acp-worker collie collie-desktop; do
+          for program in collied acp-worker collie collie-desktop collie-launch; do
             built="target/release/$program${{ matrix.exe }}"
             said="$("$built" --version | tr -d '\r')"
             [ "$said" = "$program $VERSION" ] || { echo "::error::$built says '$said'"; exit 1; }
@@ -272,7 +272,7 @@ jobs:
           NOTES: |
             Collie ${{ needs.check.outputs.version }}: the host's programs for x86-64 Linux and Windows, and the Android app.
 
-            A new host: download `collie` for your platform into the directory the programs will live in, name it `collie` (`collie.exe`), then run `collie update`, `collie init`, `collie service install` and `collie doctor`. The README's "Setting up" says more. An installed host: `collie update`. The phone and the hosts must run the same version.
+            A new host: download `collie` for your platform into the directory the programs will live in, name it `collie` (`collie.exe`), then run `collie update` (it installs the release in `versions/` and leaves launchers beside it), `collie init`, `collie service install` and `collie doctor`. The README's "Setting up" says more. An installed host: `collie update`. The phone and the hosts must run the same version.
 
             Every file is listed in SHA256SUMS, signed in SHA256SUMS.sig (Ed25519); check a download's provenance with `gh attestation verify <file> --repo ${{ github.repository }}`.
         run: |
@@ -281,7 +281,7 @@ jobs:
           command=(gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag
             --title "Collie $VERSION" --notes "$NOTES" -- *)
           files=(*)
-          [ "${#files[@]}" -eq 11 ] || { echo "::error::expected 11 files, have ${#files[@]}: ${files[*]}"; exit 1; }
+          [ "${#files[@]}" -eq 13 ] || { echo "::error::expected 13 files, have ${#files[@]}: ${files[*]}"; exit 1; }
           for (( i = 0; i < ${#command[@]}; i++ )); do
             [ "${command[i]}" = -- ] && break
           done

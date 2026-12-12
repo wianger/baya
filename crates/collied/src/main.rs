@@ -379,6 +379,8 @@ async fn prepare(
 }
 
 fn main() -> ExitCode {
+    // Its programs stay while it runs (design §7, `collie update`).
+    let _pinned = collie_config::install::pin_self();
     let (root, log) = match arguments() {
         Ok(parsed) => parsed,
         Err(code) => return code,

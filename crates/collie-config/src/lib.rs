@@ -27,6 +27,7 @@
 //!
 //! Parsed strictly: an unknown key is an error, not a warning.
 
+pub mod install;
 pub mod status;
 
 use std::collections::BTreeMap;

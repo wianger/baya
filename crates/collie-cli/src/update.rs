@@ -1,24 +1,26 @@
-//! `collie update`: replaces the host's programs (collied, acp-worker,
-//! collie, collie-desktop, installed side by side) with those of the
-//! newest `collie-v<version>` release, then restarts the collied service.
-//! Where any of them is missing it installs them all, whatever the
-//! version: a new host downloads `collie` and runs `collie update`.
+//! `collie update`: installs the newest `collie-v<version>` release's
+//! programs (collied, acp-worker, collie, collie-desktop and the launcher)
+//! in a version directory of their own, then switches the host to them
+//! (design §7; the layout is [`collie_config::install`]'s). A new host
+//! downloads `collie` alone and runs `collie update` beside it.
 //!
 //! A release is trusted only through `SHA256SUMS.sig`, an Ed25519
 //! signature over `SHA256SUMS` by the key built in here; every program must
-//! then match its digest and report the release's version before anything
-//! live is touched. No other key is ever accepted, and nothing is changed
-//! on any failure before the swap; a failed swap or restart puts the old
-//! programs back.
+//! then match its digest and report the release's version before its
+//! directory is put in place. No other key is ever accepted.
 //!
-//! Workers already running keep the acp-worker they started with until
-//! their session ends; the old programs are left beside the new ones as
-//! `<program>.<old version>.old` and removed by the next update once
-//! nothing runs them.
+//! The new version is on trial until collied comes up on it: the service
+//! is restarted on it while `collie` itself stays the old one, which
+//! decides. If collied does not come up, the old version runs again; if
+//! this command is stopped first, the next `collie update` decides. Old
+//! versions are removed once no process runs them: running sessions keep
+//! their worker, and its programs, until they end.
 
+use collie_config::install::{self, Active, LAUNCHED, LAUNCHER, Pin};
 use collie_config::status::Why;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::Path;
 
 use base64::Engine as _;
 
@@ -36,7 +38,7 @@ pub const KEY: [u8; 32] = [
     0x74, 0x54, 0x1e, 0x9f, 0x16, 0x48, 0x7c, 0x36, 0x0d, 0xd2, 0xf1, 0x77, 0xc3, 0x4d, 0x5e, 0x09,
 ];
 /// The programs a release carries for a host.
-pub const PROGRAMS: [&str; 4] = ["collied", "acp-worker", "collie", "collie-desktop"];
+pub const PROGRAMS: [&str; 5] = install::PROGRAMS;
 /// The most a listing page may be.
 const LISTING_LIMIT: u64 = 8 << 20;
 /// The most a program may be.
@@ -245,71 +247,171 @@ fn fetch(
 /// What an update did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Updated {
-    /// Nothing newer than this build.
+    /// Nothing newer than what is installed.
     Current(Version),
-    /// The programs were replaced; what the restarted service came to, or
-    /// `None` without one. It may have stopped for stores the old build
-    /// wrote: the new programs stay, and `collie reset-store` (the new
-    /// one) deletes them.
+    /// Version `to` runs, after `from` (`None`: the first install), and
+    /// what the restarted service came to, or `None` without one. It may
+    /// have stopped for stores the old build wrote: the new version stays,
+    /// and its `collie reset-store` deletes them.
     Installed {
-        from: Version,
+        from: Option<Version>,
         to: Version,
         restarted: Option<Back>,
     },
 }
 
-/// The file a program is installed as in `dir`.
-fn installed(dir: &Path, program: &str) -> PathBuf {
-    dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
+/// The installation lock, held while it lasts.
+#[derive(Debug)]
+struct Lock(#[expect(dead_code, reason = "held for its lock")] File);
+
+impl Lock {
+    fn take(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(install::LOCK);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "another collie update is changing {}: try again once it is done",
+                dir.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+        }
+    }
 }
 
-/// Updates the programs in `dir`, which run at version `ours`, to the
-/// newest release for `platform` signed with `key` ([`KEY`]).
+fn manifest(dir: &Path) -> Result<Option<Active>, String> {
+    Active::read(dir).map_err(|e| format!("{}: {e}", dir.join(install::MANIFEST).display()))
+}
+
+fn record(active: &Active, dir: &Path) -> Result<(), String> {
+    active
+        .write(dir)
+        .map_err(|e| format!("{}: {e}", dir.join(install::MANIFEST).display()))
+}
+
+fn parsed(version: &str) -> Result<Version, String> {
+    Version::parse(version)
+        .ok_or_else(|| format!("{} names no version: {version:?}", install::MANIFEST))
+}
+
+/// Updates the installation in `dir` to the newest release for
+/// `platform` signed with `key` ([`KEY`]); first finishes an update that
+/// was stopped before it was decided.
 ///
 /// # Errors
-/// Anything fails; what was done is undone.
+/// Anything fails; what runs is what ran before.
 pub fn update(
     outside: &impl Outside,
     dir: &Path,
-    ours: Version,
     platform: &str,
     key: &[u8; 32],
 ) -> Result<Updated, String> {
+    let _lock = Lock::take(dir)?;
+    let active = manifest(dir)?;
+    if let Some(trial) = active.clone().filter(|a| !a.proven) {
+        return activate(outside, dir, trial);
+    }
     let Some(release) = latest(outside)? else {
         return Err(format!("no {TAG}* release is published"));
     };
-    // A directory missing any of the programs is completed from the newest
-    // release: that is how a new host gets them, from `collie` alone.
-    let complete = PROGRAMS
-        .iter()
-        .all(|program| installed(dir, program).exists());
-    if complete && release.version <= ours {
-        return Ok(Updated::Current(ours));
+    let running = active.as_ref().map(|a| parsed(&a.version)).transpose()?;
+    if let Some(running) = running.filter(|v| release.version <= *v && complete(dir)) {
+        return Ok(Updated::Current(running));
     }
     let sums = fetch(outside, &release, "SHA256SUMS", SUMS_LIMIT)?;
     let signature = fetch(outside, &release, "SHA256SUMS.sig", SUMS_LIMIT)?;
     verify(&sums, &signature, key)?;
     let digests = digests(std::str::from_utf8(&sums).map_err(|_| "SHA256SUMS is not text")?)?;
-    clean(dir);
-    // Every program fetched, checked and staged before any is swapped.
-    let mut staged = Vec::new();
-    let result = (|| {
+    let version = release.version.to_string();
+    let target = install::version_dir(dir, &version);
+    if !holds(&target, &digests, platform) {
+        stage(outside, &release, &digests, platform, dir)?;
+    }
+    launchers(dir, &target, active.is_none())?;
+    let previous = active.map(|a| a.version).filter(|v| *v != version);
+    let trial = Active {
+        version,
+        previous,
+        proven: false,
+    };
+    record(&trial, dir)?;
+    activate(outside, dir, trial)
+}
+
+/// Whether the installation in `dir` has every program of the version it
+/// runs, and its launchers.
+fn complete(dir: &Path) -> bool {
+    let Ok(Some(active)) = Active::read(dir) else {
+        return false;
+    };
+    let version = install::version_dir(dir, &active.version);
+    PROGRAMS
+        .iter()
+        .all(|program| version.join(install::exe(program)).is_file())
+        && LAUNCHED
+            .iter()
+            .all(|program| dir.join(install::exe(program)).is_file())
+}
+
+/// Whether the version directory `target` holds this release's programs.
+fn holds(target: &Path, digests: &BTreeMap<String, String>, platform: &str) -> bool {
+    PROGRAMS.iter().all(|program| {
+        let expected = digests.get(&asset(program, platform));
+        std::fs::read(target.join(install::exe(program)))
+            .is_ok_and(|bytes| expected == Some(&sha256(&bytes)))
+    })
+}
+
+/// Fetches, checks and puts in place the version directory of `release`.
+fn stage(
+    outside: &impl Outside,
+    release: &Release,
+    digests: &BTreeMap<String, String>,
+    platform: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    let version = release.version.to_string();
+    let target = install::version_dir(dir, &version);
+    if target.exists() {
+        // Damaged (a version's programs never change): replaced, unless a
+        // process still runs from it.
+        let Ok(Some(free)) = Pin::unheld(&target) else {
+            return Err(format!(
+                "{} does not hold release {version}, and runs: stop what runs from it, then update again",
+                target.display()
+            ));
+        };
+        drop(free);
+        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    let partial = dir
+        .join(install::VERSIONS)
+        .join(format!(".{version}.partial"));
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    }
+    std::fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    let staged = (|| {
         for program in PROGRAMS {
             let name = asset(program, platform);
             let expected = digests
                 .get(&name)
                 .ok_or_else(|| format!("SHA256SUMS does not list {name}"))?;
-            let bytes = fetch(outside, &release, &name, PROGRAM_LIMIT)?;
+            let bytes = fetch(outside, release, &name, PROGRAM_LIMIT)?;
             if sha256(&bytes) != *expected {
                 return Err(format!(
                     "{name} does not match its digest: nothing was changed"
                 ));
             }
-            let path = dir.join(format!("{program}.new{}", std::env::consts::EXE_SUFFIX));
+            let path = partial.join(install::exe(program));
             write_program(&path, &bytes)?;
-            staged.push((program, path.clone()));
             let said = outside.version_of(&path)?;
-            let wanted = format!("{program} {}", release.version);
+            let wanted = format!("{program} {version}");
             if said.trim() != wanted {
                 return Err(format!(
                     "{name} says {:?}, not {wanted:?}: nothing was changed",
@@ -317,38 +419,125 @@ pub fn update(
                 ));
             }
         }
-        Ok(())
+        std::fs::rename(&partial, &target).map_err(|e| format!("{}: {e}", target.display()))
     })();
-    if let Err(e) = result {
-        for (_, path) in &staged {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(e);
+    if staged.is_err() {
+        let _ = std::fs::remove_dir_all(&partial);
     }
-    let swapped = swap(dir, &staged, ours)?;
-    let restarted = outside
-        .restart(&release.version)
-        .and_then(|back| match back {
-            Some(Back::Stopped(Why::Failed { message })) => Err(message),
-            back => Ok(back),
-        });
-    match restarted {
-        Ok(restarted) => Ok(Updated::Installed {
-            from: ours,
-            to: release.version,
+    staged
+}
+
+/// Installs the launchers in `dir` from `target`: all of them the `first`
+/// time (over the `collie` that runs this), afterwards only those missing.
+/// Launchers are never replaced: there is no moment without them.
+fn launchers(dir: &Path, target: &Path, first: bool) -> Result<(), String> {
+    let launcher = target.join(install::exe(LAUNCHER));
+    for program in LAUNCHED {
+        let live = dir.join(install::exe(program));
+        if !first && live.exists() {
+            continue;
+        }
+        let staged = dir.join(format!("{}.new", install::exe(program)));
+        std::fs::copy(&launcher, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+        // A running program can be moved, not replaced, on Windows.
+        if live.exists() {
+            let aside = dir.join(format!(
+                "{}.{}.replaced",
+                install::exe(program),
+                std::process::id()
+            ));
+            std::fs::rename(&live, &aside).map_err(|e| format!("{}: {e}", live.display()))?;
+        }
+        std::fs::rename(&staged, &live).map_err(|e| format!("{}: {e}", live.display()))?;
+    }
+    Ok(())
+}
+
+/// Restarts the service on the version on `trial` and decides: kept if
+/// collied comes up (or stops only for stores the old build wrote, or
+/// there is no service), else the version before it runs again.
+fn activate(outside: &impl Outside, dir: &Path, trial: Active) -> Result<Updated, String> {
+    let to = parsed(&trial.version)?;
+    let from = trial.previous.as_deref().map(parsed).transpose()?;
+    let restarted = outside.restart(&to).and_then(|back| match back {
+        Some(Back::Stopped(Why::Failed { message })) => Err(message),
+        back => Ok(back),
+    });
+    let kept = Active {
+        proven: true,
+        ..trial
+    };
+    let outcome = match (restarted, from) {
+        (Ok(restarted), _) => record(&kept, dir).map(|()| Updated::Installed {
+            from,
+            to,
             restarted,
         }),
-        Err(e) => {
-            undo(&swapped);
-            let back = outside.restart(&ours).map_or_else(
+        // Nothing to go back to: it stays, for the user to put right.
+        (Err(e), None) => {
+            record(&kept, dir)?;
+            Err(format!("collied {to} did not start: {e}"))
+        }
+        (Err(e), Some(from)) => {
+            let back = Active {
+                version: from.to_string(),
+                previous: None,
+                proven: true,
+            };
+            record(&back, dir)?;
+            let again = outside.restart(&from).map_or_else(
                 |e| format!(", and restarting it failed too: {e}"),
                 |_| String::new(),
             );
             Err(format!(
-                "the new collied did not start ({e}); the old programs are back{back}"
+                "collied {to} did not start ({e}); {from} runs again{again}"
             ))
         }
+    };
+    clean(dir);
+    outcome
+}
+
+/// Removes the versions no process runs any more, besides the one that
+/// runs, and what the first launchers replaced.
+fn clean(dir: &Path) {
+    let Ok(Some(active)) = Active::read(dir) else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(dir.join(install::VERSIONS)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                let _ = std::fs::remove_dir_all(entry.path());
+            } else if name != active.version {
+                remove_version(&entry.path());
+            }
+        }
     }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".replaced") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Removes a version directory if no process holds its pin.
+fn remove_version(path: &Path) {
+    let Ok(Some(free)) = Pin::unheld(path) else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.file_name() != install::PIN {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    drop(free);
+    let _ = std::fs::remove_file(path.join(install::PIN));
+    let _ = std::fs::remove_dir(path);
 }
 
 /// A program written out executable.
@@ -361,82 +550,6 @@ fn write_program(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
-}
-
-/// One program swapped: the live file and where the old one went.
-struct Swapped {
-    live: PathBuf,
-    old: Option<PathBuf>,
-}
-
-/// Moves each live program aside and the staged one in. A running program
-/// can be moved on every platform, so this works while they run.
-fn swap(dir: &Path, staged: &[(&str, PathBuf)], ours: Version) -> Result<Vec<Swapped>, String> {
-    let mut done = Vec::new();
-    for (program, path) in staged {
-        let live = installed(dir, program);
-        let old = live.exists().then(|| {
-            let mut name = live.file_name().unwrap_or_default().to_owned();
-            name.push(format!(".{ours}.old"));
-            dir.join(name)
-        });
-        let moved = (|| {
-            if let Some(old) = &old {
-                std::fs::rename(&live, old).map_err(|e| format!("{}: {e}", live.display()))?;
-            }
-            std::fs::rename(path, &live).map_err(|e| {
-                if let Some(old) = &old {
-                    let _ = std::fs::rename(old, &live);
-                }
-                format!("{}: {e}", live.display())
-            })
-        })();
-        if let Err(e) = moved {
-            undo(&done);
-            for (_, path) in staged {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(format!("{e}; the old programs are back"));
-        }
-        done.push(Swapped { live, old });
-    }
-    Ok(done)
-}
-
-/// Puts the old programs back.
-fn undo(swapped: &[Swapped]) {
-    for one in swapped.iter().rev() {
-        match &one.old {
-            Some(old) => {
-                let _ = std::fs::rename(old, &one.live);
-            }
-            None => {
-                let _ = std::fs::remove_file(&one.live);
-            }
-        }
-    }
-}
-
-/// Removes old programs earlier updates left, and stray staged ones; an
-/// old program still running stays until it ends.
-fn clean(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = PROGRAMS.iter().any(|program| {
-            let exe = std::env::consts::EXE_SUFFIX;
-            let old = name
-                .strip_prefix(&format!("{program}{exe}."))
-                .and_then(|rest| rest.strip_suffix(".old"))
-                .and_then(Version::parse);
-            old.is_some() || name == format!("{program}.new{exe}")
-        });
-        if ours {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
 }
 
 /// The real outside: HTTPS through the system's trust store and proxy

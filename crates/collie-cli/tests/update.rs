@@ -1,6 +1,7 @@
 //! `collie update` against a release served from memory: what it
 //! trusts, what it installs, and what it puts back when anything fails.
 
+use collie_config::install::{self, Active, Pin, version_dir};
 use collie_config::status::{Network, Why};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -15,7 +16,6 @@ use collie_cli::update::{
 };
 
 const PLATFORM: &str = "linux-x86_64";
-const OURS: Version = Version(0, 1, 0);
 
 struct Fake {
     files: BTreeMap<String, Vec<u8>>,
@@ -106,55 +106,105 @@ fn honest(version: &'static str) -> impl Fn(&str) -> String {
 
 /// A program's file name on this platform.
 fn exe(program: &str) -> String {
-    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+    install::exe(program)
 }
 
-/// A directory holding the 0.1.0 programs.
+/// An installation running 0.1.0.
 fn installed() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    let version = version_dir(dir.path(), "0.1.0");
+    std::fs::create_dir_all(&version).unwrap();
     for program in PROGRAMS {
-        std::fs::write(dir.path().join(exe(program)), format!("{program} 0.1.0\n")).unwrap();
+        std::fs::write(version.join(exe(program)), format!("{program} 0.1.0\n")).unwrap();
     }
+    for program in install::LAUNCHED {
+        std::fs::write(dir.path().join(exe(program)), "collie-launch 0.1.0\n").unwrap();
+    }
+    active("0.1.0", None, true).write(dir.path()).unwrap();
     dir
 }
 
-/// Every file in `dir` and what it holds.
+fn active(version: &str, previous: Option<&str>, proven: bool) -> Active {
+    Active {
+        version: version.to_owned(),
+        previous: previous.map(str::to_owned),
+        proven,
+    }
+}
+
+/// Every file under `dir`, by its path there, and what it holds; locks
+/// left out.
 fn files(dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| {
-            let e = e.unwrap();
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if name != install::PIN && name != install::LOCK {
+                let key = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(key, std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// What an installation running `version` holds, its launchers from
+/// `launchers`.
+fn layout(version: &str, launchers: &str) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = PROGRAMS
+        .iter()
+        .map(|program| {
             (
-                e.file_name().to_string_lossy().into_owned(),
-                std::fs::read_to_string(e.path()).unwrap(),
+                format!("versions/{version}/{}", exe(program)),
+                format!("{program} {version}\n"),
             )
         })
-        .collect()
+        .collect();
+    for program in install::LAUNCHED {
+        out.insert(exe(program), format!("collie-launch {launchers}\n"));
+    }
+    out
+}
+
+/// `files(dir)` but `active.json`, which is checked as a record.
+fn programs(dir: &Path) -> BTreeMap<String, String> {
+    let mut all = files(dir);
+    all.remove(install::MANIFEST);
+    all
+}
+
+fn run(fake: &Fake, dir: &Path, key: &[u8; 32]) -> Result<Updated, String> {
+    update::update(fake, dir, PLATFORM, key)
 }
 
 #[test]
-fn a_signed_release_replaces_every_program_and_restarts_collied() {
+fn a_signed_release_is_installed_beside_the_old_one_and_the_old_one_removed() {
     let signer = Signer::new();
     let fake = release(&signer, "0.2.0", honest("0.2.0"));
     let dir = installed();
-    let done = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap();
+    let done = run(&fake, dir.path(), &signer.key()).unwrap();
     assert_eq!(
         done,
         Updated::Installed {
-            from: OURS,
+            from: Some(Version(0, 1, 0)),
             to: Version(0, 2, 0),
             restarted: Some(joined())
         }
     );
-    let now = files(dir.path());
-    for program in PROGRAMS {
-        assert_eq!(now[&exe(program)], format!("{program} 0.2.0\n"));
-        assert_eq!(
-            now[&format!("{}.0.1.0.old", exe(program))],
-            format!("{program} 0.1.0\n")
-        );
-    }
-    assert_eq!(now.len(), 8, "{now:?}");
+    // The launchers are the ones installed first: never replaced.
+    assert_eq!(programs(dir.path()), layout("0.2.0", "0.1.0"));
+    assert_eq!(
+        Active::read(dir.path()).unwrap(),
+        Some(active("0.2.0", Some("0.1.0"), true))
+    );
     // Every download came from the release.
     assert!(
         fake.fetched
@@ -162,13 +212,32 @@ fn a_signed_release_replaces_every_program_and_restarts_collied() {
             .iter()
             .all(|u| u.starts_with(DOWNLOADS) || u.starts_with(RELEASES))
     );
+}
 
-    // The next update clears what the last one set aside.
-    let fake = release(&signer, "0.3.0", honest("0.3.0"));
-    update::update(&fake, dir.path(), Version(0, 2, 0), PLATFORM, &signer.key()).unwrap();
-    let now = files(dir.path());
-    assert_eq!(now.len(), 8, "{now:?}");
-    assert!(now.contains_key(&format!("{}.0.2.0.old", exe("collied"))));
+#[test]
+fn a_version_a_process_still_runs_stays_until_it_ends() {
+    let signer = Signer::new();
+    let dir = installed();
+    let worker = Pin::take(&version_dir(dir.path(), "0.1.0")).unwrap();
+    run(
+        &release(&signer, "0.2.0", honest("0.2.0")),
+        dir.path(),
+        &signer.key(),
+    )
+    .unwrap();
+    assert!(
+        version_dir(dir.path(), "0.1.0")
+            .join(exe("acp-worker"))
+            .is_file()
+    );
+    drop(worker);
+    run(
+        &release(&signer, "0.3.0", honest("0.3.0")),
+        dir.path(),
+        &signer.key(),
+    )
+    .unwrap();
+    assert_eq!(programs(dir.path()), layout("0.3.0", "0.1.0"));
 }
 
 #[test]
@@ -178,19 +247,31 @@ fn nothing_newer_changes_nothing() {
     let dir = installed();
     let before = files(dir.path());
     assert_eq!(
-        update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()),
-        Ok(Updated::Current(OURS))
+        run(&fake, dir.path(), &signer.key()),
+        Ok(Updated::Current(Version(0, 1, 0)))
     );
     assert_eq!(files(dir.path()), before);
     // Not even the sums were fetched.
     assert_eq!(fake.fetched.borrow().len(), 1);
 }
 
+#[test]
+fn one_update_at_a_time() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    let dir = installed();
+    let lock = std::fs::File::create(dir.path().join(install::LOCK)).unwrap();
+    lock.lock().unwrap();
+    let error = run(&fake, dir.path(), &signer.key()).unwrap_err();
+    assert!(error.contains("another collie update"), "{error}");
+    assert!(fake.fetched.borrow().is_empty());
+}
+
 /// `update` fails with a message containing `why`, and `dir` is as before.
 fn refused(fake: &Fake, key: &[u8; 32], why: &str) {
     let dir = installed();
     let before = files(dir.path());
-    let error = update::update(fake, dir.path(), OURS, PLATFORM, key).unwrap_err();
+    let error = run(fake, dir.path(), key).unwrap_err();
     assert!(error.contains(why), "{error}");
     assert_eq!(files(dir.path()), before);
 }
@@ -254,46 +335,51 @@ fn a_download_from_elsewhere_is_refused() {
     refused(&fake, &signer.key(), "offered from elsewhere");
 }
 
+/// The installation runs 0.1.0 alone, as before the update to 0.2.0.
+fn back_on_the_old_version(dir: &Path) {
+    assert_eq!(
+        Active::read(dir).unwrap(),
+        Some(active("0.1.0", None, true))
+    );
+    assert_eq!(programs(dir), layout("0.1.0", "0.1.0"));
+}
+
 #[test]
-fn a_collied_that_does_not_start_puts_the_old_programs_back() {
+fn a_collied_that_does_not_start_puts_the_old_version_back() {
     let signer = Signer::new();
     let fake = release(&signer, "0.2.0", honest("0.2.0"));
     *fake.restarts.borrow_mut() = vec![Err("exited at once".to_owned()), Ok(Some(joined()))];
     let dir = installed();
-    let error = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap_err();
-    assert!(error.contains("the old programs are back"), "{error}");
-    let now = files(dir.path());
-    for program in PROGRAMS {
-        assert_eq!(now[&exe(program)], format!("{program} 0.1.0\n"));
-    }
-    assert_eq!(now.len(), 4, "{now:?}");
+    let error = run(&fake, dir.path(), &signer.key()).unwrap_err();
+    assert!(error.contains("0.1.0 runs again"), "{error}");
+    back_on_the_old_version(dir.path());
 }
 
 #[test]
-fn a_collied_that_stops_for_stale_stores_keeps_the_new_programs() {
+fn a_collied_that_stops_for_stale_stores_keeps_the_new_version() {
     let signer = Signer::new();
     let fake = release(&signer, "0.2.0", honest("0.2.0"));
     let stale = Back::Stopped(Why::StaleStores { stores: 3 });
     *fake.restarts.borrow_mut() = vec![Ok(Some(stale.clone()))];
     let dir = installed();
-    let done = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap();
+    let done = run(&fake, dir.path(), &signer.key()).unwrap();
     assert_eq!(
         done,
         Updated::Installed {
-            from: OURS,
+            from: Some(Version(0, 1, 0)),
             to: Version(0, 2, 0),
             restarted: Some(stale)
         }
     );
-    // The new reset-store is in place to delete what the old build wrote.
-    let now = files(dir.path());
-    for program in PROGRAMS {
-        assert_eq!(now[&exe(program)], format!("{program} 0.2.0\n"));
-    }
+    // The new reset-store runs, to delete what the old build wrote.
+    assert_eq!(
+        Active::read(dir.path()).unwrap().unwrap().of("collie"),
+        "0.2.0"
+    );
 }
 
 #[test]
-fn a_collied_that_stops_for_anything_else_puts_the_old_programs_back() {
+fn a_collied_that_stops_for_anything_else_puts_the_old_version_back() {
     let signer = Signer::new();
     let fake = release(&signer, "0.2.0", honest("0.2.0"));
     *fake.restarts.borrow_mut() = vec![
@@ -303,15 +389,66 @@ fn a_collied_that_stops_for_anything_else_puts_the_old_programs_back() {
         Ok(Some(joined())),
     ];
     let dir = installed();
-    let error = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap_err();
+    let error = run(&fake, dir.path(), &signer.key()).unwrap_err();
     assert!(error.contains("unknown key"), "{error}");
-    assert!(error.contains("the old programs are back"), "{error}");
+    assert!(error.contains("0.1.0 runs again"), "{error}");
+    back_on_the_old_version(dir.path());
+}
+
+/// An update stopped after the switch, before collied came up on the new
+/// version.
+fn stopped_midway(signer: &Signer) -> (tempfile::TempDir, Fake) {
+    let fake = release(signer, "0.2.0", honest("0.2.0"));
+    let dir = installed();
+    let version = version_dir(dir.path(), "0.2.0");
+    std::fs::create_dir_all(&version).unwrap();
     for program in PROGRAMS {
-        assert_eq!(
-            files(dir.path())[&exe(program)],
-            format!("{program} 0.1.0\n")
-        );
+        std::fs::write(version.join(exe(program)), format!("{program} 0.2.0\n")).unwrap();
     }
+    active("0.2.0", Some("0.1.0"), false)
+        .write(dir.path())
+        .unwrap();
+    (dir, fake)
+}
+
+#[test]
+fn an_update_stopped_midway_is_finished_by_the_next() {
+    let signer = Signer::new();
+    let (dir, fake) = stopped_midway(&signer);
+    let done = run(&fake, dir.path(), &signer.key()).unwrap();
+    assert_eq!(
+        done,
+        Updated::Installed {
+            from: Some(Version(0, 1, 0)),
+            to: Version(0, 2, 0),
+            restarted: Some(joined())
+        }
+    );
+    // Decided by restarting collied alone: nothing fetched.
+    assert!(fake.fetched.borrow().is_empty());
+    assert_eq!(programs(dir.path()), layout("0.2.0", "0.1.0"));
+}
+
+#[test]
+fn an_update_stopped_midway_whose_collied_fails_is_undone_by_the_next() {
+    let signer = Signer::new();
+    let (dir, fake) = stopped_midway(&signer);
+    *fake.restarts.borrow_mut() = vec![Err("exited at once".to_owned()), Ok(Some(joined()))];
+    let error = run(&fake, dir.path(), &signer.key()).unwrap_err();
+    assert!(error.contains("0.1.0 runs again"), "{error}");
+    back_on_the_old_version(dir.path());
+}
+
+#[test]
+fn a_damaged_version_is_fetched_again() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    let dir = installed();
+    let version = version_dir(dir.path(), "0.2.0");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join(exe("collied")), "half written").unwrap();
+    run(&fake, dir.path(), &signer.key()).unwrap();
+    assert_eq!(programs(dir.path()), layout("0.2.0", "0.1.0"));
 }
 
 #[test]
@@ -353,26 +490,29 @@ fn versions_and_sums_are_read_strictly() {
 fn a_directory_with_collie_alone_gets_every_program() {
     let signer = Signer::new();
     let fake = release(&signer, "0.1.0", honest("0.1.0"));
+    // No service yet: nothing to bring up, so the version is proven.
+    *fake.restarts.borrow_mut() = vec![Ok(None)];
     let dir = tempfile::tempdir().unwrap();
-    // The download, still named for its platform.
-    std::fs::write(dir.path().join("collie-linux-x86_64"), "collie 0.1.0\n").unwrap();
-    let done = update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()).unwrap();
+    // The download, renamed: replaced by its launcher.
+    std::fs::write(dir.path().join(exe("collie")), "collie 0.1.0\n").unwrap();
+    let done = run(&fake, dir.path(), &signer.key()).unwrap();
     assert_eq!(
         done,
         Updated::Installed {
-            from: OURS,
-            to: OURS,
-            restarted: Some(joined())
+            from: None,
+            to: Version(0, 1, 0),
+            restarted: None
         }
     );
-    let now = files(dir.path());
-    for program in PROGRAMS {
-        assert_eq!(now[&exe(program)], format!("{program} 0.1.0\n"));
-    }
+    assert_eq!(programs(dir.path()), layout("0.1.0", "0.1.0"));
+    assert_eq!(
+        Active::read(dir.path()).unwrap(),
+        Some(active("0.1.0", None, true))
+    );
     // Complete now: the same release again changes nothing.
     assert_eq!(
-        update::update(&fake, dir.path(), OURS, PLATFORM, &signer.key()),
-        Ok(Updated::Current(OURS))
+        run(&fake, dir.path(), &signer.key()),
+        Ok(Updated::Current(Version(0, 1, 0)))
     );
 }
 
