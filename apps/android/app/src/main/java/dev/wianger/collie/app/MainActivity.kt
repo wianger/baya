@@ -37,8 +37,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -210,7 +212,8 @@ private fun App(
 /**
  * A screen opened over home: opaque to the window's bottom edge, so home
  * never shows through under the gesture bar, with the bar's inset taken
- * here once. Screens draw their own top bars.
+ * here once. Screens draw their own top bars. Its shadow shows only while
+ * it slides, as the edge of a sheet over home.
  */
 @Composable
 private fun Pushed(content: @Composable () -> Unit) {
@@ -218,6 +221,7 @@ private fun Pushed(content: @Composable () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
+            .shadow(SHEET_SHADOW)
             .background(MaterialTheme.colorScheme.background)
             .windowInsetsPadding(bottom)
             .consumeWindowInsets(bottom),
@@ -289,3 +293,5 @@ private val RustHighlighter =
             )
         }
     }
+
+private val SHEET_SHADOW = 12.dp
