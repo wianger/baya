@@ -162,6 +162,11 @@ async fn listen(tailnet: &Tailnet, reports: &mpsc::UnboundedSender<Report>) -> L
     loop {
         match tailnet.listen(COLLIE_PORT, &ACCEPT).await {
             Ok(listener) => return listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                let _ = reports.send(Report::PortTaken(COLLIE_PORT));
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LISTEN_PAUSE_MAX);
+            }
             Err(e) => {
                 let _ = reports.send(Report::Warning(format!(
                     "cannot listen on port {COLLIE_PORT}: {e}; trying again in {} s",

@@ -95,6 +95,9 @@ fn update(check: bool) -> Result<String, String> {
                         "collied is back, still waiting for the Tailnet: collie doctor says why"
                             .to_owned()
                     }
+                    Some(Network::PortTaken { port }) => format!(
+                        "collied is back, but another program holds port {port}: collie doctor says what to do"
+                    ),
                     Some(Network::Offline { why }) => {
                         format!("collied is back, but off the network: {why}")
                     }

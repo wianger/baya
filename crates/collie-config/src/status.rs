@@ -26,8 +26,10 @@ pub struct Status {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Network {
-    /// Waiting for tailscaled, or for its port.
+    /// Waiting for tailscaled.
     Joining,
+    /// On the Tailnet, but another program holds `port`: trying again.
+    PortTaken { port: u16 },
     /// On the Tailnet as `name`, listening at `addrs`.
     Joined { name: String, addrs: Vec<String> },
     /// Off the network until collied starts again.

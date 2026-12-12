@@ -233,9 +233,15 @@ async fn a_port_taken_at_start_is_listened_on_once_it_is_free() {
 
     let daemon = Daemon::start(&root);
     assert_eq!(daemon.line("host "), "Hbusy");
-    let warning = daemon.line("warning cannot listen on port ");
-    assert!(warning.contains("trying again"), "{warning}");
+    assert_eq!(daemon.line("port-taken "), COLLIE_PORT.to_string());
+    // The status says so, for collie doctor to explain.
+    assert_eq!(
+        Status::read(&root.join("run")).unwrap().unwrap().network,
+        Network::PortTaken { port: COLLIE_PORT }
+    );
     // Once it lets go, the host comes onto the network by itself.
     drop(holder);
     daemon.line("online ");
+    let network = Status::read(&root.join("run")).unwrap().unwrap().network;
+    assert!(matches!(network, Network::Joined { .. }), "{network:?}");
 }

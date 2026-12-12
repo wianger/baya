@@ -167,6 +167,7 @@ fn line(report: Report) -> String {
             }
             text
         }
+        Report::PortTaken(port) => format!("port-taken {port}"),
         Report::Offline(why) => format!("offline {why}"),
     }
 }
@@ -233,6 +234,7 @@ impl Standing {
                 name: name.clone(),
                 addrs: addrs.iter().map(ToString::to_string).collect(),
             },
+            Report::PortTaken(port) => Network::PortTaken { port: *port },
             Report::Offline(why) => Network::Offline { why: why.clone() },
             _ => return None,
         };

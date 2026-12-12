@@ -93,6 +93,8 @@ pub enum Report {
         name: String,
         addrs: Vec<std::net::SocketAddr>,
     },
+    /// Another program holds the host's port; it is tried again.
+    PortTaken(u16),
     /// The host is off the network until collied starts again.
     Offline(String),
 }
@@ -730,7 +732,10 @@ where
             Report::Lost { session, .. } | Report::Unresponsive { session, .. } => {
                 self.touch(*session);
             }
-            Report::Warning(_) | Report::Online { .. } | Report::Offline(_) => {}
+            Report::Warning(_)
+            | Report::Online { .. }
+            | Report::PortTaken(_)
+            | Report::Offline(_) => {}
         }
         let _ = self.reports.send(report);
     }

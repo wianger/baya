@@ -409,6 +409,12 @@ fn service(root: &Path) -> Vec<Check> {
                 "collied {} runs (pid {}) but is not on the Tailnet yet",
                 status.version, status.pid
             )),
+            Network::PortTaken { port } => problem(format!(
+                "collied {} runs (pid {}) on the Tailnet, but {}",
+                status.version,
+                status.pid,
+                crate::wsl::port_taken(port)
+            )),
             Network::Offline { why } => problem(format!(
                 "collied {} runs (pid {}) off the network: {why}",
                 status.version, status.pid

@@ -10,6 +10,7 @@ pub mod screen;
 pub mod service;
 pub mod setup;
 pub mod update;
+mod wsl;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

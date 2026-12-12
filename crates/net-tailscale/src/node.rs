@@ -26,10 +26,13 @@ use crate::localapi::http::HttpApi;
 use crate::localapi::{ApiError, Bus, LocalApi, Status};
 use crate::wire::{self, Wire};
 
-/// Collie hosts listen here. Both ports sit below every ephemeral range
-/// a host may hand out (Linux 32768–60999, Windows 49152–65535, and the
-/// range WSL's mirrored networking reserves on Windows, 40000s), so an
-/// outgoing connection never takes them first.
+/// Collie hosts listen here, every one on the same port: hosts find each
+/// other in the Tailnet's list, which carries no port. It sits below every
+/// ephemeral range a host may hand out (Linux 32768–60999, Windows
+/// 49152–65535, and the range WSL's mirrored networking reserves on
+/// Windows, 40000s), so an outgoing connection never takes it first. A
+/// host in a mirrored WSL shares the port with Windows: WSL's
+/// `ignoredPorts` leaves it to Linux (`collie doctor` says how).
 pub const COLLIE_PORT: u16 = 27_310;
 
 /// How often `status` is read even without a bus message: the path to a
