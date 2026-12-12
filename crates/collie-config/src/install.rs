@@ -6,9 +6,13 @@
 //! <dir>/collie, collied, collie-desktop   launchers: run what active.json names
 //! <dir>/active.json                       { version, previous, proven }
 //! <dir>/install.lock                      held by whoever changes the above
-//! <dir>/versions/<x.y.z>/                 collied, acp-worker, collie,
+//! <dir>/versions/<x.y.z>[-<n>]/           collied, acp-worker, collie,
 //!                                         collie-desktop, collie-launch, .pin
 //! ```
+//!
+//! A version directory is named for its release, with `-<n>` when the
+//! release was installed again (to repair one whose files were damaged
+//! while something ran from it).
 //!
 //! A version is on trial until it is proven: the service's collied runs
 //! it, while `collie` and `collie-desktop` still run the version before
@@ -49,15 +53,16 @@ pub const PROGRAMS: [&str; 5] = [
     LAUNCHER,
 ];
 
-/// `<dir>/active.json`.
+/// `<dir>/active.json`. Versions are named as their directories are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Active {
     /// The version installed last.
     pub version: String,
-    /// The version that ran before it, if any.
+    /// The version that ran before it, while the last is on trial.
     pub previous: Option<String>,
-    /// Whether `version` came up (or there is no service to bring it up).
+    /// Whether `version` came up (or there is no service to bring it up);
+    /// once it has, `previous` is `None`.
     pub proven: bool,
 }
 
@@ -91,12 +96,21 @@ impl Active {
     /// # Errors
     /// It cannot be written.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
+        use std::io::Write as _;
         let staged = dir.join(format!("{MANIFEST}.{}", std::process::id()));
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(&staged, text)?;
-        File::open(&staged)?.sync_all()?;
+        let mut file = File::create(&staged)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&staged, dir.join(MANIFEST))
     }
+}
+
+/// The release a version directory named `name` holds.
+#[must_use]
+pub fn release(name: &str) -> &str {
+    name.split_once('-').map_or(name, |(release, _)| release)
 }
 
 /// Version `version`'s directory in the installation `dir`.

@@ -182,7 +182,7 @@ fn programs(dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn run(fake: &Fake, dir: &Path, key: &[u8; 32]) -> Result<Updated, String> {
-    update::update(fake, dir, PLATFORM, key)
+    update::update(fake, dir, PLATFORM, key, false)
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn a_signed_release_is_installed_beside_the_old_one_and_the_old_one_removed() {
     assert_eq!(programs(dir.path()), layout("0.2.0", "0.1.0"));
     assert_eq!(
         Active::read(dir.path()).unwrap(),
-        Some(active("0.2.0", Some("0.1.0"), true))
+        Some(active("0.2.0", None, true))
     );
     // Every download came from the release.
     assert!(
@@ -251,8 +251,8 @@ fn nothing_newer_changes_nothing() {
         Ok(Updated::Current(Version(0, 1, 0)))
     );
     assert_eq!(files(dir.path()), before);
-    // Not even the sums were fetched.
-    assert_eq!(fake.fetched.borrow().len(), 1);
+    // The sums, to check what is installed is the release; no program.
+    assert_eq!(fake.fetched.borrow().len(), 3);
 }
 
 #[test]
@@ -452,6 +452,105 @@ fn a_damaged_version_is_fetched_again() {
 }
 
 #[test]
+fn a_rollback_whose_collied_does_not_come_back_is_tried_again() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    *fake.restarts.borrow_mut() = vec![
+        Err("exited at once".to_owned()),
+        Err("exited too".to_owned()),
+        Ok(Some(joined())),
+    ];
+    let dir = installed();
+    let error = run(&fake, dir.path(), &signer.key()).unwrap_err();
+    assert!(error.contains("did not come back either"), "{error}");
+    // Not proven: the next update restarts it before anything else.
+    assert_eq!(
+        Active::read(dir.path()).unwrap(),
+        Some(active("0.1.0", None, false))
+    );
+    let done = run(&fake, dir.path(), &signer.key()).unwrap();
+    assert_eq!(
+        done,
+        Updated::Installed {
+            from: None,
+            to: Version(0, 1, 0),
+            restarted: Some(joined())
+        }
+    );
+    back_on_the_old_version(dir.path());
+}
+
+#[test]
+fn a_damaged_running_version_is_installed_again_beside_it() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.1.0", honest("0.1.0"));
+    let dir = installed();
+    let damaged = version_dir(dir.path(), "0.1.0");
+    std::fs::write(damaged.join(exe("acp-worker")), "half written").unwrap();
+    // Something still runs from it.
+    let running = Pin::take(&damaged).unwrap();
+    run(&fake, dir.path(), &signer.key()).unwrap();
+    assert_eq!(
+        Active::read(dir.path()).unwrap(),
+        Some(active("0.1.0-2", None, true))
+    );
+    assert!(damaged.is_dir());
+    drop(running);
+    // Once it is let go, the next update clears it.
+    assert_eq!(
+        run(&fake, dir.path(), &signer.key()),
+        Ok(Updated::Current(Version(0, 1, 0)))
+    );
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    run(&fake, dir.path(), &signer.key()).unwrap();
+    assert_eq!(programs(dir.path()), layout("0.2.0", "0.1.0"));
+}
+
+#[test]
+fn only_what_updates_leave_is_cleaned() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.2.0", honest("0.2.0"));
+    let dir = installed();
+    let theirs = [
+        "versions/notes/a.txt",
+        "versions/.cache/b",
+        "collie.backup.replaced",
+        "readme.txt",
+    ];
+    for path in theirs {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "theirs").unwrap();
+    }
+    run(&fake, dir.path(), &signer.key()).unwrap();
+    let now = files(dir.path());
+    for path in theirs {
+        assert_eq!(now.get(path).map(String::as_str), Some("theirs"), "{path}");
+    }
+}
+
+#[test]
+fn a_first_install_stopped_before_its_launchers_is_finished() {
+    let signer = Signer::new();
+    let fake = release(&signer, "0.1.0", honest("0.1.0"));
+    *fake.restarts.borrow_mut() = vec![Ok(None)];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(exe("collie")), "collie 0.1.0\n").unwrap();
+    let version = version_dir(dir.path(), "0.1.0");
+    std::fs::create_dir_all(&version).unwrap();
+    for program in PROGRAMS {
+        std::fs::write(version.join(exe(program)), format!("{program} 0.1.0\n")).unwrap();
+    }
+    active("0.1.0", None, false).write(dir.path()).unwrap();
+    update::update(&fake, dir.path(), PLATFORM, &signer.key(), true).unwrap();
+    assert_eq!(programs(dir.path()), layout("0.1.0", "0.1.0"));
+    assert_eq!(
+        Active::read(dir.path()).unwrap(),
+        Some(active("0.1.0", None, true))
+    );
+}
+
+#[test]
 fn versions_and_sums_are_read_strictly() {
     assert_eq!(Version::parse("1.20.3"), Some(Version(1, 20, 3)));
     for bad in [
@@ -495,7 +594,7 @@ fn a_directory_with_collie_alone_gets_every_program() {
     let dir = tempfile::tempdir().unwrap();
     // The download, renamed: replaced by its launcher.
     std::fs::write(dir.path().join(exe("collie")), "collie 0.1.0\n").unwrap();
-    let done = run(&fake, dir.path(), &signer.key()).unwrap();
+    let done = update::update(&fake, dir.path(), PLATFORM, &signer.key(), true).unwrap();
     assert_eq!(
         done,
         Updated::Installed {

@@ -301,7 +301,9 @@ fn parsed(version: &str) -> Result<Version, String> {
 
 /// Updates the installation in `dir` to the newest release for
 /// `platform` signed with `key` ([`KEY`]); first finishes an update that
-/// was stopped before it was decided.
+/// was stopped before it was decided. `in_place`: this `collie` runs from
+/// `dir` itself (the download, on a new host), not from a version: it,
+/// and anything else where the launchers go, is replaced by them.
 ///
 /// # Errors
 /// Anything fails; what runs is what ran before.
@@ -310,52 +312,81 @@ pub fn update(
     dir: &Path,
     platform: &str,
     key: &[u8; 32],
+    in_place: bool,
 ) -> Result<Updated, String> {
     let _lock = Lock::take(dir)?;
     let active = manifest(dir)?;
     if let Some(trial) = active.clone().filter(|a| !a.proven) {
+        // A first install may have stopped before its launchers.
+        launchers(dir, &install::version_dir(dir, &trial.version), in_place)?;
         return activate(outside, dir, trial);
     }
     let Some(release) = latest(outside)? else {
         return Err(format!("no {TAG}* release is published"));
     };
-    let running = active.as_ref().map(|a| parsed(&a.version)).transpose()?;
-    if let Some(running) = running.filter(|v| release.version <= *v && complete(dir)) {
+    let running = active
+        .as_ref()
+        .map(|a| parsed(install::release(&a.version)))
+        .transpose()?;
+    if let Some(running) = running.filter(|v| release.version < *v) {
         return Ok(Updated::Current(running));
     }
     let sums = fetch(outside, &release, "SHA256SUMS", SUMS_LIMIT)?;
     let signature = fetch(outside, &release, "SHA256SUMS.sig", SUMS_LIMIT)?;
     verify(&sums, &signature, key)?;
     let digests = digests(std::str::from_utf8(&sums).map_err(|_| "SHA256SUMS is not text")?)?;
-    let version = release.version.to_string();
-    let target = install::version_dir(dir, &version);
-    if !holds(&target, &digests, platform) {
-        stage(outside, &release, &digests, platform, dir)?;
+    if let Some(active) = &active
+        && running == Some(release.version)
+    {
+        let current = install::version_dir(dir, &active.version);
+        if holds(&current, &digests, platform) {
+            launchers(dir, &current, in_place)?;
+            return Ok(Updated::Current(release.version));
+        }
     }
-    launchers(dir, &target, active.is_none())?;
-    let previous = active.map(|a| a.version).filter(|v| *v != version);
+    let name = directory(dir, release.version, &digests, platform);
+    let target = install::version_dir(dir, &name);
+    if !target.exists() {
+        stage(outside, &release, &digests, platform, &target)?;
+    }
+    let previous = active.map(|a| a.version).filter(|v| *v != name);
     let trial = Active {
-        version,
+        version: name,
         previous,
         proven: false,
     };
+    // Recorded first: whatever stops this from here on, the next update
+    // finds the trial and finishes it.
     record(&trial, dir)?;
+    launchers(dir, &target, in_place)?;
     activate(outside, dir, trial)
 }
 
-/// Whether the installation in `dir` has every program of the version it
-/// runs, and its launchers.
-fn complete(dir: &Path) -> bool {
-    let Ok(Some(active)) = Active::read(dir) else {
-        return false;
-    };
-    let version = install::version_dir(dir, &active.version);
-    PROGRAMS
-        .iter()
-        .all(|program| version.join(install::exe(program)).is_file())
-        && LAUNCHED
-            .iter()
-            .all(|program| dir.join(install::exe(program)).is_file())
+/// The directory to install `version` in: one that already holds it, else
+/// the first free name (`<version>`, then `<version>-2`, …). A damaged
+/// directory is freed for reuse unless something still runs from it,
+/// which is then left alone.
+fn directory(
+    dir: &Path,
+    version: Version,
+    digests: &BTreeMap<String, String>,
+    platform: &str,
+) -> String {
+    let names =
+        std::iter::once(version.to_string()).chain((2u32..).map(|n| format!("{version}-{n}")));
+    for name in names {
+        let path = install::version_dir(dir, &name);
+        if !path.exists() || holds(&path, digests, platform) {
+            return name;
+        }
+        if let Ok(Some(free)) = Pin::unheld(&path) {
+            drop(free);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                return name;
+            }
+        }
+    }
+    unreachable!("the names never run out")
 }
 
 /// Whether the version directory `target` holds this release's programs.
@@ -367,31 +398,18 @@ fn holds(target: &Path, digests: &BTreeMap<String, String>, platform: &str) -> b
     })
 }
 
-/// Fetches, checks and puts in place the version directory of `release`.
+/// Fetches, checks and puts in place `target`, the version directory of
+/// `release`.
 fn stage(
     outside: &impl Outside,
     release: &Release,
     digests: &BTreeMap<String, String>,
     platform: &str,
-    dir: &Path,
+    target: &Path,
 ) -> Result<(), String> {
     let version = release.version.to_string();
-    let target = install::version_dir(dir, &version);
-    if target.exists() {
-        // Damaged (a version's programs never change): replaced, unless a
-        // process still runs from it.
-        let Ok(Some(free)) = Pin::unheld(&target) else {
-            return Err(format!(
-                "{} does not hold release {version}, and runs: stop what runs from it, then update again",
-                target.display()
-            ));
-        };
-        drop(free);
-        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-    }
-    let partial = dir
-        .join(install::VERSIONS)
-        .join(format!(".{version}.partial"));
+    let versions = target.parent().ok_or("a version directory has no parent")?;
+    let partial = versions.join(format!(".{version}.partial"));
     if partial.exists() {
         std::fs::remove_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
     }
@@ -419,7 +437,7 @@ fn stage(
                 ));
             }
         }
-        std::fs::rename(&partial, &target).map_err(|e| format!("{}: {e}", target.display()))
+        std::fs::rename(&partial, target).map_err(|e| format!("{}: {e}", target.display()))
     })();
     if staged.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
@@ -427,14 +445,15 @@ fn stage(
     staged
 }
 
-/// Installs the launchers in `dir` from `target`: all of them the `first`
-/// time (over the `collie` that runs this), afterwards only those missing.
-/// Launchers are never replaced: there is no moment without them.
-fn launchers(dir: &Path, target: &Path, first: bool) -> Result<(), String> {
-    let launcher = target.join(install::exe(LAUNCHER));
+/// Installs the launchers in `dir` from the version directory `from`:
+/// those missing, and with `in_place` also over what is there (the
+/// downloaded `collie` that runs this). Otherwise a launcher is never
+/// replaced: there is no moment without one.
+fn launchers(dir: &Path, from: &Path, in_place: bool) -> Result<(), String> {
+    let launcher = from.join(install::exe(LAUNCHER));
     for program in LAUNCHED {
         let live = dir.join(install::exe(program));
-        if !first && live.exists() {
+        if !in_place && live.exists() {
             continue;
         }
         let staged = dir.join(format!("{}.new", install::exe(program)));
@@ -453,74 +472,130 @@ fn launchers(dir: &Path, target: &Path, first: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Restarts the service on the version on `trial` and decides: kept if
-/// collied comes up (or stops only for stores the old build wrote, or
-/// there is no service), else the version before it runs again.
-fn activate(outside: &impl Outside, dir: &Path, trial: Active) -> Result<Updated, String> {
-    let to = parsed(&trial.version)?;
-    let from = trial.previous.as_deref().map(parsed).transpose()?;
-    let restarted = outside.restart(&to).and_then(|back| match back {
+/// What a restart came to, as far as keeping a version goes: collied up,
+/// or stopped only for stores another build wrote (which that version's
+/// `collie reset-store` deletes), or no service at all.
+fn came_up(restarted: Result<Option<Back>, String>) -> Result<Option<Back>, String> {
+    restarted.and_then(|back| match back {
         Some(Back::Stopped(Why::Failed { message })) => Err(message),
         back => Ok(back),
-    });
-    let kept = Active {
-        proven: true,
-        ..trial
-    };
-    let outcome = match (restarted, from) {
-        (Ok(restarted), _) => record(&kept, dir).map(|()| Updated::Installed {
+    })
+}
+
+/// Restarts the service on the version on `trial` and decides: kept if it
+/// came up, else the version before it runs again, once that came up. Each
+/// step is recorded before it is taken: stopped anywhere, the next update
+/// takes it again.
+fn activate(outside: &impl Outside, dir: &Path, trial: Active) -> Result<Updated, String> {
+    let to = parsed(install::release(&trial.version))?;
+    let from = trial
+        .previous
+        .as_deref()
+        .map(|name| parsed(install::release(name)))
+        .transpose()?;
+    let restarted = came_up(outside.restart(&to));
+    let outcome = match (restarted, trial.previous.clone()) {
+        (Ok(restarted), _) => record(
+            &Active {
+                previous: None,
+                proven: true,
+                ..trial
+            },
+            dir,
+        )
+        .map(|()| Updated::Installed {
             from,
             to,
             restarted,
         }),
         // Nothing to go back to: it stays, for the user to put right.
         (Err(e), None) => {
-            record(&kept, dir)?;
+            record(
+                &Active {
+                    previous: None,
+                    proven: true,
+                    ..trial
+                },
+                dir,
+            )?;
             Err(format!("collied {to} did not start: {e}"))
         }
-        (Err(e), Some(from)) => {
+        (Err(e), Some(previous)) => {
+            let from = from.unwrap_or(to);
             let back = Active {
-                version: from.to_string(),
+                version: previous,
                 previous: None,
-                proven: true,
+                proven: false,
             };
             record(&back, dir)?;
-            let again = outside.restart(&from).map_or_else(
-                |e| format!(", and restarting it failed too: {e}"),
-                |_| String::new(),
-            );
-            Err(format!(
-                "collied {to} did not start ({e}); {from} runs again{again}"
-            ))
+            match came_up(outside.restart(&from)) {
+                Ok(_) => {
+                    record(
+                        &Active {
+                            proven: true,
+                            ..back
+                        },
+                        dir,
+                    )?;
+                    Err(format!(
+                        "collied {to} did not start ({e}); {from} runs again"
+                    ))
+                }
+                Err(again) => Err(format!(
+                    "collied {to} did not start ({e}), and {from} did not come back either \
+                     ({again}): collie update tries again"
+                )),
+            }
         }
     };
     clean(dir);
     outcome
 }
 
-/// Removes the versions no process runs any more, besides the one that
-/// runs, and what the first launchers replaced.
+/// Removes what updates leave once nothing needs it: versions no process
+/// runs, besides the ones the record names; stray staging directories;
+/// the programs the first launchers replaced. Only what is named as
+/// Collie names them is touched.
 fn clean(dir: &Path) {
     let Ok(Some(active)) = Active::read(dir) else {
         return;
     };
+    let named = |name: &str| name == active.version || active.previous.as_deref() == Some(name);
     if let Ok(entries) = std::fs::read_dir(dir.join(install::VERSIONS)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            let partial = name
+                .strip_prefix('.')
+                .and_then(|rest| rest.strip_suffix(".partial"))
+                .and_then(Version::parse);
+            if partial.is_some() {
                 let _ = std::fs::remove_dir_all(entry.path());
-            } else if name != active.version {
+            } else if is_version_name(&name) && !named(&name) {
                 remove_version(&entry.path());
             }
         }
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(".replaced") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let replaced = LAUNCHED.iter().any(|program| {
+                name.strip_prefix(&format!("{}.", install::exe(program)))
+                    .and_then(|rest| rest.strip_suffix(".replaced"))
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if replaced {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+}
+
+/// Whether `name` is a version directory's: `<x.y.z>` or `<x.y.z>-<n>`.
+fn is_version_name(name: &str) -> bool {
+    let (release, again) = name.split_once('-').unwrap_or((name, "2"));
+    Version::parse(release).is_some()
+        && !again.is_empty()
+        && again.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Removes a version directory if no process holds its pin.

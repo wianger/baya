@@ -6,10 +6,18 @@
 )]
 
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::core::BOOL;
 
-/// Ctrl+C and Ctrl+Break no longer end this process.
+/// Handles every console event by doing nothing, so the default handler
+/// (which ends the process) does not run.
+unsafe extern "system" fn handled(_event: u32) -> BOOL {
+    1
+}
+
+/// Ctrl+C and Ctrl+Break no longer end this process. A handler, not the
+/// "ignore" flag, which the programs it starts would inherit.
 pub(crate) fn ignore_interrupts() {
-    // SAFETY: no handler and TRUE is the documented way to ignore Ctrl+C
-    // for this process; it touches no memory of ours.
-    let _ = unsafe { SetConsoleCtrlHandler(None, 1) };
+    // SAFETY: `handled` matches PHANDLER_ROUTINE and lives as long as the
+    // process; registering it touches no memory of ours.
+    let _ = unsafe { SetConsoleCtrlHandler(Some(handled), 1) };
 }

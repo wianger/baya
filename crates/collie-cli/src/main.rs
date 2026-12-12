@@ -62,11 +62,16 @@ fn update(check: bool) -> Result<String, String> {
         update::platform().ok_or("releases are built for x86-64 Linux and Windows only")?;
     let internet = update::Internet::new()?;
     let dir = collie_cli::programs_dir()?;
+    // Not run from a version directory: the download, or a build in place.
+    let in_place = std::env::current_exe()
+        .ok()
+        .and_then(|exe| collie_config::install::installed(&exe))
+        .is_none();
     if check {
         let installed = Active::read(&dir)
             .ok()
             .flatten()
-            .and_then(|active| Version::parse(&active.version));
+            .and_then(|active| Version::parse(collie_config::install::release(&active.version)));
         return Ok(match (update::latest(&internet)?, installed) {
             (None, _) => format!("No {}* release is published yet.", update::TAG),
             (Some(release), Some(installed)) if release.version <= installed => {
@@ -84,7 +89,7 @@ fn update(check: bool) -> Result<String, String> {
         });
     }
     Ok(
-        match update::update(&internet, &dir, platform, &update::KEY)? {
+        match update::update(&internet, &dir, platform, &update::KEY, in_place)? {
             Updated::Current(version) => format!("{version} is the newest."),
             Updated::Installed {
                 from,
