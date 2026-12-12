@@ -211,6 +211,11 @@ internal fun Answer.toOutcome(): Outcome =
         is Answer.Created -> Outcome.Created(session)
         is Answer.Turn -> Outcome.Turn(turn.toInt(), queued)
         is Answer.Hits -> Outcome.Hits(hits.map { SearchHit(it.session, it.message, it.snippet) })
+        is Answer.Importable ->
+            Outcome.Importable(
+                sessions.map { AgentSession(it.id, it.cwd, it.title, it.updated?.toLong(), it.imported) },
+                complete,
+            )
         Answer.Stale -> Outcome.Stale
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
@@ -235,6 +240,7 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.NoSuchApproval -> Why.NoSuchApproval
         RefusedView.TurnNotRunning -> Why.TurnNotRunning
         RefusedView.Agent -> Why.Agent
+        RefusedView.NoListing -> Why.NoListing
         RefusedView.LinkLost -> Why.LinkLost
         RefusedView.DirectPathOnly -> Why.DirectPathOnly
         RefusedView.NoScreen -> Why.NoScreen

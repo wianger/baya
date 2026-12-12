@@ -24,6 +24,7 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.NoSuchApproval -> resources.getString(R.string.refused_no_such_approval)
         Why.TurnNotRunning -> resources.getString(R.string.refused_turn_not_running)
         Why.Agent -> resources.getString(R.string.refused_agent, detail)
+        Why.NoListing -> resources.getString(R.string.refused_no_listing)
         Why.LinkLost -> resources.getString(R.string.refused_link_lost)
         Why.DirectPathOnly -> resources.getString(R.string.refused_direct_path_only)
         Why.NoScreen -> resources.getString(R.string.refused_no_screen)

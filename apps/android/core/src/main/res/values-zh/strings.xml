@@ -42,6 +42,7 @@
     <string name="refused_no_such_approval">这个问题已不再等待回答</string>
     <string name="refused_turn_not_running">这一轮已经结束</string>
     <string name="refused_agent">Agent 回复：%1$s</string>
+    <string name="refused_no_listing">这个 Agent 不提供它保存的会话列表</string>
     <string name="refused_link_lost">与主机的连接断开了</string>
     <string name="refused_direct_path_only">远程桌面需要直连，不能经中继</string>
     <string name="refused_no_screen">这台主机没有远程桌面</string>

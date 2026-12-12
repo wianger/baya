@@ -66,7 +66,13 @@ class DecideWorker(
                 Outcome.Stale ->
                     context.getString(if (mayHaveLanded) R.string.approval_settled else R.string.approval_stale)
                 is Outcome.Refused -> context.getString(R.string.approval_failed, answer.describe(context.resources))
-                Outcome.Done, is Outcome.Created, is Outcome.Turn, is Outcome.Hits, is Outcome.Screen ->
+                Outcome.Done,
+                is Outcome.Created,
+                is Outcome.Turn,
+                is Outcome.Hits,
+                is Outcome.Importable,
+                is Outcome.Screen,
+                ->
                     context.getString(R.string.approval_sent, decision.label)
             }
         ApprovalNotifications.decided(context, decision, outcome)

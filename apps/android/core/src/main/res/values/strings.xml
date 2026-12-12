@@ -46,6 +46,7 @@
     <string name="refused_no_such_approval">This question is no longer waiting for an answer</string>
     <string name="refused_turn_not_running">That turn is over</string>
     <string name="refused_agent">The agent said: %1$s</string>
+    <string name="refused_no_listing">This agent does not list the sessions it keeps</string>
     <string name="refused_link_lost">The connection to the host was lost</string>
     <string name="refused_direct_path_only">The remote desktop needs a direct connection, not a relay</string>
     <string name="refused_no_screen">This host has no remote desktop</string>

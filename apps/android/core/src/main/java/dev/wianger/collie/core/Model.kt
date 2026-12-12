@@ -417,6 +417,12 @@ sealed interface Outcome {
         val hits: List<SearchHit>,
     ) : Outcome
 
+    /** The sessions an agent keeps itself; all of them unless [complete] is false. */
+    data class Importable(
+        val sessions: List<AgentSession>,
+        val complete: Boolean,
+    ) : Outcome
+
     /** Decided elsewhere, or superseded. */
     data object Stale : Outcome
 
@@ -435,6 +441,18 @@ sealed interface Outcome {
         val detail: String,
     ) : Outcome
 }
+
+/** A session an agent keeps itself, which its host could import. */
+data class AgentSession(
+    /** The agent's own ID for it: what importing names. */
+    val id: String,
+    val cwd: String,
+    val title: String?,
+    /** Unix milliseconds, if the agent said when it was last active. */
+    val updated: Long?,
+    /** The Collie session it already is, if it was imported. */
+    val imported: String?,
+)
 
 /** Why a request was refused, for the app to say in its own words. */
 sealed interface Why {
@@ -478,6 +496,9 @@ sealed interface Why {
 
     /** The agent refused or failed: the detail has its words. */
     data object Agent : Why
+
+    /** The agent does not list the sessions it keeps. */
+    data object NoListing : Why
 
     data object LinkLost : Why
 
