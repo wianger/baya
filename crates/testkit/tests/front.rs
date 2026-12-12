@@ -25,7 +25,7 @@ use core_schema::event::Persisted;
 use core_schema::ids::{BlobHash, DeviceId, PromptId, Seq, SessionId, TermId};
 use core_schema::live::{LiveBody, LiveDown, LiveUp};
 use core_schema::net::CloseReason;
-use core_schema::term::{TermDown, TermEntry, TermUp};
+use core_schema::term::{MAX_PAGE_ROWS, RowsRefused, TermDown, TermEntry, TermUp};
 use core_schema::worker::WorkerReply;
 use isolated::Isolated;
 use support::phone::{
@@ -113,6 +113,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
     let mut bulk = phone.channel(Channel::Bulk);
     pages(&mut bulk, session, second.max_seq).await;
     blobs(&mut bulk).await;
+    blobs_take_turns(&mut bulk, session).await;
 
     watch_ends(&mut phone, &mut live, session).await;
 
@@ -277,6 +278,67 @@ async fn blobs(bulk: &mut Stream) {
     ));
 }
 
+/// Stores a blob of three chunks.
+async fn three_chunks(bulk: &mut Stream) -> (BlobHash, u64) {
+    let bytes = vec![7u8; 2 * CHUNK + 1];
+    bulk.send(&BulkUp::Put {
+        id: 10,
+        mime: "application/octet-stream".to_owned(),
+        size: bytes.len() as u64,
+    })
+    .await;
+    for chunk in bytes.chunks(CHUNK) {
+        bulk.send(&BulkUp::PutChunk {
+            id: 10,
+            bytes: chunk.to_vec(),
+        })
+        .await;
+    }
+    let BulkBody::Stored(hash) = bulk.recv::<BulkDown>().await.body else {
+        panic!("the blob was not stored");
+    };
+    (hash, bytes.len() as u64)
+}
+
+/// A page asked for while a blob goes out comes before the blob ends; a
+/// cancelled blob sends nothing more.
+async fn blobs_take_turns(bulk: &mut Stream, session: SessionId) {
+    let (hash, size) = three_chunks(bulk).await;
+    let sync = |id| BulkUp::Sync {
+        id,
+        session,
+        after: Seq(0),
+        limit: 1,
+    };
+    bulk.send(&BulkUp::Blob { id: 11, hash, size }).await;
+    bulk.send(&sync(12)).await;
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        let down: BulkDown = bulk.recv().await;
+        match down.body {
+            BulkBody::Chunk(_) => assert_eq!(down.id, 11),
+            BulkBody::BlobEnd | BulkBody::Page { .. } => ends.push(down.id),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(ends, [12, 11], "the page waited for the blob");
+
+    bulk.send(&BulkUp::Blob { id: 13, hash, size }).await;
+    bulk.send(&BulkUp::Cancel { id: 13 }).await;
+    bulk.send(&sync(14)).await;
+    loop {
+        let down: BulkDown = bulk.recv().await;
+        match down.body {
+            BulkBody::Chunk(_) if down.id == 13 => {}
+            BulkBody::Page { .. } if down.id == 14 => break,
+            other => panic!("{}: {other:?}", down.id),
+        }
+    }
+    // Nothing more of it: the next answer is the next request's.
+    bulk.send(&sync(15)).await;
+    assert_eq!(bulk.recv::<BulkDown>().await.id, 15);
+}
+
 fn shell(unix: &str, windows: &str) -> Vec<String> {
     if cfg!(windows) {
         [
@@ -398,6 +460,58 @@ impl Drawn {
     }
 }
 
+/// What scrolls off the screen is the host's history, read page by page
+/// over Bulk; rows numbered in a past generation are refused.
+async fn history(drawn: &mut Drawn, ch2: &mut Ch2, phone: &Phone, term: TermId) {
+    for i in 0..12 {
+        ch2.send(&TermUp::Input {
+            term,
+            bytes: format!("h{i}\r").into_bytes(),
+        })
+        .await;
+    }
+    drawn.shows(ch2, "got h11").await;
+    let history = drawn.screen.screen().unwrap().history;
+    assert!(history.top > history.first, "{history:?}");
+    let mut bulk = phone.channel(Channel::Bulk);
+    bulk.send(&BulkUp::Rows {
+        id: 1,
+        term,
+        generation: history.generation,
+        from: history.first,
+        count: MAX_PAGE_ROWS,
+    })
+    .await;
+    let down: BulkDown = bulk.recv().await;
+    assert_eq!(down.id, 1);
+    let BulkBody::Rows(page) = down.body else {
+        panic!("{:?}", down.body);
+    };
+    assert_eq!(page.from, history.first);
+    let texts: Vec<String> = page
+        .rows
+        .iter()
+        .map(|r| row_text(r).trim_end().to_owned())
+        .collect();
+    for line in ["ready 中文", "got typed", "got h0"] {
+        assert!(texts.iter().any(|t| t == line), "{line} not in {texts:#?}");
+    }
+
+    bulk.send(&BulkUp::Rows {
+        id: 2,
+        term,
+        generation: history.generation.wrapping_sub(1),
+        from: history.first,
+        count: 1,
+    })
+    .await;
+    let down: BulkDown = bulk.recv().await;
+    assert!(
+        matches!(down.body, BulkBody::RowsRefused(RowsRefused::Stale(now)) if now.generation == history.generation),
+        "{down:?}"
+    );
+}
+
 /// A second phone shares the screen as it stands, and its resize reaches
 /// both; once it detached, its input is refused, not typed.
 async fn share(drawn: &mut Drawn, ch2: &mut Ch2, host: DeviceId, peers: &Handle) {
@@ -494,6 +608,7 @@ async fn phones_run_share_and_kill_a_terminal() {
     drawn.shows(&mut ch2, "got typed").await;
 
     share(&mut drawn, &mut ch2, host, &peers).await;
+    history(&mut drawn, &mut ch2, &phone, term).await;
 
     // Killed: the viewer hears it ended, the list says how.
     ch2.send(&TermUp::Kill { term }).await;

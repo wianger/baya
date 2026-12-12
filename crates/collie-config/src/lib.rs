@@ -11,6 +11,7 @@
 //!
 //! [terminal]
 //! hc = "/opt/herdr/hc"         # optional: the herdr core for agents' terminals
+//! scrollback_mib = 8           # optional: history each terminal keeps, 1 to 1024
 //!
 //! [tailnet]
 //! users = [12345]              # Tailnet user IDs whose untagged devices are clients
@@ -107,14 +108,41 @@ fn root_in(
 #[serde(deny_unknown_fields)]
 pub struct Terminal {
     /// herdr's `hc`; a bare name is looked up on `PATH`.
+    #[serde(default = "default_hc")]
     pub hc: PathBuf,
+    /// The MiB of history each terminal keeps, oldest rows going first.
+    #[serde(default = "default_scrollback", deserialize_with = "scrollback")]
+    pub scrollback_mib: u32,
 }
 
 impl Default for Terminal {
     fn default() -> Self {
         Self {
-            hc: PathBuf::from("hc"),
+            hc: default_hc(),
+            scrollback_mib: default_scrollback(),
         }
+    }
+}
+
+fn default_hc() -> PathBuf {
+    PathBuf::from("hc")
+}
+
+fn default_scrollback() -> u32 {
+    8
+}
+
+/// The most `scrollback_mib` may be: every live terminal keeps that much.
+pub const MAX_SCROLLBACK_MIB: u32 = 1024;
+
+fn scrollback<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let mib = u32::deserialize(d)?;
+    if (1..=MAX_SCROLLBACK_MIB).contains(&mib) {
+        Ok(mib)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "scrollback_mib = {mib}: it must be 1 to {MAX_SCROLLBACK_MIB}"
+        )))
     }
 }
 
@@ -234,6 +262,7 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(config.terminal.hc, PathBuf::from("/opt/hc"));
+        assert_eq!(config.terminal.scrollback_mib, 8);
         assert_eq!(config.tailnet, None);
         let config = Config::parse("[tailnet]\nusers = [7]\nhost_tag = \"tag:h\"\n")
             .ok()
@@ -283,9 +312,15 @@ mod tests {
             "[tailnet]\nhost_tag = \"tag:h\"\n",
             "[tailnet]\nusers = [1]\nport = 1\n",
             "[tailnet]\nusers = [1]\npush_tag = \"tag:p\"\n",
+            "[terminal]\nscrollback_mib = 0\n",
+            "[terminal]\nscrollback_mib = 1025\n",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
         assert_eq!(Config::parse("").ok(), Some(Config::default()));
+        let roomy = Config::parse("[terminal]\nscrollback_mib = 64\n")
+            .ok()
+            .unwrap();
+        assert_eq!(roomy.terminal.scrollback_mib, 64);
     }
 }

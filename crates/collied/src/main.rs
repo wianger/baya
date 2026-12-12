@@ -348,13 +348,16 @@ fn main() -> ExitCode {
             program: daemon.config().terminal.hc.clone(),
             ..term_herdr::HcCommand::default()
         });
-        let engines: collied::front::terms::Engines = Arc::new(|term, cols, rows| {
-            Box::new(term_vt::GhosttyEngine::new(
-                term,
-                cols,
-                rows,
-                term_vt::Config::new(),
-            ))
+        let scrollback = daemon.config().terminal.scrollback_mib as usize * (1 << 20);
+        let engines: collied::front::vt::Engines = Arc::new(move |term, cols, rows| {
+            // Random: rows numbered by an engine before a restart never
+            // pass for this one's.
+            let generation = getrandom::u64().expect("the OS provides randomness");
+            let config = term_vt::Config {
+                scrollback,
+                generation,
+            };
+            Box::new(term_vt::GhosttyEngine::new(term, cols, rows, config))
         });
         let front = Front::new(
             LocalIpc,

@@ -514,7 +514,7 @@ impl GhosttyEngine {
         let mut generation = self.history.generation;
         if now.revision != self.revision {
             self.revision = now.revision;
-            generation += 1;
+            generation = generation.wrapping_add(1);
         }
         let history = History {
             generation,

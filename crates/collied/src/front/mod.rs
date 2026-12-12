@@ -11,6 +11,7 @@
 mod bulk;
 mod live;
 pub mod terms;
+pub mod vt;
 
 use std::sync::Arc;
 
@@ -91,7 +92,7 @@ where
 {
     /// Serves workers through `ipc`, logs and blobs under `root`, and the
     /// terminals of `runtime`, each rendered by an engine of `engines`.
-    pub fn new(ipc: I, root: StoreRoot, runtime: R, engines: terms::Engines) -> Arc<Self> {
+    pub fn new(ipc: I, root: StoreRoot, runtime: R, engines: vt::Engines) -> Arc<Self> {
         let blobs = Arc::new(FileBlobStore::new(root.blobs_dir()));
         Arc::new(Self {
             ipc,
@@ -132,8 +133,9 @@ where
         }
         {
             let (root, blobs, broke) = (self.root.clone(), self.blobs.clone(), broke.clone());
+            let terms = self.terms.clone();
             tokio::spawn(async move {
-                if let Err(why) = bulk::serve(&root, &*blobs, bulk).await {
+                if let Err(why) = bulk::serve(&root, &*blobs, &terms, bulk).await {
                     broke("Bulk", why);
                 }
             });

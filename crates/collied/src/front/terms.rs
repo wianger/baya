@@ -1,32 +1,37 @@
 //! Ch2 (design §5): the host's terminals, as the one VT state machine of
 //! each sees them.
 //!
-//! - A terminal anyone watches has one [`Screen`]: the runtime's attachment
-//!   and an engine on a thread of its own (engines are not `Send`). Every
-//!   viewer shares it; it goes when the last viewer does.
+//! - Every live terminal has one [`Screen`]: the runtime's attachment and
+//!   an engine in the [VT pool](super::vt), watched or not, so its history
+//!   is the engine's own from the start (hc's replay of what came before
+//!   loses wraps and links). Every viewer shares it; while none does, the
+//!   engine only keeps track.
 //! - Each viewer sends frames as fast as its client takes them and at most
 //!   [`FRAME_EVERY`]: it asks the engine for what brings the client from the
 //!   frame it last sent to the screen now. A client that falls behind skips
 //!   frames and gets the changes in one diff, or a snapshot; it never
 //!   receives a frame it cannot apply.
-//! - The terminal list follows the runtime's events, from the first time a
-//!   client asks for it: a host nobody asks never reaches its runtime. A
-//!   client that asked hears every change.
+//! - The terminal list follows the runtime's events from the start, which
+//!   is also how screens come and go. A client that asked for the list
+//!   hears every change.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use core_ports::{
     AttachEvent, RunSpec, TermAttachment, TermEvent, TermEvents as _, TermInfo, TermState,
-    TerminalRuntime, VtEngine,
+    TerminalRuntime,
 };
 use core_schema::codec;
 use core_schema::ids::TermId;
-use core_schema::term::{MAX_DIM, MAX_INPUT, TermDown, TermEntry, TermFrame, TermUp};
-use tokio::sync::{mpsc, oneshot, watch};
+use core_schema::term::{
+    MAX_DIM, MAX_INPUT, RowId, RowsRefused, TermDown, TermEntry, TermFrame, TermRows, TermUp,
+};
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
+use super::vt::{Engine, Engines, Feed, Input, Pool};
 use super::{Pipe, send};
 use crate::daemon::log;
 
@@ -39,9 +44,6 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 const SEED_LINES: u32 = 10_000;
 /// What a viewer that has sent nothing yet asks for: a snapshot.
 const NOTHING_SENT: u64 = u64::MAX;
-
-/// Makes the engine of a terminal at its first size.
-pub type Engines = Arc<dyn Fn(TermId, u16, u16) -> Box<dyn VtEngine> + Send + Sync>;
 
 /// What the host knows of its terminals.
 #[derive(Clone, Debug)]
@@ -72,11 +74,10 @@ impl<R: TerminalRuntime> Clone for Terms<R> {
 
 struct Inner<R: TerminalRuntime> {
     runtime: R,
-    engines: Engines,
-    screens: tokio::sync::Mutex<BTreeMap<TermId, Weak<Screen>>>,
+    pool: Pool,
+    /// The live terminals' screens.
+    screens: tokio::sync::Mutex<BTreeMap<TermId, Arc<Screen>>>,
     listed: watch::Sender<Listing>,
-    /// The list is followed.
-    following: std::sync::atomic::AtomicBool,
 }
 
 impl<R> Terms<R>
@@ -90,12 +91,27 @@ where
     pub fn start(runtime: R, engines: Engines) -> Self {
         let inner = Arc::new(Inner {
             runtime,
-            engines,
+            pool: Pool::new(engines),
             screens: tokio::sync::Mutex::new(BTreeMap::new()),
             listed: watch::Sender::new(Listing::Starting),
-            following: std::sync::atomic::AtomicBool::new(false),
         });
+        tokio::spawn(follow_list(Arc::downgrade(&inner)));
         Self { inner }
+    }
+
+    /// A page of `term`'s history.
+    pub(super) async fn rows(
+        &self,
+        term: TermId,
+        generation: u64,
+        from: RowId,
+        count: u16,
+    ) -> Result<TermRows, RowsRefused> {
+        let screen = self.inner.screens.lock().await.get(&term).cloned();
+        match screen {
+            Some(screen) => screen.engine.rows(generation, from, count).await,
+            None => Err(RowsRefused::Unavailable("no such live terminal".to_owned())),
+        }
     }
 
     /// Serves a client's Ch2 until it ends.
@@ -198,16 +214,8 @@ where
         ended
     }
 
-    /// Tells a client the terminal list from now on, following the
-    /// runtime's list from the first time anyone asks.
+    /// Tells a client the terminal list from now on.
     fn list(&self, tx: mpsc::Sender<Vec<u8>>) -> AbortHandle {
-        if !self
-            .inner
-            .following
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            tokio::spawn(follow_list(Arc::downgrade(&self.inner)));
-        }
         let rx = self.inner.listed.subscribe();
         tokio::spawn(tell_list(rx, tx)).abort_handle()
     }
@@ -231,25 +239,48 @@ where
     R: TerminalRuntime + 'static,
     R::Attachment: 'static,
 {
-    /// The screen of `term`, shared with whoever watches it already.
+    /// The screen of `term`. One whose terminal can no longer be watched
+    /// is not handed out: the terminal is attached afresh.
     async fn screen(&self, term: TermId) -> Result<Arc<Screen>, String> {
         let mut screens = self.screens.lock().await;
-        screens.retain(|_, s| s.strong_count() > 0);
-        // A screen whose terminal can no longer be watched is not shared:
-        // the terminal is attached afresh.
-        if let Some(screen) = screens.get(&term).and_then(Weak::upgrade)
+        if let Some(screen) = screens.get(&term)
             && screen.ended.borrow().is_none()
         {
-            return Ok(screen);
+            return Ok(screen.clone());
         }
+        let screen = self.open(term).await?;
+        screens.insert(term, screen.clone());
+        Ok(screen)
+    }
+
+    async fn open(&self, term: TermId) -> Result<Arc<Screen>, String> {
         let attachment = self
             .runtime
             .attach(term, SEED_LINES)
             .await
             .map_err(|e| format!("it cannot be attached: {e}"))?;
-        let screen = Arc::new(Screen::open(term, attachment, self.engines.clone()));
-        screens.insert(term, Arc::downgrade(&screen));
-        Ok(screen)
+        let (feed, engine) = self.pool.open(term);
+        Ok(Arc::new(Screen::open(term, attachment, feed, engine)))
+    }
+
+    /// Keeps a screen for every live terminal and none for any other.
+    async fn keep_up(&self, live: &BTreeSet<TermId>) {
+        let mut screens = self.screens.lock().await;
+        screens.retain(|term, _| live.contains(term));
+        for &term in live {
+            if screens
+                .get(&term)
+                .is_some_and(|s| s.ended.borrow().is_none())
+            {
+                continue;
+            }
+            match self.open(term).await {
+                Ok(screen) => {
+                    screens.insert(term, screen);
+                }
+                Err(why) => log(&format!("terminal {}: {why}", term.0)),
+            }
+        }
     }
 }
 
@@ -290,8 +321,10 @@ fn entry(info: &TermInfo) -> TermEntry {
 
 /// Keeps the list up to the runtime's terminals for as long as anyone
 /// serves them, trying the runtime again while it cannot be reached.
-async fn follow_list<R: TerminalRuntime>(inner: Weak<Inner<R>>)
+async fn follow_list<R>(inner: Weak<Inner<R>>)
 where
+    R: TerminalRuntime + 'static,
+    R::Attachment: 'static,
     R::Events: 'static,
 {
     let mut retry = RETRY_FIRST;
@@ -321,6 +354,15 @@ where
                         Err(e) => break e.to_string(),
                     }
                     listed.send_replace(Listing::Known(known.values().map(entry).collect()));
+                    let live = known
+                        .values()
+                        .filter(|t| matches!(t.state, TermState::Live))
+                        .map(|t| t.id)
+                        .collect();
+                    let Some(terms) = inner.upgrade() else {
+                        return;
+                    };
+                    terms.keep_up(&live).await;
                 }
             }
             Err(e) => e.to_string(),
@@ -352,9 +394,8 @@ async fn tell_list(mut listing: watch::Receiver<Listing>, tx: mpsc::Sender<Vec<u
     }
 }
 
-/// One client's view of a screen.
-/// A client watching a terminal. The view task holds the screen: once it
-/// ends (the terminal did), nothing keeps the screen or its thread alive.
+/// A client watching a terminal. The view task holds the screen, so a
+/// terminal that ended goes once its viewers were told.
 struct Viewer {
     screen: Weak<Screen>,
     task: AbortHandle,
@@ -363,7 +404,8 @@ struct Viewer {
 /// Sends `screen`'s frames to a client until the terminal ends or the
 /// client's channel does.
 async fn view(screen: Arc<Screen>, tx: mpsc::Sender<Vec<u8>>) {
-    let (mut frames, mut ended) = (screen.frames.clone(), screen.ended.clone());
+    let _watching = Watching::new(screen.clone());
+    let (mut frames, mut ended) = (screen.engine.frames.clone(), screen.ended.clone());
     let mut sent = NOTHING_SENT;
     loop {
         let over = ended.borrow_and_update().clone();
@@ -377,7 +419,7 @@ async fn view(screen: Arc<Screen>, tx: mpsc::Sender<Vec<u8>>) {
             return;
         };
         frames.borrow_and_update();
-        if let Some(frame) = screen.frame_since(sent).await {
+        if let Some(frame) = screen.engine.frame_since(sent).await {
             sent = match &frame {
                 TermFrame::Snapshot(s) => s.frame_no,
                 TermFrame::Diff(d) => d.frame_no,
@@ -392,51 +434,71 @@ async fn view(screen: Arc<Screen>, tx: mpsc::Sender<Vec<u8>>) {
     }
 }
 
+/// One viewer's share in a screen being watched.
+struct Watching(Arc<Screen>);
+
+impl Watching {
+    fn new(screen: Arc<Screen>) -> Self {
+        let mut viewers = screen
+            .viewers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *viewers += 1;
+        if *viewers == 1 {
+            screen.engine.watch(true);
+        }
+        drop(viewers);
+        Self(screen)
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        // Told under the lock, so that the engine hears in order.
+        let mut viewers = self
+            .0
+            .viewers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *viewers -= 1;
+        if *viewers == 0 {
+            self.0.engine.watch(false);
+        }
+    }
+}
+
 /// What a viewer asks of the attachment.
 enum Control {
     Input(Vec<u8>),
     Resize(u16, u16),
 }
 
-/// What the engine's thread is asked.
-enum Op {
-    Resize(u16, u16),
-    Feed(Vec<u8>),
-    Repaint(Vec<u8>),
-    Frame {
-        sent: u64,
-        reply: oneshot::Sender<Option<TermFrame>>,
-    },
-}
-
-/// A watched terminal: its attachment, and its engine on its own thread.
+/// A live terminal: its attachment, and its engine.
 struct Screen {
     term: TermId,
-    ops: std::sync::mpsc::Sender<Op>,
+    engine: Engine,
+    viewers: Mutex<usize>,
     control: mpsc::UnboundedSender<Control>,
-    /// The engine's frame number.
-    frames: watch::Receiver<u64>,
     /// Why the terminal can no longer be watched, once it cannot.
     ended: watch::Receiver<Option<String>>,
     pump: AbortHandle,
 }
 
 impl Screen {
-    fn open<A: TermAttachment + 'static>(term: TermId, attachment: A, engines: Engines) -> Self {
-        let (ops, inbox) = std::sync::mpsc::channel();
-        let (numbered, frames) = watch::channel(0);
+    fn open<A: TermAttachment + 'static>(
+        term: TermId,
+        attachment: A,
+        feed: Feed,
+        engine: Engine,
+    ) -> Self {
         let (end, ended) = watch::channel(None);
-        std::thread::Builder::new()
-            .name(format!("vt-{}", term.0))
-            .spawn(move || render(term, &inbox, &engines, &numbered))
-            .expect("the OS starts a thread");
         let (control, controls) = mpsc::unbounded_channel();
-        let pump = tokio::spawn(pump(attachment, ops.clone(), controls, end)).abort_handle();
+        let pump = tokio::spawn(pump(attachment, feed, controls, end)).abort_handle();
         Self {
             term,
-            ops,
+            engine,
+            viewers: Mutex::new(0),
             control,
-            frames,
             ended,
             pump,
         }
@@ -449,50 +511,48 @@ impl Screen {
         let _ = self.control.send(control);
         true
     }
-
-    async fn frame_since(&self, sent: u64) -> Option<TermFrame> {
-        let (reply, frame) = oneshot::channel();
-        self.ops.send(Op::Frame { sent, reply }).ok()?;
-        frame.await.ok().flatten()
-    }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        // Detaches; the engine's thread ends with its last sender.
+        // Detaches; the engine goes with its feed and its asker.
         self.pump.abort();
     }
 }
 
-/// Carries the attachment: output and sizes to the engine, viewers'
-/// input and sizes to the terminal.
+/// Carries the attachment: what the terminal says to the engine, read only
+/// once the engine has room for it, and viewers' input and sizes to the
+/// terminal.
 async fn pump<A: TermAttachment>(
     mut attachment: A,
-    ops: std::sync::mpsc::Sender<Op>,
+    feed: Feed,
     mut controls: mpsc::UnboundedReceiver<Control>,
     end: watch::Sender<Option<String>>,
 ) {
+    let mut viewed = true;
     let why = loop {
         tokio::select! {
-            event = attachment.next() => match event {
-                Ok(Some(AttachEvent::Output(bytes))) => {
-                    let _ = ops.send(Op::Feed(bytes));
+            event = attachment.next() => {
+                let input = match event {
+                    Ok(Some(AttachEvent::Output(bytes))) => Input::Feed(bytes),
+                    Ok(Some(AttachEvent::Repaint(bytes))) => Input::Repaint(bytes),
+                    Ok(Some(AttachEvent::Resized { cols, rows })) => Input::Resize(cols, rows),
+                    Ok(None) => break "the terminal ended".to_owned(),
+                    Err(e) => break format!("the terminal failed: {e}"),
+                };
+                if !feed.put(input).await {
+                    return;
                 }
-                Ok(Some(AttachEvent::Repaint(bytes))) => {
-                    let _ = ops.send(Op::Repaint(bytes));
-                }
-                Ok(Some(AttachEvent::Resized { cols, rows })) => {
-                    let _ = ops.send(Op::Resize(cols, rows));
-                }
-                Ok(None) => break "the terminal ended".to_owned(),
-                Err(e) => break format!("the terminal failed: {e}"),
-            },
-            control = controls.recv() => {
+            }
+            control = controls.recv(), if viewed => {
                 let done = match control {
                     Some(Control::Input(bytes)) => attachment.input(bytes).await,
                     Some(Control::Resize(cols, rows)) => attachment.resize(cols, rows).await,
-                    // Every viewer let go.
-                    None => return,
+                    // The screen went; it aborts this.
+                    None => {
+                        viewed = false;
+                        continue;
+                    }
                 };
                 if let Err(e) = done {
                     break format!("the terminal failed: {e}");
@@ -501,42 +561,6 @@ async fn pump<A: TermAttachment>(
         }
     };
     end.send_replace(Some(why));
-}
-
-/// The engine's thread: what the attachment says goes in, frames come out.
-/// Output before the first size has no screen to go to and is dropped.
-fn render(
-    term: TermId,
-    inbox: &std::sync::mpsc::Receiver<Op>,
-    engines: &Engines,
-    numbered: &watch::Sender<u64>,
-) {
-    let mut engine: Option<Box<dyn VtEngine>> = None;
-    for op in inbox {
-        match op {
-            Op::Resize(cols, rows) => match engine.as_mut() {
-                Some(engine) => engine.resize(cols, rows),
-                None => engine = Some(engines(term, cols, rows)),
-            },
-            Op::Feed(bytes) => {
-                if let Some(engine) = engine.as_mut() {
-                    engine.feed(&bytes);
-                }
-            }
-            Op::Repaint(bytes) => {
-                if let Some(engine) = engine.as_mut() {
-                    engine.repaint(&bytes);
-                }
-            }
-            Op::Frame { sent, reply } => {
-                let _ = reply.send(engine.as_mut().and_then(|e| e.frame_since(sent)));
-                continue;
-            }
-        }
-        if let Some(engine) = &engine {
-            numbered.send_replace(engine.frame_no());
-        }
-    }
 }
 
 #[cfg(test)]

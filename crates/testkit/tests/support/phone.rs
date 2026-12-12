@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use collied::daemon::{self, Report, Settings};
 use collied::front::Front;
-use collied::front::terms::Engines;
+use collied::front::vt::Engines;
 use core_ports::{Channel, Duplex as _, Transport as _};
 use core_schema::codec;
 use core_schema::collab::Liveness;

@@ -1,36 +1,73 @@
-//! Bulk (design §3, §4): history pages and blobs, one request after
-//! another.
+//! Bulk (design §3, §4, §5): history pages, terminal history and blobs.
 //!
 //! - A page reads the session's log as a reader, at most the `limit` asked
 //!   for and never much past [`PAGE_BYTES`]: at least one event, so a
 //!   large one still goes.
+//! - A page of a terminal's history is its engine's, answered at once.
 //! - A blob is read whole, refused unless it hashes right and has the size
-//!   its reference gives, and sent in [`CHUNK`]s.
+//!   its reference gives, and sent in [`CHUNK`]s, taking turns with the
+//!   other blobs on their way; requests that come meanwhile are answered
+//!   between chunks. A cancelled blob sends nothing more.
 //! - An upload is collected up to the size announced, which may not pass
 //!   [`MAX_UPLOAD`], and stored; the client references it in its prompt.
 
-use core_ports::{BlobStore, EventStore as _};
+use std::collections::VecDeque;
+
+use core_ports::{BlobStore, EventStore as _, TerminalRuntime};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_PAGE, MAX_UPLOAD, PAGE_BYTES};
 use core_schema::codec;
 use core_schema::ids::{Seq, SessionId};
 use store_sqlite::{Access, OpenError, SqliteEventStore, StoreRoot};
+use tokio::sync::mpsc::error::TryRecvError;
 
+use super::terms::Terms;
 use super::{Pipe, send};
+
+/// The most blobs on their way at once; past them, requests wait.
+const SENDING: usize = 4;
 
 /// Serves a client's Bulk until it ends.
 ///
 /// # Errors
 /// The client broke the protocol: a frame that is not a [`BulkUp`], or a
 /// chunk of no upload.
-pub(super) async fn serve<B: BlobStore>(
+pub(super) async fn serve<B: BlobStore, R>(
     root: &StoreRoot,
     blobs: &B,
+    terms: &Terms<R>,
     mut pipe: Pipe,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    R: TerminalRuntime + 'static,
+    R::Attachment: 'static,
+    R::Events: 'static,
+{
+    let mut sending: VecDeque<Sending> = VecDeque::new();
     loop {
-        let Some(up) = pipe.recv::<BulkUp>().await? else {
-            return Ok(());
+        // While blobs go out, a request is taken only if one is waiting,
+        // and none once [`SENDING`] blobs are on their way.
+        let waiting = if sending.is_empty() {
+            Some(pipe.rx.recv().await)
+        } else if sending.len() < SENDING {
+            match pipe.rx.try_recv() {
+                Ok(frame) => Some(Some(frame)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            }
+        } else {
+            None
         };
+        let frame = match waiting {
+            Some(Some(frame)) => frame,
+            Some(None) => return Ok(()),
+            None => {
+                if next_chunk(&pipe, &mut sending).await {
+                    continue;
+                }
+                return Ok(());
+            }
+        };
+        let up = codec::decode::<BulkUp>(&frame).map_err(|e| e.to_string())?;
         let answered = match up {
             BulkUp::Sync {
                 id,
@@ -44,7 +81,10 @@ pub(super) async fn serve<B: BlobStore>(
                 send(&pipe.tx, &BulkDown { id, body }).await
             }
             BulkUp::Blob { id, hash, size } => match blobs.get(hash, size).await {
-                Ok(bytes) => blob(&pipe, id, &bytes).await,
+                Ok(bytes) => {
+                    sending.push_back(Sending { id, bytes, at: 0 });
+                    true
+                }
                 Err(e) => {
                     let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
                     send(&pipe.tx, &BulkDown { id, body }).await
@@ -61,11 +101,59 @@ pub(super) async fn serve<B: BlobStore>(
             BulkUp::PutChunk { id, .. } => {
                 return Err(format!("a chunk of upload {id}, which never began"));
             }
+            BulkUp::Rows {
+                id,
+                term,
+                generation,
+                from,
+                count,
+            } => {
+                let body = match terms.rows(term, generation, from, count).await {
+                    Ok(rows) => BulkBody::Rows(rows),
+                    Err(refused) => BulkBody::RowsRefused(refused),
+                };
+                send(&pipe.tx, &BulkDown { id, body }).await
+            }
+            BulkUp::Cancel { id } => {
+                sending.retain(|blob| blob.id != id);
+                true
+            }
         };
         if !answered {
             return Ok(());
         }
     }
+}
+
+/// A blob on its way.
+struct Sending {
+    id: u32,
+    bytes: Vec<u8>,
+    /// What went already.
+    at: usize,
+}
+
+/// Sends the next chunk of the blob whose turn it is, and its end after
+/// its last: false once the channel ended. Blobs take turns chunk by chunk.
+async fn next_chunk(pipe: &Pipe, sending: &mut VecDeque<Sending>) -> bool {
+    let Some(mut blob) = sending.pop_front() else {
+        return true;
+    };
+    let id = blob.id;
+    if blob.at < blob.bytes.len() {
+        let end = (blob.at + CHUNK).min(blob.bytes.len());
+        let body = BulkBody::Chunk(blob.bytes[blob.at..end].to_vec());
+        if !send(&pipe.tx, &BulkDown { id, body }).await {
+            return false;
+        }
+        blob.at = end;
+    }
+    if blob.at < blob.bytes.len() {
+        sending.push_back(blob);
+        return true;
+    }
+    let body = BulkBody::BlobEnd;
+    send(&pipe.tx, &BulkDown { id, body }).await
 }
 
 /// The page of `session`'s log after `after`.
@@ -101,25 +189,6 @@ async fn page(
         more = true;
     }
     Ok(BulkBody::Page { events, more })
-}
-
-/// Sends a blob's bytes in chunks, then its end: false once the channel
-/// ended.
-async fn blob(pipe: &Pipe, id: u32, bytes: &[u8]) -> bool {
-    for chunk in bytes.chunks(CHUNK) {
-        let body = BulkBody::Chunk(chunk.to_vec());
-        if !send(&pipe.tx, &BulkDown { id, body }).await {
-            return false;
-        }
-    }
-    send(
-        &pipe.tx,
-        &BulkDown {
-            id,
-            body: BulkBody::BlobEnd,
-        },
-    )
-    .await
 }
 
 /// Collects upload `id` of `size` bytes from its chunks. Nothing but its

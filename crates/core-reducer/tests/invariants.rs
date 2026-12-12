@@ -627,6 +627,61 @@ fn inconsistent_frames_are_rejected() {
     );
 }
 
+#[test]
+fn links_and_history_must_make_sense() {
+    use core_schema::term::{History, Link, RowId};
+    let link = |from, to, uri: &str| Link {
+        from,
+        to,
+        uri: uri.to_owned(),
+    };
+    let linked = |links: Vec<Link>| {
+        let mut lines = vec![row(""); usize::from(ROWS)];
+        lines[0].links = links;
+        Terminal::default().apply(snapshot(0, &lines)).1
+    };
+    assert_eq!(
+        linked(vec![link(0, 2, "https://a"), link(2, COLS, "https://b")]),
+        TermOutcome::Applied
+    );
+    for bad in [
+        vec![link(2, 2, "https://a")],
+        vec![link(0, COLS + 1, "https://a")],
+        vec![link(0, 3, "https://a"), link(2, 4, "https://b")],
+        vec![link(2, 4, "https://a"), link(0, 1, "https://b")],
+    ] {
+        assert_eq!(
+            linked(bad),
+            TermOutcome::Rejected("link outside the row or over another")
+        );
+    }
+    assert_eq!(
+        linked(vec![link(0, 1, "")]),
+        TermOutcome::Rejected("link to no address or too long a one")
+    );
+    assert_eq!(
+        linked(vec![link(
+            0,
+            1,
+            &"x".repeat(core_schema::term::MAX_URI + 1)
+        )]),
+        TermOutcome::Rejected("link to no address or too long a one")
+    );
+
+    let TermFrame::Snapshot(mut backwards) = snapshot(0, &vec![row(""); usize::from(ROWS)]) else {
+        unreachable!()
+    };
+    backwards.history = History {
+        generation: 1,
+        first: RowId(5),
+        top: RowId(4),
+    };
+    assert_eq!(
+        Terminal::default().apply(TermFrame::Snapshot(backwards)).1,
+        TermOutcome::Rejected("history ends before it starts")
+    );
+}
+
 fn history() -> core_schema::term::History {
     core_schema::term::History {
         generation: 0,

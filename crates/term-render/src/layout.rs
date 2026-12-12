@@ -569,6 +569,11 @@ pub(crate) mod tests {
                 bits: 0,
                 kitty_keyboard: 0,
             },
+            history: core_schema::term::History {
+                generation: 0,
+                first: core_schema::term::RowId(0),
+                top: core_schema::term::RowId(0),
+            },
             styles: table,
             lines,
             images: Vec::new(),

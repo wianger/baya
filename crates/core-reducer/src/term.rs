@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cursor, ImagePlacement, Row, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermSnapshot,
+    Cursor, History, ImagePlacement, MAX_URI, Row, Style, StyleEntry, TermDiff, TermFrame,
+    TermModes, TermSnapshot,
 };
 
 /// The authoritative screen as last received.
@@ -18,6 +19,8 @@ pub struct Screen {
     pub rows: u16,
     pub cursor: Cursor,
     pub modes: TermModes,
+    /// Where the rows that scrolled off are.
+    pub history: History,
     pub styles: BTreeMap<StyleId, Style>,
     pub lines: Vec<Row>,
     pub images: Vec<ImagePlacement>,
@@ -97,9 +100,13 @@ impl Terminal {
         if let Err(why) = check_cursor(diff.cursor, next.cols, next.rows) {
             return (self, TermOutcome::Rejected(why));
         }
+        if let Err(why) = check_history(diff.history) {
+            return (self, TermOutcome::Rejected(why));
+        }
         next.frame_no = diff.frame_no;
         next.cursor = diff.cursor;
         next.modes = diff.modes;
+        next.history = diff.history;
         if let Some(images) = diff.images {
             next.images = images;
         }
@@ -120,6 +127,7 @@ fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
         check_row(row, s.cols, &styles)?;
     }
     check_cursor(s.cursor, s.cols, s.rows)?;
+    check_history(s.history)?;
     Ok(Screen {
         term_id: s.term_id,
         frame_no: s.frame_no,
@@ -127,6 +135,7 @@ fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
         rows: s.rows,
         cursor: s.cursor,
         modes: s.modes,
+        history: s.history,
         styles,
         lines: s.lines,
         images: s.images,
@@ -164,7 +173,26 @@ fn check_row(row: &Row, cols: u16, styles: &BTreeMap<StyleId, Style>) -> Result<
     {
         return Err("unknown style");
     }
+    // Links go left to right, apart, within the row.
+    let mut end = 0;
+    for link in &row.links {
+        if link.from < end || link.from >= link.to || link.to > cols {
+            return Err("link outside the row or over another");
+        }
+        if link.uri.is_empty() || link.uri.len() > MAX_URI {
+            return Err("link to no address or too long a one");
+        }
+        end = link.to;
+    }
     Ok(())
+}
+
+fn check_history(history: History) -> Result<(), &'static str> {
+    if history.first > history.top {
+        Err("history ends before it starts")
+    } else {
+        Ok(())
+    }
 }
 
 fn check_cursor(cursor: Cursor, cols: u16, rows: u16) -> Result<(), &'static str> {

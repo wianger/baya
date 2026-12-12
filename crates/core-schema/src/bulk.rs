@@ -1,16 +1,22 @@
-//! Bulk frames (design §4): cold history pages and blobs, one request
-//! after another on the link's bulk connection, so a large transfer never
-//! delays Ch0 or Ch2.
+//! Bulk frames (design §4, §5): cold history pages, terminal history and
+//! blobs, on the link's bulk connection, so a large transfer never delays
+//! Ch0 or Ch2.
 //!
-//! Each request is answered in order: a [`BulkBody::Page`], the chunks of
-//! a blob ending with [`BulkBody::BlobEnd`], [`BulkBody::Stored`] or
+//! Answers carry their request's `id` and need not come in order: a page
+//! of a session's log ([`BulkBody::Page`]) or of a terminal's history
+//! ([`BulkBody::Rows`], [`BulkBody::RowsRefused`]) goes out at once, even
+//! between the chunks of blobs being sent, which share the connection
+//! chunk by chunk and end with [`BulkBody::BlobEnd`]. An upload's chunks
+//! follow its [`BulkUp::Put`] with nothing between them; it is answered
+//! with [`BulkBody::Stored`]. Anything that cannot be had is
 //! [`BulkBody::Failed`].
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::Persisted;
-use crate::ids::{BlobHash, Seq, SessionId};
+use crate::ids::{BlobHash, Seq, SessionId, TermId};
+use crate::term::{RowId, RowsRefused, TermRows};
 
 /// The most bytes of one [`BulkBody::Chunk`] or [`BulkUp::PutChunk`].
 pub const CHUNK: usize = 1 << 20;
@@ -51,6 +57,20 @@ pub enum BulkUp {
         id: u32,
         bytes: Vec<u8>,
     },
+    /// Up to `count` rows of a terminal's history from `from`, numbered in
+    /// `generation`: what fits in one [`TermRows`] page.
+    Rows {
+        id: u32,
+        term: TermId,
+        generation: u64,
+        from: RowId,
+        count: u16,
+    },
+    /// Stops sending blob `id`; nothing more comes for it. A request
+    /// already answered, or not a blob's, is not affected.
+    Cancel {
+        id: u32,
+    },
 }
 
 /// What a host sends on Bulk.
@@ -70,5 +90,7 @@ pub enum BulkBody {
     Chunk(Vec<u8>),
     BlobEnd,
     Stored(BlobHash),
+    Rows(TermRows),
+    RowsRefused(RowsRefused),
     Failed(String),
 }
