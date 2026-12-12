@@ -6,12 +6,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use core_reducer::backlog::Ask;
 use core_reducer::{LiveOutcome, Session, ViewChanges};
 use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_UPLOAD};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
-use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId};
+use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
 use core_schema::live::{LiveBody, LiveDown, LiveUp};
+use core_schema::term::{RowId, RowsRefused};
 
 use super::{Dialer, Msg, State, Update, log};
 
@@ -73,6 +75,11 @@ const MAX_FETCH: u64 = 64 * 1024 * 1024;
 /// What a Bulk request was for.
 enum Bulk {
     Sync(SessionId),
+    /// History of a terminal, asked from a row.
+    Rows {
+        term: TermId,
+        from: RowId,
+    },
     Upload(u64),
     Fetch {
         ticket: u64,
@@ -201,10 +208,43 @@ impl<D: Dialer> State<D> {
         }
     }
 
+    /// Asks `host` for rows of `term`'s history: false if it is not
+    /// linked.
+    pub(super) fn ask_rows(&mut self, host: DeviceId, term: TermId, ask: Ask) -> bool {
+        self.sessions.next = self.sessions.next.wrapping_add(1);
+        let id = self.sessions.next;
+        let up = BulkUp::Rows {
+            id,
+            term,
+            generation: ask.generation,
+            from: ask.from,
+            count: ask.count,
+        };
+        if self.link(host).is_none_or(|l| l.bulk.send(up).is_err()) {
+            return false;
+        }
+        let from = ask.from;
+        self.sessions
+            .bulk
+            .insert((host, id), Bulk::Rows { term, from });
+        true
+    }
+
     pub(super) fn bulk(&mut self, host: DeviceId, down: BulkDown) {
         let Some(purpose) = self.sessions.bulk.remove(&(host, down.id)) else {
             return;
         };
+        if let Bulk::Rows { term, from } = purpose {
+            let answer = match down.body {
+                BulkBody::Rows(rows) => Ok(rows),
+                BulkBody::RowsRefused(refused) => Err(refused),
+                BulkBody::Failed(why) => Err(RowsRefused::Unavailable(why)),
+                _ => Err(RowsRefused::Unavailable(
+                    "the host answered something else".to_owned(),
+                )),
+            };
+            return self.rows_answered(host, term, from, answer);
+        }
         match (purpose, down.body) {
             (Bulk::Sync(session), BulkBody::Page { events, more }) => {
                 let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
@@ -294,7 +334,7 @@ impl<D: Dialer> State<D> {
     /// Tells whoever waits for `purpose` that it failed.
     fn fail_bulk(&self, purpose: &Bulk, why: &str) {
         match purpose {
-            Bulk::Sync(_) => {}
+            Bulk::Sync(_) | Bulk::Rows { .. } => {}
             Bulk::Upload(ticket) => self.tell(Update::Uploaded {
                 ticket: *ticket,
                 result: Err(why.to_owned()),

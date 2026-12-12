@@ -16,9 +16,9 @@
 pub(crate) struct View {
     /// How far the person zoomed in, on top of the fitting size.
     pub(crate) zoom: f32,
-    /// The grid's top left in the view, in pixels (zero or negative).
+    /// The grid's left edge in the view, in pixels (zero or negative). Up
+    /// and down is [`crate::scroll`]'s.
     pub(crate) x: f32,
-    pub(crate) y: f32,
     /// A pinch under way: its scale and where the fingers are.
     pub(crate) pinch: Option<(f32, f32, f32)>,
 }
@@ -28,7 +28,6 @@ impl Default for View {
         Self {
             zoom: 1.0,
             x: 0.0,
-            y: 0.0,
             pinch: None,
         }
     }

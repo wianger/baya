@@ -159,6 +159,12 @@ pub enum Update {
         term: TermId,
         screen: Arc<core_reducer::Screen>,
     },
+    /// The history held near an attached terminal's view.
+    Backlog {
+        host: DeviceId,
+        term: TermId,
+        backlog: Arc<core_reducer::backlog::Backlog>,
+    },
     /// A terminal can no longer be watched.
     Detached {
         host: DeviceId,
@@ -382,6 +388,24 @@ impl Engine {
 
     pub fn kill(&self, host: DeviceId, term: TermId) {
         self.send(Msg::Term(terms::TermMsg::Kill { host, term }));
+    }
+
+    /// The view of an attached terminal shows rows `from..to` of its
+    /// history: [`Update::Backlog`] once more of what is around them is
+    /// held.
+    pub fn look(
+        &self,
+        host: DeviceId,
+        term: TermId,
+        from: core_schema::term::RowId,
+        to: core_schema::term::RowId,
+    ) {
+        self.send(Msg::Term(terms::TermMsg::Look {
+            host,
+            term,
+            from,
+            to,
+        }));
     }
 }
 

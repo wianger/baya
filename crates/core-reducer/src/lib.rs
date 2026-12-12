@@ -1,7 +1,9 @@
 //! Pure reducers that fold events into immutable view models; shared by host,
 //! phone and desktop (design §2).
 
+pub mod backlog;
 pub mod keys;
+pub mod links;
 mod session;
 mod term;
 

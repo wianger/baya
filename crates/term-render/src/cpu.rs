@@ -226,7 +226,7 @@ mod tests {
         let mut layout = Layout::default();
         let s = screen(vec![line("ab", 4), line("cd", 4)], 4, vec![]);
         let overlay = Overlay::default();
-        layout.build(&s, &overlay, &mut kit.tools());
+        layout.build(crate::layout::Grid::live(&s), &overlay, &mut kit.tools());
         let m = kit.fonts.metrics;
         let mut canvas = Canvas::new(4 * m.cell_w, 2 * m.cell_h, kit.atlas.side());
         canvas.upload(&kit.atlas.take_uploads());

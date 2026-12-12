@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_reducer::Screen;
+use core_reducer::backlog::Backlog;
 use core_schema::ids::{DeviceId, TermId};
-use core_schema::term::TermModes;
+use core_schema::term::{Row, RowId, TermModes};
 use term_render::{
     Backend, Bundled, Diagnostics, Events, Fallback, FontFile, Picture, Renderer, Rgb, Settings,
     Theme,
@@ -248,6 +249,19 @@ impl Views {
         }
     }
 
+    /// History for whichever view shows the terminal.
+    pub(crate) fn backlog(&self, host: DeviceId, term: TermId, backlog: Arc<Backlog>) {
+        let view = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(host, term))
+            .and_then(Weak::upgrade);
+        if let Some(view) = view {
+            view.backlog(backlog);
+        }
+    }
+
     fn add(&self, host: DeviceId, term: TermId, view: &Arc<TerminalView>) {
         self.0
             .lock()
@@ -275,8 +289,21 @@ pub struct TerminalView {
     term: TermId,
     core: Arc<CollieCore>,
     renderer: Renderer,
-    modes: Mutex<TermModes>,
+    /// What was last drawn, for taps to find links in.
+    shown: Mutex<Shown>,
+    /// Scrolling the screen had no room for, toward the next wheel notch
+    /// for a program on the alternate screen.
+    wheel: Mutex<f32>,
 }
+
+#[derive(Default)]
+struct Shown {
+    screen: Option<Arc<Screen>>,
+    backlog: Option<Arc<Backlog>>,
+}
+
+/// The most rows a logical line is followed over to find a link in it.
+const LINE_ROWS: u64 = 16;
 
 impl std::fmt::Debug for TerminalView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -315,29 +342,85 @@ impl TerminalView {
             term,
             core,
             renderer,
-            modes: Mutex::new(TermModes {
-                bits: 0,
-                kitty_keyboard: 0,
-            }),
+            shown: Mutex::new(Shown::default()),
+            wheel: Mutex::new(0.0),
         });
         view.core.views().add(host, term, &view);
         view.core.engine().attach(host, term);
         Ok(view)
     }
 
+    fn shown(&self) -> std::sync::MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn show(&self, screen: Arc<Screen>) {
-        *self.modes.lock().unwrap_or_else(PoisonError::into_inner) = screen.modes;
+        self.shown().screen = Some(screen.clone());
         self.renderer.screen(screen);
     }
 
+    fn backlog(&self, backlog: Arc<Backlog>) {
+        self.shown().backlog = Some(backlog.clone());
+        self.renderer.backlog(backlog);
+    }
+
     fn modes(&self) -> TermModes {
-        *self.modes.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shown().screen.as_ref().map_or(
+            TermModes {
+                bits: 0,
+                kitty_keyboard: 0,
+            },
+            |s| s.modes,
+        )
     }
 
     fn send(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
             self.core.engine().input(self.host, self.term, bytes);
         }
+    }
+
+    /// What the person types goes to the screen, so the view follows it.
+    fn typed(&self, bytes: Vec<u8>) {
+        self.renderer.to_bottom();
+        self.send(bytes);
+    }
+
+    /// Scrolling there was no room for, as wheel notches for a program on
+    /// the alternate screen, at the screen's middle.
+    fn wheel(&self, px: f32) {
+        let Some(screen) = self.shown().screen.clone() else {
+            return;
+        };
+        let cell_h = self.renderer.cell_height();
+        if cell_h <= 0.0 {
+            return;
+        }
+        let mut left = self.wheel.lock().unwrap_or_else(PoisonError::into_inner);
+        *left += px;
+        let (col, row) = (screen.cols / 2, screen.rows / 2);
+        let mut bytes = Vec::new();
+        while left.abs() >= cell_h {
+            let up = *left > 0.0;
+            bytes.extend(keys::wheel(up, col, row, screen.modes));
+            *left -= cell_h.copysign(*left);
+        }
+        drop(left);
+        self.send(bytes);
+    }
+
+    /// Row `id` of what was last drawn.
+    fn row(shown: &Shown, id: RowId) -> Option<&Row> {
+        let screen = shown.screen.as_ref()?;
+        let top = screen.history.top.0;
+        if id.0 >= top {
+            return screen.lines.get(usize::try_from(id.0 - top).ok()?);
+        }
+        let backlog = shown.backlog.as_ref().filter(|b| {
+            b.history()
+                .is_some_and(|h| h.generation == screen.history.generation)
+        })?;
+        backlog.row(id).map(|(row, _)| row)
     }
 }
 
@@ -386,15 +469,15 @@ impl TerminalView {
 
     /// Text the keyboard committed.
     pub fn type_text(&self, text: &str) {
-        self.send(keys::typed(text));
+        self.typed(keys::typed(text));
     }
 
     pub fn key(&self, key: KeyView, mods: ModsView) {
-        self.send(keys::encode(key.into(), mods.into(), self.modes()));
+        self.typed(keys::encode(key.into(), mods.into(), self.modes()));
     }
 
     pub fn paste(&self, text: &str) {
-        self.send(keys::paste(text, self.modes()));
+        self.typed(keys::paste(text, self.modes()));
     }
 
     pub fn pinch(&self, scale: f32, x: f32, y: f32) {
@@ -405,8 +488,47 @@ impl TerminalView {
         self.renderer.pinch_end();
     }
 
-    pub fn pan(&self, dx: f32, dy: f32) {
-        self.renderer.pan(dx, dy);
+    /// Moves the picture `dx` right and the rows `dy` down (toward
+    /// history): how far down they went. On the alternate screen, what
+    /// had no room goes to the program as the wheel, and counts as moved.
+    pub fn pan(&self, dx: f32, dy: f32) -> f32 {
+        let moved = self.renderer.pan(dx, dy);
+        if let Some((from, to)) = self.renderer.history_shown() {
+            self.core.engine().look(self.host, self.term, from, to);
+        }
+        let alt = self.modes().bits & TermModes::ALT_SCREEN != 0;
+        if alt && dy - moved != 0.0 {
+            self.wheel(dy - moved);
+            return dy;
+        }
+        moved
+    }
+
+    /// The address of the link at point `x`, `y` of the view, if any: one
+    /// the program marked, or a URL in the text.
+    #[must_use]
+    pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let (id, col) = self.renderer.cell_at(x, y)?;
+        let shown = self.shown();
+        let row = |r: u64| Self::row(&shown, RowId(r));
+        let mut start = id.0;
+        while start > 0 && id.0 - start < LINE_ROWS && row(start - 1).is_some_and(|r| r.wrapped) {
+            start -= 1;
+        }
+        let mut rows = Vec::new();
+        let mut at = start;
+        while let Some(r) = row(at) {
+            rows.push(r);
+            if !r.wrapped || at - id.0 >= LINE_ROWS {
+                break;
+            }
+            at += 1;
+        }
+        if at < id.0 {
+            return None;
+        }
+        let index = usize::try_from(id.0 - start).ok()?;
+        core_reducer::links::link_at(&rows, index, col)
     }
 
     pub fn settings(&self, settings_view: RenderSettings) {

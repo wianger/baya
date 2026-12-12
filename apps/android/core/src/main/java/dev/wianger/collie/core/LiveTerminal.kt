@@ -229,10 +229,20 @@ class LiveTerminal internal constructor(
 
     fun pinchEnd() = view.pinchEnd()
 
+    /**
+     * Moves the picture [dx] right and the rows [dy] down, toward history:
+     * how far down they went. Less than [dy] means an edge.
+     */
     fun pan(
         dx: Float,
         dy: Float,
-    ) = view.pan(dx, dy)
+    ): Float = view.pan(dx, dy)
+
+    /** The address of the link at [x], [y], if there is one. */
+    fun linkAt(
+        x: Float,
+        y: Float,
+    ): String? = view.linkAt(x, y)
 
     fun settings(
         fontPx: Int,

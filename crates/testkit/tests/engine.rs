@@ -25,7 +25,7 @@ use collied::daemon::Handle;
 use core_reducer::{SessionView, TimelineItem};
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, ImageRef, Role};
-use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId};
+use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, TermId};
 use core_schema::worker::WorkerReply;
 use isolated::Isolated;
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
@@ -451,12 +451,52 @@ async fn the_engine_runs_and_watches_a_terminal() {
     assert_eq!(until(&mut updates, shows("ready")).await, (40, 10));
     engine.input(host, term, b"typed\r".to_vec());
     until(&mut updates, shows("got typed")).await;
+
+    history_comes_back(&engine, &mut updates, host, term).await;
     engine.kill(host, term);
     until(&mut updates, |u| match u {
         Update::Detached { term: t, .. } => (*t == term).then_some(()),
         _ => None,
     })
     .await;
+}
+
+/// Rows that scrolled off come back as history, asked for where the view
+/// looks.
+async fn history_comes_back(engine: &Engine, updates: &mut Updates, host: DeviceId, term: TermId) {
+    for i in 0..15 {
+        engine.input(host, term, format!("h{i}\r").into_bytes());
+    }
+    let history = until(updates, |u| match u {
+        Update::Screen { screen, .. }
+            if screen
+                .lines
+                .iter()
+                .any(|r| row_text(r).trim_end() == "got h14") =>
+        {
+            Some(screen.history)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(history.top > history.first, "{history:?}");
+    engine.look(host, term, history.first, history.top);
+    let held = until(updates, |u| match u {
+        Update::Backlog { backlog, .. } => {
+            let text = |id: u64| {
+                backlog
+                    .row(core_schema::term::RowId(id))
+                    .map(|(row, _)| row_text(row).trim_end().to_owned())
+            };
+            let all: Vec<String> = (history.first.0..history.top.0).filter_map(text).collect();
+            (all.len() as u64 == history.top.0 - history.first.0).then_some(all)
+        }
+        _ => None,
+    })
+    .await;
+    for line in ["ready", "got typed", "got h0"] {
+        assert!(held.iter().any(|l| l == line), "{line} not in {held:#?}");
+    }
 }
 
 /// The desktop's three calls reach the host's streamer and come back as

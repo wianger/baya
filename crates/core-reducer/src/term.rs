@@ -144,7 +144,7 @@ fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
 
 /// Style IDs are immutable once defined: redefining one differently would
 /// silently restyle cells drawn earlier.
-fn add_styles(
+pub(crate) fn add_styles(
     table: &mut BTreeMap<StyleId, Style>,
     entries: Vec<StyleEntry>,
 ) -> Result<(), &'static str> {
@@ -159,7 +159,11 @@ fn add_styles(
     Ok(())
 }
 
-fn check_row(row: &Row, cols: u16, styles: &BTreeMap<StyleId, Style>) -> Result<(), &'static str> {
+pub(crate) fn check_row(
+    row: &Row,
+    cols: u16,
+    styles: &BTreeMap<StyleId, Style>,
+) -> Result<(), &'static str> {
     if row.columns() != usize::from(cols) {
         return Err("row width differs from cols");
     }

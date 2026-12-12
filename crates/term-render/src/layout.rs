@@ -9,8 +9,10 @@
     reason = "grid pixels: pixel sizes and positions stay far below 2^23"
 )]
 
-use core_reducer::Screen;
-use core_schema::term::{CellWidth, CursorShape, Row, Style, Underline};
+use std::collections::BTreeMap;
+
+use core_schema::ids::StyleId;
+use core_schema::term::{CellWidth, Cursor, CursorShape, Row, Style, Underline};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -118,6 +120,59 @@ impl std::fmt::Debug for Layout {
     }
 }
 
+/// What a build draws: rows, each with the style of each of its runs, and
+/// the cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Grid {
+    pub(crate) cols: u16,
+    pub(crate) rows: Vec<(Row, Vec<Style>)>,
+    /// Its row counted in `rows`; `None` while it is not among them.
+    pub(crate) cursor: Option<Cursor>,
+}
+
+#[cfg(test)]
+impl Grid {
+    /// The screen as it is.
+    pub(crate) fn live(screen: &core_reducer::Screen) -> Self {
+        Self {
+            cols: screen.cols,
+            rows: screen
+                .lines
+                .iter()
+                .map(|row| styled(row, &screen.styles))
+                .collect(),
+            cursor: Some(screen.cursor),
+        }
+    }
+}
+
+/// `row` with the style of each of its runs, from `styles`.
+pub(crate) fn styled(row: &Row, styles: &BTreeMap<StyleId, Style>) -> (Row, Vec<Style>) {
+    let resolved = row
+        .runs
+        .iter()
+        .map(|r| styles.get(&r.cell.style).copied().unwrap_or(DEFAULT_STYLE))
+        .collect();
+    (row.clone(), resolved)
+}
+
+/// A row of `cols` blank cells.
+pub(crate) fn blank(cols: u16) -> (Row, Vec<Style>) {
+    let row = Row {
+        runs: vec![core_schema::term::Run {
+            cell: core_schema::term::Cell {
+                grapheme: String::new(),
+                width: CellWidth::Narrow,
+                style: StyleId(0),
+            },
+            count: cols,
+        }],
+        wrapped: false,
+        links: Vec::new(),
+    };
+    (row, vec![DEFAULT_STYLE])
+}
+
 /// Which parts changed in a build.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Changed {
@@ -160,34 +215,18 @@ impl Layout {
 
     pub(crate) fn build(
         &mut self,
-        screen: &Screen,
+        grid: Grid,
         overlay: &Overlay,
         tools: &mut Tools<'_>,
     ) -> Changed {
         let mut changed = Changed::default();
-        if self.cols != screen.cols || self.rows.len() != usize::from(screen.rows) {
-            self.cols = screen.cols;
-            self.rows = (0..screen.rows).map(|_| RowCache::default()).collect();
+        if self.cols != grid.cols || self.rows.len() != grid.rows.len() {
+            self.cols = grid.cols;
+            self.rows = grid.rows.iter().map(|_| RowCache::default()).collect();
             changed.all = true;
         }
-        let sources: Vec<(Row, Vec<Style>)> = screen
-            .lines
-            .iter()
-            .map(|row| {
-                let styles = row
-                    .runs
-                    .iter()
-                    .map(|r| {
-                        screen
-                            .styles
-                            .get(&r.cell.style)
-                            .copied()
-                            .unwrap_or(DEFAULT_STYLE)
-                    })
-                    .collect();
-                (row.clone(), styles)
-            })
-            .collect();
+        let overlay_quads = build_overlay(&grid, overlay, tools);
+        let sources = grid.rows;
         tools.atlas.begin_frame();
         // What stays on screen keeps its slots before anything new is drawn.
         for (cache, source) in self.rows.iter().zip(&sources) {
@@ -212,7 +251,6 @@ impl Layout {
         }
         let ch = tools.fonts.metrics.cell_h;
         let before: Vec<usize> = self.overlay.iter().flat_map(|q| q.rows(ch)).collect();
-        let overlay_quads = build_overlay(screen, overlay, tools);
         if overlay_quads != self.overlay {
             changed.overlay_rows = before;
             changed
@@ -386,15 +424,16 @@ fn decorate(
     }
 }
 
-/// The cell at `col` of `row`: where it starts, how wide, and what it holds.
-fn cell_at(row: &Row, col: u16) -> Option<(u16, u32, &core_schema::term::Cell)> {
+/// The cell at `col` of `row`: where it starts, how wide, what it holds,
+/// and its run.
+fn cell_at(row: &Row, col: u16) -> Option<(u16, u32, &core_schema::term::Cell, usize)> {
     let mut at = 0u16;
-    for run in &row.runs {
+    for (i, run) in row.runs.iter().enumerate() {
         let w = run.cell.width.columns() as u16;
         let span = run.count * w;
         if col < at + span {
             let start = at + (col - at) / w * w;
-            return Some((start, u32::from(w), &run.cell));
+            return Some((start, u32::from(w), &run.cell, i));
         }
         at += span;
     }
@@ -402,24 +441,29 @@ fn cell_at(row: &Row, col: u16) -> Option<(u16, u32, &core_schema::term::Cell)> 
 }
 
 #[expect(clippy::many_single_char_names, reason = "geometry: x, y, w, h, t")]
-fn build_overlay(screen: &Screen, overlay: &Overlay, tools: &mut Tools<'_>) -> Vec<Quad> {
+fn build_overlay(grid: &Grid, overlay: &Overlay, tools: &mut Tools<'_>) -> Vec<Quad> {
     let m = tools.fonts.metrics;
     let theme = *tools.theme;
     let mut quads = Vec::new();
-    let cursor = screen.cursor;
-    let Some(row) = screen.lines.get(usize::from(cursor.row)) else {
+    let Some(cursor) = grid.cursor else {
+        return quads;
+    };
+    let Some((row, styles)) = grid.rows.get(usize::from(cursor.row)) else {
         return quads;
     };
     let y = u32::from(cursor.row) * m.cell_h;
     if !overlay.preedit.is_empty() {
-        preedit(&mut quads, screen, &overlay.preedit, y, tools);
+        preedit(&mut quads, grid.cols, cursor, &overlay.preedit, y, tools);
         return quads;
     }
     if !cursor.visible || (cursor.blinking && overlay.focused && !overlay.blink_on) {
         return quads;
     }
     let (start, cols, cell) =
-        cell_at(row, cursor.col).map_or((cursor.col, 1, None), |(s, w, c)| (s, w, Some(c)));
+        cell_at(row, cursor.col).map_or((cursor.col, 1, None), |(s, w, c, i)| {
+            let style = styles.get(i).copied().unwrap_or(DEFAULT_STYLE);
+            (s, w, Some((c, style)))
+        });
     let (x, w) = (u32::from(start) * m.cell_w, cols * m.cell_w);
     let color = Rgba::opaque(theme.cursor);
     let shape = if overlay.focused {
@@ -431,20 +475,15 @@ fn build_overlay(screen: &Screen, overlay: &Overlay, tools: &mut Tools<'_>) -> V
     match shape {
         CursorShape::Block => {
             quads.push(Quad::solid(x, y, w, m.cell_h, color));
-            if let Some(cell) = cell.filter(|c| !c.grapheme.is_empty()) {
-                let style = screen
-                    .styles
-                    .get(&cell.style)
-                    .copied()
-                    .unwrap_or(DEFAULT_STYLE);
-                if let Some(placed) = glyph(&cell.grapheme, slant(&style), cols, tools) {
-                    let tint = if placed.slot.kind == Kind::Color {
-                        Rgba([255; 4])
-                    } else {
-                        Rgba::opaque(theme.cursor_text)
-                    };
-                    quads.push(Quad::glyph(x, y, placed, tint));
-                }
+            if let Some((cell, style)) = cell.filter(|(c, _)| !c.grapheme.is_empty())
+                && let Some(placed) = glyph(&cell.grapheme, slant(&style), cols, tools)
+            {
+                let tint = if placed.slot.kind == Kind::Color {
+                    Rgba([255; 4])
+                } else {
+                    Rgba::opaque(theme.cursor_text)
+                };
+                quads.push(Quad::glyph(x, y, placed, tint));
             }
         }
         CursorShape::BlockHollow => {
@@ -464,7 +503,14 @@ fn build_overlay(screen: &Screen, overlay: &Overlay, tools: &mut Tools<'_>) -> V
 
 /// Text being composed, at the cursor, underlined, with a bar after it;
 /// pulled left when it would run off the row.
-fn preedit(quads: &mut Vec<Quad>, screen: &Screen, text: &str, y: u32, tools: &mut Tools<'_>) {
+fn preedit(
+    quads: &mut Vec<Quad>,
+    cols: u16,
+    cursor: Cursor,
+    text: &str,
+    y: u32,
+    tools: &mut Tools<'_>,
+) {
     let m = tools.fonts.metrics;
     let theme = *tools.theme;
     let graphemes: Vec<(&str, u32)> = text
@@ -472,8 +518,8 @@ fn preedit(quads: &mut Vec<Quad>, screen: &Screen, text: &str, y: u32, tools: &m
         .map(|g| (g, u32::try_from(g.width().clamp(1, 2)).unwrap_or(1)))
         .collect();
     let total: u32 = graphemes.iter().map(|(_, w)| w).sum();
-    let cols = u32::from(screen.cols);
-    let start = u32::from(screen.cursor.col).min(cols.saturating_sub(total));
+    let cols = u32::from(cols);
+    let start = u32::from(cursor.col).min(cols.saturating_sub(total));
     let x0 = start * m.cell_w;
     let width = total.min(cols) * m.cell_w;
     let fg = Rgba::opaque(theme.fg);
@@ -514,6 +560,7 @@ fn preedit(quads: &mut Vec<Quad>, screen: &Screen, text: &str, y: u32, tools: &m
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 
+    use core_reducer::Screen;
     use core_schema::ids::{StyleId, TermId};
     use core_schema::term::{Cell, Color, Cursor, Run, TermModes};
 
@@ -626,16 +673,16 @@ pub(crate) mod tests {
             preedit: String::new(),
         };
         let mut s = screen(vec![line("ab", 4), line("cd", 4)], 4, vec![(1, red_bg())]);
-        let first = layout.build(&s, &overlay, &mut kit.tools());
+        let first = layout.build(Grid::live(&s), &overlay, &mut kit.tools());
         assert!(first.all);
         assert_eq!(first.rows, [0, 1]);
         // Two glyphs, no background (default).
         assert_eq!(layout.row(0).len(), 2);
-        let again = layout.build(&s, &overlay, &mut kit.tools());
+        let again = layout.build(Grid::live(&s), &overlay, &mut kit.tools());
         assert_eq!(again, Changed::default());
         // A style the second row uses changes: only it is built again.
         s.lines[1].runs[0].cell.style = StyleId(1);
-        let changed = layout.build(&s, &overlay, &mut kit.tools());
+        let changed = layout.build(Grid::live(&s), &overlay, &mut kit.tools());
         assert_eq!(changed.rows, [1]);
         // The new background comes first, under the glyphs.
         assert_eq!(layout.row(1)[0].what, SOLID);
@@ -646,7 +693,12 @@ pub(crate) mod tests {
                 ..DEFAULT_STYLE
             },
         );
-        assert_eq!(layout.build(&s, &overlay, &mut kit.tools()).rows, [1]);
+        assert_eq!(
+            layout
+                .build(Grid::live(&s), &overlay, &mut kit.tools())
+                .rows,
+            [1]
+        );
     }
 
     #[test]
@@ -670,7 +722,7 @@ pub(crate) mod tests {
             },
         ];
         let s = screen(vec![row], 6, vec![(1, underlined)]);
-        layout.build(&s, &Overlay::default(), &mut kit.tools());
+        layout.build(Grid::live(&s), &Overlay::default(), &mut kit.tools());
         let quads = layout.row(0);
         let cw = kit.fonts.metrics.cell_w as f32;
         let solids: Vec<&Quad> = quads.iter().filter(|q| q.what == SOLID).collect();
@@ -699,7 +751,7 @@ pub(crate) mod tests {
             blink_on: true,
             preedit: String::new(),
         };
-        layout.build(&s, &shown, &mut kit.tools());
+        layout.build(Grid::live(&s), &shown, &mut kit.tools());
         let m = kit.fonts.metrics;
         let block = layout.overlay()[0];
         assert_eq!(
@@ -711,7 +763,7 @@ pub(crate) mod tests {
             focused: false,
             ..shown.clone()
         };
-        layout.build(&s, &unfocused, &mut kit.tools());
+        layout.build(Grid::live(&s), &unfocused, &mut kit.tools());
         assert_eq!(layout.overlay().len(), 4);
         // Blinking, in its hidden phase: nothing.
         s.cursor.blinking = true;
@@ -719,7 +771,7 @@ pub(crate) mod tests {
             blink_on: false,
             ..shown
         };
-        let changed = layout.build(&s, &hidden, &mut kit.tools());
+        let changed = layout.build(Grid::live(&s), &hidden, &mut kit.tools());
         assert_eq!(layout.overlay(), []);
         assert_eq!(changed.overlay_rows, [0]);
     }
@@ -735,7 +787,7 @@ pub(crate) mod tests {
             blink_on: true,
             preedit: "nihao".to_owned(),
         };
-        layout.build(&s, &composing, &mut kit.tools());
+        layout.build(Grid::live(&s), &composing, &mut kit.tools());
         let m = kit.fonts.metrics;
         let bg = layout.overlay()[0];
         // Five columns wide, pulled left from column 4 to column 1.

@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use core_reducer::backlog::Backlog;
 use core_reducer::{TermOutcome, Terminal};
 use core_schema::ids::{DeviceId, TermId};
-use core_schema::term::{TermDown, TermFrame, TermUp};
+use core_schema::term::{RowId, RowsRefused, TermDown, TermFrame, TermRows, TermUp};
 
 use super::{Dialer, State, Update, log};
 
@@ -53,11 +54,21 @@ pub(crate) enum TermMsg {
         host: DeviceId,
         term: TermId,
     },
+    /// The view shows rows `from..to` of history.
+    Look {
+        host: DeviceId,
+        term: TermId,
+        from: RowId,
+        to: RowId,
+    },
 }
 
 struct Watched {
     screen: Terminal,
     dirty: bool,
+    /// The history near the view.
+    backlog: Backlog,
+    backlog_dirty: bool,
 }
 
 #[derive(Default)]
@@ -106,6 +117,8 @@ impl<D: Dialer> State<D> {
                     Watched {
                         screen: Terminal::default(),
                         dirty: false,
+                        backlog: Backlog::default(),
+                        backlog_dirty: false,
                     },
                 );
                 self.send_term(host, TermUp::Attach { term });
@@ -133,6 +146,45 @@ impl<D: Dialer> State<D> {
             TermMsg::Kill { host, term } => {
                 self.send_term(host, TermUp::Kill { term });
             }
+            TermMsg::Look {
+                host,
+                term,
+                from,
+                to,
+            } => {
+                let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
+                    return;
+                };
+                for ask in watched.backlog.look(from, to) {
+                    if !self.ask_rows(host, term, ask) {
+                        self.rows_answered(
+                            host,
+                            term,
+                            ask.from,
+                            Err(RowsRefused::Unavailable(format!("{host} is not linked"))),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The answer to rows asked of `term` from `from`.
+    pub(super) fn rows_answered(
+        &mut self,
+        host: DeviceId,
+        term: TermId,
+        from: RowId,
+        answer: Result<TermRows, RowsRefused>,
+    ) {
+        let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
+            return;
+        };
+        let before = watched.backlog.history();
+        let more = watched.backlog.took(from, answer);
+        if more || watched.backlog.history() != before {
+            watched.backlog_dirty = true;
+            self.schedule_flush();
         }
     }
 
@@ -173,6 +225,12 @@ impl<D: Dialer> State<D> {
         match outcome {
             TermOutcome::Applied => {
                 watched.dirty = true;
+                if let Some(screen) = watched.screen.screen()
+                    && watched.backlog.history() != Some(screen.history)
+                {
+                    watched.backlog.follow(screen.history, screen.cols);
+                    watched.backlog_dirty = true;
+                }
                 self.schedule_flush();
             }
             TermOutcome::NeedSnapshot => {
@@ -191,6 +249,14 @@ impl<D: Dialer> State<D> {
     pub(super) fn flush_screens(&mut self) {
         let mut told = Vec::new();
         for ((host, term), watched) in &mut self.terms.attached {
+            // History first: the screen that moves it is drawn with it.
+            if std::mem::take(&mut watched.backlog_dirty) {
+                told.push(Update::Backlog {
+                    host: *host,
+                    term: *term,
+                    backlog: Arc::new(watched.backlog.clone()),
+                });
+            }
             if std::mem::take(&mut watched.dirty)
                 && let Some(screen) = watched.screen.screen()
             {
@@ -225,6 +291,12 @@ impl<D: Dialer> State<D> {
     }
 
     pub(super) fn terms_unlinked(&mut self, host: DeviceId) {
+        // Rows asked over the link that went are never answered.
+        for ((h, _), watched) in &mut self.terms.attached {
+            if *h == host {
+                watched.backlog.unasked();
+            }
+        }
         let runs: Vec<(DeviceId, u32)> = self
             .terms
             .runs

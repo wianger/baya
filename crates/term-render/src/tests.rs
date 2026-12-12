@@ -241,7 +241,7 @@ fn the_gpu_draws_what_the_cpu_draws() {
         preedit: String::new(),
     };
     let changed = layout.build(
-        &s,
+        crate::layout::Grid::live(&s),
         &overlay,
         &mut Tools {
             fonts: &mut fonts,

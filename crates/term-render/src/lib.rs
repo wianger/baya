@@ -11,6 +11,7 @@ mod gpu;
 mod layout;
 mod raster;
 mod renderer;
+mod scroll;
 mod view;
 
 pub use atlas::AtlasStats;

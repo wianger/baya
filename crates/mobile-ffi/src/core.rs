@@ -401,6 +401,11 @@ impl Teller {
                 Err(why) => l.on_term_started(ticket, None, Some(why)),
             },
             Update::Screen { host, term, screen } => self.views.screen(host, term, screen),
+            Update::Backlog {
+                host,
+                term,
+                backlog,
+            } => self.views.backlog(host, term, backlog),
             Update::Detached { host, term, why } => {
                 l.on_term_detached(host.to_string(), term.0, why);
             }

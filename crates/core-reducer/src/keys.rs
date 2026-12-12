@@ -218,9 +218,77 @@ pub fn typed(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
 }
 
+/// One notch of the wheel over cell `col`, `row` (from 0), `up` toward
+/// what came before: what a program on the alternate screen hears of it. A
+/// program that reports the mouse gets a wheel button (SGR when it asked,
+/// else the legacy bytes, which stop at column and row 223); with
+/// alternate scroll (1007), cursor keys; otherwise nothing: there is no
+/// history on the alternate screen to show.
+#[must_use]
+pub fn wheel(up: bool, col: u16, row: u16, screen: TermModes) -> Vec<u8> {
+    let bits = screen.bits;
+    if bits & TermModes::ALT_SCREEN == 0 {
+        return Vec::new();
+    }
+    let reports = TermModes::MOUSE_X10
+        | TermModes::MOUSE_NORMAL
+        | TermModes::MOUSE_BUTTON
+        | TermModes::MOUSE_ANY;
+    let button: u8 = if up { 64 } else { 65 };
+    if bits & reports != 0 {
+        if bits & TermModes::MOUSE_SGR != 0 {
+            return format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes();
+        }
+        let at = |n: u16| u8::try_from(n.saturating_add(33).min(255)).unwrap_or(255);
+        return vec![0x1b, b'[', b'M', 32 + button, at(col), at(row)];
+    }
+    if bits & TermModes::ALT_SCROLL != 0 {
+        return encode(
+            if up { Key::Up } else { Key::Down },
+            Mods::default(),
+            screen,
+        );
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_reaches_a_program_on_the_alternate_screen() {
+        let alt = |bits| TermModes {
+            bits: TermModes::ALT_SCREEN | bits,
+            kitty_keyboard: 0,
+        };
+        assert_eq!(wheel(true, 0, 0, LEGACY), b"");
+        assert_eq!(wheel(true, 0, 0, alt(0)), b"");
+        assert_eq!(
+            wheel(
+                true,
+                4,
+                2,
+                alt(TermModes::MOUSE_NORMAL | TermModes::MOUSE_SGR)
+            ),
+            b"\x1b[<64;5;3M"
+        );
+        assert_eq!(
+            wheel(false, 4, 2, alt(TermModes::MOUSE_ANY)),
+            [0x1b, b'[', b'M', 97, 37, 35]
+        );
+        assert_eq!(wheel(false, 400, 2, alt(TermModes::MOUSE_ANY))[4], 255);
+        assert_eq!(wheel(true, 0, 0, alt(TermModes::ALT_SCROLL)), b"\x1b[A");
+        assert_eq!(
+            wheel(
+                false,
+                0,
+                0,
+                alt(TermModes::ALT_SCROLL | TermModes::APP_CURSOR_KEYS)
+            ),
+            b"\x1bOB"
+        );
+    }
 
     const LEGACY: TermModes = TermModes {
         bits: 0,

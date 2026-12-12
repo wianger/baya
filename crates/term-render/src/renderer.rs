@@ -17,14 +17,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use core_reducer::Screen;
+use core_reducer::backlog::Backlog;
+use core_schema::term::{RowId, TermModes};
 
 use crate::atlas::{Atlas, AtlasStats};
 use crate::color::Theme;
 use crate::cpu::{Canvas, Picture, Place};
 use crate::font::{BadFont, Bundled, Fallback, Fonts};
 use crate::gpu::{AtlasLimits, Gpu, Transform};
-use crate::layout::{Changed, Layout, Overlay, Tools};
+use crate::layout::{Changed, Grid, Layout, Overlay, Tools, blank, styled};
 use crate::raster::Raster;
+use crate::scroll::{Bounds, Vertical};
 use crate::view::{self, View};
 
 /// A native window and its display, as wgpu needs both.
@@ -99,16 +102,34 @@ pub trait Events: Send + Sync + 'static {
 }
 
 enum Cmd {
-    Attach { window: Window, size: (u32, u32) },
-    Canvas { size: (u32, u32) },
-    Resize { size: (u32, u32) },
-    Detach { done: mpsc::Sender<()> },
+    Attach {
+        window: Window,
+        size: (u32, u32),
+    },
+    Canvas {
+        size: (u32, u32),
+    },
+    Resize {
+        size: (u32, u32),
+    },
+    Detach {
+        done: mpsc::Sender<()>,
+    },
     Screen(Arc<Screen>),
+    Backlog(Arc<Backlog>),
     Preedit(String),
     Focus(bool),
-    Pinch { scale: f32, x: f32, y: f32 },
+    Pinch {
+        scale: f32,
+        x: f32,
+        y: f32,
+    },
     PinchEnd,
-    Pan { dx: f32, dy: f32 },
+    Pan {
+        dx: f32,
+    },
+    /// The view moved up or down.
+    Scrolled,
     Settings(Settings),
     Stop,
 }
@@ -118,6 +139,10 @@ struct Shared {
     diagnostics: Diagnostics,
     /// The person's cell size: what a takeover sizes the host's grid by.
     cell: (u32, u32),
+    /// Up and down, moved by the caller and drawn by the thread.
+    vertical: Vertical,
+    /// Across, as last drawn: the grid's left edge and the cell width.
+    across: (f32, u32),
 }
 
 /// A terminal view's renderer.
@@ -156,6 +181,8 @@ impl Renderer {
         let shared = Arc::new(Mutex::new(Shared {
             diagnostics: Diagnostics::default(),
             cell: (m.cell_w, m.cell_h),
+            vertical: Vertical::default(),
+            across: (0.0, m.cell_w),
         }));
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(fonts, settings, events, Arc::clone(&shared));
@@ -208,6 +235,11 @@ impl Renderer {
         self.send(Cmd::Screen(screen));
     }
 
+    /// The history held near the view, drawn above the screen.
+    pub fn backlog(&self, backlog: Arc<Backlog>) {
+        self.send(Cmd::Backlog(backlog));
+    }
+
     /// Text the keyboard is composing, shown at the cursor.
     pub fn preedit(&self, text: String) {
         self.send(Cmd::Preedit(text));
@@ -227,8 +259,69 @@ impl Renderer {
         self.send(Cmd::PinchEnd);
     }
 
-    pub fn pan(&self, dx: f32, dy: f32) {
-        self.send(Cmd::Pan { dx, dy });
+    /// Moves the picture `dx` right and the rows `dy` down (toward
+    /// history), as far as they go: returns how far down they went. What
+    /// is left at an edge is the caller's.
+    #[must_use]
+    pub fn pan(&self, dx: f32, dy: f32) -> f32 {
+        let moved = lock(&self.shared).vertical.scroll(f64::from(dy));
+        if dx != 0.0 {
+            self.send(Cmd::Pan { dx });
+        }
+        if moved != 0.0 {
+            self.send(Cmd::Scrolled);
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "pixels")]
+        let moved = moved as f32;
+        moved
+    }
+
+    /// A row's height as last drawn, in pixels.
+    #[must_use]
+    pub fn cell_height(&self) -> f32 {
+        #[expect(clippy::cast_possible_truncation, reason = "pixels")]
+        let h = lock(&self.shared).vertical.bounds.cell_h as f32;
+        h
+    }
+
+    /// Follows the screen again, as typing does.
+    pub fn to_bottom(&self) {
+        let mut shared = lock(&self.shared);
+        if shared.vertical.top.take().is_some() {
+            drop(shared);
+            self.send(Cmd::Scrolled);
+        }
+    }
+
+    /// The row (numbered as history is) and column under point `x`, `y`
+    /// of the view, as last drawn.
+    #[must_use]
+    pub fn cell_at(&self, x: f32, y: f32) -> Option<(RowId, u16)> {
+        let shared = lock(&self.shared);
+        let (left, cell_w) = shared.across;
+        let v = shared.vertical;
+        if cell_w == 0 || v.bounds.cell_h <= 0.0 {
+            return None;
+        }
+        let col = ((x - left) / cell_w as f32).floor();
+        let row = (v.at() + f64::from(y) / v.bounds.cell_h).floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked to be in range first"
+        )]
+        let cell = (col >= 0.0 && col < f32::from(u16::MAX) && row >= 0.0 && row < v.end())
+            .then_some((RowId(row as u64), col as u16));
+        cell
+    }
+
+    /// The rows of history in view, `from..to`, while any are.
+    #[must_use]
+    pub fn history_shown(&self) -> Option<(RowId, RowId)> {
+        let vertical = lock(&self.shared).vertical;
+        let (from, to) = vertical.shown();
+        let screen = vertical.bounds.screen;
+        (from < screen && !vertical.bounds.alt).then(|| (RowId(from), RowId(to.min(screen))))
     }
 
     pub fn settings(&self, settings: Settings) {
@@ -292,8 +385,11 @@ struct Worker {
     events: Arc<dyn Events>,
     shared: Arc<Mutex<Shared>>,
     screen: Option<Arc<Screen>>,
+    backlog: Option<Arc<Backlog>>,
     overlay: Overlay,
     view: View,
+    /// Where the grid's first row is drawn, up and down: a part of a row.
+    offset_y: f32,
     target: Target,
     window: Option<Window>,
     size: (u32, u32),
@@ -342,6 +438,8 @@ impl Worker {
             events,
             shared,
             screen: None,
+            backlog: None,
+            offset_y: 0.0,
             overlay: Overlay {
                 focused: false,
                 blink_on: true,
@@ -484,6 +582,8 @@ impl Worker {
                 }
                 self.screen = Some(screen);
             }
+            Cmd::Backlog(backlog) => self.backlog = Some(backlog),
+            Cmd::Scrolled => self.all = true,
             Cmd::Preedit(text) => {
                 self.overlay.preedit = text;
                 self.follow = true;
@@ -495,9 +595,8 @@ impl Worker {
             }
             Cmd::Pinch { scale, x, y } => self.view.pinch = Some((scale, x, y)),
             Cmd::PinchEnd => self.end_pinch(),
-            Cmd::Pan { dx, dy } => {
+            Cmd::Pan { dx } => {
                 self.view.x += dx;
-                self.view.y += dy;
                 self.all = true;
             }
             Cmd::Settings(settings) => {
@@ -702,7 +801,19 @@ impl Worker {
             after.cell_h as f32 / before.cell_h as f32,
         );
         self.view.x = fx - (fx - self.view.x) * rx;
-        self.view.y = fy - (fy - self.view.y) * ry;
+        {
+            // The row under the fingers stays under them.
+            let mut shared = lock(&self.shared);
+            let v = &mut shared.vertical;
+            let at = v.at();
+            let fingers = f64::from(fy - self.offset_y) / f64::from(before.cell_h.max(1));
+            let scaled = f64::from(fy) / (f64::from(before.cell_h) * f64::from(ry)).max(1.0);
+            v.bounds.cell_h = f64::from(after.cell_h);
+            let now = at + fingers - scaled;
+            v.top = Some(now);
+            let bounds = v.bounds;
+            v.update(bounds);
+        }
         if px != before.px {
             self.resize_font(px);
         }
@@ -732,13 +843,14 @@ impl Worker {
                 if px != self.fonts.metrics.px {
                     self.resize_font(px);
                 }
+                let grid = self.compose(&screen);
                 let mut tools = Tools {
                     fonts: &mut self.fonts,
                     raster: &mut self.raster,
                     atlas: &mut self.atlas,
                     theme: &self.settings.theme,
                 };
-                let changed = self.layout.build(&screen, &self.overlay, &mut tools);
+                let changed = self.layout.build(grid, &self.overlay, &mut tools);
                 self.place(&screen, changed.all);
                 changed
             }
@@ -759,7 +871,7 @@ impl Worker {
                 canvas.upload(&uploads);
                 let place = Place {
                     x: self.view.x,
-                    y: self.view.y,
+                    y: self.offset_y,
                 };
                 if all {
                     canvas.draw(&self.layout, None, m.cell_h, place, bg);
@@ -782,27 +894,94 @@ impl Worker {
         self.refresh_diagnostics();
     }
 
-    /// Keeps the grid in the view and, when asked, the cursor too.
+    /// The rows in view: history held near it (blank where it is not
+    /// held yet), then the screen, starting at the row at the view's top.
+    /// Follows the cursor when asked, unless history is being read.
+    fn compose(&mut self, screen: &Screen) -> Grid {
+        let m = self.fonts.metrics;
+        let alt = screen.modes.bits & TermModes::ALT_SCREEN != 0;
+        let mut shared = lock(&self.shared);
+        let v = &mut shared.vertical;
+        v.update(Bounds {
+            generation: screen.history.generation,
+            first: screen.history.first.0,
+            screen: screen.history.top.0,
+            rows: screen.rows,
+            cell_h: f64::from(m.cell_h),
+            view_h: f64::from(self.size.1),
+            alt,
+        });
+        if self.follow {
+            v.reveal(screen.cursor.row);
+        }
+        let (at, start, end) = (v.at(), v.start(), v.end());
+        drop(shared);
+        let first = at.floor();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a part of a row, in pixels"
+        )]
+        let offset = (-(at - first) * f64::from(m.cell_h)) as f32;
+        if offset.to_bits() != self.offset_y.to_bits() {
+            self.offset_y = offset;
+            self.all = true;
+        }
+        let shown = (f64::from(self.size.1) / f64::from(m.cell_h.max(1))).ceil() + 1.0;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "row numbers, far below 2^52"
+        )]
+        let (first, count) = (first as u64, (shown.min(end - start)).max(0.0) as u64);
+        let top = screen.history.top.0;
+        let backlog = self.backlog.as_ref().filter(|b| {
+            b.history()
+                .is_some_and(|h| h.generation == screen.history.generation)
+        });
+        let rows = (first..first + count)
+            .map(|row| {
+                if row >= top {
+                    let line = usize::try_from(row - top).unwrap_or(usize::MAX);
+                    screen
+                        .lines
+                        .get(line)
+                        .map_or_else(|| blank(screen.cols), |l| styled(l, &screen.styles))
+                } else {
+                    backlog
+                        .and_then(|b| b.row(RowId(row)))
+                        .map_or_else(|| blank(screen.cols), |(r, styles)| styled(r, styles))
+                }
+            })
+            .collect();
+        let cursor_row = (top + u64::from(screen.cursor.row))
+            .checked_sub(first)
+            .filter(|r| *r < count)
+            .and_then(|r| u16::try_from(r).ok());
+        Grid {
+            cols: screen.cols,
+            rows,
+            cursor: cursor_row.map(|row| core_schema::term::Cursor {
+                row,
+                ..screen.cursor
+            }),
+        }
+    }
+
+    /// Keeps the grid in the view across and, when asked, the cursor too.
     fn place(&mut self, screen: &Screen, resized: bool) {
         let m = self.fonts.metrics;
-        let grid = (
-            f32::from(screen.cols) * m.cell_w as f32,
-            f32::from(screen.rows) * m.cell_h as f32,
-        );
-        let view_size = (self.size.0 as f32, self.size.1 as f32);
+        let grid = f32::from(screen.cols) * m.cell_w as f32;
+        let view = self.size.0 as f32;
         if std::mem::take(&mut self.follow) || resized {
             let x0 = f32::from(screen.cursor.col) * m.cell_w as f32;
-            let y0 = f32::from(screen.cursor.row) * m.cell_h as f32;
-            self.view.x = view::reveal(self.view.x, x0, x0 + m.cell_w as f32, view_size.0);
-            self.view.y = view::reveal(self.view.y, y0, y0 + m.cell_h as f32, view_size.1);
+            self.view.x = view::reveal(self.view.x, x0, x0 + m.cell_w as f32, view);
         }
-        let x = view::clamp(self.view.x, grid.0, view_size.0);
-        let y = view::clamp(self.view.y, grid.1, view_size.1);
-        if (x, y) != (self.view.x, self.view.y) {
+        let x = view::clamp(self.view.x, grid, view);
+        if x.to_bits() != self.view.x.to_bits() {
             self.all = true;
         }
         self.view.x = x;
-        self.view.y = y;
+        lock(&self.shared).across = (x, m.cell_w);
     }
 
     fn transform(&self) -> Transform {
@@ -810,12 +989,12 @@ impl Worker {
             // Scaled about the fingers.
             Some((s, fx, fy)) => Transform {
                 x: fx + (self.view.x - fx) * s,
-                y: fy + (self.view.y - fy) * s,
+                y: fy + (self.offset_y - fy) * s,
                 scale: s,
             },
             None => Transform {
                 x: self.view.x,
-                y: self.view.y,
+                y: self.offset_y,
                 scale: 1.0,
             },
         }
@@ -963,4 +1142,125 @@ fn configure(
         return Err(format!("the surface does not configure: {e}"));
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use core_reducer::backlog::Backlog;
+    use core_schema::ids::StyleId;
+    use core_schema::term::{History, RowId, StyleEntry, TermRows};
+
+    use super::*;
+    use crate::color::tests::theme;
+    use crate::font::tests::{Nothing, bundled};
+    use crate::layout::tests::{line, screen};
+
+    /// Keeps the pictures a renderer hands out.
+    struct Pictures(Mutex<mpsc::Sender<Picture>>);
+
+    impl Events for Pictures {
+        fn backend(&self, _: Diagnostics) {}
+
+        fn picture(&self, picture: Picture) {
+            let _ = lock(&self.0).send(picture);
+        }
+    }
+
+    const COLS: u16 = 10;
+    const ROWS: u16 = 3;
+
+    /// A renderer on a canvas just the grid's size, and its pictures.
+    fn renderer() -> (Renderer, mpsc::Receiver<Picture>) {
+        let (tx, rx) = mpsc::channel();
+        let settings = Settings {
+            font_px: 20,
+            theme: theme(),
+            disabled: Vec::new(),
+        };
+        let renderer = Renderer::new(
+            &bundled(),
+            Box::new(Nothing),
+            settings,
+            Arc::new(Pictures(Mutex::new(tx))),
+        )
+        .unwrap();
+        let (w, h) = lock(&renderer.shared).cell;
+        renderer.canvas(u32::from(COLS) * w, u32::from(ROWS) * h);
+        (renderer, rx)
+    }
+
+    /// The last picture once none has come for a while.
+    fn settled(pictures: &mpsc::Receiver<Picture>) -> Picture {
+        let mut last = pictures.recv_timeout(Duration::from_secs(10)).unwrap();
+        while let Ok(next) = pictures.recv_timeout(Duration::from_millis(300)) {
+            last = next;
+        }
+        last
+    }
+
+    fn history(top: u64) -> History {
+        History {
+            generation: 7,
+            first: RowId(0),
+            top: RowId(top),
+        }
+    }
+
+    #[test]
+    fn scrolled_back_the_view_shows_history_above_the_screen() {
+        let texts = ["h0", "h1", "h2", "h3", "h4", "h5"];
+        let mut live = screen(
+            ["live0", "live1", "live2"]
+                .iter()
+                .map(|t| line(t, COLS))
+                .collect(),
+            COLS,
+            Vec::new(),
+        );
+        live.history = history(6);
+        let mut backlog = Backlog::default();
+        backlog.follow(live.history, COLS);
+        let ask = backlog.look(RowId(3), RowId(6))[0];
+        assert!(backlog.took(
+            ask.from,
+            Ok(TermRows {
+                generation: 7,
+                from: ask.from,
+                rows: texts.iter().map(|t| line(t, COLS)).collect(),
+                styles: vec![StyleEntry {
+                    id: StyleId(0),
+                    style: live.styles[&StyleId(0)],
+                }],
+            })
+        ));
+
+        let (scrolled, pictures) = renderer();
+        scrolled.backlog(Arc::new(backlog));
+        scrolled.screen(Arc::new(live.clone()));
+        settled(&pictures);
+        let (_, cell_h) = lock(&scrolled.shared).cell;
+        let rows = f32::from(ROWS) * cell_h as f32;
+        assert_eq!(scrolled.pan(0.0, rows), rows);
+        assert_eq!(scrolled.history_shown(), Some((RowId(3), RowId(6))));
+        let shown = settled(&pictures);
+
+        // What a screen holding those rows, its cursor out of sight, shows.
+        let (plain, expected) = renderer();
+        let mut old = screen(
+            ["h3", "h4", "h5"].iter().map(|t| line(t, COLS)).collect(),
+            COLS,
+            Vec::new(),
+        );
+        old.cursor.visible = false;
+        old.history = history(0);
+        plain.screen(Arc::new(old));
+        assert!(
+            shown == settled(&expected),
+            "history is not drawn where it belongs"
+        );
+
+        // Back down, the screen is followed again.
+        assert_eq!(scrolled.pan(0.0, -2.0 * rows), -rows);
+        assert_eq!(scrolled.history_shown(), None);
+    }
 }

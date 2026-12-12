@@ -1,7 +1,9 @@
 package dev.wianger.collie.feature.terminal
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
@@ -20,6 +22,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.widget.OverScroller
+import androidx.core.net.toUri
 import dev.wianger.collie.core.Key
 import dev.wianger.collie.core.LiveTerminal
 import dev.wianger.collie.core.Mods
@@ -120,9 +124,35 @@ internal class TerminalHostView(
         c.drawBitmap(shown, pictureRect, pictureRect, null)
     }
 
-    // Touch: a tap brings the keyboard, a drag pans, a pinch zooms.
+    // Touch: a tap opens a link or brings the keyboard, a drag pans and
+    // scrolls through history (flung, it goes on as lists do), a pinch
+    // zooms.
 
     private var pinchScale = 1f
+
+    /** The platform's fling, fed to the terminal frame by frame. */
+    private val fling = OverScroller(context)
+    private var flungTo = 0
+
+    private val flinging =
+        object : Runnable {
+            override fun run() {
+                if (!fling.computeScrollOffset()) return
+                val step = (fling.currY - flungTo).toFloat()
+                flungTo = fling.currY
+                // An edge stops it, as at the end of a list.
+                if (step != 0f && terminal.pan(0f, step) != step) {
+                    fling.forceFinished(true)
+                    return
+                }
+                postOnAnimation(this)
+            }
+        }
+
+    private fun stopFling() {
+        fling.forceFinished(true)
+        removeCallbacks(flinging)
+    }
 
     private val scaler =
         ScaleGestureDetector(
@@ -147,10 +177,27 @@ internal class TerminalHostView(
         GestureDetector(
             context,
             object : GestureDetector.SimpleOnGestureListener() {
-                override fun onDown(e: MotionEvent) = true
+                override fun onDown(e: MotionEvent): Boolean {
+                    stopFling()
+                    return true
+                }
 
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
-                    showKeyboard()
+                    val link = terminal.linkAt(e.x, e.y)
+                    if (link == null) showKeyboard() else open(link)
+                    return true
+                }
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (scaler.isInProgress) return false
+                    flungTo = 0
+                    fling.fling(0, 0, 0, velocityY.toInt(), 0, 0, Int.MIN_VALUE, Int.MAX_VALUE)
+                    postOnAnimation(flinging)
                     return true
                 }
 
@@ -166,6 +213,22 @@ internal class TerminalHostView(
                 }
             },
         )
+
+    /** Opens [link] where the system opens addresses. */
+    private fun open(link: String) {
+        val intent = Intent(Intent.ACTION_VIEW, link.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            // Nothing opens it: the tap does what a tap elsewhere does.
+            showKeyboard()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        stopFling()
+        super.onDetachedFromWindow()
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
