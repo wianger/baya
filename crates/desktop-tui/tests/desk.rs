@@ -567,3 +567,24 @@ fn a_search_without_an_index_says_why_and_esc_closes_it() {
     assert_eq!(press(&mut desk, KeyCode::Esc), NONE);
     assert_eq!((desk.search.is_none(), desk.focus), (true, Focus::Sessions));
 }
+
+#[test]
+fn a_refused_prompt_goes_back_into_the_input() {
+    let mut desk = Desk::default();
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "first");
+    assert_eq!(desk.key(key(KeyCode::Enter)).len(), 1);
+    typed(&mut desk, "second");
+    desk.unsent(id(1), "first", "the worker refused");
+    // Sent again as it was, with what was typed since after it.
+    assert_eq!(
+        desk.key(key(KeyCode::Enter)),
+        [Effect::Prompt {
+            session: id(1),
+            text: "first\nsecond".to_owned()
+        }]
+    );
+    let rows = screen(&desk, 80, 24);
+    assert!(shows(&rows, "not sent"), "{rows:#?}");
+}

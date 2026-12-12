@@ -6,13 +6,15 @@
 //! A scan every [`SCAN_EVERY`] finds new and deleted logs and workers that
 //! came or went. A session's log is read whole once; its worker, whenever
 //! one runs, is subscribed to from the last persisted event the desktop
-//! has, so it misses nothing and sees nothing twice.
+//! has, so it misses nothing and sees nothing twice. A log that changed
+//! while no worker of it was followed, as when one started and ended
+//! between two scans, is read on from there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use core_ports::{EventStore as _, PortError, SessionOrigin, WorkerEndpoint, WorkerIpc};
 use core_schema::event::Persisted;
@@ -27,6 +29,24 @@ use tokio::task::AbortHandle;
 
 /// How often the host is looked over for sessions and workers.
 pub const SCAN_EVERY: Duration = Duration::from_secs(1);
+
+/// Events read at a time when a log is read on.
+const READ_ON_PAGE: u32 = 512;
+
+/// When `session`'s log and its write-ahead file were last written, and
+/// their sizes: what shows that the log changed.
+type Written = [Option<(SystemTime, u64)>; 2];
+
+fn written(store: &StoreRoot, session: SessionId) -> Written {
+    let log = store.session_path(session);
+    let mut wal = log.clone().into_os_string();
+    wal.push("-wal");
+    [log, PathBuf::from(wal)].map(|path| {
+        std::fs::metadata(path)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok()
+    })
+}
 
 /// What the feed has to say.
 #[derive(Debug)]
@@ -110,6 +130,8 @@ struct Known {
     /// The newest persisted event passed on.
     seen: Arc<AtomicU64>,
     following: Option<AbortHandle>,
+    /// The log's files as of the last read.
+    written: Written,
 }
 
 impl Drop for Known {
@@ -183,6 +205,7 @@ where
                 self.load(session).await;
             }
         }
+        self.catch_up().await;
         let dir = self.workers_dir.clone();
         let found = match tokio::task::spawn_blocking(move || presence::scan(&dir)).await {
             Ok(Ok(found)) => found,
@@ -197,6 +220,8 @@ where
     }
 
     async fn load(&mut self, session: SessionId) {
+        // Before reading: a write meanwhile shows as a change next scan.
+        let written = written(&self.store, session);
         let store = self.store.clone();
         let opened = tokio::task::spawn_blocking(move || {
             SqliteEventStore::open(&store, session, Access::Reader)
@@ -231,6 +256,7 @@ where
             Known {
                 seen: Arc::new(AtomicU64::new(seen)),
                 following: None,
+                written,
             },
         );
         let _ = self.updates.send(Update::Loaded(Box::new(Loaded {
@@ -238,6 +264,71 @@ where
             events,
             touched,
         })));
+    }
+
+    /// Reads on the logs that changed while no worker of theirs was
+    /// followed.
+    async fn catch_up(&mut self) {
+        let unfollowed: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, k)| k.following.as_ref().is_none_or(AbortHandle::is_finished))
+            .map(|(id, _)| *id)
+            .collect();
+        for session in unfollowed {
+            let now = written(&self.store, session);
+            let Some(known) = self.sessions.get_mut(&session) else {
+                continue;
+            };
+            if now == known.written {
+                continue;
+            }
+            let after = Seq(known.seen.load(Ordering::SeqCst));
+            match self.read_on(session, after).await {
+                Ok(events) => {
+                    if let Some(known) = self.sessions.get_mut(&session) {
+                        known.written = now;
+                        for persisted in events {
+                            known
+                                .seen
+                                .fetch_max(persisted.updated_seq.0, Ordering::SeqCst);
+                            let _ = self.updates.send(Update::Said {
+                                session,
+                                body: Box::new(LiveBody::Event(persisted)),
+                            });
+                        }
+                    }
+                }
+                Err(e) => self.trouble(format!(
+                    "{}: {e}",
+                    self.store.session_path(session).display()
+                )),
+            }
+        }
+    }
+
+    /// What `session`'s log holds after `after`.
+    async fn read_on(&self, session: SessionId, after: Seq) -> Result<Vec<Persisted>, String> {
+        let store = self.store.clone();
+        let log = tokio::task::spawn_blocking(move || {
+            SqliteEventStore::open(&store, session, Access::Reader)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let mut events = Vec::new();
+        let mut after = after;
+        loop {
+            let page = log
+                .read_since(after, READ_ON_PAGE)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(last) = page.last().map(|p| p.updated_seq) else {
+                return Ok(events);
+            };
+            after = last;
+            events.extend(page);
+        }
     }
 
     /// Subscribes to `session`'s worker unless already following it.

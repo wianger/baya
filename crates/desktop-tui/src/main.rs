@@ -164,6 +164,12 @@ enum Happened {
     Found(u64, Result<Vec<core_ports::SearchHit>, String>),
     /// A call to a worker failed.
     Failed(String),
+    /// What was typed for a session was not taken.
+    Unsent {
+        session: SessionId,
+        text: String,
+        why: String,
+    },
 }
 
 /// The fastest the desktop redraws: 60 times a second.
@@ -314,6 +320,10 @@ async fn run(
                     desk.trouble(why);
                     Vec::new()
                 }
+                Happened::Unsent { session, text, why } => {
+                    desk.unsent(session, &text, &why);
+                    Vec::new()
+                }
             };
             for effect in effects {
                 match effect {
@@ -364,16 +374,23 @@ async fn run(
             if desk.quit {
                 return Ok(());
             }
-            next = if let Ok(happened) = rx.try_recv() {
-                Some(happened)
-            } else {
-                let due = drawn + FRAME_EVERY;
-                tokio::select! {
-                    happened = rx.recv(), if tokio::time::Instant::now() < due => happened,
-                    () = tokio::time::sleep_until(due) => None,
-                }
-            };
+            next = before(&mut rx, drawn + FRAME_EVERY).await;
         }
+    }
+}
+
+/// The next of what arrives before the frame `due`: none once it is due,
+/// however much more waits, so a steady stream never holds a frame back.
+async fn before<T>(rx: &mut mpsc::UnboundedReceiver<T>, due: tokio::time::Instant) -> Option<T> {
+    if tokio::time::Instant::now() >= due {
+        return None;
+    }
+    if let Ok(next) = rx.try_recv() {
+        return Some(next);
+    }
+    tokio::select! {
+        next = rx.recv() => next,
+        () = tokio::time::sleep_until(due) => None,
     }
 }
 
@@ -415,27 +432,25 @@ impl Outside {
             Effect::Prompt { session, text: t } => {
                 let mut id = [0; 16];
                 if let Err(e) = getrandom::fill(&mut id) {
-                    return desk.trouble(e.to_string());
+                    return desk.unsent(session, &t, &e.to_string());
                 }
-                (
-                    session,
-                    WorkerRequest::Prompt {
-                        id: PromptId(id),
-                        content: text(t),
-                    },
-                )
+                let request = WorkerRequest::Prompt {
+                    id: PromptId(id),
+                    content: text(t.clone()),
+                };
+                return self.send_typed(session, t, request, links, desk);
             }
             Effect::Steer {
                 session,
                 turn,
                 text: t,
-            } => (
-                session,
-                WorkerRequest::Steer {
+            } => {
+                let request = WorkerRequest::Steer {
                     turn,
-                    content: text(t),
-                },
-            ),
+                    content: text(t.clone()),
+                };
+                return self.send_typed(session, t, request, links, desk);
+            }
             Effect::Cancel { session, turn } => (session, WorkerRequest::Cancel { turn }),
             Effect::Resolve {
                 session,
@@ -469,5 +484,53 @@ impl Outside {
                 let _ = failed.send(Happened::Failed(feed::describe(&e)));
             }
         });
+    }
+
+    /// Sends what was typed for `session`: refused, it goes back to the
+    /// input.
+    fn send_typed(
+        &self,
+        session: SessionId,
+        typed: String,
+        request: WorkerRequest,
+        links: &std::collections::BTreeMap<SessionId, Link>,
+        desk: &mut Desk,
+    ) {
+        let Some(link) = links.get(&session).cloned() else {
+            return desk.unsent(session, &typed, "no worker runs this session");
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = link.call(request).await {
+                let _ = tx.send(Happened::Unsent {
+                    session,
+                    text: typed,
+                    why: feed::describe(&e),
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past its frame, the batch ends with more still waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_steady_stream_never_holds_a_frame_back() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for i in 0..100 {
+            tx.send(i).unwrap();
+        }
+        let due = tokio::time::Instant::now() + FRAME_EVERY;
+        assert_eq!(before(&mut rx, due).await, Some(0));
+        tokio::time::advance(FRAME_EVERY).await;
+        assert_eq!(before(&mut rx, due).await, None, "the frame waited");
+        // Nothing waiting: the frame comes when due.
+        let (_tx, mut empty) = mpsc::unbounded_channel::<u8>();
+        let due = tokio::time::Instant::now() + FRAME_EVERY;
+        assert_eq!(before(&mut empty, due).await, None);
+        assert!(tokio::time::Instant::now() >= due);
     }
 }

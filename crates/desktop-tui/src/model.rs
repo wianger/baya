@@ -715,6 +715,22 @@ impl Desk {
         self.search = None;
     }
 
+    /// What was typed for `session` and sent was not taken (`why`): it
+    /// goes back into that session's input, before anything typed since,
+    /// so nothing typed is lost.
+    pub fn unsent(&mut self, session: SessionId, text: &str, why: &str) {
+        if let Some(tab) = self.tabs.get_mut(&session) {
+            let typed = tab.input.text().to_owned();
+            tab.input.clear();
+            tab.input.insert_str(text);
+            if !typed.is_empty() {
+                tab.input.insert('\n');
+                tab.input.insert_str(&typed);
+            }
+        }
+        self.trouble(format!("not sent, back in the input: {why}"));
+    }
+
     /// The answer to search `asked`.
     pub fn found(&mut self, asked: u64, hits: Result<Vec<SearchHit>, String>) {
         let Some(search) = self.search.as_mut().filter(|s| s.asked == asked) else {
