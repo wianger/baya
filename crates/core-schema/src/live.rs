@@ -35,12 +35,22 @@ pub enum LiveDown {
         session: SessionId,
         seq: Seq,
     },
-    /// The watch ended: the session is not live, or its worker went away.
-    /// Nothing more comes for it until it is watched again.
+    /// The watch ended, for the reason `ending` gives. Nothing more comes
+    /// for it until it is watched again.
     Ended {
         session: SessionId,
-        why: String,
+        ending: Ending,
     },
+}
+
+/// Why a watch ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Ending {
+    /// Nothing runs the session now: its worker is not live, or went.
+    Stopped,
+    /// The watch failed while the worker still runs (`why`): watching
+    /// again may well work.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

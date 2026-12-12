@@ -243,6 +243,11 @@ pub(crate) enum Msg {
     // From the engine itself.
     Loaded(mirror::Loaded),
     Flush,
+    /// Watch a session again, its last watch having failed.
+    Rewatch {
+        host: DeviceId,
+        session: SessionId,
+    },
 }
 
 /// The engine: drop it to stop every link.
@@ -610,6 +615,7 @@ impl<D: Dialer> State<D> {
             },
             Msg::Loaded(loaded) => self.loaded(loaded),
             Msg::Flush => self.flush(),
+            Msg::Rewatch { host, session } => self.rewatch(host, session),
         }
     }
 

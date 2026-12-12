@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use core_reducer::backlog::Ask;
 use core_reducer::{LiveOutcome, Session, ViewChanges};
@@ -12,11 +13,11 @@ use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_UPLOAD};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
 use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
-use core_schema::live::{LiveBody, LiveDown, LiveUp};
+use core_schema::live::{Ending, LiveBody, LiveDown, LiveUp};
 use core_schema::term::{RowId, RowsRefused};
 
 use super::mirror::{Loaded, Writer};
-use super::{Dialer, State, Update, log};
+use super::{Dialer, Msg, State, Update, log};
 
 /// Events asked for in one page.
 const PAGE: u32 = 512;
@@ -60,7 +61,15 @@ struct Open {
     dirty: bool,
     /// Events not asked of the mirror yet.
     unsaved: Vec<Persisted>,
+    /// How long to wait before watching again after the next failed
+    /// watch.
+    rewatch: Duration,
 }
+
+/// The first wait before watching a session again after its watch failed;
+/// it doubles with each failure, up to [`REWATCH_MOST`].
+const REWATCH_FIRST: Duration = Duration::from_secs(1);
+const REWATCH_MOST: Duration = Duration::from_secs(30);
 
 impl Open {
     /// Asks the mirror to keep the events it does not have yet: with
@@ -117,6 +126,7 @@ impl<D: Dialer> State<D> {
                 phase: Phase::Loading,
                 dirty: true,
                 unsaved: Vec::new(),
+                rewatch: REWATCH_FIRST,
             },
         );
         self.schedule_flush();
@@ -365,11 +375,45 @@ impl<D: Dialer> State<D> {
                     }
                 }
             },
-            LiveDown::CaughtUp { .. } => set_phase(open, Phase::Live),
-            LiveDown::Ended { .. } => set_phase(open, Phase::Settled),
+            LiveDown::CaughtUp { .. } => {
+                open.rewatch = REWATCH_FIRST;
+                set_phase(open, Phase::Live);
+            }
+            LiveDown::Ended {
+                ending: Ending::Stopped,
+                ..
+            } => set_phase(open, Phase::Settled),
+            // The worker runs on: the session is not settled, only unseen
+            // for a moment. Watched again after a while.
+            LiveDown::Ended {
+                ending: Ending::Failed(_),
+                ..
+            } => {
+                let after = open.rewatch;
+                open.rewatch = (open.rewatch * 2).min(REWATCH_MOST);
+                set_phase(open, Phase::Syncing);
+                let msgs = self.msgs.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let _ = msgs.send(Msg::Rewatch { host, session });
+                });
+            }
         }
         open.dirty = true;
         self.schedule_flush();
+    }
+
+    /// A failed watch's wait is over: watched again, if still open and not
+    /// settled meanwhile.
+    pub(super) fn rewatch(&mut self, host: DeviceId, session: SessionId) {
+        if self
+            .sessions
+            .open
+            .get(&(host, session))
+            .is_some_and(|o| o.phase == Phase::Syncing)
+        {
+            self.watch(host, session);
+        }
     }
 
     /// A session's news on Ch0: one that came back to life is tailed again.

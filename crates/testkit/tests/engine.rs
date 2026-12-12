@@ -236,6 +236,8 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     })
     .await;
     drive(&engine, &mut updates, host, id).await;
+    #[cfg(unix)]
+    watch_lost_while_the_worker_runs(&engine, &mut updates, &root, host, id).await;
 
     // Offline, started again: the mirror and the host it knew.
     up.store(false, Ordering::Release);
@@ -292,6 +294,49 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
         &up,
     )
     .await;
+}
+
+/// The worker of `id` runs on, but cannot be reached for a watch (its
+/// socket is gone): the session is not shown settled, only syncing, and is
+/// watched again and again.
+#[cfg(unix)]
+async fn watch_lost_while_the_worker_runs(
+    engine: &Engine,
+    updates: &mut Updates,
+    root: &Path,
+    host: DeviceId,
+    id: SessionId,
+) {
+    let workers = root.join("run").join("workers");
+    let Ok(ipc_local::presence::Found::Live { record, .. }) =
+        ipc_local::presence::probe(&workers, id)
+    else {
+        panic!("the worker is not live");
+    };
+    std::fs::remove_file(&record.endpoint).unwrap();
+    engine.close(host, id);
+    engine.open(host, id);
+    session(updates, |o| o.phase == Phase::Syncing).await;
+    // Watched again after a second, failing again: never settled.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if updates_phase(updates).await == Phase::Settled {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(settled.is_err(), "a running session was shown settled");
+}
+
+/// The phase of the next update of an open session.
+#[cfg(unix)]
+async fn updates_phase(updates: &mut Updates) -> Phase {
+    loop {
+        if let Update::Session(open) = updates.recv().await {
+            return open.phase.clone();
+        }
+    }
 }
 
 /// Deleted from elsewhere while the phone at `phone` was away: when it

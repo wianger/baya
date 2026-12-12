@@ -80,7 +80,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
                 assert_eq!(s, session);
                 Some(seq)
             }
-            LiveDown::Ended { why, .. } => panic!("the watch ended: {why}"),
+            LiveDown::Ended { ending, .. } => panic!("the watch ended: {ending:?}"),
         })
         .await;
     assert!(caught_up >= first.max_seq, "{caught_up:?} {first:?}");
@@ -152,10 +152,10 @@ async fn watch_ends(phone: &mut Phone, live: &mut Stream, session: SessionId) {
         after: Seq(0),
     })
     .await;
-    let LiveDown::Ended { why, .. } = live.recv().await else {
+    let LiveDown::Ended { ending, .. } = live.recv().await else {
         panic!("a dead session was watched");
     };
-    assert!(why.contains("not live"), "{why}");
+    assert_eq!(ending, core_schema::live::Ending::Stopped);
 }
 
 /// Pages through `session`'s log: small pages that say more follow, the

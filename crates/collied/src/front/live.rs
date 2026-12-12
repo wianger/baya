@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use core_ports::{FrameSink as _, FrameSource as _, WorkerEndpoint, WorkerIpc};
 use core_schema::codec;
 use core_schema::ids::{Seq, SessionId};
-use core_schema::live::{LiveDown, LiveFrame, LiveUp};
+use core_schema::live::{Ending, LiveDown, LiveFrame, LiveUp};
 use core_schema::worker::{FromWorker, ToWorker, WorkerReply, WorkerRequest};
 use ipc_local::presence::{self, Found};
 use tokio::sync::mpsc;
@@ -42,10 +42,16 @@ where
                 let (ipc, workers, tx) = (ipc.clone(), workers.clone(), pipe.tx.clone());
                 let task = tokio::spawn(async move {
                     let why = match follow(&ipc, &workers, session, after, &tx).await {
-                        Ok(()) => "the worker closed the connection".to_owned(),
-                        Err(why) => why,
+                        Followed::ClientGone => return,
+                        Followed::Ended(why) => why,
                     };
-                    send(&tx, &LiveDown::Ended { session, why }).await;
+                    // Ended because the worker did, or while it runs on?
+                    let ending = if live(&workers, session).await {
+                        Ending::Failed(why)
+                    } else {
+                        Ending::Stopped
+                    };
+                    send(&tx, &LiveDown::Ended { session, ending }).await;
                 });
                 if let Some(old) = watches.insert(session, task.abort_handle()) {
                     old.abort();
@@ -65,9 +71,44 @@ where
     ended
 }
 
+/// How a follow ended.
+enum Followed {
+    /// The client's channel ended: nothing to tell.
+    ClientGone,
+    /// The watch ended, why.
+    Ended(String),
+}
+
+/// Whether `session`'s worker runs, as far as can be told.
+async fn live(workers: &Path, session: SessionId) -> bool {
+    let workers = workers.to_owned();
+    matches!(
+        tokio::task::spawn_blocking(move || presence::probe(&workers, session)).await,
+        Ok(Ok(Found::Live { .. } | Found::Starting { .. }))
+    )
+}
+
 /// Passes on what `session`'s worker sends a subscriber from `after`,
 /// until the connection or the client's channel ends.
 async fn follow<I>(
+    ipc: &I,
+    workers: &Path,
+    session: SessionId,
+    after: Seq,
+    tx: &mpsc::Sender<Vec<u8>>,
+) -> Followed
+where
+    I: WorkerIpc,
+    I::Stream: 'static,
+{
+    match following(ipc, workers, session, after, tx).await {
+        Ok(()) => Followed::ClientGone,
+        Err(why) => Followed::Ended(why),
+    }
+}
+
+/// [`follow`]: `Ok` once the client's channel ended.
+async fn following<I>(
     ipc: &I,
     workers: &Path,
     session: SessionId,
@@ -105,7 +146,7 @@ where
         .map_err(|e| e.to_string())?;
     loop {
         let Some(frame) = source.recv().await.map_err(|e| e.to_string())? else {
-            return Ok(());
+            return Err("the worker closed the connection".to_owned());
         };
         let down = match codec::decode::<FromWorker>(&frame).map_err(|e| e.to_string())? {
             FromWorker::Live(body) => LiveDown::Frame(Box::new(LiveFrame { session, body })),
