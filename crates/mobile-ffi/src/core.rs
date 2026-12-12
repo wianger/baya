@@ -45,6 +45,8 @@ pub trait CoreListener: Send + Sync {
     /// A host's terminals, or why they cannot be listed now.
     fn on_terms(&self, host: String, terms: Vec<TermView>, unavailable: Option<String>);
     fn on_term_started(&self, ticket: u64, term: Option<u32>, error: Option<String>);
+    /// A terminal kill done, or why not.
+    fn on_term_killed(&self, ticket: u64, error: Option<String>);
     fn on_term_detached(&self, host: String, term: u32, why: String);
     /// An upload stored as `blob`, or why not.
     fn on_uploaded(&self, ticket: u64, blob: Option<String>, error: Option<String>);
@@ -380,6 +382,7 @@ impl Teller {
                 Ok(term) => l.on_term_started(ticket, Some(term.0), None),
                 Err(why) => l.on_term_started(ticket, None, Some(why)),
             },
+            Update::Killed { ticket, result } => l.on_term_killed(ticket, result.err()),
             Update::Screen { host, term, screen } => self.views.screen(host, term, screen),
             Update::Backlog {
                 host,
@@ -898,11 +901,16 @@ impl CollieCore {
         Ok(())
     }
 
+    /// Ends a terminal's program: [`Listener::on_term_killed`] with the
+    /// ticket returned says how it went.
+    ///
     /// # Errors
     /// An unknown host.
-    pub fn kill_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
-        self.engine.kill(device(host)?, TermId(term));
-        Ok(())
+    pub fn kill_terminal(&self, host: &str, term: u32) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let ticket = self.ticket();
+        self.engine.kill(host, ticket, TermId(term));
+        Ok(ticket)
     }
 
     /// Opens `term` on `host` for drawing: it is attached, and every

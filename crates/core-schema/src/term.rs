@@ -56,7 +56,10 @@ pub enum TermUp {
         cols: u16,
         rows: u16,
     },
+    /// Ends the terminal's program. Answered with [`TermDown::Killed`]
+    /// carrying the same `id`.
     Kill {
+        id: u32,
         term: TermId,
     },
 }
@@ -73,6 +76,11 @@ pub enum TermDown {
     Ran {
         id: u32,
         result: Result<TermId, String>,
+    },
+    /// How the [`TermUp::Kill`] with this `id` went.
+    Killed {
+        id: u32,
+        result: Result<(), String>,
     },
     Frame(TermFrame),
     /// No more frames of an attached terminal: it ended, or it cannot be

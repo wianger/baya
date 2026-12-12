@@ -519,7 +519,9 @@ async fn the_engine_runs_and_watches_a_terminal() {
         [
             "sh",
             "-c",
-            "printf 'ready\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
+            // No echo: what the program got shows what arrived, and a
+            // long paste is not drawn twice.
+            "stty -echo; printf 'ready\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -555,12 +557,33 @@ async fn the_engine_runs_and_watches_a_terminal() {
     until(&mut updates, shows("got typed")).await;
 
     history_comes_back(&engine, &mut updates, host, term).await;
-    engine.kill(host, term);
-    until(&mut updates, |u| match u {
-        Update::Detached { term: t, .. } => (*t == term).then_some(()),
+    // A paste over a frame's limit goes in several frames: the link stays.
+    // (Unix: the tty keeps the start of a line that long.)
+    #[cfg(unix)]
+    {
+        let mut paste = vec![b'p'; core_schema::term::MAX_INPUT];
+        paste.extend_from_slice(b"\rafter\r");
+        engine.input(host, term, paste);
+        until(&mut updates, shows("got after")).await;
+    }
+    engine.kill(host, 2, term);
+    let (mut killed, mut detached) = (false, false);
+    until(&mut updates, |u| {
+        match u {
+            Update::Killed { ticket: 2, result } => killed = result.clone().map(|()| true).unwrap(),
+            Update::Detached { term: t, .. } if *t == term => detached = true,
+            _ => {}
+        }
+        (killed && detached).then_some(())
+    })
+    .await;
+    engine.kill(host, 3, TermId(u32::MAX));
+    let refused = until(&mut updates, |u| match u {
+        Update::Killed { ticket: 3, result } => Some(result.is_err()),
         _ => None,
     })
     .await;
+    assert!(refused, "an unknown terminal was killed");
 }
 
 /// Rows that scrolled off come back as history, asked for where the view

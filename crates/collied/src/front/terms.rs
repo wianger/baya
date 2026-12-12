@@ -192,11 +192,14 @@ where
                     }),
                     Err(why) => Err(why),
                 },
-                TermUp::Kill { term } => {
-                    if let Err(e) = self.inner.runtime.kill(term).await {
-                        log(&format!("killing terminal {}: {e}", term.0));
-                    }
-                    Ok(true)
+                TermUp::Kill { id, term } => {
+                    let result = self
+                        .inner
+                        .runtime
+                        .kill(term)
+                        .await
+                        .map_err(|e| e.to_string());
+                    Ok(send(&tx, &TermDown::Killed { id, result }).await)
                 }
             };
             match served {

@@ -94,6 +94,7 @@ fun TerminalsScreen(
     var running by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf<Ending?>(null) }
     val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
@@ -192,13 +193,29 @@ fun TerminalsScreen(
         AlertDialog(
             onDismissRequest = { ending = null },
             title = { Text(stringResource(R.string.terminals_end_title, end.title)) },
-            text = { Text(stringResource(R.string.terminals_end_text, end.host.label)) },
+            text = {
+                Text(
+                    end.refused?.let { stringResource(R.string.terminals_end_refused, it) }
+                        ?: stringResource(R.string.terminals_end_text, end.host.label),
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    // The row turns ended when the host's list says so.
-                    collie.killTerminal(end.host.id, end.terminal.id)
-                    ending = null
-                }) { Text(stringResource(R.string.terminals_end), color = MaterialTheme.colorScheme.error) }
+                TextButton(
+                    enabled = !end.ending,
+                    onClick = {
+                        ending = end.copy(ending = true, refused = null)
+                        scope.launch {
+                            // Done: the row turns ended when the host's list
+                            // says so. Refused: the dialog says why.
+                            val got = collie.killTerminal(end.host.id, end.terminal.id)
+                            ending =
+                                when (got) {
+                                    is Got.Ok -> null
+                                    is Got.Failed -> ending?.copy(ending = false, refused = got.why)
+                                }
+                        }
+                    },
+                ) { Text(stringResource(R.string.terminals_end), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(
@@ -214,6 +231,10 @@ private data class Ending(
     val host: Host,
     val terminal: Terminal,
     val title: String,
+    /** Asked of the host, not answered yet. */
+    val ending: Boolean = false,
+    /** Why the host did not end it. */
+    val refused: String? = null,
 )
 
 @Composable

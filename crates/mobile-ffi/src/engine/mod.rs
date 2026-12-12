@@ -154,6 +154,11 @@ pub enum Update {
         ticket: u64,
         result: Result<TermId, String>,
     },
+    /// The answer to a terminal kill.
+    Killed {
+        ticket: u64,
+        result: Result<(), String>,
+    },
     /// An attached terminal's screen.
     Screen {
         host: DeviceId,
@@ -392,8 +397,10 @@ impl Engine {
         }));
     }
 
-    pub fn kill(&self, host: DeviceId, term: TermId) {
-        self.send(Msg::Term(terms::TermMsg::Kill { host, term }));
+    /// Ends `term`'s program: [`Update::Killed`] with `ticket` says how
+    /// it went.
+    pub fn kill(&self, host: DeviceId, ticket: u64, term: TermId) {
+        self.send(Msg::Term(terms::TermMsg::Kill { host, ticket, term }));
     }
 
     /// The view of an attached terminal shows rows `from..to` of its

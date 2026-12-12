@@ -92,6 +92,8 @@ class Collie private constructor(
     private val blobs = Waiters<Got<ByteArray>>()
     private val started = Waiters<Got<Int>>()
 
+    private val killed = Waiters<Got<Unit>>()
+
     private val open = HashMap<Pair<String, String>, OpenSession>()
 
     private val cache =
@@ -298,10 +300,16 @@ class Collie private constructor(
             Got.Failed(e.message.orEmpty())
         }
 
-    fun killTerminal(
+    /** Ends [terminal] on [host]: done, or why not. */
+    suspend fun killTerminal(
         host: String,
         terminal: Int,
-    ) = call { core.killTerminal(host, terminal.toUInt()) }
+    ): Got<Unit> =
+        try {
+            killed.await { core.killTerminal(host, terminal.toUInt()) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
 
     /**
      * Opens terminal [terminal] of [host] for drawing and attaches it;
@@ -465,6 +473,11 @@ class Collie private constructor(
             term: UInt?,
             error: String?,
         ) = started.settle(ticket, term?.let { Got.Ok(it.toInt()) } ?: Got.Failed(error.orEmpty()))
+
+        override fun onTermKilled(
+            ticket: ULong,
+            error: String?,
+        ) = killed.settle(ticket, error?.let { Got.Failed(it) } ?: Got.Ok(Unit))
 
         override fun onTermDetached(
             host: String,

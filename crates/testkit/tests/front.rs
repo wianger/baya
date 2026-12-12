@@ -610,12 +610,30 @@ async fn phones_run_share_and_kill_a_terminal() {
     history(&mut drawn, &mut ch2, &phone, term).await;
 
     // Killed: the viewer hears it ended, the list says how.
-    ch2.send(&TermUp::Kill { term }).await;
-    ch2.until(|down: TermDown| match down {
-        TermDown::Detached { term: t, .. } if t == term => Some(()),
-        _ => None,
+    ch2.send(&TermUp::Kill { id: 2, term }).await;
+    let (mut killed, mut detached) = (false, false);
+    ch2.until(|down: TermDown| {
+        match down {
+            TermDown::Killed { id: 2, result } => killed = result.map(|()| true).expect("killed"),
+            TermDown::Detached { term: t, .. } if t == term => detached = true,
+            _ => {}
+        }
+        (killed && detached).then_some(())
     })
     .await;
+    // Killed again: the runtime says why not, and the link stays.
+    ch2.send(&TermUp::Kill {
+        id: 3,
+        term: TermId(u32::MAX),
+    })
+    .await;
+    let refused = ch2
+        .until(|down: TermDown| match down {
+            TermDown::Killed { id: 3, result } => Some(result),
+            _ => None,
+        })
+        .await;
+    assert!(refused.is_err(), "an unknown terminal was killed");
     ch2.listed(|t| t.iter().any(|e| e.id == term && e.ended.is_some()))
         .await;
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use core_reducer::backlog::Backlog;
 use core_reducer::{TermOutcome, Terminal};
 use core_schema::ids::{DeviceId, TermId};
-use core_schema::term::{RowId, RowsRefused, TermDown, TermFrame, TermRows, TermUp};
+use core_schema::term::{MAX_INPUT, RowId, RowsRefused, TermDown, TermFrame, TermRows, TermUp};
 
 use super::{Dialer, State, Update, log};
 
@@ -52,6 +52,7 @@ pub(crate) enum TermMsg {
     },
     Kill {
         host: DeviceId,
+        ticket: u64,
         term: TermId,
     },
     /// The view shows rows `from..to` of history.
@@ -78,6 +79,7 @@ pub(crate) struct Terms {
     attached: BTreeMap<(DeviceId, TermId), Watched>,
     next: u32,
     runs: BTreeMap<(DeviceId, u32), u64>,
+    kills: BTreeMap<(DeviceId, u32), u64>,
 }
 
 impl<D: Dialer> State<D> {
@@ -130,7 +132,13 @@ impl<D: Dialer> State<D> {
             }
             TermMsg::Input { host, term, bytes } => {
                 if self.terms.attached.contains_key(&(host, term)) {
-                    self.send_term(host, TermUp::Input { term, bytes });
+                    // A paste over a frame's limit goes in several.
+                    for chunk in bytes.chunks(MAX_INPUT) {
+                        let bytes = chunk.to_vec();
+                        if !self.send_term(host, TermUp::Input { term, bytes }) {
+                            break;
+                        }
+                    }
                 }
             }
             TermMsg::Resize {
@@ -143,8 +151,17 @@ impl<D: Dialer> State<D> {
                     self.send_term(host, TermUp::Resize { term, cols, rows });
                 }
             }
-            TermMsg::Kill { host, term } => {
-                self.send_term(host, TermUp::Kill { term });
+            TermMsg::Kill { host, ticket, term } => {
+                self.terms.next = self.terms.next.wrapping_add(1);
+                let id = self.terms.next;
+                if self.send_term(host, TermUp::Kill { id, term }) {
+                    self.terms.kills.insert((host, id), ticket);
+                } else {
+                    self.tell(Update::Killed {
+                        ticket,
+                        result: Err(format!("{host} is not linked")),
+                    });
+                }
             }
             TermMsg::Look {
                 host,
@@ -201,6 +218,11 @@ impl<D: Dialer> State<D> {
             TermDown::Ran { id, result } => {
                 if let Some(ticket) = self.terms.runs.remove(&(host, id)) {
                     self.tell(Update::Ran { ticket, result });
+                }
+            }
+            TermDown::Killed { id, result } => {
+                if let Some(ticket) = self.terms.kills.remove(&(host, id)) {
+                    self.tell(Update::Killed { ticket, result });
                 }
             }
             TermDown::Frame(frame) => self.frame(host, frame),
@@ -307,6 +329,21 @@ impl<D: Dialer> State<D> {
         for key in runs {
             if let Some(ticket) = self.terms.runs.remove(&key) {
                 self.tell(Update::Ran {
+                    ticket,
+                    result: Err("the link to the host ended".to_owned()),
+                });
+            }
+        }
+        let kills: Vec<(DeviceId, u32)> = self
+            .terms
+            .kills
+            .keys()
+            .filter(|(h, _)| *h == host)
+            .copied()
+            .collect();
+        for key in kills {
+            if let Some(ticket) = self.terms.kills.remove(&key) {
+                self.tell(Update::Killed {
                     ticket,
                     result: Err("the link to the host ended".to_owned()),
                 });
