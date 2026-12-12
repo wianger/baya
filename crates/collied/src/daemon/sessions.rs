@@ -16,8 +16,8 @@ use std::path::PathBuf;
 
 use core_ports::WorkerIpc;
 use core_schema::collab::{
-    Delivery, Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitUntil,
-    WorkspaceMode,
+    Delivery, Liveness, SessionRef, SessionRequest, SessionSummary, Spawn, SpawnBudget, WaitLimit,
+    WaitUntil, WorkspaceMode,
 };
 use core_schema::control::{PeerRole, Reply};
 use core_schema::control::{Refusal, Refused};
@@ -28,6 +28,10 @@ use tokio::time::Instant;
 use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, TREE_QUOTA, Then, To, Wait, random};
 use crate::arbiter::{Answer, Chase, Ticket};
 use crate::collab::{self, Until};
+
+/// How much longer than a forwarded wait's limit this host waits for the
+/// other host's answer before it ends the wait itself.
+const FORWARD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::launch::{Launch, Plan};
 use crate::link::Link;
 
@@ -218,9 +222,16 @@ where
         let To::Worker(ticket) = caller.to else {
             unreachable!("only this host's agents are forwarded for");
         };
-        let wait = if let SessionRequest::Wait { target, .. } = &request {
+        let wait = if let SessionRequest::Wait { target, limit, .. } = &request {
             if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
                 return self.answer(caller.to, deadlock);
+            }
+            let generation = self.conns.get(&ticket.session).map(|c| c.generation);
+            self.forwards.insert(ticket, generation);
+            // The other host ends it at its limit; this host too, a little
+            // later, in case the link or that host stalls.
+            if let Some(limit) = limit {
+                self.expire_after(caller.to, limit.duration() + FORWARD_GRACE);
             }
             Some(ticket)
         } else {
@@ -248,6 +259,10 @@ where
     /// What another host answered to a forwarded primitive.
     pub(super) fn forwarded(&mut self, to: To, wait: Option<Ticket>, reply: Reply) {
         if let Some(ticket) = wait {
+            // Answered already: it timed out here, or its worker is gone.
+            if self.forwards.remove(&ticket).is_none() {
+                return;
+            }
             self.arbiter.session_waited(ticket);
         }
         let outcome = match reply {
@@ -271,7 +286,8 @@ where
                 target,
                 until,
                 wake_on_blocked,
-            } => self.wait(caller, target, until, wake_on_blocked),
+                limit,
+            } => self.wait(caller, target, until, wake_on_blocked, limit),
             SessionRequest::Read { target, view } => {
                 let (target, m) = self.target(caller.root(), target)?;
                 let (store, workspace) = (self.root.clone(), m.workspace.clone());
@@ -524,6 +540,7 @@ where
         target: SessionRef,
         until: WaitUntil,
         wake_on_blocked: bool,
+        limit: Option<WaitLimit>,
     ) -> Result<(), String> {
         let target_ref = target;
         let (target, _) = self.target(caller.root(), target)?;
@@ -552,6 +569,9 @@ where
                 wake_on_blocked,
             },
         );
+        if let Some(limit) = limit {
+            self.expire_after(caller.to, limit.duration());
+        }
         self.check(caller.to);
         Ok(())
     }

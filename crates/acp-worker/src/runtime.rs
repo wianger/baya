@@ -557,7 +557,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                             (
                                 CoordRequest::Resource(
                                     ResourceRequest::Claim { resource }
-                                    | ResourceRequest::Wait { resource },
+                                    | ResourceRequest::Wait { resource, .. },
                                 ),
                                 CoordOutcome::Held,
                             ) => {

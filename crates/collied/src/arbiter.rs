@@ -127,7 +127,7 @@ impl Arbiter {
                 answers.extend(self.free(&resource));
                 answers
             }
-            ResourceRequest::Wait { resource } => match self.holders.get(&resource) {
+            ResourceRequest::Wait { resource, .. } => match self.holders.get(&resource) {
                 None => {
                     self.hold(resource, from.session);
                     now(CoordOutcome::Held)
@@ -141,7 +141,7 @@ impl Arbiter {
                     Vec::new()
                 }
             },
-            ResourceRequest::Listen { topic } => {
+            ResourceRequest::Listen { topic, .. } => {
                 self.listeners.entry(topic).or_default().push(from);
                 Vec::new()
             }
@@ -182,6 +182,26 @@ impl Arbiter {
         }
         self.session_waits.insert(from, target);
         Ok(())
+    }
+
+    /// Ends the resource wait or listen behind `ticket`, if it still
+    /// waits: true if it did, and the caller answers it. What the session
+    /// holds is untouched.
+    pub fn withdraw(&mut self, ticket: Ticket) -> bool {
+        let mut found = false;
+        for waiters in self.queues.values_mut() {
+            let before = waiters.len();
+            waiters.retain(|t| *t != ticket);
+            found |= waiters.len() != before;
+        }
+        self.queues.retain(|_, waiters| !waiters.is_empty());
+        for listeners in self.listeners.values_mut() {
+            let before = listeners.len();
+            listeners.retain(|t| *t != ticket);
+            found |= listeners.len() != before;
+        }
+        self.listeners.retain(|_, listeners| !listeners.is_empty());
+        found
     }
 
     /// The `session_wait` behind `ticket` is over.
@@ -366,6 +386,7 @@ mod tests {
     fn wait(r: &str) -> ResourceRequest {
         ResourceRequest::Wait {
             resource: r.to_owned(),
+            limit: None,
         }
     }
 
@@ -420,6 +441,30 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_wait_leaves_the_queue_and_the_holder_alone() {
+        let mut arb = Arbiter::new(HOST);
+        arb.request(t(A, 1), claim("x"));
+        arb.request(t(B, 1), wait("x"));
+        arb.request(t(C, 1), wait("x"));
+        let listen = ResourceRequest::Listen {
+            topic: "t".to_owned(),
+            limit: None,
+        };
+        assert_eq!(arb.request(t(C, 2), listen), Vec::new());
+        assert!(arb.withdraw(t(B, 1)));
+        assert!(!arb.withdraw(t(B, 1)), "only once");
+        assert!(arb.withdraw(t(C, 2)));
+        assert_eq!(arb.holder("x"), Some(A));
+        assert_eq!(
+            arb.request(t(A, 2), release("x")),
+            vec![
+                answer(t(A, 2), CoordOutcome::Released),
+                answer(t(C, 1), CoordOutcome::Held)
+            ]
+        );
+    }
+
+    #[test]
     fn a_wait_that_closes_a_cycle_is_refused() {
         let mut arb = Arbiter::new(HOST);
         arb.request(t(A, 1), claim("x"));
@@ -451,6 +496,7 @@ mod tests {
         let mut arb = Arbiter::new(HOST);
         let listen = ResourceRequest::Listen {
             topic: "build".to_owned(),
+            limit: None,
         };
         assert_eq!(arb.request(t(A, 1), listen.clone()), Vec::new());
         assert_eq!(arb.request(t(B, 1), listen), Vec::new());

@@ -235,6 +235,12 @@ enum Msg {
         generation: Option<u64>,
         cycle: Option<Vec<SessionRef>>,
     },
+    /// A wait's limit ran out. `generation`: the asking worker's
+    /// connection when it asked, for this host's agents.
+    Expired {
+        to: To,
+        generation: Option<u64>,
+    },
     /// Another host's answer to a primitive forwarded there; `wait` is
     /// the edge it held in this host's graph.
     Forwarded {
@@ -457,6 +463,9 @@ pub struct Daemon<I> {
     barrier: Option<(BTreeSet<SessionId>, Instant)>,
     members: BTreeMap<SessionId, Member>,
     waits: BTreeMap<To, Wait>,
+    /// This host's agents' session waits forwarded to other hosts and not
+    /// answered yet, with the asking worker's connection.
+    forwards: BTreeMap<Ticket, Option<u64>>,
     /// The last turn each caller's prompt reached each target in.
     delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
@@ -591,6 +600,7 @@ pub async fn open<I>(
         barrier: None,
         members,
         waits: BTreeMap::new(),
+        forwards: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
         rows,
@@ -878,6 +888,7 @@ where
         }
         self.arbiter.frozen(session);
         self.waits.retain(|to, _| !to.is_from(session));
+        self.forwards.retain(|t, _| t.session != session);
         let retry = if let Some(retry) = self.unresponsive.get(&session) {
             Retry {
                 at: Instant::now() + retry.delay,
@@ -921,6 +932,7 @@ where
             }
         }
         self.waits.retain(|to, _| !to.is_from(session));
+        self.forwards.retain(|t, _| t.session != session);
         let answers = self.arbiter.gone(session);
         self.settle(answers).await;
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
@@ -1019,6 +1031,7 @@ where
                 }
                 (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
             },
+            Msg::Expired { to, generation } => self.expired(to, generation),
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
             Msg::Roster { peers, paths } => self.roster_changed(peers, paths),
@@ -1107,7 +1120,7 @@ where
     /// clear; the arbiter's own check is the last word.
     async fn resource(&mut self, ticket: Ticket, request: ResourceRequest, chased: bool) {
         if !chased
-            && let ResourceRequest::Claim { resource } | ResourceRequest::Wait { resource } =
+            && let ResourceRequest::Claim { resource } | ResourceRequest::Wait { resource, .. } =
                 &request
             && let Some(holder) = self.arbiter.holder(resource)
             && holder != ticket.session
@@ -1119,8 +1132,59 @@ where
         {
             return;
         }
+        let limit = match &request {
+            ResourceRequest::Wait { limit, .. } | ResourceRequest::Listen { limit, .. } => *limit,
+            _ => None,
+        };
         let answers = self.arbiter.request(ticket, request);
+        // Left waiting: the limit starts now.
+        if let Some(limit) = limit
+            && !answers.iter().any(|a| a.to == ticket)
+        {
+            self.expire_after(To::Worker(ticket), limit.duration());
+        }
         self.settle(answers).await;
+    }
+
+    /// Sends [`Msg::Expired`] for `to` after `after`.
+    fn expire_after(&self, to: To, after: Duration) {
+        let generation = match to {
+            To::Worker(ticket) => self.conns.get(&ticket.session).map(|c| c.generation),
+            _ => None,
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = msgs.send(Msg::Expired { to, generation });
+        });
+    }
+
+    /// A wait's limit ran out: it ends as `TimedOut` if it still waits, on
+    /// a resource, a topic, a session here, or a session elsewhere. Nothing
+    /// the session holds is released.
+    fn expired(&mut self, to: To, generation: Option<u64>) {
+        let ended = match to {
+            To::Worker(ticket) => {
+                if self.conns.get(&ticket.session).map(|c| c.generation) != generation {
+                    return;
+                }
+                if self.arbiter.withdraw(ticket) {
+                    true
+                } else if self.waits.remove(&to).is_some()
+                    || self.forwards.remove(&ticket).is_some()
+                {
+                    self.arbiter.session_waited(ticket);
+                    true
+                } else {
+                    false
+                }
+            }
+            To::Peer { .. } => self.waits.remove(&to).is_some(),
+            To::Client { .. } => false,
+        };
+        if ended {
+            self.answer(to, CoordOutcome::TimedOut);
+        }
     }
 
     fn ended(&mut self, session: SessionId, why: String) {
@@ -1131,6 +1195,7 @@ where
             self.conns.remove(&session);
             self.arbiter.frozen(session);
             self.waits.retain(|to, _| !to.is_from(session));
+            self.forwards.retain(|t, _| t.session != session);
             self.unresponsive.insert(
                 session,
                 Retry {

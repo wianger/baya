@@ -299,6 +299,7 @@ async fn a_grant_no_one_waits_for_is_given_back() {
             n,
             WorkerRequest::Coordinate(CoordRequest::Resource(ResourceRequest::Wait {
                 resource: resource(r),
+                limit: None,
             })),
         );
     }

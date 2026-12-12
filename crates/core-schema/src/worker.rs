@@ -13,7 +13,9 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::collab::{Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, Waited};
+use crate::collab::{
+    Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, WaitLimit, Waited,
+};
 use crate::event::{Block, ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
@@ -214,6 +216,7 @@ pub enum ResourceRequest {
     /// the wait would close a cycle.
     Wait {
         resource: String,
+        limit: Option<WaitLimit>,
     },
     /// Posts `message` on `topic` to every session listening there.
     Notify {
@@ -223,6 +226,7 @@ pub enum ResourceRequest {
     /// Waits for the next message posted on `topic`.
     Listen {
         topic: String,
+        limit: Option<WaitLimit>,
     },
 }
 
@@ -256,6 +260,9 @@ pub enum CoordOutcome {
     Read(ReadOut),
     Sessions(Vec<SessionSummary>),
     Cancelled,
+    /// The wait's limit ran out first. Only the wait ended: what the
+    /// session holds, it still holds.
+    TimedOut,
     /// No arbiter now (collied is down); try again.
     Unavailable,
     Refused(String),

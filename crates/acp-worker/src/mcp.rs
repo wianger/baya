@@ -25,7 +25,7 @@ use core_ports::{Duplex as _, PortError, WorkerEndpoint, WorkerIpc as _};
 use core_schema::codec;
 use core_schema::collab::{
     ChangeKind, Delivery, Liveness, ReadOut, ReadView, SessionRef, SessionRequest, SessionSummary,
-    Spawn, WaitUntil, Waited, WorkspaceMode,
+    Spawn, WaitLimit, WaitUntil, Waited, WorkspaceMode,
 };
 use core_schema::hex::hex;
 use core_schema::ids::TurnId;
@@ -166,6 +166,29 @@ fn tools() -> Value {
     tools
 }
 
+/// The `timeout_s` of a waiting tool.
+fn timeout() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": WaitLimit::MAX_SECS,
+        "description": "Give up after this many seconds (timed_out); what this session holds, it keeps. Waits as long as it takes if left out.",
+    })
+}
+
+/// A waiting tool's `timeout_s`.
+fn limit(arguments: &Value) -> Result<Option<WaitLimit>, String> {
+    match arguments.get("timeout_s") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(WaitLimit::from_secs)
+            .map(Some)
+            .ok_or_else(|| format!("`timeout_s` must be between 1 and {}", WaitLimit::MAX_SECS)),
+    }
+}
+
 /// The resource and topic tools.
 fn coord_tools() -> Value {
     let string = |description: &str| json!({ "type": "string", "description": description });
@@ -196,6 +219,7 @@ fn coord_tools() -> Value {
                 "properties": {
                     "resource": string("Wait for this resource and hold it."),
                     "topic": string("Wait for the next message posted on this topic."),
+                    "timeout_s": timeout(),
                 },
             },
         },
@@ -262,6 +286,7 @@ fn session_tools() -> Value {
                     "until": { "type": "string", "enum": ["turn", "idle"], "description": "turn (the default) or idle." },
                     "turn": { "type": "integer", "minimum": 1, "description": "The turn to wait for." },
                     "wake_on_blocked": { "type": "boolean" },
+                    "timeout_s": timeout(),
                 },
                 "required": ["session"],
             },
@@ -319,8 +344,14 @@ fn request(params: &Value) -> Result<CoordRequest, String> {
             resource: need("resource")?,
         },
         "wait" => match (arg("resource"), arg("topic")) {
-            (Some(resource), None) => ResourceRequest::Wait { resource },
-            (None, Some(topic)) => ResourceRequest::Listen { topic },
+            (Some(resource), None) => ResourceRequest::Wait {
+                resource,
+                limit: limit(&arguments)?,
+            },
+            (None, Some(topic)) => ResourceRequest::Listen {
+                topic,
+                limit: limit(&arguments)?,
+            },
             _ => return Err("`wait` needs exactly one of `resource` and `topic`".to_owned()),
         },
         "notify" => ResourceRequest::Notify {
@@ -393,6 +424,7 @@ fn session_request(name: &str, arguments: &Value) -> Result<SessionRequest, Stri
                 target: target()?,
                 until,
                 wake_on_blocked: flag("wake_on_blocked", false)?,
+                limit: limit(arguments)?,
             })
         }
         "session_read" => {
@@ -461,10 +493,10 @@ fn outcome_text(
         CoordRequest::Resource(
             ResourceRequest::Claim { resource }
             | ResourceRequest::Release { resource }
-            | ResourceRequest::Wait { resource },
+            | ResourceRequest::Wait { resource, .. },
         ) => resource.clone(),
         CoordRequest::Resource(
-            ResourceRequest::Notify { topic, .. } | ResourceRequest::Listen { topic },
+            ResourceRequest::Notify { topic, .. } | ResourceRequest::Listen { topic, .. },
         ) => topic.clone(),
         CoordRequest::Session(
             SessionRequest::Send { target, .. }
@@ -531,6 +563,12 @@ fn outcome_text(
         Ok(CoordOutcome::Cancelled) => ok(format!(
             "Cancelled {subject}'s running turn and dropped its queue."
         )),
+        Ok(CoordOutcome::TimedOut) => (
+            format!(
+                "Stopped waiting for {subject}: the time limit ran out. What this session holds, it still holds."
+            ),
+            true,
+        ),
         Ok(CoordOutcome::Unavailable) => (
             "Coordination is unavailable right now (the host daemon is not running); try again shortly."
                 .to_owned(),
@@ -628,15 +666,20 @@ mod tests {
         assert_eq!(
             call("wait", json!({ "resource": "port:8080" })),
             Ok(CoordRequest::Resource(ResourceRequest::Wait {
-                resource: "port:8080".to_owned()
+                resource: "port:8080".to_owned(),
+                limit: None,
             }))
         );
         assert_eq!(
-            call("wait", json!({ "topic": "build" })),
+            call("wait", json!({ "topic": "build", "timeout_s": 30 })),
             Ok(CoordRequest::Resource(ResourceRequest::Listen {
-                topic: "build".to_owned()
+                topic: "build".to_owned(),
+                limit: WaitLimit::from_secs(30),
             }))
         );
+        for bad in [json!(0), json!(86_401), json!(-1), json!("10")] {
+            assert!(call("wait", json!({ "topic": "t", "timeout_s": bad })).is_err());
+        }
         assert!(call("wait", json!({ "resource": "a", "topic": "b" })).is_err());
         assert!(call("claim", json!({ "resource": "" })).is_err());
         assert!(call("notify", json!({ "topic": "t" })).is_err());
@@ -655,6 +698,7 @@ mod tests {
                 target: session,
                 until: WaitUntil::Turn(Some(TurnId(3))),
                 wake_on_blocked: false,
+                limit: None,
             }))
         );
         assert!(

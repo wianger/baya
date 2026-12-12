@@ -1251,3 +1251,8 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 
 - 四条 TCP 保留（单连接复用有跨通道队头阻塞；QUIC 在 WireGuard 之上再加一层加密、证书与 UDP 经 DERP）。新增 `core_schema::net::LinkKind{ClientHost, HostHost}`：主机之间只开 Ch0。接受方按拨号方角色决定，经 `PrimaryReady.kind` 告知，拨号方照开，传输层之外无人决定通道。
 - 主机间连接不再白开三条闲置 TCP、三次 `WhoIs`，也不等 5 s 归组。testkit 的 `MemTransport::pair` 同样带 `LinkKind`，两主机 e2e 走只有 Ch0 的内存连接。`WIRE_HASH` 与 `hello.bin` 随之更新；`EVENTS_HASH` 不变，会话历史保留。
+
+### 2026-12-12 · Phase E-D 第一步：等待可带时限（三方决定）
+
+- `session_wait`、资源 `wait` 与话题 `wait` 都可带 `timeout_s`（1 s 到一天，`WaitLimit`），用完即以 `CoordOutcome::TimedOut` 结束；不带则一直等（人工审批可能要几小时）。只结束等待：会话持有的资源原样保留。
+- 时限由提供等待的主机执行：资源与话题等待在 arbiter（`withdraw` 只撤这一张票），会话等待在服务它的主机（转发的等待带着时限过去）。调用方主机另起一个晚 5 s 的保底计时，对方主机或链路卡住时照样结束；对方的迟到回答随即丢弃。worker 断开或重连时，它转发出去的等待一并作废。

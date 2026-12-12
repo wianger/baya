@@ -82,6 +82,48 @@ async fn killed_daemons_and_workers_are_found_again() {
     drop(daemon);
 }
 
+/// A wait with a limit ends when it runs out, on a resource and on a
+/// topic, and only the wait ends: the holder still holds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_limited_wait_ends_and_takes_nothing_away() {
+    let dir = support::scratch();
+    let root = dir.path();
+    let _logs = Logs(root.to_owned());
+    let cwd = tempfile::tempdir().unwrap();
+    let (holder, waiter) = (session(0x11), session(0x12));
+    let daemon = Daemon::start(root);
+    let _worker_h = start_worker(root, cwd.path(), holder, &fake("v1", "drive"));
+    let _worker_w = start_worker(root, cwd.path(), waiter, &fake("v1", "drive"));
+    let mut client_h = Client::connect(root, holder).await;
+    let mut client_w = Client::connect(root, waiter).await;
+    daemon.expect(&format!("live {}", hex(&holder.0)));
+    daemon.expect(&format!("live {}", hex(&waiter.0)));
+    let said = claim(&mut client_h, 1, "res").await;
+    assert!(said.contains("now holds res"), "{said}");
+
+    for (turn, arguments) in [
+        (1, serde_json::json!({ "resource": "res", "timeout_s": 1 })),
+        (2, serde_json::json!({ "topic": "news", "timeout_s": 1 })),
+    ] {
+        let asked = std::time::Instant::now();
+        let call = serde_json::json!({ "tool": "wait", "arguments": arguments });
+        client_w.prompt_text(turn, &call.to_string()).await;
+        let said = client_w.said(TurnId(turn.into()), "reply-").await;
+        assert!(said.contains("the time limit ran out"), "{said}");
+        assert!(asked.elapsed() >= std::time::Duration::from_secs(1));
+    }
+    let said = claim(&mut client_w, 3, "res").await;
+    assert!(
+        said.contains(&format!("held by session {}", hex(&holder.0))),
+        "{said}"
+    );
+
+    client_h.shutdown().await;
+    client_w.shutdown().await;
+    drop(daemon);
+}
+
 /// Has a `drive` agent call `claim {resource}` in `turn`; what it was told.
 async fn claim(client: &mut Client, turn: u8, resource: &str) -> String {
     let call = serde_json::json!({ "tool": "claim", "arguments": { "resource": resource } });

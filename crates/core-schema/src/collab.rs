@@ -105,6 +105,11 @@ pub enum SessionRequest {
         target: SessionRef,
         until: WaitUntil,
         wake_on_blocked: bool,
+        /// Gives up after this long ([`CoordOutcome::TimedOut`]); waits as
+        /// long as it takes when `None`.
+        ///
+        /// [`CoordOutcome::TimedOut`]: crate::worker::CoordOutcome::TimedOut
+        limit: Option<WaitLimit>,
     },
     Read {
         target: SessionRef,
@@ -122,6 +127,32 @@ pub enum SessionRequest {
 }
 
 /// What `session_wait` waits for.
+/// How long a wait may last, in whole seconds: 1 s to a day.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Schema,
+)]
+pub struct WaitLimit(u32);
+
+impl WaitLimit {
+    /// The longest limit: a day.
+    pub const MAX_SECS: u32 = 86_400;
+
+    /// `None` outside 1 s to [`Self::MAX_SECS`].
+    #[must_use]
+    pub const fn from_secs(secs: u32) -> Option<Self> {
+        if secs >= 1 && secs <= Self::MAX_SECS {
+            Some(Self(secs))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.0 as u64)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum WaitUntil {
     /// The turn ends; the caller's last delivery to the session if `None`.

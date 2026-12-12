@@ -354,6 +354,14 @@ async fn deadlock_across_hosts(root: &mut Driver, a: &Host, b: &Host, me: Sessio
         .call("session_wait", json!({ "session": d.text() }))
         .await;
     assert!(said.contains("turn 1 ended"), "{said}");
+    // A wait with a limit, served by beta, ends there when it runs out.
+    let said = root
+        .call(
+            "session_wait",
+            json!({ "session": d.text(), "turn": 50, "timeout_s": 1 }),
+        )
+        .await;
+    assert!(said.contains("the time limit ran out"), "{said}");
     let e = started(
         &root
             .call(
