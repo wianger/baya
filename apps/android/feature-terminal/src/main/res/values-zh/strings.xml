@@ -2,10 +2,9 @@
 <resources>
     <string name="terminals_title">终端</string>
     <string name="terminals_no_host">没有已连接的主机。</string>
-    <string name="terminals_empty">这台主机上没有终端。</string>
+    <string name="terminals_empty">还没有终端。点“新终端”开始一个。</string>
     <string name="terminals_unavailable">无法列出终端：%1$s</string>
     <string name="terminals_run">新终端</string>
-    <string name="terminals_kill">结束</string>
     <string name="terminals_cwd">主机上的目录</string>
     <string name="terminals_command">命令</string>
     <string name="terminals_command_hint">按空格切分，不经 shell 运行。</string>
@@ -31,4 +30,8 @@
     <string name="terminal_disable_vulkan">关闭 Vulkan</string>
     <string name="terminal_disable_gles">关闭 OpenGL ES</string>
     <string name="terminal_backend_hint">关闭的后端在下次显示终端时跳过；两者都关闭时由 CPU 绘制。</string>
+    <string name="terminals_more">更多</string>
+    <string name="terminals_end">结束终端</string>
+    <string name="terminals_end_title">结束 %1$s？</string>
+    <string name="terminals_end_text">它在 %1$s 上运行的程序会停止。</string>
 </resources>

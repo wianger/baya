@@ -38,7 +38,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,11 +47,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,13 +59,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawOutline
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -91,19 +83,22 @@ import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Liveness
 import dev.wianger.collie.core.Outcome
-import dev.wianger.collie.core.Path
 import dev.wianger.collie.core.SearchHit
 import dev.wianger.collie.core.SessionSummary
 import dev.wianger.collie.core.describe
+import dev.wianger.collie.core.reach
 import dev.wianger.collie.ui.BreathingDot
+import dev.wianger.collie.ui.CardRow
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.EmptyState
+import dev.wianger.collie.ui.HostHeading
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.SegmentedPill
 import dev.wianger.collie.ui.Shimmer
 import dev.wianger.collie.ui.StatusDot
+import dev.wianger.collie.ui.TabTopBar
 import dev.wianger.collie.ui.ago
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -176,37 +171,29 @@ fun InboxScreen(
         }
     }
 
-    val more by remember { derivedStateOf { list.canScrollBackward } }
-    val hairline by animateFloatAsState(if (more) 1f else 0f, tween(160), label = "hairline")
     Scaffold(
         topBar = {
-            Column {
-                TopAppBar(
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Image(painterResource(Icons.drawable.collie_mark), null, Modifier.size(28.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.headlineSmall)
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = {
-                            searching = !searching
-                            if (!searching) search.clear()
-                        }) {
-                            Icon(
-                                painterResource(if (searching) Icons.drawable.ic_x else Icons.drawable.ic_search),
-                                stringResource(R.string.inbox_search),
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                )
-                HorizontalDivider(
-                    Modifier.graphicsLayer { alpha = hairline },
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
-            }
+            TabTopBar(
+                list,
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Image(painterResource(Icons.drawable.collie_mark), null, Modifier.size(28.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.headlineSmall)
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        searching = !searching
+                        if (!searching) search.clear()
+                    }) {
+                        Icon(
+                            painterResource(if (searching) Icons.drawable.ic_x else Icons.drawable.ic_search),
+                            stringResource(R.string.inbox_search),
+                        )
+                    }
+                },
+            )
         },
         floatingActionButton = {
             if (hosts.hosts.any { it.linked && it.agents.isNotEmpty() }) {
@@ -335,49 +322,15 @@ private fun LazyListScope.sessionCard(
     sessions.forEachIndexed { index, session ->
         // Keyed the same in either grouping, so switching glides the rows rather than replacing them.
         item(key = "s:${session.host}:${session.id}") {
-            val first = index == 0
-            val last = index == sessions.lastIndex
-            val round = 18.dp
-            val shape =
-                RoundedCornerShape(
-                    topStart = if (first) round else 0.dp,
-                    topEnd = if (first) round else 0.dp,
-                    bottomStart = if (last) round else 0.dp,
-                    bottomEnd = if (last) round else 0.dp,
-                )
-            val edge = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            Surface(
-                shape = shape,
-                color = Tokens.colors.raised,
+            CardRow(
+                first = index == 0,
+                last = index == sessions.lastIndex,
                 modifier =
                     Modifier
                         .animateItem(placementSpec = CollieMotion.GentleOffset)
-                        .padding(top = if (first && labels != null) 8.dp else 0.dp)
-                        // The card's edge, drawn row by row: the seams between rows stay open.
-                        .drawWithContent {
-                            drawContent()
-                            val stroke = 1.dp.toPx()
-                            clipRect(
-                                top = if (first) -stroke else stroke,
-                                bottom = if (last) size.height + stroke else size.height - stroke,
-                            ) {
-                                drawOutline(
-                                    shape.createOutline(size, layoutDirection, this),
-                                    edge,
-                                    style = Stroke(stroke),
-                                )
-                            }
-                        },
+                        .padding(top = if (index == 0 && labels != null) 8.dp else 0.dp),
             ) {
-                Column {
-                    if (!first) {
-                        HorizontalDivider(
-                            Modifier.padding(horizontal = 16.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                        )
-                    }
-                    SessionRow(session, labels?.get(session.host)) { onOpen(session.host, session.id) }
-                }
+                SessionRow(session, labels?.get(session.host)) { onOpen(session.host, session.id) }
             }
         }
     }
@@ -574,25 +527,7 @@ private fun HostHeading(
     waiting: Int,
     modifier: Modifier = Modifier,
 ) {
-    val colors = Tokens.colors
-    val host = heading.host
-    Row(modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(if (host?.linked == true) colors.live else colors.idle)
-        Spacer(Modifier.width(10.dp))
-        Text(
-            heading.label,
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            reach(host),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            modifier = Modifier.weight(1f),
-        )
+    HostHeading(heading.label, heading.host?.linked == true, reach(heading.host, LocalResources.current), modifier) {
         if (waiting > 0) {
             Text(
                 pluralStringResource(R.plurals.inbox_host_waiting, waiting, waiting),
@@ -601,19 +536,6 @@ private fun HostHeading(
             )
         }
     }
-}
-
-/** "Direct · 12 ms", or offline. */
-@Composable
-private fun reach(host: Host?): String {
-    if (host == null || !host.linked) return stringResource(R.string.inbox_offline)
-    val path =
-        when (val path = host.path) {
-            null -> null
-            Path.Direct -> stringResource(R.string.inbox_direct)
-            is Path.Relayed -> stringResource(R.string.inbox_relay, path.region)
-        }
-    return listOfNotNull(path, host.rttMs?.let { "$it ms" }).joinToString(" · ")
 }
 
 @Composable

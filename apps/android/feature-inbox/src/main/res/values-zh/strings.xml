@@ -32,9 +32,6 @@
     <string name="inbox_sending">发送中…</string>
     <string name="inbox_allow">允许</string>
     <string name="inbox_deny">拒绝</string>
-    <string name="inbox_offline">离线</string>
-    <string name="inbox_direct">直连</string>
-    <string name="inbox_relay">中继 · %1$s</string>
     <plurals name="inbox_host_waiting">
         <item quantity="other">%d 个待处理</item>
     </plurals>

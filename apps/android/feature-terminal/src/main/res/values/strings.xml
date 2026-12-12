@@ -2,10 +2,9 @@
 <resources>
     <string name="terminals_title">Terminals</string>
     <string name="terminals_no_host">No host is linked.</string>
-    <string name="terminals_empty">No terminals on this host.</string>
+    <string name="terminals_empty">No terminals yet. Tap “New terminal” to start one.</string>
     <string name="terminals_unavailable">Terminals cannot be listed: %1$s</string>
     <string name="terminals_run">New terminal</string>
-    <string name="terminals_kill">Kill</string>
     <string name="terminals_cwd">Directory on the host</string>
     <string name="terminals_command">Command</string>
     <string name="terminals_command_hint">Split on spaces, run without a shell.</string>
@@ -31,4 +30,8 @@
     <string name="terminal_disable_vulkan">Turn off Vulkan</string>
     <string name="terminal_disable_gles">Turn off OpenGL ES</string>
     <string name="terminal_backend_hint">A backend switched off is skipped the next time the terminal is shown; with both off it is drawn on the CPU.</string>
+    <string name="terminals_more">More</string>
+    <string name="terminals_end">End terminal</string>
+    <string name="terminals_end_title">End %1$s?</string>
+    <string name="terminals_end_text">What runs in it on %1$s stops.</string>
 </resources>

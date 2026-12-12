@@ -55,4 +55,7 @@
     <string name="refused_pairing_failed">Pairing failed</string>
     <string name="refused_search_failed">The search failed</string>
     <string name="refused_not_served">This host doesn\'t do that</string>
+    <string name="host_offline">Offline</string>
+    <string name="host_direct">Direct</string>
+    <string name="host_relay">Relay · %1$s</string>
 </resources>

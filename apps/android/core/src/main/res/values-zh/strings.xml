@@ -51,4 +51,7 @@
     <string name="refused_pairing_failed">配对失败</string>
     <string name="refused_search_failed">搜索失败</string>
     <string name="refused_not_served">这台主机不提供这项操作</string>
+    <string name="host_offline">离线</string>
+    <string name="host_direct">直连</string>
+    <string name="host_relay">中继 · %1$s</string>
 </resources>

@@ -33,9 +33,6 @@
     <string name="inbox_sending">Sending…</string>
     <string name="inbox_allow">Allow</string>
     <string name="inbox_deny">Deny</string>
-    <string name="inbox_offline">Offline</string>
-    <string name="inbox_direct">Direct</string>
-    <string name="inbox_relay">Relay · %1$s</string>
     <plurals name="inbox_host_waiting">
         <item quantity="one">%d waiting</item>
         <item quantity="other">%d waiting</item>

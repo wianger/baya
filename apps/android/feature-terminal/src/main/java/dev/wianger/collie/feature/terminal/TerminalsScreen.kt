@@ -2,38 +2,50 @@ package dev.wianger.collie.feature.terminal
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,12 +53,20 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Got
+import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Terminal
+import dev.wianger.collie.core.reach
+import dev.wianger.collie.ui.CardRow
+import dev.wianger.collie.ui.ChoicePill
 import dev.wianger.collie.ui.CodeKeyboard
 import dev.wianger.collie.ui.CodeStyle
+import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.EmptyState
+import dev.wianger.collie.ui.Field
+import dev.wianger.collie.ui.HostHeading
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.StatusDot
+import dev.wianger.collie.ui.TabTopBar
 import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
@@ -55,8 +75,11 @@ import dev.wianger.collie.ui.R as Icons
 private const val COLS = 80
 private const val ROWS = 24
 
-/** The terminals of a host: which run, how each ended; start, open and kill them. */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+/**
+ * Every linked host's terminals, grouped by host as the inbox groups
+ * sessions: which run, how each ended; start, open and end them.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TerminalsScreen(
     collie: Collie,
@@ -65,97 +88,161 @@ fun TerminalsScreen(
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val all by collie.terminals.collectAsStateWithLifecycle()
     val linked = hosts.hosts.filter { it.linked }
-    var chosen by rememberSaveable { mutableStateOf<String?>(null) }
-    val host = linked.firstOrNull { it.id == chosen } ?: linked.firstOrNull()
+    val ids = linked.map { it.id }
+    LaunchedEffect(ids) { ids.forEach { collie.followTerminals(it) } }
+    val list = rememberLazyListState()
     var running by remember { mutableStateOf(false) }
-    LaunchedEffect(host?.id) { host?.let { collie.followTerminals(it.id) } }
+    var ending by remember { mutableStateOf<Ending?>(null) }
+    val resources = LocalResources.current
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.terminals_title)) }) },
-        floatingActionButton = {
-            if (host != null) {
-                FloatingActionButton(onClick = { running = true }) {
-                    Icon(painterResource(Icons.drawable.ic_plus), stringResource(R.string.terminals_run))
-                }
-            }
+        topBar = {
+            TabTopBar(list, title = {
+                Text(stringResource(R.string.terminals_title), style = MaterialTheme.typography.headlineSmall)
+            })
         },
-    ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
-            if (host == null) {
-                EmptyState(Icons.drawable.ic_square_terminal, stringResource(R.string.terminals_no_host))
-                return@Column
-            }
-            if (linked.size > 1) {
-                FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (h in linked) {
-                        FilterChip(
-                            selected = h == host,
-                            onClick = { chosen = h.id },
-                            label = { Text(h.label) },
-                        )
-                    }
-                }
-            }
-            val listed = all[host.id]
-            listed?.unavailable?.let {
-                Text(
-                    stringResource(R.string.terminals_unavailable, it),
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(16.dp),
+        floatingActionButton = {
+            if (linked.isNotEmpty()) {
+                ExtendedFloatingActionButton(
+                    onClick = { running = true },
+                    icon = { Icon(painterResource(Icons.drawable.ic_plus), null) },
+                    text = { Text(stringResource(R.string.terminals_run)) },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                 )
             }
-            val terminals = listed?.terminals.orEmpty()
-            if (listed != null && listed.unavailable == null && terminals.isEmpty()) {
-                EmptyState(Icons.drawable.ic_square_terminal, stringResource(R.string.terminals_empty))
-            }
-            LazyColumn {
-                items(terminals, key = { it.id }) { terminal ->
-                    TerminalRow(
-                        terminal,
-                        onOpen = { onOpen(host.id, terminal.id) },
-                        onKill = { collie.killTerminal(host.id, terminal.id) },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 16.dp))
+        },
+        containerColor = MaterialTheme.colorScheme.background,
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            // Hosts with something to show: terminals, or why they cannot be listed.
+            val shown =
+                linked.filter {
+                    all[it.id]?.let { l -> l.terminals.isNotEmpty() || l.unavailable != null } ==
+                        true
                 }
+            when {
+                linked.isEmpty() -> EmptyState(Icons.drawable.ic_server, stringResource(R.string.terminals_no_host))
+                shown.isEmpty() && linked.all { all[it.id] != null } ->
+                    EmptyState(Icons.drawable.ic_square_terminal, stringResource(R.string.terminals_empty))
+                else ->
+                    LazyColumn(
+                        state = list,
+                        // Gaps are each item's own: the rows of one card touch.
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+                    ) {
+                        shown.forEachIndexed { index, host ->
+                            val listed = all.getValue(host.id)
+                            item(key = "h:${host.id}") {
+                                HostHeading(
+                                    host.label,
+                                    linked = true,
+                                    reach = reach(host, resources),
+                                    modifier =
+                                        Modifier
+                                            .animateItem(placementSpec = CollieMotion.GentleOffset)
+                                            .padding(top = if (index == 0) 8.dp else 24.dp, bottom = 8.dp),
+                                )
+                            }
+                            listed.unavailable?.let { why ->
+                                item(key = "u:${host.id}") {
+                                    Text(
+                                        stringResource(R.string.terminals_unavailable, why),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            val terminals = listed.terminals
+                            val titles = titles(terminals)
+                            terminals.forEachIndexed { i, terminal ->
+                                item(key = "t:${host.id}:${terminal.id}") {
+                                    CardRow(
+                                        first = i == 0,
+                                        last = i == terminals.lastIndex,
+                                        modifier = Modifier.animateItem(placementSpec = CollieMotion.GentleOffset),
+                                    ) {
+                                        TerminalRow(
+                                            terminal,
+                                            titles[i],
+                                            onOpen = { onOpen(host.id, terminal.id) },
+                                            onEnd = { ending = Ending(host, terminal, titles[i]) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
             }
         }
     }
-    if (running && host != null) {
-        RunDialog(
+    if (running && linked.isNotEmpty()) {
+        RunSheet(
+            hosts = linked,
             onDismiss = { running = false },
-            run = { cwd, argv -> collie.runTerminal(host.id, cwd, argv, COLS, ROWS) },
-            onStarted = { terminal ->
+            run = { host, cwd, argv -> collie.runTerminal(host, cwd, argv, COLS, ROWS) },
+            onStarted = { host, terminal ->
                 running = false
-                onOpen(host.id, terminal)
+                onOpen(host, terminal)
+            },
+        )
+    }
+    ending?.let { end ->
+        AlertDialog(
+            onDismissRequest = { ending = null },
+            title = { Text(stringResource(R.string.terminals_end_title, end.title)) },
+            text = { Text(stringResource(R.string.terminals_end_text, end.host.label)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    // The row turns ended when the host's list says so.
+                    collie.killTerminal(end.host.id, end.terminal.id)
+                    ending = null
+                }) { Text(stringResource(R.string.terminals_end), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { ending = null },
+                ) { Text(stringResource(R.string.terminals_cancel)) }
             },
         )
     }
 }
 
+/** A terminal the user asked to end, waiting for them to confirm. */
+private data class Ending(
+    val host: Host,
+    val terminal: Terminal,
+    val title: String,
+)
+
 @Composable
 private fun TerminalRow(
     terminal: Terminal,
+    title: String,
     onOpen: () -> Unit,
-    onKill: () -> Unit,
+    onEnd: () -> Unit,
 ) {
     val ended = terminal.ended != null
     Row(
         Modifier
             .fillMaxWidth()
             .clickable(enabled = !ended, onClick = onOpen)
-            .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = if (ended) 16.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusDot(if (ended) Tokens.colors.idle else Tokens.colors.live)
-        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
             Text(
-                terminal.name ?: shortTitle(terminal.title).ifEmpty { terminal.argv.joinToString(" ") },
-                style = MaterialTheme.typography.titleSmall,
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (ended) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                "${terminal.cwd} · ${terminal.cols}×${terminal.rows}",
+                listOf(program(terminal), terminal.cwd).filter { it.isNotEmpty() }.joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = JetBrainsMono,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -167,70 +254,176 @@ private fun TerminalRow(
                     it,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
         if (!ended) {
-            IconButton(
-                onClick = onKill,
-            ) { Icon(painterResource(Icons.drawable.ic_power), stringResource(R.string.terminals_kill)) }
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(painterResource(Icons.drawable.ic_ellipsis_vertical), stringResource(R.string.terminals_more))
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                stringResource(R.string.terminals_end),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                painterResource(Icons.drawable.ic_power),
+                                null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = {
+                            menu = false
+                            onEnd()
+                        },
+                    )
+                }
+            }
         }
     }
 }
 
+/** Starts a terminal: on which host, in which directory, running what. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun RunDialog(
+private fun RunSheet(
+    hosts: List<Host>,
     onDismiss: () -> Unit,
-    run: suspend (cwd: String, argv: List<String>) -> Got<Int>,
-    onStarted: (terminal: Int) -> Unit,
+    run: suspend (host: String, cwd: String, argv: List<String>) -> Got<Int>,
+    onStarted: (host: String, terminal: Int) -> Unit,
 ) {
-    var cwd by rememberSaveable { mutableStateOf("") }
-    var command by rememberSaveable { mutableStateOf("") }
+    var host by remember { mutableStateOf(hosts.first()) }
+    val cwd = rememberTextFieldState()
+    val command = rememberTextFieldState()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    AlertDialog(
+    val dir = cwd.text.trim().toString()
+    val argv =
+        command.text
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.terminals_run)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = cwd,
-                    onValueChange = { cwd = it },
-                    label = { Text(stringResource(R.string.terminals_cwd)) },
-                    singleLine = true,
-                    textStyle = CodeStyle,
-                    keyboardOptions = CodeKeyboard,
-                )
-                OutlinedTextField(
-                    value = command,
-                    onValueChange = { command = it },
-                    label = { Text(stringResource(R.string.terminals_command)) },
-                    supportingText = { Text(stringResource(R.string.terminals_command_hint)) },
-                    singleLine = true,
-                    textStyle = CodeStyle,
-                    keyboardOptions = CodeKeyboard,
-                )
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
+        Column(
+            Modifier
+                .padding(horizontal = 20.dp)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(stringResource(R.string.terminals_run), style = MaterialTheme.typography.titleLarge)
+            if (hosts.size > 1) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (h in hosts) {
+                        ChoicePill(h.label, h == host, onClick = {
+                            host = h
+                            error = null
+                        })
+                    }
+                }
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = !busy && cwd.isNotBlank() && command.isNotBlank(),
+            Field(
+                cwd,
+                stringResource(R.string.terminals_cwd),
+                error = error != null,
+                onEdit = { error = null },
+                textStyle = CodeStyle,
+                keyboardOptions = CodeKeyboard,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Field(
+                    command,
+                    stringResource(R.string.terminals_command),
+                    onEdit = { error = null },
+                    textStyle = CodeStyle,
+                    keyboardOptions = CodeKeyboard,
+                )
+                Text(
+                    stringResource(R.string.terminals_command_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            Button(
                 onClick = {
                     busy = true
+                    error = null
                     scope.launch {
-                        when (val started = run(cwd.trim(), command.trim().split(Regex("\\s+")))) {
-                            is Got.Ok -> onStarted(started.value)
+                        when (val started = run(host.id, dir, argv)) {
+                            is Got.Ok -> onStarted(host.id, started.value)
                             is Got.Failed -> error = started.why
                         }
                         busy = false
                     }
                 },
+                enabled = !busy && dir.isNotEmpty() && argv.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(bottom = 16.dp),
             ) { Text(stringResource(R.string.terminals_start)) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.terminals_cancel)) } },
-    )
+        }
+    }
+}
+
+/**
+ * What tells a host's terminals apart, in order: the name it was given, a
+ * title the program set (not just its own name), the folder it runs in,
+ * then the program. Titles still alike are numbered: `baya #1`, `baya #2`.
+ */
+internal fun titles(terminals: List<Terminal>): List<String> {
+    val plain = terminals.map(::title)
+    val alike = plain.groupingBy { it }.eachCount()
+    val seen = HashMap<String, Int>()
+    return plain.map { t ->
+        if ((alike[t] ?: 0) < 2) {
+            t
+        } else {
+            val n = (seen[t] ?: 0) + 1
+            seen[t] = n
+            "$t #$n"
+        }
+    }
+}
+
+private fun title(terminal: Terminal): String {
+    terminal.name?.takeIf { it.isNotBlank() }?.let { return it }
+    val program = program(terminal)
+    val set = shortTitle(terminal.title).trim()
+    if (set.isNotEmpty() && !set.equals(program, ignoreCase = true)) return set
+    return folder(terminal.cwd).ifEmpty { program }
+}
+
+/** The program a terminal runs, by name: `pwsh`, not its path. */
+internal fun program(terminal: Terminal): String =
+    terminal.argv
+        .firstOrNull()
+        ?.substringAfterLast('\\')
+        ?.substringAfterLast('/')
+        ?.removeSuffix(".exe")
+        ?.removeSuffix(".EXE")
+        .orEmpty()
+
+/** The last folder of a Windows or Unix path; a root stays itself: `C:\\`, `/`. */
+internal fun folder(path: String): String {
+    val trimmed = path.trimEnd('\\', '/')
+    if (trimmed.isEmpty()) return path
+    if (trimmed.length == 2 && trimmed[1] == ':') return path
+    return trimmed.substringAfterLast('\\').substringAfterLast('/')
 }
 
 /**
