@@ -427,7 +427,75 @@ sealed interface Outcome {
         val height: Int,
     ) : Outcome
 
+    /** Refused, for [why]; [detail] is the host's own account, in English, for logs. */
     data class Refused(
-        val reason: String,
+        val why: Why,
+        val detail: String,
     ) : Outcome
+}
+
+/** Why a request was refused, for the app to say in its own words. */
+sealed interface Why {
+    data class NoSuchAgent(
+        val agent: String,
+    ) : Why
+
+    data class NotADirectory(
+        val path: String,
+    ) : Why
+
+    data class NoSuchRepository(
+        val repo: String,
+    ) : Why
+
+    data class NoSuchHost(
+        val host: String,
+    ) : Why
+
+    data class UnreachableHost(
+        val host: String,
+    ) : Why
+
+    data object NoSuchSession : Why
+
+    data object SessionNotLive : Why
+
+    data object SessionLive : Why
+
+    data object SessionStarting : Why
+
+    data object HostStarting : Why
+
+    data object WorkerGone : Why
+
+    data object LaunchFailed : Why
+
+    data object NoSuchApproval : Why
+
+    data object TurnNotRunning : Why
+
+    /** The agent refused or failed: the detail has its words. */
+    data object Agent : Why
+
+    data object LinkLost : Why
+
+    data object DirectPathOnly : Why
+
+    data object NoScreen : Why
+
+    data object ScreenOff : Why
+
+    data object ScreenBusy : Why
+
+    data object ScreenFailed : Why
+
+    data object BadPin : Why
+
+    data object PairingFailed : Why
+
+    data object SearchFailed : Why
+
+    data object NotServed : Why
+
+    data object Other : Why
 }

@@ -78,6 +78,7 @@ import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -91,6 +92,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Approval
 import dev.wianger.collie.core.Choice
 import dev.wianger.collie.core.SessionState
+import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.JetBrainsMono
@@ -271,7 +273,7 @@ private fun ApprovalPanel(
             }
         }
         // Kept while the caption folds away, so it does not blank on the way out.
-        val failed = (answer as? Answer.Failed)?.why
+        val failed = (answer as? Answer.Failed)?.why?.describe(LocalResources.current)
         val lastWhy = remember { arrayOfNulls<String>(1) }
         SideEffect { if (failed != null) lastWhy[0] = failed }
         val why = failed ?: lastWhy[0]

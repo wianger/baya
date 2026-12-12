@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use core_schema::control::{PathKind, Reply, Request};
+use core_schema::control::{PathKind, Refused, Reply, Request};
 use core_schema::ids::DeviceId;
 use support::phone::{Phone, start_daemon_with};
 use term_herdr::HcCommand;
@@ -67,7 +67,10 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
             pin: "1234".to_owned(),
         })
         .await;
-    assert!(matches!(early, Reply::Refused(_)), "{early:?}");
+    assert!(
+        matches!(&early, Reply::Refused(r) if r.why == Refused::ScreenOff),
+        "{early:?}"
+    );
 
     // The host says its screen's size, for the phone to stream it at.
     assert_eq!(
@@ -83,7 +86,10 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
     // The other phone is refused while the first holds it, and cannot
     // take it away.
     let refused = b.ask(START).await;
-    assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::ScreenBusy),
+        "{refused:?}"
+    );
     assert_eq!(b.ask(Request::ScreenStop).await, Reply::Done);
     assert!(backend.up());
 
@@ -94,7 +100,10 @@ async fn one_device_holds_the_screen_until_its_link_drops() {
             pin: "12345".to_owned(),
         })
         .await;
-    assert!(matches!(bad, Reply::Refused(_)), "{bad:?}");
+    assert!(
+        matches!(&bad, Reply::Refused(r) if r.why == Refused::BadPin),
+        "{bad:?}"
+    );
     assert_eq!(
         a.ask(Request::ScreenPair {
             pin: "0042".to_owned(),
@@ -141,7 +150,10 @@ async fn a_host_without_a_remote_desktop_says_so() {
     peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
     let mut a = Phone::connect(1, host, &peers).await;
     let refused = a.ask(START).await;
-    assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::NoScreen),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -160,7 +172,10 @@ async fn a_failed_pairing_is_reported() {
             pin: "0042".to_owned(),
         })
         .await;
-    assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::PairingFailed),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,10 +195,16 @@ async fn the_screen_streams_over_a_direct_path_only() {
     // Through a relay, or reached no one knows how: refused, the streamer
     // untouched.
     let refused = a.ask(START).await;
-    assert!(matches!(refused, Reply::Refused(_)), "{refused:?}");
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::DirectPathOnly),
+        "{refused:?}"
+    );
     peers.roster([Phone::known(1)].into(), BTreeMap::new());
     let unknown = a.ask(START).await;
-    assert!(matches!(unknown, Reply::Refused(_)), "{unknown:?}");
+    assert!(
+        matches!(&unknown, Reply::Refused(r) if r.why == Refused::DirectPathOnly),
+        "{unknown:?}"
+    );
     assert_eq!(backend.calls(), [ScreenCall::Stop]);
 
     // Direct, it streams; the path turning to a relay ends the stream,

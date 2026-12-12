@@ -33,11 +33,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Outcome
+import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.ChoicePill
 import dev.wianger.collie.ui.CodeKeyboard
 import dev.wianger.collie.ui.CodeStyle
@@ -63,6 +65,7 @@ internal fun NewSessionSheet(
     val base = rememberTextFieldState()
     val prompt = rememberTextFieldState()
     var busy by remember { mutableStateOf(false) }
+    val resources = LocalResources.current
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val place = (if (worktree) repo.text else directory.text).trim().toString()
@@ -198,7 +201,7 @@ internal fun NewSessionSheet(
                         busy = false
                         when (outcome) {
                             is Outcome.Created -> onCreated(host.id, outcome.session)
-                            is Outcome.Refused -> error = outcome.reason
+                            is Outcome.Refused -> error = outcome.describe(resources)
                             else -> error = outcome.toString()
                         }
                     }

@@ -12,6 +12,7 @@
 
 use core_ports::ScreenBackend;
 use core_schema::control::Reply;
+use core_schema::control::{Refusal, Refused};
 use tokio::sync::{mpsc, oneshot};
 
 /// Who holds the screen: a peer of the daemon's, by its connection.
@@ -60,11 +61,9 @@ impl Screens {
         let sent = self.calls.send(call).is_ok();
         async move {
             if !sent {
-                return Reply::Refused("the remote desktop is not running".to_owned());
+                return Reply::Refused(off());
             }
-            answer
-                .await
-                .unwrap_or_else(|_| Reply::Refused("the remote desktop is not running".to_owned()))
+            answer.await.unwrap_or_else(|_| Reply::Refused(off()))
         }
     }
 
@@ -125,7 +124,10 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
         match call {
             Call::Start { peer, done } => {
                 let reply = if holder.is_some_and(|h| h != peer) {
-                    Reply::Refused("another device is using the remote desktop".to_owned())
+                    Reply::Refused(Refusal::new(
+                        Refused::ScreenBusy,
+                        "another device is using the remote desktop",
+                    ))
                 } else {
                     match backend.start().await {
                         Ok(screen) => {
@@ -141,7 +143,10 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                             if holder.take().is_some() {
                                 let _ = backend.stop().await;
                             }
-                            Reply::Refused(format!("the remote desktop did not start: {e}"))
+                            Reply::Refused(Refusal::new(
+                                Refused::ScreenFailed,
+                                format!("the remote desktop did not start: {e}"),
+                            ))
                         }
                     }
                 };
@@ -155,13 +160,22 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                 done,
             } => {
                 let reply = if holder != Some(peer) {
-                    Reply::Refused("start the remote desktop first".to_owned())
+                    Reply::Refused(Refusal::new(
+                        Refused::ScreenOff,
+                        "start the remote desktop first",
+                    ))
                 } else if !valid_pin(&pin) {
-                    Reply::Refused("a pairing PIN is four digits".to_owned())
+                    Reply::Refused(Refusal::new(
+                        Refused::BadPin,
+                        "a pairing PIN is four digits",
+                    ))
                 } else {
                     match backend.pair(&pin, &name, &addrs).await {
                         Ok(()) => Reply::Done,
-                        Err(e) => Reply::Refused(format!("pairing failed: {e}")),
+                        Err(e) => Reply::Refused(Refusal::new(
+                            Refused::PairingFailed,
+                            format!("pairing failed: {e}"),
+                        )),
                     }
                 };
                 let _ = done.send(reply);
@@ -173,7 +187,10 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
                         Ok(()) => Reply::Done,
                         Err(e) => {
                             crate::daemon::log(&format!("stopping the remote desktop: {e}"));
-                            Reply::Refused(format!("the stream did not end: {e}"))
+                            Reply::Refused(Refusal::new(
+                                Refused::ScreenFailed,
+                                format!("the stream did not end: {e}"),
+                            ))
                         }
                     }
                 } else {
@@ -188,6 +205,10 @@ async fn run<S: ScreenBackend>(backend: S, mut calls: mpsc::UnboundedReceiver<Ca
     if holder.is_some() {
         let _ = backend.stop().await;
     }
+}
+
+fn off() -> Refusal {
+    Refusal::new(Refused::ScreenOff, "the remote desktop is not running")
 }
 
 #[cfg(test)]

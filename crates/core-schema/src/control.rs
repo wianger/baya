@@ -106,7 +106,102 @@ pub enum Reply {
         height: u16,
     },
     /// The request cannot be carried out here, and why.
-    Refused(String),
+    Refused(Refusal),
+}
+
+/// Why a request was refused: a [`Refused`] the client says in its own
+/// words, and the host's own account, for logs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Refusal {
+    pub why: Refused,
+    /// In English, for diagnostics; may name paths or quote an agent.
+    pub detail: String,
+}
+
+impl Refusal {
+    #[must_use]
+    pub fn new(why: Refused, detail: impl Into<String>) -> Self {
+        Self {
+            why,
+            detail: detail.into(),
+        }
+    }
+
+    /// A refusal the client has no words of its own for.
+    #[must_use]
+    pub fn other(detail: impl Into<String>) -> Self {
+        Self::new(Refused::Other, detail)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// What a client can tell a person about a refusal. Fields carry only what
+/// the person needs to see.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Refused {
+    /// The host is not configured with this agent.
+    NoSuchAgent {
+        agent: String,
+    },
+    /// Not an absolute path to a directory on the host.
+    NotADirectory {
+        path: String,
+    },
+    /// Neither a repository alias of the host nor an absolute path.
+    NoSuchRepository {
+        repo: String,
+    },
+    NoSuchSession,
+    /// The session's worker is not running.
+    SessionNotLive,
+    /// It must be shut down first.
+    SessionLive,
+    /// It is starting already.
+    SessionStarting,
+    /// The host has just started and is still finding its live workers.
+    HostStarting,
+    /// The session's worker went away or is not connected.
+    WorkerGone,
+    /// The worker or agent could not start the session.
+    LaunchFailed,
+    NoSuchApproval,
+    /// The turn named is not the one running.
+    TurnNotRunning,
+    /// The agent refused or failed; `detail` has its words.
+    Agent,
+    /// No Collie host by this name in the Tailnet.
+    NoSuchHost {
+        host: String,
+    },
+    UnreachableHost {
+        host: String,
+    },
+    /// The connection to a host ended before it answered.
+    LinkLost,
+    /// The remote desktop needs a direct path, not a relay.
+    DirectPathOnly,
+    /// This host has no remote desktop.
+    NoScreen,
+    /// The remote desktop is not running.
+    ScreenOff,
+    /// Another device is using the remote desktop.
+    ScreenBusy,
+    /// The remote desktop failed to start or stop.
+    ScreenFailed,
+    /// A pairing PIN is four digits.
+    BadPin,
+    PairingFailed,
+    /// The search failed.
+    SearchFailed,
+    /// Not served by this host, or not to this peer.
+    NotServed,
+    /// Nothing more specific; `detail` says what happened.
+    Other,
 }
 
 /// What a client may ask of a live session: the worker requests a person

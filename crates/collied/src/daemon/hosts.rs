@@ -25,6 +25,7 @@ use core_schema::collab::SessionRef;
 use core_schema::control::{
     Control, KnownPeer, Notice, PathKind, PeerRole, PeerWelcome, Probe, Probed, Reply, Request,
 };
+use core_schema::control::{Refusal, Refused};
 use core_schema::ids::DeviceId;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -205,13 +206,16 @@ where
                 self.dial(host);
             }
         } else {
-            let _ = tx.send(Reply::Refused(format!(
-                "no Collie host {host} in the Tailnet"
+            let _ = tx.send(Reply::Refused(Refusal::new(
+                Refused::NoSuchHost {
+                    host: host.to_string(),
+                },
+                format!("no Collie host {host} in the Tailnet"),
             )));
         }
         async move {
             rx.await
-                .unwrap_or_else(|_| Reply::Refused("this host let go of the call".to_owned()))
+                .unwrap_or_else(|_| Reply::Refused(Refusal::other("this host let go of the call")))
         }
     }
 
@@ -222,7 +226,10 @@ where
             conn.send(Control::Request { id, body });
             self.calls.insert(id, (peer, tx));
         } else {
-            let _ = tx.send(Reply::Refused("the connection is gone".to_owned()));
+            let _ = tx.send(Reply::Refused(Refusal::new(
+                Refused::LinkLost,
+                "the connection is gone",
+            )));
         }
     }
 
@@ -245,7 +252,12 @@ where
     pub(super) fn dial_failed(&mut self, host: DeviceId, why: &str) {
         let label = self.host_label(host);
         for (_, tx) in self.queued.remove(&host).unwrap_or_default() {
-            let _ = tx.send(Reply::Refused(format!("cannot reach host {label}: {why}")));
+            let _ = tx.send(Reply::Refused(Refusal::new(
+                Refused::UnreachableHost {
+                    host: label.clone(),
+                },
+                format!("cannot reach host {label}: {why}"),
+            )));
         }
     }
 
@@ -278,9 +290,10 @@ where
             .collect();
         for id in lost {
             if let Some((_, tx)) = self.calls.remove(&id) {
-                let _ = tx.send(Reply::Refused(
-                    "the connection to the host was lost".to_owned(),
-                ));
+                let _ = tx.send(Reply::Refused(Refusal::new(
+                    Refused::LinkLost,
+                    "the connection to the host was lost",
+                )));
             }
         }
         self.waits

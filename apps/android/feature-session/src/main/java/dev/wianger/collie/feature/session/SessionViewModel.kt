@@ -36,7 +36,7 @@ sealed interface Notice {
     data object Stale : Notice
 
     data class Refused(
-        val reason: String,
+        val refused: Outcome.Refused,
     ) : Notice
 
     data class TooLarge(
@@ -61,7 +61,7 @@ sealed interface Answer {
 
     data class Failed(
         override val choice: String,
-        val why: String,
+        val why: Outcome.Refused,
     ) : Answer
 }
 
@@ -220,7 +220,7 @@ class SessionViewModel(
                 when (outcome) {
                     // Settled elsewhere: the approval goes, with nothing of ours to show.
                     Outcome.Stale -> it - id
-                    is Outcome.Refused -> it + (id to Answer.Failed(choice, outcome.reason))
+                    is Outcome.Refused -> it + (id to Answer.Failed(choice, outcome))
                     else -> it + (id to Answer.Sent(choice))
                 }
             }
@@ -258,7 +258,7 @@ class SessionViewModel(
     private suspend fun report(outcome: Outcome) =
         when (outcome) {
             Outcome.Stale -> notices.send(Notice.Stale)
-            is Outcome.Refused -> notices.send(Notice.Refused(outcome.reason))
+            is Outcome.Refused -> notices.send(Notice.Refused(outcome))
             else -> {}
         }
 

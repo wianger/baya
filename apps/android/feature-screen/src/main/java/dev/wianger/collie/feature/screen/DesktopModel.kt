@@ -51,6 +51,11 @@ internal sealed interface Desktop {
         val why: String,
     ) : Desktop
 
+    /** The host would not serve its screen, and why; it may be tried again. */
+    data class Refused(
+        val refused: Outcome.Refused,
+    ) : Desktop
+
     /**
      * The phone reaches the host through a relay, where a stream would show
      * nothing and slow everything else down; it may be tried again once the
@@ -90,6 +95,10 @@ private const val KBPS = 20_000
 
 /** The host is no longer reached directly. */
 private class NotDirect : Exception()
+
+private class HostRefused(
+    val refused: Outcome.Refused,
+) : Exception()
 
 /** Cleanup on the host outlives the screen that started it. */
 private val background = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -194,7 +203,7 @@ internal class DesktopModel(
             val shown =
                 when (started) {
                     is Outcome.Screen -> started.also { screen = true }
-                    is Outcome.Refused -> throw MoonlightException(started.reason)
+                    is Outcome.Refused -> throw HostRefused(started)
                     else -> throw MoonlightException("the host answered $started")
                 }
             val port = shown.port
@@ -238,6 +247,9 @@ internal class DesktopModel(
         } catch (e: MoonlightException) {
             Log.w(TAG, "the desktop stopped", e)
             stopped(Desktop.Stopped(e.message.orEmpty()))
+        } catch (e: HostRefused) {
+            Log.w(TAG, "the host refused its screen: ${e.refused.detail}")
+            stopped(Desktop.Refused(e.refused))
         } catch (_: NotDirect) {
             Log.i(TAG, "the host is reached through a relay")
             stopped(Desktop.Relayed)
@@ -256,7 +268,7 @@ internal class DesktopModel(
                     val pairing = async { moonlight.pair(streamer, pin) }
                     when (val handed = collie.screenPair(host, pin)) {
                         Outcome.Done -> Unit
-                        is Outcome.Refused -> throw MoonlightException(handed.reason)
+                        is Outcome.Refused -> throw HostRefused(handed)
                         else -> throw MoonlightException("the host answered $handed")
                     }
                     pairing.await()
@@ -281,7 +293,7 @@ internal class DesktopModel(
         }
         if (screen) {
             val stopped = collie.screenStop(host)
-            if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.reason}")
+            if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.detail}")
         }
     }
 

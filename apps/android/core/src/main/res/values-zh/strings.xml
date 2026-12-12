@@ -26,4 +26,29 @@
     <plurals name="turn_waiting">
         <item quantity="other">等待 %1$d 个审批</item>
     </plurals>
+    <string name="refused_no_such_agent">这台主机没有 Agent %1$s</string>
+    <string name="refused_not_a_directory">%1$s 不是这台主机上的目录</string>
+    <string name="refused_no_such_repository">这台主机没有仓库 %1$s</string>
+    <string name="refused_no_such_host">Tailnet 中没有 Collie 主机 %1$s</string>
+    <string name="refused_unreachable_host">连不上 %1$s</string>
+    <string name="refused_no_such_session">主机上已没有这个会话</string>
+    <string name="refused_session_not_live">会话没有在运行</string>
+    <string name="refused_session_live">会话仍在运行，请先关闭它</string>
+    <string name="refused_session_starting">会话已在启动</string>
+    <string name="refused_host_starting">主机还在启动，请稍后再试</string>
+    <string name="refused_worker_gone">会话已停止运行</string>
+    <string name="refused_launch_failed">会话没能启动：%1$s</string>
+    <string name="refused_no_such_approval">这个问题已不再等待回答</string>
+    <string name="refused_turn_not_running">这一轮已经结束</string>
+    <string name="refused_agent">Agent 回复：%1$s</string>
+    <string name="refused_link_lost">与主机的连接断开了</string>
+    <string name="refused_direct_path_only">远程桌面需要直连，不能经中继</string>
+    <string name="refused_no_screen">这台主机没有远程桌面</string>
+    <string name="refused_screen_off">远程桌面没有在运行</string>
+    <string name="refused_screen_busy">另一台设备正在使用远程桌面</string>
+    <string name="refused_screen_failed">远程桌面出错：%1$s</string>
+    <string name="refused_bad_pin">配对 PIN 是四位数字</string>
+    <string name="refused_pairing_failed">配对失败</string>
+    <string name="refused_search_failed">搜索失败</string>
+    <string name="refused_not_served">这台主机不提供这项操作</string>
 </resources>

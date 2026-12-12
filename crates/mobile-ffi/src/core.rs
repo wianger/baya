@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_schema::control::{NewSession, Place, Reply, SessionCommand};
+use core_schema::control::{Refusal, Refused};
 use core_schema::event::{
     Block, BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody,
 };
@@ -84,8 +85,93 @@ pub enum Answer {
         height: u16,
     },
     Refused {
-        reason: String,
+        why: RefusedView,
+        /// The host's own account, in English: for logs, and for words
+        /// when `why` is `Other`.
+        detail: String,
     },
+}
+
+/// Why a request was refused, for the app to say in its own words.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RefusedView {
+    NoSuchAgent {
+        agent: String,
+    },
+    NotADirectory {
+        path: String,
+    },
+    NoSuchRepository {
+        repo: String,
+    },
+    NoSuchSession,
+    SessionNotLive,
+    SessionLive,
+    SessionStarting,
+    HostStarting,
+    WorkerGone,
+    LaunchFailed,
+    NoSuchApproval,
+    TurnNotRunning,
+    Agent,
+    NoSuchHost {
+        host: String,
+    },
+    UnreachableHost {
+        host: String,
+    },
+    /// The connection to the host ended, or there is none.
+    LinkLost,
+    DirectPathOnly,
+    NoScreen,
+    ScreenOff,
+    ScreenBusy,
+    ScreenFailed,
+    BadPin,
+    PairingFailed,
+    SearchFailed,
+    NotServed,
+    Other,
+}
+
+impl From<Refused> for RefusedView {
+    fn from(why: Refused) -> Self {
+        match why {
+            Refused::NoSuchAgent { agent } => Self::NoSuchAgent { agent },
+            Refused::NotADirectory { path } => Self::NotADirectory { path },
+            Refused::NoSuchRepository { repo } => Self::NoSuchRepository { repo },
+            Refused::NoSuchSession => Self::NoSuchSession,
+            Refused::SessionNotLive => Self::SessionNotLive,
+            Refused::SessionLive => Self::SessionLive,
+            Refused::SessionStarting => Self::SessionStarting,
+            Refused::HostStarting => Self::HostStarting,
+            Refused::WorkerGone => Self::WorkerGone,
+            Refused::LaunchFailed => Self::LaunchFailed,
+            Refused::NoSuchApproval => Self::NoSuchApproval,
+            Refused::TurnNotRunning => Self::TurnNotRunning,
+            Refused::Agent => Self::Agent,
+            Refused::NoSuchHost { host } => Self::NoSuchHost { host },
+            Refused::UnreachableHost { host } => Self::UnreachableHost { host },
+            Refused::LinkLost => Self::LinkLost,
+            Refused::DirectPathOnly => Self::DirectPathOnly,
+            Refused::NoScreen => Self::NoScreen,
+            Refused::ScreenOff => Self::ScreenOff,
+            Refused::ScreenBusy => Self::ScreenBusy,
+            Refused::ScreenFailed => Self::ScreenFailed,
+            Refused::BadPin => Self::BadPin,
+            Refused::PairingFailed => Self::PairingFailed,
+            Refused::SearchFailed => Self::SearchFailed,
+            Refused::NotServed => Self::NotServed,
+            Refused::Other => Self::Other,
+        }
+    }
+}
+
+fn refused(refusal: Refusal) -> Answer {
+    Answer::Refused {
+        why: refusal.why.into(),
+        detail: refusal.detail,
+    }
 }
 
 pub(crate) fn answer(reply: Reply) -> Answer {
@@ -130,18 +216,16 @@ pub(crate) fn answer(reply: Reply) -> Answer {
         },
         Reply::Worker(Err(e)) => match e {
             WorkerError::Stale | WorkerError::AlreadyResolved => Answer::Stale,
-            WorkerError::NotFound => Answer::Refused {
-                reason: "not found".to_owned(),
-            },
-            WorkerError::NotRunning => Answer::Refused {
-                reason: "that turn is not running".to_owned(),
-            },
-            WorkerError::Agent(reason) | WorkerError::Refused(reason) => Answer::Refused { reason },
+            WorkerError::NotFound => refused(Refusal::new(Refused::NoSuchApproval, "not found")),
+            WorkerError::NotRunning => refused(Refusal::new(
+                Refused::TurnNotRunning,
+                "that turn is not running",
+            )),
+            WorkerError::Agent(detail) => refused(Refusal::new(Refused::Agent, detail)),
+            WorkerError::Refused(detail) => refused(Refusal::other(detail)),
         },
-        Reply::Refused(reason) => Answer::Refused { reason },
-        other => Answer::Refused {
-            reason: format!("unexpected answer {other:?}"),
-        },
+        Reply::Refused(refusal) => refused(refusal),
+        other => refused(Refusal::other(format!("unexpected answer {other:?}"))),
     }
 }
 

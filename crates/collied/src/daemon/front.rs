@@ -15,6 +15,7 @@ use core_schema::codec;
 use core_schema::control::{
     Control, KnownPeer, Notice, PathKind, PeerRole, PendingApproval, Reply, Request,
 };
+use core_schema::control::{Refusal, Refused};
 use core_schema::event::{ApprovalResolved, Decision, Event};
 use core_schema::ids::{DeviceId, FenceEpoch, RequestId, SessionId};
 use core_schema::worker::{WorkerError, WorkerReply, WorkerRequest};
@@ -93,13 +94,16 @@ pub(super) fn now_ms() -> u64 {
 fn resolve_reply(result: Result<WorkerReply, CallError>) -> Reply {
     match result {
         Ok(WorkerReply::Resolved) => Reply::Resolved,
-        Ok(other) => Reply::Refused(format!("unexpected answer {other:?}")),
+        Ok(other) => Reply::Refused(Refusal::other(format!("unexpected answer {other:?}"))),
         Err(CallError::Worker(WorkerError::Stale | WorkerError::AlreadyResolved)) => Reply::Stale,
         Err(CallError::Worker(WorkerError::NotFound)) => {
-            Reply::Refused("no such approval".to_owned())
+            Reply::Refused(Refusal::new(Refused::NoSuchApproval, "no such approval"))
         }
-        Err(CallError::Worker(e)) => Reply::Refused(format!("{e:?}")),
-        Err(CallError::Gone) => Reply::Refused("the session's worker is gone".to_owned()),
+        Err(CallError::Worker(e)) => Reply::Refused(Refusal::other(format!("{e:?}"))),
+        Err(CallError::Gone) => Reply::Refused(Refusal::new(
+            Refused::WorkerGone,
+            "the session's worker is gone",
+        )),
     }
 }
 
@@ -199,9 +203,10 @@ where
                             self.reply(
                                 peer,
                                 id,
-                                Reply::Refused(
-                                    "the remote desktop streams over a direct path only".to_owned(),
-                                ),
+                                Reply::Refused(Refusal::new(
+                                    Refused::DirectPathOnly,
+                                    "the remote desktop streams over a direct path only",
+                                )),
                             );
                         }
                     }
@@ -223,7 +228,11 @@ where
                     Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
                         self.probed((peer, id), &probe);
                     }
-                    _ => self.reply(peer, id, Reply::Refused("not served here".to_owned())),
+                    _ => self.reply(
+                        peer,
+                        id,
+                        Reply::Refused(Refusal::new(Refused::NotServed, "not served here")),
+                    ),
                 }
             }
             Control::Reply { id, body } => self.call_replied(peer, id, body),
@@ -261,7 +270,10 @@ where
             self.reply(
                 peer,
                 id,
-                Reply::Refused("the session's worker is not connected".to_owned()),
+                Reply::Refused(Refusal::new(
+                    Refused::WorkerGone,
+                    "the session's worker is not connected",
+                )),
             );
             return;
         };
@@ -297,7 +309,10 @@ where
             self.reply(
                 peer,
                 id,
-                Reply::Refused("this host has no remote desktop".to_owned()),
+                Reply::Refused(Refusal::new(
+                    Refused::NoScreen,
+                    "this host has no remote desktop",
+                )),
             );
             return;
         };

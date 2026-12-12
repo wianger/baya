@@ -61,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -75,6 +76,7 @@ import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.SessionState
 import dev.wianger.collie.core.Stop
 import dev.wianger.collie.core.ToolOutput
+import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.WaitingDots
 import kotlinx.coroutines.flow.combine
@@ -444,10 +446,11 @@ private fun noticeTexts(): (Notice) -> String {
     val stale = stringResource(R.string.session_stale)
     val refused = stringResource(R.string.session_refused)
     val tooLarge = stringResource(R.string.session_too_large)
+    val resources = LocalResources.current
     return { notice ->
         when (notice) {
             Notice.Stale -> stale
-            is Notice.Refused -> refused.format(notice.reason)
+            is Notice.Refused -> refused.format(notice.refused.describe(resources))
             is Notice.TooLarge -> tooLarge.format(notice.name)
             Notice.Deleted -> ""
         }

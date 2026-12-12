@@ -20,6 +20,7 @@ use core_schema::collab::{
     WorkspaceMode,
 };
 use core_schema::control::{PeerRole, Reply};
+use core_schema::control::{Refusal, Refused};
 use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use core_schema::worker::CoordOutcome;
 use tokio::time::Instant;
@@ -66,10 +67,13 @@ where
             To::Client { peer, id, .. } => self.replied(
                 peer,
                 id,
-                Reply::Refused(match outcome {
-                    CoordOutcome::Refused(why) => why,
-                    other => format!("unexpected {other:?}"),
-                }),
+                Reply::Refused(Refusal::new(
+                    Refused::LaunchFailed,
+                    match outcome {
+                        CoordOutcome::Refused(why) => why,
+                        other => format!("unexpected {other:?}"),
+                    },
+                )),
             ),
         }
     }
@@ -248,7 +252,7 @@ where
         }
         let outcome = match reply {
             Reply::Session(outcome) => outcome,
-            Reply::Refused(why) => CoordOutcome::Refused(why),
+            Reply::Refused(why) => CoordOutcome::Refused(why.detail),
             other => CoordOutcome::Refused(format!("the other host answered {other:?}")),
         };
         self.answer(to, outcome);
@@ -457,7 +461,10 @@ where
                 let reply = match started {
                     Ok(_) if resume => Reply::Done,
                     Ok(_) => Reply::Created { session },
-                    Err(why) => Reply::Refused(format!("{} started, but {why}", me.text())),
+                    Err(why) => Reply::Refused(Refusal::new(
+                        Refused::LaunchFailed,
+                        format!("{} started, but {why}", me.text()),
+                    )),
                 };
                 let _ = msgs.send(Msg::Replied { peer, id, reply });
             });

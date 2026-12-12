@@ -21,6 +21,7 @@ use core_schema::control::{
     Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole, PendingApproval,
     Reply, Request, SessionCommand,
 };
+use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
 use core_schema::ids::{BlobHash, DeviceId, FenceEpoch, RequestId, SessionId, TermId, UnixMillis};
 use core_schema::term::TermEntry;
@@ -752,7 +753,10 @@ impl<D: Dialer> State<D> {
             if let Some(ticket) = self.pending.remove(&key) {
                 self.answer(
                     ticket,
-                    Reply::Refused("the link to the host ended".to_owned()),
+                    Reply::Refused(Refusal::new(
+                        Refused::LinkLost,
+                        "the link to the host ended",
+                    )),
                 );
             }
         }
@@ -823,7 +827,13 @@ impl<D: Dialer> State<D> {
             Ask::ScreenStop => Request::ScreenStop,
         };
         if !self.request(host, body, ticket) {
-            self.answer(ticket, Reply::Refused(format!("{host} is not linked")));
+            self.answer(
+                ticket,
+                Reply::Refused(Refusal::new(
+                    Refused::LinkLost,
+                    format!("{host} is not linked"),
+                )),
+            );
         }
     }
 

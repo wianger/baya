@@ -11,6 +11,7 @@ use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{
     HostSession, NewSession, Notice, Place, Reply, Request, SessionCommand,
 };
+use core_schema::control::{Refusal, Refused};
 use core_schema::ids::{PromptId, SessionId};
 use core_schema::worker::WorkerReply;
 use support::phone::{Phone, configure_echo, ended, start_daemon, until};
@@ -61,12 +62,23 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     let Reply::Refused(why) = phone.ask(new("nobody", cwd.path())).await else {
         panic!("an unknown agent started");
     };
-    assert!(why.contains("this host has: echo"), "{why}");
+    assert_eq!(
+        why.why,
+        Refused::NoSuchAgent {
+            agent: "nobody".to_owned()
+        }
+    );
+    assert!(why.detail.contains("this host has: echo"), "{why}");
     let missing = cwd.path().join("missing");
-    assert!(matches!(
+    assert_eq!(
         phone.ask(new("echo", &missing)).await,
-        Reply::Refused(_)
-    ));
+        Reply::Refused(Refusal::new(
+            Refused::NotADirectory {
+                path: missing.to_str().unwrap().to_owned()
+            },
+            format!("{} is not a directory of this host", missing.display()),
+        ))
+    );
 
     // Started: live, in the directory, its first turn over.
     let Reply::Created { session } = phone.ask(new("echo", cwd.path())).await else {
@@ -154,11 +166,11 @@ async fn shut_resume_delete(
 ) {
     assert!(matches!(
         phone.ask(Request::Resume { session }).await,
-        Reply::Refused(_)
+        Reply::Refused(r) if r.why == Refused::SessionLive
     ));
     assert!(matches!(
         phone.ask(Request::Delete { session }).await,
-        Reply::Refused(_)
+        Reply::Refused(r) if r.why == Refused::SessionLive
     ));
 
     // Shut down, it stays, dead; resumed, it is live again with its log.

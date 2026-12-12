@@ -7,6 +7,7 @@ import dev.wianger.collie.core.Boot
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.R
+import dev.wianger.collie.core.describe
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -50,7 +51,7 @@ class DecideWorker(
                     )
             ) {
                 Outcome.Stale -> context.getString(R.string.approval_stale)
-                is Outcome.Refused -> context.getString(R.string.approval_failed, answer.reason)
+                is Outcome.Refused -> context.getString(R.string.approval_failed, answer.describe(context.resources))
                 Outcome.Done, is Outcome.Created, is Outcome.Turn, is Outcome.Hits, is Outcome.Screen ->
                     context.getString(R.string.approval_sent, decision.label)
             }

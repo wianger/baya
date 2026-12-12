@@ -74,6 +74,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -93,6 +94,7 @@ import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.Path
 import dev.wianger.collie.core.SearchHit
 import dev.wianger.collie.core.SessionSummary
+import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.CollieMotion
@@ -144,6 +146,7 @@ fun InboxScreen(
     var recent by rememberSaveable { mutableStateOf(false) }
     val stale = stringResource(R.string.inbox_stale)
     val refused = stringResource(R.string.inbox_refused)
+    val resources = LocalResources.current
     val haptics = LocalHapticFeedback.current
 
     fun decide(
@@ -166,7 +169,7 @@ fun InboxScreen(
                 Outcome.Stale -> snackbar.showSnackbar(stale)
                 is Outcome.Refused -> {
                     haptics.performHapticFeedback(HapticFeedbackType.Reject)
-                    snackbar.showSnackbar(refused.format(outcome.reason))
+                    snackbar.showSnackbar(refused.format(outcome.describe(resources)))
                 }
                 else -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
             }
@@ -686,7 +689,7 @@ private fun SessionRow(
 private class SearchState {
     var query by mutableStateOf("")
     var hits by mutableStateOf<List<Pair<String, SearchHit>>?>(null)
-    var failures by mutableStateOf(emptyList<String>())
+    var failures by mutableStateOf(emptyList<Pair<String, Outcome.Refused>>())
 
     fun clear() {
         query = ""
@@ -703,11 +706,11 @@ private class SearchState {
         if (text.isEmpty()) return
         scope.launch {
             val found = mutableListOf<Pair<String, SearchHit>>()
-            val failed = mutableListOf<String>()
+            val failed = mutableListOf<Pair<String, Outcome.Refused>>()
             for (host in hosts) {
                 when (val outcome = collie.search(host.id, text)) {
                     is Outcome.Hits -> outcome.hits.mapTo(found) { host.id to it }
-                    is Outcome.Refused -> failed += "${host.label}: ${outcome.reason}"
+                    is Outcome.Refused -> failed += host.label to outcome
                     else -> {}
                 }
             }
@@ -745,8 +748,12 @@ private fun SearchResults(
     onOpen: (String, String) -> Unit,
 ) {
     LazyColumn(state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
-        items(search.failures) { failure ->
-            Text(failure, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        items(search.failures) { (label, refused) ->
+            Text(
+                "$label: ${refused.describe(LocalResources.current)}",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         search.hits?.let { found ->
             if (found.isEmpty()) {

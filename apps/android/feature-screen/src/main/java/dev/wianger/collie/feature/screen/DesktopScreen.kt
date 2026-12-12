@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -48,6 +49,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.describe
 import dev.wianger.collie.moonlight.Moonlight
 import dev.wianger.collie.ui.R as Icons
 
@@ -126,6 +128,12 @@ fun DesktopScreen(
             Desktop.Waiting -> Progress(stringResource(R.string.desktop_starting))
             is Desktop.Working -> Progress(stringResource(shown.step.label()))
             is Desktop.Stopped -> Stopped(shown.why, retry = model::retry, onBack = onBack)
+            is Desktop.Refused ->
+                Stopped(
+                    shown.refused.describe(LocalResources.current),
+                    retry = model::retry,
+                    onBack = onBack,
+                )
             Desktop.Relayed -> Stopped(stringResource(R.string.desktop_relayed), retry = model::retry, onBack = onBack)
             is Desktop.Streaming -> {
                 val slow = shown.poor || (target?.rttMs ?: 0) > SLOW_RTT_MS

@@ -364,7 +364,7 @@ class Collie private constructor(
         try {
             answers.await(call)
         } catch (e: CoreException) {
-            Outcome.Refused(e.message.orEmpty())
+            Outcome.Refused(Why.Other, e.message.orEmpty())
         }
 
     /** A call that only fails on malformed input, which is a bug here. */

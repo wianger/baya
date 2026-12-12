@@ -11,6 +11,7 @@ import dev.wianger.collie.ffi.HostView
 import dev.wianger.collie.ffi.LivenessView
 import dev.wianger.collie.ffi.PhaseView
 import dev.wianger.collie.ffi.QueuedPromptView
+import dev.wianger.collie.ffi.RefusedView
 import dev.wianger.collie.ffi.SessionRow
 import dev.wianger.collie.ffi.StopView
 import dev.wianger.collie.ffi.TermView
@@ -212,7 +213,37 @@ internal fun Answer.toOutcome(): Outcome =
         is Answer.Hits -> Outcome.Hits(hits.map { SearchHit(it.session, it.message, it.snippet) })
         Answer.Stale -> Outcome.Stale
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt())
-        is Answer.Refused -> Outcome.Refused(reason)
+        is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
     }
 
 internal fun Attachment.toFfi() = FfiAttachment(blob, size.toULong(), mime, name)
+
+private fun RefusedView.toWhy(): Why =
+    when (this) {
+        is RefusedView.NoSuchAgent -> Why.NoSuchAgent(agent)
+        is RefusedView.NotADirectory -> Why.NotADirectory(path)
+        is RefusedView.NoSuchRepository -> Why.NoSuchRepository(repo)
+        is RefusedView.NoSuchHost -> Why.NoSuchHost(host)
+        is RefusedView.UnreachableHost -> Why.UnreachableHost(host)
+        RefusedView.NoSuchSession -> Why.NoSuchSession
+        RefusedView.SessionNotLive -> Why.SessionNotLive
+        RefusedView.SessionLive -> Why.SessionLive
+        RefusedView.SessionStarting -> Why.SessionStarting
+        RefusedView.HostStarting -> Why.HostStarting
+        RefusedView.WorkerGone -> Why.WorkerGone
+        RefusedView.LaunchFailed -> Why.LaunchFailed
+        RefusedView.NoSuchApproval -> Why.NoSuchApproval
+        RefusedView.TurnNotRunning -> Why.TurnNotRunning
+        RefusedView.Agent -> Why.Agent
+        RefusedView.LinkLost -> Why.LinkLost
+        RefusedView.DirectPathOnly -> Why.DirectPathOnly
+        RefusedView.NoScreen -> Why.NoScreen
+        RefusedView.ScreenOff -> Why.ScreenOff
+        RefusedView.ScreenBusy -> Why.ScreenBusy
+        RefusedView.ScreenFailed -> Why.ScreenFailed
+        RefusedView.BadPin -> Why.BadPin
+        RefusedView.PairingFailed -> Why.PairingFailed
+        RefusedView.SearchFailed -> Why.SearchFailed
+        RefusedView.NotServed -> Why.NotServed
+        RefusedView.Other -> Why.Other
+    }

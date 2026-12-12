@@ -30,4 +30,29 @@
         <item quantity="one">Waiting for an approval</item>
         <item quantity="other">Waiting for %1$d approvals</item>
     </plurals>
+    <string name="refused_no_such_agent">This host has no agent %1$s</string>
+    <string name="refused_not_a_directory">%1$s is not a folder on this host</string>
+    <string name="refused_no_such_repository">This host has no repository %1$s</string>
+    <string name="refused_no_such_host">No Collie host %1$s in your Tailnet</string>
+    <string name="refused_unreachable_host">Can\'t reach %1$s</string>
+    <string name="refused_no_such_session">This session is no longer on the host</string>
+    <string name="refused_session_not_live">The session isn\'t running</string>
+    <string name="refused_session_live">The session is still running: shut it down first</string>
+    <string name="refused_session_starting">The session is starting already</string>
+    <string name="refused_host_starting">The host is still starting: try again in a moment</string>
+    <string name="refused_worker_gone">The session stopped running</string>
+    <string name="refused_launch_failed">The session could not start: %1$s</string>
+    <string name="refused_no_such_approval">This question is no longer waiting for an answer</string>
+    <string name="refused_turn_not_running">That turn is over</string>
+    <string name="refused_agent">The agent said: %1$s</string>
+    <string name="refused_link_lost">The connection to the host was lost</string>
+    <string name="refused_direct_path_only">The remote desktop needs a direct connection, not a relay</string>
+    <string name="refused_no_screen">This host has no remote desktop</string>
+    <string name="refused_screen_off">The remote desktop isn\'t running</string>
+    <string name="refused_screen_busy">Another device is using the remote desktop</string>
+    <string name="refused_screen_failed">The remote desktop failed: %1$s</string>
+    <string name="refused_bad_pin">A pairing PIN is four digits</string>
+    <string name="refused_pairing_failed">Pairing failed</string>
+    <string name="refused_search_failed">The search failed</string>
+    <string name="refused_not_served">This host doesn\'t do that</string>
 </resources>

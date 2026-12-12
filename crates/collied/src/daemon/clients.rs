@@ -20,6 +20,7 @@ use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{
     Control, HostSession, NewSession, Notice, Place, Reply, SearchHit, SessionCommand,
 };
+use core_schema::control::{Refusal, Refused};
 use core_schema::event::{Event, Persisted, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, Seq, SessionId, TurnId, UnixMillis};
@@ -271,7 +272,10 @@ where
             return self.replied(
                 peer,
                 id,
-                Reply::Refused("the session is not live".to_owned()),
+                Reply::Refused(Refusal::new(
+                    Refused::SessionNotLive,
+                    "the session is not live",
+                )),
             );
         };
         let request = match command {
@@ -287,7 +291,10 @@ where
             let reply = match link.call(request).await {
                 Ok(reply) => Reply::Worker(Ok(reply)),
                 Err(CallError::Worker(e)) => Reply::Worker(Err(e)),
-                Err(CallError::Gone) => Reply::Refused("the session's worker is gone".to_owned()),
+                Err(CallError::Gone) => Reply::Refused(Refusal::new(
+                    Refused::WorkerGone,
+                    "the session's worker is gone",
+                )),
             };
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
@@ -298,26 +305,38 @@ where
     ///
     /// Unlike an agent's spawn it need not wait for the start's barrier: a
     /// root session holds nothing and counts against no tree.
-    pub(super) fn create(&mut self, (peer, id): (u64, u32), new: NewSession) -> Result<(), String> {
+    pub(super) fn create(
+        &mut self,
+        (peer, id): (u64, u32),
+        new: NewSession,
+    ) -> Result<(), Refusal> {
         let agent = self.config.agents.get(&new.agent).ok_or_else(|| {
             let known: Vec<&str> = self.config.agents.keys().map(String::as_str).collect();
-            format!(
-                "no agent {}; this host has: {}",
-                new.agent,
-                known.join(", ")
+            Refusal::new(
+                Refused::NoSuchAgent {
+                    agent: new.agent.clone(),
+                },
+                format!(
+                    "no agent {}; this host has: {}",
+                    new.agent,
+                    known.join(", ")
+                ),
             )
         })?;
         let (mode, source, base) = match new.place {
             Place::Directory { path } => {
                 let dir = PathBuf::from(&path);
                 if !dir.is_absolute() || !dir.is_dir() {
-                    return Err(format!("{path} is not a directory of this host"));
+                    let detail = format!("{path} is not a directory of this host");
+                    return Err(Refusal::new(Refused::NotADirectory { path }, detail));
                 }
                 (WorkspaceMode::Direct, dir, None)
             }
             Place::Worktree { repo, base } => {
                 let source = self.config.repo(&repo).ok_or_else(|| {
-                    format!("no repository {repo}: not an alias here, nor an absolute path")
+                    let detail =
+                        format!("no repository {repo}: not an alias here, nor an absolute path");
+                    Refusal::new(Refused::NoSuchRepository { repo: repo.clone() }, detail)
                 })?;
                 (WorkspaceMode::Worktree, source, base)
             }
@@ -368,21 +387,34 @@ where
         &mut self,
         (peer, id): (u64, u32),
         session: SessionId,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         if !self.scanned {
-            return Err("the host is still looking for its live workers; retry".to_owned());
+            return Err(Refusal::new(
+                Refused::HostStarting,
+                "the host is still looking for its live workers; retry",
+            ));
         }
-        let member = self.members.get(&session).ok_or("no such session")?;
+        let member = self
+            .members
+            .get(&session)
+            .ok_or_else(|| Refusal::new(Refused::NoSuchSession, "no such session"))?;
         if self.spawning.contains_key(&session) {
-            return Err("it is starting already".to_owned());
+            return Err(Refusal::new(
+                Refused::SessionStarting,
+                "it is starting already",
+            ));
         }
         if self.liveness(session) != Liveness::Dead || self.conns.contains_key(&session) {
-            return Err("its worker is alive".to_owned());
+            return Err(Refusal::new(Refused::SessionLive, "its worker is alive"));
         }
-        let agent =
-            self.config.agents.get(&member.agent).ok_or_else(|| {
-                format!("its agent {} is no longer configured here", member.agent)
-            })?;
+        let agent = self.config.agents.get(&member.agent).ok_or_else(|| {
+            Refusal::new(
+                Refused::NoSuchAgent {
+                    agent: member.agent.clone(),
+                },
+                format!("its agent {} is no longer configured here", member.agent),
+            )
+        })?;
         let launch = Launch {
             root: self.root.path().to_owned(),
             worker: self.settings.worker.clone(),
@@ -420,16 +452,19 @@ where
     /// user's work and stays. Its blobs go with the next collection.
     pub(super) async fn delete(&mut self, session: SessionId) -> Reply {
         let Some(member) = self.members.get(&session) else {
-            return Reply::Refused("no such session".to_owned());
+            return Reply::Refused(Refusal::new(Refused::NoSuchSession, "no such session"));
         };
         if self.liveness(session) != Liveness::Dead
             || self.conns.contains_key(&session)
             || self.spawning.contains_key(&session)
         {
-            return Reply::Refused("it is live: shut it down first".to_owned());
+            return Reply::Refused(Refusal::new(
+                Refused::SessionLive,
+                "it is live: shut it down first",
+            ));
         }
         if let Err(e) = self.root.remove_session(session) {
-            return Reply::Refused(format!("its log cannot be removed: {e}"));
+            return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
         }
         let workspace: Workspace = member.workspace.clone();
         if workspace.mode == WorkspaceMode::Snapshot {
@@ -468,7 +503,10 @@ where
                         })
                         .collect(),
                 ),
-                Err(e) => Reply::Refused(format!("the search failed: {e}")),
+                Err(e) => Reply::Refused(Refusal::new(
+                    Refused::SearchFailed,
+                    format!("the search failed: {e}"),
+                )),
             };
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
