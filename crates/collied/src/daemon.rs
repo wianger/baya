@@ -158,8 +158,18 @@ struct Wait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum To {
     Worker(Ticket),
-    Peer { peer: u64, id: u32 },
-    Client { peer: u64, id: u32, resume: bool },
+    /// A host's request: `id` its call on that link, `asked` its own
+    /// number for it.
+    Peer {
+        peer: u64,
+        id: u32,
+        asked: u64,
+    },
+    Client {
+        peer: u64,
+        id: u32,
+        resume: bool,
+    },
 }
 
 /// Where a starting worker works: a workspace to make, or the one a dead
@@ -285,9 +295,11 @@ enum Msg {
     },
     /// Changes to the Inbox have settled: the clients hear of them.
     FlushInbox,
-    /// The background probes of a wait came back.
+    /// The background probes of `ticket`'s wait came back; `known`: this
+    /// host's waits when they went out.
     Reprobed {
         ticket: Ticket,
+        known: BTreeSet<Ticket>,
         cycle: Option<Vec<SessionRef>>,
     },
     /// An update of a session's index finished.
@@ -360,7 +372,7 @@ impl Handle {
             let ended = front::pump(&*transport, outbox, move |frame| {
                 let _ = frames.send(Msg::Peer {
                     id,
-                    event: front::PeerEvent::Frame(frame),
+                    event: front::PeerEvent::Frame(Box::new(frame)),
                 });
             })
             .await;
@@ -471,7 +483,9 @@ pub struct Daemon<I> {
     waits: BTreeMap<To, Wait>,
     /// This host's agents' session waits forwarded to other hosts and not
     /// answered yet, with the asking worker's connection.
-    forwards: BTreeSet<Ticket>,
+    /// Waits forwarded to other hosts, by the number each was asked as.
+    forwards: BTreeMap<Ticket, u64>,
+    next_asked: u64,
     /// This host's waits whose chains leave it, and when each is probed
     /// again.
     reprobes: BTreeMap<Ticket, deadlocks::Reprobe>,
@@ -608,7 +622,8 @@ pub async fn open<I>(
         barrier: None,
         members,
         waits: BTreeMap::new(),
-        forwards: BTreeSet::new(),
+        forwards: BTreeMap::new(),
+        next_asked: 0,
         reprobes: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
@@ -902,7 +917,7 @@ where
         }
         self.arbiter.frozen(session);
         self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t| t.session != session);
+        self.forwards.retain(|t, _| t.session != session);
         let retry = if let Some(retry) = self.unresponsive.get(&session) {
             Retry {
                 at: Instant::now() + retry.delay,
@@ -946,7 +961,7 @@ where
             }
         }
         self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t| t.session != session);
+        self.forwards.retain(|t, _| t.session != session);
         let answers = self.arbiter.gone(session);
         self.settle(answers).await;
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
@@ -1049,7 +1064,11 @@ where
                 }
             }
             Msg::Expired { to } => self.expired(to),
-            Msg::Reprobed { ticket, cycle } => self.reprobed(ticket, cycle),
+            Msg::Reprobed {
+                ticket,
+                known,
+                cycle,
+            } => self.reprobed(ticket, &known, cycle),
             Msg::Forwarded { to, wait, reply } => self.forwarded(to, wait, reply),
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
             Msg::Roster { peers, paths } => self.roster_changed(peers, paths),
@@ -1194,7 +1213,9 @@ where
                 }
                 if self.arbiter.withdraw(ticket) {
                     true
-                } else if self.waits.remove(&to).is_some() || self.forwards.remove(&ticket) {
+                } else if self.waits.remove(&to).is_some()
+                    || self.forwards.remove(&ticket).is_some()
+                {
                     self.arbiter.session_waited(ticket);
                     true
                 } else {
@@ -1217,7 +1238,7 @@ where
             self.conns.remove(&session);
             self.arbiter.frozen(session);
             self.waits.retain(|to, _| !to.is_from(session));
-            self.forwards.retain(|t| t.session != session);
+            self.forwards.retain(|t, _| t.session != session);
             self.unresponsive.insert(
                 session,
                 Retry {

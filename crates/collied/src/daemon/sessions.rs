@@ -65,7 +65,7 @@ where
                 to: ticket,
                 outcome,
             }]),
-            To::Peer { peer, id } => self.replied(peer, id, Reply::Session(outcome)),
+            To::Peer { peer, id, .. } => self.replied(peer, id, Reply::Session(outcome)),
             // Only a failure to start comes this way; a start is answered in
             // `started`.
             To::Client { peer, id, .. } => self.replied(
@@ -148,7 +148,7 @@ where
     /// A primitive another host forwards for one of its agents.
     pub(super) fn remote_session(
         &mut self,
-        (peer, id): (u64, u32),
+        (peer, id, asked): (u64, u32, u64),
         who: SessionRef,
         budget: SpawnBudget,
         request: SessionRequest,
@@ -156,7 +156,7 @@ where
         let caller = Caller {
             who,
             budget,
-            to: To::Peer { peer, id },
+            to: To::Peer { peer, id, asked },
         };
         if !self.ready() {
             return self.answer(caller.to, CoordOutcome::Unavailable);
@@ -226,11 +226,13 @@ where
         let To::Worker(ticket) = caller.to else {
             unreachable!("only this host's agents are forwarded for");
         };
+        self.next_asked += 1;
+        let asked = self.next_asked;
         let wait = if let SessionRequest::Wait { target, limit, .. } = &request {
             if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
                 return self.answer(caller.to, deadlock);
             }
-            self.forwards.insert(ticket);
+            self.forwards.insert(ticket, asked);
             // The other host ends it at its limit; this host too, a little
             // later, in case the link or that host stalls.
             if let Some(limit) = limit {
@@ -246,6 +248,7 @@ where
                 caller: caller.who,
                 budget: caller.budget,
                 request,
+                asked,
             },
         );
         let msgs = self.msgs.clone();
@@ -263,7 +266,7 @@ where
     pub(super) fn forwarded(&mut self, to: To, wait: Option<Ticket>, reply: Reply) {
         if let Some(ticket) = wait {
             // Answered already: it timed out here, or its worker is gone.
-            if !self.forwards.remove(&ticket) {
+            if self.forwards.remove(&ticket).is_none() {
                 return;
             }
             self.arbiter.session_waited(ticket);

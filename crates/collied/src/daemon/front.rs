@@ -33,7 +33,7 @@ pub(crate) enum PeerEvent {
         peer: KnownPeer,
         tx: mpsc::UnboundedSender<Control>,
     },
-    Frame(Control),
+    Frame(Box<Control>),
     Gone(String),
 }
 
@@ -128,7 +128,7 @@ where
                     self.host_connected(id, host);
                 }
             }
-            PeerEvent::Frame(frame) => self.control(id, frame).await,
+            PeerEvent::Frame(frame) => self.control(id, *frame).await,
             PeerEvent::Gone(why) => {
                 self.host_gone(id);
                 if let Some(screens) = &self.screen {
@@ -221,8 +221,9 @@ where
                         caller,
                         budget,
                         request,
+                        asked,
                     } if conn.peer.role == PeerRole::Host && caller.host == conn.peer.id => {
-                        self.remote_session((peer, id), caller, budget, request);
+                        self.remote_session((peer, id, asked), caller, budget, request);
                     }
                     Request::Probe(probe) if conn.peer.role == PeerRole::Host => {
                         self.probed((peer, id), &probe);
@@ -250,8 +251,9 @@ where
                 caller,
                 target,
                 cycle,
+                asked,
             } if role == PeerRole::Host && caller.host == id => {
-                self.withdrawn(peer, caller, target, &cycle);
+                self.withdrawn(peer, caller, target, &cycle, &asked);
             }
             // The network tells this host whom it reaches and how; approvals
             // are a host's to tell its clients.

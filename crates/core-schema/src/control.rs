@@ -64,11 +64,14 @@ pub enum Request {
     /// A client searches the text of every session of the host.
     Search { query: String, limit: u32 },
     /// A host carries out a session primitive for an agent on another
-    /// host: `caller` asked, within the tree `budget.root` names.
+    /// host: `caller` asked, within the tree `budget.root` names. `asked`
+    /// is the asking host's number for it, never reused while it runs:
+    /// how a [`Notice::Withdraw`] names it.
     Session {
         caller: SessionRef,
         budget: SpawnBudget,
         request: SessionRequest,
+        asked: u64,
     },
     /// A host follows a wait edge into this host (design §6).
     Probe(Probe),
@@ -321,12 +324,13 @@ pub enum Notice {
     Agents(Vec<String>),
     /// From a host: its session `caller` gives way in `cycle`, a deadlock
     /// found after its waits were made, and no longer waits for `target`, a
-    /// session of the receiver. The waits it forwarded there end, answered
-    /// as deadlocked.
+    /// session of the receiver. The waits it forwarded there as `asked`
+    /// (and no others) end, answered as deadlocked.
     Withdraw {
         caller: SessionRef,
         target: SessionRef,
         cycle: Vec<SessionRef>,
+        asked: Vec<u64>,
     },
 }
 
