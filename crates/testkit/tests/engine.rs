@@ -282,6 +282,64 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
         _ => None,
     })
     .await;
+    drop(engine);
+    deleted_while_away(
+        &phone,
+        &dir.path().join("other phone"),
+        host,
+        id,
+        &dialer,
+        &up,
+    )
+    .await;
+}
+
+/// Deleted from elsewhere while the phone at `phone` was away: when it
+/// links again, the session it shows is gone, and so is its mirror.
+async fn deleted_while_away(
+    phone: &Path,
+    other_phone: &Path,
+    host: DeviceId,
+    id: SessionId,
+    dialer: &impl Fn(&Arc<AtomicBool>) -> MemDialer,
+    up: &Arc<AtomicBool>,
+) {
+    let (other, mut told) = start(other_phone, dialer(up));
+    other.add_host("desk".to_owned());
+    linked(&mut told, host).await;
+    other.ask(host, 4, Ask::Delete { session: id });
+    until(&mut told, |u| match u {
+        Update::Answer {
+            ticket: 4,
+            reply: Reply::Done,
+        } => Some(()),
+        Update::Answer { ticket: 4, reply } => panic!("{reply:?}"),
+        _ => None,
+    })
+    .await;
+    drop(other);
+    up.store(false, Ordering::Release);
+    let (engine, mut updates) = start(phone, dialer(up));
+    engine.open(host, id);
+    session(&mut updates, |o| {
+        o.phase == Phase::Offline && says("echo: again")(o)
+    })
+    .await;
+    up.store(true, Ordering::Release);
+    session(&mut updates, |o| o.phase == Phase::Gone).await;
+    drop(engine);
+    let mirror = phone.join("mirror.db");
+    let forgotten = tokio::time::timeout(WAIT, async {
+        loop {
+            let held = Mirror::open(&mirror).unwrap().sessions(host).unwrap();
+            if held.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(forgotten.is_ok(), "the mirror still holds {id:?}");
 }
 
 /// A second turn shows up live; an upload is stored, sent to the agent

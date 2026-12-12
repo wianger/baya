@@ -3,7 +3,7 @@
 //! the last event seen. Everything lands in core-reducer, whose join
 //! semantics make order and repeats harmless, and in the mirror.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use core_reducer::backlog::Ask;
@@ -15,7 +15,8 @@ use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
 use core_schema::live::{LiveBody, LiveDown, LiveUp};
 use core_schema::term::{RowId, RowsRefused};
 
-use super::{Dialer, Msg, State, Update, log};
+use super::mirror::{Loaded, Writer};
+use super::{Dialer, State, Update, log};
 
 /// Events asked for in one page.
 const PAGE: u32 = 512;
@@ -48,25 +49,27 @@ pub enum Phase {
     Failed(String),
 }
 
-/// What the mirror's thread reports.
-pub(crate) enum Synced {
-    Loaded {
-        host: DeviceId,
-        session: SessionId,
-        events: Result<Vec<Persisted>, String>,
-    },
-}
-
 struct Open {
     reducer: Session,
     /// The view's revision the app was last told.
     told: u64,
-    /// The highest `updated_seq` applied.
+    /// Every event up to it is applied: the next sync asks for what
+    /// follows.
     seq: Seq,
     phase: Phase,
     dirty: bool,
-    /// Events not in the mirror yet.
+    /// Events not asked of the mirror yet.
     unsaved: Vec<Persisted>,
+}
+
+impl Open {
+    /// Asks the mirror to keep the events it does not have yet: with
+    /// them, it holds every event up to [`Open::seq`].
+    fn persist(&mut self, mirror: &Writer, host: DeviceId, session: SessionId) {
+        if !self.unsaved.is_empty() {
+            mirror.save(host, session, std::mem::take(&mut self.unsaved), self.seq);
+        }
+    }
 }
 
 /// The largest blob the phone pulls.
@@ -117,25 +120,14 @@ impl<D: Dialer> State<D> {
             },
         );
         self.schedule_flush();
-        let (mirror, msgs) = (self.mirror.clone(), self.msgs.clone());
-        tokio::task::spawn_blocking(move || {
-            let events = mirror
-                .lock()
-                .map_err(|e| e.to_string())
-                .and_then(|m| m.events(host, session).map_err(|e| e.to_string()));
-            let _ = msgs.send(Msg::Synced(Synced::Loaded {
-                host,
-                session,
-                events,
-            }));
-        });
+        self.mirror.load(host, session);
     }
 
     pub(super) fn close_session(&mut self, host: DeviceId, session: SessionId) {
         let Some(mut open) = self.sessions.open.remove(&(host, session)) else {
             return;
         };
-        self.save(host, session, std::mem::take(&mut open.unsaved));
+        open.persist(&self.mirror, host, session);
         if let Some(link) = self.link(host) {
             let _ = link.live.send(LiveUp::Unwatch { session });
         }
@@ -144,30 +136,30 @@ impl<D: Dialer> State<D> {
             .retain(|(h, _), b| !(*h == host && matches!(b, Bulk::Sync(s) if *s == session)));
     }
 
-    pub(super) fn synced(&mut self, synced: Synced) {
-        match synced {
-            Synced::Loaded {
-                host,
-                session,
-                events,
-            } => {
-                let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
-                    return;
-                };
-                match events {
-                    Ok(events) => {
-                        for event in events {
-                            fold(open, event);
-                        }
-                    }
-                    // The host has it all: start from nothing.
-                    Err(e) => log(&format!("reading the mirror of {session:?}: {e}")),
+    pub(super) fn loaded(&mut self, loaded: Loaded) {
+        let Loaded {
+            host,
+            session,
+            found,
+        } = loaded;
+        let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
+            return;
+        };
+        match found {
+            Ok((events, through)) => {
+                for event in events {
+                    fold(open, event);
                 }
-                open.dirty = true;
-                self.schedule_flush();
-                self.sync(host, session);
+                // Events held beyond a gap show, but the sync starts
+                // before it.
+                open.seq = through;
             }
+            // The host has it all: start from nothing.
+            Err(e) => log(&format!("reading the mirror of {session:?}: {e}")),
         }
+        open.dirty = true;
+        self.schedule_flush();
+        self.sync(host, session);
     }
 
     /// Asks `host` for what follows what the phone holds of `session`.
@@ -253,8 +245,9 @@ impl<D: Dialer> State<D> {
                 for event in &events {
                     fold(open, event.clone());
                 }
+                open.unsaved.extend(events);
+                open.persist(&self.mirror, host, session);
                 open.dirty = true;
-                self.save(host, session, events);
                 self.schedule_flush();
                 if more {
                     self.sync(host, session);
@@ -403,14 +396,27 @@ impl<D: Dialer> State<D> {
             set_phase(open, Phase::Gone);
             self.schedule_flush();
         }
-        let mirror = self.mirror.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(mut mirror) = mirror.lock()
-                && let Err(e) = mirror.forget(host, session)
-            {
-                log(&format!("forgetting {session:?}: {e}"));
+        self.mirror.forget(host, session);
+    }
+
+    /// The whole of `host`'s sessions, as it told them: any other it had is
+    /// gone, also one deleted while the phone was away.
+    pub(super) fn sessions_told(&mut self, host: DeviceId, all: BTreeSet<SessionId>) {
+        let gone: Vec<SessionId> = self
+            .sessions
+            .open
+            .keys()
+            .filter(|(h, s)| *h == host && !all.contains(s))
+            .map(|(_, s)| *s)
+            .collect();
+        for session in gone {
+            if let Some(open) = self.sessions.open.get_mut(&(host, session)) {
+                open.unsaved.clear();
+                set_phase(open, Phase::Gone);
+                self.schedule_flush();
             }
-        });
+        }
+        self.mirror.retain(host, all);
     }
 
     /// `host` is forgotten: its open sessions are gone, and the mirror
@@ -423,21 +429,7 @@ impl<D: Dialer> State<D> {
                 self.schedule_flush();
             }
         }
-        let mirror = self.mirror.clone();
-        tokio::task::spawn_blocking(move || {
-            let Ok(mut mirror) = mirror.lock() else {
-                return;
-            };
-            let kept = match mirror.sessions(host) {
-                Ok(kept) => kept,
-                Err(e) => return log(&format!("forgetting {host}: {e}")),
-            };
-            for session in kept.into_keys() {
-                if let Err(e) = mirror.forget(host, session) {
-                    log(&format!("forgetting {session:?}: {e}"));
-                }
-            }
-        });
+        self.mirror.retain(host, BTreeSet::new());
     }
 
     /// The link to `host` is back: every open session of it catches up.
@@ -548,31 +540,13 @@ impl<D: Dialer> State<D> {
         }
     }
 
-    /// Writes `events` into the mirror, off the engine's thread.
-    fn save(&self, host: DeviceId, session: SessionId, events: Vec<Persisted>) {
-        if events.is_empty() {
-            return;
-        }
-        let mirror = self.mirror.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(mut mirror) = mirror.lock()
-                && let Err(e) = mirror.apply(host, session, &events)
-            {
-                log(&format!("mirroring {session:?}: {e}"));
-            }
-        });
-    }
-
     pub(super) fn flush_sessions(&mut self) {
         let mut told = Vec::new();
-        let mut saves = Vec::new();
         for ((host, session), open) in &mut self.sessions.open {
             if !std::mem::take(&mut open.dirty) {
                 continue;
             }
-            if !open.unsaved.is_empty() {
-                saves.push((*host, *session, std::mem::take(&mut open.unsaved)));
-            }
+            open.persist(&self.mirror, *host, *session);
             let changes = open.reducer.changes_since(open.told);
             open.told = changes.rev;
             told.push(OpenSession {
@@ -581,9 +555,6 @@ impl<D: Dialer> State<D> {
                 changes,
                 phase: open.phase.clone(),
             });
-        }
-        for (host, session, events) in saves {
-            self.save(host, session, events);
         }
         for open in told {
             self.tell(Update::Session(Arc::new(open)));
@@ -596,8 +567,10 @@ fn fold(open: &mut Open, event: Persisted) {
     open.reducer = std::mem::take(&mut open.reducer).reduce(event);
 }
 
+/// Moves `open` to `phase`; a session deleted on its host stays gone,
+/// whatever answers about it are still on their way.
 fn set_phase(open: &mut Open, phase: Phase) {
-    if open.phase != phase {
+    if open.phase != phase && open.phase != Phase::Gone {
         open.phase = phase;
         open.dirty = true;
     }

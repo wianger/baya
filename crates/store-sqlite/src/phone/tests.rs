@@ -86,28 +86,45 @@ fn the_mirror_keeps_the_newest_of_each_entity_in_any_order() {
     );
     let session = SessionId([9; 16]);
     mirror
-        .apply(host, session, &[title(5, "new"), started(2)])
+        .apply(host, session, &[title(5, "new"), started(2)], Some(Seq(5)))
         .unwrap();
     // An older version and a replayed page change nothing.
     mirror
-        .apply(host, session, &[title(3, "old"), started(2)])
+        .apply(host, session, &[title(3, "old"), started(2)], Some(Seq(3)))
         .unwrap();
     mirror
-        .apply(other, session, &[title(9, "elsewhere")])
+        .apply(other, session, &[title(9, "elsewhere")], Some(Seq(9)))
         .unwrap();
     assert_eq!(
         mirror.events(host, session).unwrap(),
         [started(2), title(5, "new")]
     );
-    assert_eq!(mirror.max_seq(host, session).unwrap(), Seq(5));
-    assert_eq!(mirror.max_seq(host, SessionId([0; 16])).unwrap(), Seq(0));
-    assert_eq!(
-        mirror.sessions(other).unwrap(),
-        BTreeMap::from([(session, Seq(9))])
-    );
+    // How far it reaches never moves back.
+    assert_eq!(mirror.through(host, session).unwrap(), Seq(5));
+    assert_eq!(mirror.through(host, SessionId([0; 16])).unwrap(), Seq(0));
+    assert_eq!(mirror.sessions(other).unwrap(), [session]);
     mirror.forget(host, session).unwrap();
     assert_eq!(mirror.events(host, session).unwrap(), []);
+    assert_eq!(mirror.through(host, session).unwrap(), Seq(0));
+    assert_eq!(mirror.sessions(host).unwrap(), []);
     assert_eq!(mirror.events(other, session).unwrap().len(), 1);
+}
+
+#[test]
+fn events_held_beyond_a_gap_do_not_move_where_the_next_sync_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mirror = Mirror::open(&dir.path().join("mirror.db")).unwrap();
+    let (host, session) = (DeviceId::new("desk").unwrap(), SessionId([9; 16]));
+    mirror
+        .apply(host, session, &[started(2)], Some(Seq(2)))
+        .unwrap();
+    // A later batch written after an earlier one failed: held, but the
+    // sync still starts after 2.
+    mirror
+        .apply(host, session, &[title(7, "later")], None)
+        .unwrap();
+    assert_eq!(mirror.events(host, session).unwrap().len(), 2);
+    assert_eq!(mirror.through(host, session).unwrap(), Seq(2));
 }
 
 #[test]
@@ -116,7 +133,9 @@ fn a_mirror_of_other_events_or_another_build_starts_over() {
     let path = dir.path().join("mirror.db");
     let (host, session) = (DeviceId::new("desk").unwrap(), SessionId([9; 16]));
     let mut mirror = Mirror::open(&path).unwrap();
-    mirror.apply(host, session, &[started(1)]).unwrap();
+    mirror
+        .apply(host, session, &[started(1)], Some(Seq(1)))
+        .unwrap();
     drop(mirror);
     assert_eq!(
         Mirror::open(&path)
@@ -134,7 +153,9 @@ fn a_mirror_of_other_events_or_another_build_starts_over() {
         .unwrap();
     let mut mirror = Mirror::open(&path).unwrap();
     assert_eq!(mirror.events(host, session).unwrap(), []);
-    mirror.apply(host, session, &[started(1)]).unwrap();
+    mirror
+        .apply(host, session, &[started(1)], Some(Seq(1)))
+        .unwrap();
     drop(mirror);
     // Another layout.
     Connection::open(&path)

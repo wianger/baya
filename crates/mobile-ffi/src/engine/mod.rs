@@ -8,12 +8,13 @@
 //! [`Dialer`] makes links, so tests run it against collied in memory.
 
 mod link;
+mod mirror;
 mod sessions;
 mod terms;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use core_ports::{CloseReason, Transport};
@@ -240,7 +241,7 @@ pub(crate) enum Msg {
         down: Down,
     },
     // From the engine itself.
-    Synced(sessions::Synced),
+    Loaded(mirror::Loaded),
     Flush,
 }
 
@@ -438,7 +439,7 @@ fn now() -> UnixMillis {
 struct State<D: Dialer> {
     dialer: Arc<D>,
     store: PhoneHosts,
-    mirror: Arc<Mutex<Mirror>>,
+    mirror: mirror::Writer,
     updates: Box<dyn Fn(Update) + Send + Sync>,
     msgs: mpsc::UnboundedSender<Msg>,
     seeds: BTreeSet<String>,
@@ -500,7 +501,7 @@ impl<D: Dialer> State<D> {
         Ok(Self {
             dialer,
             store,
-            mirror: Arc::new(Mutex::new(mirror)),
+            mirror: mirror::Writer::start(mirror, msgs.clone()),
             updates,
             msgs,
             seeds,
@@ -607,7 +608,7 @@ impl<D: Dialer> State<D> {
                 Down::Bulk(frame) => self.bulk(host, frame),
                 Down::Term(frame) => self.term_down(host, frame),
             },
-            Msg::Synced(synced) => self.synced(synced),
+            Msg::Loaded(loaded) => self.loaded(loaded),
             Msg::Flush => self.flush(),
         }
     }
@@ -924,7 +925,9 @@ impl<D: Dialer> State<D> {
                     .filter(|s| h.sessions.get(&s.id) != Some(*s))
                     .cloned()
                     .collect();
+                let all = now.keys().copied().collect();
                 h.sessions = now;
+                self.sessions_told(host, all);
                 if !upserted.is_empty() || !removed.is_empty() {
                     self.tell(Update::Sessions {
                         host,

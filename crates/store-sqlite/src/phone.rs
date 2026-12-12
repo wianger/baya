@@ -5,14 +5,14 @@
 //!   hosts the Tailnet's hosts told about. Authoritative: a file from
 //!   another build is refused.
 //! - [`Mirror`] (`mirror.db`): each session's events as the phone last
-//!   synced them, by `(host, session)`. Derived: a file from another build,
+//!   synced them, by `(host, session)`, and how far they reach without a
+//!   gap: where the next sync starts. Derived: a file from another build,
 //!   or holding events of another shape (`EVENTS_HASH`), is deleted and
 //!   synced again.
 //!
 //! The phone's stores are small and touched by one process: plain
 //! connections, called synchronously.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -28,7 +28,7 @@ use crate::layout::{OpenError, remove_db};
 /// Layout version of `hosts.db`.
 pub const HOSTS_DB_VERSION: i32 = 2;
 /// Layout version of `mirror.db`.
-pub const MIRROR_DB_VERSION: i32 = 2;
+pub const MIRROR_DB_VERSION: i32 = 3;
 
 const HOSTS_SCHEMA: &str = "
 CREATE TABLE seed (
@@ -58,6 +58,14 @@ CREATE TABLE event (
     PRIMARY KEY (host_id, session_id, key)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX event_seq ON event (host_id, session_id, updated_seq);
+-- Every event up to `through` is held: the next sync asks for what follows.
+-- Events beyond it may be held too, and are asked for again.
+CREATE TABLE synced (
+    host_id TEXT NOT NULL,
+    session_id BLOB NOT NULL,
+    through INTEGER NOT NULL,
+    PRIMARY KEY (host_id, session_id)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// What to do with a file from another build.
@@ -125,7 +133,6 @@ fn open_versioned(
     Ok(conn)
 }
 
-/// Deletes a database and its journal files.
 fn millis(ms: UnixMillis) -> rusqlite::Result<i64> {
     i64::try_from(ms.0).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
@@ -294,7 +301,10 @@ impl Mirror {
 
     /// Folds `events` into `(host, session)`: per entity the version with
     /// the highest `updated_seq` stays, so a page applied twice, or out of
-    /// order, changes nothing.
+    /// order, changes nothing. With `through`, every event up to it is now
+    /// held (earlier applies brought the rest), and the next sync starts
+    /// after it; it never moves back. One transaction: the events and how
+    /// far they reach commit together.
     ///
     /// # Errors
     /// The store is unwritable.
@@ -303,6 +313,7 @@ impl Mirror {
         host: DeviceId,
         session: SessionId,
         events: &[Persisted],
+        through: Option<Seq>,
     ) -> rusqlite::Result<()> {
         let tx = self
             .conn
@@ -325,6 +336,14 @@ impl Mirror {
                 ])?;
             }
         }
+        if let Some(through) = through {
+            tx.execute(
+                "INSERT INTO synced (host_id, session_id, through) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (host_id, session_id) DO UPDATE
+                 SET through = max(through, excluded.through)",
+                params![host.as_str(), &session.0[..], seq(through)?],
+            )?;
+        }
         tx.commit()
     }
 
@@ -344,51 +363,56 @@ impl Mirror {
         .collect()
     }
 
-    /// The highest `updated_seq` held for `(host, session)`: where the next
-    /// sync starts.
+    /// How far the events held for `(host, session)` reach without a gap:
+    /// where the next sync starts.
     ///
     /// # Errors
     /// The store is unreadable.
-    pub fn max_seq(&self, host: DeviceId, session: SessionId) -> rusqlite::Result<Seq> {
-        let max: Option<i64> = self.conn.query_row(
-            "SELECT max(updated_seq) FROM event WHERE host_id = ?1 AND session_id = ?2",
-            params![host.as_str(), &session.0[..]],
-            |r| r.get(0),
-        )?;
-        Ok(Seq(max.map_or(0, |m| u64::try_from(m).unwrap_or(0))))
+    pub fn through(&self, host: DeviceId, session: SessionId) -> rusqlite::Result<Seq> {
+        let through: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT through FROM synced WHERE host_id = ?1 AND session_id = ?2",
+                params![host.as_str(), &session.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(Seq(through.map_or(0, |t| u64::try_from(t).unwrap_or(0))))
     }
 
-    /// The sessions mirrored from `host`, with their highest `updated_seq`.
+    /// The sessions mirrored from `host`.
     ///
     /// # Errors
     /// The store is unreadable.
-    pub fn sessions(&self, host: DeviceId) -> rusqlite::Result<BTreeMap<SessionId, Seq>> {
+    pub fn sessions(&self, host: DeviceId) -> rusqlite::Result<Vec<SessionId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT session_id, max(updated_seq) FROM event WHERE host_id = ?1
-             GROUP BY session_id",
+            "SELECT session_id FROM event WHERE host_id = ?1
+             UNION SELECT session_id FROM synced WHERE host_id = ?1",
         )?;
         stmt.query_map([host.as_str()], |r| {
             let id: Vec<u8> = r.get(0)?;
-            let max: i64 = r.get(1)?;
-            Ok((
-                SessionId(id.try_into().map_err(|_| conversion(0, "length"))?),
-                Seq(u64::try_from(max).unwrap_or(0)),
+            Ok(SessionId(
+                id.try_into().map_err(|_| conversion(0, "length"))?,
             ))
         })?
         .collect()
     }
 
-    /// Forgets `(host, session)`.
+    /// Forgets `(host, session)`: its events and how far they reached.
     ///
     /// # Errors
     /// The store is unwritable.
     pub fn forget(&mut self, host: DeviceId, session: SessionId) -> rusqlite::Result<()> {
-        self.conn
-            .execute(
-                "DELETE FROM event WHERE host_id = ?1 AND session_id = ?2",
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for table in ["event", "synced"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE host_id = ?1 AND session_id = ?2"),
                 params![host.as_str(), &session.0[..]],
-            )
-            .map(drop)
+            )?;
+        }
+        tx.commit()
     }
 }
 
