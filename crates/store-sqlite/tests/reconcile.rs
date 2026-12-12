@@ -332,12 +332,14 @@ impl IndexStore for TextFails {
     ) -> core_ports::PortResult<Option<core_ports::SessionEntry>> {
         self.0.session(id).await
     }
-    async fn index_text(
+    fn index_text(
         &self,
         _: SessionId,
         _: Vec<(MessageId, String)>,
-    ) -> core_ports::PortResult<()> {
-        Err(core_ports::PortError::Io("the disk is full".to_owned()))
+    ) -> impl Future<Output = core_ports::PortResult<()>> + Send {
+        std::future::ready(Err(core_ports::PortError::Io(
+            "the disk is full".to_owned(),
+        )))
     }
     async fn search(
         &self,
