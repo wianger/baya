@@ -27,10 +27,12 @@ use core_schema::term::{
     PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame,
     TermModes, TermRows, TermSnapshot, Underline,
 };
-use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIteration, RowIterator};
+use libghostty_vt::mode::Mode;
+use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::render::{CellIterator, Dirty, RowIteration, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use libghostty_vt::style::{self as gstyle, StyleColor};
-use libghostty_vt::terminal::{Mode, Options, Point, PointCoordinate, ScrollViewport};
+use libghostty_vt::terminal::{CursorStyle, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
 
 /// The style table is renumbered once it holds this many styles, so it
@@ -75,10 +77,9 @@ impl Default for Config {
 /// columns (Ghostty takes 8 bytes a cell).
 pub const DEFAULT_SCROLLBACK: usize = 8 << 20;
 
-/// RIS, full reset: `ESC c`. An ESC aborts whatever sequence was in
-/// progress, so these two bytes are a reset wherever they appear.
-const RIS: &[u8] = b"\x1bc";
-const ESC: u8 = 0x1b;
+/// The cell size hc reports to programs (CSI 16t answers `6;20;10`):
+/// images are sized in these pixels, as the program computed them.
+pub const CELL_PX: (u32, u32) = (10, 20);
 
 /// What libghostty can fail with here is running out of memory or a bug
 /// in the binding; neither leaves a screen worth drawing.
@@ -183,9 +184,9 @@ struct RawCell {
 
 /// The target of the hyperlink at viewport cell `(x, y)`, unless it is
 /// longer than [`MAX_URI`].
-fn link_at(terminal: &Terminal<'static, 'static>, x: u16, y: u16) -> Option<String> {
+fn link_at(terminal: &Terminal<'static>, x: u16, y: u16) -> Option<String> {
     let cell = terminal
-        .grid_ref(Point::Viewport(PointCoordinate { x, y: u32::from(y) }))
+        .grid_ref(Point::Viewport(Coordinate { x, y: u32::from(y) }))
         .expect(GHOSTTY);
     let mut buf = [0; MAX_URI];
     let len = cell.hyperlink_uri(&mut buf).ok()?;
@@ -199,7 +200,7 @@ fn link_at(terminal: &Terminal<'static, 'static>, x: u16, y: u16) -> Option<Stri
 /// screen does not reflow, so resizing it cuts wide characters at the
 /// right edge and leaves halves behind when it widens again.
 fn render_row(
-    terminal: &Terminal<'static, 'static>,
+    terminal: &Terminal<'static>,
     (row, y): (&RowIteration<'static, '_>, u16),
     cols: u16,
     cells: &mut CellIterator<'static>,
@@ -319,7 +320,7 @@ fn row_bytes(row: &Row) -> usize {
 /// libghostty-vt behind [`VtEngine`].
 pub struct GhosttyEngine {
     term_id: TermId,
-    terminal: Terminal<'static, 'static>,
+    terminal: Terminal<'static>,
     render: RenderState<'static>,
     row_iter: RowIterator<'static>,
     cell_iter: CellIterator<'static>,
@@ -336,8 +337,6 @@ pub struct GhosttyEngine {
     frame_no: u64,
     /// Receivers before this frame need a snapshot.
     cut_at: u64,
-    /// The last byte fed was ESC: a `c` next completes a reset.
-    pending_esc: bool,
     /// Frames are wanted: lines are kept up with every feed.
     watched: bool,
     history: History,
@@ -364,12 +363,20 @@ impl GhosttyEngine {
     #[must_use]
     pub fn new(term_id: TermId, cols: u16, rows: u16, config: Config) -> Self {
         let (cols, rows) = (cols.max(1), rows.max(1));
-        let terminal = Terminal::new(Options {
-            cols,
-            rows,
-            max_scrollback: config.scrollback,
-        })
-        .expect(GHOSTTY);
+        let mut terminal = Terminal::new(cols, rows).expect(GHOSTTY);
+        terminal
+            .set_scrollback_max_bytes(Some(config.scrollback))
+            .expect(GHOSTTY);
+        // herdr's terminals treat a grapheme cluster as one character
+        // (mode 2027, Ghostty's default) and come back to it after a full
+        // reset, where libghostty-vt's own default is off. Widths must
+        // match herdr's, or the screen tears.
+        terminal
+            .set_default_mode(Mode::GRAPHEME_CLUSTER, true)
+            .expect(GHOSTTY);
+        terminal
+            .resize(cols, rows, CELL_PX.0, CELL_PX.1)
+            .expect(GHOSTTY);
         let revision = terminal.primary_history().expect(GHOSTTY).revision;
         let mut engine = Self {
             term_id,
@@ -396,7 +403,6 @@ impl GhosttyEngine {
             },
             frame_no: 0,
             cut_at: 0,
-            pending_esc: false,
             watched: true,
             history: History {
                 generation: config.generation,
@@ -405,38 +411,12 @@ impl GhosttyEngine {
             },
             revision,
         };
-        engine.cluster_graphemes();
         engine.rebuild();
         engine
     }
 
-    /// herdr's terminals treat a grapheme cluster as one character (mode
-    /// 2027, Ghostty's default) and come back to it after a full reset,
-    /// where libghostty-vt's own default is off. Widths must match
-    /// herdr's, or the screen tears.
-    fn cluster_graphemes(&mut self) {
-        self.terminal
-            .set_mode(Mode::GRAPHEME_CLUSTER, true)
-            .expect(GHOSTTY);
-    }
-
-    /// Writes to the terminal, restoring herdr's defaults after each reset.
     fn write(&mut self, input: &[u8]) {
-        let Some(&last) = input.last() else { return };
-        let mut bytes = input;
-        if self.pending_esc && bytes.first() == Some(&b'c') {
-            self.terminal.vt_write(&bytes[..1]);
-            self.cluster_graphemes();
-            bytes = &bytes[1..];
-        }
-        while let Some(at) = bytes.windows(RIS.len()).position(|w| w == RIS) {
-            let (through_reset, after) = bytes.split_at(at + RIS.len());
-            self.terminal.vt_write(through_reset);
-            self.cluster_graphemes();
-            bytes = after;
-        }
-        self.terminal.vt_write(bytes);
-        self.pending_esc = last == ESC;
+        self.terminal.vt_write(input);
     }
 
     /// Renders every line again from a fresh style table, outside any
@@ -484,9 +464,9 @@ impl GhosttyEngine {
                 visible: snapshot.cursor_visible().expect(GHOSTTY),
                 blinking: snapshot.cursor_blinking().expect(GHOSTTY),
                 shape: match snapshot.cursor_visual_style().expect(GHOSTTY) {
-                    CursorVisualStyle::Bar => CursorShape::Bar,
-                    CursorVisualStyle::Underline => CursorShape::Underline,
-                    CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
+                    CursorStyle::Bar => CursorShape::Bar,
+                    CursorStyle::Underline => CursorShape::Underline,
+                    CursorStyle::BlockHollow => CursorShape::BlockHollow,
                     _ => CursorShape::Block,
                 },
             },
@@ -554,7 +534,9 @@ impl GhosttyEngine {
         while rows.len() < want && bytes < PAGE_ROW_BYTES {
             let at = from.0 + rows.len() as u64;
             let offset = usize::try_from(at - first.0).expect("history fits in memory");
-            self.terminal.scroll_viewport(ScrollViewport::Row(offset));
+            self.terminal
+                .scroll_viewport(ScrollViewport::Row(offset))
+                .expect(GHOSTTY);
             let snapshot = self.render.update(&self.terminal).expect(GHOSTTY);
             let mut lines = self.row_iter.update(&snapshot).expect(GHOSTTY);
             let mut y = 0;
@@ -575,7 +557,9 @@ impl GhosttyEngine {
                 y += 1;
             }
         }
-        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.terminal
+            .scroll_viewport(ScrollViewport::Bottom)
+            .expect(GHOSTTY);
         TermRows {
             generation: self.history.generation,
             from,
@@ -641,7 +625,9 @@ impl VtEngine for GhosttyEngine {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = (cols.max(1), rows.max(1));
-        self.terminal.resize(cols, rows, 1, 1).expect(GHOSTTY);
+        self.terminal
+            .resize(cols, rows, CELL_PX.0, CELL_PX.1)
+            .expect(GHOSTTY);
         self.cols = cols;
         self.rows = rows;
         if self.watched {

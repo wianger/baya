@@ -4,14 +4,14 @@
 //! other than by pruning.
 
 use libghostty_vt::Terminal;
-use libghostty_vt::terminal::{Options, Point, PointCoordinate};
+use libghostty_vt::point::{Coordinate, Point};
 
 /// The text of history row `y`.
-fn history_row(t: &Terminal<'_, '_>, y: u32) -> String {
+fn history_row(t: &Terminal<'_>, y: u32) -> String {
     let mut text = String::new();
     for x in 0..12 {
         let cell = t
-            .grid_ref(Point::History(PointCoordinate { x, y }))
+            .grid_ref(Point::History(Coordinate { x, y }))
             .expect("a history cell");
         let mut buf = ['\0'; 8];
         let n = cell.graphemes(&mut buf).expect("graphemes");
@@ -22,12 +22,8 @@ fn history_row(t: &Terminal<'_, '_>, y: u32) -> String {
 
 #[test]
 fn pruned_rows_name_the_first_row_kept() {
-    let mut t = Terminal::new(Options {
-        cols: 40,
-        rows: 10,
-        max_scrollback: 64 << 10,
-    })
-    .unwrap();
+    let mut t = Terminal::new(40, 10).unwrap();
+    t.set_scrollback_max_bytes(Some(64 << 10)).unwrap();
     let mut written = 0;
     let mut pruned_seen = false;
     while written < 20_000 {
@@ -54,12 +50,8 @@ fn pruned_rows_name_the_first_row_kept() {
 
 #[test]
 fn erasing_history_and_resizing_move_the_revision() {
-    let mut t = Terminal::new(Options {
-        cols: 40,
-        rows: 10,
-        max_scrollback: 1 << 20,
-    })
-    .unwrap();
+    let mut t = Terminal::new(40, 10).unwrap();
+    t.set_scrollback_max_bytes(Some(1 << 20)).unwrap();
     for i in 0..100 {
         t.vt_write(format!("row {i}\r\n").as_bytes());
     }

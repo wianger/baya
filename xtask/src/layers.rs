@@ -180,6 +180,14 @@ impl fmt::Display for Violation {
 impl Graph {
     pub(crate) fn from_metadata(metadata: &Metadata) -> Result<Self, String> {
         let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
+        // A path dependency outside the workspace (a vendored crate) is
+        // external like any other.
+        let member_names: BTreeSet<&str> = metadata
+            .packages
+            .iter()
+            .filter(|p| members.contains(&p.id))
+            .map(|p| p.name.as_str())
+            .collect();
         let mut graph = Self::default();
         for package in metadata.packages.iter().filter(|p| members.contains(&p.id)) {
             let deps = package
@@ -192,7 +200,7 @@ impl Graph {
                         DependencyKind::Build => Kind::Build,
                         _ => Kind::Normal,
                     },
-                    workspace: d.path.is_some(),
+                    workspace: d.path.is_some() && member_names.contains(d.name.as_str()),
                 })
                 .collect();
             graph.members.insert(package.name.to_string(), deps);

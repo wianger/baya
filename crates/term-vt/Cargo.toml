@@ -10,7 +10,11 @@ publish = false
 [dependencies]
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
-libghostty-vt = "0.2.2"
+# libghostty-vt 1.1.0 built from its release source with the patches in
+# vendor/libghostty-vt-sys/patches (the primary screen's history accounting;
+# direct placements keep their aspect), and the Rust API from libghostty-rs
+# with that accounting exposed (`Terminal::primary_history`).
+libghostty-vt = { path = "../../vendor/libghostty-vt", features = ["vendored", "png"] }
 
 [dev-dependencies]
 core-reducer = { path = "../core-reducer" }

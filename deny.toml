@@ -29,6 +29,9 @@ allow = [
     "CC0-1.0",
     # UniFFI (mobile-ffi, xtask); file-level copyleft, compatible with distribution.
     "MPL-2.0",
+    # webpki-roots, Mozilla's CA list, used only by libghostty-vt-sys's build
+    # script to download the pinned Ghostty release; never in a binary.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

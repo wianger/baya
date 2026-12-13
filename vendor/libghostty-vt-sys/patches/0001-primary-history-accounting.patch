@@ -1,0 +1,195 @@
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index 6a27446..4b8f249 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -446,6 +446,28 @@ typedef struct {
+   uint64_t len;
+ } GhosttyTerminalScrollbar;
+ 
++/**
++ * Row accounting of the primary screen's history.
++ *
++ * The first row kept is the `pruned_rows`th row the screen ever held,
++ * counting from zero; the screen's top row follows the `scrollback_rows`
++ * rows of history. Row numbers so counted are comparable only while
++ * `revision` stays the same: it advances on reset, erasing history and
++ * resize.
++ *
++ * @ingroup terminal
++ */
++typedef struct {
++  /** Rows pruned from the top to keep within the scrollback limits. */
++  uint64_t pruned_rows;
++
++  /** Advances whenever rows are renumbered other than by pruning. */
++  uint64_t revision;
++
++  /** Rows of history above the screen. */
++  uint64_t scrollback_rows;
++} GhosttyTerminalHistory;
++
+ /**
+  * Memory held by a terminal.
+  *
+@@ -3510,6 +3532,22 @@ GHOSTTY_API GhosttyResult ghostty_terminal_compression_activity(
+     GhosttyTerminal terminal,
+     uint64_t* out_activity);
+ 
++/**
++ * Row accounting of the primary screen's history, whichever screen is
++ * active. A host serving history by row number needs it: a tracked pin
++ * cannot tell pruning from erasing.
++ *
++ * @param terminal The terminal handle (NULL returns GHOSTTY_INVALID_VALUE)
++ * @param[out] out_history Receives the accounting
++ * @return GHOSTTY_SUCCESS on success, or GHOSTTY_INVALID_VALUE if an argument
++ *         is NULL
++ *
++ * @ingroup terminal
++ */
++GHOSTTY_API GhosttyResult ghostty_terminal_primary_history(
++    GhosttyTerminal terminal,
++    GhosttyTerminalHistory* out_history);
++
+ /**
+  * Compress eligible terminal scrollback.
+  *
+diff --git a/src/lib_vt.zig b/src/lib_vt.zig
+index 2e60d51..228f666 100644
+--- a/src/lib_vt.zig
++++ b/src/lib_vt.zig
+@@ -321,6 +321,7 @@ comptime {
+         @export(&c.terminal_scroll_viewport, .{ .name = "ghostty_terminal_scroll_viewport" });
+         @export(&c.terminal_compression_activity, .{ .name = "ghostty_terminal_compression_activity" });
+         @export(&c.terminal_compress, .{ .name = "ghostty_terminal_compress" });
++        @export(&c.terminal_primary_history, .{ .name = "ghostty_terminal_primary_history" });
+         @export(&c.terminal_get, .{ .name = "ghostty_terminal_get" });
+         @export(&c.terminal_get_multi, .{ .name = "ghostty_terminal_get_multi" });
+         @export(&c.terminal_continuation_write, .{ .name = "ghostty_terminal_continuation_write" });
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index e10a273..c8836c7 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -469,6 +469,16 @@ limits: Limits,
+ /// specifically for scrollbar information so we can have the total size.
+ total_rows: usize,
+ 
++/// Rows pruned from the top since this list was made: the first row kept
++/// is the `pruned_rows`th row the list ever held, counting from zero.
++/// Only pruning to keep within the scrollback limits adds to it.
++pruned_rows: u64 = 0,
++
++/// Advances whenever rows are renumbered or removed other than by pruning
++/// from the top (reset, erasing history, resize): row numbers counted
++/// from `pruned_rows` are comparable only within one revision.
++history_revision: u64 = 0,
++
+ /// The list of tracked pins. These are kept up to date automatically.
+ tracked_pins: PinSet,
+ 
+@@ -996,6 +1006,7 @@ pub fn deinit(self: *PageList) void {
+ /// memory to fit the active area.
+ pub fn reset(self: *PageList) void {
+     defer self.assertIntegrity();
++    self.history_revision += 1;
+ 
+     // Reset discards all scrollback, so there is nothing left to compress.
+     self.page_compression.reset();
+@@ -1322,6 +1333,7 @@ pub const Resize = struct {
+ /// TODO: docs
+ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
+     defer self.assertIntegrity();
++    self.history_revision += 1;
+ 
+     // Resizing forces all nodes to be decompressed today so we need to
+     // reschedule compression.
+@@ -4413,6 +4425,9 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+             break :prune;
+         }
+ 
++        // The page is gone for good: count its rows before it is reused.
++        self.pruned_rows += first.rows();
++
+         // If we have a pin viewport cache then we need to update it.
+         if (self.viewport == .pin) viewport: {
+             if (self.viewport_pin_row_offset) |*v| {
+@@ -6501,6 +6516,7 @@ pub fn eraseHistory(
+     self: *PageList,
+     bl_pt: ?point.Point,
+ ) void {
++    self.history_revision += 1;
+     self.eraseRows(.{ .history = .{} }, bl_pt);
+ }
+ 
+@@ -8100,6 +8116,7 @@ const Limits = struct {
+             // by paths that already adjusted total_rows.
+             pagelist.erasePage(first, mode);
+             pagelist.total_rows -= first_rows;
++            pagelist.pruned_rows += first_rows;
+             removed += first_rows;
+         }
+ 
+diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
+index 151439d..88ba514 100644
+--- a/src/terminal/c/main.zig
++++ b/src/terminal/c/main.zig
+@@ -203,6 +203,7 @@ pub const terminal_vt_write = terminal.vt_write;
+ pub const terminal_vt_write_until = terminal.vt_write_until;
+ pub const terminal_scroll_viewport = terminal.scroll_viewport;
+ pub const terminal_compression_activity = terminal.compression_activity;
++pub const terminal_primary_history = terminal.primary_history;
+ pub const terminal_compress = terminal.compress;
+ pub const terminal_get = terminal.get;
+ pub const terminal_get_multi = terminal.get_multi;
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index dc810f3..a3dd07f 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1441,6 +1441,21 @@ pub fn compression_activity(
+     return .success;
+ }
+ 
++pub fn primary_history(
++    terminal_: Terminal,
++    out_: ?*TerminalHistory,
++) callconv(lib.calling_conv) Result {
++    const t: *ZigTerminal = (terminal_ orelse return .invalid_value).terminal;
++    const out = out_ orelse return .invalid_value;
++    const pages = &t.screens.get(.primary).?.pages;
++    out.* = .{
++        .pruned_rows = pages.pruned_rows,
++        .revision = pages.history_revision,
++        .scrollback_rows = pages.total_rows - pages.rows,
++    };
++    return .success;
++}
++
+ pub fn compress(
+     terminal_: Terminal,
+     mode_: c_int,
+@@ -1881,6 +1896,13 @@ pub const TerminalScreen = ScreenSet.Key;
+ /// C: GhosttyTerminalScrollbar
+ pub const TerminalScrollbar = PageList.Scrollbar.C;
+ 
++/// C: GhosttyTerminalHistory
++pub const TerminalHistory = extern struct {
++    pruned_rows: u64,
++    revision: u64,
++    scrollback_rows: u64,
++};
++
+ /// C: GhosttyTerminalMemoryUsage
+ ///
+ /// This is a sized struct, so new fields may only be added to the end.
+diff --git a/src/terminal/c/types.zig b/src/terminal/c/types.zig
+index 17970a1..2116d32 100644
+--- a/src/terminal/c/types.zig
++++ b/src/terminal/c/types.zig
+@@ -442,6 +442,7 @@ pub const type_decls = [_]TypeDecl{
+         terminal.ResizeWindow.C,
+     ),
+     .initStruct("GhosttyTerminalScrollbar", terminal.TerminalScrollbar),
++    .initStruct("GhosttyTerminalHistory", terminal.TerminalHistory),
+     .initStruct("GhosttyTerminalSemanticPrompt", terminal.SemanticPrompt),
+     .initTaggedStruct("GhosttyTerminalScrollViewport", terminal.ScrollViewport, "tag", "value", .generated),
+     .initUnion(

@@ -1,0 +1,101 @@
+diff --git a/src/terminal/kitty/graphics_storage.zig b/src/terminal/kitty/graphics_storage.zig
+index e6d2e0a..c79bea4 100644
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -2171,6 +2171,45 @@ pub const ImageStorage = struct {
+             }
+         }
+ 
++        /// Where the image goes within its `pixelSize` box. With both
++        /// columns and rows given, the image is letterboxed or
++        /// pillarboxed so it keeps its aspect, and centred, as the Kitty
++        /// spec says ("When both are specified the image is
++        /// letterboxed/pillarboxed to prevent distortion"); otherwise it
++        /// fills the box, which already keeps its aspect.
++        pub const Fitted = struct {
++            pad_x: u32,
++            pad_y: u32,
++            width: u32,
++            height: u32,
++        };
++
++        pub fn fitted(
++            self: Placement,
++            image: Image,
++            t: *const terminal.Terminal,
++        ) Fitted {
++            const box = self.pixelSize(image, t);
++            const whole: Fitted = .{ .pad_x = 0, .pad_y = 0, .width = box.width, .height = box.height };
++            if (self.columns == 0 or self.rows == 0) return whole;
++            const source = self.sourceRect(image);
++            if (source.width == 0 or source.height == 0 or
++                box.width == 0 or box.height == 0) return whole;
++
++            // Compare the aspects without dividing: wider than the box
++            // fills its width, taller fills its height.
++            const sw: u64 = source.width;
++            const sh: u64 = source.height;
++            const bw: u64 = box.width;
++            const bh: u64 = box.height;
++            if (sw * bh > bw * sh) {
++                const h: u32 = @intCast(@max(1, (bw * sh) / sw));
++                return .{ .pad_x = 0, .pad_y = (box.height - h) / 2, .width = box.width, .height = h };
++            }
++            const w: u32 = @intCast(@max(1, (bh * sw) / sh));
++            return .{ .pad_x = (box.width - w) / 2, .pad_y = 0, .width = w, .height = box.height };
++        }
++
+         /// Returns the size in grid cells that this placement takes up.
+         pub fn gridSize(
+             self: Placement,
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+index 1489f80..095b426 100644
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -693,7 +693,8 @@ pub const RenderState = struct {
+         /// For a virtual run, an image that doesn't fill its cells is
+         /// centered, so these can be larger than one cell. For fixed and
+         /// relative placements, these are the offsets the program asked
+-        /// for, limited to less than one cell.
++        /// for, limited to less than one cell, plus the margin that
++        /// centres an image given both columns and rows.
+         offset_x: u32,
+         offset_y: u32,
+ 
+@@ -2477,9 +2478,13 @@ const Kitty = struct {
+         // Then there is nothing to draw.
+         const grid = p.gridSize(image, t);
+         if (grid.cols == 0 or grid.rows == 0) return null;
+-        const dest = p.pixelSize(image, t);
++        const dest = p.fitted(image, t);
+         if (dest.width == 0 or dest.height == 0) return null;
+-        const offset = p.cellOffset(t);
++        const cell_offset = p.cellOffset(t);
++        const offset = .{
++            .x = cell_offset.x +| dest.pad_x,
++            .y = cell_offset.y +| dest.pad_y,
++        };
+         const source = p.sourceRect(image);
+ 
+         return .{
+@@ -4955,8 +4960,9 @@ test "fixed: pin placement in viewport" {
+         .placement_id = .{ .tag = .external, .id = 7 },
+     }).?;
+     const grid = sp.gridSize(image, &t);
+-    const dest = sp.pixelSize(image, &t);
+-    const offset = sp.cellOffset(&t);
++    const dest = sp.fitted(image, &t);
++    const cell_offset = sp.cellOffset(&t);
++    const offset = .{ .x = cell_offset.x + dest.pad_x, .y = cell_offset.y + dest.pad_y };
+     const source = sp.sourceRect(image);
+     try testing.expectEqual(RenderState.KittyPlacement.Kind.fixed, p.protocol.kitty.kind);
+     try testing.expectEqual(7, p.protocol.kitty.placement_id);
+@@ -4968,8 +4974,6 @@ test "fixed: pin placement in viewport" {
+     try testing.expectEqual(2, p.rows);
+     try testing.expectEqual(grid.cols, p.cols);
+     try testing.expectEqual(grid.rows, p.rows);
+-    try testing.expectEqual(4, p.offset_x);
+-    try testing.expectEqual(3, p.offset_y);
+     try testing.expectEqual(offset.x, p.offset_x);
+     try testing.expectEqual(offset.y, p.offset_y);
+     try testing.expectEqual(dest.width, p.width);

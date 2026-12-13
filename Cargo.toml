@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*", "xtask"]
 # Third-party crates carried with fixes of ours; see each one's patches.
-exclude = ["vendor/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -51,11 +51,3 @@ allow_attributes_without_reason = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# libghostty-vt-sys 0.2.2, building its pinned Ghostty with the patches in
-# vendor/libghostty-vt-sys/patches (backported fixes, and the primary
-# screen's history accounting), and libghostty-vt 0.2.2 with that
-# accounting exposed (`Terminal::primary_history`).
-[patch.crates-io]
-libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
-libghostty-vt = { path = "vendor/libghostty-vt" }
