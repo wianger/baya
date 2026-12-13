@@ -181,6 +181,11 @@ private fun viewRoute(
                     put("kind", "captured")
                     put("key", source.key)
                 }
+                is FileSource.TermImage -> {
+                    put("kind", "termimage")
+                    put("terminal", source.terminal)
+                    put("key", source.key)
+                }
             }
             line?.let { put("line", it) }
             from?.let { put("from", it) }
@@ -202,6 +207,12 @@ private fun viewed(args: android.os.Bundle?): FileSource? {
                 path,
             )
         "captured" -> FileSource.Captured(args.getString("key") ?: return null, path)
+        "termimage" ->
+            FileSource.TermImage(
+                args.getInt("terminal").takeIf { it >= 0 } ?: return null,
+                args.getString("key") ?: return null,
+                path,
+            )
         else -> null
     }
 }
@@ -245,11 +256,17 @@ private fun App(
         composable("terminal/{host}/{terminal}") { back ->
             val args = back.arguments
             Pushed {
+                val host = args?.getString("host").orEmpty()
+                val terminal = args?.getString("terminal")?.toIntOrNull() ?: 0
                 TerminalScreen(
                     collie,
-                    host = args?.getString("host").orEmpty(),
-                    terminal = args?.getString("terminal")?.toIntOrNull() ?: 0,
+                    host = host,
+                    terminal = terminal,
                     onBack = { navigator.popBackStack() },
+                    onImage = { key ->
+                        val source = FileSource.TermImage(terminal, key, "image.png")
+                        navigator.navigate(viewRoute(host, source, null, null))
+                    },
                 )
             }
         }
@@ -317,7 +334,8 @@ private fun App(
             }
         }
         composable(
-            "view/{host}?kind={kind}&path={path}&session={session}&root={root}&at={at}&key={key}&line={line}&from={from}",
+            "view/{host}?kind={kind}&path={path}&session={session}&root={root}&at={at}&key={key}" +
+                "&terminal={terminal}&line={line}&from={from}",
             arguments =
                 listOf("kind", "path", "session", "at", "key", "from").map {
                     navArgument(it) {
@@ -325,7 +343,7 @@ private fun App(
                         nullable = true
                     }
                 } +
-                    listOf("root", "line").map {
+                    listOf("root", "terminal", "line").map {
                         navArgument(it) {
                             type = NavType.IntType
                             defaultValue = -1

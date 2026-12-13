@@ -75,10 +75,15 @@ impl Quad {
     }
 }
 
-/// How many quads a row of `cols` cells can need: a background, a glyph
-/// and four lines a cell.
-pub(crate) const fn row_capacity(cols: u16) -> usize {
-    cols as usize * 6
+/// How many background quads a row of `cols` cells can need: one a cell.
+pub(crate) const fn background_capacity(cols: u16) -> usize {
+    cols as usize
+}
+
+/// How many quads over the backgrounds a row of `cols` cells can need: a
+/// glyph and four lines a cell.
+pub(crate) const fn foreground_capacity(cols: u16) -> usize {
+    cols as usize * 5
 }
 
 /// How many quads the cursor and composing text can need.
@@ -99,7 +104,9 @@ pub struct Overlay {
 struct RowCache {
     /// What the quads were built from.
     source: Option<(Row, Vec<Style>)>,
+    /// Backgrounds, then what is drawn over them (images go between).
     quads: Vec<Quad>,
+    backgrounds: usize,
     slots: Vec<Slot>,
 }
 
@@ -199,8 +206,15 @@ impl Layout {
         self.cols
     }
 
+    #[cfg(test)]
     pub(crate) fn row(&self, row: usize) -> &[Quad] {
         &self.rows[row].quads
+    }
+
+    /// A row's backgrounds, and what is drawn over them.
+    pub(crate) fn parts(&self, row: usize) -> (&[Quad], &[Quad]) {
+        let cache = &self.rows[row];
+        cache.quads.split_at(cache.backgrounds)
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -244,10 +258,11 @@ impl Layout {
             if cache.source.as_ref() == Some(&source) {
                 continue;
             }
-            let (quads, slots) = build_row(i, &source, tools);
+            let (quads, backgrounds, slots) = build_row(i, &source, tools);
             *cache = RowCache {
                 source: Some(source),
                 quads,
+                backgrounds,
                 slots,
             };
             changed.rows.push(i);
@@ -323,7 +338,7 @@ fn build_row(
     row: usize,
     (cells, styles): &(Row, Vec<Style>),
     tools: &mut Tools<'_>,
-) -> (Vec<Quad>, Vec<Slot>) {
+) -> (Vec<Quad>, usize, Vec<Slot>) {
     let m = tools.fonts.metrics;
     let theme = *tools.theme;
     let y = u32::try_from(row).unwrap_or(u32::MAX) * m.cell_h;
@@ -366,9 +381,10 @@ fn build_row(
             col += cols;
         }
     }
+    let count = backgrounds.len();
     backgrounds.append(&mut glyphs);
     backgrounds.append(&mut lines);
-    (backgrounds, slots)
+    (backgrounds, count, slots)
 }
 
 /// A cell's underline, strikethrough and overline.

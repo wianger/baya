@@ -243,7 +243,16 @@ impl<D: Dialer> State<D> {
         true
     }
 
+    /// An ID for a Bulk request no other request in flight has.
+    pub(super) fn bulk_id(&mut self) -> u32 {
+        self.sessions.next = self.sessions.next.wrapping_add(1);
+        self.sessions.next
+    }
+
     pub(super) fn bulk(&mut self, host: DeviceId, down: BulkDown) {
+        if let Some(fetching) = self.images.take(host, down.id) {
+            return self.image_answered((host, down.id), fetching, down.body);
+        }
         let Some(purpose) = self.sessions.bulk.remove(&(host, down.id)) else {
             return;
         };
@@ -761,6 +770,9 @@ impl<D: Dialer> State<D> {
     }
 
     pub(super) fn cancel_fetch(&mut self, ticket: u64) {
+        if let Some((host, id)) = self.images.original(ticket) {
+            return self.cancel_bulk(host, id);
+        }
         let Some(&(host, id)) = self.sessions.bulk.iter().find_map(|(key, bulk)| {
             matches!(
                 bulk,
@@ -777,7 +789,7 @@ impl<D: Dialer> State<D> {
     }
 
     /// Asks `host` to send no more for Bulk request `id`.
-    fn cancel_bulk(&self, host: DeviceId, id: u32) {
+    pub(super) fn cancel_bulk(&self, host: DeviceId, id: u32) {
         if let Some(link) = self.hosts.get(&host).and_then(|h| h.link.as_ref()) {
             let _ = link.bulk.send(BulkUp::Cancel { id });
         }

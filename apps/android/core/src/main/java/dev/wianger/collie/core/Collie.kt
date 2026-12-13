@@ -446,6 +446,15 @@ class Collie private constructor(
                 ),
             )
         }
+        if (source is FileSource.TermImage) {
+            return try {
+                files.await(cancel = core::cancelFetch) {
+                    core.readTermImage(host, source.terminal.toUInt(), source.key)
+                }
+            } catch (e: CoreException) {
+                Got.Failed(e.message.orEmpty())
+            }
+        }
         val arg = source.toFfi() ?: return Got.Failed("Nothing to read.")
         return try {
             files.await(cancel = core::cancelFetch) { core.readFile(host, arg, line?.coerceAtLeast(1)?.toUInt()) }

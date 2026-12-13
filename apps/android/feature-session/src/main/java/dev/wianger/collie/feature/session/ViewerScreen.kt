@@ -162,7 +162,7 @@ class ViewerViewModel(
             is FileSource.Absolute -> FileRef.Absolute(s.path)
             // Its path is the workspace's, which is the repository's.
             is FileSource.Revision -> FileRef.Workspace(0, s.path)
-            is FileSource.Captured -> null
+            is FileSource.Captured, is FileSource.TermImage -> null
         }
 
     val canMention: Boolean get() = session != null && mentionable != null
@@ -248,6 +248,7 @@ fun ViewerScreen(
                     }
                 },
                 actions = {
+                    (shown?.read?.content as? FileContent.Image)?.let { ImageActions(it, source.name, snackbar) }
                     if (text != null && !searching && !(markdown && rendered)) {
                         IconButton(onClick = { searching = true }) {
                             Icon(painterResource(Icons.drawable.ic_search), stringResource(R.string.viewer_find))
@@ -378,6 +379,7 @@ private fun subtitle(source: FileSource): String =
     when (source) {
         is FileSource.Revision -> stringResource(R.string.viewer_revision, source.at.take(8), source.path)
         is FileSource.Captured -> stringResource(R.string.viewer_captured)
+        is FileSource.TermImage -> stringResource(R.string.viewer_terminal_image)
         else -> source.path
     }
 

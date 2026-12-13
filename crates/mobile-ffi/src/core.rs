@@ -15,7 +15,7 @@ use core_schema::control::{Refusal, Refused};
 use core_schema::event::{BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
-    BlobHash, DeviceId, FenceEpoch, PromptId, RequestId, RunId, SessionId, TermId, TurnId,
+    BlobHash, DeviceId, FenceEpoch, ImageKey, PromptId, RequestId, RunId, SessionId, TermId, TurnId,
 };
 use core_schema::prompt::Part;
 use core_schema::run::{NewRun, RunAgent};
@@ -712,6 +712,16 @@ impl Teller {
                 }
                 Err(why) => l.on_file(ticket, None, Some(why)),
             },
+            Update::Image {
+                host,
+                term,
+                key,
+                image,
+            } => self.views.image(host, term, key, image),
+            Update::ImageRead { ticket, result } => match result {
+                Ok(png) => l.on_file(ticket, Some(crate::files::png_view(png)), None),
+                Err(why) => l.on_file(ticket, None, Some(why)),
+            },
             Update::Uploaded { ticket, result } => match result {
                 Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
                 Err(why) => l.on_uploaded(ticket, None, Some(why)),
@@ -1394,10 +1404,27 @@ impl CollieCore {
         Ok(ticket)
     }
 
+    /// Reads image `key` (as [`TerminalView::image_at`] names it) of
+    /// terminal `term` of `host`, as the host has it, for the image
+    /// viewer: a PNG through [`CoreListener::on_file`] with the ticket
+    /// returned; [`CollieCore::cancel_fetch`] stops it.
+    ///
+    /// # Errors
+    /// An unknown host, or a malformed key.
+    pub fn read_term_image(&self, host: &str, term: u32, key: &str) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let key = unhex(key)
+            .map(ImageKey)
+            .ok_or_else(|| invalid("image", key))?;
+        let ticket = self.ticket();
+        self.engine.read_image(host, TermId(term), key, ticket);
+        Ok(ticket)
+    }
+
     /// No one waits for the blob [`CollieCore::fetch_blob`], the patch
-    /// [`CollieCore::fetch_patch`] or the file [`CollieCore::read_file`]
-    /// returned `ticket` for any more: the host stops sending it, and
-    /// nothing is called for it.
+    /// [`CollieCore::fetch_patch`], the file [`CollieCore::read_file`] or
+    /// the image [`CollieCore::read_term_image`] returned `ticket` for any
+    /// more: the host stops sending it, and nothing is called for it.
     pub fn cancel_fetch(&self, ticket: u64) {
         self.engine.cancel_fetch(ticket);
     }

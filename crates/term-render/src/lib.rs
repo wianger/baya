@@ -8,6 +8,8 @@ pub mod color;
 mod cpu;
 pub mod font;
 mod gpu;
+mod gpu_image;
+pub mod image;
 mod layout;
 mod raster;
 mod renderer;

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use core_reducer::Screen;
 use core_reducer::backlog::Backlog;
 use core_reducer::selection::{self, Point, Span};
-use core_schema::ids::{DeviceId, TermId};
+use core_schema::hex::hex;
+use core_schema::ids::{DeviceId, ImageKey, TermId};
 use core_schema::term::{Row, RowId, TermModes};
 use term_render::{
     Backend, Bundled, Diagnostics, Events, Fallback, FontFile, Picture, Renderer, Rgb, Settings,
@@ -173,16 +174,30 @@ fn settings(s: RenderSettings) -> Settings {
     }
 }
 
-struct Relay(Box<dyn TerminalListener>);
+/// What a renderer says: pictures and its backend to the app, the images
+/// it wants to the engine.
+struct Relay {
+    listener: Box<dyn TerminalListener>,
+    core: Weak<CollieCore>,
+    host: DeviceId,
+    term: TermId,
+}
 
 impl Events for Relay {
     fn backend(&self, diagnostics: Diagnostics) {
-        self.0.on_backend(diagnostics_view(diagnostics));
+        self.listener.on_backend(diagnostics_view(diagnostics));
     }
 
     fn picture(&self, picture: Picture) {
-        self.0
+        self.listener
             .on_picture(picture.width, picture.height, picture.pixels);
+    }
+
+    fn images_wanted(&self, keys: Vec<ImageKey>, long_side: u32) {
+        if let Some(core) = self.core.upgrade() {
+            core.engine()
+                .want_images(self.host, self.term, keys, long_side);
+        }
     }
 }
 
@@ -247,6 +262,29 @@ impl Views {
             .and_then(Weak::upgrade);
         if let Some(view) = view {
             view.show(screen);
+        }
+    }
+
+    /// An image for whichever view shows the terminal; `None` when it
+    /// will not come.
+    pub(crate) fn image(
+        &self,
+        host: DeviceId,
+        term: TermId,
+        key: ImageKey,
+        image: Option<Arc<term_render::image::Bitmap>>,
+    ) {
+        let view = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(host, term))
+            .and_then(Weak::upgrade);
+        if let Some(view) = view {
+            match image {
+                Some(bitmap) => view.renderer.image(key, bitmap),
+                None => view.renderer.image_failed(key),
+            }
         }
     }
 
@@ -409,7 +447,12 @@ impl TerminalView {
             &bundled,
             system_fonts(locales),
             settings(settings_view),
-            Arc::new(Relay(listener)),
+            Arc::new(Relay {
+                listener,
+                core: Arc::downgrade(&core),
+                host,
+                term,
+            }),
         )
         .map_err(|e| TerminalError::BadFont {
             reason: e.to_string(),
@@ -585,6 +628,15 @@ impl TerminalView {
     /// The address of the link at point `x`, `y` of the view, if any: one
     /// the program marked, or a URL in the text.
     #[must_use]
+    /// The image drawn at `(x, y)`, in view pixels, as
+    /// [`CollieCore::read_term_image`] takes it: a long press there opens
+    /// its original.
+    ///
+    /// [`CollieCore::read_term_image`]: crate::core::CollieCore::read_term_image
+    pub fn image_at(&self, x: f32, y: f32) -> Option<String> {
+        self.renderer.image_at(x, y).map(|key| hex(&key.0))
+    }
+
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
         let (id, col) = self.renderer.cell_at(x, y)?;
         let shown = self.shown();

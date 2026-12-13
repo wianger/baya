@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 use core_reducer::Screen;
 use core_reducer::backlog::Backlog;
 use core_reducer::selection::{Point, Span};
+use core_schema::ids::ImageKey;
 use core_schema::term::{RowId, TermModes};
 
 use crate::atlas::{Atlas, AtlasStats};
-use crate::color::Theme;
+use crate::color::{Rgba, Theme};
 use crate::cpu::{Canvas, Picture, Place};
 use crate::font::{BadFont, Bundled, Fallback, Fonts};
 use crate::gpu::{AtlasLimits, Gpu, Transform};
+use crate::image::{Bitmap, Cells, Shelf, Shown, Window as ImageWindow, place};
 use crate::layout::{Changed, Grid, Layout, Overlay, Tools, blank, styled};
 use crate::raster::Raster;
 use crate::scroll::{Bounds, Vertical};
@@ -100,6 +102,10 @@ pub trait Events: Send + Sync + 'static {
     fn backend(&self, diagnostics: Diagnostics);
     /// A new picture, for the Canvas backend.
     fn picture(&self, picture: Picture);
+    /// The images wanted now, those in view first: each to be given with
+    /// [`Renderer::image`] (decoded to fit `long_side`), or said to be
+    /// failed with [`Renderer::image_failed`]. Any other is let go.
+    fn images_wanted(&self, keys: Vec<ImageKey>, long_side: u32);
 }
 
 enum Cmd {
@@ -134,6 +140,8 @@ enum Cmd {
     /// The view moved up or down.
     Scrolled,
     Settings(Settings),
+    Image(ImageKey, Arc<Bitmap>),
+    ImageFailed(ImageKey),
     Stop,
 }
 
@@ -147,6 +155,8 @@ struct Shared {
     /// Across, as last drawn: the grid's left edge, the cell width and the
     /// columns.
     across: (f32, u32, u16),
+    /// The images last drawn, in the view's pixels, bottom first.
+    images: Vec<([f32; 4], ImageKey)>,
 }
 
 /// A terminal view's renderer.
@@ -187,6 +197,7 @@ impl Renderer {
             cell: (m.cell_w, m.cell_h),
             vertical: Vertical::default(),
             across: (0.0, m.cell_w, 0),
+            images: Vec::new(),
         }));
         let (tx, rx) = mpsc::channel();
         let worker = Worker::new(fonts, settings, events, Arc::clone(&shared));
@@ -385,6 +396,27 @@ impl Renderer {
         (fit(width, w), fit(height, h))
     }
 
+    /// Image `key` came, for [`Events::images_wanted`].
+    pub fn image(&self, key: ImageKey, bitmap: Arc<Bitmap>) {
+        self.send(Cmd::Image(key, bitmap));
+    }
+
+    /// Image `key` will not come: its cells stay as they are drawn.
+    pub fn image_failed(&self, key: ImageKey) {
+        self.send(Cmd::ImageFailed(key));
+    }
+
+    /// The topmost image drawn at `(x, y)`, in the view's pixels.
+    #[must_use]
+    pub fn image_at(&self, x: f32, y: f32) -> Option<ImageKey> {
+        lock(&self.shared)
+            .images
+            .iter()
+            .rev()
+            .find(|([rx, ry, rw, rh], _)| x >= *rx && x < rx + rw && y >= *ry && y < ry + rh)
+            .map(|(_, key)| *key)
+    }
+
     #[must_use]
     pub fn diagnostics(&self) -> Diagnostics {
         lock(&self.shared).diagnostics.clone()
@@ -416,6 +448,9 @@ enum Target {
     Gpu(Box<GpuTarget>),
     Canvas(Canvas),
 }
+
+/// How strongly the block standing in for an image on its way shows.
+const BLOCK_ALPHA: u8 = 0x14;
 
 /// Blink phase length.
 const BLINK: Duration = Duration::from_millis(600);
@@ -458,6 +493,13 @@ struct Worker {
     lost: Vec<Backend>,
     frames: u64,
     last_frame_us: u64,
+    shelf: Shelf,
+    /// The images last drawn.
+    shown: Vec<Shown>,
+    /// When a block is next due for an image still on its way.
+    image_due: Option<Instant>,
+    /// The rows drawn: the first, and how many.
+    drawn: (u64, u64),
 }
 
 /// What the CPU target's pages may hold.
@@ -511,6 +553,10 @@ impl Worker {
             lost: Vec::new(),
             frames: 0,
             last_frame_us: 0,
+            shelf: Shelf::default(),
+            shown: Vec::new(),
+            image_due: None,
+            drawn: (0, 0),
         }
     }
 
@@ -519,7 +565,10 @@ impl Worker {
             let due = if self.settle > 0 {
                 Some(Instant::now() + SETTLE)
             } else {
-                self.blink_due()
+                match (self.blink_due(), self.image_due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
             };
             let first = match due {
                 Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
@@ -543,7 +592,15 @@ impl Worker {
                     self.all = true;
                     self.dirty = true;
                 }
-                None => self.blink(),
+                None => {
+                    if self.blink_due().is_some_and(|due| due <= Instant::now()) {
+                        self.blink();
+                    }
+                    if self.image_due.is_some_and(|due| due <= Instant::now()) {
+                        self.image_due = None;
+                        self.dirty = true;
+                    }
+                }
             }
             // Everything already waiting, then one frame for all of it.
             while let Ok(cmd) = rx.try_recv() {
@@ -671,6 +728,16 @@ impl Worker {
                 let m = self.fonts.metrics_at(settings.font_px);
                 lock(&self.shared).cell = (m.cell_w, m.cell_h);
                 self.settings = settings;
+            }
+            Cmd::Image(key, bitmap) => {
+                if !self.shelf.give(key, bitmap) {
+                    return true;
+                }
+            }
+            Cmd::ImageFailed(key) => {
+                if !self.shelf.fail(key) {
+                    return true;
+                }
             }
             Cmd::Stop => return false,
         }
@@ -914,6 +981,11 @@ impl Worker {
                 };
                 let changed = self.layout.build(grid, &self.overlay, &mut tools);
                 self.place(&screen, changed.all);
+                let shown = self.images(&screen);
+                if shown != self.shown {
+                    self.shown = shown;
+                    self.all = true;
+                }
                 changed
             }
             None => Changed::default(),
@@ -927,7 +999,7 @@ impl Worker {
             Target::Gpu(gpu) => {
                 gpu.gpu.upload(&uploads);
                 gpu.gpu.write(&self.layout, &changed);
-                present(gpu, self.size, at, bg);
+                present(gpu, self.size, at, bg, &self.shown);
             }
             Target::Canvas(canvas) => {
                 canvas.upload(&uploads);
@@ -936,7 +1008,7 @@ impl Worker {
                     y: self.offset_y,
                 };
                 if all {
-                    canvas.draw(&self.layout, None, m.cell_h, place, bg);
+                    canvas.draw(&self.layout, None, (m.cell_h, place), bg, &self.shown);
                 } else {
                     let mut rows = changed.rows.clone();
                     rows.extend(&changed.overlay_rows);
@@ -945,7 +1017,13 @@ impl Worker {
                     if rows.is_empty() {
                         return;
                     }
-                    canvas.draw(&self.layout, Some(&rows), m.cell_h, place, bg);
+                    canvas.draw(
+                        &self.layout,
+                        Some(&rows),
+                        (m.cell_h, place),
+                        bg,
+                        &self.shown,
+                    );
                 }
                 self.events.picture(canvas.picture.clone());
             }
@@ -1019,6 +1097,7 @@ impl Worker {
             .checked_sub(first)
             .filter(|r| *r < count)
             .and_then(|r| u16::try_from(r).ok());
+        self.drawn = (first, count);
         let selected = self.selection.map_or_else(Vec::new, |span| {
             (0..count)
                 .filter_map(|i| {
@@ -1058,6 +1137,78 @@ impl Worker {
         lock(&self.shared).across = (x, m.cell_w, screen.cols);
     }
 
+    /// The images over the rows drawn, placed on the grid, and what the
+    /// owner is told to fetch: those, then those a view's height either
+    /// side.
+    fn images(&mut self, screen: &Screen) -> Vec<Shown> {
+        let (first, count) = self.drawn;
+        let m = self.fonts.metrics;
+        let cells = Cells {
+            cell_w: m.cell_w,
+            cell_h: m.cell_h,
+            cols: screen.cols,
+            rows: u32::try_from(count).unwrap_or(u32::MAX),
+            px: screen.cell_px,
+        };
+        let top = screen.history.top.0;
+        let near = (first.saturating_sub(count), first.saturating_add(count * 2));
+        let backlog = self.backlog.as_ref().filter(|b| {
+            b.history()
+                .is_some_and(|h| h.generation == screen.history.generation)
+        });
+        let history = backlog.map_or_else(Vec::new, |b| {
+            b.images(RowId(near.0), RowId(near.1.min(top)))
+        });
+        let windows = history.into_iter().chain(
+            screen
+                .images
+                .iter()
+                .map(|d| (RowId(top), u32::from(screen.rows), d)),
+        );
+        let (mut placed, mut wanted, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        for (from, rows, draw) in windows {
+            let row = i64::try_from(from.0).unwrap_or(i64::MAX) - i64::try_from(first).unwrap_or(0);
+            if let Some(p) = place(draw, ImageWindow { row, rows }, cells) {
+                placed.push((p, draw.image_width as f32));
+                wanted.push(draw.key);
+            } else {
+                let start = i64::try_from(from.0).unwrap_or(i64::MAX) + i64::from(draw.clip.row);
+                let end = start + i64::from(draw.clip.rows);
+                let (lo, hi) = (i64::try_from(near.0), i64::try_from(near.1));
+                if lo.is_ok_and(|lo| end > lo) && hi.is_ok_and(|hi| start < hi) {
+                    later.push(draw.key);
+                }
+            }
+        }
+        wanted.extend(later);
+        let mut seen = std::collections::HashSet::new();
+        wanted.retain(|key| seen.insert(*key));
+        let now = Instant::now();
+        if let Some(keys) = self.shelf.want(wanted, now) {
+            let long_side = self.size.0.max(self.size.1).saturating_mul(2);
+            self.events.images_wanted(keys, long_side);
+        }
+        let fg = self.settings.theme.fg;
+        let block = Rgba([fg.0[0], fg.0[1], fg.0[2], BLOCK_ALPHA]);
+        let (shown, due) = self.shelf.shown(placed, block, now);
+        self.image_due = due;
+        let at = self.transform();
+        lock(&self.shared).images = shown
+            .iter()
+            .map(|s| {
+                let r = s.placed.rect;
+                let rect = [
+                    r[0] * at.scale + at.x,
+                    r[1] * at.scale + at.y,
+                    r[2] * at.scale,
+                    r[3] * at.scale,
+                ];
+                (rect, s.placed.key)
+            })
+            .collect();
+        shown
+    }
+
     fn transform(&self) -> Transform {
         match self.view.pinch {
             // Scaled about the fingers.
@@ -1075,7 +1226,13 @@ impl Worker {
     }
 }
 
-fn present(target: &mut GpuTarget, size: (u32, u32), at: Transform, bg: crate::color::Rgb) {
+fn present(
+    target: &mut GpuTarget,
+    size: (u32, u32),
+    at: Transform,
+    bg: crate::color::Rgb,
+    images: &[Shown],
+) {
     let Some((surface, config)) = &target.surface else {
         return;
     };
@@ -1093,7 +1250,7 @@ fn present(target: &mut GpuTarget, size: (u32, u32), at: Transform, bg: crate::c
     let view = frame
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
-    target.gpu.draw(&view, size, at, bg);
+    target.gpu.draw(&view, size, at, bg, images);
     target.gpu.queue.present(frame);
 }
 
@@ -1229,14 +1386,18 @@ mod tests {
     use crate::font::tests::{Nothing, bundled};
     use crate::layout::tests::{line, screen};
 
-    /// Keeps the pictures a renderer hands out.
-    struct Pictures(Mutex<mpsc::Sender<Picture>>);
+    /// Keeps the pictures a renderer hands out, and the images it wants.
+    struct Pictures(Mutex<mpsc::Sender<Picture>>, Mutex<Vec<Vec<ImageKey>>>);
 
     impl Events for Pictures {
         fn backend(&self, _: Diagnostics) {}
 
         fn picture(&self, picture: Picture) {
             let _ = lock(&self.0).send(picture);
+        }
+
+        fn images_wanted(&self, keys: Vec<ImageKey>, _: u32) {
+            lock(&self.1).push(keys);
         }
     }
 
@@ -1245,22 +1406,54 @@ mod tests {
 
     /// A renderer on a canvas just the grid's size, and its pictures.
     fn renderer() -> (Renderer, mpsc::Receiver<Picture>) {
+        let (renderer, rx, _) = watched();
+        (renderer, rx)
+    }
+
+    /// [`renderer`], and what it wants.
+    fn watched() -> (Renderer, mpsc::Receiver<Picture>, Arc<Pictures>) {
         let (tx, rx) = mpsc::channel();
         let settings = Settings {
             font_px: 20,
             theme: theme(),
             disabled: Vec::new(),
         };
-        let renderer = Renderer::new(
-            &bundled(),
-            Box::new(Nothing),
-            settings,
-            Arc::new(Pictures(Mutex::new(tx))),
-        )
-        .unwrap();
+        let events = Arc::new(Pictures(Mutex::new(tx), Mutex::default()));
+        let renderer =
+            Renderer::new(&bundled(), Box::new(Nothing), settings, events.clone()).unwrap();
         let (w, h) = lock(&renderer.shared).cell;
         renderer.canvas(u32::from(COLS) * w, u32::from(ROWS) * h);
-        (renderer, rx)
+        (renderer, rx, events)
+    }
+
+    #[test]
+    fn an_image_is_asked_for_shown_as_a_block_while_it_comes_then_drawn() {
+        let (renderer, pictures, events) = watched();
+        let mut screen = screen(vec![line("", COLS); ROWS.into()], COLS, Vec::new());
+        let mut draw = crate::image::tests::draw(1, 1);
+        draw.clip.cols = 3;
+        draw.width = 30;
+        screen.images.push(draw);
+        renderer.screen(Arc::new(screen));
+        // At first nothing; past the wait, a block stands in for it, drawn
+        // without anything else changing.
+        let blank = pictures.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(lock(&events.1).as_slice(), [vec![draw.key]]);
+        let block = settled(&pictures);
+        assert_ne!(block, blank);
+        let png = crate::image::tests::png(1, 1, &[255, 0, 0, 255]);
+        let bitmap = Arc::new(crate::image::decode(&png, 100).unwrap());
+        renderer.image(draw.key, bitmap);
+        let drawn = settled(&pictures);
+        // Beside the cursor, which is drawn over it, it shows.
+        let (w, h) = lock(&renderer.shared).cell;
+        let at = (w as usize + 1) * 4;
+        assert_eq!(drawn.pixels[at..at + 4], [255, 0, 0, 255]);
+        assert_eq!(renderer.image_at(1.0, 1.0), Some(draw.key));
+        #[expect(clippy::cast_precision_loss, reason = "a few cells")]
+        let past = (3 * w) as f32 + 1.0;
+        assert_eq!(renderer.image_at(past, 1.0), None);
+        assert_eq!(renderer.image_at(1.0, (2 * h) as f32 + 1.0), None);
     }
 
     /// The last picture once none has come for a while.

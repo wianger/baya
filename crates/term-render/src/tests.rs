@@ -1,5 +1,5 @@
-//! The whole picture: the GPU draws what the CPU draws, pixel for pixel
-//! within rounding. With `COLLIE_SNAPSHOT` set to a directory the picture
+//! The whole picture, images in each layer included: the GPU draws what
+//! the CPU draws, pixel for pixel within rounding. With `COLLIE_SNAPSHOT` set to a directory the picture
 //! is also written there as PNG, drawn with the system fonts found in
 //! `COLLIE_SYSTEM_FONTS` (a directory) when that is set too.
 
@@ -15,6 +15,8 @@ use crate::cpu::{Canvas, Place};
 use crate::font::tests::{Nothing, bundled};
 use crate::font::{Fallback, FontData, Fonts, SystemFont};
 use crate::gpu::{AtlasLimits, Gpu, Transform, read_back};
+use crate::image::tests::{draw, png};
+use crate::image::{Cells, Look, Shown, Window, decode, place};
 use crate::layout::tests::{cell, line, screen};
 use crate::layout::{Layout, Overlay, Tools};
 use crate::raster::Raster;
@@ -187,6 +189,82 @@ fn sample() -> core_reducer::Screen {
     s
 }
 
+/// Images over the sample: a smooth gradient under the text (scaled down,
+/// from a level), a small one enlarged past twice above it (nearest), and
+/// a block standing in for one on its way, under the backgrounds.
+fn images(cells: Cells) -> Vec<Shown> {
+    let (w, h) = (320, 120);
+    let gradient: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let byte = |v: u32| u8::try_from(v).unwrap();
+            [byte(x * 4 / 5), byte(y * 2), 200, byte(128 + x * 2 / 5)]
+        })
+        .collect();
+    let gradient = Arc::new(decode(&png(w, h, &gradient), 4096).unwrap());
+    let small = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+    ];
+    let small = Arc::new(decode(&png(2, 2, &small), 4096).unwrap());
+    let on = |mut d: core_schema::term::ImageDraw, (col, row, cols, rows): (u16, i32, u16, u16)| {
+        d.x = i32::from(col) * 10;
+        d.y = row * 20;
+        d.width = u32::from(cols) * 10;
+        d.height = u32::from(rows) * 20;
+        d.clip = core_schema::term::CellRect {
+            col,
+            row,
+            cols,
+            rows,
+        };
+        place(&d, Window { row: 0, rows: 6 }, cells).unwrap()
+    };
+    let mut under = draw(w, h);
+    under.key = core_schema::ids::ImageKey([1; 32]);
+    under.layer = core_schema::term::ImageLayer::BelowText;
+    let mut over = draw(2, 2);
+    over.key = core_schema::ids::ImageKey([2; 32]);
+    over.layer = core_schema::term::ImageLayer::AboveText;
+    let mut waiting = draw(4, 4);
+    waiting.key = core_schema::ids::ImageKey([3; 32]);
+    waiting.layer = core_schema::term::ImageLayer::BelowBackground;
+    vec![
+        Shown {
+            placed: on(under, (0, 1, 7, 2)),
+            image_width: 320.0,
+            look: Look::Bitmap(gradient),
+        },
+        Shown {
+            placed: on(over, (19, 0, 4, 2)),
+            image_width: 2.0,
+            look: Look::Bitmap(small),
+        },
+        Shown {
+            placed: on(waiting, (8, 2, 6, 2)),
+            image_width: 4.0,
+            look: Look::Block(crate::color::Rgba([200, 200, 255, 0x40])),
+        },
+    ]
+}
+
+/// A texture to draw into and read back.
+fn target(gpu: &Gpu, (width, height): (u32, u32), format: wgpu::TextureFormat) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 fn fonts() -> Fonts {
     let fallback: Box<dyn Fallback> = match std::env::var("COLLIE_SYSTEM_FONTS") {
         Ok(dir) => Box::new(Dir::read(&dir)),
@@ -255,9 +333,22 @@ fn the_gpu_draws_what_the_cpu_draws() {
         u32::from(s.cols) * m.cell_w + 7,
         u32::from(s.rows) * m.cell_h + 5,
     );
+    let shown = images(Cells {
+        cell_w: m.cell_w,
+        cell_h: m.cell_h,
+        cols: s.cols,
+        rows: u32::from(s.rows),
+        px: s.cell_px,
+    });
     let mut canvas = Canvas::new(w, h, limits.side);
     canvas.upload(&uploads);
-    canvas.draw(&layout, None, m.cell_h, Place::default(), theme.bg);
+    canvas.draw(
+        &layout,
+        None,
+        (m.cell_h, Place::default()),
+        theme.bg,
+        &shown,
+    );
     let cpu = canvas.picture.pixels.clone();
     if let Some(dir) = std::env::var_os("COLLIE_SNAPSHOT") {
         write_png(&std::path::Path::new(&dir).join("cpu.png"), w, h, &cpu);
@@ -274,20 +365,7 @@ fn the_gpu_draws_what_the_cpu_draws() {
     let mut gpu = Gpu::new(device, queue, format, limits);
     gpu.upload(&uploads);
     gpu.write(&layout, &changed);
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("target"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    let target = target(&gpu, (w, h), format);
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     gpu.draw(
         &view,
@@ -298,6 +376,7 @@ fn the_gpu_draws_what_the_cpu_draws() {
             scale: 1.0,
         },
         theme.bg,
+        &shown,
     );
     let pixels = read_back(&gpu, &target);
     if let Some(dir) = std::env::var_os("COLLIE_SNAPSHOT") {

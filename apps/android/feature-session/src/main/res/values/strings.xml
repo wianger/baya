@@ -239,6 +239,12 @@
     <string name="viewer_binary_kind">Binary file</string>
     <string name="viewer_revision">As reviewed (%1$s) · %2$s</string>
     <string name="viewer_captured">As it went with the prompt</string>
+    <string name="viewer_terminal_image">From the terminal</string>
+    <string name="viewer_save">Save</string>
+    <string name="viewer_saved">Saved</string>
+    <string name="viewer_not_saved">Could not write the image</string>
+    <string name="viewer_share">Share</string>
+    <string name="viewer_no_share">No app can take it</string>
     <string name="viewer_line">Line %d</string>
     <string name="viewer_lines">Lines %1$d–%2$d</string>
     <string name="viewer_copy">Copy</string>

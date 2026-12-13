@@ -129,6 +129,7 @@ impl<D: Dialer> State<D> {
                 if self.terms.attached.remove(&(host, term)).is_some() {
                     self.send_term(host, TermUp::Detach { term });
                 }
+                self.unwant_images(host, term);
             }
             TermMsg::Input { host, term, bytes } => {
                 if self.terms.attached.contains_key(&(host, term)) {
@@ -297,6 +298,7 @@ impl<D: Dialer> State<D> {
     /// The link to `host` is back: its list is followed again, and every
     /// terminal attached again, from a snapshot.
     pub(super) fn terms_relinked(&mut self, host: DeviceId) {
+        self.pump_images();
         if self.terms.listing.contains(&host) {
             self.send_term(host, TermUp::List);
         }

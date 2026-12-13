@@ -518,8 +518,10 @@ async fn the_engine_runs_and_watches_a_terminal() {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Console]::Out.Write(\"ready`r`n\"); \
-             while ($true) { $l = [Console]::ReadLine(); [Console]::Out.Write(\"got $l`r`n\") }",
+            "$e = [char]27; [Console]::Out.Write(\"ready`r`n\"); \
+             while ($true) { $l = [Console]::ReadLine(); \
+             if ($l -eq 'img') { [Console]::Out.Write(\"${e}_Ga=T,i=5,f=24,s=2,v=1,C=1,q=2;gICA////$e\\\") }; \
+             [Console]::Out.Write(\"got $l`r`n\") }",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -529,7 +531,10 @@ async fn the_engine_runs_and_watches_a_terminal() {
             "-c",
             // No echo: what the program got shows what arrived, and a
             // long paste is not drawn twice.
-            "stty -echo; printf 'ready\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
+            // `img` draws a 2×1 picture: grey, then white.
+            "stty -echo; printf 'ready\\r\\n'; while read l; do \
+             if [ \"$l\" = img ]; then printf '\\033_Ga=T,i=5,f=24,s=2,v=1,C=1,q=2;gICA////\\033\\\\'; fi; \
+             printf 'got %s\\r\\n' \"$l\"; done",
         ]
         .map(str::to_owned)
         .to_vec()
@@ -565,6 +570,7 @@ async fn the_engine_runs_and_watches_a_terminal() {
     until(&mut updates, shows("got typed")).await;
 
     history_comes_back(&engine, &mut updates, host, term).await;
+    images_come(&engine, &mut updates, host, term).await;
     // A paste over a frame's limit goes in several frames: the link stays.
     // (Unix: the tty keeps the start of a line that long.)
     #[cfg(unix)]
@@ -592,6 +598,62 @@ async fn the_engine_runs_and_watches_a_terminal() {
     })
     .await;
     assert!(refused, "an unknown terminal was killed");
+}
+
+/// An image a program draws is given decoded to the view that wants it;
+/// one the terminal does not have fails; the original comes as a PNG.
+async fn images_come(engine: &Engine, updates: &mut Updates, host: DeviceId, term: TermId) {
+    engine.input(host, term, b"img\r".to_vec());
+    let key = until(updates, |u| match u {
+        Update::Screen { screen, .. } => screen.images.first().map(|d| d.key),
+        _ => None,
+    })
+    .await;
+    let nothing = core_schema::ids::ImageKey([0; 32]);
+    engine.want_images(host, term, vec![key, nothing], 100);
+    let (mut drawn, mut failed) = (None, false);
+    until(updates, |u| {
+        match u {
+            Update::Image { key: k, image, .. } if *k == key => drawn.clone_from(image),
+            Update::Image {
+                key: k,
+                image: None,
+                ..
+            } if *k == nothing => failed = true,
+            _ => {}
+        }
+        (drawn.is_some() && failed).then_some(())
+    })
+    .await;
+    let level = &drawn.unwrap().levels[0];
+    assert_eq!((level.width, level.height), (2, 1));
+    assert_eq!(
+        level.pixels,
+        [0x80, 0x80, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff]
+    );
+    // Wanted again, it comes from what the phone kept.
+    engine.want_images(host, term, Vec::new(), 100);
+    engine.want_images(host, term, vec![key], 100);
+    until(updates, |u| match u {
+        Update::Image {
+            key: k,
+            image: Some(_),
+            ..
+        } if *k == key => Some(()),
+        _ => None,
+    })
+    .await;
+    engine.read_image(host, term, key, 9);
+    let png = until(updates, |u| match u {
+        Update::ImageRead { ticket: 9, result } => Some(result.clone().unwrap()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        png.starts_with(b"\x89PNG"),
+        "{:?}",
+        &png[..8.min(png.len())]
+    );
 }
 
 /// Rows that scrolled off come back as history, asked for where the view

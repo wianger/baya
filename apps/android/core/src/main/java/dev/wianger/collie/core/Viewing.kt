@@ -38,6 +38,13 @@ sealed interface FileSource {
         val key: String,
         override val path: String,
     ) : FileSource
+
+    /** Image [key] that [terminal] drew, as the host has it. */
+    data class TermImage(
+        val terminal: Int,
+        val key: String,
+        override val path: String,
+    ) : FileSource
 }
 
 /** A copy of a file as it went with a prompt, and the file it is of, if the host has it still. */
@@ -106,7 +113,7 @@ internal fun FileSource.toFfi(): FileSourceArg? =
         is FileSource.Workspace -> FileSourceArg.Workspace(session, root.toUByte(), path)
         is FileSource.Absolute -> FileSourceArg.Absolute(path)
         is FileSource.Revision -> FileSourceArg.Revision(session, at, path)
-        is FileSource.Captured -> null
+        is FileSource.Captured, is FileSource.TermImage -> null
     }
 
 internal fun FileView.toRead() =

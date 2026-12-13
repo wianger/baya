@@ -1,7 +1,9 @@
-//! The picture drawn by the GPU (design §9): every quad of the screen in
-//! one instanced draw. Each row owns a fixed stretch of the instance
-//! buffer, so a row that changed is one write and the rest stay as they
-//! were; unused instances are empty and draw nothing.
+//! The picture drawn by the GPU (design §9): the screen's quads in three
+//! instanced draws, every row's backgrounds, then what is drawn over them,
+//! then the overlay, with the terminal's images between them by layer.
+//! Each row owns a fixed stretch of both parts of the instance buffer, so
+//! a row that changed is one write each and the rest stay as they were;
+//! unused instances are empty and draw nothing.
 
 #![expect(
     clippy::cast_precision_loss,
@@ -12,9 +14,15 @@ use std::num::NonZeroU64;
 
 use wgpu::util::DeviceExt as _;
 
+use core_schema::term::ImageLayer;
+
 use crate::atlas::Upload;
 use crate::color::Rgb;
-use crate::layout::{Changed, Layout, Quad, overlay_capacity, row_capacity};
+use crate::gpu_image::Pictures;
+use crate::image::Shown;
+use crate::layout::{
+    Changed, Layout, Quad, background_capacity, foreground_capacity, overlay_capacity,
+};
 use crate::raster::Kind;
 
 const SHADER: &str = include_str!("quads.wgsl");
@@ -55,6 +63,18 @@ pub(crate) struct Gpu {
     /// The grid the instance buffer is laid out for.
     grid: (u16, usize),
     format: wgpu::TextureFormat,
+    pictures: Pictures,
+}
+
+/// Where each part of the instance buffer starts, and how long it is.
+fn parts(grid: (u16, usize)) -> [std::ops::Range<usize>; 3] {
+    let backgrounds = grid.1 * background_capacity(grid.0);
+    let foreground = backgrounds + grid.1 * foreground_capacity(grid.0);
+    [
+        0..backgrounds,
+        backgrounds..foreground,
+        foreground..foreground + overlay_capacity(grid.0),
+    ]
 }
 
 impl std::fmt::Debug for Gpu {
@@ -194,9 +214,11 @@ impl Gpu {
             contents: bytemuck::cast_slice(&[Quad::default(); 1]),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
+        let pictures = Pictures::new(&device, &queue, format, &uniforms);
         Self {
             device,
             queue,
+            pictures,
             pipeline,
             bind_layout,
             bind_group,
@@ -251,55 +273,62 @@ impl Gpu {
     /// the overlay, or everything when the grid changed size.
     pub(crate) fn write(&mut self, layout: &Layout, changed: &Changed) {
         let grid = (layout.cols(), layout.rows());
-        let stride = row_capacity(grid.0);
         let size = size_of::<Quad>();
+        let [backgrounds, foreground, overlay_at] = parts(grid);
         let all = changed.all || grid != self.grid;
-        if all {
-            let count = grid.1 * stride + overlay_capacity(grid.0);
-            if self.grid != grid {
-                self.quads = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("quads"),
-                    size: (count.max(1) * size) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.grid = grid;
-            }
+        if all && self.grid != grid {
+            self.quads = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("quads"),
+                size: (overlay_at.end.max(1) * size) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.grid = grid;
         }
         let rows: Vec<usize> = if all {
             (0..grid.1).collect()
         } else {
             changed.rows.clone()
         };
-        let mut padded = vec![Quad::default(); stride];
+        let strides = [background_capacity(grid.0), foreground_capacity(grid.0)];
+        let mut padded = vec![Quad::default(); strides[1]];
         for row in rows {
-            let quads = layout.row(row);
-            padded[..quads.len()].copy_from_slice(quads);
-            padded[quads.len()..].fill(Quad::default());
-            self.queue.write_buffer(
-                &self.quads,
-                (row * stride * size) as u64,
-                bytemuck::cast_slice(&padded),
-            );
+            let (under, over) = layout.parts(row);
+            for (quads, (start, stride)) in [under, over].into_iter().zip([
+                (backgrounds.start, strides[0]),
+                (foreground.start, strides[1]),
+            ]) {
+                let shown = quads.len().min(stride);
+                padded[..shown].copy_from_slice(&quads[..shown]);
+                padded[shown..stride].fill(Quad::default());
+                self.queue.write_buffer(
+                    &self.quads,
+                    ((start + row * stride) * size) as u64,
+                    bytemuck::cast_slice(&padded[..stride]),
+                );
+            }
         }
-        let mut overlay = vec![Quad::default(); overlay_capacity(grid.0)];
+        let mut overlay = vec![Quad::default(); overlay_at.len()];
         let shown = layout.overlay().len().min(overlay.len());
         overlay[..shown].copy_from_slice(&layout.overlay()[..shown]);
         self.queue.write_buffer(
             &self.quads,
-            (grid.1 * stride * size) as u64,
+            (overlay_at.start * size) as u64,
             bytemuck::cast_slice(&overlay),
         );
     }
 
-    /// Draws the grid onto `target`, `size` pixels big.
+    /// Draws the grid and `images` onto `target`, `size` pixels big.
     pub(crate) fn draw(
-        &self,
+        &mut self,
         target: &wgpu::TextureView,
         size: (u32, u32),
         at: Transform,
         bg: Rgb,
+        images: &[Shown],
     ) {
+        self.pictures
+            .prepare(&self.device, &self.queue, images, at.scale);
         let srgb = self.format.is_srgb();
         let uniforms = Uniforms {
             viewport: [size.0 as f32, size.1 as f32],
@@ -343,12 +372,28 @@ impl Gpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let count = self.grid.1 * row_capacity(self.grid.0) + overlay_capacity(self.grid.0);
             if self.grid.1 > 0 {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, self.quads.slice(..));
-                pass.draw(0..4, 0..u32::try_from(count).unwrap_or(u32::MAX));
+                let layers = [
+                    ImageLayer::BelowBackground,
+                    ImageLayer::BelowText,
+                    ImageLayer::AboveText,
+                ];
+                let mut bound = false;
+                for (i, part) in parts(self.grid).into_iter().enumerate() {
+                    if let Some(layer) = layers.get(i).filter(|l| self.pictures.has(**l)) {
+                        self.pictures.draw(&mut pass, *layer);
+                        bound = false;
+                    }
+                    if !bound {
+                        pass.set_pipeline(&self.pipeline);
+                        pass.set_bind_group(0, &self.bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.quads.slice(..));
+                        bound = true;
+                    }
+                    let range = u32::try_from(part.start).unwrap_or(u32::MAX)
+                        ..u32::try_from(part.end).unwrap_or(u32::MAX);
+                    pass.draw(0..4, range);
+                }
             }
         }
         self.queue.submit([encoder.finish()]);

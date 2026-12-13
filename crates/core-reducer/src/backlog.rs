@@ -102,10 +102,11 @@ impl Backlog {
         page.rows.get(at).map(|row| (row, &page.styles))
     }
 
-    /// The images over rows `from..to`, each with the row its geometry
-    /// counts from: those of pages read at the current `image_rev`.
+    /// The images over rows `from..to`, each with its window (the page it
+    /// came with: its geometry counts from its first row, and it is drawn
+    /// only on its rows): those of pages read at the current `image_rev`.
     #[must_use]
-    pub fn images(&self, from: RowId, to: RowId) -> Vec<(RowId, &ImageDraw)> {
+    pub fn images(&self, from: RowId, to: RowId) -> Vec<(RowId, u32, &ImageDraw)> {
         let Some(history) = self.history else {
             return Vec::new();
         };
@@ -117,7 +118,10 @@ impl Backlog {
         self.pages
             .range(first..to)
             .filter(|(_, page)| page.end() > from.0 && page.image_rev == history.image_rev)
-            .flat_map(|(start, page)| page.images.iter().map(move |image| (*start, image)))
+            .flat_map(|(start, page)| {
+                let rows = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+                page.images.iter().map(move |image| (*start, rows, image))
+            })
             .collect()
     }
 
@@ -427,7 +431,10 @@ mod tests {
         let mut first = page(1, 0, 128);
         first.images.push(image(3));
         assert!(backlog.took(RowId(0), Ok(first)));
-        assert_eq!(backlog.images(RowId(0), RowId(10)), [(RowId(0), &image(3))]);
+        assert_eq!(
+            backlog.images(RowId(0), RowId(10)),
+            [(RowId(0), 128, &image(3))]
+        );
         assert_eq!(backlog.look(RowId(0), RowId(10)), []);
 
         // An image in history was deleted: the rows stay, the images go

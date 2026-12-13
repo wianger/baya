@@ -268,6 +268,12 @@ class LiveTerminal internal constructor(
         y: Float,
     ): String? = live(null) { it.linkAt(x, y) }
 
+    /** The image drawn at [x], [y], as [FileSource.TermImage] names it. */
+    fun imageAt(
+        x: Float,
+        y: Float,
+    ): String? = live(null) { it.imageAt(x, y) }
+
     /**
      * Starts selecting the word or link at [x], [y]; the picture holds
      * still until [selectNone]. False if there is nothing there.

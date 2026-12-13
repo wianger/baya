@@ -222,6 +222,12 @@
     <string name="viewer_binary_kind">二进制文件</string>
     <string name="viewer_revision">审阅时的版本（%1$s）· %2$s</string>
     <string name="viewer_captured">随提示词发送时的内容</string>
+    <string name="viewer_terminal_image">来自终端</string>
+    <string name="viewer_save">保存</string>
+    <string name="viewer_saved">已保存</string>
+    <string name="viewer_not_saved">无法写入图片</string>
+    <string name="viewer_share">分享</string>
+    <string name="viewer_no_share">没有应用可以接收</string>
     <string name="viewer_line">第 %d 行</string>
     <string name="viewer_lines">第 %1$d–%2$d 行</string>
     <string name="viewer_copy">复制</string>

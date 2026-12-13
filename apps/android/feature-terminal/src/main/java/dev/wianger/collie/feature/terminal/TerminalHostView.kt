@@ -35,6 +35,8 @@ import dev.wianger.collie.core.Mods
  * keyboard's text and keys, pinches and drags all go to [terminal].
  *
  * [sticky] are the modifiers latched on the key bar; [used] releases them.
+ * A long press on an image opens its original with [onImage]; taps stay
+ * the program's.
  */
 @SuppressLint("ViewConstructor")
 internal class TerminalHostView(
@@ -42,6 +44,7 @@ internal class TerminalHostView(
     private val terminal: LiveTerminal,
     private val sticky: () -> Mods,
     private val used: () -> Unit,
+    private val onImage: (key: String) -> Unit,
 ) : FrameLayout(context) {
     private val surface = SurfaceView(context)
     private var attached = false
@@ -210,7 +213,13 @@ internal class TerminalHostView(
 
                 override fun onLongPress(e: MotionEvent) {
                     if (scaler.isInProgress) return
-                    if (selection.start(e.x, e.y)) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    val image = terminal.imageAt(e.x, e.y)
+                    if (image != null) {
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onImage(image)
+                    } else if (selection.start(e.x, e.y)) {
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
                 }
 
                 override fun onFling(

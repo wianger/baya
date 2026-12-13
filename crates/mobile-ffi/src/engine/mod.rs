@@ -7,6 +7,7 @@
 //! [`Update`]s. It knows nothing of `UniFFI` or of how hosts are dialed: a
 //! [`Dialer`] makes links, so tests run it against collied in memory.
 
+mod images;
 mod link;
 mod mirror;
 mod sessions;
@@ -26,7 +27,7 @@ use core_schema::control::{
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
 use core_schema::ids::{
-    BlobHash, DeviceId, FenceEpoch, RequestId, RunId, SessionId, TermId, UnixMillis,
+    BlobHash, DeviceId, FenceEpoch, ImageKey, RequestId, RunId, SessionId, TermId, UnixMillis,
 };
 use core_schema::run::{NewRun, Run};
 use core_schema::term::TermEntry;
@@ -252,6 +253,19 @@ pub enum Update {
         ticket: u64,
         result: Result<(Vec<u8>, FileEnd), String>,
     },
+    /// An image a terminal's view wants, decoded; `None` when it will not
+    /// come.
+    Image {
+        host: DeviceId,
+        term: TermId,
+        key: ImageKey,
+        image: Option<Arc<term_render::image::Bitmap>>,
+    },
+    /// A terminal image's original, as PNG, for the image viewer.
+    ImageRead {
+        ticket: u64,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// Which file's patch of a session's changes.
@@ -318,6 +332,7 @@ pub(crate) enum Msg {
     },
     CancelFetch(u64),
     Term(terms::TermMsg),
+    Images(images::ImageMsg),
     // From links.
     DialFailed {
         target: Target,
@@ -343,6 +358,7 @@ pub(crate) enum Msg {
     },
     // From the engine itself.
     Loaded(mirror::Loaded),
+
     Flush,
     /// Watch a session again, its last watch having failed.
     Rewatch {
@@ -487,6 +503,28 @@ impl Engine {
         self.send(Msg::CancelFetch(ticket));
     }
 
+    /// The view of `term` wants images `keys` (in view first), decoded to
+    /// fit `long_side`: [`Update::Image`] for each.
+    pub fn want_images(&self, host: DeviceId, term: TermId, keys: Vec<ImageKey>, long_side: u32) {
+        self.send(Msg::Images(images::ImageMsg::Want {
+            host,
+            term,
+            keys,
+            long_side,
+        }));
+    }
+
+    /// Image `key` of `term` as the host has it, for the image viewer:
+    /// [`Update::ImageRead`] with `ticket`.
+    pub fn read_image(&self, host: DeviceId, term: TermId, key: ImageKey, ticket: u64) {
+        self.send(Msg::Images(images::ImageMsg::Read {
+            host,
+            term,
+            key,
+            ticket,
+        }));
+    }
+
     /// Follows `host`'s terminal list.
     pub fn list_terms(&self, host: DeviceId) {
         self.send(Msg::Term(terms::TermMsg::List { host }));
@@ -600,6 +638,7 @@ struct State<D: Dialer> {
     pending: BTreeMap<(DeviceId, u32), u64>,
     sessions: sessions::Sessions,
     terms: terms::Terms,
+    images: images::Images,
     hosts_dirty: bool,
     approvals_dirty: bool,
     flushing: bool,
@@ -655,6 +694,7 @@ impl<D: Dialer> State<D> {
             pending: BTreeMap::new(),
             sessions: sessions::Sessions::default(),
             terms: terms::Terms::default(),
+            images: images::Images::default(),
             hosts_dirty: true,
             approvals_dirty: false,
             flushing: false,
@@ -732,6 +772,7 @@ impl<D: Dialer> State<D> {
             } => self.read_file(host, ticket, source, around),
             Msg::CancelFetch(ticket) => self.cancel_fetch(ticket),
             Msg::Term(msg) => self.term(msg),
+            Msg::Images(msg) => self.image_msg(msg),
             Msg::DialFailed { target, failure } => {
                 if let Target::Seed(address) = target {
                     self.failures.insert(address, failure);
@@ -758,6 +799,7 @@ impl<D: Dialer> State<D> {
                 Down::Term(frame) => self.term_down(host, frame),
             },
             Msg::Loaded(loaded) => self.loaded(loaded),
+
             Msg::Flush => self.flush(),
             Msg::Rewatch { host, session } => self.rewatch(host, session),
         }
@@ -939,6 +981,7 @@ impl<D: Dialer> State<D> {
         // which do when the link is back.
         self.sessions_unlinked(host);
         self.terms_unlinked(host);
+        self.images_unlinked(host);
         for free in self.waiting.remove(&host).unwrap_or_default() {
             let _ = free.send(());
         }

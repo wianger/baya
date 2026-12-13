@@ -75,6 +75,7 @@ fun TerminalScreen(
     host: String,
     terminal: Int,
     onBack: () -> Unit,
+    onImage: (key: String) -> Unit,
 ) {
     val context = LocalContext.current
     val prefs by collie.renderPrefs.collectAsStateWithLifecycle()
@@ -155,7 +156,13 @@ fun TerminalScreen(
             Box(Modifier.weight(1f).fillMaxWidth().background(Color(0xFF000000.toInt() or colors.background))) {
                 AndroidView(
                     factory = { context ->
-                        TerminalHostView(context, live, sticky = { sticky }, used = { sticky = Mods.NONE }).also {
+                        TerminalHostView(
+                            context,
+                            live,
+                            sticky = { sticky },
+                            used = { sticky = Mods.NONE },
+                            onImage = onImage,
+                        ).also {
                             hostView = it
                         }
                     },

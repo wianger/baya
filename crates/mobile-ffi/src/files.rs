@@ -174,6 +174,18 @@ pub struct FileView {
     pub changed: bool,
 }
 
+/// A terminal image's original, as the viewer shows it.
+pub(crate) fn png_view(png: Vec<u8>) -> FileView {
+    FileView {
+        size: Some(png.len() as u64),
+        content: FileContent::Image {
+            bytes: png,
+            mime: "image/png".to_owned(),
+        },
+        changed: false,
+    }
+}
+
 pub(crate) fn file_view(bytes: Vec<u8>, end: FileEnd) -> FileView {
     let content = match end.kind {
         FileKind::Text => FileContent::Text {

@@ -1,6 +1,9 @@
-//! The picture drawn on the CPU (design §9, last fallback): the same quads
-//! and atlas pages as the GPU, blended the same way, into premultiplied
-//! RGBA. Only the bands of rows that changed are drawn again.
+//! The picture drawn on the CPU (design §9, last fallback): the same quads,
+//! atlas pages and images as the GPU, sampled and blended the same way,
+//! into premultiplied RGBA. Only the bands of rows that changed are drawn
+//! again, each in the GPU's order: images below the backgrounds, the
+//! backgrounds, images below the text, the text, images above it, the
+//! overlay.
 
 #![expect(
     clippy::cast_precision_loss,
@@ -9,8 +12,11 @@
     reason = "picture pixels: pixel sizes and positions stay far below 2^23"
 )]
 
+use core_schema::term::ImageLayer;
+
 use crate::atlas::Upload;
 use crate::color::Rgb;
+use crate::image::{Look, Shown, sampling};
 use crate::layout::{COLOR, Layout, MASK, Quad, SOLID};
 use crate::raster::Kind;
 
@@ -97,15 +103,15 @@ impl Canvas {
         }
     }
 
-    /// Draws `rows` again (all of them when `None`), with the overlay over
-    /// them; everything outside the grid is the background.
+    /// Draws `rows` again (all of them when `None`), with `images` and the
+    /// overlay; everything outside the grid is the background.
     pub(crate) fn draw(
         &mut self,
         layout: &Layout,
         rows: Option<&[usize]>,
-        cell_h: u32,
-        place: Place,
+        (cell_h, place): (u32, Place),
         bg: Rgb,
+        images: &[Shown],
     ) {
         let all: Vec<usize>;
         let rows = if let Some(rows) = rows {
@@ -125,8 +131,19 @@ impl Canvas {
                 continue;
             }
             self.fill(y0, y1, bg);
-            for q in layout.row(row).iter().chain(layout.overlay()) {
-                self.quad(q, place, (y0, y1));
+            let (under, over) = layout.parts(row);
+            let band = (y0, y1);
+            self.images(images, ImageLayer::BelowBackground, place, band);
+            for q in under {
+                self.quad(q, place, band);
+            }
+            self.images(images, ImageLayer::BelowText, place, band);
+            for q in over {
+                self.quad(q, place, band);
+            }
+            self.images(images, ImageLayer::AboveText, place, band);
+            for q in layout.overlay() {
+                self.quad(q, place, band);
             }
         }
     }
@@ -196,6 +213,62 @@ impl Canvas {
     }
 }
 
+impl Canvas {
+    fn images(&mut self, images: &[Shown], layer: ImageLayer, place: Place, band: (u32, u32)) {
+        for shown in images.iter().filter(|s| s.placed.layer == layer) {
+            self.image(shown, place, band);
+        }
+    }
+
+    /// Blends one image, or its block, inside rows `y0..y1` only: each
+    /// pixel whose centre is in it, sampled where that centre falls.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "geometry and colour channels"
+    )]
+    fn image(&mut self, shown: &Shown, place: Place, (y0, y1): (u32, u32)) {
+        let [x, y, w, h] = shown.placed.rect;
+        let (x, y) = (x + place.x, y + place.y);
+        let [u0, v0, u1, v1] = shown.placed.uv;
+        // Pixels whose centres are inside: from ceil(edge - 0.5).
+        let first = |edge: f32| (edge - 0.5).ceil().max(0.0) as u32;
+        let (cx0, cx1) = (first(x), first(x + w).min(self.picture.width));
+        let (cy0, cy1) = (first(y).max(y0), first(y + h).min(y1));
+        let width = self.picture.width as usize;
+        let level = match &shown.look {
+            Look::Bitmap(bitmap) => {
+                let (level, nearest) = sampling(&shown.placed, bitmap, shown.image_width, 1.0);
+                Some((&bitmap.levels[level], nearest))
+            }
+            Look::Block(_) => None,
+        };
+        for py in cy0..cy1 {
+            let v = v0 + ((py as f32 + 0.5 - y) / h) * (v1 - v0);
+            for px in cx0..cx1 {
+                let src = match (level, &shown.look) {
+                    (Some((level, nearest)), _) => {
+                        let u = u0 + ((px as f32 + 0.5 - x) / w) * (u1 - u0);
+                        level
+                            .sample(u, v, nearest)
+                            .map(|c| c.round().clamp(0.0, 255.0) as u8)
+                    }
+                    (None, Look::Block(color)) => {
+                        let [r, g, b, a] = color.0;
+                        premultiply([r, g, b], a)
+                    }
+                    (None, Look::Bitmap(_)) => continue,
+                };
+                let at = (py as usize * width + px as usize) * 4;
+                let dst = &mut self.picture.pixels[at..at + 4];
+                let keep = 255 - src[3];
+                for c in 0..4 {
+                    dst[c] = src[c].saturating_add(mul(dst[c], keep));
+                }
+            }
+        }
+    }
+}
+
 /// `a × b / 255`, rounded.
 fn mul(a: u8, b: u8) -> u8 {
     let p = u32::from(a) * u32::from(b) + 128;
@@ -230,7 +303,13 @@ mod tests {
         let m = kit.fonts.metrics;
         let mut canvas = Canvas::new(4 * m.cell_w, 2 * m.cell_h, kit.atlas.side());
         canvas.upload(&kit.atlas.take_uploads());
-        canvas.draw(&layout, None, m.cell_h, Place::default(), kit.theme.bg);
+        canvas.draw(
+            &layout,
+            None,
+            (m.cell_h, Place::default()),
+            kit.theme.bg,
+            &[],
+        );
         let before = canvas.picture.clone();
         // Text is drawn: some pixels are neither background nor transparent.
         let bg = [kit.theme.bg.0[0], kit.theme.bg.0[1], kit.theme.bg.0[2], 255];
@@ -240,9 +319,9 @@ mod tests {
         canvas.draw(
             &layout,
             Some(&[1]),
-            m.cell_h,
-            Place::default(),
+            (m.cell_h, Place::default()),
             kit.theme.bg,
+            &[],
         );
         assert_eq!(canvas.picture, before);
     }

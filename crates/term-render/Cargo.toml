@@ -16,15 +16,13 @@ core-schema = { path = "../core-schema" }
 glifo = "0.5"
 harfrust = "=0.15.0"
 read-fonts = "=0.46.0"
+png = "0.18"
 pollster = "1.0"
 thiserror = { workspace = true, features = ["std"] }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 vello_cpu = { version = "0.4", default-features = false, features = ["std", "text", "png", "u8_pipeline"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
-
-[dev-dependencies]
-png = "0.18"
 
 [lints]
 workspace = true
