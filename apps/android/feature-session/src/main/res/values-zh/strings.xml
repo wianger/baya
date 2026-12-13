@@ -118,4 +118,32 @@
     <plurals name="reply_edited">
         <item quantity="other">编辑了 %1$d 个文件</item>
     </plurals>
+    <string name="session_changes">改动</string>
+    <string name="changes_title">改动</string>
+    <plurals name="changes_files">
+        <item quantity="other">%d 个文件</item>
+    </plurals>
+    <string name="changes_since">自 %s 起</string>
+    <string name="changes_refresh">刷新</string>
+    <string name="changes_none">自会话开始以来没有改动</string>
+    <string name="changes_direct">该会话直接在目录中工作，因此这里也包括会话开始以来在该目录中的其他编辑。</string>
+    <string name="changes_from">原为 %s</string>
+    <string name="changes_binary">二进制</string>
+    <string name="changes_submodule">子模块</string>
+    <string name="changes_binary_note">二进制文件：不显示内容</string>
+    <string name="changes_mode_only">只改变了文件类型或权限</string>
+    <string name="changes_no_lines">没有改动的行</string>
+    <string name="changes_cut">补丁的其余部分太长，没有发送到手机</string>
+    <string name="changes_patch_failed">无法读取补丁：%s</string>
+    <string name="changes_more_failed">无法列出更多：%s。轻触重试</string>
+    <string name="kind_added">新增</string>
+    <string name="kind_modified">修改</string>
+    <string name="kind_deleted">删除</string>
+    <string name="kind_renamed">重命名</string>
+    <string name="kind_copied">复制</string>
+    <string name="kind_type_changed">类型改变</string>
+    <string name="entry_file">文件</string>
+    <string name="entry_executable">可执行文件</string>
+    <string name="entry_symlink">符号链接</string>
+    <string name="entry_submodule">子模块</string>
 </resources>

@@ -52,6 +52,7 @@
     <string name="refused_bad_pin">配对 PIN 是四位数字</string>
     <string name="refused_pairing_failed">配对失败</string>
     <string name="refused_search_failed">搜索失败</string>
+    <string name="refused_not_a_repository">该会话不在仓库中工作，没有可显示的改动</string>
     <string name="refused_not_served">这台主机不提供这项操作</string>
     <string name="host_offline">离线</string>
     <string name="host_direct">直连</string>

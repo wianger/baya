@@ -34,6 +34,7 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.BadPin -> resources.getString(R.string.refused_bad_pin)
         Why.PairingFailed -> resources.getString(R.string.refused_pairing_failed)
         Why.SearchFailed -> resources.getString(R.string.refused_search_failed)
+        Why.NotARepository -> resources.getString(R.string.refused_not_a_repository)
         Why.NotServed -> resources.getString(R.string.refused_not_served)
         Why.Other -> detail
     }

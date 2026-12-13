@@ -56,6 +56,7 @@
     <string name="refused_bad_pin">A pairing PIN is four digits</string>
     <string name="refused_pairing_failed">Pairing failed</string>
     <string name="refused_search_failed">The search failed</string>
+    <string name="refused_not_a_repository">This session works in no repository, so there are no changes to show</string>
     <string name="refused_not_served">This host doesn\'t do that</string>
     <string name="host_offline">Offline</string>
     <string name="host_direct">Direct</string>

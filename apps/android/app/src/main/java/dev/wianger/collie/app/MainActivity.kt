@@ -56,6 +56,7 @@ import dev.wianger.collie.core.TokenKind
 import dev.wianger.collie.feature.hosts.HostsScreen
 import dev.wianger.collie.feature.inbox.InboxScreen
 import dev.wianger.collie.feature.screen.DesktopScreen
+import dev.wianger.collie.feature.session.ChangesScreen
 import dev.wianger.collie.feature.session.SessionScreen
 import dev.wianger.collie.feature.terminal.TerminalScreen
 import dev.wianger.collie.feature.terminal.TerminalsScreen
@@ -139,6 +140,11 @@ private fun sessionRoute(
     session: String,
 ) = "session/$host/$session"
 
+private fun changesRoute(
+    host: String,
+    session: String,
+) = "changes/$host/$session"
+
 private const val HOME = "home"
 
 private const val TAB_FADE_MS = 150
@@ -207,6 +213,22 @@ private fun App(
                         navigator.popBackStack()
                         navigator.navigate(sessionRoute(host, session))
                     },
+                    onChanges = {
+                        navigator.navigate(
+                            changesRoute(args?.getString("host").orEmpty(), args?.getString("session").orEmpty()),
+                        )
+                    },
+                )
+            }
+        }
+        composable("changes/{host}/{session}") { back ->
+            val args = back.arguments
+            Pushed {
+                ChangesScreen(
+                    collie,
+                    host = args?.getString("host").orEmpty(),
+                    session = args?.getString("session").orEmpty(),
+                    onBack = { navigator.popBackStack() },
                 )
             }
         }

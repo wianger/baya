@@ -435,6 +435,10 @@ sealed interface Outcome {
     /** Decided elsewhere, or superseded. */
     data object Stale : Outcome
 
+    data class ChangesPage(
+        val changes: Changes,
+    ) : Outcome
+
     /** The host's streamer serves its screen, [width] × [height] pixels, at this HTTP port. */
     data class Screen(
         val port: Int,
@@ -526,6 +530,9 @@ sealed interface Why {
     data object PairingFailed : Why
 
     data object SearchFailed : Why
+
+    /** The session works in no repository: it has no changes to tell. */
+    data object NotARepository : Why
 
     data object NotServed : Why
 

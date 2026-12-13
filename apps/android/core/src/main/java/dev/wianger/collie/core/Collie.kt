@@ -91,6 +91,7 @@ class Collie private constructor(
     private val answers = Waiters<Outcome>()
     private val uploads = Waiters<Got<String>>()
     private val blobs = Waiters<Got<ByteArray>>()
+    private val patches = Waiters<Got<Patch>>()
     private val started = Waiters<Got<Int>>()
 
     private val killed = Waiters<Got<Unit>>()
@@ -261,6 +262,30 @@ class Collie private constructor(
         agent: String,
         agentSession: String,
     ) = ask { core.import(host, agent, agentSession) }
+
+    /**
+     * A page of what [session] changed in its workspace: the first with [at] null, the next with
+     * the [Changes.at] the first gave and the files already had; [Outcome.ChangesPage].
+     */
+    suspend fun changes(
+        host: String,
+        session: String,
+        at: String? = null,
+        after: Int = 0,
+    ) = ask { core.changes(host, session, at, after.toUInt()) }
+
+    /** The patch of [file] in the listing of [session]'s changes at [at]; stops when no one waits. */
+    suspend fun patch(
+        host: String,
+        session: String,
+        at: String,
+        file: FileChange,
+    ): Got<Patch> =
+        try {
+            patches.await(cancel = core::cancelFetch) { core.fetchPatch(host, session, at, file.path, file.from) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
 
     /** Decides [approval]: [choice] is one of its choices' IDs, `null` cancels it. */
     suspend fun resolve(
@@ -517,6 +542,13 @@ class Collie private constructor(
             bytes: ByteArray?,
             error: String?,
         ) = blobs.settle(ticket, bytes?.let { Got.Ok(it) } ?: Got.Failed(error.orEmpty()))
+
+        override fun onPatch(
+            ticket: ULong,
+            patch: String?,
+            cut: Boolean,
+            error: String?,
+        ) = patches.settle(ticket, patch?.let { Got.Ok(Patch(it, cut)) } ?: Got.Failed(error.orEmpty()))
     }
 
     companion object {

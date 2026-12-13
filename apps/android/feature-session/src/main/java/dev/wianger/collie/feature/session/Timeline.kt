@@ -818,23 +818,7 @@ private fun Diff(
         }
         if (patch == null) return@Column
         val (lines, hidden) = remember(patch, whole) { diffShown(patch, whole) }
-        val text =
-            remember(lines, colors, scheme) {
-                buildAnnotatedString {
-                    lines.forEachIndexed { n, line ->
-                        if (n > 0) append('\n')
-                        val color =
-                            when {
-                                line.startsWith("+++") || line.startsWith("---") -> scheme.onSurfaceVariant
-                                line.startsWith("+") -> colors.added
-                                line.startsWith("-") -> colors.removed
-                                line.startsWith("@@") -> scheme.primary
-                                else -> Color.Unspecified
-                            }
-                        withStyle(SpanStyle(color = color)) { append(line) }
-                    }
-                }
-            }
+        val text = remember(lines, colors, scheme) { patchText(lines, colors, scheme) }
         Text(
             text,
             style = CodeStyle,

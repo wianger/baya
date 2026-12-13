@@ -3,10 +3,14 @@ package dev.wianger.collie.core
 import dev.wianger.collie.ffi.Answer
 import dev.wianger.collie.ffi.ApprovalView
 import dev.wianger.collie.ffi.BlockView
+import dev.wianger.collie.ffi.ChangeKindView
+import dev.wianger.collie.ffi.ChangesView
 import dev.wianger.collie.ffi.ConfigCategoryView
 import dev.wianger.collie.ffi.ConfigKindView
 import dev.wianger.collie.ffi.ConfigView
 import dev.wianger.collie.ffi.EntryView
+import dev.wianger.collie.ffi.FileChangeView
+import dev.wianger.collie.ffi.FileEntryView
 import dev.wianger.collie.ffi.HostView
 import dev.wianger.collie.ffi.LivenessView
 import dev.wianger.collie.ffi.PhaseView
@@ -217,8 +221,47 @@ internal fun Answer.toOutcome(): Outcome =
                 complete,
             )
         Answer.Stale -> Outcome.Stale
+        is Answer.Changes -> Outcome.ChangesPage(changes.toChanges())
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
+    }
+
+private fun ChangesView.toChanges() =
+    Changes(
+        base = base,
+        at = at,
+        totalFiles = totalFiles.toInt(),
+        added = added.toLong(),
+        removed = removed.toLong(),
+        files = files.map { it.toFileChange() },
+        more = more,
+    )
+
+private fun FileChangeView.toFileChange() =
+    FileChange(
+        path = path,
+        from = from,
+        kind =
+            when (kind) {
+                ChangeKindView.ADDED -> FileKind.Added
+                ChangeKindView.MODIFIED -> FileKind.Modified
+                ChangeKindView.DELETED -> FileKind.Deleted
+                ChangeKindView.RENAMED -> FileKind.Renamed
+                ChangeKindView.COPIED -> FileKind.Copied
+                ChangeKindView.TYPE_CHANGED -> FileKind.TypeChanged
+            },
+        entry = entry.toFileEntry(),
+        was = was?.toFileEntry(),
+        added = added?.toLong(),
+        removed = removed?.toLong(),
+    )
+
+private fun FileEntryView.toFileEntry() =
+    when (this) {
+        FileEntryView.FILE -> FileEntry.File
+        FileEntryView.EXECUTABLE -> FileEntry.Executable
+        FileEntryView.SYMLINK -> FileEntry.Symlink
+        FileEntryView.SUBMODULE -> FileEntry.Submodule
     }
 
 internal fun Attachment.toFfi() = FfiAttachment(blob, size.toULong(), mime, name)
@@ -250,6 +293,7 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.BadPin -> Why.BadPin
         RefusedView.PairingFailed -> Why.PairingFailed
         RefusedView.SearchFailed -> Why.SearchFailed
+        RefusedView.NotARepository -> Why.NotARepository
         RefusedView.NotServed -> Why.NotServed
         RefusedView.Other -> Why.Other
     }

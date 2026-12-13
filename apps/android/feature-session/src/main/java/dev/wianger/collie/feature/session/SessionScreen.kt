@@ -95,6 +95,7 @@ fun SessionScreen(
     session: String,
     onBack: () -> Unit,
     onOpen: (host: String, session: String) -> Unit,
+    onChanges: () -> Unit,
 ) {
     val model = viewModel(key = "$host/$session") { SessionViewModel(collie, host, session) }
     val state by model.state.collectAsStateWithLifecycle()
@@ -171,6 +172,10 @@ fun SessionScreen(
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             val live = state.phase == Phase.Live
+                            DropdownMenuItem(text = { Text(stringResource(R.string.session_changes)) }, onClick = {
+                                menu = false
+                                onChanges()
+                            })
                             if (live && state.config.isNotEmpty()) {
                                 DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
                                     menu = false

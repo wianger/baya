@@ -71,6 +71,7 @@ class DecideWorker(
                 is Outcome.Turn,
                 is Outcome.Hits,
                 is Outcome.Importable,
+                is Outcome.ChangesPage,
                 is Outcome.Screen,
                 ->
                     context.getString(R.string.approval_sent, decision.label)

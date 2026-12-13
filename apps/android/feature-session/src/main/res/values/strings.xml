@@ -129,4 +129,33 @@
         <item quantity="one">Edited %1$d file</item>
         <item quantity="other">Edited %1$d files</item>
     </plurals>
+    <string name="session_changes">Changes</string>
+    <string name="changes_title">Changes</string>
+    <plurals name="changes_files">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
+    <string name="changes_since">since %s</string>
+    <string name="changes_refresh">Refresh</string>
+    <string name="changes_none">Nothing has changed since the session began</string>
+    <string name="changes_direct">This session works in the directory itself, so these include any edits made there since it began.</string>
+    <string name="changes_from">from %s</string>
+    <string name="changes_binary">Binary</string>
+    <string name="changes_submodule">Submodule</string>
+    <string name="changes_binary_note">A binary file: its contents are not shown</string>
+    <string name="changes_mode_only">Only what the file is changed</string>
+    <string name="changes_no_lines">No lines changed</string>
+    <string name="changes_cut">The rest of this patch is too long to send to the phone</string>
+    <string name="changes_patch_failed">The patch could not be read: %s</string>
+    <string name="changes_more_failed">More could not be listed: %s. Tap to try again</string>
+    <string name="kind_added">Added</string>
+    <string name="kind_modified">Modified</string>
+    <string name="kind_deleted">Deleted</string>
+    <string name="kind_renamed">Renamed</string>
+    <string name="kind_copied">Copied</string>
+    <string name="kind_type_changed">Type changed</string>
+    <string name="entry_file">file</string>
+    <string name="entry_executable">executable</string>
+    <string name="entry_symlink">symlink</string>
+    <string name="entry_submodule">submodule</string>
 </resources>
