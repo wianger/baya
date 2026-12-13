@@ -558,6 +558,14 @@ impl VtEngine for FakeVtEngine {
         }))
     }
 
+    fn image(&mut self, _key: core_schema::ids::ImageKey) -> Option<core_ports::TermPixels> {
+        None
+    }
+
+    fn captured(&mut self) -> Vec<(core_schema::ids::ImageKey, core_ports::TermPixels)> {
+        Vec::new()
+    }
+
     fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused> {
         let history = self.history_now();
         if generation != history.generation {

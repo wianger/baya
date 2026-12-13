@@ -20,10 +20,14 @@
 //!   the connection takes, so a slow client slows the reading; cancelled,
 //!   or once the client is gone, the reading stops. At most
 //!   [`FILES_AT_ONCE`] are read at a time.
+//! - A terminal image is fetched by its own task (from the host's image
+//!   store, or its terminal) and sent in chunks; at most
+//!   [`IMAGES_AT_ONCE`] at a time. Cancelled, or once the client is gone,
+//!   nothing more is sent.
 
 use std::collections::VecDeque;
 
-use core_schema::ids::BlobHash;
+use core_schema::ids::{BlobHash, ImageKey, TermId};
 
 use core_ports::{BlobStore, EventStore as _, TerminalRuntime};
 use core_schema::bulk::{
@@ -46,6 +50,9 @@ const WAITING: usize = 1024;
 
 /// The most files read for one client at a time.
 const FILES_AT_ONCE: usize = 4;
+
+/// The most terminal images fetched for one client at a time.
+const IMAGES_AT_ONCE: usize = 8;
 
 /// What a viewer is sent of a file.
 const LIMITS: host_files::Limits = host_files::Limits {
@@ -71,7 +78,7 @@ where
 {
     let mut sending: VecDeque<Sending> = VecDeque::new();
     let mut waiting_blobs: VecDeque<(u32, BlobHash, u64)> = VecDeque::new();
-    let mut files = Files::default();
+    let mut tasks = Tasks::default();
     loop {
         if !start_waiting(blobs, &pipe, &mut sending, &mut waiting_blobs).await {
             return Ok(());
@@ -133,8 +140,8 @@ where
                 from,
                 count,
             } => {
-                let body = terms.rows(term, generation, from, count).await;
-                let body = body.map_or_else(BulkBody::RowsRefused, BulkBody::Rows);
+                let rows = terms.rows(term, generation, from, count).await;
+                let body = rows.map_or_else(BulkBody::RowsRefused, BulkBody::Rows);
                 send(&pipe.tx, &BulkDown { id, body }).await
             }
             BulkUp::Patch {
@@ -151,15 +158,15 @@ where
                 Err(why) => refuse(&pipe.tx, id, why).await,
             },
             BulkUp::File { id, source, around } => {
-                match files.start(root, &pipe.tx, id, source, around).await {
-                    Ok(()) => true,
-                    Err(why) => refuse(&pipe.tx, id, why).await,
-                }
+                tasks.file(root, &pipe.tx, id, source, around).await
+            }
+            BulkUp::TermImage { id, term, key } => {
+                tasks.image(&pipe.tx, terms, id, term, key).await
             }
             BulkUp::Cancel { id } => {
                 sending.retain(|blob| blob.id != id);
                 waiting_blobs.retain(|(waiting, ..)| *waiting != id);
-                files.cancel(id);
+                tasks.cancel(id);
                 true
             }
         };
@@ -259,37 +266,109 @@ async fn next_chunk(pipe: &Pipe, sending: &mut VecDeque<Sending>) -> bool {
     send(&pipe.tx, &BulkDown { id, body: blob.end }).await
 }
 
-/// The files being read for a client. Dropped with its connection, every
-/// one still read stops.
-#[derive(Default)]
-struct Files {
-    tasks: tokio::task::JoinSet<()>,
-    by_id: std::collections::BTreeMap<u32, tokio::task::AbortHandle>,
+/// Sends image `key` of `term` as `id`.
+async fn send_image<R>(
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    terms: Terms<R>,
+    id: u32,
+    term: TermId,
+    key: ImageKey,
+) where
+    R: TerminalRuntime + 'static,
+    R::Attachment: 'static,
+    R::Events: 'static,
+{
+    let body = match terms.image(term, key).await {
+        Ok(png) => {
+            for chunk in png.chunks(CHUNK) {
+                let body = BulkBody::Chunk(chunk.to_vec());
+                if !send(&tx, &BulkDown { id, body }).await {
+                    return;
+                }
+            }
+            BulkBody::ImageEnd
+        }
+        Err(refused) => BulkBody::ImageRefused(refused),
+    };
+    send(&tx, &BulkDown { id, body }).await;
 }
 
-impl Files {
-    /// Starts reading `source` as `id`.
-    async fn start(
+/// What a task sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Image,
+}
+
+/// Tasks sending files and images for a client, by request. Dropped with
+/// its connection, every one stops.
+#[derive(Default)]
+struct Tasks {
+    tasks: tokio::task::JoinSet<()>,
+    by_id: std::collections::BTreeMap<u32, (Kind, tokio::task::AbortHandle)>,
+}
+
+impl Tasks {
+    /// Starts reading `source` as `id`, or answers why it cannot be: false
+    /// once the channel ended.
+    async fn file(
         &mut self,
         root: &StoreRoot,
         tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
         id: u32,
         source: FileSource,
         around: Option<u32>,
-    ) -> Result<(), String> {
-        while self.tasks.try_join_next().is_some() {}
-        self.by_id.retain(|_, task| !task.is_finished());
-        if self.by_id.len() >= FILES_AT_ONCE {
-            return Err(format!("{FILES_AT_ONCE} files are being read already"));
+    ) -> bool {
+        if self.running(Kind::File) >= FILES_AT_ONCE {
+            let why = format!("{FILES_AT_ONCE} files are being read already");
+            return refuse(tx, id, why).await;
         }
-        let file = opened(root, source).await?;
-        let task = self.tasks.spawn(read_file(tx.clone(), id, file, around));
-        self.by_id.insert(id, task);
-        Ok(())
+        match opened(root, source).await {
+            Ok(file) => {
+                self.start(id, Kind::File, read_file(tx.clone(), id, file, around));
+                true
+            }
+            Err(why) => refuse(tx, id, why).await,
+        }
+    }
+
+    /// Starts sending image `key` of `term` as `id`, unless too many are
+    /// on their way: false once the channel ended.
+    async fn image<R>(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        terms: &Terms<R>,
+        id: u32,
+        term: TermId,
+        key: ImageKey,
+    ) -> bool
+    where
+        R: TerminalRuntime + 'static,
+        R::Attachment: 'static,
+        R::Events: 'static,
+    {
+        if self.running(Kind::Image) >= IMAGES_AT_ONCE {
+            let why = format!("{IMAGES_AT_ONCE} images are on their way already");
+            return refuse(tx, id, why).await;
+        }
+        let task = send_image(tx.clone(), terms.clone(), id, term, key);
+        self.start(id, Kind::Image, task);
+        true
+    }
+
+    fn running(&mut self, kind: Kind) -> usize {
+        while self.tasks.try_join_next().is_some() {}
+        self.by_id.retain(|_, (_, task)| !task.is_finished());
+        self.by_id.values().filter(|(k, _)| *k == kind).count()
+    }
+
+    fn start(&mut self, id: u32, kind: Kind, task: impl Future<Output = ()> + Send + 'static) {
+        let task = self.tasks.spawn(task);
+        self.by_id.insert(id, (kind, task));
     }
 
     fn cancel(&mut self, id: u32) {
-        if let Some(task) = self.by_id.remove(&id) {
+        if let Some((_, task)) = self.by_id.remove(&id) {
             task.abort();
         }
     }

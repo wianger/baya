@@ -9,6 +9,7 @@
 //! stops what feeds it, and plain, so nothing here knows the transport.
 
 mod bulk;
+pub mod images;
 mod live;
 pub mod terms;
 pub mod vt;

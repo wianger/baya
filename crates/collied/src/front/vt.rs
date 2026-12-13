@@ -10,15 +10,19 @@
 //!   was asked (frames, history, whether anyone watches), then takes in at
 //!   most [`TURN_BYTES`] of its input: a terminal flooding its output
 //!   leaves the others on its thread their share.
+//! - After its turn, an engine hands the images it keyed to the host's
+//!   [image store](super::images).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use core_ports::VtEngine;
-use core_schema::ids::TermId;
+use core_ports::{TermPixels, VtEngine};
+use core_schema::ids::{ImageKey, TermId};
 use core_schema::term::{RowId, RowsRefused, TermFrame, TermRows};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
+
+use super::images::Images;
 
 /// Makes the engine of a terminal at its first size.
 pub type Engines = Arc<dyn Fn(TermId, u16, u16) -> Box<dyn VtEngine> + Send + Sync>;
@@ -59,6 +63,10 @@ enum Ask {
         from: RowId,
         count: u16,
         reply: oneshot::Sender<Result<TermRows, RowsRefused>>,
+    },
+    Image {
+        key: ImageKey,
+        reply: oneshot::Sender<Option<TermPixels>>,
     },
     Watch(bool),
 }
@@ -109,20 +117,20 @@ pub(super) struct Pool {
 
 impl Pool {
     /// A pool as large as the machine allows, up to [`MAX_THREADS`].
-    pub(super) fn new(engines: Engines) -> Self {
+    pub(super) fn new(engines: Engines, images: Arc<Images>) -> Self {
         let size = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS));
-        Self::with_threads(size, engines)
+        Self::with_threads(size, engines, images)
     }
 
-    fn with_threads(size: usize, engines: Engines) -> Self {
+    fn with_threads(size: usize, engines: Engines, images: Arc<Images>) -> Self {
         let threads = (0..size)
             .map(move |i| {
                 let (slots, inbox) = std::sync::mpsc::channel();
                 let bell = Arc::new(Bell::default());
-                let (rung, engines) = (bell.clone(), engines.clone());
+                let (rung, engines, images) = (bell.clone(), engines.clone(), images.clone());
                 std::thread::Builder::new()
                     .name(format!("vt-{i}"))
-                    .spawn(move || work(&inbox, &rung, &engines))
+                    .spawn(move || work(&inbox, &rung, &engines, &images))
                     .expect("the OS starts a thread");
                 Thread { slots, bell }
             })
@@ -236,6 +244,13 @@ impl Engine {
             .unwrap_or_else(|_| Err(RowsRefused::Unavailable("the terminal ended".to_owned())))
     }
 
+    /// The pixels of image `key`, while the terminal has it.
+    pub(super) async fn image(&self, key: ImageKey) -> Option<TermPixels> {
+        let (reply, pixels) = oneshot::channel();
+        self.ask(Ask::Image { key, reply });
+        pixels.await.ok().flatten()
+    }
+
     /// Whether anyone watches: an engine nobody watches only keeps track.
     pub(super) fn watch(&self, watched: bool) {
         self.ask(Ask::Watch(watched));
@@ -285,7 +300,7 @@ impl Slot {
 
     /// One turn: what was asked, then some input. True if there was
     /// anything to do.
-    fn turn(&mut self, engines: &Engines) -> bool {
+    fn turn(&mut self, engines: &Engines, images: &Images) -> bool {
         let mut busy = false;
         loop {
             match self.questions.try_recv() {
@@ -315,7 +330,10 @@ impl Slot {
                 }
             }
         }
-        if let Some(engine) = &self.engine {
+        if let Some(engine) = &mut self.engine {
+            for (key, pixels) in engine.captured() {
+                images.captured(self.term, key, pixels);
+            }
             let now = engine.frame_no();
             self.numbered.send_if_modified(|was| {
                 let moved = *was != now;
@@ -345,6 +363,9 @@ impl Slot {
                 };
                 let _ = reply.send(rows);
             }
+            Ask::Image { key, reply } => {
+                let _ = reply.send(self.engine.as_mut().and_then(|e| e.image(key)));
+            }
             Ask::Watch(watched) => {
                 self.watched = watched;
                 if let Some(engine) = self.engine.as_mut() {
@@ -372,7 +393,7 @@ impl Slot {
 
 /// A thread of the pool: turns over its engines until the pool and every
 /// engine on it went.
-fn work(inbox: &std::sync::mpsc::Receiver<Lane>, bell: &Bell, engines: &Engines) {
+fn work(inbox: &std::sync::mpsc::Receiver<Lane>, bell: &Bell, engines: &Engines, images: &Images) {
     let mut slots: Vec<Slot> = Vec::new();
     let mut open = true;
     loop {
@@ -385,7 +406,7 @@ fn work(inbox: &std::sync::mpsc::Receiver<Lane>, bell: &Bell, engines: &Engines)
         }
         let mut busy = false;
         for slot in &mut slots {
-            busy |= slot.turn(engines);
+            busy |= slot.turn(engines, images);
         }
         slots.retain(|slot| !(slot.fed_out && slot.asked_out));
         if !open && slots.is_empty() {
@@ -408,7 +429,7 @@ mod tests {
     fn pool(threads: usize) -> Pool {
         let engines: Engines =
             Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
-        Pool::with_threads(threads, engines)
+        Pool::with_threads(threads, engines, Arc::default())
     }
 
     #[tokio::test]

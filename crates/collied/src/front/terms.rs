@@ -23,14 +23,16 @@ use core_ports::{
     AttachEvent, RunSpec, TermAttachment, TermEvent, TermEvents as _, TermInfo, TermState,
     TerminalRuntime,
 };
+use core_schema::bulk::ImageRefused;
 use core_schema::codec;
-use core_schema::ids::TermId;
+use core_schema::ids::{ImageKey, TermId};
 use core_schema::term::{
     MAX_DIM, MAX_INPUT, RowId, RowsRefused, TermDown, TermEntry, TermFrame, TermRows, TermUp,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
+use super::images::Images;
 use super::vt::{Engine, Engines, Feed, Input, Pool};
 use super::{Pipe, send};
 use crate::daemon::log;
@@ -75,6 +77,7 @@ impl<R: TerminalRuntime> Clone for Terms<R> {
 struct Inner<R: TerminalRuntime> {
     runtime: R,
     pool: Pool,
+    images: Arc<Images>,
     /// The live terminals' screens.
     screens: tokio::sync::Mutex<BTreeMap<TermId, Arc<Screen>>>,
     listed: watch::Sender<Listing>,
@@ -89,9 +92,11 @@ where
     /// Serves `runtime`'s terminals, each rendered by an engine `engines`
     /// makes.
     pub fn start(runtime: R, engines: Engines) -> Self {
+        let images = Arc::new(Images::default());
         let inner = Arc::new(Inner {
             runtime,
-            pool: Pool::new(engines),
+            pool: Pool::new(engines, images.clone()),
+            images,
             screens: tokio::sync::Mutex::new(BTreeMap::new()),
             listed: watch::Sender::new(Listing::Starting),
         });
@@ -112,6 +117,25 @@ where
             Some(screen) => screen.engine.rows(generation, from, count).await,
             None => Err(RowsRefused::Unavailable("no such live terminal".to_owned())),
         }
+    }
+
+    /// Image `key` as `term` draws it, as a PNG.
+    ///
+    /// # Errors
+    /// It is gone, or too large to send.
+    pub(super) async fn image(
+        &self,
+        term: TermId,
+        key: ImageKey,
+    ) -> Result<Arc<[u8]>, ImageRefused> {
+        let screen = self.inner.screens.lock().await.get(&term).cloned();
+        let read = async {
+            match screen {
+                Some(screen) => screen.engine.image(key).await,
+                None => None,
+            }
+        };
+        self.inner.images.png(term, key, read).await
     }
 
     /// Serves a client's Ch2 until it ends.

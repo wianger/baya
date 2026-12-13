@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use core_ports::{PixelFormat, TermPixels};
 use core_schema::ids::ImageKey;
 use core_schema::term::{
     CellRect, ImageDraw, ImageLayer, ImageRect, MAX_IMAGE_PLACEMENTS, MAX_IMAGE_RUNS,
@@ -26,18 +27,26 @@ use libghostty_vt::render::{self, ImageIterator, Snapshot};
 
 use crate::{CELL_PX, GHOSTTY};
 
-/// The keys of images seen, by image generation.
+/// The keys of images seen, by image generation, and the pixels of those
+/// keyed since last taken.
 #[derive(Debug, Default)]
 pub(crate) struct Keys {
     by_generation: HashMap<u64, Keyed>,
+    captured: Vec<(ImageKey, TermPixels)>,
+    captured_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Keyed {
     key: ImageKey,
+    id: u32,
     width: u32,
     height: u32,
 }
+
+/// The most pixels held captured and not yet taken: past it, the oldest
+/// captures go (the image can still be read while the terminal has it).
+const CAPTURED_BYTES: usize = 64 << 20;
 
 /// Generations remembered before they are all forgotten: hashing again is
 /// cheaper than knowing which went.
@@ -55,35 +64,69 @@ impl Keys {
         if image.generation().expect(GHOSTTY) != generation {
             return None;
         }
-        let pixels = image.data().expect(GHOSTTY)?;
-        let (width, height) = (
-            image.width().expect(GHOSTTY),
-            image.height().expect(GHOSTTY),
-        );
-        let format: u8 = match image.format().expect(GHOSTTY) {
-            ImageFormat::Gray => 1,
-            ImageFormat::GrayAlpha => 2,
-            ImageFormat::Rgb => 3,
-            ImageFormat::Rgba => 4,
-            // Stored pixels are decoded; anything else is not drawn.
-            _ => return None,
-        };
+        let pixels = pixels_of(&image)?;
         let mut hash = blake3::Hasher::new();
-        hash.update(&width.to_le_bytes());
-        hash.update(&height.to_le_bytes());
-        hash.update(&[format]);
-        hash.update(pixels);
+        hash.update(&pixels.width.to_le_bytes());
+        hash.update(&pixels.height.to_le_bytes());
+        hash.update(&[u8::try_from(pixels.format.channels()).expect("at most 4 channels")]);
+        hash.update(&pixels.pixels);
         let keyed = Keyed {
             key: ImageKey(*hash.finalize().as_bytes()),
-            width,
-            height,
+            id,
+            width: pixels.width,
+            height: pixels.height,
         };
         if self.by_generation.len() >= KEYS_KEPT {
             self.by_generation.clear();
         }
         self.by_generation.insert(generation, keyed);
+        self.captured_bytes += pixels.pixels.len();
+        self.captured.push((keyed.key, pixels));
+        while self.captured_bytes > CAPTURED_BYTES && !self.captured.is_empty() {
+            let (_, gone) = self.captured.remove(0);
+            self.captured_bytes -= gone.pixels.len();
+        }
         Some(keyed)
     }
+
+    /// The pixels keyed since last taken.
+    pub(crate) fn take_captured(&mut self) -> Vec<(ImageKey, TermPixels)> {
+        self.captured_bytes = 0;
+        std::mem::take(&mut self.captured)
+    }
+
+    /// The pixels of `key`, if the terminal's shown screen still has an
+    /// image that was keyed so.
+    pub(crate) fn find(&self, terminal: &Terminal<'static>, key: ImageKey) -> Option<TermPixels> {
+        let graphics = terminal.kitty_graphics().expect(GHOSTTY);
+        self.by_generation
+            .iter()
+            .filter(|(_, keyed)| keyed.key == key)
+            .find_map(|(generation, keyed)| {
+                let image = graphics.image(keyed.id)?;
+                (image.generation().expect(GHOSTTY) == *generation)
+                    .then(|| pixels_of(&image))
+                    .flatten()
+            })
+    }
+}
+
+/// An image's pixels, copied, unless they have not all arrived.
+fn pixels_of(image: &libghostty_vt::kitty::graphics::Image<'_>) -> Option<TermPixels> {
+    let format = match image.format().expect(GHOSTTY) {
+        ImageFormat::Gray => PixelFormat::Gray,
+        ImageFormat::GrayAlpha => PixelFormat::GrayAlpha,
+        ImageFormat::Rgb => PixelFormat::Rgb,
+        ImageFormat::Rgba => PixelFormat::Rgba,
+        // Stored pixels are decoded; anything else is not drawn.
+        _ => return None,
+    };
+    Some(TermPixels {
+        width: image.width().expect(GHOSTTY),
+        height: image.height().expect(GHOSTTY),
+        format,
+        pixels: image.data().expect(GHOSTTY)?.into(),
+    })
 }
 
 /// A draw with what orders it.

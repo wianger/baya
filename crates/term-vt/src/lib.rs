@@ -29,8 +29,8 @@ mod images;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Once;
 
-use core_ports::VtEngine;
-use core_schema::ids::{StyleId, TermId};
+use core_ports::{TermPixels, VtEngine};
+use core_schema::ids::{ImageKey, StyleId, TermId};
 use core_schema::term::{
     Cell, CellPx, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, ImageDraw, Link,
     MAX_PAGE_ROWS, MAX_URI, PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry,
@@ -845,6 +845,14 @@ impl VtEngine for GhosttyEngine {
             changed,
             images: (self.images_changed_at > sent).then(|| self.images.clone()),
         }))
+    }
+
+    fn image(&mut self, key: ImageKey) -> Option<TermPixels> {
+        self.keys.find(&self.terminal, key)
+    }
+
+    fn captured(&mut self) -> Vec<(ImageKey, TermPixels)> {
+        self.keys.take_captured()
     }
 
     fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused> {

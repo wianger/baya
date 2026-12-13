@@ -12,7 +12,7 @@ use std::time::Duration;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace};
 use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
-    BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
+    BlobHash, DeviceId, FenceEpoch, ImageKey, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
 use core_schema::run::RunMember;
 use core_schema::term::{RowId, RowsRefused, TermFrame, TermRows, TermSnapshot};
@@ -456,6 +456,42 @@ pub trait VtEngine {
     /// The rows were numbered in another generation, are not history, or
     /// the alternate screen is shown.
     fn rows(&mut self, generation: u64, from: RowId, count: u16) -> Result<TermRows, RowsRefused>;
+    /// The pixels of the image a draw list names `key`, while the terminal
+    /// still has it.
+    fn image(&mut self, key: ImageKey) -> Option<TermPixels>;
+    /// The images keyed since this was last asked, their pixels as they
+    /// were then: a fetch racing the image's removal still finds them.
+    fn captured(&mut self) -> Vec<(ImageKey, TermPixels)>;
+}
+
+/// How a terminal image's pixels are laid out, 8 bits a channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Gray,
+    GrayAlpha,
+    Rgb,
+    Rgba,
+}
+
+impl PixelFormat {
+    #[must_use]
+    pub const fn channels(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::GrayAlpha => 2,
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+}
+
+/// A terminal image's pixels, rows top to bottom, shared as they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermPixels {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: std::sync::Arc<[u8]>,
 }
 
 // ---------------------------------------------------------------- remote desktop

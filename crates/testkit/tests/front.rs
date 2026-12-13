@@ -18,7 +18,7 @@ mod isolated;
 use collied::daemon::Handle;
 use core_ports::{Channel, LinkEnd};
 use core_reducer::{TermOutcome, Terminal};
-use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK};
+use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, ImageRefused};
 use core_schema::collab::Liveness;
 use core_schema::control::{NewSession, Place, Reply, Request, SessionCommand};
 use core_schema::event::Persisted;
@@ -486,9 +486,52 @@ impl Drawn {
     }
 }
 
+/// An image a program draws comes in a frame, named by its key, and is
+/// fetched over Bulk as a PNG; one no terminal has, or asked of another
+/// terminal, is gone.
+async fn images(drawn: &mut Drawn, ch2: &mut Ch2, bulk: &mut Stream, term: TermId) {
+    ch2.send(&TermUp::Input {
+        term,
+        bytes: b"img\r".to_vec(),
+    })
+    .await;
+    drawn.shows(ch2, "got img").await;
+    let image = drawn.screen.screen().unwrap().images[0];
+    assert_eq!((image.image_width, image.image_height), (2, 1));
+    let fetch = async |bulk: &mut Stream, id, term, key| {
+        bulk.send(&BulkUp::TermImage { id, term, key }).await;
+        let mut png = Vec::new();
+        loop {
+            let down: BulkDown = bulk.recv().await;
+            assert_eq!(down.id, id);
+            match down.body {
+                BulkBody::Chunk(bytes) => png.extend(bytes),
+                BulkBody::ImageEnd => return Ok(png),
+                BulkBody::ImageRefused(refused) => return Err(refused),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let png = fetch(bulk, 7, term, image.key).await.unwrap();
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    decoder.next_frame(&mut pixels).unwrap();
+    assert_eq!(pixels, [0x80, 0x80, 0x80, 0xff, 0xff, 0xff]);
+
+    let nothing = core_schema::ids::ImageKey([0; 32]);
+    assert_eq!(fetch(bulk, 8, term, nothing).await, Err(ImageRefused::Gone));
+    let other = TermId(term.0.wrapping_add(1));
+    assert_eq!(
+        fetch(bulk, 9, other, image.key).await,
+        Err(ImageRefused::Gone)
+    );
+}
+
 /// What scrolls off the screen is the host's history, read page by page
 /// over Bulk; rows numbered in a past generation are refused.
-async fn history(drawn: &mut Drawn, ch2: &mut Ch2, phone: &Phone, term: TermId) {
+async fn history(drawn: &mut Drawn, ch2: &mut Ch2, bulk: &mut Stream, term: TermId) {
     // One at a time: sent at once, the tty's echoes could all come before
     // the program's answers, which would then still be on the screen.
     for i in 0..12 {
@@ -501,7 +544,6 @@ async fn history(drawn: &mut Drawn, ch2: &mut Ch2, phone: &Phone, term: TermId) 
     }
     let history = drawn.screen.screen().unwrap().history;
     assert!(history.top > history.first, "{history:?}");
-    let mut bulk = phone.channel(Channel::Bulk);
     bulk.send(&BulkUp::Rows {
         id: 1,
         term,
@@ -599,11 +641,16 @@ async fn phones_run_share_and_kill_a_terminal() {
 
     ch2.send(&TermUp::List).await;
     ch2.listed(<[TermEntry]>::is_empty).await;
+    // `img` draws a 2×1 picture: grey, then white.
     let argv = shell(
-        "printf 'ready 中文\\r\\n'; while read l; do printf 'got %s\\r\\n' \"$l\"; done",
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+        "printf 'ready 中文\\r\\n'; while read l; do \
+         if [ \"$l\" = img ]; then printf '\\033_Ga=T,i=5,f=24,s=2,v=1,C=1,q=2;gICA////\\033\\\\'; fi; \
+         printf 'got %s\\r\\n' \"$l\"; done",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $e = [char]27; \
          [Console]::Out.Write(\"ready 中文`r`n\"); \
-         while ($true) { $l = [Console]::ReadLine(); [Console]::Out.Write(\"got $l`r`n\") }",
+         while ($true) { $l = [Console]::ReadLine(); \
+         if ($l -eq 'img') { [Console]::Out.Write(\"${e}_Ga=T,i=5,f=24,s=2,v=1,C=1,q=2;gICA////$e\\\") }; \
+         [Console]::Out.Write(\"got $l`r`n\") }",
     );
     ch2.send(&TermUp::Run {
         id: 1,
@@ -636,7 +683,9 @@ async fn phones_run_share_and_kill_a_terminal() {
     drawn.shows(&mut ch2, "got typed").await;
 
     share(&mut drawn, &mut ch2, host, &peers).await;
-    history(&mut drawn, &mut ch2, &phone, term).await;
+    let mut bulk = phone.channel(Channel::Bulk);
+    history(&mut drawn, &mut ch2, &mut bulk, term).await;
+    images(&mut drawn, &mut ch2, &mut bulk, term).await;
 
     // Killed: the viewer hears it ended, the list says how.
     ch2.send(&TermUp::Kill { id: 2, term }).await;

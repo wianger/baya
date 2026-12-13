@@ -9,14 +9,15 @@
 //! connection chunk by chunk and end with [`BulkBody::BlobEnd`],
 //! [`BulkBody::PatchEnd`] or [`BulkBody::FileEnd`]. An upload's chunks
 //! follow its [`BulkUp::Put`] with nothing between them; it is answered
-//! with [`BulkBody::Stored`]. Anything that cannot be had is
-//! [`BulkBody::Failed`].
+//! with [`BulkBody::Stored`]. A terminal image goes as PNG chunks ending
+//! with [`BulkBody::ImageEnd`], or is [`BulkBody::ImageRefused`]. Anything
+//! else that cannot be had is [`BulkBody::Failed`].
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::Persisted;
-use crate::ids::{BlobHash, Seq, SessionId, TermId};
+use crate::ids::{BlobHash, ImageKey, Seq, SessionId, TermId};
 use crate::term::{RowId, RowsRefused, TermRows};
 
 /// The most bytes of one [`BulkBody::Chunk`] or [`BulkUp::PutChunk`].
@@ -36,6 +37,19 @@ pub const MAX_FILE_TEXT: usize = 2 << 20;
 /// The largest image [`BulkUp::File`] sends whole; a larger one is
 /// described, as a binary is.
 pub const MAX_FILE_IMAGE: u64 = 16 << 20;
+/// The largest terminal image sent, in decoded bytes (about a 4K picture
+/// with alpha); a larger one is [`ImageRefused::TooLarge`].
+pub const MAX_TERM_IMAGE: u64 = 32 << 20;
+
+/// Why a terminal image is not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ImageRefused {
+    /// The terminal no longer has it, nor the host a copy: asking again
+    /// will not help while the key stays the same.
+    Gone,
+    /// Past [`MAX_TERM_IMAGE`].
+    TooLarge,
+}
 
 /// A file a viewer reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -149,8 +163,15 @@ pub enum BulkUp {
         source: FileSource,
         around: Option<u32>,
     },
-    /// Stops sending blob, patch or file `id`; nothing more comes for it. A
-    /// request already answered, or not one of those, is not affected.
+    /// The image a terminal's draw list names `key`, as a PNG.
+    TermImage {
+        id: u32,
+        term: TermId,
+        key: ImageKey,
+    },
+    /// Stops sending blob, patch, file or image `id`; nothing more comes
+    /// for it. A request already answered, or not one of those, is not
+    /// affected.
     Cancel {
         id: u32,
     },
@@ -178,6 +199,9 @@ pub enum BulkBody {
     },
     /// A file's last.
     FileEnd(FileEnd),
+    /// A terminal image's last chunk went.
+    ImageEnd,
+    ImageRefused(ImageRefused),
     Stored(BlobHash),
     Rows(TermRows),
     RowsRefused(RowsRefused),
