@@ -6,10 +6,12 @@ use core_schema::event::{
     ApprovalContext, ApprovalKind, ApprovalOption, ApprovalRequested, Block, BlockContent, Event,
     MessageUpsert, Persisted, Role, ToolCallUpsert, ToolContent, ToolKind, ToolStatus,
 };
+use core_schema::ids::RunId;
 use core_schema::ids::{
     BlockId, FenceEpoch, MessageId, RequestId, Seq, SessionId, ToolCallId, TurnId, UnixMillis,
 };
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta};
+use core_schema::run::RunMember;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::model::{Desk, Effect, Focus};
 use ratatui::Terminal;
@@ -304,6 +306,30 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
         UnixMillis(50),
     );
     assert_eq!(desk.order(), [id(3), id(2), id(1), id(4)]);
+}
+
+#[test]
+fn a_run_member_says_its_run_and_which_sample_it_is() {
+    let mut desk = Desk::default();
+    let mut member = origin(1);
+    member.run = Some(RunMember {
+        run: RunId([0xab; 16]),
+        ordinal: 1,
+    });
+    desk.update(
+        Update::Loaded(Box::new(Loaded {
+            origin: member,
+            events: Vec::new(),
+            touched: UnixMillis(1),
+        })),
+        UnixMillis(0),
+    );
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(0));
+    let rows = screen(&desk, 100, 12);
+    assert!(shows(&rows, "claude · app1 · run ababab/2"), "{rows:#?}");
+    // A session of no run says nothing of runs.
+    assert!(shows(&rows, "claude · app2"), "{rows:#?}");
+    assert!(!shows(&rows, "app2 · run"), "{rows:#?}");
 }
 
 /// One frame as the desktop's loop draws it: the view reports how the

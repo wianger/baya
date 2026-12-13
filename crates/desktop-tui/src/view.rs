@@ -146,6 +146,9 @@ pub(crate) fn border(focused: bool) -> Style {
     }
 }
 
+/// How many hex digits of a run's ID name it in the list.
+const RUN_SHOWN: usize = 6;
+
 fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
     let order = desk.order();
     let items: Vec<ListItem> = order
@@ -178,7 +181,20 @@ fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
                     Span::styled(format!("{mark} "), Style::new().fg(color).bold()),
                     Span::raw(title),
                 ]),
-                Line::from(format!("  {} · {place}", tab.origin.agent)).dim(),
+                Line::from(match &tab.origin.run {
+                    // A member of a parallel run: its run, shortly, and which sample it is.
+                    Some(member) => {
+                        let text = member.text();
+                        format!(
+                            "  {} · {place} · run {}/{}",
+                            tab.origin.agent,
+                            &text[..RUN_SHOWN],
+                            u16::from(member.ordinal) + 1
+                        )
+                    }
+                    None => format!("  {} · {place}", tab.origin.agent),
+                })
+                .dim(),
             ])
         })
         .collect();
