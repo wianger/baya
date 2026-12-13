@@ -34,6 +34,7 @@ pub fn origin(session: SessionId) -> SessionOrigin {
             path: "/work/tree".to_owned(),
             base: Some("0123abcd".to_owned()),
             dirs: Vec::new(),
+            source: None,
         },
         parent: Some(SessionRef {
             host: DeviceId::from_static("d6"),
@@ -253,6 +254,10 @@ fn entry(id: u8, updated_at: u64) -> SessionEntry {
             path: "/w".to_owned(),
             base: child.then(|| "abc".to_owned()),
             dirs: Vec::new(),
+            source: child.then(|| core_schema::collab::WorkspaceSource {
+                repo: "/r".to_owned(),
+                branch: Some("main".to_owned()),
+            }),
         },
         parent: child.then_some(root),
         budget: child.then_some(SpawnBudget {

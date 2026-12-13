@@ -2,7 +2,7 @@
 //! columns, the same in a session's `info` table and in the index.
 
 use core_ports::{PortError, PortResult};
-use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
 use core_schema::ids::{DeviceId, SessionId};
 use rusqlite::Row;
 use rusqlite::types::Value;
@@ -13,21 +13,24 @@ pub(crate) const COLUMNS: &str = "
     workspace_path TEXT NOT NULL,
     workspace_base TEXT,
     workspace_dirs BLOB NOT NULL,
+    workspace_repo TEXT,
+    workspace_branch TEXT,
     parent_host TEXT CHECK (length(parent_host) BETWEEN 1 AND 64),
     parent_session BLOB CHECK (length(parent_session) = 16),
     budget_depth INTEGER CHECK (budget_depth BETWEEN 0 AND 255),
     root_host TEXT CHECK (length(root_host) BETWEEN 1 AND 64),
     root_session BLOB CHECK (length(root_session) = 16),
+    CHECK (workspace_repo IS NOT NULL OR workspace_branch IS NULL),
     CHECK ((parent_host IS NULL) = (parent_session IS NULL)),
     CHECK ((budget_depth IS NULL) = (root_host IS NULL)
         AND (root_host IS NULL) = (root_session IS NULL))";
 
 /// The column names in [`values`] order.
 pub(crate) const NAMES: &str = "workspace_mode, workspace_path, workspace_base, workspace_dirs, \
-    parent_host, parent_session, budget_depth, root_host, root_session";
+    workspace_repo, workspace_branch, parent_host, parent_session, budget_depth, root_host, root_session";
 
 /// How many columns.
-pub(crate) const COUNT: usize = 9;
+pub(crate) const COUNT: usize = 11;
 
 fn mode_text(mode: WorkspaceMode) -> &'static str {
     match mode {
@@ -51,6 +54,15 @@ pub(crate) fn values(
         Value::Text(workspace.path.clone()),
         opt(workspace.base.clone().map(Value::Text)),
         blob(&core_schema::codec::encode(&workspace.dirs)),
+        opt(workspace
+            .source
+            .as_ref()
+            .map(|s| Value::Text(s.repo.clone()))),
+        opt(workspace
+            .source
+            .as_ref()
+            .and_then(|s| s.branch.clone())
+            .map(Value::Text)),
         opt(parent.map(|p| text(p.host))),
         opt(parent.map(|p| blob(&p.session.0))),
         opt(budget.map(|b| Value::Integer(i64::from(b.remaining_depth)))),
@@ -68,6 +80,8 @@ pub(crate) type Raw = (
     String,
     Option<String>,
     Vec<u8>,
+    Option<String>,
+    Option<String>,
     Option<String>,
     Option<Vec<u8>>,
     Option<i64>,
@@ -87,11 +101,25 @@ pub(crate) fn raw(row: &Row<'_>, at: usize) -> rusqlite::Result<Raw> {
         row.get(at + 6)?,
         row.get(at + 7)?,
         row.get(at + 8)?,
+        row.get(at + 9)?,
+        row.get(at + 10)?,
     ))
 }
 
 pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
-    let (mode, path, base, dirs, parent_host, parent_session, depth, root_host, root_session) = raw;
+    let (
+        mode,
+        path,
+        base,
+        dirs,
+        repo,
+        branch,
+        parent_host,
+        parent_session,
+        depth,
+        root_host,
+        root_session,
+    ) = raw;
     let corrupt = |what: &str| PortError::Corrupt(format!("lineage: {what}"));
     let mode = match mode.as_str() {
         "direct" => WorkspaceMode::Direct,
@@ -129,6 +157,11 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
             path,
             base,
             dirs,
+            source: match (repo, branch) {
+                (Some(repo), branch) => Some(WorkspaceSource { repo, branch }),
+                (None, None) => None,
+                (None, Some(_)) => return Err(corrupt("a branch without its repository")),
+            },
         },
         parent,
         budget,

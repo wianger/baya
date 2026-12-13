@@ -69,6 +69,8 @@ fn a_git_worktree_starts_from_its_base() {
     let path = dir.path().join("wt");
     let made = vcs::worktree(&repo, &path, "collie/one", Some(&first)).unwrap();
     assert_eq!((made.kind, made.base.as_str()), (Kind::Git, first.as_str()));
+    // From a commit: no branch to land on.
+    assert_eq!(made.branch, None);
     assert_eq!(
         std::fs::read_to_string(path.join("a.txt")).unwrap(),
         "one\n"
@@ -88,6 +90,13 @@ fn a_git_worktree_starts_from_its_base() {
         Err(vcs::Error::Unresolved(_))
     ));
     assert!(!dir.path().join("wt2").exists());
+
+    // From the branch checked out, or one named: that branch.
+    let from_head = vcs::worktree(&repo, &dir.path().join("wt3"), "collie/four", None).unwrap();
+    assert_eq!(from_head.branch.as_deref(), Some("main"));
+    let named = vcs::worktree(&repo, &dir.path().join("wt4"), "collie/five", Some("main")).unwrap();
+    assert_eq!(named.branch.as_deref(), Some("main"));
+    assert_eq!(vcs::head(&repo).unwrap(), named.base);
 }
 
 #[test]
@@ -192,6 +201,14 @@ fn jj_workspaces_snapshots_and_diffs() {
         (made.kind, made.base.as_str()),
         (Kind::Jj, committed.as_str())
     );
+    // No bookmark on the working-copy parent: none to land on.
+    assert_eq!(made.branch, None);
+    assert_eq!(vcs::head(&repo).unwrap(), committed);
+    jj(&repo, &["bookmark", "create", "trunk", "-r", "@-"]);
+    let on_trunk = vcs::worktree(&repo, &dir.path().join("ws2"), "child2", None).unwrap();
+    assert_eq!(on_trunk.branch.as_deref(), Some("trunk"));
+    let named = vcs::worktree(&repo, &dir.path().join("ws3"), "child3", Some("trunk")).unwrap();
+    assert_eq!(named.branch.as_deref(), Some("trunk"));
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
     std::fs::write(ws.join("b.txt"), "b\n").unwrap();
     let diff = vcs::diff(&ws, &made.base).unwrap();

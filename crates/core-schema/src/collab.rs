@@ -72,6 +72,19 @@ pub struct Workspace {
     /// Further directories the agent works in besides `path`, in the
     /// agent's order: an imported session keeps those its agent listed.
     pub dirs: Vec<String>,
+    /// A worktree's repository and the branch it came from: where it
+    /// lands. `None` for a direct or snapshot workspace.
+    pub source: Option<WorkspaceSource>,
+}
+
+/// The repository a worktree was made from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct WorkspaceSource {
+    /// The repository's directory on the host.
+    pub repo: String,
+    /// The branch (jj: bookmark) the worktree started from; `None` when it
+    /// started from a commit or a detached head, so landing it names one.
+    pub branch: Option<String>,
 }
 
 /// `session_spawn`.

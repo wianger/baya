@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
 use core_schema::control::AgentSession;
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
@@ -46,12 +46,13 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
     let Some(dir) = workspace_dir(root, plan.mode, plan.session) else {
         // Beside the parent, in its directory: the diff is taken from where
         // it stood at the spawn, when it is a repository at all.
-        let base = vcs::resolve(&plan.source, "HEAD").ok();
+        let base = vcs::head(&plan.source).ok();
         return Ok(Workspace {
             mode: WorkspaceMode::Direct,
             path: plan.source.to_string_lossy().into_owned(),
             base,
             dirs: Vec::new(),
+            source: None,
         });
     };
     if let Some(parent) = dir.parent() {
@@ -68,6 +69,11 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
         path: dir.to_string_lossy().into_owned(),
         base: Some(made.base),
         dirs: Vec::new(),
+        // Where it lands: a snapshot never does.
+        source: (plan.mode == WorkspaceMode::Worktree).then(|| WorkspaceSource {
+            repo: plan.source.to_string_lossy().into_owned(),
+            branch: made.branch,
+        }),
     })
 }
 
@@ -245,7 +251,7 @@ pub async fn list(
 pub async fn import(launch: &Launch, listed: &AgentSession) -> Result<(), String> {
     let cwd = Path::new(&listed.cwd);
     let session = hex(&launch.session.0);
-    let base = vcs::resolve(cwd, "HEAD").ok();
+    let base = vcs::head(cwd).ok();
     let mut args: Vec<&OsStr> = vec![
         "import".as_ref(),
         "--root".as_ref(),

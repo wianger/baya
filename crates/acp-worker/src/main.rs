@@ -216,6 +216,7 @@ fn lineage(
         path: cwd.to_string_lossy().into_owned(),
         base: args.get("base").map(str::to_owned),
         dirs: args.all("dir").map(str::to_owned).collect(),
+        source: None,
     };
     let parent = args
         .get("parent")

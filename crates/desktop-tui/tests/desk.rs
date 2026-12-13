@@ -32,6 +32,7 @@ fn origin(n: u8) -> SessionOrigin {
             path: format!("/src/app{n}"),
             base: None,
             dirs: Vec::new(),
+            source: None,
         },
         parent: None,
         budget: None,

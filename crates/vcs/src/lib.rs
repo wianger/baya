@@ -22,6 +22,10 @@ pub struct Created {
     pub kind: Kind,
     /// The full commit ID it started from.
     pub base: String,
+    /// The branch (jj: bookmark) it started from: the one named as its
+    /// base, or the one checked out when none was; `None` for a commit,
+    /// or a detached head.
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +80,57 @@ pub fn resolve(dir: &Path, rev: &str) -> Result<String, Error> {
     }
 }
 
+/// The full commit ID a workspace in `dir` stands on: git's `HEAD`, jj's
+/// working-copy parent (its working copy is a commit of its own).
+///
+/// # Errors
+/// [`Error::Unresolved`] when there is none yet.
+pub fn head(dir: &Path) -> Result<String, Error> {
+    resolve(dir, default_base(dir))
+}
+
+/// The branch (jj: bookmark) `base` names in `repo`, or with no base the
+/// one checked out (jj: the one bookmark on the working-copy parent);
+/// `None` for a commit, a detached head or more than one bookmark.
+fn branch(repo: &Path, base: Option<&str>) -> Option<String> {
+    let named = |text: String| {
+        let mut names = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        match (names.next(), names.next()) {
+            (Some(name), None) => Some(name.to_owned()),
+            _ => None,
+        }
+    };
+    match (kind(repo), base) {
+        (Kind::Git, None) => output(git(repo).args(["symbolic-ref", "--quiet", "--short", "HEAD"]))
+            .ok()
+            .and_then(named),
+        (Kind::Git, Some(base)) => run(git(repo).args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{base}"),
+        ]))
+        .ok()
+        .map(|()| base.to_owned()),
+        (Kind::Jj, None) => output(jj(repo).args([
+            "log",
+            "--no-graph",
+            "-r",
+            "@-",
+            "-T",
+            r#"local_bookmarks.map(|b| b.name()).join("\n")"#,
+        ]))
+        .ok()
+        .and_then(named),
+        (Kind::Jj, Some(base)) => {
+            output(jj(repo).args(["bookmark", "list", "-T", r#"name ++ "\n""#, base]))
+                .ok()
+                .and_then(named)
+                .filter(|name| name == base)
+        }
+    }
+}
+
 /// What a new workspace starts from when no base is given: git's `HEAD`,
 /// jj's working-copy parent.
 fn default_base(dir: &Path) -> &'static str {
@@ -99,6 +154,7 @@ pub fn worktree(
     if path.exists() {
         return Err(Error::Exists(path.to_owned()));
     }
+    let branch = branch(repo, base);
     let base = resolve(repo, base.unwrap_or(default_base(repo)))?;
     match kind(repo) {
         Kind::Git => {
@@ -109,6 +165,7 @@ pub fn worktree(
             Ok(Created {
                 kind: Kind::Git,
                 base,
+                branch,
             })
         }
         Kind::Jj => {
@@ -118,6 +175,7 @@ pub fn worktree(
             Ok(Created {
                 kind: Kind::Jj,
                 base,
+                branch,
             })
         }
     }
@@ -174,6 +232,8 @@ fn git_snapshot(parent: &Path, path: &Path) -> Result<Created, Error> {
     Ok(Created {
         kind: Kind::Git,
         base: commit,
+        // A snapshot is of no branch: it never lands.
+        branch: None,
     })
 }
 
@@ -200,6 +260,8 @@ fn jj_snapshot(parent: &Path, path: &Path, name: &str) -> Result<Created, Error>
     Ok(Created {
         kind: Kind::Jj,
         base: copy,
+        // A snapshot is of no branch: it never lands.
+        branch: None,
     })
 }
 
