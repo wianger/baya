@@ -1,0 +1,17 @@
+[package]
+name = "host-files"
+description = "A host's files as sessions see them: workspace roots, an ignore-aware listing, fuzzy finding and file URIs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ignore = "0.4"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
