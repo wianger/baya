@@ -8,7 +8,7 @@ mod patch;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use core_schema::collab::DiffView;
+use core_schema::collab::{DiffView, FileChange};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -265,13 +265,16 @@ fn jj_snapshot(parent: &Path, path: &Path, name: &str) -> Result<Created, Error>
     })
 }
 
-/// The workspace's changes since `base`: committed, staged, unstaged and
-/// untracked (not ignored). The workspace's own index is not touched.
+/// The workspace's files as they are, committed or not, untracked ones
+/// included (ignored ones not): a tree in git, a commit in jj. What
+/// [`changes`] and [`patch`] compare its base with, so the files listed
+/// and the patches read later are of one moment. The workspace's index
+/// and working copy are not touched; git writes the objects it needs.
 ///
 /// # Errors
 /// git/jj fails.
-pub fn diff(workspace: &Path, base: &str) -> Result<DiffView, Error> {
-    let text = match kind(workspace) {
+pub fn state(workspace: &Path) -> Result<String, Error> {
+    let id = match kind(workspace) {
         Kind::Git => {
             let scratch = tempfile::tempdir().map_err(|source| Error::Io {
                 path: std::env::temp_dir(),
@@ -285,25 +288,213 @@ pub fn diff(workspace: &Path, base: &str) -> Result<DiffView, Error> {
             };
             run(&mut with_index(&["read-tree", "HEAD"]))?;
             run(&mut with_index(&["add", "--all"]))?;
-            output(&mut with_index(&[
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--cached",
-                "--no-ext-diff",
-                "--no-color",
-                "--find-renames",
-                "--binary",
-                base,
-            ]))?
+            output(&mut with_index(&["write-tree"]))?
         }
-        Kind::Jj => output(jj(workspace).args(["diff", "--git", "--from", base]))?,
+        // Reading the working copy's commit snapshots it.
+        Kind::Jj => {
+            output(jj(workspace).args(["log", "--no-graph", "-r", "@", "-T", "commit_id"]))?
+        }
     };
+    let id = id.trim();
+    if is_id(id) {
+        Ok(id.to_owned())
+    } else {
+        Err(Error::Unresolved(format!(
+            "no state of {}",
+            workspace.display()
+        )))
+    }
+}
+
+/// Whether `text` is a full object id, as [`state`] gives: the only thing
+/// taken for one, so it is never read as an option or a revset.
+#[must_use]
+pub fn is_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What changed from `base` to `at` (a [`state`]): renames found, the
+/// patch read as it comes and never held.
+///
+/// # Errors
+/// `at` is not an id, or git/jj fails.
+pub fn changes(workspace: &Path, base: &str, at: &str) -> Result<Vec<FileChange>, Error> {
+    let mut files = patch::Files::default();
+    stream(&mut between(workspace, base, at)?, |line| {
+        files.line(line);
+        true
+    })?;
+    Ok(files.finish())
+}
+
+/// One file's patch from `base` to `at`, renames and copies with where
+/// they came from, cut at `limit` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub text: Vec<u8>,
+    /// More followed `limit`.
+    pub cut: bool,
+}
+
+/// The patch of `path` (and `from`, where it came from) between `base`
+/// and `at`.
+///
+/// # Errors
+/// `at` is not an id, or git/jj fails.
+pub fn patch(
+    workspace: &Path,
+    (base, at): (&str, &str),
+    (path, from): (&str, Option<&str>),
+    limit: usize,
+) -> Result<Patch, Error> {
+    let mut command = between(workspace, base, at)?;
+    command.arg("--");
+    for path in std::iter::once(path).chain(from) {
+        match kind(workspace) {
+            Kind::Git => command.arg(path),
+            Kind::Jj => command.arg(format!("root-file:\"{}\"", fileset_escape(path))),
+        };
+    }
+    let mut text = Vec::new();
+    let mut cut = false;
+    stream(&mut command, |line| {
+        if text.len() + line.len() + 1 > limit {
+            cut = true;
+            return false;
+        }
+        text.extend_from_slice(line);
+        text.push(b'\n');
+        true
+    })?;
+    Ok(Patch { text, cut })
+}
+
+/// The workspace's changes since `base`, its whole patch with them: what
+/// an agent reads of another session's work.
+///
+/// # Errors
+/// git/jj fails.
+pub fn diff(workspace: &Path, base: &str) -> Result<DiffView, Error> {
+    let at = state(workspace)?;
+    let mut text = Vec::new();
+    stream(&mut between(workspace, base, &at)?, |line| {
+        text.extend_from_slice(line);
+        text.push(b'\n');
+        true
+    })?;
     Ok(DiffView {
         base: base.to_owned(),
         files: patch::files(&text),
-        patch: text,
+        patch: String::from_utf8_lossy(&text).into_owned(),
     })
+}
+
+/// The command writing the git-format patch from `base` to `at`: paths
+/// after it are literal, never patterns.
+fn between(workspace: &Path, base: &str, at: &str) -> Result<Command, Error> {
+    if !is_id(base) || !is_id(at) {
+        return Err(Error::Unresolved(format!(
+            "{base}..{at} are not commit ids"
+        )));
+    }
+    Ok(match kind(workspace) {
+        Kind::Git => {
+            let mut command = git(workspace);
+            command.args([
+                "--literal-pathspecs",
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--find-renames",
+                base,
+                at,
+            ]);
+            command
+        }
+        Kind::Jj => {
+            let mut command = jj(workspace);
+            command.args(["diff", "--git", "--from", base, "--to", at]);
+            command
+        }
+    })
+}
+
+/// `path` as the inside of a jj string literal.
+fn fileset_escape(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            '\n' => escaped.push_str("\\n"),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// Runs `command`, handing `each` its stdout a line at a time, without
+/// the newline, until it returns false: the command is then stopped, and
+/// what it would have said after is not wanted.
+fn stream(command: &mut Command, mut each: impl FnMut(&[u8]) -> bool) -> Result<(), Error> {
+    use std::io::{BufRead as _, Read as _};
+    use std::process::Stdio;
+    let failed = |command: &Command, stderr: String| Error::Command {
+        command: describe(command),
+        stderr,
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| failed(command, e.to_string()))?;
+    // Read apart, so a command saying much on stderr never stalls.
+    let mut stderr = child.stderr.take().expect("piped");
+    let said = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let mut line = Vec::new();
+    let mut stopped = false;
+    loop {
+        line.clear();
+        match stdout.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = line.strip_suffix(b"\n").unwrap_or(&line);
+                if !each(text) {
+                    stopped = true;
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed(command, e.to_string()));
+            }
+        }
+    }
+    if stopped {
+        let _ = child.kill();
+    }
+    drop(stdout);
+    let status = child.wait().map_err(|e| failed(command, e.to_string()))?;
+    let stderr = said.join().unwrap_or_default();
+    if stopped || status.success() {
+        Ok(())
+    } else {
+        Err(failed(command, stderr.trim().to_owned()))
+    }
 }
 
 /// Removes a workspace made by [`worktree`] or [`snapshot`].

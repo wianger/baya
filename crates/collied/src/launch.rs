@@ -124,6 +124,12 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
     if let Some(base) = &workspace.base {
         command.args(["--base", base]);
     }
+    if let Some(source) = &workspace.source {
+        command.arg("--repo").arg(&source.repo);
+        if let Some(branch) = &source.branch {
+            command.args(["--branch", branch]);
+        }
+    }
     if let Some(parent) = launch.parent {
         command.args(["--parent", &parent.text()]);
     }

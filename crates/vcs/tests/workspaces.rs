@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use core_schema::collab::ChangeKind;
+use core_schema::collab::{ChangeKind, Entry};
 use vcs::Kind;
 
 fn run(program: &str, dir: &Path, args: &[&str]) -> String {
@@ -180,6 +180,126 @@ fn a_git_diff_covers_everything_since_the_base_without_touching_the_index() {
     assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
 }
 
+/// Makes `file` executable, where file modes are kept: not on Windows.
+fn executable(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut mode = std::fs::metadata(file).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(file, mode).unwrap();
+    }
+    let _ = file;
+}
+
+#[test]
+fn a_git_state_lists_its_changes_and_gives_each_files_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let long = (0..200).fold(String::new(), |mut long, i| {
+        use std::fmt::Write as _;
+        let _ = writeln!(long, "line {i}");
+        long
+    });
+    std::fs::write(repo.join("long.txt"), &long).unwrap();
+    git(&repo, &["add", "long.txt"]);
+    git(&repo, &["commit", "--quiet", "-m", "long"]);
+    let base_long = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    // Renamed with an edit, a binary file, a mode change, a spaced name.
+    git(&repo, &["mv", "long.txt", "moved.txt"]);
+    std::fs::write(repo.join("moved.txt"), format!("{long}one more\n")).unwrap();
+    std::fs::write(repo.join("b.bin"), [0_u8, 1, 2, 0, 255]).unwrap();
+    std::fs::write(repo.join("a [x] *.txt"), "spaced\n").unwrap();
+    // A mode change, where file modes are kept.
+    executable(&repo.join("a.txt"));
+    let index = std::fs::read(repo.join(".git/index")).unwrap();
+
+    let at = vcs::state(&repo).unwrap();
+    assert!(vcs::is_id(&at));
+    let files = vcs::changes(&repo, &base_long, &at).unwrap();
+    let summary: Vec<_> = files
+        .iter()
+        .map(|f| {
+            (
+                f.path.as_str(),
+                f.from.as_deref(),
+                f.kind,
+                f.entry,
+                f.was,
+                f.lines,
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (
+            "a [x] *.txt",
+            None,
+            ChangeKind::Added,
+            Entry::File,
+            None,
+            Some((1, 0)),
+        ),
+        (
+            "a.txt",
+            None,
+            ChangeKind::Modified,
+            Entry::Executable,
+            Some(Entry::File),
+            Some((0, 0)),
+        ),
+        ("b.bin", None, ChangeKind::Added, Entry::File, None, None),
+        (
+            "moved.txt",
+            Some("long.txt"),
+            ChangeKind::Renamed,
+            Entry::File,
+            None,
+            Some((1, 0)),
+        ),
+    ];
+    if cfg!(not(unix)) {
+        expected.remove(1);
+    }
+    assert_eq!(summary, expected);
+
+    // One file's patch, a rename with where it came from; the pattern-like
+    // name is taken as it is.
+    let moved = vcs::patch(
+        &repo,
+        (&base_long, &at),
+        ("moved.txt", Some("long.txt")),
+        1 << 20,
+    )
+    .unwrap();
+    let text = String::from_utf8(moved.text).unwrap();
+    assert!(!moved.cut);
+    assert!(
+        text.contains("rename from long.txt") && text.contains("+one more"),
+        "{text}"
+    );
+    let spaced = vcs::patch(&repo, (&base_long, &at), ("a [x] *.txt", None), 1 << 20).unwrap();
+    let spaced = String::from_utf8(spaced.text).unwrap();
+    assert!(
+        spaced.contains("+spaced") && !spaced.contains("moved.txt"),
+        "{spaced}"
+    );
+    // Cut at the limit, on a line's end.
+    let whole = vcs::patch(&repo, (&base, &at), ("moved.txt", None), 1 << 20).unwrap();
+    assert!(!whole.cut && whole.text.len() > 600);
+    let cut = vcs::patch(&repo, (&base, &at), ("moved.txt", None), 600).unwrap();
+    assert!(cut.cut && cut.text.len() <= 600 && cut.text.ends_with(b"\n"));
+    assert!(whole.text.starts_with(&cut.text));
+
+    // Later work makes a new state; the old one still reads as it was.
+    std::fs::write(repo.join("b.bin"), "now text\n").unwrap();
+    let later = vcs::state(&repo).unwrap();
+    assert_ne!(later, at);
+    assert_eq!(vcs::changes(&repo, &base_long, &at).unwrap(), files);
+    assert!(vcs::changes(&repo, &base_long, "--output=x").is_err());
+    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+}
+
 fn jj_repo(dir: &Path) -> std::path::PathBuf {
     let repo = dir.join("jjrepo");
     std::fs::create_dir(&repo).unwrap();
@@ -218,6 +338,10 @@ fn jj_workspaces_snapshots_and_diffs() {
         .map(|f| (f.path.as_str(), f.kind))
         .collect();
     assert_eq!(files, vec![("b.txt", ChangeKind::Added)]);
+    let at = vcs::state(&ws).unwrap();
+    assert_eq!(vcs::changes(&ws, &made.base, &at).unwrap(), diff.files);
+    let one = vcs::patch(&ws, (&made.base, &at), ("b.txt", None), 1 << 20).unwrap();
+    assert!(String::from_utf8(one.text).unwrap().contains("+b"));
 
     // Work in progress in the parent, then a snapshot of it.
     std::fs::write(repo.join("a.txt"), "one\nwip\n").unwrap();

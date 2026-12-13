@@ -206,6 +206,9 @@ where
                             self.reply(peer, id, Reply::Refused(why));
                         }
                     }
+                    Request::Changes { session, more_of } if conn.is_client() => {
+                        self.changes((peer, id), session, more_of);
+                    }
                     Request::ScreenStart if conn.is_client() => {
                         let direct = self.paths.get(&conn.peer.id) == Some(&PathKind::Direct);
                         self.screen_start((peer, id), direct);

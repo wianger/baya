@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod approvals;
+mod changes;
 mod clients;
 mod deadlocks;
 mod front;

@@ -3,6 +3,7 @@
 //! ```text
 //! acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir>
 //!                [--workspace direct|worktree|snapshot] [--base <commit>]
+//!                [--repo <dir> [--branch <name>]]
 //!                [--parent <host>:<session>] [--budget <depth>:<host>:<session>]
 //!                [--v1-steering queue|merge] [--hc <program>]
 //!                -- <agent program> [args…]
@@ -30,7 +31,7 @@ use acp_worker::runtime::{self, Ports, Stopped};
 use acp_worker::system::{OsRng, SystemClock};
 use acp_worker::terminal::AgentTerminals;
 use core_ports::{Clock as _, EventStore as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
-use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
 use core_schema::worker::{Listing, WorkerRecord};
@@ -44,8 +45,8 @@ it is not meant to be run by hand.
 
 usage:
   acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir> \
-[--workspace direct|worktree|snapshot] [--base <commit>] [--parent <host>:<session>] \
-[--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
+[--workspace direct|worktree|snapshot] [--base <commit>] [--repo <dir> [--branch <name>]] \
+[--parent <host>:<session>] [--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
 -- <agent program> [args...]
   acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args...]
   acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir> \
@@ -216,7 +217,14 @@ fn lineage(
         path: cwd.to_string_lossy().into_owned(),
         base: args.get("base").map(str::to_owned),
         dirs: args.all("dir").map(str::to_owned).collect(),
-        source: None,
+        source: match (args.get("repo"), args.get("branch")) {
+            (Some(repo), branch) => Some(WorkspaceSource {
+                repo: repo.to_owned(),
+                branch: branch.map(str::to_owned),
+            }),
+            (None, None) => None,
+            (None, Some(_)) => return Err("--branch needs --repo".to_owned()),
+        },
     };
     let parent = args
         .get("parent")
@@ -342,6 +350,8 @@ const RUN_ARGS: &[&str] = &[
     "cwd",
     "workspace",
     "base",
+    "repo",
+    "branch",
     "parent",
     "budget",
     "v1-steering",

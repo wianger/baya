@@ -5,8 +5,9 @@
 //! Answers carry their request's `id` and need not come in order: a page
 //! of a session's log ([`BulkBody::Page`]) or of a terminal's history
 //! ([`BulkBody::Rows`], [`BulkBody::RowsRefused`]) goes out at once, even
-//! between the chunks of blobs being sent, which share the connection
-//! chunk by chunk and end with [`BulkBody::BlobEnd`]. An upload's chunks
+//! between the chunks of blobs and patches being sent, which share the
+//! connection chunk by chunk and end with [`BulkBody::BlobEnd`] or
+//! [`BulkBody::PatchEnd`]. An upload's chunks
 //! follow its [`BulkUp::Put`] with nothing between them; it is answered
 //! with [`BulkBody::Stored`]. Anything that cannot be had is
 //! [`BulkBody::Failed`].
@@ -27,6 +28,8 @@ pub const PAGE_BYTES: usize = 4 << 20;
 /// The largest blob a client may store with [`BulkUp::Put`]: an
 /// attachment. Announcing more breaks the protocol.
 pub const MAX_UPLOAD: u64 = 32 << 20;
+/// The most bytes of one file's patch ([`BulkUp::Patch`]).
+pub const MAX_PATCH: usize = 4 << 20;
 
 /// What a client sends on Bulk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -66,7 +69,20 @@ pub enum BulkUp {
         from: RowId,
         count: u16,
     },
-    /// Stops sending blob `id`; nothing more comes for it. A request
+    /// The patch of one file of a session's changes ([`ChangesPage`]): from
+    /// its base to `at`, the file at `path`, with `from` where it was
+    /// renamed or copied from. Sent in chunks as a blob is, cut at
+    /// [`MAX_PATCH`] bytes, and ended with [`BulkBody::PatchEnd`].
+    ///
+    /// [`ChangesPage`]: crate::control::ChangesPage
+    Patch {
+        id: u32,
+        session: SessionId,
+        at: String,
+        path: String,
+        from: Option<String>,
+    },
+    /// Stops sending blob or patch `id`; nothing more comes for it. A request
     /// already answered, or not a blob's, is not affected.
     Cancel {
         id: u32,
@@ -89,6 +105,10 @@ pub enum BulkBody {
     },
     Chunk(Vec<u8>),
     BlobEnd,
+    /// A patch's last; `cut` when it went past [`MAX_PATCH`].
+    PatchEnd {
+        cut: bool,
+    },
     Stored(BlobHash),
     Rows(TermRows),
     RowsRefused(RowsRefused),

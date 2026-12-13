@@ -10,6 +10,10 @@
 //!   between chunks. Past [`SENDING`] blobs on their way, the next ones
 //!   wait their turn unread, while every other request is still answered.
 //!   A cancelled blob, on its way or waiting, sends nothing more.
+//! - A file's patch is read from the session's workspace, cut at
+//!   [`MAX_PATCH`], and sent as a blob is, ending with its own end. It is
+//!   read before anything else is answered: one file's diff between two
+//!   fixed states is quick.
 //! - An upload is collected up to the size announced, which may not pass
 //!   [`MAX_UPLOAD`], and stored; the client references it in its prompt.
 
@@ -18,7 +22,9 @@ use std::collections::VecDeque;
 use core_schema::ids::BlobHash;
 
 use core_ports::{BlobStore, EventStore as _, TerminalRuntime};
-use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_PAGE, MAX_UPLOAD, PAGE_BYTES};
+use core_schema::bulk::{
+    BulkBody, BulkDown, BulkUp, CHUNK, MAX_PAGE, MAX_PATCH, MAX_UPLOAD, PAGE_BYTES,
+};
 use core_schema::codec;
 use core_schema::ids::{Seq, SessionId};
 use store_sqlite::{Access, OpenError, SqliteEventStore, StoreRoot};
@@ -52,19 +58,8 @@ where
     let mut sending: VecDeque<Sending> = VecDeque::new();
     let mut waiting_blobs: VecDeque<(u32, BlobHash, u64)> = VecDeque::new();
     loop {
-        // A blob waiting starts as soon as fewer are on their way.
-        while sending.len() < SENDING
-            && let Some((id, hash, size)) = waiting_blobs.pop_front()
-        {
-            match blobs.get(hash, size).await {
-                Ok(bytes) => sending.push_back(Sending { id, bytes, at: 0 }),
-                Err(e) => {
-                    let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
-                    if !send(&pipe.tx, &BulkDown { id, body }).await {
-                        return Ok(());
-                    }
-                }
-            }
+        if !start_waiting(blobs, &pipe, &mut sending, &mut waiting_blobs).await {
+            return Ok(());
         }
         // While blobs go out, a request is taken only if one is waiting.
         let waiting = if sending.is_empty() {
@@ -130,6 +125,22 @@ where
                 };
                 send(&pipe.tx, &BulkDown { id, body }).await
             }
+            BulkUp::Patch {
+                id,
+                session,
+                at,
+                path,
+                from,
+            } => match patch(root, session, at, path, from).await {
+                Ok(patch) => {
+                    sending.push_back(Sending::patch(id, patch));
+                    true
+                }
+                Err(why) => {
+                    let body = BulkBody::Failed(why);
+                    send(&pipe.tx, &BulkDown { id, body }).await
+                }
+            },
             BulkUp::Cancel { id } => {
                 sending.retain(|blob| blob.id != id);
                 waiting_blobs.retain(|(waiting, ..)| *waiting != id);
@@ -142,12 +153,60 @@ where
     }
 }
 
-/// A blob on its way.
+/// Starts blobs waiting as soon as fewer are on their way: false once the
+/// channel ended.
+async fn start_waiting<B: BlobStore>(
+    blobs: &B,
+    pipe: &Pipe,
+    sending: &mut VecDeque<Sending>,
+    waiting: &mut VecDeque<(u32, BlobHash, u64)>,
+) -> bool {
+    while sending.len() < SENDING
+        && let Some((id, hash, size)) = waiting.pop_front()
+    {
+        match blobs.get(hash, size).await {
+            Ok(bytes) => sending.push_back(Sending::blob(id, bytes)),
+            Err(e) => {
+                let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
+                if !send(&pipe.tx, &BulkDown { id, body }).await {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A blob or a patch on its way.
 struct Sending {
     id: u32,
     bytes: Vec<u8>,
     /// What went already.
     at: usize,
+    /// What follows its last chunk.
+    end: BulkBody,
+}
+
+impl Sending {
+    fn blob(id: u32, bytes: Vec<u8>) -> Self {
+        let end = BulkBody::BlobEnd;
+        Self {
+            id,
+            bytes,
+            at: 0,
+            end,
+        }
+    }
+
+    fn patch(id: u32, patch: vcs::Patch) -> Self {
+        let end = BulkBody::PatchEnd { cut: patch.cut };
+        Self {
+            id,
+            bytes: patch.text,
+            at: 0,
+            end,
+        }
+    }
 }
 
 /// Sends the next chunk of the blob whose turn it is, and its end after
@@ -169,8 +228,33 @@ async fn next_chunk(pipe: &Pipe, sending: &mut VecDeque<Sending>) -> bool {
         sending.push_back(blob);
         return true;
     }
-    let body = BulkBody::BlobEnd;
-    send(&pipe.tx, &BulkDown { id, body }).await
+    send(&pipe.tx, &BulkDown { id, body: blob.end }).await
+}
+
+/// The patch of `path` in `session`'s changes, from its base to `at`.
+async fn patch(
+    root: &StoreRoot,
+    session: SessionId,
+    at: String,
+    path: String,
+    from: Option<String>,
+) -> Result<vcs::Patch, String> {
+    let store = match SqliteEventStore::open(root, session, Access::Reader) {
+        Ok(store) => store,
+        Err(OpenError::Missing(_)) => return Err("no such session".to_owned()),
+        Err(e) => return Err(format!("its log cannot be opened: {e}")),
+    };
+    let workspace = store.origin().workspace.clone();
+    let base = workspace
+        .base
+        .ok_or("the session's workspace is in no repository")?;
+    tokio::task::spawn_blocking(move || {
+        let dir = std::path::Path::new(&workspace.path);
+        vcs::patch(dir, (&base, &at), (&path, from.as_deref()), MAX_PATCH)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("the patch cannot be read: {e}"))
 }
 
 /// The page of `session`'s log after `after`.

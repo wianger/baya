@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use core_schema::control::{NewSession, Place, Reply, SessionCommand};
+use core_schema::collab::{ChangeKind, Entry, FileChange};
+use core_schema::control::{ChangesFrom, NewSession, Place, Reply, SessionCommand};
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::{
     Block, BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody,
@@ -22,7 +23,7 @@ use core_schema::worker::ConfigValue;
 use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
-use crate::engine::{Ask, DialFailure, Dialer, Engine, RunTerm, Update};
+use crate::engine::{Ask, DialFailure, Dialer, Engine, PatchOf, RunTerm, Update};
 use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
 use crate::views::{
     self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
@@ -52,6 +53,8 @@ pub trait CoreListener: Send + Sync {
     fn on_uploaded(&self, ticket: u64, blob: Option<String>, error: Option<String>);
     /// A blob's bytes, checked against its hash, or why not.
     fn on_blob(&self, ticket: u64, bytes: Option<Vec<u8>>, error: Option<String>);
+    /// A file's patch (`cut` when the host cut it short), or why not.
+    fn on_patch(&self, ticket: u64, patch: Option<String>, cut: bool, error: Option<String>);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -72,6 +75,86 @@ pub struct ImportableView {
     pub updated: Option<u64>,
     /// The Collie session it already is, if it was imported.
     pub imported: Option<String>,
+}
+
+/// What a path holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FileEntryView {
+    File,
+    Executable,
+    Symlink,
+    Submodule,
+}
+
+impl From<Entry> for FileEntryView {
+    fn from(entry: Entry) -> Self {
+        match entry {
+            Entry::File => Self::File,
+            Entry::Executable => Self::Executable,
+            Entry::Symlink => Self::Symlink,
+            Entry::Submodule => Self::Submodule,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ChangeKindView {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+}
+
+/// One file a session changed.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FileChangeView {
+    pub path: String,
+    /// Where it was renamed or copied from.
+    pub from: Option<String>,
+    pub kind: ChangeKindView,
+    pub entry: FileEntryView,
+    /// What it held before, when its mode or type changed.
+    pub was: Option<FileEntryView>,
+    /// Lines added and removed; `None` for a binary file or a submodule.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+impl From<FileChange> for FileChangeView {
+    fn from(f: FileChange) -> Self {
+        Self {
+            path: f.path,
+            from: f.from,
+            kind: match f.kind {
+                ChangeKind::Added => ChangeKindView::Added,
+                ChangeKind::Modified => ChangeKindView::Modified,
+                ChangeKind::Deleted => ChangeKindView::Deleted,
+                ChangeKind::Renamed => ChangeKindView::Renamed,
+                ChangeKind::Copied => ChangeKindView::Copied,
+                ChangeKind::TypeChanged => ChangeKindView::TypeChanged,
+            },
+            entry: f.entry.into(),
+            was: f.was.map(Into::into),
+            added: f.lines.map(|l| l.0),
+            removed: f.lines.map(|l| l.1),
+        }
+    }
+}
+
+/// A page of what a session changed since its base.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ChangesView {
+    pub base: String,
+    /// The state they were listed at: the next page and each patch name it.
+    pub at: String,
+    /// Every file's, not this page's only.
+    pub total_files: u32,
+    pub added: u64,
+    pub removed: u64,
+    pub files: Vec<FileChangeView>,
+    pub more: bool,
 }
 
 /// A host's answer to a call.
@@ -97,6 +180,9 @@ pub enum Answer {
     },
     /// An approval that moved on: decided elsewhere or superseded.
     Stale,
+    Changes {
+        changes: ChangesView,
+    },
     /// The host's streamer serves its screen, `width` by `height`
     /// pixels, at this HTTP port of the host's address.
     Screen {
@@ -153,6 +239,7 @@ pub enum RefusedView {
     BadPin,
     PairingFailed,
     SearchFailed,
+    NotARepository,
     NotServed,
     Other,
 }
@@ -185,6 +272,7 @@ impl From<Refused> for RefusedView {
             Refused::BadPin => Self::BadPin,
             Refused::PairingFailed => Self::PairingFailed,
             Refused::SearchFailed => Self::SearchFailed,
+            Refused::NotARepository => Self::NotARepository,
             Refused::NotServed => Self::NotServed,
             Refused::Other => Self::Other,
         }
@@ -203,6 +291,17 @@ pub(crate) fn answer(reply: Reply) -> Answer {
         Reply::Resolved | Reply::Done => Answer::Done,
         Reply::Created { session } => Answer::Created {
             session: hex(&session.0),
+        },
+        Reply::Changes(page) => Answer::Changes {
+            changes: ChangesView {
+                base: page.base,
+                at: page.at,
+                total_files: page.total.files,
+                added: page.total.added,
+                removed: page.total.removed,
+                files: page.files.into_iter().map(Into::into).collect(),
+                more: page.more,
+            },
         },
         Reply::Hits(hits) => Answer::Hits {
             hits: hits
@@ -432,6 +531,15 @@ impl Teller {
             Update::Fetched { ticket, result } => match result {
                 Ok(bytes) => l.on_blob(ticket, Some(bytes), None),
                 Err(why) => l.on_blob(ticket, None, Some(why)),
+            },
+            Update::Patched { ticket, result } => match result {
+                Ok(patch) => l.on_patch(
+                    ticket,
+                    Some(String::from_utf8_lossy(&patch.text).into_owned()),
+                    patch.cut,
+                    None,
+                ),
+                Err(why) => l.on_patch(ticket, None, false, Some(why)),
             },
             Update::Uploaded { ticket, result } => match result {
                 Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
@@ -900,9 +1008,54 @@ impl CollieCore {
         Ok(ticket)
     }
 
-    /// No one waits for the blob [`CollieCore::fetch_blob`] returned
-    /// `ticket` for any more: the host stops sending it, and
-    /// [`CoreListener::on_blob`] is not called for it.
+    /// Lists what `session` changed in its workspace since its base, a page
+    /// at a time: the first page with `at` none and `after` 0, the next
+    /// with the `at` it gave and the files already had.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn changes(
+        &self,
+        host: &str,
+        session: &str,
+        at: Option<String>,
+        after: u32,
+    ) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        let more_of = at.map(|at| ChangesFrom { at, after });
+        self.ask(host, Ask::Changes { session, more_of })
+    }
+
+    /// Pulls one file's patch from a listing of `session`'s changes at
+    /// `at`; it comes through [`CoreListener::on_patch`] with the ticket
+    /// returned, and [`CollieCore::cancel_fetch`] stops it.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn fetch_patch(
+        &self,
+        host: &str,
+        session: &str,
+        at: String,
+        path: String,
+        from: Option<String>,
+    ) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let session = self::session(session)?;
+        let ticket = self.ticket();
+        let of = PatchOf {
+            session,
+            at,
+            path,
+            from,
+        };
+        self.engine.fetch_patch(host, ticket, of);
+        Ok(ticket)
+    }
+
+    /// No one waits for the blob [`CollieCore::fetch_blob`] or the patch
+    /// [`CollieCore::fetch_patch`] returned `ticket` for any more: the host
+    /// stops sending it, and nothing is called for it.
     pub fn cancel_fetch(&self, ticket: u64) {
         self.engine.cancel_fetch(ticket);
     }

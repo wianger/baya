@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use core_reducer::backlog::Ask;
 use core_reducer::{LiveOutcome, Session, ViewChanges};
-use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_UPLOAD};
+use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_PATCH, MAX_UPLOAD};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
 use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
@@ -17,7 +17,7 @@ use core_schema::live::{Ending, LiveBody, LiveDown, LiveUp};
 use core_schema::term::{RowId, RowsRefused};
 
 use super::mirror::{Loaded, Writer};
-use super::{Dialer, Msg, State, Update, log};
+use super::{Dialer, Msg, Patch, PatchOf, State, Update, log};
 
 /// Events asked for in one page.
 const PAGE: u32 = 512;
@@ -97,6 +97,10 @@ enum Bulk {
         ticket: u64,
         hash: BlobHash,
         size: u64,
+        bytes: Vec<u8>,
+    },
+    Patch {
+        ticket: u64,
         bytes: Vec<u8>,
     },
 }
@@ -236,19 +240,45 @@ impl<D: Dialer> State<D> {
         let Some(purpose) = self.sessions.bulk.remove(&(host, down.id)) else {
             return;
         };
-        if let Bulk::Rows { term, from } = purpose {
-            let answer = match down.body {
-                BulkBody::Rows(rows) => Ok(rows),
-                BulkBody::RowsRefused(refused) => Err(refused),
-                BulkBody::Failed(why) => Err(RowsRefused::Unavailable(why)),
-                _ => Err(RowsRefused::Unavailable(
-                    "the host answered something else".to_owned(),
-                )),
-            };
-            return self.rows_answered(host, term, from, answer);
+        let other = |body: &BulkBody| {
+            log(&format!("{host} answered a Bulk request with {body:?}"));
+            "the host answered something else".to_owned()
+        };
+        match purpose {
+            Bulk::Sync(session) => self.page_answered(host, session, down.body),
+            Bulk::Rows { term, from } => {
+                let answer = match down.body {
+                    BulkBody::Rows(rows) => Ok(rows),
+                    BulkBody::RowsRefused(refused) => Err(refused),
+                    BulkBody::Failed(why) => Err(RowsRefused::Unavailable(why)),
+                    body => Err(RowsRefused::Unavailable(other(&body))),
+                };
+                self.rows_answered(host, term, from, answer);
+            }
+            Bulk::Upload(ticket) => {
+                let result = match down.body {
+                    BulkBody::Stored(hash) => Ok(hash),
+                    BulkBody::Failed(why) => Err(why),
+                    body => Err(other(&body)),
+                };
+                self.tell(Update::Uploaded { ticket, result });
+            }
+            Bulk::Fetch {
+                ticket,
+                hash,
+                size,
+                bytes,
+            } => self.blob_answered((host, down.id), (ticket, hash, size), bytes, down.body),
+            Bulk::Patch { ticket, bytes } => {
+                self.patch_answered((host, down.id), ticket, bytes, down.body);
+            }
         }
-        match (purpose, down.body) {
-            (Bulk::Sync(session), BulkBody::Page { events, more }) => {
+    }
+
+    /// A page of a session's log, or why it cannot be had.
+    fn page_answered(&mut self, host: DeviceId, session: SessionId, body: BulkBody) {
+        match body {
+            BulkBody::Page { events, more } => {
                 let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
                     return;
                 };
@@ -265,72 +295,95 @@ impl<D: Dialer> State<D> {
                     self.watch(host, session);
                 }
             }
-            (Bulk::Sync(session), BulkBody::Failed(why)) => {
+            BulkBody::Failed(why) => {
                 if let Some(open) = self.sessions.open.get_mut(&(host, session)) {
                     set_phase(open, Phase::Failed(why));
                     self.schedule_flush();
                 }
             }
-            (Bulk::Upload(ticket), BulkBody::Stored(hash)) => self.tell(Update::Uploaded {
-                ticket,
-                result: Ok(hash),
-            }),
-            (Bulk::Upload(ticket), BulkBody::Failed(why)) => self.tell(Update::Uploaded {
-                ticket,
-                result: Err(why),
-            }),
-            (
-                Bulk::Fetch {
-                    ticket,
-                    hash,
-                    size,
-                    mut bytes,
-                },
-                BulkBody::Chunk(chunk),
-            ) => {
+            body => log(&format!("{host} answered a page with {body:?}")),
+        }
+    }
+
+    /// A blob's chunk, its end or why it cannot be had.
+    fn blob_answered(
+        &mut self,
+        (host, id): (DeviceId, u32),
+        (ticket, hash, size): (u64, BlobHash, u64),
+        mut bytes: Vec<u8>,
+        body: BulkBody,
+    ) {
+        let result = match body {
+            BulkBody::Chunk(chunk) => {
                 if bytes.len() as u64 + chunk.len() as u64 > size {
-                    self.cancel_bulk(host, down.id);
-                    return self.tell(Update::Fetched {
-                        ticket,
-                        result: Err(format!("the host sent more than {size} bytes")),
-                    });
-                }
-                bytes.extend_from_slice(&chunk);
-                self.sessions.bulk.insert(
-                    (host, down.id),
-                    Bulk::Fetch {
+                    self.cancel_bulk(host, id);
+                    Err(format!("the host sent more than {size} bytes"))
+                } else {
+                    bytes.extend_from_slice(&chunk);
+                    let fetch = Bulk::Fetch {
                         ticket,
                         hash,
                         size,
                         bytes,
-                    },
-                );
+                    };
+                    self.sessions.bulk.insert((host, id), fetch);
+                    return;
+                }
             }
-            (
-                Bulk::Fetch {
-                    ticket,
-                    hash,
-                    size,
-                    bytes,
-                },
-                BulkBody::BlobEnd,
-            ) => {
-                let result = if bytes.len() as u64 != size {
+            BulkBody::BlobEnd => {
+                if bytes.len() as u64 != size {
                     Err(format!("the host sent {} of {size} bytes", bytes.len()))
                 } else if blake3::hash(&bytes).as_bytes() != &hash.0 {
                     Err("the blob does not match its hash".to_owned())
                 } else {
                     Ok(bytes)
-                };
-                self.tell(Update::Fetched { ticket, result });
+                }
             }
-            (Bulk::Fetch { ticket, .. }, BulkBody::Failed(why)) => self.tell(Update::Fetched {
+            BulkBody::Failed(why) => Err(why),
+            body => {
+                log(&format!("{host} answered a blob with {body:?}"));
+                Err("the host answered something else".to_owned())
+            }
+        };
+        self.tell(Update::Fetched { ticket, result });
+    }
+
+    /// A patch's chunk, its end or why it cannot be had.
+    fn patch_answered(
+        &mut self,
+        (host, id): (DeviceId, u32),
+        ticket: u64,
+        mut bytes: Vec<u8>,
+        body: BulkBody,
+    ) {
+        match body {
+            BulkBody::Chunk(chunk) => {
+                if bytes.len() + chunk.len() > MAX_PATCH {
+                    self.cancel_bulk(host, id);
+                    return self.tell(Update::Patched {
+                        ticket,
+                        result: Err(format!("the host sent more than {MAX_PATCH} bytes")),
+                    });
+                }
+                bytes.extend_from_slice(&chunk);
+                self.sessions
+                    .bulk
+                    .insert((host, id), Bulk::Patch { ticket, bytes });
+            }
+            BulkBody::PatchEnd { cut } => self.tell(Update::Patched {
+                ticket,
+                result: Ok(Patch { text: bytes, cut }),
+            }),
+            BulkBody::Failed(why) => self.tell(Update::Patched {
                 ticket,
                 result: Err(why),
             }),
-            (purpose, body) => {
-                log(&format!("{host} answered a Bulk request with {body:?}"));
-                self.fail_bulk(&purpose, "the host answered something else");
+            other => {
+                log(&format!("{host} answered a patch with {other:?}"));
+                self.tell(Update::Patched {
+                    ticket,
+                    result: Err("the host answered something else".to_owned()),
+                });
             }
         }
     }
@@ -344,6 +397,10 @@ impl<D: Dialer> State<D> {
                 result: Err(why.to_owned()),
             }),
             Bulk::Fetch { ticket, .. } => self.tell(Update::Fetched {
+                ticket: *ticket,
+                result: Err(why.to_owned()),
+            }),
+            Bulk::Patch { ticket, .. } => self.tell(Update::Patched {
                 ticket: *ticket,
                 result: Err(why.to_owned()),
             }),
@@ -585,9 +642,42 @@ impl<D: Dialer> State<D> {
         }
     }
 
+    pub(super) fn fetch_patch(&mut self, host: DeviceId, ticket: u64, patch: PatchOf) {
+        let Some(link) = self.hosts.get(&host).and_then(|h| h.link.as_ref()) else {
+            return self.tell(Update::Patched {
+                ticket,
+                result: Err(format!("{host} is not linked")),
+            });
+        };
+        self.sessions.next = self.sessions.next.wrapping_add(1);
+        let id = self.sessions.next;
+        let up = BulkUp::Patch {
+            id,
+            session: patch.session,
+            at: patch.at,
+            path: patch.path,
+            from: patch.from,
+        };
+        if link.bulk.send(up).is_ok() {
+            let bytes = Vec::new();
+            self.sessions
+                .bulk
+                .insert((host, id), Bulk::Patch { ticket, bytes });
+        } else {
+            self.tell(Update::Patched {
+                ticket,
+                result: Err("the link to the host ended".to_owned()),
+            });
+        }
+    }
+
     pub(super) fn cancel_fetch(&mut self, ticket: u64) {
         let Some(&(host, id)) = self.sessions.bulk.iter().find_map(|(key, bulk)| {
-            matches!(bulk, Bulk::Fetch { ticket: t, .. } if *t == ticket).then_some(key)
+            matches!(
+                bulk,
+                Bulk::Fetch { ticket: t, .. } | Bulk::Patch { ticket: t, .. } if *t == ticket
+            )
+            .then_some(key)
         }) else {
             return;
         };

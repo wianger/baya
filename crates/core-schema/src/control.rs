@@ -17,7 +17,7 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::collab::{Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
+use crate::collab::{FileChange, Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
 use crate::event::{ApprovalContext, Block, Decision};
 use crate::ids::{
     DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis,
@@ -75,6 +75,14 @@ pub enum Request {
     Import {
         agent: String,
         agent_session: String,
+    },
+    /// What the session changed in its workspace since its base: its files
+    /// as they are now, a page of them; with `more_of`, the next page of
+    /// a listing already begun, at the state it was taken at. Answered with
+    /// [`Reply::Changes`]; a file's patch comes on Bulk.
+    Changes {
+        session: SessionId,
+        more_of: Option<ChangesFrom>,
     },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
@@ -139,8 +147,46 @@ pub enum Reply {
         /// name: a stop meant for an earlier start never ends a later one.
         hold: u64,
     },
+    Changes(ChangesPage),
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
+}
+
+/// Where the next page of a listing of changes starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ChangesFrom {
+    /// The state the listing is of, as its first page gave it.
+    pub at: String,
+    /// The files already had.
+    pub after: u32,
+}
+
+/// The most files one [`ChangesPage`] holds.
+pub const CHANGES_PAGE: u32 = 512;
+
+/// A page of a session's changes since its base.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ChangesPage {
+    /// The commit the changes are from.
+    pub base: String,
+    /// The state of the workspace's files they are to: a git tree or a jj
+    /// commit. A file's patch on Bulk names it, so what is listed and what
+    /// is shown are of one moment.
+    pub at: String,
+    /// Every file's, not only this page's.
+    pub total: ChangeTotals,
+    /// From the `after` asked for, in order.
+    pub files: Vec<FileChange>,
+    /// More files follow these.
+    pub more: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ChangeTotals {
+    pub files: u32,
+    /// Lines added and removed, binary files not counted.
+    pub added: u64,
+    pub removed: u64,
 }
 
 /// Why a request was refused: a [`Refused`] the client says in its own
@@ -234,6 +280,9 @@ pub enum Refused {
     PairingFailed,
     /// The search failed.
     SearchFailed,
+    /// The session's workspace is in no repository: it has no changes to
+    /// tell.
+    NotARepository,
     /// Not served by this host, or not to this peer.
     NotServed,
     /// Nothing more specific; `detail` says what happened.

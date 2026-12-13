@@ -206,13 +206,27 @@ pub enum ChangeKind {
     TypeChanged,
 }
 
+/// What a path holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Entry {
+    File,
+    Executable,
+    Symlink,
+    /// Another repository's commit.
+    Submodule,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct FileChange {
     pub path: String,
     /// Where a renamed or copied file came from.
     pub from: Option<String>,
     pub kind: ChangeKind,
-    /// Lines added and removed; `None` for a binary file.
+    /// What the path holds; a deleted path, what it held.
+    pub entry: Entry,
+    /// What it held before, when its mode or type changed.
+    pub was: Option<Entry>,
+    /// Lines added and removed; `None` for a binary file or a submodule.
     pub lines: Option<(u64, u64)>,
 }
 
@@ -221,7 +235,7 @@ pub struct FileChange {
 pub struct DiffView {
     pub base: String,
     pub files: Vec<FileChange>,
-    /// The unified diff, binary files included.
+    /// The unified diff; a binary file is named, not given.
     pub patch: String,
 }
 

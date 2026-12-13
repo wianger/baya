@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use core_ports::{CloseReason, Transport};
 use core_schema::control::{
-    Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole, PendingApproval,
-    Reply, Request, SessionCommand,
+    ChangesFrom, Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole,
+    PendingApproval, Reply, Request, SessionCommand,
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
@@ -92,6 +92,11 @@ pub enum Ask {
     Import {
         agent: String,
         agent_session: String,
+    },
+    /// A page of what a session changed in its workspace.
+    Changes {
+        session: SessionId,
+        more_of: Option<ChangesFrom>,
     },
     Resolve {
         session: SessionId,
@@ -202,6 +207,30 @@ pub enum Update {
         ticket: u64,
         result: Result<Vec<u8>, String>,
     },
+    /// A file's patch, or why not.
+    Patched {
+        ticket: u64,
+        result: Result<Patch, String>,
+    },
+}
+
+/// Which file's patch of a session's changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchOf {
+    pub session: SessionId,
+    /// The state the changes were listed at.
+    pub at: String,
+    pub path: String,
+    /// Where it was renamed or copied from.
+    pub from: Option<String>,
+}
+
+/// A file's patch, as a host sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patch {
+    pub text: Vec<u8>,
+    /// The host cut it at its limit.
+    pub cut: bool,
 }
 
 /// What the engine is told.
@@ -235,6 +264,11 @@ pub(crate) enum Msg {
         ticket: u64,
         hash: BlobHash,
         size: u64,
+    },
+    FetchPatch {
+        host: DeviceId,
+        ticket: u64,
+        patch: PatchOf,
     },
     CancelFetch(u64),
     Term(terms::TermMsg),
@@ -379,8 +413,19 @@ impl Engine {
         });
     }
 
-    /// No one waits for the blob [`Engine::fetch`] asked with `ticket` any
-    /// more: the host stops sending it, and nothing is told of it.
+    /// Pulls one file's patch from a session's changes; it comes as
+    /// [`Update::Patched`] with `ticket`.
+    pub fn fetch_patch(&self, host: DeviceId, ticket: u64, patch: PatchOf) {
+        self.send(Msg::FetchPatch {
+            host,
+            ticket,
+            patch,
+        });
+    }
+
+    /// No one waits for the blob [`Engine::fetch`] or the patch
+    /// [`Engine::fetch_patch`] asked with `ticket` any more: the host stops
+    /// sending it, and nothing is told of it.
     pub fn cancel_fetch(&self, ticket: u64) {
         self.send(Msg::CancelFetch(ticket));
     }
@@ -616,6 +661,11 @@ impl<D: Dialer> State<D> {
                 hash,
                 size,
             } => self.fetch(host, ticket, hash, size),
+            Msg::FetchPatch {
+                host,
+                ticket,
+                patch,
+            } => self.fetch_patch(host, ticket, patch),
             Msg::CancelFetch(ticket) => self.cancel_fetch(ticket),
             Msg::Term(msg) => self.term(msg),
             Msg::DialFailed { target, failure } => {
@@ -873,6 +923,7 @@ impl<D: Dialer> State<D> {
             Ask::Delete { session } => Request::Delete { session },
             Ask::Search { query, limit } => Request::Search { query, limit },
             Ask::Importable { agent, only } => Request::Importable { agent, only },
+            Ask::Changes { session, more_of } => Request::Changes { session, more_of },
             Ask::Import {
                 agent,
                 agent_session,

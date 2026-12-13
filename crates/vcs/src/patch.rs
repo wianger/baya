@@ -1,76 +1,172 @@
-//! The files of a git-format patch, as git and jj both write it.
+//! The files of a git-format patch, as git and jj both write it, read a
+//! line at a time: only each file's header and counts are kept, so a
+//! patch of any size is read in what its file list takes.
 
-use core_schema::collab::{ChangeKind, FileChange};
+use core_schema::collab::{ChangeKind, Entry, FileChange};
 
-/// One entry per `diff --git` section, in order.
-pub(crate) fn files(patch: &str) -> Vec<FileChange> {
-    let mut files = Vec::new();
-    let mut section: Vec<&str> = Vec::new();
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") && !section.is_empty() {
-            files.extend(file(&section));
-            section.clear();
-        }
-        section.push(line);
-    }
-    if !section.is_empty() {
-        files.extend(file(&section));
-    }
-    files
+/// The files of a patch so far, one per `diff --git` section, in order.
+#[derive(Default)]
+pub(crate) struct Files {
+    done: Vec<FileChange>,
+    section: Option<Section>,
 }
 
-fn file(section: &[&str]) -> Option<FileChange> {
-    let header = section.first()?.strip_prefix("diff --git ")?;
-    let mut kind = ChangeKind::Modified;
-    let (mut old, mut new) = (None, None);
-    let mut from = None;
-    let mut binary = false;
-    let (mut added, mut removed) = (0_u64, 0_u64);
-    let mut in_hunk = false;
-    for line in &section[1..] {
-        if in_hunk {
-            match line.as_bytes().first() {
-                Some(b'+') => added += 1,
-                Some(b'-') => removed += 1,
-                Some(b' ' | b'\\') => {}
-                _ => in_hunk = line.starts_with("@@"),
-            }
-            continue;
-        }
-        if line.starts_with("@@") {
-            in_hunk = true;
-        } else if line.starts_with("new file mode") {
-            kind = ChangeKind::Added;
-        } else if line.starts_with("deleted file mode") {
-            kind = ChangeKind::Deleted;
-        } else if let Some(path) = line.strip_prefix("rename from ") {
-            kind = ChangeKind::Renamed;
-            from = Some(unquote(path));
-        } else if let Some(path) = line.strip_prefix("rename to ") {
-            new = Some(unquote(path));
-        } else if let Some(path) = line.strip_prefix("copy from ") {
-            kind = ChangeKind::Copied;
-            from = Some(unquote(path));
-        } else if let Some(path) = line.strip_prefix("copy to ") {
-            new = Some(unquote(path));
-        } else if let Some(path) = line.strip_prefix("--- ") {
-            old = side(path, "a/");
-        } else if let Some(path) = line.strip_prefix("+++ ") {
-            new = new.or_else(|| side(path, "b/"));
-        } else if line.starts_with("GIT binary patch") || line.starts_with("Binary files ") {
-            binary = true;
+impl Files {
+    /// The patch's next line, without its newline.
+    pub(crate) fn line(&mut self, line: &[u8]) {
+        if let Some(header) = line.strip_prefix(b"diff --git ") {
+            self.close();
+            self.section = Some(Section::new(text(header)));
+        } else if let Some(section) = &mut self.section {
+            section.line(line);
         }
     }
-    let path = new
-        .or(old)
-        .or_else(|| header_path(header))
-        .unwrap_or_default();
-    Some(FileChange {
-        path,
-        from,
-        kind,
-        lines: (!binary).then_some((added, removed)),
-    })
+
+    pub(crate) fn finish(mut self) -> Vec<FileChange> {
+        self.close();
+        self.done
+    }
+
+    fn close(&mut self) {
+        if let Some(section) = self.section.take() {
+            self.done.push(section.finish());
+        }
+    }
+}
+
+/// The files of a whole patch.
+pub(crate) fn files(patch: &[u8]) -> Vec<FileChange> {
+    let mut files = Files::default();
+    for line in patch.split(|&b| b == b'\n') {
+        files.line(line);
+    }
+    files.finish()
+}
+
+/// One file's section, as far as it has come.
+struct Section {
+    header: String,
+    kind: ChangeKind,
+    old: Option<String>,
+    new: Option<String>,
+    from: Option<String>,
+    before: Option<Entry>,
+    after: Option<Entry>,
+    binary: bool,
+    added: u64,
+    removed: u64,
+    in_hunk: bool,
+}
+
+impl Section {
+    fn new(header: String) -> Self {
+        Self {
+            header,
+            kind: ChangeKind::Modified,
+            old: None,
+            new: None,
+            from: None,
+            before: None,
+            after: None,
+            binary: false,
+            added: 0,
+            removed: 0,
+            in_hunk: false,
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        if self.in_hunk {
+            match line.first() {
+                Some(b'+') => self.added += 1,
+                Some(b'-') => self.removed += 1,
+                Some(b' ' | b'\\') => {}
+                _ => self.in_hunk = line.starts_with(b"@@"),
+            }
+            return;
+        }
+        let line = text(line);
+        let line = line.as_str();
+        if line.starts_with("@@") {
+            self.in_hunk = true;
+        } else if let Some(mode) = line.strip_prefix("new file mode ") {
+            self.kind = ChangeKind::Added;
+            self.after = entry(mode);
+        } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
+            self.kind = ChangeKind::Deleted;
+            self.before = entry(mode);
+        } else if let Some(mode) = line.strip_prefix("old mode ") {
+            self.before = entry(mode);
+        } else if let Some(mode) = line.strip_prefix("new mode ") {
+            self.after = entry(mode);
+        } else if let Some(index) = line.strip_prefix("index ") {
+            // `index <old>..<new> <mode>`: the mode when it did not change.
+            if let Some((_, mode)) = index.split_once(' ') {
+                self.before = self.before.or_else(|| entry(mode));
+                self.after = self.after.or_else(|| entry(mode));
+            }
+        } else if let Some(path) = line.strip_prefix("rename from ") {
+            self.kind = ChangeKind::Renamed;
+            self.from = Some(unquote(path));
+        } else if let Some(path) = line.strip_prefix("rename to ") {
+            self.new = Some(unquote(path));
+        } else if let Some(path) = line.strip_prefix("copy from ") {
+            self.kind = ChangeKind::Copied;
+            self.from = Some(unquote(path));
+        } else if let Some(path) = line.strip_prefix("copy to ") {
+            self.new = Some(unquote(path));
+        } else if let Some(path) = line.strip_prefix("--- ") {
+            self.old = side(path, "a/");
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            self.new = self.new.take().or_else(|| side(path, "b/"));
+        } else if line.starts_with("GIT binary patch") || line.starts_with("Binary files ") {
+            self.binary = true;
+        }
+    }
+
+    fn finish(self) -> FileChange {
+        let path = self
+            .new
+            .or(self.old)
+            .or_else(|| header_path(&self.header))
+            .unwrap_or_default();
+        let entry = match self.kind {
+            ChangeKind::Deleted => self.before,
+            _ => self.after.or(self.before),
+        }
+        .unwrap_or(Entry::File);
+        let was = match (self.before, self.after) {
+            (Some(before), Some(after)) if before != after => Some(before),
+            _ => None,
+        };
+        let counted = !self.binary && entry != Entry::Submodule;
+        FileChange {
+            path,
+            from: self.from,
+            kind: self.kind,
+            entry,
+            was,
+            lines: counted.then_some((self.added, self.removed)),
+        }
+    }
+}
+
+/// What a git mode says a path holds.
+fn entry(mode: &str) -> Option<Entry> {
+    match mode.trim() {
+        "100644" | "100664" => Some(Entry::File),
+        "100755" => Some(Entry::Executable),
+        "120000" => Some(Entry::Symlink),
+        "160000" => Some(Entry::Submodule),
+        _ => None,
+    }
+}
+
+/// A header line as text, without a carriage return: a path with one in
+/// it is quoted.
+fn text(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    String::from_utf8_lossy(line).into_owned()
 }
 
 /// A `---`/`+++` path without its prefix; `None` for `/dev/null`.
@@ -169,12 +265,41 @@ diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"
 @@ -1 +1 @@
 -a
 +b
+diff --git a/link b/link
+new file mode 120000
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+diff --git a/vendor/lib b/vendor/lib
+index 1..2 160000
+--- a/vendor/lib
++++ b/vendor/lib
+@@ -1 +1 @@
+-Subproject commit 1
++Subproject commit 2
 ";
-        let files = files(patch);
+        let files = files(patch.as_bytes());
         let summary: Vec<_> = files
             .iter()
             .map(|f| (f.path.as_str(), f.from.as_deref(), f.kind, f.lines))
             .collect();
+        let entries: Vec<_> = files.iter().map(|f| (f.entry, f.was)).collect();
+        assert_eq!(
+            entries,
+            vec![
+                (Entry::File, None),
+                (Entry::File, None),
+                (Entry::File, None),
+                (Entry::File, None),
+                (Entry::File, None),
+                (Entry::Executable, Some(Entry::File)),
+                (Entry::File, None),
+                (Entry::Symlink, None),
+                (Entry::Submodule, None),
+            ]
+        );
         assert_eq!(
             summary,
             vec![
@@ -190,6 +315,8 @@ diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"
                 ("img.png", None, ChangeKind::Added, None),
                 ("run.sh", None, ChangeKind::Modified, Some((0, 0))),
                 ("café.txt", None, ChangeKind::Modified, Some((1, 1))),
+                ("link", None, ChangeKind::Added, Some((1, 0))),
+                ("vendor/lib", None, ChangeKind::Modified, None),
             ]
         );
     }
