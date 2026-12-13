@@ -1359,3 +1359,13 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 工作区带上 Agent 的附加目录（`Workspace.dirs`），每次打开会话都提供给 Agent（v1 仅在其声明支持时）。
 - collied：`Request::Import` 以主机上 Agent 自己的列表为准（目录、标题、附加目录不取自客户端）；写入索引后才答复，同一会话同时只导入一次，已导入的直接返回原会话。偏离：没有跨进程预约，因为只有 collied 导入（collie-desktop 不创建会话），因此 collie-desktop 也没有导入界面。
 - 已绑定的会话不再悄悄新开 Agent 会话：Agent 明确拒绝重新打开时（`ResourceNotFound`、`MethodNotFound`、`InvalidParams`、不能重开会话；或 `AuthRequired`），worker 记下 `StateField::Unopened{why, gone}` 后停止，排队的提示保留；其余错误照旧退避重试。手机在 `gone` 时提供"在此新建会话"（同一 Agent、同一目录），否则提供恢复。不提供改绑：一份日志只绑定一个 Agent 会话。
+
+### 2026-12-13 · Phase G-2：会话的改动、合入与丢弃（与 GPT、Gemini 讨论后）
+
+- 工作树记下来源仓库与出发的分支（jj：书签），`Workspace.source`；快照没有来源。Direct 会话的基点用各自后端的 head（jj 为 `@-`）。
+- 改动：`Request::Changes` 在 Ch0 上分页答复（每页至多 512 个文件、1 MiB 路径），一次列举的各页都是首页所取的状态（git 为临时索引写出的树，jj 为 `@` 的提交）；单个文件的补丁走 Bulk（`BulkUp::Patch`，至多 4 MiB，超出则截断并标明）。
+- 合入：`Request::Land{session, at, message, integrate}`。只在会话自己的 `collie-<id>` 分支上提交，`at` 必须仍是审阅时的状态。整合不碰任何检出：已包含 → 检出中（Collie 不改它）→ 快进或 `merge-tree` 合并提交，按比较并交换移动分支。只有已包含、快进、合并会关闭会话；其余结果把提交留在会话分支上，会话仍可恢复，之后再合入会找到同一提交。jj 的合并以会话工作区的 `@` 生成，冲突时撤回。
+- 丢弃：`Request::Discard{session, force}`。不加 `force` 时，会丢失的改动、未合入的提交与被忽略的文件都会拒绝（`Refused::WouldLose` 列出）；jj 只遗忘工作区，保留它的变更并报告。顺序为先标记、后删除，删除失败时再丢弃一次只做清理；合入的顺序为整合、标记、尽力清理（再检查干净，不强删）。
+- 标记：`StateField::Closed(Landed{commit, into} | Discarded{kept})` 由一次性的 `acp-worker close` 写入（日志仍只有 worker 写），排队的提示被丢弃并写一条通知。worker 发现会话已关闭便不运行；collied 把这样的恢复答复为 `Refused::SessionClosed`。合入、丢弃、恢复、删除同一会话互斥（`SessionBusy`），同一工作区内还有会话在运行时拒绝（`WorkspaceShared`）。
+- 合入后的改动从仓库读取：基点到合入的提交；丢弃后不再有改动可读。
+- 偏离：没有把关闭状态放进索引与会话列表（collied 在需要时读日志）；手机的合入与丢弃界面、collie-desktop 的 diff 是下一项。

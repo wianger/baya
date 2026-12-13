@@ -35,6 +35,12 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.PairingFailed -> resources.getString(R.string.refused_pairing_failed)
         Why.SearchFailed -> resources.getString(R.string.refused_search_failed)
         Why.NotARepository -> resources.getString(R.string.refused_not_a_repository)
+        Why.NotAWorktree -> resources.getString(R.string.refused_not_a_worktree)
+        Why.SessionClosed -> resources.getString(R.string.refused_session_closed)
+        Why.SessionBusy -> resources.getString(R.string.refused_session_busy)
+        Why.WorkspaceShared -> resources.getString(R.string.refused_workspace_shared)
+        Why.WorkspaceChanged -> resources.getString(R.string.refused_workspace_changed)
+        is Why.WouldLose -> resources.getString(R.string.refused_would_lose)
         Why.NotServed -> resources.getString(R.string.refused_not_served)
         Why.Other -> detail
     }

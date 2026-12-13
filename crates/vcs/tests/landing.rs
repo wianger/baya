@@ -203,7 +203,8 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
         (risk.changed.as_slice(), risk.unlanded),
         (&["d.txt".to_owned()][..], 1)
     );
-    assert_eq!(vcs::discard_worktree(&other, "collie/two").unwrap(), None);
+    assert_eq!(vcs::kept(&other).unwrap(), None);
+    vcs::discard_worktree(&other, "collie/two").unwrap();
     assert!(!other.exists());
     assert_eq!(git(&repo, &["branch", "--list", "collie/two"]), "");
 }
@@ -331,7 +332,8 @@ fn a_jj_workspace_retires_when_empty_and_keeps_its_changes_when_discarded() {
     std::fs::write(other.join("c.txt"), "c\n").unwrap();
     let risk = vcs::at_risk(&other, &base, Some("trunk")).unwrap();
     assert_eq!(risk.changed, ["c.txt"]);
-    let kept = vcs::discard_worktree(&other, "other").unwrap().unwrap();
+    let kept = vcs::kept(&other).unwrap().unwrap();
+    vcs::discard_worktree(&other, "other").unwrap();
     assert!(!other.exists());
     let still = jj(
         &repo,

@@ -8,7 +8,7 @@ mod patch;
 mod retire;
 
 pub use land::{Integration, Landed, Landing, land};
-pub use retire::{AtRisk, at_risk, discard_worktree, retire};
+pub use retire::{AtRisk, at_risk, discard_worktree, kept, retire};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

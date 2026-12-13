@@ -32,6 +32,7 @@ use acp_worker::system::{OsRng, SystemClock};
 use acp_worker::terminal::AgentTerminals;
 use core_ports::{Clock as _, EventStore as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
+use core_schema::event::Closed;
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
 use core_schema::worker::{Listing, WorkerRecord};
@@ -52,6 +53,8 @@ usage:
   acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir> \
 --agent-session <id> [--title <title>] [--base <commit>] [--dir <dir>]... \
 -- <agent program> [args...]
+  acp-worker close --root <data dir> --session <id> \
+(--ended landed --commit <commit> --into <branch> | --ended discarded [--kept <change>])
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -136,6 +139,7 @@ fn main() -> ExitCode {
         "run" => run(args),
         "list" => list(args),
         "import" => import(args),
+        "close" => close(args),
         "mcp" => mcp(args),
         _ => Err(USAGE.to_owned()),
     };
@@ -277,6 +281,42 @@ fn list(args: &[String]) -> Result<(), String> {
 
 /// Makes session `--session` of the agent's own `--agent-session`, with its
 /// history: its log appears whole once the history is in, or not at all.
+/// Writes in a stopped session's log that it ended for good.
+fn close(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(
+        args,
+        &["root", "session", "ended", "commit", "into", "kept"],
+        &[],
+    )?;
+    let root = StoreRoot::new(PathBuf::from(args.need("root")?));
+    let session = unhex::<16>(args.need("session")?)
+        .map(SessionId)
+        .ok_or("--session must be 32 lowercase hex digits")?;
+    let closed = match args.need("ended")? {
+        "landed" => Closed::Landed {
+            commit: args.need("commit")?.to_owned(),
+            into: args.need("into")?.to_owned(),
+        },
+        "discarded" => Closed::Discarded {
+            kept: args.get("kept").map(str::to_owned),
+        },
+        other => return Err(format!("--ended {other}: expected landed or discarded")),
+    };
+    // Its one writer for now: collied runs this only while no worker runs
+    // the session, and nothing else of it is under way.
+    let store =
+        SqliteEventStore::open(&root, session, Access::Writer).map_err(|e| e.to_string())?;
+    let clock = SystemClock::default();
+    runtime()?
+        .block_on(acp_worker::close::close(
+            &store,
+            closed,
+            &clock,
+            Arc::new(OsRng),
+        ))
+        .map_err(|e| e.to_string())
+}
+
 fn import(args: &[String]) -> Result<(), String> {
     let args = Args::parse(
         args,
@@ -472,6 +512,9 @@ fn run(args: &[String]) -> Result<(), String> {
         Stopped::Shutdown | Stopped::Orphaned => Ok(()),
         Stopped::LinkFailed(why) => Err(format!("the agent link ended: {why}")),
         Stopped::Unopened(why) => Err(format!("the agent would not reopen the session: {why}")),
+        Stopped::Closed => {
+            Err("the session is closed: its work landed or its worktree was discarded".to_owned())
+        }
     }
 }
 

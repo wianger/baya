@@ -156,6 +156,17 @@ where
         };
         match frame {
             Control::Request { id, body } => {
+                let body = if conn.is_client() {
+                    match self.lifecycle((peer, id), body).await {
+                        Some(body) => body,
+                        None => return,
+                    }
+                } else {
+                    body
+                };
+                let Some(conn) = self.peers.get(&peer) else {
+                    return;
+                };
                 match body {
                     Request::Resolve {
                         session,
@@ -175,39 +186,6 @@ where
                     }
                     Request::Command { session, command } if conn.is_client() => {
                         self.command((peer, id), session, command);
-                    }
-                    Request::Create(new) if conn.is_client() => {
-                        if let Err(why) = self.create((peer, id), new) {
-                            self.reply(peer, id, Reply::Refused(why));
-                        }
-                    }
-                    Request::Resume { session } if conn.is_client() => {
-                        if let Err(why) = self.resume((peer, id), session) {
-                            self.reply(peer, id, Reply::Refused(why));
-                        }
-                    }
-                    Request::Delete { session } if conn.is_client() => {
-                        let reply = self.delete(session).await;
-                        self.reply(peer, id, reply);
-                    }
-                    Request::Search { query, limit } if conn.is_client() => {
-                        self.search((peer, id), query, limit);
-                    }
-                    Request::Importable { agent, only } if conn.is_client() => {
-                        if let Err(why) = self.importable((peer, id), agent, only) {
-                            self.reply(peer, id, Reply::Refused(why));
-                        }
-                    }
-                    Request::Import {
-                        agent,
-                        agent_session,
-                    } if conn.is_client() => {
-                        if let Err(why) = self.import((peer, id), agent, agent_session) {
-                            self.reply(peer, id, Reply::Refused(why));
-                        }
-                    }
-                    Request::Changes { session, more_of } if conn.is_client() => {
-                        self.changes((peer, id), session, more_of);
                     }
                     Request::ScreenStart if conn.is_client() => {
                         let direct = self.paths.get(&conn.peer.id) == Some(&PathKind::Direct);
@@ -247,6 +225,63 @@ where
                 self.notice(peer, from, notice);
             }
         }
+    }
+
+    /// A client's request about the host's sessions, their creation, their
+    /// finding and their end: `Some(request)` when it is another.
+    async fn lifecycle(&mut self, (peer, id): (u64, u32), body: Request) -> Option<Request> {
+        match body {
+            Request::Create(new) => {
+                if let Err(why) = self.create((peer, id), new) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            Request::Resume { session } => {
+                if let Err(why) = self.resume((peer, id), session) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            Request::Delete { session } => {
+                let reply = self.delete(session).await;
+                self.reply(peer, id, reply);
+            }
+            Request::Search { query, limit } => {
+                self.search((peer, id), query, limit);
+            }
+            Request::Importable { agent, only } => {
+                if let Err(why) = self.importable((peer, id), agent, only) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            Request::Import {
+                agent,
+                agent_session,
+            } => {
+                if let Err(why) = self.import((peer, id), agent, agent_session) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            Request::Changes { session, more_of } => {
+                self.changes((peer, id), session, more_of);
+            }
+            Request::Land {
+                session,
+                at,
+                message,
+                integrate,
+            } => {
+                if let Err(why) = self.land((peer, id), session, (at, message, integrate)) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            Request::Discard { session, force } => {
+                if let Err(why) = self.discard((peer, id), session, force) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
+            other => return Some(other),
+        }
+        None
     }
 
     /// A client starts streaming the host's screen; `direct`: it is

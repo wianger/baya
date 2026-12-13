@@ -5,6 +5,7 @@ import dev.wianger.collie.ffi.ApprovalView
 import dev.wianger.collie.ffi.BlockView
 import dev.wianger.collie.ffi.ChangeKindView
 import dev.wianger.collie.ffi.ChangesView
+import dev.wianger.collie.ffi.ClosedView
 import dev.wianger.collie.ffi.ConfigCategoryView
 import dev.wianger.collie.ffi.ConfigKindView
 import dev.wianger.collie.ffi.ConfigView
@@ -12,6 +13,8 @@ import dev.wianger.collie.ffi.EntryView
 import dev.wianger.collie.ffi.FileChangeView
 import dev.wianger.collie.ffi.FileEntryView
 import dev.wianger.collie.ffi.HostView
+import dev.wianger.collie.ffi.IntegrationView
+import dev.wianger.collie.ffi.LandedView
 import dev.wianger.collie.ffi.LivenessView
 import dev.wianger.collie.ffi.PhaseView
 import dev.wianger.collie.ffi.QueuedPromptView
@@ -222,8 +225,36 @@ internal fun Answer.toOutcome(): Outcome =
             )
         Answer.Stale -> Outcome.Stale
         is Answer.Changes -> Outcome.ChangesPage(changes.toChanges())
+        is Answer.Landed -> Outcome.Landed(landed.toLanding())
+        is Answer.Discarded -> Outcome.Discarded(kept)
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
+    }
+
+private fun LandedView.toLanding() =
+    Landing(
+        commit = commit,
+        branch = branch,
+        into = into,
+        integration =
+            when (val i = integration) {
+                IntegrationView.NotAsked -> Integration.NotAsked
+                IntegrationView.Already -> Integration.Already
+                IntegrationView.FastForward -> Integration.FastForward
+                is IntegrationView.Merged -> Integration.Merged(i.merge)
+                IntegrationView.NoBranch -> Integration.NoBranch
+                is IntegrationView.CheckedOut -> Integration.CheckedOut(i.worktree)
+                is IntegrationView.Conflicts -> Integration.Conflicts(i.paths)
+                IntegrationView.Moved -> Integration.Moved
+                IntegrationView.Altered -> Integration.Altered
+            },
+        closed = closed,
+    )
+
+internal fun ClosedView.toClosed(): Closed =
+    when (this) {
+        is ClosedView.Landed -> Closed.Landed(commit, into)
+        is ClosedView.Discarded -> Closed.Discarded(kept)
     }
 
 private fun ChangesView.toChanges() =
@@ -294,6 +325,12 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.PairingFailed -> Why.PairingFailed
         RefusedView.SearchFailed -> Why.SearchFailed
         RefusedView.NotARepository -> Why.NotARepository
+        RefusedView.NotAWorktree -> Why.NotAWorktree
+        RefusedView.SessionClosed -> Why.SessionClosed
+        RefusedView.SessionBusy -> Why.SessionBusy
+        RefusedView.WorkspaceShared -> Why.WorkspaceShared
+        RefusedView.WorkspaceChanged -> Why.WorkspaceChanged
+        is RefusedView.WouldLose -> Why.WouldLose(changed.toInt(), paths, unlanded.toInt(), ignored)
         RefusedView.NotServed -> Why.NotServed
         RefusedView.Other -> Why.Other
     }

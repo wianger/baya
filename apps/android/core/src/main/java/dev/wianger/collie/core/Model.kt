@@ -386,7 +386,23 @@ data class SessionState(
     val queued: List<QueuedPrompt> = emptyList(),
     /** Why the agent last would not reopen its session, while that stands. */
     val unopened: Unopened? = null,
+    /** How it ended for good, if it did: it never runs again. */
+    val closed: Closed? = null,
 )
+
+/** How a session ended for good. */
+sealed interface Closed {
+    /** Its work is [commit], in branch (jj: bookmark) [into]. */
+    data class Landed(
+        val commit: String,
+        val into: String,
+    ) : Closed
+
+    /** Its worktree was thrown away; in jj, its change [kept] was kept. */
+    data class Discarded(
+        val kept: String?,
+    ) : Closed
+}
 
 /** The agent refused to reopen the session bound to this one, in its own [why]. */
 data class Unopened(
@@ -437,6 +453,15 @@ sealed interface Outcome {
 
     data class ChangesPage(
         val changes: Changes,
+    ) : Outcome
+
+    data class Landed(
+        val landed: Landing,
+    ) : Outcome
+
+    /** The worktree is gone and the session closed; in jj, its change [kept] is kept. */
+    data class Discarded(
+        val kept: String?,
     ) : Outcome
 
     /** The host's streamer serves its screen, [width] × [height] pixels, at this HTTP port. */
@@ -533,6 +558,32 @@ sealed interface Why {
 
     /** The session works in no repository: it has no changes to tell. */
     data object NotARepository : Why
+
+    /** Only a session in a worktree of its own lands or is discarded. */
+    data object NotAWorktree : Why
+
+    /** Its work landed or its worktree was discarded. */
+    data object SessionClosed : Why
+
+    /** Landing, discarding, resuming or deleting it is under way. */
+    data object SessionBusy : Why
+
+    /** Another live session works in the same workspace. */
+    data object WorkspaceShared : Why
+
+    /** The workspace changed since its changes were listed. */
+    data object WorkspaceChanged : Why
+
+    /**
+     * Discarding would lose [changed] changed and untracked files, the first of them [paths],
+     * [unlanded] commits, and the ignored files and directories [ignored] (the first of them).
+     */
+    data class WouldLose(
+        val changed: Int,
+        val paths: List<String>,
+        val unlanded: Int,
+        val ignored: List<String>,
+    ) : Why
 
     data object NotServed : Why
 

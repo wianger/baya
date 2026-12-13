@@ -53,6 +53,12 @@
     <string name="refused_pairing_failed">配对失败</string>
     <string name="refused_search_failed">搜索失败</string>
     <string name="refused_not_a_repository">该会话不在仓库中工作，没有可显示的改动</string>
+    <string name="refused_not_a_worktree">只有在自己的工作树中工作的会话才能合入或丢弃</string>
+    <string name="refused_session_closed">该会话的工作已合入，或其工作树已丢弃</string>
+    <string name="refused_session_busy">该会话正在合入或丢弃，请稍后再试</string>
+    <string name="refused_workspace_shared">另一个运行中的会话也在这个工作树中工作，请先关闭它</string>
+    <string name="refused_workspace_changed">工作树在审阅之后有了变化，请重新审阅改动</string>
+    <string name="refused_would_lose">丢弃会失去尚未合入的工作</string>
     <string name="refused_not_served">这台主机不提供这项操作</string>
     <string name="host_offline">离线</string>
     <string name="host_direct">直连</string>

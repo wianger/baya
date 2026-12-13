@@ -81,7 +81,7 @@ where
         self.peers.values().filter(|c| c.is_client())
     }
 
-    fn liveness(&self, session: SessionId) -> Liveness {
+    pub(super) fn liveness(&self, session: SessionId) -> Liveness {
         if self.link(session).is_some() {
             Liveness::Live
         } else if self.unresponsive.contains_key(&session) {
@@ -529,6 +529,12 @@ where
             .members
             .get(&session)
             .ok_or_else(|| Refusal::new(Refused::NoSuchSession, "no such session"))?;
+        if self.closing.contains(&session) {
+            return Err(Refusal::new(
+                Refused::SessionBusy,
+                "it is being landed or discarded",
+            ));
+        }
         if self.spawning.contains_key(&session) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
@@ -585,6 +591,12 @@ where
         let Some(member) = self.members.get(&session) else {
             return Reply::Refused(Refusal::new(Refused::NoSuchSession, "no such session"));
         };
+        if self.closing.contains(&session) {
+            return Reply::Refused(Refusal::new(
+                Refused::SessionBusy,
+                "it is being landed or discarded",
+            ));
+        }
         if self.liveness(session) != Liveness::Dead
             || self.conns.contains_key(&session)
             || self.spawning.contains_key(&session)

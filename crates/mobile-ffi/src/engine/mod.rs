@@ -98,6 +98,16 @@ pub enum Ask {
         session: SessionId,
         more_of: Option<ChangesFrom>,
     },
+    Land {
+        session: SessionId,
+        at: String,
+        message: String,
+        integrate: bool,
+    },
+    Discard {
+        session: SessionId,
+        force: bool,
+    },
     Resolve {
         session: SessionId,
         request_id: RequestId,
@@ -924,6 +934,18 @@ impl<D: Dialer> State<D> {
             Ask::Search { query, limit } => Request::Search { query, limit },
             Ask::Importable { agent, only } => Request::Importable { agent, only },
             Ask::Changes { session, more_of } => Request::Changes { session, more_of },
+            Ask::Land {
+                session,
+                at,
+                message,
+                integrate,
+            } => Request::Land {
+                session,
+                at,
+                message,
+                integrate,
+            },
+            Ask::Discard { session, force } => Request::Discard { session, force },
             Ask::Import {
                 agent,
                 agent_session,

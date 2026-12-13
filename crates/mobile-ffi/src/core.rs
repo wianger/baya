@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_schema::collab::{ChangeKind, Entry, FileChange};
-use core_schema::control::{ChangesFrom, NewSession, Place, Reply, SessionCommand};
+use core_schema::control::{ChangesFrom, Integration, NewSession, Place, Reply, SessionCommand};
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::{
     Block, BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody,
@@ -157,6 +157,49 @@ pub struct ChangesView {
     pub more: bool,
 }
 
+/// What landing a session's work did.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LandedView {
+    pub commit: String,
+    /// The session's own branch it is on; jj's changes are on none.
+    pub branch: Option<String>,
+    /// The branch it came from.
+    pub into: Option<String>,
+    pub integration: IntegrationView,
+    /// The work is in its branch: the session is closed, its worktree gone.
+    pub closed: bool,
+}
+
+/// What became of bringing the work into the branch it came from.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IntegrationView {
+    NotAsked,
+    Already,
+    FastForward,
+    Merged { merge: String },
+    NoBranch,
+    CheckedOut { worktree: String },
+    Conflicts { paths: Vec<String> },
+    Moved,
+    Altered,
+}
+
+impl From<Integration> for IntegrationView {
+    fn from(integration: Integration) -> Self {
+        match integration {
+            Integration::NotAsked => Self::NotAsked,
+            Integration::Already => Self::Already,
+            Integration::FastForward => Self::FastForward,
+            Integration::Merged { merge } => Self::Merged { merge },
+            Integration::NoBranch => Self::NoBranch,
+            Integration::CheckedOut { worktree } => Self::CheckedOut { worktree },
+            Integration::Conflicts { paths } => Self::Conflicts { paths },
+            Integration::Moved => Self::Moved,
+            Integration::Altered => Self::Altered,
+        }
+    }
+}
+
 /// A host's answer to a call.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Answer {
@@ -182,6 +225,14 @@ pub enum Answer {
     Stale,
     Changes {
         changes: ChangesView,
+    },
+    Landed {
+        landed: LandedView,
+    },
+    /// The worktree is gone and the session closed; in jj, its change
+    /// `kept` is kept.
+    Discarded {
+        kept: Option<String>,
     },
     /// The host's streamer serves its screen, `width` by `height`
     /// pixels, at this HTTP port of the host's address.
@@ -240,6 +291,20 @@ pub enum RefusedView {
     PairingFailed,
     SearchFailed,
     NotARepository,
+    NotAWorktree,
+    SessionClosed,
+    SessionBusy,
+    WorkspaceShared,
+    WorkspaceChanged,
+    /// Discarding would lose `changed` changed and untracked files, the
+    /// first of them `paths`, `unlanded` commits and the ignored files and
+    /// directories `ignored` (the first of them).
+    WouldLose {
+        changed: u32,
+        paths: Vec<String>,
+        unlanded: u32,
+        ignored: Vec<String>,
+    },
     NotServed,
     Other,
 }
@@ -273,6 +338,22 @@ impl From<Refused> for RefusedView {
             Refused::PairingFailed => Self::PairingFailed,
             Refused::SearchFailed => Self::SearchFailed,
             Refused::NotARepository => Self::NotARepository,
+            Refused::NotAWorktree => Self::NotAWorktree,
+            Refused::SessionClosed => Self::SessionClosed,
+            Refused::SessionBusy => Self::SessionBusy,
+            Refused::WorkspaceShared => Self::WorkspaceShared,
+            Refused::WorkspaceChanged => Self::WorkspaceChanged,
+            Refused::WouldLose {
+                changed,
+                paths,
+                unlanded,
+                ignored,
+            } => Self::WouldLose {
+                changed,
+                paths,
+                unlanded,
+                ignored,
+            },
             Refused::NotServed => Self::NotServed,
             Refused::Other => Self::Other,
         }
@@ -303,6 +384,16 @@ pub(crate) fn answer(reply: Reply) -> Answer {
                 more: page.more,
             },
         },
+        Reply::Landed(landed) => Answer::Landed {
+            landed: LandedView {
+                commit: landed.commit,
+                branch: landed.branch,
+                into: landed.into,
+                integration: landed.integration.into(),
+                closed: landed.closed,
+            },
+        },
+        Reply::Discarded { kept } => Answer::Discarded { kept },
         Reply::Hits(hits) => Answer::Hits {
             hits: hits
                 .into_iter()
@@ -1024,6 +1115,44 @@ impl CollieCore {
         let session = self::session(session)?;
         let more_of = at.map(|at| ChangesFrom { at, after });
         self.ask(host, Ask::Changes { session, more_of })
+    }
+
+    /// Lands what stopped `session`'s worktree holds, which must still be
+    /// the state `at` its changes were listed at: committed with `message`
+    /// on its own branch and, with `integrate`, brought into the branch it
+    /// came from. Answered with [`Answer::Landed`].
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn land(
+        &self,
+        host: &str,
+        session: &str,
+        at: String,
+        message: String,
+        integrate: bool,
+    ) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(
+            host,
+            Ask::Land {
+                session,
+                at,
+                message,
+                integrate,
+            },
+        )
+    }
+
+    /// Throws stopped `session`'s worktree away and closes it; without
+    /// `force`, refused with [`RefusedView::WouldLose`] when that loses
+    /// anything. Answered with [`Answer::Discarded`].
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn discard(&self, host: &str, session: &str, force: bool) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(host, Ask::Discard { session, force })
     }
 
     /// Pulls one file's patch from a listing of `session`'s changes at

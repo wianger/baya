@@ -17,8 +17,8 @@ use std::time::Duration;
 use core_ports::{Rng, SessionMeta};
 use core_schema::event::{
     Activity, AgentInfo, ApprovalContext, ApprovalOption, ApprovalRequested, ApprovalResolved,
-    Block, Decision, Event, EventKey, Notice, NoticeSource, Persisted, PromptQueued, Severity,
-    StateField, StateKey, StopReason, Unopened,
+    Block, Closed, Decision, Event, EventKey, Notice, NoticeSource, Persisted, PromptQueued,
+    Severity, StateField, StateKey, StopReason, Unopened,
 };
 use core_schema::ids::{
     DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
@@ -328,6 +328,49 @@ impl Core {
             now,
         );
         self.state(StateField::Unopened(Some(unopened)));
+    }
+
+    /// The session's work landed or its worktree was discarded, and no
+    /// worker runs it again: the prompts waiting are dropped, as they can
+    /// never run, and the log says how it ended.
+    pub fn close(&mut self, closed: Closed, now: Now) {
+        self.ready = false;
+        for id in std::mem::take(&mut self.queue) {
+            self.write(Event::PromptDropped(id));
+        }
+        let title = match &closed {
+            Closed::Landed { into, .. } => format!("The session's work landed in {into}"),
+            Closed::Discarded { .. } => "The session's worktree was discarded".to_owned(),
+        };
+        let description = match &closed {
+            Closed::Landed { commit, .. } => Some(format!("As commit {commit}.")),
+            Closed::Discarded { kept: Some(change) } => {
+                Some(format!("Its change {change} is kept in the repository."))
+            }
+            Closed::Discarded { kept: None } => None,
+        };
+        self.apply(
+            Canonical::Notice {
+                severity: Severity::Info,
+                title,
+                description,
+            },
+            now,
+        );
+        self.state(StateField::Closed(closed));
+    }
+
+    /// How the session ended for good, if it did.
+    #[must_use]
+    pub fn closed(&self) -> Option<&Closed> {
+        match self
+            .entities
+            .current(&EventKey::State(StateKey::Closed))
+            .map(|p| &p.event)
+        {
+            Some(Event::StateUpdate(StateField::Closed(closed))) => Some(closed),
+            _ => None,
+        }
     }
 
     /// The agent is gone; a running turn ends with it. A turn being

@@ -128,6 +128,9 @@ pub enum Stopped {
     /// The agent would not reopen the session bound to this one: the log
     /// says why, and resuming it asks again. The agent's words.
     Unopened(String),
+    /// The session was closed for good: its work landed or its worktree
+    /// was discarded. Nothing was started or written.
+    Closed,
 }
 
 /// Runs the session until a client shuts it down.
@@ -148,6 +151,9 @@ where
     let meta = ports.store.meta().await?;
     let steering = Steering::Emulated(config.v1_steering);
     let core = Core::start(log, meta, steering, ports.rng.clone(), now(&ports.clock));
+    if core.closed().is_some() {
+        return Ok(Stopped::Closed);
+    }
     let (to_agent, commands) = mpsc::unbounded_channel();
     let (events, mut from_agent) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(

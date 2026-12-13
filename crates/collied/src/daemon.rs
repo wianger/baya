@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod approvals;
-mod changes;
+pub(crate) mod changes;
 mod clients;
+mod close;
 mod deadlocks;
 mod front;
 mod hosts;
@@ -327,6 +328,8 @@ enum Msg {
     Indexed(SessionId),
     /// A client's import ended.
     Imported(Box<clients::ImportEnded>),
+    /// Landing or discarding a session ended.
+    Closing(SessionId),
     /// Where a session stands, as its worker answered.
     Status {
         session: SessionId,
@@ -530,6 +533,9 @@ pub struct Daemon<I> {
     /// The agent sessions being imported, as `(agent, agent session)`:
     /// one import of each at a time.
     importing: BTreeSet<(String, String)>,
+    /// The sessions being landed or discarded: nothing else of them runs
+    /// meanwhile.
+    closing: BTreeSet<SessionId>,
     /// A flush of the Inbox is on its way.
     flushing: bool,
     /// A blob collection is running.
@@ -662,6 +668,7 @@ pub async fn open<I>(
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
         importing: BTreeSet::new(),
+        closing: BTreeSet::new(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -1116,6 +1123,7 @@ where
             }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
+            Msg::Closing(session) => self.closing_ended(session),
             Msg::Pending { session, approvals } => {
                 let told = self.approvals.found(session, approvals);
                 self.tell_approvals(told);

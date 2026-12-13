@@ -84,6 +84,22 @@ pub enum Request {
         session: SessionId,
         more_of: Option<ChangesFrom>,
     },
+    /// Lands a stopped worktree session's work: what its workspace holds,
+    /// which must still be the state `at` its changes were listed at,
+    /// committed with `message` on its own branch; with `integrate`,
+    /// brought into the branch it came from without touching any
+    /// checkout. Answered with [`Reply::Landed`]; only work brought in
+    /// closes the session.
+    Land {
+        session: SessionId,
+        at: String,
+        message: String,
+        integrate: bool,
+    },
+    /// Throws a stopped worktree session's worktree and branch away and
+    /// closes it: refused with [`Refused::WouldLose`] when that loses
+    /// anything, unless `force`. Answered with [`Reply::Discarded`].
+    Discard { session: SessionId, force: bool },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -148,9 +164,61 @@ pub enum Reply {
         hold: u64,
     },
     Changes(ChangesPage),
+    Landed(Landed),
+    /// The worktree is gone and the session closed; in jj, its change
+    /// `kept` is kept.
+    Discarded {
+        kept: Option<String>,
+    },
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
 }
+
+/// What landing did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Landed {
+    /// The commit holding the session's work.
+    pub commit: String,
+    /// The session's own branch it is on; jj's changes are on none.
+    pub branch: Option<String>,
+    /// The branch it came from, where it was to be brought.
+    pub into: Option<String>,
+    pub integration: Integration,
+    /// The work is in its branch: the session is closed and its worktree
+    /// gone.
+    pub closed: bool,
+}
+
+/// What became of bringing landed work into the branch it came from.
+/// Every outcome but `FastForward` and `Merged` leaves that branch as it
+/// was.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Integration {
+    NotAsked,
+    /// The branch holds the work already.
+    Already,
+    FastForward,
+    Merged {
+        merge: String,
+    },
+    /// The worktree came from a commit, or the branch is gone.
+    NoBranch,
+    /// The branch is checked out at `worktree`, which Collie never
+    /// changes: merging it there is the user's.
+    CheckedOut {
+        worktree: String,
+    },
+    Conflicts {
+        paths: Vec<String>,
+    },
+    /// The branch moved meanwhile.
+    Moved,
+    /// A hook changed what was committed: not what was reviewed.
+    Altered,
+}
+
+/// The most paths a refusal names; it counts the rest.
+pub const NAMED_PATHS: usize = 100;
 
 /// Where the next page of a listing of changes starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -283,6 +351,26 @@ pub enum Refused {
     /// The session's workspace is in no repository: it has no changes to
     /// tell.
     NotARepository,
+    /// Only a session in a worktree of its own lands or is discarded.
+    NotAWorktree,
+    /// Its work landed or its worktree was discarded: it is closed.
+    SessionClosed,
+    /// Landing, discarding, resuming or deleting it is under way.
+    SessionBusy,
+    /// Another live session works in the same workspace.
+    WorkspaceShared,
+    /// The workspace is no longer what was reviewed: list its changes
+    /// again.
+    WorkspaceChanged,
+    /// Discarding would lose these: changed and untracked files (the first
+    /// [`NAMED_PATHS`] of `changed` of them), commits not landed, and
+    /// ignored files and directories (the first of them).
+    WouldLose {
+        changed: u32,
+        paths: Vec<String>,
+        unlanded: u32,
+        ignored: Vec<String>,
+    },
     /// Not served by this host, or not to this peer.
     NotServed,
     /// Nothing more specific; `detail` says what happened.

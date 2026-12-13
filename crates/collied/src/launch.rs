@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
 use core_schema::control::AgentSession;
+use core_schema::event::Closed;
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
 use core_schema::worker::Listing;
@@ -187,24 +188,27 @@ const LISTING: Duration = Duration::from_secs(45);
 /// The longest an import may take: a long history replays for a while.
 const IMPORTING: Duration = Duration::from_secs(300);
 
-/// Runs `acp-worker <args> -- <command>` in `cwd` for at most `limit`:
-/// what it wrote on stdout. It is killed if collied stops waiting, and
-/// what it wrote on stderr says why it failed.
+/// The longest closing a session's log may take.
+const CLOSING: Duration = Duration::from_secs(60);
+
+/// Runs `acp-worker <args>`, then `-- <agent>` when there is one, in `cwd`
+/// for at most `limit`: what it wrote on stdout. It is killed if collied
+/// stops waiting, and what it wrote on stderr says why it failed.
 async fn one_shot(
     worker: &Path,
     cwd: &Path,
     args: &[&OsStr],
-    command: &[String],
+    agent: Option<&[String]>,
     limit: Duration,
     what: &str,
 ) -> Result<Vec<u8>, String> {
-    let (program, agent_args) = command.split_first().ok_or("the agent has no command")?;
     let mut run = tokio::process::Command::new(worker);
-    run.args(args)
-        .arg("--")
-        .arg(program)
-        .args(agent_args)
-        .current_dir(cwd)
+    run.args(args);
+    if let Some(command) = agent {
+        let (program, agent_args) = command.split_first().ok_or("the agent has no command")?;
+        run.arg("--").arg(program).args(agent_args);
+    }
+    run.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -244,8 +248,49 @@ pub async fn list(
     if let Some(only) = only {
         args.extend([OsStr::new("--only"), OsStr::new(only)]);
     }
-    let out = one_shot(worker, cwd, &args, command, LISTING, "listing").await?;
+    let out = one_shot(worker, cwd, &args, Some(command), LISTING, "listing").await?;
     core_schema::codec::decode(&out).map_err(|e| format!("the listing is unreadable: {e}"))
+}
+
+/// Writes in `session`'s log that it ended for good, as `acp-worker close`
+/// does; closing a closed session changes nothing. Only while no worker
+/// runs it.
+///
+/// # Errors
+/// The worker could not run, or could not write the log.
+pub async fn close(
+    worker: &Path,
+    root: &Path,
+    session: SessionId,
+    closed: &Closed,
+) -> Result<(), String> {
+    let session = hex(&session.0);
+    let mut args: Vec<&OsStr> = vec![
+        "close".as_ref(),
+        "--root".as_ref(),
+        root.as_os_str(),
+        "--session".as_ref(),
+        session.as_ref(),
+    ];
+    match closed {
+        Closed::Landed { commit, into } => args.extend([
+            OsStr::new("--ended"),
+            OsStr::new("landed"),
+            OsStr::new("--commit"),
+            OsStr::new(commit),
+            OsStr::new("--into"),
+            OsStr::new(into),
+        ]),
+        Closed::Discarded { kept } => {
+            args.extend([OsStr::new("--ended"), OsStr::new("discarded")]);
+            if let Some(kept) = kept {
+                args.extend([OsStr::new("--kept"), OsStr::new(kept)]);
+            }
+        }
+    }
+    one_shot(worker, root, &args, None, CLOSING, "closing")
+        .await
+        .map(drop)
 }
 
 /// Makes `session` of the agent's own session `listed`, with its history,
@@ -284,7 +329,7 @@ pub async fn import(launch: &Launch, listed: &AgentSession) -> Result<(), String
         &launch.worker,
         cwd,
         &args,
-        &launch.command,
+        Some(&launch.command),
         IMPORTING,
         "import",
     )

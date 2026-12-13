@@ -9,9 +9,9 @@ use core_reducer::{TimelineItem, TurnStatus, ViewChanges};
 use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{HostSession, PathKind, PendingApproval};
 use core_schema::event::{
-    Activity, ApprovalKind, ApprovalOption, Block, BlockContent, CompactionStatus, ConfigCategory,
-    ConfigKind, Event, EventKey, FileOp, PlanBody, PlanStatus, ResourceBody, Role, Severity,
-    StateField, StateKey, StopReason, ToolContent, ToolKind, ToolStatus,
+    Activity, ApprovalKind, ApprovalOption, Block, BlockContent, Closed, CompactionStatus,
+    ConfigCategory, ConfigKind, Event, EventKey, FileOp, PlanBody, PlanStatus, ResourceBody, Role,
+    Severity, StateField, StateKey, StopReason, ToolContent, ToolKind, ToolStatus,
 };
 use core_schema::hex::hex;
 use core_schema::ids::RequestId;
@@ -457,6 +457,15 @@ pub struct UnopenedView {
     pub gone: bool,
 }
 
+/// How a session ended for good.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ClosedView {
+    /// Its work is `commit`, in branch (jj: bookmark) `into`.
+    Landed { commit: String, into: String },
+    /// Its worktree was thrown away; in jj, its change `kept` was kept.
+    Discarded { kept: Option<String> },
+}
+
 /// An open session's change since the last one told.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SessionPatch {
@@ -479,6 +488,8 @@ pub struct SessionPatch {
     pub queued: Vec<QueuedPromptView>,
     /// Why the agent last would not reopen its session, while that stands.
     pub unopened: Option<UnopenedView>,
+    /// How it ended for good, if it did: it never runs again.
+    pub closed: Option<ClosedView>,
 }
 
 fn block(content: &BlockContent) -> BlockView {
@@ -893,6 +904,16 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
                 why: u.why.clone(),
                 gone: u.gone,
             }),
+            _ => None,
+        },
+        closed: match view.state.get(&StateKey::Closed) {
+            Some(StateField::Closed(Closed::Landed { commit, into })) => Some(ClosedView::Landed {
+                commit: commit.clone(),
+                into: into.clone(),
+            }),
+            Some(StateField::Closed(Closed::Discarded { kept })) => {
+                Some(ClosedView::Discarded { kept: kept.clone() })
+            }
             _ => None,
         },
     }

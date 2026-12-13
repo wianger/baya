@@ -57,6 +57,12 @@
     <string name="refused_pairing_failed">Pairing failed</string>
     <string name="refused_search_failed">The search failed</string>
     <string name="refused_not_a_repository">This session works in no repository, so there are no changes to show</string>
+    <string name="refused_not_a_worktree">Only a session working in a worktree of its own can be landed or discarded</string>
+    <string name="refused_session_closed">This session\'s work has landed or its worktree was discarded</string>
+    <string name="refused_session_busy">This session is being landed or discarded; try again in a moment</string>
+    <string name="refused_workspace_shared">Another live session works in the same worktree; shut it down first</string>
+    <string name="refused_workspace_changed">The worktree changed since you reviewed it; review the changes again</string>
+    <string name="refused_would_lose">Discarding would lose work that has not landed</string>
     <string name="refused_not_served">This host doesn\'t do that</string>
     <string name="host_offline">Offline</string>
     <string name="host_direct">Direct</string>

@@ -14,6 +14,50 @@ data class Changes(
     val more: Boolean,
 )
 
+/** What landing a session's work did. */
+data class Landing(
+    val commit: String,
+    /** The session's own branch it is on; jj's changes are on none. */
+    val branch: String?,
+    /** The branch it came from. */
+    val into: String?,
+    val integration: Integration,
+    /** The work is in its branch: the session is closed, its worktree gone. */
+    val closed: Boolean,
+)
+
+/** What became of bringing landed work into the branch it came from. */
+sealed interface Integration {
+    data object NotAsked : Integration
+
+    /** The branch holds the work already. */
+    data object Already : Integration
+
+    data object FastForward : Integration
+
+    data class Merged(
+        val merge: String,
+    ) : Integration
+
+    /** The worktree came from a commit, or the branch is gone. */
+    data object NoBranch : Integration
+
+    /** The branch is checked out at [worktree], which Collie never changes. */
+    data class CheckedOut(
+        val worktree: String,
+    ) : Integration
+
+    data class Conflicts(
+        val paths: List<String>,
+    ) : Integration
+
+    /** The branch moved meanwhile. */
+    data object Moved : Integration
+
+    /** A hook changed what was committed: not what was reviewed. */
+    data object Altered : Integration
+}
+
 /** One file a session changed. */
 data class FileChange(
     val path: String,

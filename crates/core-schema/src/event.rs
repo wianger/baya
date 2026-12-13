@@ -478,6 +478,18 @@ pub enum StateField {
     /// Why the agent would not reopen the session it is bound to, the
     /// last time it was asked; `None` once it has.
     Unopened(Option<Unopened>),
+    /// The session's work landed, or its worktree was discarded: it never
+    /// runs again.
+    Closed(Closed),
+}
+
+/// How a session ended for good.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Closed {
+    /// Its work is `commit`, in branch (jj: bookmark) `into`.
+    Landed { commit: String, into: String },
+    /// Its worktree was thrown away; in jj, its change `kept` was kept.
+    Discarded { kept: Option<String> },
 }
 
 /// The agent refused to reopen the session bound to this one.
@@ -504,6 +516,7 @@ pub enum StateKey {
     Agent,
     FenceEpoch,
     Unopened,
+    Closed,
 }
 
 impl StateField {
@@ -519,6 +532,7 @@ impl StateField {
             Self::Agent(_) => StateKey::Agent,
             Self::FenceEpoch(_) => StateKey::FenceEpoch,
             Self::Unopened(_) => StateKey::Unopened,
+            Self::Closed(_) => StateKey::Closed,
         }
     }
 }

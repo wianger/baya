@@ -161,14 +161,36 @@ pub fn retire(workspace: &Path, own: &str, landed: &str) -> Result<(), Error> {
     }
 }
 
+/// The change discarding a jj workspace keeps, if it holds anything: the
+/// one it is on. A git worktree keeps nothing.
+///
+/// # Errors
+/// jj fails.
+pub fn kept(workspace: &Path) -> Result<Option<String>, Error> {
+    match kind(workspace) {
+        Kind::Git => Ok(None),
+        Kind::Jj => {
+            let kept = output(jj(workspace).args([
+                "log",
+                "--no-graph",
+                "-r",
+                "@",
+                "-T",
+                r#"if(empty, "", change_id)"#,
+            ]))?;
+            let kept = kept.trim();
+            Ok((!kept.is_empty()).then(|| kept.to_owned()))
+        }
+    }
+}
+
 /// Discards a worktree and its branch `own`, whatever they hold: what
-/// [`at_risk`] named is lost. jj keeps the workspace's changes, forgetting
-/// only the workspace: the change it was on, if it held anything, is
-/// returned.
+/// [`at_risk`] named is lost. jj keeps the workspace's changes ([`kept`]),
+/// forgetting only the workspace.
 ///
 /// # Errors
 /// git/jj fails, or the directory cannot be deleted.
-pub fn discard_worktree(workspace: &Path, own: &str) -> Result<Option<String>, Error> {
+pub fn discard_worktree(workspace: &Path, own: &str) -> Result<(), Error> {
     match kind(workspace) {
         Kind::Git => {
             let common = common_dir(workspace)?;
@@ -180,21 +202,9 @@ pub fn discard_worktree(workspace: &Path, own: &str) -> Result<Option<String>, E
             {
                 run(common_git(&common).args(["update-ref", "-d", &branch]))?;
             }
-            Ok(None)
+            Ok(())
         }
-        Kind::Jj => {
-            let kept = output(jj(workspace).args([
-                "log",
-                "--no-graph",
-                "-r",
-                "@",
-                "-T",
-                r#"if(empty, "", change_id)"#,
-            ]))?;
-            forget(workspace)?;
-            let kept = kept.trim();
-            Ok((!kept.is_empty()).then(|| kept.to_owned()))
-        }
+        Kind::Jj => forget(workspace),
     }
 }
 

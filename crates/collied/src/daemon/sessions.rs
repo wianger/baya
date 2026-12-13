@@ -457,15 +457,29 @@ where
     }
 
     pub(super) fn spawn_failed(&mut self, session: SessionId, why: &str) {
-        if let Some(spawning) = self.spawning.remove(&session) {
-            self.answer(
-                spawning.to,
-                CoordOutcome::Refused(format!(
-                    "could not start {}: {why}",
-                    self.me(session).text()
-                )),
-            );
+        let Some(spawning) = self.spawning.remove(&session) else {
+            return;
+        };
+        let why = format!("could not start {}: {why}", self.me(session).text());
+        if let To::Client {
+            peer,
+            id,
+            resume: true,
+        } = spawning.to
+        {
+            // A worker does not run a closed session: the log says why.
+            let (root, msgs) = (self.root.clone(), self.msgs.clone());
+            tokio::spawn(async move {
+                let refusal = match super::close::ended(&root, session).await {
+                    Ok(Some(_)) => super::close::closed_already(),
+                    _ => Refusal::new(Refused::LaunchFailed, why),
+                };
+                let reply = Reply::Refused(refusal);
+                let _ = msgs.send(Msg::Replied { peer, id, reply });
+            });
+            return;
         }
+        self.answer(spawning.to, CoordOutcome::Refused(why));
     }
 
     /// A spawned worker is up: its first turn.

@@ -274,6 +274,29 @@ class Collie private constructor(
         after: Int = 0,
     ) = ask { core.changes(host, session, at, after.toUInt()) }
 
+    /**
+     * Lands what stopped [session]'s worktree holds, still the state [at] its changes were listed
+     * at: committed with [message] on its own branch and, with [integrate], brought into the branch
+     * it came from; [Outcome.Landed].
+     */
+    suspend fun land(
+        host: String,
+        session: String,
+        at: String,
+        message: String,
+        integrate: Boolean,
+    ) = ask { core.land(host, session, at, message, integrate) }
+
+    /**
+     * Throws stopped [session]'s worktree away and closes it; without [force], refused with
+     * [Why.WouldLose] when that loses anything; [Outcome.Discarded].
+     */
+    suspend fun discard(
+        host: String,
+        session: String,
+        force: Boolean,
+    ) = ask { core.discard(host, session, force) }
+
     /** The patch of [file] in the listing of [session]'s changes at [at]; stops when no one waits. */
     suspend fun patch(
         host: String,
@@ -465,6 +488,7 @@ class Collie private constructor(
                     approvals = patch.approvals.map { it.toApproval() },
                     queued = patch.queued.map { it.toQueued(host) },
                     unopened = patch.unopened?.let { Unopened(it.why, it.gone) },
+                    closed = patch.closed?.toClosed(),
                 )
         }
     }

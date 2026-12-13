@@ -3,6 +3,7 @@
 mod beyond;
 pub mod client_v1;
 pub mod client_v2;
+pub mod close;
 pub mod content;
 pub mod core;
 pub mod detach;

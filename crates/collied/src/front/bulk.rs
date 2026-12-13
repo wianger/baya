@@ -244,13 +244,18 @@ async fn patch(
         Err(OpenError::Missing(_)) => return Err("no such session".to_owned()),
         Err(e) => return Err(format!("its log cannot be opened: {e}")),
     };
-    let workspace = store.origin().workspace.clone();
-    let base = workspace
-        .base
-        .ok_or("the session's workspace is in no repository")?;
+    let reading = crate::daemon::changes::reading(&store)
+        .await
+        .map_err(|why| why.detail)?;
+    // A landed session's work is in its repository, at the landed commit.
+    let at = reading.landed.unwrap_or(at);
     tokio::task::spawn_blocking(move || {
-        let dir = std::path::Path::new(&workspace.path);
-        vcs::patch(dir, (&base, &at), (&path, from.as_deref()), MAX_PATCH)
+        vcs::patch(
+            &reading.dir,
+            (&reading.base, &at),
+            (&path, from.as_deref()),
+            MAX_PATCH,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

@@ -5,7 +5,8 @@ mod support;
 
 use std::time::Duration;
 
-use core_schema::event::{Activity, Decision, Event, StateField, StopReason};
+use core_ports::EventStore as _;
+use core_schema::event::{Activity, Closed, Decision, Event, StateField, StopReason};
 use core_schema::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, TurnId};
 use core_schema::live::LiveBody;
 use core_schema::worker::{
@@ -788,4 +789,56 @@ async fn a_passing_failure_to_reopen_is_tried_again_v2() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_passing_failure_to_reopen_is_tried_again_v1() {
     a_passing_failure_to_reopen_is_tried_again(Protocol::V1).await;
+}
+
+/// A closed session: what waited is dropped, the log says how it ended,
+/// closing again changes nothing, and no worker runs it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_session_drops_what_waits_and_never_runs_again() {
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(
+        Protocol::V1,
+        script(vec![vec![Step::AwaitCancel]]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    prompt(&mut h, 1, "go").await;
+    running(&mut h, TurnId(1)).await;
+    prompt(&mut h, 2, "then this").await;
+    let store = h.crash().await;
+
+    let closed = Closed::Landed {
+        commit: "c0ffee".to_owned(),
+        into: "main".to_owned(),
+    };
+    let clock = testkit::ManualClock::new(core_schema::ids::UnixMillis(5_000));
+    let rng = std::sync::Arc::new(testkit::SeqRng::new(3));
+    acp_worker::close::close(&store, closed.clone(), &clock, rng.clone())
+        .await
+        .unwrap();
+    let events = log(&store).await;
+    assert!(events.contains(&Event::PromptDropped(PromptId([2; 16]))));
+    assert!(events.contains(&Event::StateUpdate(StateField::Closed(closed.clone()))));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Notice(n) if n.title == "The session's work landed in main"
+    )));
+    let written = store.max_updated_seq().await.unwrap();
+
+    let other = Closed::Discarded { kept: None };
+    acp_worker::close::close(&store, other, &clock, rng)
+        .await
+        .unwrap();
+    assert_eq!(store.max_updated_seq().await.unwrap(), written);
+
+    let h = Harness::start(
+        Protocol::V2,
+        script(Vec::new()),
+        worktree.path(),
+        Some(store),
+    );
+    let (stopped, store) = h.stopped().await;
+    assert_eq!(stopped, acp_worker::runtime::Stopped::Closed);
+    assert_eq!(store.max_updated_seq().await.unwrap(), written);
 }
