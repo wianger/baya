@@ -779,9 +779,14 @@ mod tests {
                 generation,
                 first: RowId(0),
                 top: RowId(10),
+                image_rev: 0,
             },
             styles: BTreeMap::new(),
             lines: vec![row("s")],
+            cell_px: core_schema::term::CellPx {
+                width: 10,
+                height: 20,
+            },
             images: Vec::new(),
         })
     }
@@ -794,6 +799,7 @@ mod tests {
                 generation,
                 first: RowId(0),
                 top: RowId(10),
+                image_rev: 0,
             },
             4,
         );
@@ -818,6 +824,8 @@ mod tests {
                         id: StyleId(0),
                         style,
                     }],
+                    images: Vec::new(),
+                    image_rev: 0,
                 }),
             );
             assert!(held, "the page was refused");

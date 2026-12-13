@@ -21,7 +21,7 @@ enum Step {
 use Step::{Feed, Resize};
 
 fn cases() -> Vec<(&'static str, (u16, u16), Vec<Step>)> {
-    vec![
+    let mut cases = vec![
         (
             "plain_text",
             (12, 3),
@@ -119,7 +119,27 @@ fn cases() -> Vec<(&'static str, (u16, u16), Vec<Step>)> {
                 ),
             ],
         ),
-    ]
+    ];
+    cases.extend(image_cases());
+    cases
+}
+
+fn image_cases() -> Vec<(&'static str, (u16, u16), Vec<Step>)> {
+    vec![(
+        // Kitty: a grey pixel over 2×1 cells, again over placeholder
+        // cells (sent blank), then the placements deleted.
+        "kitty_images",
+        (8, 3),
+        vec![
+            Feed(b"\x1b_Ga=T,i=1,f=24,s=1,v=1,c=2,r=1,q=2;gICA\x1b\\"),
+            Feed(
+                "\r\n\x1b_Ga=T,U=1,i=2,f=24,s=1,v=1,c=2,r=1,q=2;gICA\x1b\\\
+                     \x1b[38;5;2m\u{10EEEE}\u{305}\u{305}\u{10EEEE}\x1b[0m"
+                    .as_bytes(),
+            ),
+            Feed(b"\x1b_Ga=d,d=A,q=2\x1b\\"),
+        ],
+    )]
 }
 
 fn escaped(bytes: &[u8]) -> String {
@@ -183,6 +203,29 @@ fn run(size: (u16, u16), steps: &[Step]) -> String {
         common::apply(&mut receiver, frame);
         let screen = receiver.screen().unwrap();
         out.push_str(&common::render(screen));
+        for image in &screen.images {
+            let key = hex(&image.key.0[..4]);
+            let (s, c) = (image.source, image.clip);
+            let _ = writeln!(
+                out,
+                "image {key}… {}x{} [{},{} {}x{}] at {},{} {}x{} in {},{} {}x{} {:?}",
+                image.image_width,
+                image.image_height,
+                s.x,
+                s.y,
+                s.width,
+                s.height,
+                image.x,
+                image.y,
+                image.width,
+                image.height,
+                c.col,
+                c.row,
+                c.cols,
+                c.rows,
+                image.layer,
+            );
+        }
         // The receiver draws exactly what the engine holds.
         let own = Terminal::default()
             .apply(TermFrame::Snapshot(vt.snapshot()))

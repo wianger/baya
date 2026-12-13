@@ -1,0 +1,266 @@
+diff --git a/include/ghostty/vt/render.h b/include/ghostty/vt/render.h
+index 6982e6a..de56ce6 100644
+--- a/include/ghostty/vt/render.h
++++ b/include/ghostty/vt/render.h
+@@ -427,6 +427,31 @@ typedef enum GHOSTTY_ENUM_TYPED {
+   /** Kitty graphics only: the kind of placement
+    *  (GhosttyRenderStateKittyPlacementKind). */
+   GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND = 19,
++
++  /** Kitty graphics virtual placements only: the column (uint32_t) of
++   *  the virtual placement's grid that the run's first cell shows. Each
++   *  following cell of the run shows the next column. Other kinds return
++   *  GHOSTTY_NO_VALUE.
++   *
++   *  With the four GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_* values,
++   *  a renderer can place the whole virtual placement once and clip each
++   *  run from it, so that the runs of one image meet exactly. The source
++   *  and destination of a run are each rounded on their own. */
++  GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_COL = 20,
++
++  /** Kitty graphics virtual placements only: the row (uint32_t) of the
++   *  virtual placement's grid that the run shows. */
++  GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_ROW = 21,
++
++  /** Kitty graphics virtual placements only: the number of columns
++   *  (uint32_t) in the virtual placement's grid: the columns the
++   *  placement asked for, or those the image's width needs in cells. The
++   *  image is fitted into the grid keeping its aspect ratio, centered. */
++  GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_COLUMNS = 22,
++
++  /** Kitty graphics virtual placements only: the number of rows
++   *  (uint32_t) in the virtual placement's grid. */
++  GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_ROWS = 23,
+   GHOSTTY_RENDER_STATE_IMAGE_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyRenderStateImageData;
+ 
+diff --git a/src/terminal/c/abi/x86_64-linux-gnu.json b/src/terminal/c/abi/x86_64-linux-gnu.json
+index 001db4e..3b0e992 100644
+--- a/src/terminal/c/abi/x86_64-linux-gnu.json
++++ b/src/terminal/c/abi/x86_64-linux-gnu.json
+@@ -3391,6 +3391,10 @@
+         "SOURCE_HEIGHT": 17,
+         "KITTY_PLACEMENT_ID": 18,
+         "KITTY_KIND": 19,
++        "KITTY_VIRTUAL_COL": 20,
++        "KITTY_VIRTUAL_ROW": 21,
++        "KITTY_VIRTUAL_COLUMNS": 22,
++        "KITTY_VIRTUAL_ROWS": 23,
+         "MAX_VALUE": 2147483647
+       },
+       "keys": {
+@@ -3469,6 +3473,22 @@
+         "KITTY_KIND": {
+           "direction": "out",
+           "type": "GhosttyRenderStateKittyPlacementKind"
++        },
++        "KITTY_VIRTUAL_COL": {
++          "direction": "out",
++          "type": "u32"
++        },
++        "KITTY_VIRTUAL_ROW": {
++          "direction": "out",
++          "type": "u32"
++        },
++        "KITTY_VIRTUAL_COLUMNS": {
++          "direction": "out",
++          "type": "u32"
++        },
++        "KITTY_VIRTUAL_ROWS": {
++          "direction": "out",
++          "type": "u32"
+         }
+       }
+     },
+diff --git a/src/terminal/c/render.zig b/src/terminal/c/render.zig
+index 9eddcb8..6fae31c 100644
+--- a/src/terminal/c/render.zig
++++ b/src/terminal/c/render.zig
+@@ -1149,6 +1149,10 @@ pub const ImageData = enum(c_int) {
+     source_height = 17,
+     kitty_placement_id = 18,
+     kitty_kind = 19,
++    kitty_virtual_col = 20,
++    kitty_virtual_row = 21,
++    kitty_virtual_columns = 22,
++    kitty_virtual_rows = 23,
+ 
+     _,
+ 
+@@ -1172,6 +1176,10 @@ pub const ImageData = enum(c_int) {
+             .source_width,
+             .source_height,
+             .kitty_placement_id,
++            .kitty_virtual_col,
++            .kitty_virtual_row,
++            .kitty_virtual_columns,
++            .kitty_virtual_rows,
+             => u32,
+             .viewport_col, .viewport_row, .z => i32,
+             _ => void,
+@@ -1295,6 +1303,22 @@ fn imageGetTyped(
+         .kitty_kind => switch (p.protocol) {
+             .kitty => |kitty| out.* = kitty.kind,
+         },
++        .kitty_virtual_col,
++        .kitty_virtual_row,
++        .kitty_virtual_columns,
++        .kitty_virtual_rows,
++        => switch (p.protocol) {
++            .kitty => |kitty| {
++                if (kitty.kind != .virtual) return .no_value;
++                out.* = switch (data) {
++                    .kitty_virtual_col => kitty.virtual.col,
++                    .kitty_virtual_row => kitty.virtual.row,
++                    .kitty_virtual_columns => kitty.virtual.columns,
++                    .kitty_virtual_rows => kitty.virtual.rows,
++                    else => comptime unreachable,
++                };
++            },
++        },
+         _ => comptime unreachable,
+     }
+ 
+@@ -3531,6 +3555,14 @@ test "render: image iterator kitty virtual placement" {
+     try testing.expectEqual(5, width);
+     try testing.expectEqual(8, offset_x);
+ 
++    // The run starts at column 0, row 0 of a grid of 2x1 cells.
++    var virtual: [4]u32 = .{ 9, 9, 9, 9 };
++    try testing.expectEqual(Result.success, image_get(it, .kitty_virtual_col, @ptrCast(&virtual[0])));
++    try testing.expectEqual(Result.success, image_get(it, .kitty_virtual_row, @ptrCast(&virtual[1])));
++    try testing.expectEqual(Result.success, image_get(it, .kitty_virtual_columns, @ptrCast(&virtual[2])));
++    try testing.expectEqual(Result.success, image_get(it, .kitty_virtual_rows, @ptrCast(&virtual[3])));
++    try testing.expectEqual([4]u32{ 0, 0, 2, 1 }, virtual);
++
+     try testing.expect(!image_iterator_next(it));
+     try testing.expectEqual(Result.invalid_value, image_get(it, .image_id, @ptrCast(&image_id)));
+ }
+@@ -3687,6 +3719,10 @@ test "render: image iterator kitty fixed placement" {
+     try testing.expectEqual(source.width, source_width);
+     try testing.expectEqual(source.height, source_height);
+     try testing.expectEqual(-5, z);
++
++    // Only virtual runs have a place in a virtual grid.
++    var virtual_col: u32 = 0;
++    try testing.expectEqual(Result.no_value, image_get(it, .kitty_virtual_col, @ptrCast(&virtual_col)));
+     try testing.expect(!image_iterator_next(it));
+ 
+     // A placement the program gave no ID gets an internal one, which is
+@@ -3762,8 +3798,9 @@ test "render: image iterator fixed placement above the viewport" {
+     try testing.expectEqual(-2, row_);
+     try testing.expectEqual(2, cols);
+     try testing.expectEqual(3, rows);
++    // The square image keeps its aspect in its 2x3 cells.
+     try testing.expectEqual(20, width);
+-    try testing.expectEqual(30, height);
++    try testing.expectEqual(20, height);
+     try testing.expect(!image_iterator_next(it));
+ }
+ 
+diff --git a/src/terminal/kitty/graphics_unicode.zig b/src/terminal/kitty/graphics_unicode.zig
+index 8b59ee8..ed5f5b6 100644
+--- a/src/terminal/kitty/graphics_unicode.zig
++++ b/src/terminal/kitty/graphics_unicode.zig
+@@ -274,7 +274,10 @@ pub const Placement = struct {
+     //
+     // This part of the code does NOT do preserve any aspect ratios. Its
+     // dumbly fitting the image into the grid size -- possibly user specified.
+-    fn grid(
++    /// The size in cells of the grid a virtual placement divides its
++    /// image into: the placement's columns and rows, or those that the
++    /// image's size needs in cells when the placement doesn't say.
++    pub fn grid(
+         placement: *const ImageStorage.Placement,
+         image: *const Image,
+         cell_width: u32,
+diff --git a/src/terminal/render.zig b/src/terminal/render.zig
+index 2a4c365..f8dd200 100644
+--- a/src/terminal/render.zig
++++ b/src/terminal/render.zig
+@@ -759,6 +759,12 @@ pub const RenderState = struct {
+                         .protocol = .{ .kitty = .{
+                             .kind = .virtual,
+                             .placement_id = run.placement_id,
++                            .virtual = .{
++                                .col = run.col,
++                                .row = run.row,
++                                .columns = g.grid_columns,
++                                .rows = g.grid_rows,
++                            },
+                         } },
+                         .image_id = run.image_id,
+                         .image_generation = g.image_generation,
+@@ -1865,6 +1871,22 @@ const Kitty = struct {
+         /// gave it.
+         placement_id: u32,
+ 
++        /// For a virtual run, where it sits in its virtual placement:
++        /// the cell of the placement's grid that the run's first cell
++        /// shows, and the grid's size in cells. All zero for other
++        /// kinds. With these, a renderer can place the whole virtual
++        /// placement once and clip each run from it, so the runs of one
++        /// image meet exactly, rather than drawing each run's own
++        /// rounded source and destination.
++        virtual: Virtual = .{},
++
++        pub const Virtual = struct {
++            col: u32 = 0,
++            row: u32 = 0,
++            columns: u32 = 0,
++            rows: u32 = 0,
++        };
++
+         pub const Kind = lib.Enum(lib.target, &.{
+             // Part of a virtual placement: one run of placeholder
+             // cells in a single row. Its `rows` is always 1 and its
+@@ -1953,6 +1975,9 @@ const Kitty = struct {
+         /// as the fields of the same name in `RenderState.ImagePlacement`.
+         pub const Geometry = struct {
+             image_generation: u64,
++            /// The size of the virtual placement's grid, in cells.
++            grid_columns: u32,
++            grid_rows: u32,
+             offset_x: u32,
+             offset_y: u32,
+             width: u32,
+@@ -2564,9 +2589,17 @@ const Kitty = struct {
+             return;
+         };
+         if (rp.dest_width == 0 or rp.dest_height == 0) return;
++        const grid = kitty_gfx.unicode.Placement.grid(
++            &target.placement,
++            &image,
++            cell_width,
++            cell_height,
++        ) catch return;
+ 
+         run.geometry = .{
+             .image_generation = image.generation,
++            .grid_columns = grid.columns,
++            .grid_rows = grid.rows,
+             .offset_x = rp.offset_x,
+             .offset_y = rp.offset_y,
+             .width = rp.dest_width,
+@@ -4705,6 +4738,12 @@ test "placeholders: resolved virtual placements" {
+         try testing.expectEqual(-1, p.z);
+         try testing.expectEqual(RenderState.ImageLayer.below_text, p.layer);
+         try testing.expectEqual(RenderState.ImageProtocol.kitty, std.meta.activeTag(p.protocol));
++        try testing.expectEqual(RenderState.KittyPlacement.Virtual{
++            .col = 0,
++            .row = @intCast(y),
++            .columns = 2,
++            .rows = 2,
++        }, p.protocol.kitty.virtual);
+         try testing.expectEqual(
+             t.screens.active.kitty_images.imageById(1).?.generation,
+             p.image_generation,
+@@ -5039,7 +5078,7 @@ test "fixed: scrolled partially above the viewport" {
+     {
+         const p = try testOnlyPlacement(&state);
+         try testing.expectEqual(-1, p.y);
+-        try testing.expectEqual(30, p.height);
++        try testing.expectEqual(20, p.height);
+     }
+ 
+     // Three lines up, only the overscan row shows it.

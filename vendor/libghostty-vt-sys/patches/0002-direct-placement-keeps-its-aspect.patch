@@ -1,3 +1,29 @@
+diff --git a/src/terminal/c/render.zig b/src/terminal/c/render.zig
+index afd845f..9eddcb8 100644
+--- a/src/terminal/c/render.zig
++++ b/src/terminal/c/render.zig
+@@ -3664,7 +3664,7 @@ test "render: image iterator kitty fixed placement" {
+         .image_id = 1,
+         .placement_id = .{ .tag = .external, .id = 7 },
+     }).?;
+-    const dest = sp.pixelSize(image, t);
++    const dest = sp.fitted(image, t);
+     const source = sp.sourceRect(image);
+     try testing.expectEqual(ImageProtocol.kitty, protocol);
+     try testing.expectEqual(ImageLayer.below_text, layer);
+@@ -3676,8 +3676,10 @@ test "render: image iterator kitty fixed placement" {
+     try testing.expectEqual(1, row_);
+     try testing.expectEqual(3, cols);
+     try testing.expectEqual(2, rows);
+-    try testing.expectEqual(4, offset_x);
+-    try testing.expectEqual(3, offset_y);
++    // The offsets the program asked for, plus the margin that centres
++    // the image in its columns and rows.
++    try testing.expectEqual(4 + dest.pad_x, offset_x);
++    try testing.expectEqual(3 + dest.pad_y, offset_y);
+     try testing.expectEqual(dest.width, width);
+     try testing.expectEqual(dest.height, height);
+     try testing.expectEqual(source.x, source_x);
 diff --git a/src/terminal/kitty/graphics_storage.zig b/src/terminal/kitty/graphics_storage.zig
 index e6d2e0a..c79bea4 100644
 --- a/src/terminal/kitty/graphics_storage.zig
@@ -49,7 +75,7 @@ index e6d2e0a..c79bea4 100644
          pub fn gridSize(
              self: Placement,
 diff --git a/src/terminal/render.zig b/src/terminal/render.zig
-index 1489f80..095b426 100644
+index 1489f80..2a4c365 100644
 --- a/src/terminal/render.zig
 +++ b/src/terminal/render.zig
 @@ -693,7 +693,8 @@ pub const RenderState = struct {
@@ -99,3 +125,27 @@ index 1489f80..095b426 100644
      try testing.expectEqual(offset.x, p.offset_x);
      try testing.expectEqual(offset.y, p.offset_y);
      try testing.expectEqual(dest.width, p.width);
+@@ -5023,8 +5027,10 @@ test "fixed: scrolled partially above the viewport" {
+         try testing.expectEqual(-2, p.y);
+         try testing.expectEqual(2, p.cols);
+         try testing.expectEqual(3, p.rows);
++        // A square image in a 2×3 box keeps its aspect, centred.
+         try testing.expectEqual(20, p.width);
+-        try testing.expectEqual(30, p.height);
++        try testing.expectEqual(20, p.height);
++        try testing.expectEqual(5, p.offset_y);
+     }
+ 
+     // Scrolling the viewport up a row moves it back down.
+@@ -5437,8 +5443,10 @@ test "fixed: relative child at parent plus positive offsets" {
+     try testing.expectEqual(3, child.y);
+     try testing.expectEqual(2, child.cols);
+     try testing.expectEqual(3, child.rows);
++    // A square image in a 2×3 box keeps its aspect, centred.
+     try testing.expectEqual(20, child.width);
+-    try testing.expectEqual(30, child.height);
++    try testing.expectEqual(20, child.height);
++    try testing.expectEqual(5, child.offset_y);
+ }
+ 
+ test "fixed: relative child with negative offsets" {

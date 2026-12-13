@@ -27,6 +27,7 @@ pub(crate) struct Drawn {
     pub(crate) cursor: core_schema::term::Cursor,
     pub(crate) modes: core_schema::term::TermModes,
     pub(crate) lines: Vec<(Vec<Look>, bool)>,
+    pub(crate) images: Vec<core_schema::term::ImageDraw>,
 }
 
 #[must_use]
@@ -37,6 +38,7 @@ pub(crate) fn drawn(screen: &Screen) -> Drawn {
         rows: screen.rows,
         cursor: screen.cursor,
         modes: screen.modes,
+        images: screen.images.clone(),
         lines: screen
             .lines
             .iter()

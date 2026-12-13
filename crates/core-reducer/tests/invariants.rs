@@ -501,6 +501,10 @@ fn snapshot(frame_no: u64, lines: &[Row]) -> TermFrame {
             style: style(),
         }],
         lines: lines.to_vec(),
+        cell_px: core_schema::term::CellPx {
+            width: 10,
+            height: 20,
+        },
         images: Vec::new(),
     })
 }
@@ -675,6 +679,7 @@ fn links_and_history_must_make_sense() {
         generation: 1,
         first: RowId(5),
         top: RowId(4),
+        image_rev: 0,
     };
     assert_eq!(
         Terminal::default().apply(TermFrame::Snapshot(backwards)).1,
@@ -687,5 +692,62 @@ fn history() -> core_schema::term::History {
         generation: 0,
         first: core_schema::term::RowId(0),
         top: core_schema::term::RowId(0),
+        image_rev: 0,
     }
+}
+
+fn image(source_width: u32) -> core_schema::term::ImageDraw {
+    use core_schema::term::{CellRect, ImageDraw, ImageLayer, ImageRect};
+    ImageDraw {
+        key: core_schema::ids::ImageKey([1; 32]),
+        image_width: 4,
+        image_height: 4,
+        source: ImageRect {
+            x: 0,
+            y: 0,
+            width: source_width,
+            height: 4,
+        },
+        x: -5,
+        y: -40,
+        width: 40,
+        height: 40,
+        clip: CellRect {
+            col: 0,
+            row: -2,
+            cols: 4,
+            rows: 2,
+        },
+        layer: ImageLayer::BelowText,
+    }
+}
+
+#[test]
+fn images_drawn_from_outside_themselves_or_too_many_are_rejected() {
+    let blank = vec![row(""); usize::from(ROWS)];
+    let with = |images: Vec<core_schema::term::ImageDraw>| {
+        let TermFrame::Snapshot(mut s) = snapshot(0, &blank) else {
+            unreachable!()
+        };
+        s.images = images;
+        Terminal::default().apply(TermFrame::Snapshot(s)).1
+    };
+    // Partly above the screen is fine.
+    assert_eq!(with(vec![image(4)]), TermOutcome::Applied);
+    assert_eq!(
+        with(vec![image(5)]),
+        TermOutcome::Rejected("an image drawn from outside itself")
+    );
+    assert_eq!(
+        with(vec![image(4); core_schema::term::MAX_IMAGE_DRAWS + 1]),
+        TermOutcome::Rejected("too many images")
+    );
+    let TermFrame::Snapshot(mut sizeless) = snapshot(0, &blank) else {
+        unreachable!()
+    };
+    sizeless.cell_px.height = 0;
+    assert_eq!(
+        Terminal::default().apply(TermFrame::Snapshot(sizeless)).1,
+        TermOutcome::Rejected("cells without a size")
+    );
 }

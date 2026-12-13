@@ -3424,7 +3424,15 @@ pub mod RenderStateImageData {
     pub const KITTY_PLACEMENT_ID: Type = 18;
     #[doc = " Kitty graphics only: the kind of placement\n  (GhosttyRenderStateKittyPlacementKind)."]
     pub const KITTY_KIND: Type = 19;
-    #[doc = " Kitty graphics only: the kind of placement\n  (GhosttyRenderStateKittyPlacementKind)."]
+    #[doc = " Kitty graphics virtual placements only: the column (uint32_t) of\n  the virtual placement's grid that the run's first cell shows. Each\n  following cell of the run shows the next column. Other kinds return\n  GHOSTTY_NO_VALUE.\n\n  With the four GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_* values,\n  a renderer can place the whole virtual placement once and clip each\n  run from it, so that the runs of one image meet exactly. The source\n  and destination of a run are each rounded on their own."]
+    pub const KITTY_VIRTUAL_COL: Type = 20;
+    #[doc = " Kitty graphics virtual placements only: the row (uint32_t) of the\n  virtual placement's grid that the run shows."]
+    pub const KITTY_VIRTUAL_ROW: Type = 21;
+    #[doc = " Kitty graphics virtual placements only: the number of columns\n  (uint32_t) in the virtual placement's grid: the columns the\n  placement asked for, or those the image's width needs in cells. The\n  image is fitted into the grid keeping its aspect ratio, centered."]
+    pub const KITTY_VIRTUAL_COLUMNS: Type = 22;
+    #[doc = " Kitty graphics virtual placements only: the number of rows\n  (uint32_t) in the virtual placement's grid."]
+    pub const KITTY_VIRTUAL_ROWS: Type = 23;
+    #[doc = " Kitty graphics virtual placements only: the number of rows\n  (uint32_t) in the virtual placement's grid."]
     pub const MAX_VALUE: Type = 2147483647;
 }
 pub mod RenderStateRowData {

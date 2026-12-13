@@ -33,6 +33,13 @@ byte_id!(
     32
 );
 byte_id!(
+    /// BLAKE3 of a terminal image's width and height (little-endian u32s),
+    /// pixel format and pixels: the same picture has the same key on any
+    /// host and in any terminal.
+    ImageKey,
+    32
+);
+byte_id!(
     /// Random identifier of an approval request.
     RequestId,
     16

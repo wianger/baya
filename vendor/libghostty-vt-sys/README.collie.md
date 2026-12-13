@@ -10,7 +10,15 @@ changed for Collie:
     revision that advances on reset, erasing history and resize).
   - `0002-direct-placement-keeps-its-aspect.patch`: a Kitty placement given
     both columns and rows is letterboxed or pillarboxed and centred, as the
-    Kitty spec says, instead of stretched.
+    Kitty spec says, instead of stretched (Ghostty's own tests follow).
+  - `0003-virtual-runs-know-their-place.patch`: the render state's image
+    list says where a run of placeholder cells sits in its virtual
+    placement (`GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_VIRTUAL_*`), so a
+    renderer places the whole placement once and clips each run from it,
+    without seams.
+  Each patch records its ABI additions in `src/terminal/c/abi`
+  (`symbols.txt` and the x86_64 Linux golden), so `zig build
+  test-lib-vt-abi` passes on the patched tree.
 - Windows also links `kernel32`, as Ghostty's own CMake build does.
 - The bindings generator is left out. To regenerate `src/bindings.rs` and
   `src/layouts.rs` after changing the pin or a header patch: build the

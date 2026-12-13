@@ -7,9 +7,9 @@ use core_ports::{
 };
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, MAX_PAGE_ROWS, Row, RowId,
-    RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermRows, TermSnapshot,
-    Underline,
+    Cell, CellPx, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, MAX_PAGE_ROWS, Row,
+    RowId, RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermRows,
+    TermSnapshot, Underline,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -388,6 +388,7 @@ impl FakeVtEngine {
             generation: self.generation,
             first: RowId(0),
             top: RowId(self.history.len() as u64),
+            image_rev: 0,
         }
     }
 
@@ -523,6 +524,10 @@ impl VtEngine for FakeVtEngine {
             history: self.history_now(),
             styles: Self::style_table(),
             lines: (0..self.rows).map(|r| self.row(r)).collect(),
+            cell_px: CellPx {
+                width: 10,
+                height: 20,
+            },
             images: Vec::new(),
         }
     }
@@ -571,6 +576,8 @@ impl VtEngine for FakeVtEngine {
                 .map(|l| Self::line(l))
                 .collect(),
             styles: Self::style_table(),
+            images: Vec::new(),
+            image_rev: 0,
         })
     }
 }

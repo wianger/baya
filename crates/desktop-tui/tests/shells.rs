@@ -205,6 +205,7 @@ fn snapshot(modes: u32) -> TermSnapshot {
             generation: 0,
             first: RowId(0),
             top: RowId(0),
+            image_rev: 0,
         },
         styles: vec![
             StyleEntry {
@@ -242,6 +243,10 @@ fn snapshot(modes: u32) -> TermSnapshot {
             wrapped: false,
             links: Vec::new(),
         }],
+        cell_px: core_schema::term::CellPx {
+            width: 10,
+            height: 20,
+        },
         images: Vec::new(),
     }
 }

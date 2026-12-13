@@ -81,8 +81,50 @@ fn fragment() -> impl Strategy<Value = Vec<u8>> {
         3 => sgr,
         3 => movement,
         1 => modes,
+        1 => image(),
         1 => prop::collection::vec(any::<u8>(), 1..8),
     ]
+}
+
+/// Kitty graphics: images placed at the cursor, over placeholder cells,
+/// and deleted.
+fn image() -> impl Strategy<Value = Vec<u8>> {
+    // An opaque RGB image of `w`×`h`, all one grey, base64.
+    let pixels = |w: u8, h: u8| {
+        let bytes = usize::from(w) * usize::from(h) * 3;
+        "gICA".repeat(bytes / 3)
+    };
+    let put =
+        (1u8..4, 1u8..6, 1u8..6, 0u8..4, 0u8..4, -2i8..2).prop_map(move |(id, w, h, c, r, z)| {
+            let size = if c > 0 && r > 0 {
+                format!(",c={c},r={r}")
+            } else {
+                String::new()
+            };
+            let data = pixels(w, h);
+            format!("\x1b_Ga=T,i={id},f=24,s={w},v={h},z={z},q=2{size};{data}\x1b\\")
+        });
+    let virtual_put = (4u8..6, 1u8..4, 1u8..3).prop_map(move |(id, c, r)| {
+        let data = pixels(2, 2);
+        format!("\x1b_Ga=T,U=1,i={id},f=24,s=2,v=2,c={c},r={r},q=2;{data}\x1b\\")
+    });
+    // Placeholder cells of image 4 or 5: row and column diacritics.
+    let marks = ['\u{305}', '\u{30D}', '\u{30E}'];
+    let cells = (4u8..6, 0usize..2, 0usize..3, 1usize..4).prop_map(move |(id, row, col, n)| {
+        let mut text = format!("\x1b[38;5;{id}m");
+        for i in 0..n {
+            text.push('\u{10EEEE}');
+            text.push(marks[row]);
+            text.push(marks[(col + i).min(2)]);
+        }
+        text + "\x1b[39m"
+    });
+    let delete = prop_oneof![
+        Just("\x1b_Ga=d,q=2\x1b\\".to_owned()),
+        Just("\x1b_Ga=d,d=A,q=2\x1b\\".to_owned()),
+        (1u8..6).prop_map(|id| format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")),
+    ];
+    prop_oneof![3 => put, 1 => virtual_put, 2 => cells, 1 => delete].prop_map(String::into_bytes)
 }
 
 #[derive(Clone, Debug)]

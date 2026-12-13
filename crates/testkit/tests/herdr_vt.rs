@@ -60,6 +60,23 @@ fn trimmed(lines: impl Iterator<Item = String>) -> Vec<String> {
     lines
 }
 
+/// `line` as the engine sends it: a Kitty placeholder cell (U+10EEEE and
+/// the combining marks that number it) is blank.
+fn placeholders_blank(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_placeholder = false;
+    for c in line.chars() {
+        if c == '\u{10EEEE}' {
+            out.push(' ');
+            in_placeholder = true;
+        } else if !(in_placeholder && ('\u{300}'..='\u{36F}').contains(&c)) {
+            out.push(c);
+            in_placeholder = false;
+        }
+    }
+    out
+}
+
 /// Settles, then compares with hc's own reading; output racing the read
 /// gets a few more chances.
 ///
@@ -71,7 +88,7 @@ async fn agrees(viewer: &mut Viewer, runtime: &HerdrRuntime, id: TermId, what: &
     for _ in 0..10 {
         viewer.settle().await;
         let text = runtime.read(id, 100).await.unwrap();
-        let read = trimmed(text.lines().map(str::to_owned));
+        let read = trimmed(text.lines().map(placeholders_blank));
         let engine = viewer.lines();
         if !engine.is_empty() && read.ends_with(&engine) {
             return;
@@ -211,6 +228,76 @@ async fn a_viewer_that_falls_behind_catches_up() {
         assert!(viewer.lines().contains(&"DONE".to_owned()));
         // About 7 MB were printed; a repaint replaced most of them.
         assert!(viewer.fed < 5 << 20, "{} bytes: no repaint", viewer.fed);
+    })
+    .await
+    .expect("hc answered in time");
+    runtime.kill(id).await.unwrap();
+}
+
+/// Kitty images through hc: the output of a program carries them to the
+/// engine as it is written. hc's repaint (here after another viewer's
+/// resize) erases the screen: a direct placement on it goes, one drawn
+/// by placeholder cells comes back with the cells hc repaints.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_cross_hc_and_placeholders_survive_its_repaint() {
+    let core = Isolated::start("img");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell(
+        "read x; \
+         printf '\\033_Ga=T,i=1,f=24,s=1,v=1,c=2,r=1,q=2;gICA\\033\\\\direct\\r\\n'; \
+         printf '\\033_Ga=T,U=1,i=2,f=24,s=1,v=1,c=2,r=1,q=2;gICA\\033\\\\'; \
+         printf '\\033[38;5;2m\\364\\216\\273\\256\\314\\205\\314\\205\\364\\216\\273\\256\\033[0m\\r\\n'; \
+         printf 'DONE\\r\\n'; sleep 600",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $e = [char]27; \
+         $p = [char]::ConvertFromUtf32(0x10EEEE); $d = [string][char]0x305; \
+         $null = [Console]::ReadLine(); \
+         [Console]::Out.Write(\"${e}_Ga=T,i=1,f=24,s=1,v=1,c=2,r=1,q=2;gICA$e\\direct`r`n\"); \
+         [Console]::Out.Write(\"${e}_Ga=T,U=1,i=2,f=24,s=1,v=1,c=2,r=1,q=2;gICA$e\\\"); \
+         [Console]::Out.Write(\"$e[38;5;2m$p$d$d$p$e[0m`r`nDONE`r`n\"); Start-Sleep 600",
+    );
+    let id = runtime
+        .run(RunSpec {
+            argv,
+            cwd: core.root().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 30,
+            rows: 8,
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut viewer = Viewer {
+        attached: runtime.attach(id, 0).await.unwrap(),
+        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new()),
+        fed: 0,
+    };
+    tokio::time::timeout(PATIENCE, async {
+        viewer.settle().await;
+        viewer.attached.input(b"go\r".to_vec()).await.unwrap();
+        agrees(&mut viewer, &runtime, id, "images written").await;
+        assert!(viewer.lines().contains(&"DONE".to_owned()));
+        let layers: Vec<_> = viewer
+            .vt
+            .snapshot()
+            .images
+            .iter()
+            .map(|i| (i.layer, i.clip.cols, i.clip.rows))
+            .collect();
+        assert_eq!(
+            layers,
+            [
+                (core_schema::term::ImageLayer::BelowText, 2, 1),
+                (core_schema::term::ImageLayer::AboveText, 2, 1),
+            ]
+        );
+
+        let mut other = runtime.attach(id, 0).await.unwrap();
+        other.resize(40, 10).await.unwrap();
+        agrees(&mut viewer, &runtime, id, "repainted").await;
+        let images = viewer.vt.snapshot().images;
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(images[0].layer, core_schema::term::ImageLayer::BelowText);
     })
     .await
     .expect("hc answered in time");

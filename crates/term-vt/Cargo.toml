@@ -12,11 +12,15 @@ core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
 # libghostty-vt 1.1.0 built from its release source with the patches in
 # vendor/libghostty-vt-sys/patches (the primary screen's history accounting;
-# direct placements keep their aspect), and the Rust API from libghostty-rs
-# with that accounting exposed (`Terminal::primary_history`).
+# direct placements keep their aspect; where a placeholder run sits in its
+# placement), and the Rust API from libghostty-rs
+# with that accounting and virtual runs exposed (`Terminal::primary_history`,
+# `ImageIteration::kitty_virtual`).
 libghostty-vt = { path = "../../vendor/libghostty-vt", features = ["vendored", "png"] }
+blake3 = { workspace = true }
 
 [dev-dependencies]
+blake3 = { workspace = true }
 core-reducer = { path = "../core-reducer" }
 postcard = { workspace = true }
 proptest = { workspace = true }

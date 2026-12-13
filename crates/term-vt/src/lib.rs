@@ -15,22 +15,34 @@
 //! ([`VtEngine::rows`]) by scrolling the viewport there and back within one
 //! call, after the live screen was taken in.
 //!
-//! Not carried (yet): the palette and default colors (clients draw indexed
-//! colors with their own theme), and images (P7).
+//! Images: Kitty graphics, direct medium only (the output is untrusted),
+//! up to [`IMAGE_STORAGE`] per screen. Each window (the screen, a page of
+//! history) carries its draw list ([`images`]); frames carry the screen's
+//! when it changed, and `History::image_rev` says when history's did.
+//! Placeholder cells go out blank, keeping their background.
+//!
+//! Not carried: the palette and default colors (clients draw indexed
+//! colors with their own theme).
+
+mod images;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Once;
 
 use core_ports::VtEngine;
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, Link, MAX_PAGE_ROWS, MAX_URI,
-    PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame,
-    TermModes, TermRows, TermSnapshot, Underline,
+    Cell, CellPx, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, ImageDraw, Link,
+    MAX_PAGE_ROWS, MAX_URI, PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry,
+    TermDiff, TermFrame, TermModes, TermRows, TermSnapshot, Underline,
 };
+use libghostty_vt::kitty::graphics::PlacementIterator;
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::render::{CellIterator, Dirty, RowIteration, RowIterator};
-use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
+use libghostty_vt::render::{
+    CellIteration, CellIterator, Dirty, ImageIterator, RowIteration, RowIterator,
+};
+use libghostty_vt::screen::{Cell as GCell, CellContentTag, CellWide, Screen};
 use libghostty_vt::style::{self as gstyle, StyleColor};
 use libghostty_vt::terminal::{CursorStyle, ScrollViewport};
 use libghostty_vt::{RenderState, Terminal};
@@ -81,9 +93,32 @@ pub const DEFAULT_SCROLLBACK: usize = 8 << 20;
 /// images are sized in these pixels, as the program computed them.
 pub const CELL_PX: (u32, u32) = (10, 20);
 
+/// Image storage per screen (primary, alternate). Uploads in progress
+/// count against it too.
+pub const IMAGE_STORAGE: u64 = 64 << 20;
+
+/// Makes libghostty-vt ready: its PNG decoder can only be installed
+/// before anything else of it is used. Every terminal of this process is
+/// made after this; a test that makes one directly calls it first.
+///
+/// # Panics
+/// When something used libghostty-vt before.
+pub fn ghostty_ready() {
+    static READY: Once = Once::new();
+    static PNG: libghostty_vt::sys::RustPngDecoder = libghostty_vt::sys::RustPngDecoder::new();
+    READY.call_once(|| {
+        libghostty_vt::sys::PNG_DECODER
+            .install(&PNG)
+            .expect("libghostty-vt was used before term_vt::ghostty_ready");
+    });
+}
+
 /// What libghostty can fail with here is running out of memory or a bug
 /// in the binding; neither leaves a screen worth drawing.
 const GHOSTTY: &str = "libghostty-vt failed (out of memory?)";
+
+/// The Kitty graphics placeholder character.
+const PLACEHOLDER: char = '\u{10EEEE}';
 
 const DEFAULT_STYLE: Style = Style {
     fg: Color::Default,
@@ -194,6 +229,40 @@ fn link_at(terminal: &Terminal<'static>, x: u16, y: u16) -> Option<String> {
     (!uri.is_empty()).then(|| uri.to_owned())
 }
 
+/// What a cell shows and how.
+fn text_and_look(cell: &CellIteration<'static, '_>, raw: GCell) -> (String, Style) {
+    let mut grapheme = String::new();
+    if raw.has_text().expect(GHOSTTY) {
+        cell.graphemes_utf8(&mut grapheme).expect(GHOSTTY);
+    }
+    let mut look = if cell.has_styling().expect(GHOSTTY) {
+        style(&cell.style().expect(GHOSTTY))
+    } else {
+        DEFAULT_STYLE
+    };
+    // Erased cells keep only a background, stored in the cell itself.
+    match raw.content_tag().expect(GHOSTTY) {
+        CellContentTag::BgColorPalette => {
+            look.bg = Color::Indexed(raw.bg_color_palette().expect(GHOSTTY).0);
+        }
+        CellContentTag::BgColorRgb => {
+            let rgb = raw.bg_color_rgb().expect(GHOSTTY);
+            look.bg = Color::Rgb([rgb.r, rgb.g, rgb.b]);
+        }
+        CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
+    }
+    // A Kitty placeholder: the image is drawn there, over a blank cell
+    // (its colors name the image, not a look).
+    if grapheme.starts_with(PLACEHOLDER) {
+        grapheme.clear();
+        look = Style {
+            bg: look.bg,
+            ..DEFAULT_STYLE
+        };
+    }
+    (grapheme, look)
+}
+
 /// One row of the render state as cells covering exactly `cols` columns, a
 /// wide cell covering two. A wide character is drawn only with its spacer
 /// right after it; anything else in its place is blank. The alternate
@@ -217,26 +286,7 @@ fn render_row(
         } else {
             None
         };
-        let mut grapheme = String::new();
-        if raw.has_text().expect(GHOSTTY) {
-            cell.graphemes_utf8(&mut grapheme).expect(GHOSTTY);
-        }
-        let mut look = if cell.has_styling().expect(GHOSTTY) {
-            style(&cell.style().expect(GHOSTTY))
-        } else {
-            DEFAULT_STYLE
-        };
-        // Erased cells keep only a background, stored in the cell itself.
-        match raw.content_tag().expect(GHOSTTY) {
-            CellContentTag::BgColorPalette => {
-                look.bg = Color::Indexed(raw.bg_color_palette().expect(GHOSTTY).0);
-            }
-            CellContentTag::BgColorRgb => {
-                let rgb = raw.bg_color_rgb().expect(GHOSTTY);
-                look.bg = Color::Rgb([rgb.r, rgb.g, rgb.b]);
-            }
-            CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
-        }
+        let (grapheme, look) = text_and_look(cell, raw);
         read.push(RawCell {
             wide: raw.wide().expect(GHOSTTY),
             grapheme,
@@ -342,6 +392,18 @@ pub struct GhosttyEngine {
     history: History,
     /// Ghostty's history revision when `history` was last read.
     revision: u64,
+    image_iter: ImageIterator<'static>,
+    placement_iter: PlacementIterator<'static>,
+    keys: images::Keys,
+    /// The screen's images, and the frame in which they last changed.
+    images: Vec<ImageDraw>,
+    images_changed_at: u64,
+    /// The render state's placement generation when `images` was read.
+    placements_seen: Option<u64>,
+    /// The primary screen's image storage generation, and history's
+    /// fingerprint, when `history.image_rev` was last decided.
+    storage_seen: Option<u64>,
+    fingerprint: [u8; 32],
 }
 
 impl std::fmt::Debug for GhosttyEngine {
@@ -363,9 +425,21 @@ impl GhosttyEngine {
     #[must_use]
     pub fn new(term_id: TermId, cols: u16, rows: u16, config: Config) -> Self {
         let (cols, rows) = (cols.max(1), rows.max(1));
+        ghostty_ready();
         let mut terminal = Terminal::new(cols, rows).expect(GHOSTTY);
         terminal
             .set_scrollback_max_bytes(Some(config.scrollback))
+            .expect(GHOSTTY);
+        // Images in the output itself only: files, temporary files and
+        // shared memory would be read on the host's behalf.
+        terminal
+            .set_kitty_image_storage_limit(Some(IMAGE_STORAGE))
+            .expect(GHOSTTY)
+            .set_kitty_image_from_file_allowed(false)
+            .expect(GHOSTTY)
+            .set_kitty_image_temp_file_dir(None)
+            .expect(GHOSTTY)
+            .set_kitty_image_from_shared_mem_allowed(false)
             .expect(GHOSTTY);
         // herdr's terminals treat a grapheme cluster as one character
         // (mode 2027, Ghostty's default) and come back to it after a full
@@ -408,8 +482,17 @@ impl GhosttyEngine {
                 generation: config.generation,
                 first: RowId(0),
                 top: RowId(0),
+                image_rev: 0,
             },
             revision,
+            image_iter: ImageIterator::new().expect(GHOSTTY),
+            placement_iter: PlacementIterator::new().expect(GHOSTTY),
+            keys: images::Keys::default(),
+            images: Vec::new(),
+            images_changed_at: 0,
+            placements_seen: None,
+            storage_seen: None,
+            fingerprint: [0; 32],
         };
         engine.rebuild();
         engine
@@ -425,13 +508,15 @@ impl GhosttyEngine {
         self.styles = StyleTable::new();
         self.lines = vec![Row::default(); usize::from(self.rows)];
         self.changed_at = vec![self.frame_no; usize::from(self.rows)];
+        self.placements_seen = None;
         self.scan(true);
     }
 
     /// Takes in what the terminal changed: updates the lines (every one
-    /// with `all`, else the dirty ones), cursor and modes. Returns the
-    /// lines that differ now, and whether anything else did.
-    fn scan(&mut self, all: bool) -> (Vec<usize>, bool) {
+    /// with `all`, else the dirty ones), images, cursor and modes. Returns
+    /// the lines that differ now, whether the images do, and whether
+    /// anything else does.
+    fn scan(&mut self, all: bool) -> (Vec<usize>, bool, bool) {
         let snapshot = self.render.update(&self.terminal).expect(GHOSTTY);
         let all = all || snapshot.dirty().expect(GHOSTTY) == Dirty::Full;
         let mut changed = Vec::new();
@@ -478,13 +563,32 @@ impl GhosttyEngine {
                 shape: CursorShape::Block,
             },
         };
+        let placements = snapshot.image_placements_generation().expect(GHOSTTY);
+        let mut imaged = false;
+        if self.placements_seen != Some(placements) {
+            self.placements_seen = Some(placements);
+            let mut all = Vec::new();
+            images::read(
+                &snapshot,
+                &mut self.image_iter,
+                &self.terminal,
+                &mut self.keys,
+                0,
+                &mut all,
+            );
+            let now = images::finish(all, usize::from(self.rows));
+            if now != self.images {
+                self.images = now;
+                imaged = true;
+            }
+        }
         snapshot.set_dirty(Dirty::Clean).expect(GHOSTTY);
         let modes = self.read_modes();
         let other = cursor != self.cursor || modes != self.modes;
         self.cursor = cursor;
         self.modes = modes;
         let moved = self.read_history();
-        (changed, other || moved)
+        (changed, imaged, other || moved)
     }
 
     /// Takes in where history is now: true if it moved. Rows renumbered
@@ -496,10 +600,34 @@ impl GhosttyEngine {
             self.revision = now.revision;
             generation = generation.wrapping_add(1);
         }
+        // History's images can only change with the primary screen's
+        // storage, which only changes while that screen is shown.
+        let mut image_rev = self.history.image_rev;
+        if self.terminal.active_screen().expect(GHOSTTY) == Screen::Primary {
+            let storage = self
+                .terminal
+                .kitty_graphics()
+                .expect(GHOSTTY)
+                .generation()
+                .expect(GHOSTTY);
+            if self.storage_seen != Some(storage) {
+                self.storage_seen = Some(storage);
+                let fingerprint = images::history_fingerprint(
+                    &self.terminal,
+                    &mut self.placement_iter,
+                    now.pruned_rows,
+                );
+                if fingerprint != self.fingerprint {
+                    self.fingerprint = fingerprint;
+                    image_rev = image_rev.wrapping_add(1);
+                }
+            }
+        }
         let history = History {
             generation,
             first: RowId(now.pruned_rows),
             top: RowId(now.pruned_rows + now.scrollback_rows),
+            image_rev,
         };
         let moved = history != self.history;
         self.history = history;
@@ -508,8 +636,8 @@ impl GhosttyEngine {
 
     /// Takes in what output changed, as frames.
     fn take_in(&mut self) {
-        let (changed, other) = self.scan(false);
-        if changed.is_empty() && !other {
+        let (changed, imaged, other) = self.scan(false);
+        if changed.is_empty() && !imaged && !other {
             return;
         }
         if self.styles.styles.len() > COMPACT_AT {
@@ -522,6 +650,9 @@ impl GhosttyEngine {
         for index in changed {
             self.changed_at[index] = self.frame_no;
         }
+        if imaged {
+            self.images_changed_at = self.frame_no;
+        }
     }
 
     /// Up to `want` rows of history from `from`, read by scrolling the
@@ -530,6 +661,7 @@ impl GhosttyEngine {
         let first = self.history.first;
         let mut styles = StyleTable::new();
         let mut rows: Vec<Row> = Vec::with_capacity(want);
+        let mut drawn = Vec::new();
         let mut bytes = 0;
         while rows.len() < want && bytes < PAGE_ROW_BYTES {
             let at = from.0 + rows.len() as u64;
@@ -538,6 +670,15 @@ impl GhosttyEngine {
                 .scroll_viewport(ScrollViewport::Row(offset))
                 .expect(GHOSTTY);
             let snapshot = self.render.update(&self.terminal).expect(GHOSTTY);
+            // The viewport's first row is page row `rows.len()`.
+            images::read(
+                &snapshot,
+                &mut self.image_iter,
+                &self.terminal,
+                &mut self.keys,
+                i32::try_from(rows.len()).expect("a page of at most MAX_PAGE_ROWS rows"),
+                &mut drawn,
+            );
             let mut lines = self.row_iter.update(&snapshot).expect(GHOSTTY);
             let mut y = 0;
             while let Some(row) = lines.next() {
@@ -564,7 +705,9 @@ impl GhosttyEngine {
             generation: self.history.generation,
             from,
             styles: styles.entries(Self::style_ids(&rows)),
+            images: images::finish(drawn, rows.len()),
             rows,
+            image_rev: self.history.image_rev,
         }
     }
 
@@ -573,6 +716,7 @@ impl GhosttyEngine {
     fn cut(&mut self) {
         self.frame_no += 1;
         self.changed_at.fill(self.frame_no);
+        self.images_changed_at = self.frame_no;
         self.cut_at = self.frame_no;
     }
 
@@ -661,7 +805,11 @@ impl VtEngine for GhosttyEngine {
             history: self.history,
             styles: self.styles.entries(Self::style_ids(&self.lines)),
             lines: self.lines.clone(),
-            images: Vec::new(),
+            cell_px: CellPx {
+                width: u16::try_from(CELL_PX.0).expect("a cell of at most u16 pixels"),
+                height: u16::try_from(CELL_PX.1).expect("a cell of at most u16 pixels"),
+            },
+            images: self.images.clone(),
         }
     }
 
@@ -695,7 +843,7 @@ impl VtEngine for GhosttyEngine {
             history: self.history,
             styles,
             changed,
-            images: None,
+            images: (self.images_changed_at > sent).then(|| self.images.clone()),
         }))
     }
 

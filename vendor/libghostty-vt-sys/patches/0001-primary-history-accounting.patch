@@ -129,6 +129,51 @@ index e10a273..c8836c7 100644
              removed += first_rows;
          }
  
+diff --git a/src/terminal/c/abi/symbols.txt b/src/terminal/c/abi/symbols.txt
+index ba07c2b..79692fc 100644
+--- a/src/terminal/c/abi/symbols.txt
++++ b/src/terminal/c/abi/symbols.txt
+@@ -184,6 +184,7 @@ ghostty_terminal_grid_ref_track
+ ghostty_terminal_new
+ ghostty_terminal_paste
+ ghostty_terminal_point_from_grid_ref
++ghostty_terminal_primary_history
+ ghostty_terminal_reset
+ ghostty_terminal_resize
+ ghostty_terminal_scroll_viewport
+diff --git a/src/terminal/c/abi/x86_64-linux-gnu.json b/src/terminal/c/abi/x86_64-linux-gnu.json
+index 9ca95d3..001db4e 100644
+--- a/src/terminal/c/abi/x86_64-linux-gnu.json
++++ b/src/terminal/c/abi/x86_64-linux-gnu.json
+@@ -1661,6 +1661,28 @@
+         }
+       }
+     },
++    "GhosttyTerminalHistory": {
++      "kind": "struct",
++      "size": 24,
++      "align": 8,
++      "fields": {
++        "pruned_rows": {
++          "offset": 0,
++          "size": 8,
++          "type": "u64"
++        },
++        "revision": {
++          "offset": 8,
++          "size": 8,
++          "type": "u64"
++        },
++        "scrollback_rows": {
++          "offset": 16,
++          "size": 8,
++          "type": "u64"
++        }
++      }
++    },
+     "GhosttyTerminalSemanticPrompt": {
+       "kind": "struct",
+       "size": 48,
 diff --git a/src/terminal/c/main.zig b/src/terminal/c/main.zig
 index 151439d..88ba514 100644
 --- a/src/terminal/c/main.zig

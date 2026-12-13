@@ -9,14 +9,17 @@
 //!   rows pruned at the top are forgotten.
 //! - A page that contradicts itself, or the terminal's width, is dropped
 //!   and not asked again until the view moves.
+//! - A page's images are those of the `image_rev` it was read at: when
+//!   history's moves on, its rows stay and its images are not shown, and
+//!   it is asked again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use core_schema::ids::StyleId;
-use core_schema::term::{History, Row, RowId, RowsRefused, Style, TermRows};
+use core_schema::term::{History, ImageDraw, Row, RowId, RowsRefused, Style, TermRows};
 
-use crate::term::{add_styles, check_row};
+use crate::term::{add_styles, check_images, check_row};
 
 /// Rows a page holds, and the alignment of what is asked.
 pub const PAGE: u16 = 128;
@@ -29,6 +32,9 @@ pub struct Page {
     pub from: RowId,
     pub rows: Vec<Row>,
     pub styles: BTreeMap<StyleId, Style>,
+    /// Drawn over the page's rows, the first being row 0.
+    pub images: Vec<ImageDraw>,
+    pub image_rev: u64,
 }
 
 impl Page {
@@ -96,6 +102,25 @@ impl Backlog {
         page.rows.get(at).map(|row| (row, &page.styles))
     }
 
+    /// The images over rows `from..to`, each with the row its geometry
+    /// counts from: those of pages read at the current `image_rev`.
+    #[must_use]
+    pub fn images(&self, from: RowId, to: RowId) -> Vec<(RowId, &ImageDraw)> {
+        let Some(history) = self.history else {
+            return Vec::new();
+        };
+        let first = self
+            .pages
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(start, _)| *start);
+        self.pages
+            .range(first..to)
+            .filter(|(_, page)| page.end() > from.0 && page.image_rev == history.image_rev)
+            .flat_map(|(start, page)| page.images.iter().map(move |image| (*start, image)))
+            .collect()
+    }
+
     /// The view shows rows `from..to`: what to ask for so the rows around
     /// it are at hand. Pages far from it are let go.
     pub fn look(&mut self, from: RowId, to: RowId) -> Vec<Ask> {
@@ -113,18 +138,19 @@ impl Backlog {
         while start < hi {
             let end = (start + page).min(hi);
             let mut at = start.max(lo);
-            // Past what is held from the page's start.
+            // Past what is held, images current, from the page's start.
+            let current = |page: &Page| page.image_rev == history.image_rev;
             while at < end {
                 match self.pages.range(..=RowId(at)).next_back() {
-                    Some((_, held)) if held.end() > at => at = held.end(),
+                    Some((_, held)) if held.end() > at && current(held) => at = held.end(),
                     _ => break,
                 }
             }
             if at < end && !self.asked.contains(&RowId(at)) && !self.failed.contains(&RowId(at)) {
                 let stop = self
                     .pages
-                    .range(RowId(at)..RowId(end))
-                    .next()
+                    .range(RowId(at + 1)..RowId(end))
+                    .find(|(_, page)| current(page))
                     .map_or(end, |(from, _)| from.0);
                 self.asked.insert(RowId(at));
                 asks.push(Ask {
@@ -168,6 +194,7 @@ impl Backlog {
         let mut styles = BTreeMap::new();
         let sound = fits
             && !rows.rows.is_empty()
+            && check_images(&rows.images).is_ok()
             && add_styles(&mut styles, rows.styles).is_ok()
             && rows
                 .rows
@@ -181,6 +208,8 @@ impl Backlog {
             from: rows.from,
             rows: rows.rows,
             styles,
+            images: rows.images,
+            image_rev: rows.image_rev,
         };
         let end = page.end();
         self.pages
@@ -204,6 +233,7 @@ mod tests {
             generation,
             first: RowId(first),
             top: RowId(top),
+            image_rev: 0,
         }
     }
 
@@ -239,6 +269,35 @@ mod tests {
                     attrs: 0,
                 },
             }],
+            images: Vec::new(),
+            image_rev: 0,
+        }
+    }
+
+    fn image(row: i32) -> ImageDraw {
+        use core_schema::ids::ImageKey;
+        use core_schema::term::{CellRect, ImageLayer, ImageRect};
+        ImageDraw {
+            key: ImageKey([7; 32]),
+            image_width: 10,
+            image_height: 20,
+            source: ImageRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 20,
+            },
+            x: 0,
+            y: row * 20,
+            width: 10,
+            height: 20,
+            clip: CellRect {
+                col: 0,
+                row,
+                cols: 1,
+                rows: 1,
+            },
+            layer: ImageLayer::BelowText,
         }
     }
 
@@ -357,5 +416,53 @@ mod tests {
             asks[1].from,
             Err(RowsRefused::Unavailable("alternate screen".to_owned()))
         ));
+    }
+
+    #[test]
+    fn images_of_another_revision_are_hidden_and_asked_again() {
+        let mut backlog = Backlog::default();
+        backlog.follow(history(1, 0, 128), COLS);
+        let asks = backlog.look(RowId(0), RowId(10));
+        assert_eq!(asks.len(), 1);
+        let mut first = page(1, 0, 128);
+        first.images.push(image(3));
+        assert!(backlog.took(RowId(0), Ok(first)));
+        assert_eq!(backlog.images(RowId(0), RowId(10)), [(RowId(0), &image(3))]);
+        assert_eq!(backlog.look(RowId(0), RowId(10)), []);
+
+        // An image in history was deleted: the rows stay, the images go
+        // until the page is read again.
+        backlog.follow(
+            History {
+                image_rev: 1,
+                ..history(1, 0, 128)
+            },
+            COLS,
+        );
+        assert_eq!(backlog.row(RowId(5)).unwrap().0, &row("5"));
+        assert_eq!(backlog.images(RowId(0), RowId(10)), []);
+        let again = backlog.look(RowId(0), RowId(10));
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].from, again[0].count), (RowId(0), 128));
+        let mut second = page(1, 0, 128);
+        second.image_rev = 1;
+        assert!(backlog.took(RowId(0), Ok(second)));
+        assert_eq!(backlog.images(RowId(0), RowId(10)), []);
+        assert_eq!(backlog.look(RowId(0), RowId(10)), []);
+
+        // A page read before the frames said so is read again.
+        let mut late = page(1, 0, 128);
+        late.images.push(image(1));
+        assert!(backlog.took(RowId(0), Ok(late)));
+        assert_eq!(backlog.images(RowId(0), RowId(10)), []);
+        assert_eq!(backlog.look(RowId(0), RowId(10)).len(), 1);
+
+        // A page whose image is drawn from outside itself is refused.
+        let mut bad = page(1, 0, 128);
+        bad.image_rev = 1;
+        let mut broken = image(2);
+        broken.source.width = 11;
+        bad.images.push(broken);
+        assert!(!backlog.took(RowId(0), Ok(bad)));
     }
 }

@@ -4,7 +4,7 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{BlobHash, StyleId, TermId};
+use crate::ids::{ImageKey, StyleId, TermId};
 
 /// The most columns or rows a terminal may have.
 pub const MAX_DIM: u16 = 1000;
@@ -16,6 +16,13 @@ pub const MAX_PAGE_ROWS: u16 = 512;
 pub const PAGE_ROW_BYTES: usize = 256 << 10;
 /// The longest link target a row carries; a longer one is not a link.
 pub const MAX_URI: usize = 2048;
+/// The most placements, other than placeholder cells, drawn in one window;
+/// the topmost are kept.
+pub const MAX_IMAGE_PLACEMENTS: usize = 256;
+/// The most runs of placeholder cells drawn in one window.
+pub const MAX_IMAGE_RUNS: usize = 1024;
+/// The most images drawn in one window.
+pub const MAX_IMAGE_DRAWS: usize = MAX_IMAGE_PLACEMENTS + MAX_IMAGE_RUNS;
 
 /// What a client sends on Ch2.
 ///
@@ -128,7 +135,9 @@ pub struct TermSnapshot {
     pub styles: Vec<StyleEntry>,
     /// Exactly `rows` lines.
     pub lines: Vec<Row>,
-    pub images: Vec<ImagePlacement>,
+    pub cell_px: CellPx,
+    /// The screen's images, at most [`MAX_IMAGE_DRAWS`].
+    pub images: Vec<ImageDraw>,
 }
 
 /// Changes from frame `base_frame`; dropped unless the receiver is exactly at
@@ -144,8 +153,9 @@ pub struct TermDiff {
     /// Every style the changed rows use, whatever the receiver saw before.
     pub styles: Vec<StyleEntry>,
     pub changed: Vec<ChangedRow>,
-    /// `None` when placements are unchanged.
-    pub images: Option<Vec<ImagePlacement>>,
+    /// The screen's images when they changed (`Some([])` when the last
+    /// one went), else `None`.
+    pub images: Option<Vec<ImageDraw>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -168,6 +178,10 @@ pub struct History {
     pub first: RowId,
     /// The screen's top row.
     pub top: RowId,
+    /// Changes when the images drawn in history may have: one deleted or
+    /// sent again, or one placed there. The images of a page read at
+    /// another value are out of date; its rows are not.
+    pub image_rev: u64,
 }
 
 /// A row's number, from the first row the terminal ever had.
@@ -196,6 +210,11 @@ pub struct TermRows {
     pub from: RowId,
     pub rows: Vec<Row>,
     pub styles: Vec<StyleEntry>,
+    /// The images drawn over these rows, the page's first row being row 0,
+    /// at most [`MAX_IMAGE_DRAWS`].
+    pub images: Vec<ImageDraw>,
+    /// The `History::image_rev` the images were read at.
+    pub image_rev: u64,
 }
 
 /// Why history rows were not served; the bounds are the history now.
@@ -358,13 +377,82 @@ impl TermModes {
     pub const ALT_SCROLL: u32 = 1 << 10;
 }
 
+/// The size of a cell in the host's pixels, which image geometry is in.
+/// Programs are told the same size, so they size their images for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
-pub struct ImagePlacement {
-    pub blob: BlobHash,
+pub struct CellPx {
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Where an image is drawn relative to the text. A window is drawn from
+/// the bottom up: `BelowBackground` images, cell backgrounds, `BelowText`
+/// images, text, `AboveText` images; within a layer, in list order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ImageLayer {
+    BelowBackground,
+    BelowText,
+    AboveText,
+}
+
+/// A rectangle in an image's own pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ImageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Cells of a window: rows from the window's first, negative above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct CellRect {
     pub col: u16,
-    /// May be negative when the image is partly scrolled off the top.
     pub row: i32,
     pub cols: u16,
     pub rows: u16,
-    pub z: i32,
+}
+
+/// An image drawn in a window of a terminal: the screen, or a page of
+/// history. Positions are in the host's pixels ([`CellPx`]) from the top
+/// left of the window's first row, and may be negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ImageDraw {
+    /// The image's pixels, fetched over Bulk.
+    pub key: ImageKey,
+    /// The image's size in its own pixels.
+    pub image_width: u32,
+    pub image_height: u32,
+    /// The part of the image drawn.
+    pub source: ImageRect,
+    /// Where `source` is drawn, scaled to fill it. The pieces of one
+    /// placement drawn over placeholder cells share this rectangle and
+    /// differ in `clip`, so they meet exactly.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// The only cells it is drawn in (and only within the window).
+    pub clip: CellRect,
+    pub layer: ImageLayer,
+}
+
+impl ImageDraw {
+    /// Whether it is drawable: sizes not zero, `source` within the image.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let s = self.source;
+        self.width > 0
+            && self.height > 0
+            && self.clip.cols > 0
+            && self.clip.rows > 0
+            && s.width > 0
+            && s.height > 0
+            && s.x
+                .checked_add(s.width)
+                .is_some_and(|r| r <= self.image_width)
+            && s.y
+                .checked_add(s.height)
+                .is_some_and(|b| b <= self.image_height)
+    }
 }

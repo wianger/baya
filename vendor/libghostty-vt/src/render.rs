@@ -1925,11 +1925,51 @@ impl ImageIteration<'_, '_> {
         .map(|v| v.try_into().map_err(|_| Error::Unsupported))
         .transpose()
     }
+
+    /// Kitty graphics virtual placements only: where this run sits in its
+    /// virtual placement's grid. With it, a renderer places the whole
+    /// virtual placement once and clips each run from it, so the runs of
+    /// one image meet exactly; each run's own source and destination are
+    /// rounded on their own.
+    ///
+    /// Returns `None` for other kinds and protocols. (Added by Collie's
+    /// patch 0003.)
+    pub fn kitty_virtual(&self) -> Result<Option<VirtualRun>> {
+        let Some(col) = self.get_optional(ffi::RenderStateImageData::KITTY_VIRTUAL_COL)? else {
+            return Ok(None);
+        };
+        let row = self.get(ffi::RenderStateImageData::KITTY_VIRTUAL_ROW)?;
+        let columns = self.get(ffi::RenderStateImageData::KITTY_VIRTUAL_COLUMNS)?;
+        let rows = self.get(ffi::RenderStateImageData::KITTY_VIRTUAL_ROWS)?;
+        Ok(Some(VirtualRun {
+            col,
+            row,
+            columns,
+            rows,
+        }))
+    }
 }
 
 //---------------------------
 // Auxiliary types
 //---------------------------
+
+/// Where a run of Kitty placeholder cells sits in its virtual placement:
+/// see [`ImageIteration::kitty_virtual`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualRun {
+    /// The column of the grid that the run's first cell shows; each
+    /// following cell shows the next column.
+    pub col: u32,
+    /// The row of the grid that the run shows.
+    pub row: u32,
+    /// The grid's width in cells: the columns the placement asked for, or
+    /// those the image needs. The image is fitted into the grid keeping
+    /// its aspect, centred.
+    pub columns: u32,
+    /// The grid's height in cells, likewise.
+    pub rows: u32,
+}
 
 /// Cursor viewport position information.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

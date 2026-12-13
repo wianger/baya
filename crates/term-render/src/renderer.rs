@@ -1277,6 +1277,7 @@ mod tests {
             generation: 7,
             first: RowId(0),
             top: RowId(top),
+            image_rev: 0,
         }
     }
 
@@ -1305,6 +1306,8 @@ mod tests {
                     id: StyleId(0),
                     style: live.styles[&StyleId(0)],
                 }],
+                images: Vec::new(),
+                image_rev: 0,
             })
         ));
 

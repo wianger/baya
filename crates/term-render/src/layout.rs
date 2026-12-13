@@ -639,9 +639,14 @@ pub(crate) mod tests {
                 generation: 0,
                 first: core_schema::term::RowId(0),
                 top: core_schema::term::RowId(0),
+                image_rev: 0,
             },
             styles: table,
             lines,
+            cell_px: core_schema::term::CellPx {
+                width: 10,
+                height: 20,
+            },
             images: Vec::new(),
         }
     }

@@ -1,0 +1,344 @@
+//! Kitty graphics as Collie sends them (design §5): the render state's
+//! image list made into one draw list per window, in host pixels.
+//!
+//! - Images are named by [`ImageKey`], hashed once per image generation
+//!   (Ghostty never reuses one, so the generation alone names the pixels).
+//! - A placement drawn over placeholder cells is placed whole, once, from
+//!   where its runs sit in its grid, and each run is clipped from it: the
+//!   runs of one image meet exactly, where each run's own rounded geometry
+//!   would leave seams.
+//! - The list is in painter's order (layer, z, image, placement, row,
+//!   column), at most [`MAX_IMAGE_PLACEMENTS`] placements and
+//!   [`MAX_IMAGE_RUNS`] runs of placeholder cells, the topmost kept.
+//! - History's images are fingerprinted when the storage changes, and a
+//!   new fingerprint moves `History::image_rev`.
+
+use std::collections::HashMap;
+
+use core_schema::ids::ImageKey;
+use core_schema::term::{
+    CellRect, ImageDraw, ImageLayer, ImageRect, MAX_IMAGE_PLACEMENTS, MAX_IMAGE_RUNS,
+};
+use libghostty_vt::Terminal;
+use libghostty_vt::kitty::graphics::{ImageFormat, PlacementIterator};
+use libghostty_vt::point::Space;
+use libghostty_vt::render::{self, ImageIterator, Snapshot};
+
+use crate::{CELL_PX, GHOSTTY};
+
+/// The keys of images seen, by image generation.
+#[derive(Debug, Default)]
+pub(crate) struct Keys {
+    by_generation: HashMap<u64, Keyed>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Keyed {
+    key: ImageKey,
+    width: u32,
+    height: u32,
+}
+
+/// Generations remembered before they are all forgotten: hashing again is
+/// cheaper than knowing which went.
+const KEYS_KEPT: usize = 4096;
+
+impl Keys {
+    /// The key of image `id` at `generation`, unless its pixels are not
+    /// all there.
+    fn of(&mut self, terminal: &Terminal<'static>, id: u32, generation: u64) -> Option<Keyed> {
+        if let Some(keyed) = self.by_generation.get(&generation) {
+            return Some(*keyed);
+        }
+        let graphics = terminal.kitty_graphics().expect(GHOSTTY);
+        let image = graphics.image(id)?;
+        if image.generation().expect(GHOSTTY) != generation {
+            return None;
+        }
+        let pixels = image.data().expect(GHOSTTY)?;
+        let (width, height) = (
+            image.width().expect(GHOSTTY),
+            image.height().expect(GHOSTTY),
+        );
+        let format: u8 = match image.format().expect(GHOSTTY) {
+            ImageFormat::Gray => 1,
+            ImageFormat::GrayAlpha => 2,
+            ImageFormat::Rgb => 3,
+            ImageFormat::Rgba => 4,
+            // Stored pixels are decoded; anything else is not drawn.
+            _ => return None,
+        };
+        let mut hash = blake3::Hasher::new();
+        hash.update(&width.to_le_bytes());
+        hash.update(&height.to_le_bytes());
+        hash.update(&[format]);
+        hash.update(pixels);
+        let keyed = Keyed {
+            key: ImageKey(*hash.finalize().as_bytes()),
+            width,
+            height,
+        };
+        if self.by_generation.len() >= KEYS_KEPT {
+            self.by_generation.clear();
+        }
+        self.by_generation.insert(generation, keyed);
+        Some(keyed)
+    }
+}
+
+/// A draw with what orders it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Ordered {
+    order: (u8, i32, u32, u32, i32, u16),
+    run: bool,
+    draw: ImageDrawKey,
+}
+
+/// [`ImageDraw`] made orderable for deduplication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImageDrawKey(ImageDraw);
+
+impl PartialOrd for ImageDrawKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ImageDrawKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let at = |d: &ImageDraw| {
+            (
+                d.key,
+                (d.x, d.y, d.width, d.height),
+                (d.source.x, d.source.y, d.source.width, d.source.height),
+                (d.clip.col, d.clip.row, d.clip.cols, d.clip.rows),
+            )
+        };
+        at(&self.0).cmp(&at(&other.0))
+    }
+}
+
+/// Adds what the snapshot's images draw to `out`, a viewport row `r`
+/// being window row `r + shift`.
+pub(crate) fn read(
+    snapshot: &Snapshot<'static, '_>,
+    iterator: &mut ImageIterator<'static>,
+    terminal: &Terminal<'static>,
+    keys: &mut Keys,
+    shift: i32,
+    out: &mut Vec<Ordered>,
+) {
+    let (cw, ch) = CELL_PX;
+    let mut entries = iterator.update(snapshot).expect(GHOSTTY);
+    while let Some(entry) = entries.next() {
+        if entry.protocol().expect(GHOSTTY) != render::ImageProtocol::Kitty {
+            continue;
+        }
+        let id = entry.image_id().expect(GHOSTTY);
+        let Some(keyed) = keys.of(terminal, id, entry.image_generation().expect(GHOSTTY)) else {
+            continue;
+        };
+        let col = entry.viewport_col().expect(GHOSTTY);
+        let row = entry.viewport_row().expect(GHOSTTY).saturating_add(shift);
+        let cols = entry.grid_cols().expect(GHOSTTY);
+        let rows = entry.grid_rows().expect(GHOSTTY);
+        let virtual_run = entry.kitty_virtual().expect(GHOSTTY);
+        let Some((x, y, width, height, source)) = (match virtual_run {
+            Some(run) => whole_placement(run, keyed, col, row),
+            None => Some((
+                i64::from(col) * i64::from(cw) + i64::from(entry.cell_offset_x().expect(GHOSTTY)),
+                i64::from(row) * i64::from(ch) + i64::from(entry.cell_offset_y().expect(GHOSTTY)),
+                u64::from(entry.pixel_width().expect(GHOSTTY)),
+                u64::from(entry.pixel_height().expect(GHOSTTY)),
+                ImageRect {
+                    x: entry.source_x().expect(GHOSTTY),
+                    y: entry.source_y().expect(GHOSTTY),
+                    width: entry.source_width().expect(GHOSTTY),
+                    height: entry.source_height().expect(GHOSTTY),
+                },
+            )),
+        }) else {
+            continue;
+        };
+        // Columns left of the window are cut from the clip, not the image.
+        let first = col.max(0);
+        let last = col.saturating_add(i32::try_from(cols).unwrap_or(i32::MAX));
+        let (Ok(x), Ok(y), Ok(width), Ok(height), Ok(clip_col), Ok(clip_cols), Ok(clip_rows)) = (
+            i32::try_from(x),
+            i32::try_from(y),
+            u32::try_from(width),
+            u32::try_from(height),
+            u16::try_from(first),
+            u16::try_from(last - first),
+            u16::try_from(rows),
+        ) else {
+            continue;
+        };
+        let draw = ImageDraw {
+            key: keyed.key,
+            image_width: keyed.width,
+            image_height: keyed.height,
+            source,
+            x,
+            y,
+            width,
+            height,
+            clip: CellRect {
+                col: clip_col,
+                row,
+                cols: clip_cols,
+                rows: clip_rows,
+            },
+            layer: match entry.layer().expect(GHOSTTY) {
+                render::ImageLayer::BelowBackground => ImageLayer::BelowBackground,
+                render::ImageLayer::BelowText => ImageLayer::BelowText,
+                render::ImageLayer::AboveText => ImageLayer::AboveText,
+            },
+        };
+        if !draw.is_valid() {
+            continue;
+        }
+        let layer = match draw.layer {
+            ImageLayer::BelowBackground => 0,
+            ImageLayer::BelowText => 1,
+            ImageLayer::AboveText => 2,
+        };
+        out.push(Ordered {
+            order: (
+                layer,
+                entry.z().expect(GHOSTTY),
+                id,
+                entry.kitty_placement_id().expect(GHOSTTY).unwrap_or(0),
+                row,
+                clip_col,
+            ),
+            run: virtual_run.is_some(),
+            draw: ImageDrawKey(draw),
+        });
+    }
+}
+
+/// Where the whole virtual placement of a run at window cell (`col`,
+/// `row`) is drawn, fitted in its grid as Ghostty fits a direct one (patch
+/// 0002): centred, keeping its aspect. `None` for an empty grid or image.
+fn whole_placement(
+    run: render::VirtualRun,
+    keyed: Keyed,
+    col: i32,
+    row: i32,
+) -> Option<(i64, i64, u64, u64, ImageRect)> {
+    let (cw, ch) = CELL_PX;
+    let (bw, bh) = (
+        u64::from(run.columns) * u64::from(cw),
+        u64::from(run.rows) * u64::from(ch),
+    );
+    let (iw, ih) = (u64::from(keyed.width), u64::from(keyed.height));
+    if bw == 0 || bh == 0 || iw == 0 || ih == 0 {
+        return None;
+    }
+    let (w, h) = if iw * bh > bw * ih {
+        (bw, (bw * ih / iw).max(1))
+    } else {
+        ((bh * iw / ih).max(1), bh)
+    };
+    let left = i64::from(col) - i64::from(run.col);
+    let top = i64::from(row) - i64::from(run.row);
+    Some((
+        left * i64::from(cw) + i64::try_from((bw - w) / 2).ok()?,
+        top * i64::from(ch) + i64::try_from((bh - h) / 2).ok()?,
+        w,
+        h,
+        ImageRect {
+            x: 0,
+            y: 0,
+            width: keyed.width,
+            height: keyed.height,
+        },
+    ))
+}
+
+/// The draw list of a window of `rows` rows: what reaches it, in painter's
+/// order, once each, the topmost kept within the bounds.
+pub(crate) fn finish(mut all: Vec<Ordered>, rows: usize) -> Vec<ImageDraw> {
+    let rows = i64::try_from(rows).unwrap_or(i64::MAX);
+    all.retain(|o| {
+        let clip = o.draw.0.clip;
+        i64::from(clip.row) < rows && i64::from(clip.row) + i64::from(clip.rows) > 0
+    });
+    all.sort();
+    all.dedup();
+    let (mut placements, mut runs) = (0, 0);
+    let mut kept: Vec<ImageDraw> = all
+        .into_iter()
+        .rev()
+        .filter(|o| {
+            let count = if o.run { &mut runs } else { &mut placements };
+            *count += 1;
+            *count
+                <= if o.run {
+                    MAX_IMAGE_RUNS
+                } else {
+                    MAX_IMAGE_PLACEMENTS
+                }
+        })
+        .map(|o| o.draw.0)
+        .collect();
+    kept.reverse();
+    kept
+}
+
+/// What decides the images drawn in history: every placement that starts
+/// there (at its row's number, `pruned` rows having gone before history's
+/// first), and every one placed by placeholder cells (which may be there).
+pub(crate) fn history_fingerprint(
+    terminal: &Terminal<'static>,
+    placements: &mut PlacementIterator<'static>,
+    pruned: u64,
+) -> [u8; 32] {
+    let graphics = terminal.kitty_graphics().expect(GHOSTTY);
+    let mut seen: Vec<[u64; 16]> = Vec::new();
+    let mut iteration = placements.update(&graphics).expect(GHOSTTY);
+    while let Some(p) = iteration.next() {
+        let id = p.image_id().expect(GHOSTTY);
+        let Some(image) = graphics.image(id) else {
+            continue;
+        };
+        let at = match p.rect(&image).expect(GHOSTTY) {
+            Some(rect) => match terminal
+                .point_from_grid_ref(rect.start(), Space::History)
+                .expect(GHOSTTY)
+            {
+                Some(at) => [u64::from(at.x), pruned + u64::from(at.y)],
+                // On the screen: not in history.
+                None => continue,
+            },
+            None => [u64::MAX; 2],
+        };
+        seen.push([
+            u64::from(id),
+            u64::from(p.placement_id().expect(GHOSTTY)),
+            image.generation().expect(GHOSTTY),
+            u64::from(p.is_virtual().expect(GHOSTTY)),
+            at[0],
+            at[1],
+            u64::from(p.columns().expect(GHOSTTY)),
+            u64::from(p.rows().expect(GHOSTTY)),
+            u64::from(p.x_offset().expect(GHOSTTY)),
+            u64::from(p.y_offset().expect(GHOSTTY)),
+            u64::from(p.source_x().expect(GHOSTTY)),
+            u64::from(p.source_y().expect(GHOSTTY)),
+            u64::from(p.source_width().expect(GHOSTTY)),
+            u64::from(p.source_height().expect(GHOSTTY)),
+            u64::from(p.z().expect(GHOSTTY).cast_unsigned()),
+            0,
+        ]);
+    }
+    seen.sort_unstable();
+    let mut hash = blake3::Hasher::new();
+    for one in &seen {
+        for value in one {
+            hash.update(&value.to_le_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
+}

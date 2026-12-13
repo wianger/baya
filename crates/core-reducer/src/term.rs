@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    Cursor, History, ImagePlacement, MAX_URI, Row, Style, StyleEntry, TermDiff, TermFrame,
-    TermModes, TermSnapshot,
+    CellPx, Cursor, History, ImageDraw, MAX_IMAGE_DRAWS, MAX_URI, Row, Style, StyleEntry, TermDiff,
+    TermFrame, TermModes, TermSnapshot,
 };
 
 /// The authoritative screen as last received.
@@ -23,7 +23,8 @@ pub struct Screen {
     pub history: History,
     pub styles: BTreeMap<StyleId, Style>,
     pub lines: Vec<Row>,
-    pub images: Vec<ImagePlacement>,
+    pub cell_px: CellPx,
+    pub images: Vec<ImageDraw>,
 }
 
 /// Terminal state on the receiving side: nothing until the first snapshot.
@@ -108,6 +109,9 @@ impl Terminal {
         next.modes = diff.modes;
         next.history = diff.history;
         if let Some(images) = diff.images {
+            if let Err(why) = check_images(&images) {
+                return (self, TermOutcome::Rejected(why));
+            }
             next.images = images;
         }
         (Self { screen: Some(next) }, TermOutcome::Applied)
@@ -128,6 +132,10 @@ fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
     }
     check_cursor(s.cursor, s.cols, s.rows)?;
     check_history(s.history)?;
+    if s.cell_px.width == 0 || s.cell_px.height == 0 {
+        return Err("cells without a size");
+    }
+    check_images(&s.images)?;
     Ok(Screen {
         term_id: s.term_id,
         frame_no: s.frame_no,
@@ -138,8 +146,20 @@ fn validate_snapshot(s: TermSnapshot) -> Result<Screen, &'static str> {
         history: s.history,
         styles,
         lines: s.lines,
+        cell_px: s.cell_px,
         images: s.images,
     })
+}
+
+/// A window's images: within [`MAX_IMAGE_DRAWS`], each drawable.
+pub(crate) fn check_images(images: &[ImageDraw]) -> Result<(), &'static str> {
+    if images.len() > MAX_IMAGE_DRAWS {
+        return Err("too many images");
+    }
+    if !images.iter().all(ImageDraw::is_valid) {
+        return Err("an image drawn from outside itself");
+    }
+    Ok(())
 }
 
 /// Style IDs are immutable once defined: redefining one differently would
