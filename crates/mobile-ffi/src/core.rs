@@ -798,6 +798,40 @@ impl CollieCore {
         self.ask(host, Ask::Search { query, limit })
     }
 
+    /// Lists the sessions `agent` keeps itself on `host` (`only`: those of
+    /// one directory), each with the session it already is there.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn importable(
+        &self,
+        host: &str,
+        agent: String,
+        only: Option<String>,
+    ) -> Result<u64, CoreError> {
+        self.ask(host, Ask::Importable { agent, only })
+    }
+
+    /// Makes a session of `host`'s of one `agent` keeps, with its history;
+    /// answered with the session, once it is live.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn import(
+        &self,
+        host: &str,
+        agent: String,
+        agent_session: String,
+    ) -> Result<u64, CoreError> {
+        self.ask(
+            host,
+            Ask::Import {
+                agent,
+                agent_session,
+            },
+        )
+    }
+
     /// Decides an approval: `option` is one of its options' IDs, `None`
     /// cancels it.
     ///

@@ -248,6 +248,20 @@ class Collie private constructor(
         limit: Int = SEARCH_LIMIT,
     ) = ask { core.search(host, query, limit.toUInt()) }
 
+    /** The sessions [agent] keeps itself on [host] ([only]: one directory's). */
+    suspend fun importable(
+        host: String,
+        agent: String,
+        only: String? = null,
+    ) = ask { core.importable(host, agent, only) }
+
+    /** Makes a session of [host]'s of [agentSession], with its history; [Outcome.Created] once it is live. */
+    suspend fun import(
+        host: String,
+        agent: String,
+        agentSession: String,
+    ) = ask { core.import(host, agent, agentSession) }
+
     /** Decides [approval]: [choice] is one of its choices' IDs, `null` cancels it. */
     suspend fun resolve(
         approval: Approval,

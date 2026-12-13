@@ -83,6 +83,16 @@ pub enum Ask {
         query: String,
         limit: u32,
     },
+    /// The sessions an agent of the host keeps itself.
+    Importable {
+        agent: String,
+        only: Option<String>,
+    },
+    /// One of them, as a session of the host's.
+    Import {
+        agent: String,
+        agent_session: String,
+    },
     Resolve {
         session: SessionId,
         request_id: RequestId,
@@ -862,6 +872,14 @@ impl<D: Dialer> State<D> {
             Ask::Resume { session } => Request::Resume { session },
             Ask::Delete { session } => Request::Delete { session },
             Ask::Search { query, limit } => Request::Search { query, limit },
+            Ask::Importable { agent, only } => Request::Importable { agent, only },
+            Ask::Import {
+                agent,
+                agent_session,
+            } => Request::Import {
+                agent,
+                agent_session,
+            },
             Ask::Resolve {
                 session,
                 request_id,

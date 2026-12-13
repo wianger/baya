@@ -26,6 +26,13 @@
     <string name="new_base">Base revision (default HEAD)</string>
     <string name="new_prompt">First prompt (optional)</string>
     <string name="new_start">Start</string>
+    <string name="new_import">Import</string>
+    <string name="import_close_first">Close the session in the agent\'s own app first: both would write to it.</string>
+    <string name="import_asking">Asking the agent…</string>
+    <string name="import_none">This agent keeps no sessions of its own.</string>
+    <string name="import_more">The agent keeps more sessions than it could list at once.</string>
+    <string name="import_undated">No date</string>
+    <string name="import_imported">Imported</string>
     <string name="inbox_by_host">By host</string>
     <string name="inbox_recent">Recent</string>
     <string name="inbox_waiting">Waiting on you</string>

@@ -25,6 +25,13 @@
     <string name="new_base">基准修订（默认 HEAD）</string>
     <string name="new_prompt">第一条提示（可选）</string>
     <string name="new_start">开始</string>
+    <string name="new_import">导入</string>
+    <string name="import_close_first">请先在 Agent 自己的应用中关闭这个会话：两边会同时写入它。</string>
+    <string name="import_asking">正在询问 Agent…</string>
+    <string name="import_none">这个 Agent 没有保存自己的会话。</string>
+    <string name="import_more">Agent 保存的会话超出了一次能列出的数量。</string>
+    <string name="import_undated">无日期</string>
+    <string name="import_imported">已导入</string>
     <string name="inbox_by_host">按主机</string>
     <string name="inbox_recent">最近</string>
     <string name="inbox_waiting">等你处理</string>

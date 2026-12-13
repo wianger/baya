@@ -48,7 +48,13 @@ import dev.wianger.collie.ui.Field
 import dev.wianger.collie.ui.SegmentedPill
 import kotlinx.coroutines.launch
 
-/** Starts a session: which host, which agent, where, and what first. */
+/** Where a new session comes from. */
+private enum class Source { Directory, Worktree, Import }
+
+/**
+ * Starts a session: which host, which agent, where, and what first; or
+ * imports one the agent keeps itself.
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun NewSessionSheet(
@@ -59,7 +65,8 @@ internal fun NewSessionSheet(
 ) {
     var host by remember { mutableStateOf(hosts.first()) }
     var agent by remember { mutableStateOf(host.agents.first()) }
-    var worktree by remember { mutableStateOf(false) }
+    var source by remember { mutableStateOf(Source.Directory) }
+    val worktree = source == Source.Worktree
     val directory = rememberTextFieldState()
     val repo = rememberTextFieldState(host.repos.firstOrNull().orEmpty())
     val base = rememberTextFieldState()
@@ -112,24 +119,31 @@ internal fun NewSessionSheet(
                 }
             }
             SegmentedPill(
-                listOf(stringResource(R.string.new_directory), stringResource(R.string.new_worktree)),
-                selected = if (worktree) 1 else 0,
+                listOf(
+                    stringResource(R.string.new_directory),
+                    stringResource(R.string.new_worktree),
+                    stringResource(R.string.new_import),
+                ),
+                selected = source.ordinal,
                 onSelect = {
-                    worktree = it == 1
+                    source = Source.entries[it]
                     error = null
                 },
             )
-            // Where the session works: a directory, or a new worktree of a repository.
+            // Where the session works: a directory, a new worktree of a
+            // repository, or where the agent's own session did.
             AnimatedContent(
-                worktree,
+                source,
                 transitionSpec = {
                     fadeIn(tween(CollieMotion.FADE_STANDARD_MS)) togetherWith
                         fadeOut(tween(CollieMotion.FADE_FAST_MS))
                 },
                 label = "place",
-            ) { inWorktree ->
+            ) { shown ->
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (inWorktree) {
+                    if (shown == Source.Import) {
+                        ImportPane(collie, host, agent, onOpen = { onCreated(host.id, it) })
+                    } else if (shown == Source.Worktree) {
                         if (host.repos.isNotEmpty()) {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -171,6 +185,7 @@ internal fun NewSessionSheet(
                     }
                 }
             }
+            if (source == Source.Import) return@Column
             Field(
                 prompt,
                 stringResource(R.string.new_prompt),
