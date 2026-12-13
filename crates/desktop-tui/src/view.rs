@@ -28,7 +28,7 @@ const FOLDED_OUTPUT: usize = 3;
 /// it, the width or its folding changed.
 #[derive(Debug, Default)]
 pub struct Painter {
-    highlighter: Highlighter,
+    pub(crate) highlighter: Highlighter,
     items: std::collections::HashMap<String, Laid>,
     /// The items drawn this frame; the rest are forgotten after it.
     drawn: std::collections::HashSet<String>,
@@ -113,6 +113,12 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         return;
     }
     sessions(frame, desk, list);
+    if let Some(changes) = &desk.changes {
+        crate::changes::draw(frame, changes, session, &mut painter.highlighter);
+        self::footer(frame, desk, footer);
+        painter.sweep();
+        return;
+    }
     if let Some(search) = &desk.search {
         self::search(frame, desk, search, session);
         self::footer(frame, desk, footer);
@@ -795,6 +801,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Terminals => "↑↓ choose · Enter watch or start · Tab terminal · Ctrl+T agents",
         Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",
         Focus::Search => "Type to search every session · ↑↓ choose · Enter open · Esc close",
+        Focus::Changes => "↑↓ file · PgUp/PgDn ^u/^d scroll · r list again · Esc close",
     };
     if desk.focus == Focus::Shell {
         frame.render_widget(Paragraph::new(Line::from(hints).dim()), area);
@@ -808,7 +815,9 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         spans.push(Span::raw(" · Ctrl+C stop"));
     }
     if desk.pane == Pane::Agents {
-        spans.push(Span::raw(" · Ctrl+F search · Ctrl+T terminals"));
+        spans.push(Span::raw(
+            " · Ctrl+F search · Ctrl+G changes · Ctrl+T terminals",
+        ));
     }
     spans.push(Span::raw(" · Ctrl+Q quit"));
     frame.render_widget(Paragraph::new(Line::from(spans).dim()), area);

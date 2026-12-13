@@ -29,6 +29,7 @@ term-vt = { path = "../term-vt" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
+vcs = { path = "../vcs" }
 
 
 [dev-dependencies]

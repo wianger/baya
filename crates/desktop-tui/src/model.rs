@@ -30,6 +30,8 @@ pub enum Focus {
     Shell,
     /// The search box and its hits.
     Search,
+    /// A session's changes.
+    Changes,
 }
 
 /// The most hits a search shows.
@@ -111,6 +113,20 @@ pub enum Effect {
     Search {
         asked: u64,
         query: String,
+    },
+    /// Lists a session's changes; the answer comes to [`Desk::listed`].
+    ListChanges {
+        asked: u64,
+        source: core_schema::collab::ChangesSource,
+    },
+    /// Reads one file's patch of a listing as of `at`; the answer comes to
+    /// [`Desk::patched`].
+    ReadPatch {
+        asked: u64,
+        source: core_schema::collab::ChangesSource,
+        at: String,
+        path: String,
+        from: Option<String>,
     },
 }
 
@@ -281,6 +297,10 @@ pub struct Desk {
     pub shell: Option<Shell>,
     /// The search, while it is open.
     pub search: Option<Search>,
+    /// A session's changes, while they are shown.
+    pub changes: Option<crate::changes::Changes>,
+    /// The last thing asked outside: answers to older ones are dropped.
+    pub(crate) asked: u64,
     /// What went wrong lately, newest last.
     pub troubles: Vec<String>,
     /// How the timeline's cursor item lay at the last frame.
@@ -322,6 +342,8 @@ impl Default for Desk {
             term_cursor: 0,
             shell: None,
             search: None,
+            changes: None,
+            asked: 0,
             troubles: Vec::new(),
             shown: None,
             quit: false,
@@ -443,12 +465,16 @@ impl Desk {
         if self.focus == Focus::Search {
             return self.search_key(key);
         }
+        if self.focus == Focus::Changes {
+            return self.changes_key(key);
+        }
         match key.code {
             KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
                 self.search.get_or_insert_with(Search::default);
                 self.focus = Focus::Search;
                 return Vec::new();
             }
+            KeyCode::Char('g') if ctrl && self.pane == Pane::Agents => return self.open_changes(),
             KeyCode::Char('t') if ctrl => {
                 (self.pane, self.focus) = match self.pane {
                     Pane::Agents => (Pane::Terminals, Focus::Terminals),
@@ -499,6 +525,7 @@ impl Desk {
             Focus::Terminals => self.terminals_key(key),
             Focus::Shell => self.shell_key(key),
             Focus::Search => self.search_key(key),
+            Focus::Changes => self.changes_key(key),
         }
     }
 

@@ -975,6 +975,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "vcs",
 ]
 
 [[package]]

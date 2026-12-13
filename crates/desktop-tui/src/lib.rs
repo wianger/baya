@@ -7,6 +7,7 @@
 //!   says what should happen outside as effects.
 //! - [`view`]: draws the model.
 
+pub mod changes;
 pub mod diff;
 pub mod feed;
 pub mod highlight;

@@ -2,11 +2,13 @@
 //! terminal, read and driven without collied (design §10).
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine as _;
 use core_ports::{RunSpec, VtEngine as _};
+use core_schema::bulk::MAX_PATCH;
+use core_schema::collab::{ChangesSource, FileChange};
 use core_schema::event::{Block, BlockContent, Decision};
 use core_schema::ids::TermId;
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, UnixMillis};
@@ -162,6 +164,10 @@ enum Happened {
     Terms(News),
     /// The answer to a search.
     Found(u64, Result<Vec<core_ports::SearchHit>, String>),
+    /// A listing of a session's changes: as of what state, and its files.
+    Listed(u64, Result<(String, Vec<FileChange>), String>),
+    /// A file's patch, and whether it was cut.
+    Patched(u64, Result<(String, bool), String>),
     /// A call to a worker failed.
     Failed(String),
     /// What was typed for a session was not taken.
@@ -316,6 +322,11 @@ async fn run(
                     desk.found(asked, hits);
                     Vec::new()
                 }
+                Happened::Listed(asked, listed) => desk.listed(asked, listed),
+                Happened::Patched(asked, patch) => {
+                    desk.patched(asked, patch);
+                    Vec::new()
+                }
                 Happened::Failed(why) => {
                     desk.trouble(why);
                     Vec::new()
@@ -366,6 +377,33 @@ async fn run(
                                 e => format!("The search index cannot be read: {e}"),
                             });
                             let _ = tx.send(Happened::Found(asked, hits));
+                        });
+                    }
+                    Effect::ListChanges { asked, source } => {
+                        let tx = outside.tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Happened::Listed(asked, list_changes(&source)));
+                        });
+                    }
+                    Effect::ReadPatch {
+                        asked,
+                        source,
+                        at,
+                        path,
+                        from,
+                    } => {
+                        let tx = outside.tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let dir = Path::new(&source.dir);
+                            let patch = vcs::patch(
+                                dir,
+                                (&source.base, &at),
+                                (&path, from.as_deref()),
+                                MAX_PATCH,
+                            )
+                            .map(|p| (String::from_utf8_lossy(&p.text).into_owned(), p.cut))
+                            .map_err(|e| format!("The patch cannot be read: {e}"));
+                            let _ = tx.send(Happened::Patched(asked, patch));
                         });
                     }
                     effect => outside.carry_out(effect, &links, &mut desk),
@@ -420,7 +458,9 @@ impl Outside {
             Effect::Attach(_)
             | Effect::RunShell
             | Effect::ShellInput(_)
-            | Effect::Search { .. } => return,
+            | Effect::Search { .. }
+            | Effect::ListChanges { .. }
+            | Effect::ReadPatch { .. } => return,
             Effect::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over SSH too.
                 let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -510,6 +550,19 @@ impl Outside {
             }
         });
     }
+}
+
+/// A session's changes as they are now: the state they are of, and the
+/// files.
+fn list_changes(source: &ChangesSource) -> Result<(String, Vec<FileChange>), String> {
+    let dir = Path::new(&source.dir);
+    let at = match &source.landed {
+        Some(landed) => landed.clone(),
+        None => vcs::state(dir).map_err(|e| format!("The workspace cannot be read: {e}"))?,
+    };
+    let files = vcs::changes(dir, &source.base, &at)
+        .map_err(|e| format!("Its changes cannot be read: {e}"))?;
+    Ok((at, files))
 }
 
 #[cfg(test)]

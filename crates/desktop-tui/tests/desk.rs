@@ -1,7 +1,7 @@
 //! The desktop's model and what it draws, fed by hand.
 
 use core_ports::SessionOrigin;
-use core_schema::collab::{Workspace, WorkspaceMode};
+use core_schema::collab::{ChangeKind, ChangesSource, Entry, FileChange, Workspace, WorkspaceMode};
 use core_schema::event::{
     ApprovalContext, ApprovalKind, ApprovalOption, ApprovalRequested, Block, BlockContent, Event,
     MessageUpsert, Persisted, Role, ToolCallUpsert, ToolContent, ToolKind, ToolStatus,
@@ -589,4 +589,95 @@ fn a_refused_prompt_goes_back_into_the_input() {
     );
     let rows = screen(&desk, 80, 24);
     assert!(shows(&rows, "not sent"), "{rows:#?}");
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn changed(path: &str, lines: (u64, u64)) -> FileChange {
+    FileChange {
+        path: path.to_owned(),
+        from: None,
+        kind: ChangeKind::Modified,
+        entry: Entry::File,
+        was: None,
+        lines: Some(lines),
+    }
+}
+
+/// A session in no repository has no changes; one in a worktree lists its
+/// files, and the patch of the one under the cursor follows it.
+#[test]
+fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
+    let mut desk = Desk::default();
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    assert_eq!(desk.key(ctrl('g')), NONE);
+    assert!(
+        desk.troubles
+            .last()
+            .is_some_and(|t| t.contains("no repository"))
+    );
+
+    let mut worktree = origin(2);
+    worktree.workspace.mode = WorkspaceMode::Worktree;
+    worktree.workspace.base = Some("1a2b3c4d".to_owned());
+    desk.update(
+        Update::Loaded(Box::new(Loaded {
+            origin: worktree,
+            events: Vec::new(),
+            touched: UnixMillis(9),
+        })),
+        UnixMillis(9),
+    );
+    desk.selected = Some(id(2));
+    let source = ChangesSource {
+        dir: "/src/app2".to_owned(),
+        base: "1a2b3c4d".to_owned(),
+        landed: None,
+    };
+    let listing = desk.key(ctrl('g'));
+    let [
+        Effect::ListChanges {
+            asked,
+            source: asked_of,
+        },
+    ] = listing.as_slice()
+    else {
+        panic!("{listing:?}");
+    };
+    assert_eq!(asked_of, &source);
+    assert_eq!(desk.focus, Focus::Changes);
+
+    let files = vec![changed("src/lib.rs", (2, 1)), changed("README.md", (1, 0))];
+    let first = desk.listed(*asked, Ok(("tree1".to_owned(), files)));
+    let [
+        Effect::ReadPatch {
+            asked, at, path, ..
+        },
+    ] = first.as_slice()
+    else {
+        panic!("{first:?}");
+    };
+    assert_eq!((at.as_str(), path.as_str()), ("tree1", "src/lib.rs"));
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n-old\n+new\n+more\n";
+    desk.patched(*asked, Ok((patch.to_owned(), false)));
+    let rows = screen(&desk, 120, 20);
+    assert!(shows(&rows, "2 files +3 −1 since 1a2b3c4"), "{rows:#?}");
+    assert!(shows(&rows, "more"), "{rows:#?}");
+
+    // Down a file: its patch is asked for, an answer to the last dropped.
+    let next = desk.key(key(KeyCode::Down));
+    let [Effect::ReadPatch { path, .. }] = next.as_slice() else {
+        panic!("{next:?}");
+    };
+    assert_eq!(path, "README.md");
+    desk.patched(*asked, Ok(("late".to_owned(), false)));
+    assert!(!shows(&screen(&desk, 120, 20), "late"));
+
+    assert_eq!(desk.key(key(KeyCode::Esc)), NONE);
+    assert_eq!(
+        (desk.focus, desk.changes.is_none()),
+        (Focus::Sessions, true)
+    );
 }
