@@ -14,6 +14,7 @@ import dev.wianger.collie.ffi.ApprovalView
 import dev.wianger.collie.ffi.CollieCore
 import dev.wianger.collie.ffi.CoreException
 import dev.wianger.collie.ffi.CoreListener
+import dev.wianger.collie.ffi.FileView
 import dev.wianger.collie.ffi.HostView
 import dev.wianger.collie.ffi.RunAgentArg
 import dev.wianger.collie.ffi.RunView
@@ -29,9 +30,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
@@ -100,6 +104,10 @@ class Collie private constructor(
     private val uploads = Waiters<Got<String>>()
     private val blobs = Waiters<Got<ByteArray>>()
     private val patches = Waiters<Got<Patch>>()
+    private val files = Waiters<Got<FileRead>>()
+
+    /** Copies of files the viewer was opened on, by key: in memory only, as the logs they came from are kept. */
+    private val captured = java.util.concurrent.ConcurrentHashMap<String, Captured>()
     private val started = Waiters<Got<Int>>()
 
     private val killed = Waiters<Got<Unit>>()
@@ -380,6 +388,72 @@ class Collie private constructor(
             Got.Failed(e.message.orEmpty())
         }
 
+    private val forComposers = MutableStateFlow<Map<String, Draft>>(emptyMap())
+
+    /** Adds [draft] to the end of what [session]'s composer holds, once it is open. */
+    fun addToComposer(
+        host: String,
+        session: String,
+        draft: Draft,
+    ) = forComposers.update { waiting ->
+        val key = "$host/$session"
+        waiting + (key to (waiting[key]?.plus(draft) ?: draft))
+    }
+
+    /** What waits to be added to [session]'s composer; [tookForComposer] once it is. */
+    fun forComposer(
+        host: String,
+        session: String,
+    ): Flow<Draft?> = forComposers.map { it["$host/$session"] }.distinctUntilChanged()
+
+    fun tookForComposer(
+        host: String,
+        session: String,
+    ) = forComposers.update { it - "$host/$session" }
+
+    /** Holds [copy] for a viewer to open: the source it opens. */
+    fun capture(copy: Captured): FileSource.Captured {
+        val key =
+            java.util.UUID
+                .randomUUID()
+                .toString()
+        captured[key] = copy
+        return FileSource.Captured(key, copy.name)
+    }
+
+    /** The copy [source] holds, while it is held. */
+    fun captured(source: FileSource.Captured): Captured? = captured[source.key]
+
+    /**
+     * [source] read on [host] for a viewer: a text's lines around [line] when given, an image whole, or
+     * what a binary is. Stops when no one waits.
+     */
+    suspend fun readFile(
+        host: String,
+        source: FileSource,
+        line: Int? = null,
+    ): Got<FileRead> {
+        if (source is FileSource.Captured) {
+            val copy = captured[source.key] ?: return Got.Failed("This copy is no longer held: open it again.")
+            return Got.Ok(
+                FileRead(
+                    FileContent.Text(copy.text, 1, false),
+                    copy.text
+                        .toByteArray()
+                        .size
+                        .toLong(),
+                    false,
+                ),
+            )
+        }
+        val arg = source.toFfi() ?: return Got.Failed("Nothing to read.")
+        return try {
+            files.await(cancel = core::cancelFetch) { core.readFile(host, arg, line?.coerceAtLeast(1)?.toUInt()) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
+    }
+
     /** Decides [approval]: [choice] is one of its choices' IDs, `null` cancels it. */
     suspend fun resolve(
         approval: Approval,
@@ -656,6 +730,12 @@ class Collie private constructor(
             cut: Boolean,
             error: String?,
         ) = patches.settle(ticket, patch?.let { Got.Ok(Patch(it, cut)) } ?: Got.Failed(error.orEmpty()))
+
+        override fun onFile(
+            ticket: ULong,
+            file: FileView?,
+            error: String?,
+        ) = files.settle(ticket, file?.let { Got.Ok(it.toRead()) } ?: Got.Failed(error.orEmpty()))
     }
 
     companion object {

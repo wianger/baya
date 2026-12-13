@@ -48,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -72,6 +73,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.wianger.collie.core.Closed
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Entry
+import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.Phase
 import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.SessionState
@@ -97,6 +99,7 @@ fun SessionScreen(
     onBack: () -> Unit,
     onOpen: (host: String, session: String) -> Unit,
     onChanges: () -> Unit,
+    onView: (FileSource, line: Int?) -> Unit,
 ) {
     val model = viewModel(key = "$host/$session") { SessionViewModel(collie, host, session) }
     val state by model.state.collectAsStateWithLifecycle()
@@ -135,221 +138,242 @@ fun SessionScreen(
 
     val more by remember { derivedStateOf { list.canScrollForward } }
     val hairline by animateFloatAsState(if (more) 1f else 0f, tween(160), label = "hairline")
-    Scaffold(
-        topBar = {
-            Column {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                state.title ?: stringResource(R.string.session_untitled),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                listOfNotNull(hostLabel, agent, phase(state)).joinToString(" · "),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(painterResource(Icons.drawable.ic_arrow_left), stringResource(R.string.session_back))
-                        }
-                    },
-                    actions = {
-                        // Only live and settled sessions have anything to offer.
-                        if (state.phase == Phase.Live || state.phase == Phase.Settled) {
-                            IconButton(onClick = { menu = true }) {
-                                Icon(
-                                    painterResource(Icons.drawable.ic_ellipsis_vertical),
-                                    stringResource(R.string.session_more),
+    CompositionLocalProvider(LocalOpenFile provides onView) {
+        Scaffold(
+            topBar = {
+                Column {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text(
+                                    state.title ?: stringResource(R.string.session_untitled),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    listOfNotNull(hostLabel, agent, phase(state)).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            val live = state.phase == Phase.Live
-                            // A discarded worktree took its changes with it.
-                            if (state.closed !is Closed.Discarded) {
-                                DropdownMenuItem(text = { Text(stringResource(R.string.session_changes)) }, onClick = {
-                                    menu = false
-                                    onChanges()
-                                })
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = onBack) {
+                                Icon(
+                                    painterResource(Icons.drawable.ic_arrow_left),
+                                    stringResource(R.string.session_back),
+                                )
                             }
-                            if (live && state.config.isNotEmpty()) {
-                                DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
-                                    menu = false
-                                    settings = true
-                                })
-                            }
-                            if (live) {
-                                DropdownMenuItem(text = { Text(stringResource(R.string.session_abort)) }, onClick = {
-                                    menu = false
-                                    // Dropping queued prompts cannot be undone: asked first.
-                                    // With none queued it only stops the turn.
-                                    if (state.queued.isEmpty()) model.abort() else confirmAbort = true
-                                })
-                                DropdownMenuItem(text = {
-                                    Text(
-                                        stringResource(R.string.session_shut_down),
+                        },
+                        actions = {
+                            // Only live and settled sessions have anything to offer.
+                            if (state.phase == Phase.Live || state.phase == Phase.Settled) {
+                                IconButton(onClick = { menu = true }) {
+                                    Icon(
+                                        painterResource(Icons.drawable.ic_ellipsis_vertical),
+                                        stringResource(R.string.session_more),
                                     )
-                                }, onClick = {
-                                    menu = false
-                                    model.shutDown()
-                                })
+                                }
                             }
-                            if (state.phase == Phase.Settled) {
-                                // A closed session never runs again.
-                                if (state.closed == null) {
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                val live = state.phase == Phase.Live
+                                // A discarded worktree took its changes with it.
+                                if (state.closed !is Closed.Discarded) {
                                     DropdownMenuItem(text = {
                                         Text(
-                                            stringResource(R.string.session_resume),
+                                            stringResource(R.string.session_changes),
                                         )
                                     }, onClick = {
                                         menu = false
-                                        model.resume()
+                                        onChanges()
                                     })
                                 }
-                                DropdownMenuItem(text = { Text(stringResource(R.string.session_delete)) }, onClick = {
-                                    menu = false
-                                    confirmDelete = true
-                                })
+                                if (live && state.config.isNotEmpty()) {
+                                    DropdownMenuItem(text = {
+                                        Text(
+                                            stringResource(R.string.session_settings),
+                                        )
+                                    }, onClick = {
+                                        menu = false
+                                        settings = true
+                                    })
+                                }
+                                if (live) {
+                                    DropdownMenuItem(text = {
+                                        Text(
+                                            stringResource(R.string.session_abort),
+                                        )
+                                    }, onClick = {
+                                        menu = false
+                                        // Dropping queued prompts cannot be undone: asked first.
+                                        // With none queued it only stops the turn.
+                                        if (state.queued.isEmpty()) model.abort() else confirmAbort = true
+                                    })
+                                    DropdownMenuItem(text = {
+                                        Text(
+                                            stringResource(R.string.session_shut_down),
+                                        )
+                                    }, onClick = {
+                                        menu = false
+                                        model.shutDown()
+                                    })
+                                }
+                                if (state.phase == Phase.Settled) {
+                                    // A closed session never runs again.
+                                    if (state.closed == null) {
+                                        DropdownMenuItem(text = {
+                                            Text(
+                                                stringResource(R.string.session_resume),
+                                            )
+                                        }, onClick = {
+                                            menu = false
+                                            model.resume()
+                                        })
+                                    }
+                                    DropdownMenuItem(text = {
+                                        Text(
+                                            stringResource(R.string.session_delete),
+                                        )
+                                    }, onClick = {
+                                        menu = false
+                                        confirmDelete = true
+                                    })
+                                }
                             }
-                        }
-                    },
-                    colors =
-                        TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            scrolledContainerColor = MaterialTheme.colorScheme.background,
-                        ),
-                )
-                HorizontalDivider(
-                    Modifier.graphicsLayer { alpha = hairline },
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
+                        },
+                        colors =
+                            TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                scrolledContainerColor = MaterialTheme.colorScheme.background,
+                            ),
+                    )
+                    HorizontalDivider(
+                        Modifier.graphicsLayer { alpha = hairline },
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
+            },
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbar) },
+        ) { padding ->
+            // Index 0 is the newest entry (the list is reversed). The list keeps
+            // whatever item is in view when entries arrive, so while the user is
+            // at the newest one it is followed by hand; scrolling away stops that
+            // until they come back or send.
+            val devices = names.devices
+            val scope = rememberCoroutineScope()
+            val nearNewest = with(LocalDensity.current) { 24.dp.roundToPx() }
+            val atNewest by remember {
+                derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < nearNewest }
             }
-        },
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
-    ) { padding ->
-        // Index 0 is the newest entry (the list is reversed). The list keeps
-        // whatever item is in view when entries arrive, so while the user is
-        // at the newest one it is followed by hand; scrolling away stops that
-        // until they come back or send.
-        val devices = names.devices
-        val scope = rememberCoroutineScope()
-        val nearNewest = with(LocalDensity.current) { 24.dp.roundToPx() }
-        val atNewest by remember {
-            derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < nearNewest }
-        }
-        var follow by remember { mutableStateOf(true) }
-        LaunchedEffect(list) {
-            snapshotFlow { list.isScrollInProgress }.filter { !it }.collect { follow = atNewest }
-        }
-        val running = state.runningTurn != null
-        val shown =
-            remember(state.timeline, state.approvals.size, running) {
-                fold(state.timeline, asking = state.approvals.size, running = running)
+            var follow by remember { mutableStateOf(true) }
+            LaunchedEffect(list) {
+                snapshotFlow { list.isScrollInProgress }.filter { !it }.collect { follow = atNewest }
             }
-        // Sent, and the agent has said nothing yet.
-        val waiting = running && (state.timeline.lastOrNull()?.entry as? Entry.Message)?.role == Role.User
-        val newest = Triple(state.queued.lastOrNull()?.id, state.timeline.lastOrNull()?.key, waiting)
-        LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
+            val running = state.runningTurn != null
+            val shown =
+                remember(state.timeline, state.approvals.size, running) {
+                    fold(state.timeline, asking = state.approvals.size, running = running)
+                }
+            // Sent, and the agent has said nothing yet.
+            val waiting = running && (state.timeline.lastOrNull()?.entry as? Entry.Message)?.role == Role.User
+            val newest = Triple(state.queued.lastOrNull()?.id, state.timeline.lastOrNull()?.key, waiting)
+            LaunchedEffect(newest) { if (follow) list.animateScrollToItem(0) }
 
-        fun toNewest() {
-            follow = true
-            scope.launch { list.animateScrollToItem(0) }
-        }
-        // Backgrounds reach both edges; content keeps clear of a side
-        // cutout or navigation bar, as in landscape.
-        Column(
-            Modifier
-                .padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding())
-                .fillMaxSize()
-                .imePadding(),
-        ) {
-            if (state.phase == Phase.Loading ||
-                state.phase == Phase.Syncing
-            ) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+            fun toNewest() {
+                follow = true
+                scope.launch { list.animateScrollToItem(0) }
             }
-            Banner(state, onResume = model::resume, onStartHere = model::startHere)
-            Box(Modifier.weight(1f)) {
-                // Index 0 is the newest entry (the list is reversed). The list
-                // keeps whatever item is in view when entries arrive, so while
-                // the user is at the newest one it is followed by hand;
-                // scrolling away stops that until they come back or send.
-                LazyColumn(
-                    Modifier.fillMaxSize().windowInsetsPadding(sides()),
-                    state = list,
-                    reverseLayout = true,
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+            // Backgrounds reach both edges; content keeps clear of a side
+            // cutout or navigation bar, as in landscape.
+            Column(
+                Modifier
+                    .padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding())
+                    .fillMaxSize()
+                    .imePadding(),
+            ) {
+                if (state.phase == Phase.Loading ||
+                    state.phase == Phase.Syncing
                 ) {
-                    items(state.queued.asReversed(), key = { "q:${it.id}" }) { queued ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null),
-                        ) {
-                            Column(Modifier.padding(10.dp)) {
-                                Text(
-                                    stringResource(R.string.session_queued, queued.turn),
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                                Blocks(queued.blocks, collie)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                Banner(state, onResume = model::resume, onStartHere = model::startHere)
+                Box(Modifier.weight(1f)) {
+                    // Index 0 is the newest entry (the list is reversed). The list
+                    // keeps whatever item is in view when entries arrive, so while
+                    // the user is at the newest one it is followed by hand;
+                    // scrolling away stops that until they come back or send.
+                    LazyColumn(
+                        Modifier.fillMaxSize().windowInsetsPadding(sides()),
+                        state = list,
+                        reverseLayout = true,
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(state.queued.asReversed(), key = { "q:${it.id}" }) { queued ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null),
+                            ) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Text(
+                                        stringResource(R.string.session_queued, queued.turn),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                    Blocks(queued.blocks, collie)
+                                }
                             }
                         }
-                    }
-                    if (waiting) {
-                        item(key = "waiting") {
-                            WaitingDots(
-                                Modifier
-                                    .padding(vertical = 6.dp)
-                                    .animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                        if (waiting) {
+                            item(key = "waiting") {
+                                WaitingDots(
+                                    Modifier
+                                        .padding(vertical = 6.dp)
+                                        .animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                                )
+                            }
+                        }
+                        val growing = if (running) state.timeline.lastOrNull()?.key else null
+                        items(shown.asReversed(), key = { it.key }) { row ->
+                            ShownEntry(
+                                row,
+                                collie,
+                                remember(row, state.terminals) { RowTerminals(terminalsOf(row, state.terminals)) },
+                                devices,
+                                Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
+                                // The newest entry of a running turn may still be streaming.
+                                streaming = row.key == growing,
                             )
                         }
                     }
-                    val growing = if (running) state.timeline.lastOrNull()?.key else null
-                    items(shown.asReversed(), key = { it.key }) { row ->
-                        ShownEntry(
-                            row,
-                            collie,
-                            remember(row, state.terminals) { RowTerminals(terminalsOf(row, state.terminals)) },
-                            devices,
-                            Modifier.animateItem(fadeInSpec = fadeIn, placementSpec = null, fadeOutSpec = fadeOut),
-                            // The newest entry of a running turn may still be streaming.
-                            streaming = row.key == growing,
-                        )
-                    }
+                    Latest(
+                        // Not while following: an entry arriving moves the list a frame before it is followed.
+                        visible = !follow && !atNewest,
+                        streaming = state.runningTurn != null,
+                        onClick = ::toNewest,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                    )
                 }
-                Latest(
-                    // Not while following: an entry arriving moves the list a frame before it is followed.
-                    visible = !follow && !atNewest,
-                    streaming = state.runningTurn != null,
-                    onClick = ::toNewest,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-                )
-            }
-            if (state.phase == Phase.Live) {
-                Dock(
-                    model = model,
-                    state = state,
-                    pending = pending,
-                    answers = answers,
-                    sending = SessionViewModel.SEND in busy,
-                    agent = agent,
-                    onSettings = { settings = true }.takeIf { state.config.isNotEmpty() },
-                    onSent = ::toNewest,
-                    modifier =
-                        Modifier
-                            .windowInsetsPadding(sides())
-                            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
-                )
+                if (state.phase == Phase.Live) {
+                    Dock(
+                        model = model,
+                        state = state,
+                        pending = pending,
+                        answers = answers,
+                        sending = SessionViewModel.SEND in busy,
+                        agent = agent,
+                        onSettings = { settings = true }.takeIf { state.config.isNotEmpty() },
+                        onSent = ::toNewest,
+                        modifier =
+                            Modifier
+                                .windowInsetsPadding(sides())
+                                .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
+                    )
+                }
             }
         }
     }

@@ -24,12 +24,13 @@ use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, PatchOf, RunTerm, Update};
-use crate::files::{FilesView, MentionArg};
+use crate::files::{FileSourceArg, FileView, FilesView, MentionArg};
 use crate::runs::{RunAgentArg, RunSummaryView, RunView};
 use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
 use crate::views::{
     self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
 };
+use core_schema::bulk::FileSource;
 
 /// The core alive in this process, if any: one at a time.
 static CORE: Mutex<Weak<CollieCore>> = Mutex::new(Weak::new());
@@ -59,6 +60,8 @@ pub trait CoreListener: Send + Sync {
     fn on_blob(&self, ticket: u64, bytes: Option<Vec<u8>>, error: Option<String>);
     /// A file's patch (`cut` when the host cut it short), or why not.
     fn on_patch(&self, ticket: u64, patch: Option<String>, cut: bool, error: Option<String>);
+    /// A file read for a viewer, or why not.
+    fn on_file(&self, ticket: u64, file: Option<FileView>, error: Option<String>);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -702,6 +705,12 @@ impl Teller {
                     None,
                 ),
                 Err(why) => l.on_patch(ticket, None, false, Some(why)),
+            },
+            Update::FileRead { ticket, result } => match result {
+                Ok((bytes, end)) => {
+                    l.on_file(ticket, Some(crate::files::file_view(bytes, end)), None);
+                }
+                Err(why) => l.on_file(ticket, None, Some(why)),
             },
             Update::Uploaded { ticket, result } => match result {
                 Ok(hash) => l.on_uploaded(ticket, Some(hex(&hash.0)), None),
@@ -1349,9 +1358,46 @@ impl CollieCore {
         Ok(ticket)
     }
 
-    /// No one waits for the blob [`CollieCore::fetch_blob`] or the patch
-    /// [`CollieCore::fetch_patch`] returned `ticket` for any more: the host
-    /// stops sending it, and nothing is called for it.
+    /// Reads a file of `host` for a viewer: all of an image, a window of a
+    /// text's lines (holding line `around`, when given), or what a binary
+    /// is. It comes through [`CoreListener::on_file`] with the ticket
+    /// returned; [`CollieCore::cancel_fetch`] stops it.
+    ///
+    /// # Errors
+    /// An unknown host, or a malformed session.
+    pub fn read_file(
+        &self,
+        host: &str,
+        source: FileSourceArg,
+        around: Option<u32>,
+    ) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let source = match source {
+            FileSourceArg::Workspace {
+                session,
+                root,
+                path,
+            } => FileSource::Workspace {
+                session: self::session(&session)?,
+                root,
+                path,
+            },
+            FileSourceArg::Absolute { path } => FileSource::Absolute { path },
+            FileSourceArg::Revision { session, at, path } => FileSource::Revision {
+                session: self::session(&session)?,
+                at,
+                path,
+            },
+        };
+        let ticket = self.ticket();
+        self.engine.read_file(host, ticket, source, around);
+        Ok(ticket)
+    }
+
+    /// No one waits for the blob [`CollieCore::fetch_blob`], the patch
+    /// [`CollieCore::fetch_patch`] or the file [`CollieCore::read_file`]
+    /// returned `ticket` for any more: the host stops sending it, and
+    /// nothing is called for it.
     pub fn cancel_fetch(&self, ticket: u64) {
         self.engine.cancel_fetch(ticket);
     }

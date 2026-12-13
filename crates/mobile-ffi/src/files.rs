@@ -1,6 +1,7 @@
 //! A session's files as the phone's picker finds them, and a draft's
 //! mentions as the prompt's parts (polish G-4).
 
+use core_schema::bulk::{FileEnd, FileKind};
 use core_schema::control::FilesFound;
 use core_schema::event::BlockContent;
 use core_schema::prompt::{FileRef, Part};
@@ -123,6 +124,73 @@ pub(crate) fn draft_parts(text: &str, mentions: Vec<MentionArg>) -> Result<Vec<P
         parts.push(Part::Block(BlockContent::Text(text[from..].to_owned())));
     }
     Ok(parts)
+}
+
+/// A file a viewer opens.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FileSourceArg {
+    /// `path` under the session's root `root` (0 its workspace).
+    Workspace {
+        session: String,
+        root: u8,
+        path: String,
+    },
+    /// Any path of the host.
+    Absolute { path: String },
+    /// `path` as it was in `at`, a state of the session's reviewed changes.
+    Revision {
+        session: String,
+        at: String,
+        path: String,
+    },
+}
+
+/// What a file is, as a viewer shows it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FileContent {
+    /// Lines `first_line` on, `cut` short of the file's end.
+    Text {
+        text: String,
+        first_line: u32,
+        cut: bool,
+    },
+    Image {
+        bytes: Vec<u8>,
+        mime: String,
+    },
+    /// Nothing of it is shown, only what it is.
+    Binary {
+        mime: Option<String>,
+    },
+}
+
+/// A file read for a viewer.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FileView {
+    pub content: FileContent,
+    /// The whole file's bytes, when the host knows.
+    pub size: Option<u64>,
+    /// It changed while it was read: what shows may mix two versions.
+    pub changed: bool,
+}
+
+pub(crate) fn file_view(bytes: Vec<u8>, end: FileEnd) -> FileView {
+    let content = match end.kind {
+        FileKind::Text => FileContent::Text {
+            // The host sends UTF-8 cut on a character boundary.
+            text: String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            first_line: end.first_line,
+            cut: end.cut,
+        },
+        FileKind::Image { mime } => FileContent::Image { bytes, mime },
+        FileKind::Binary { mime } => FileContent::Binary { mime },
+    };
+    FileView {
+        content,
+        size: end.size,
+        changed: end.changed,
+    }
 }
 
 #[cfg(test)]

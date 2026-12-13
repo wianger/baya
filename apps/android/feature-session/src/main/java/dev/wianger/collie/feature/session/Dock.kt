@@ -421,6 +421,15 @@ private fun Composer(
         draft.set(back + draft.draft)
         model.tookUnsent()
     }
+    // What the viewer mentioned goes after what is typed.
+    LaunchedEffect(model) {
+        model.forComposer.collect { added ->
+            if (added != null) {
+                draft.set(draft.draft + added)
+                model.tookForComposer()
+            }
+        }
+    }
 
     // An `@` at the start of a word opens the picker; it follows the query
     // as it is typed and closes once the cursor leaves it.
@@ -460,7 +469,11 @@ private fun Composer(
     val stop = running && text.text.isBlank() && pending.isEmpty()
 
     Column(Modifier.animateContentSize(CollieMotion.StandardSize).padding(vertical = 2.dp)) {
-        FilePicker(picker) { hit ->
+        val open = LocalOpenFile.current
+        FilePicker(
+            picker,
+            onPreview = open?.let { { hit: PickHit -> it(hit.source(model.session), null) } },
+        ) { hit ->
             query?.let { draft.pick(it, hit) }
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }

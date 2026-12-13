@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.delete
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -139,6 +140,7 @@ internal class DraftState(
 @Composable
 internal fun FilePicker(
     picker: Picker?,
+    onPreview: ((PickHit) -> Unit)?,
     onPick: (PickHit) -> Unit,
 ) {
     var last by remember { mutableStateOf(picker) }
@@ -164,10 +166,10 @@ internal fun FilePicker(
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 264.dp)) {
                 if (shown.inPlay.isNotEmpty()) {
                     item(key = "in-play") { Heading(stringResource(R.string.picker_in_session)) }
-                    items(shown.inPlay, key = { "p" + it.key }) { FileRow(it, onPick) }
+                    items(shown.inPlay, key = { "p" + it.key }) { FileRow(it, onPreview, onPick) }
                     if (shown.hits.isNotEmpty()) item(key = "files") { Heading(stringResource(R.string.picker_files)) }
                 }
-                items(shown.hits, key = { "h" + it.key }) { FileRow(it, onPick) }
+                items(shown.hits, key = { "h" + it.key }) { FileRow(it, onPreview, onPick) }
                 if (shown.inPlay.isEmpty() && shown.hits.isEmpty() && !shown.waiting) {
                     item(key = "none") { Note(stringResource(R.string.picker_none)) }
                 }
@@ -199,6 +201,7 @@ private fun Note(text: String) =
 @Composable
 private fun FileRow(
     hit: PickHit,
+    onPreview: ((PickHit) -> Unit)?,
     onPick: (PickHit) -> Unit,
 ) {
     val cut = hit.path.trimEnd('/').let { p -> maxOf(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1 }
@@ -234,6 +237,17 @@ private fun FileRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.StartEllipsis,
+                )
+            }
+        }
+        // A file looked at before it is picked; a folder has nothing to show.
+        if (onPreview != null && !hit.dir) {
+            IconButton(onClick = { onPreview(hit) }, Modifier.size(36.dp)) {
+                Icon(
+                    painterResource(Icons.drawable.ic_eye),
+                    stringResource(R.string.picker_preview),
+                    Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

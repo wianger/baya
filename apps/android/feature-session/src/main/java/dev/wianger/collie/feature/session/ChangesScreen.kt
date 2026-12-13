@@ -66,6 +66,7 @@ import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.FileChange
 import dev.wianger.collie.core.FileEntry
 import dev.wianger.collie.core.FileKind
+import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.Landing
 import dev.wianger.collie.core.Liveness
 import dev.wianger.collie.core.WorkspaceMode
@@ -95,6 +96,7 @@ fun ChangesScreen(
     host: String,
     session: String,
     onBack: () -> Unit,
+    onView: (FileSource) -> Unit,
 ) {
     val model = viewModel(key = "changes/$host/$session") { ChangesViewModel(collie, host, session) }
     val listing by model.listing.collectAsStateWithLifecycle()
@@ -207,7 +209,9 @@ fun ChangesScreen(
                                 EmptyState(Icons.drawable.ic_file_diff, stringResource(R.string.changes_none))
                             }
                         } else {
-                            Files(shown, open, Tops(ended, landed, direct), list, model)
+                            Files(shown, open, Tops(ended, landed, direct), list, model) { at, path ->
+                                onView(FileSource.Revision(session, at, path))
+                            }
                         }
                 }
             }
@@ -264,6 +268,7 @@ private fun Files(
     tops: Tops,
     list: LazyListState,
     model: ChangesViewModel,
+    onView: (at: String, path: String) -> Unit,
 ) {
     val files = listed.changes.files
     // The next page as the end comes near, not when it is reached.
@@ -286,7 +291,11 @@ private fun Files(
         if (tops.direct) item(key = "direct") { DirectNote(Modifier.padding(bottom = 12.dp)) }
         itemsIndexed(files, key = { _, file -> file.path }) { i, file ->
             CardRow(first = i == 0, last = i == files.lastIndex && !listed.changes.more) {
-                FileRow(file, open[file.path], onClick = { model.toggle(file) })
+                FileRow(file, open[file.path], onClick = { model.toggle(file) }) {
+                    // As reviewed: a deleted file as it was at the base.
+                    val at = if (file.kind == FileKind.Deleted) listed.changes.base else listed.changes.at
+                    onView(at, file.path)
+                }
             }
         }
         if (listed.changes.more || listed.moreFailed != null) {
@@ -325,6 +334,7 @@ private fun FileRow(
     file: FileChange,
     shown: PatchState?,
     onClick: () -> Unit,
+    onView: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val colors = Tokens.colors
@@ -381,7 +391,7 @@ private fun FileRow(
                 tint = scheme.outline,
             )
         }
-        if (shown != null) PatchBlock(file, shown)
+        if (shown != null) PatchBlock(file, shown, onView)
     }
 }
 
@@ -460,6 +470,7 @@ private fun entryName(entry: FileEntry) =
 private fun PatchBlock(
     file: FileChange,
     shown: PatchState,
+    onView: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val colors = Tokens.colors
@@ -485,6 +496,7 @@ private fun PatchBlock(
                             else -> R.string.changes_no_lines
                         }
                     PatchNote(stringResource(why), scheme.onSurfaceVariant)
+                    ViewFile(onView)
                     return@Column
                 }
                 var limit by rememberSaveable(file.path) { mutableIntStateOf(PATCH_LINES) }
@@ -510,10 +522,21 @@ private fun PatchBlock(
                 } else if (shown.patch.cut) {
                     PatchNote(stringResource(R.string.changes_cut), scheme.onSurfaceVariant)
                 }
+                ViewFile(onView)
             }
         }
     }
 }
+
+/** Opens the whole file as it was reviewed. */
+@Composable
+private fun ViewFile(onView: () -> Unit) =
+    Text(
+        stringResource(R.string.changes_view_file),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onView).padding(horizontal = 10.dp, vertical = 8.dp),
+    )
 
 @Composable
 private fun PatchNote(

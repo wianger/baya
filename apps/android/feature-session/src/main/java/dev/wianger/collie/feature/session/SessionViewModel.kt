@@ -11,6 +11,7 @@ import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Draft
 import dev.wianger.collie.core.Entry
 import dev.wianger.collie.core.FileRef
+import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.FilesFound
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Outcome
@@ -66,6 +67,13 @@ data class PickHit(
     val matched: List<Int>,
 ) {
     val key: String get() = "$file"
+
+    /** What the viewer opens for it, in [session]. */
+    fun source(session: String): FileSource =
+        when (val f = file) {
+            is FileRef.Workspace -> FileSource.Workspace(session, f.root, f.path)
+            is FileRef.Absolute -> FileSource.Absolute(f.path)
+        }
 }
 
 /** What the `@` picker shows while a query is typed. */
@@ -129,6 +137,11 @@ class SessionViewModel(
 
     /** The `@` picker, while a query is typed. */
     val picker: StateFlow<Picker?> = pickerState.asStateFlow()
+
+    /** What the viewer mentioned for the composer to add. */
+    val forComposer = collie.forComposer(host, session)
+
+    fun tookForComposer() = collie.tookForComposer(host, session)
 
     /** Counts the queries asked: an answer to any but the last is dropped. */
     private var asked = 0L

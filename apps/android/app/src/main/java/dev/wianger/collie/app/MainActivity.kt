@@ -2,6 +2,7 @@ package dev.wianger.collie.app
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -42,13 +43,16 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import dev.wianger.collie.R
 import dev.wianger.collie.app.licences.LicencesScreen
 import dev.wianger.collie.core.Boot
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Highlights
 import dev.wianger.collie.core.Launch
@@ -59,6 +63,7 @@ import dev.wianger.collie.feature.inbox.RunScreen
 import dev.wianger.collie.feature.screen.DesktopScreen
 import dev.wianger.collie.feature.session.ChangesScreen
 import dev.wianger.collie.feature.session.SessionScreen
+import dev.wianger.collie.feature.session.ViewerScreen
 import dev.wianger.collie.feature.terminal.TerminalScreen
 import dev.wianger.collie.feature.terminal.TerminalsScreen
 import dev.wianger.collie.ui.CodeHighlighter
@@ -146,6 +151,61 @@ private fun changesRoute(
     session: String,
 ) = "changes/$host/$session"
 
+/** The viewer on [source], at [line], opened from session [from]: each part of it an argument. */
+private fun viewRoute(
+    host: String,
+    source: FileSource,
+    line: Int?,
+    from: String?,
+): String {
+    val args =
+        buildList {
+            fun put(
+                name: String,
+                value: Any,
+            ) = add("$name=${Uri.encode(value.toString())}")
+            put("path", source.path)
+            when (source) {
+                is FileSource.Workspace -> {
+                    put("kind", "workspace")
+                    put("session", source.session)
+                    put("root", source.root)
+                }
+                is FileSource.Absolute -> put("kind", "absolute")
+                is FileSource.Revision -> {
+                    put("kind", "revision")
+                    put("session", source.session)
+                    put("at", source.at)
+                }
+                is FileSource.Captured -> {
+                    put("kind", "captured")
+                    put("key", source.key)
+                }
+            }
+            line?.let { put("line", it) }
+            from?.let { put("from", it) }
+        }
+    return "view/$host?" + args.joinToString("&")
+}
+
+/** The source a viewer route names; `null` for one malformed. */
+private fun viewed(args: android.os.Bundle?): FileSource? {
+    val path = args?.getString("path") ?: return null
+    return when (args.getString("kind")) {
+        "workspace" ->
+            FileSource.Workspace(args.getString("session") ?: return null, args.getInt("root").coerceAtLeast(0), path)
+        "absolute" -> FileSource.Absolute(path)
+        "revision" ->
+            FileSource.Revision(
+                args.getString("session") ?: return null,
+                args.getString("at") ?: return null,
+                path,
+            )
+        "captured" -> FileSource.Captured(args.getString("key") ?: return null, path)
+        else -> null
+    }
+}
+
 private const val HOME = "home"
 
 private const val TAB_FADE_MS = 150
@@ -220,6 +280,11 @@ private fun App(
                             changesRoute(args?.getString("host").orEmpty(), args?.getString("session").orEmpty()),
                         )
                     },
+                    onView = { source, line ->
+                        navigator.navigate(
+                            viewRoute(args?.getString("host").orEmpty(), source, line, args?.getString("session")),
+                        )
+                    },
                 )
             }
         }
@@ -239,12 +304,51 @@ private fun App(
         }
         composable("changes/{host}/{session}") { back ->
             val args = back.arguments
+            val host = args?.getString("host").orEmpty()
+            val session = args?.getString("session").orEmpty()
             Pushed {
                 ChangesScreen(
                     collie,
-                    host = args?.getString("host").orEmpty(),
-                    session = args?.getString("session").orEmpty(),
+                    host = host,
+                    session = session,
                     onBack = { navigator.popBackStack() },
+                    onView = { navigator.navigate(viewRoute(host, it, null, session)) },
+                )
+            }
+        }
+        composable(
+            "view/{host}?kind={kind}&path={path}&session={session}&root={root}&at={at}&key={key}&line={line}&from={from}",
+            arguments =
+                listOf("kind", "path", "session", "at", "key", "from").map {
+                    navArgument(it) {
+                        type = NavType.StringType
+                        nullable = true
+                    }
+                } +
+                    listOf("root", "line").map {
+                        navArgument(it) {
+                            type = NavType.IntType
+                            defaultValue = -1
+                        }
+                    },
+        ) { back ->
+            val args = back.arguments
+            val host = args?.getString("host").orEmpty()
+            val from = args?.getString("from")
+            val source = viewed(args)
+            Pushed {
+                if (source == null) {
+                    navigator.popBackStack()
+                    return@Pushed
+                }
+                ViewerScreen(
+                    collie,
+                    host = host,
+                    source = source,
+                    line = args?.getInt("line")?.takeIf { it > 0 },
+                    session = from,
+                    onBack = { navigator.popBackStack() },
+                    onOpen = { navigator.navigate(viewRoute(host, it, null, from)) },
                 )
             }
         }

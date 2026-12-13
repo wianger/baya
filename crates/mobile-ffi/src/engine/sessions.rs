@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use core_reducer::backlog::Ask;
 use core_reducer::{LiveOutcome, Session, ViewChanges};
-use core_schema::bulk::{BulkBody, BulkDown, BulkUp, CHUNK, MAX_PATCH, MAX_UPLOAD};
+use core_schema::bulk::{
+    BulkBody, BulkDown, BulkUp, CHUNK, FileSource, MAX_FILE_IMAGE, MAX_FILE_TEXT, MAX_PATCH,
+    MAX_UPLOAD,
+};
 use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
 use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
@@ -100,6 +103,10 @@ enum Bulk {
         bytes: Vec<u8>,
     },
     Patch {
+        ticket: u64,
+        bytes: Vec<u8>,
+    },
+    File {
         ticket: u64,
         bytes: Vec<u8>,
     },
@@ -272,7 +279,45 @@ impl<D: Dialer> State<D> {
             Bulk::Patch { ticket, bytes } => {
                 self.patch_answered((host, down.id), ticket, bytes, down.body);
             }
+            Bulk::File { ticket, bytes } => {
+                self.file_answered((host, down.id), ticket, bytes, down.body);
+            }
         }
+    }
+
+    /// A piece of a file being read, its end, or why it cannot be had.
+    fn file_answered(
+        &mut self,
+        (host, id): (DeviceId, u32),
+        ticket: u64,
+        mut bytes: Vec<u8>,
+        body: BulkBody,
+    ) {
+        // The most a host sends of a file: an image whole.
+        let most = usize::try_from(MAX_FILE_IMAGE)
+            .unwrap_or(usize::MAX)
+            .max(MAX_FILE_TEXT);
+        let result = match body {
+            BulkBody::Chunk(chunk) => {
+                if bytes.len() + chunk.len() > most {
+                    self.cancel_bulk(host, id);
+                    Err(format!("the host sent more than {most} bytes"))
+                } else {
+                    bytes.extend_from_slice(&chunk);
+                    self.sessions
+                        .bulk
+                        .insert((host, id), Bulk::File { ticket, bytes });
+                    return;
+                }
+            }
+            BulkBody::FileEnd(end) => Ok((bytes, end)),
+            BulkBody::Failed(why) => Err(why),
+            other => {
+                log(&format!("{host} answered a file with {other:?}"));
+                Err("the host answered something else".to_owned())
+            }
+        };
+        self.tell(Update::FileRead { ticket, result });
     }
 
     /// A page of a session's log, or why it cannot be had.
@@ -401,6 +446,10 @@ impl<D: Dialer> State<D> {
                 result: Err(why.to_owned()),
             }),
             Bulk::Patch { ticket, .. } => self.tell(Update::Patched {
+                ticket: *ticket,
+                result: Err(why.to_owned()),
+            }),
+            Bulk::File { ticket, .. } => self.tell(Update::FileRead {
                 ticket: *ticket,
                 result: Err(why.to_owned()),
             }),
@@ -683,11 +732,41 @@ impl<D: Dialer> State<D> {
         }
     }
 
+    pub(super) fn read_file(
+        &mut self,
+        host: DeviceId,
+        ticket: u64,
+        source: FileSource,
+        around: Option<u32>,
+    ) {
+        let Some(link) = self.hosts.get(&host).and_then(|h| h.link.as_ref()) else {
+            return self.tell(Update::FileRead {
+                ticket,
+                result: Err(format!("{host} is not linked")),
+            });
+        };
+        self.sessions.next = self.sessions.next.wrapping_add(1);
+        let id = self.sessions.next;
+        if link.bulk.send(BulkUp::File { id, source, around }).is_ok() {
+            let bytes = Vec::new();
+            self.sessions
+                .bulk
+                .insert((host, id), Bulk::File { ticket, bytes });
+        } else {
+            self.tell(Update::FileRead {
+                ticket,
+                result: Err("the link to the host ended".to_owned()),
+            });
+        }
+    }
+
     pub(super) fn cancel_fetch(&mut self, ticket: u64) {
         let Some(&(host, id)) = self.sessions.bulk.iter().find_map(|(key, bulk)| {
             matches!(
                 bulk,
-                Bulk::Fetch { ticket: t, .. } | Bulk::Patch { ticket: t, .. } if *t == ticket
+                Bulk::Fetch { ticket: t, .. }
+                    | Bulk::Patch { ticket: t, .. }
+                    | Bulk::File { ticket: t, .. } if *t == ticket
             )
             .then_some(key)
         }) else {

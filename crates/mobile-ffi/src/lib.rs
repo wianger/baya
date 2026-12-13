@@ -18,7 +18,9 @@ mod views;
 pub use core::{
     Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, reset_hosts,
 };
-pub use files::{FileHitView, FileRefArg, FilesView, MentionArg};
+pub use files::{
+    FileContent, FileHitView, FileRefArg, FileSourceArg, FileView, FilesView, MentionArg,
+};
 pub use highlight::{CodeClass, CodeSpan, highlight_code};
 pub use keys::{KeyView, ModsView};
 pub use runs::{

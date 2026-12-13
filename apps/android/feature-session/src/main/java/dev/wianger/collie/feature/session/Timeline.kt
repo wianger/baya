@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -75,12 +76,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.wianger.collie.core.BlobRef
 import dev.wianger.collie.core.Block
+import dev.wianger.collie.core.Captured
 import dev.wianger.collie.core.ChoiceKind
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Entry
+import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.ToolOutput
+import dev.wianger.collie.core.pathOfFileUri
 import dev.wianger.collie.ui.BreathingDot
 import dev.wianger.collie.ui.CodeBlock
 import dev.wianger.collie.ui.CodeStyle
@@ -306,14 +310,38 @@ private fun BlockView(
                 Icons.drawable.ic_paperclip,
                 Modifier,
             )
-        is Block.Link -> Text(link(block.name, block.uri), style = MaterialTheme.typography.bodyMedium)
-        is Block.Resource ->
+        is Block.Link -> {
+            // A file of the host opens in the viewer; anything else is a link, never fetched unasked.
+            val open = LocalOpenFile.current
+            val path = pathOfFileUri(block.uri)
+            if (open != null && path != null) {
+                Quiet(
+                    block.name,
+                    Icons.drawable.ic_file_text,
+                    Modifier.clickable { open(FileSource.Absolute(path), null) },
+                )
+            } else {
+                Text(link(block.name, block.uri), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        is Block.Resource -> {
+            val open = LocalOpenFile.current
             Foldable(block.name, Icons.drawable.ic_paperclip, Modifier) {
                 when {
-                    block.text != null -> CodeBlock(block.text.orEmpty())
+                    block.text != null -> {
+                        CodeBlock(block.text.orEmpty())
+                        if (open != null) {
+                            // The copy that went with the prompt, beside the file as it is now.
+                            TextButton(onClick = {
+                                val current = pathOfFileUri(block.uri)?.let { FileSource.Absolute(it) }
+                                open(collie.capture(Captured(block.name, block.text.orEmpty(), current)), null)
+                            }) { Text(stringResource(R.string.viewer_open)) }
+                        }
+                    }
                     block.ref != null -> Quiet(size(block.ref?.size ?: 0), Icons.drawable.ic_paperclip, Modifier)
                 }
             }
+        }
         is Block.Skill -> Quiet("/${block.name}", Icons.drawable.ic_wrench, Modifier)
     }
 }
@@ -739,11 +767,36 @@ private fun ToolBody(
     terminals: Map<String, Entry.Command>,
 ) {
     if (call.locations.isNotEmpty()) {
-        Text(
-            call.locations.joinToString("\n") { it.shown },
-            style = CodeStyle,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        // Each place opens in the viewer at its line.
+        val open = LocalOpenFile.current
+        Column {
+            for (location in call.locations) {
+                Text(
+                    location.shown,
+                    style = CodeStyle,
+                    color =
+                        if (open !=
+                            null
+                        ) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    modifier =
+                        if (open != null) {
+                            Modifier
+                                .clickable {
+                                    open(
+                                        FileSource.Absolute(location.path),
+                                        location.line,
+                                    )
+                                }.padding(vertical = 2.dp)
+                        } else {
+                            Modifier
+                        },
+                )
+            }
+        }
     }
     call.input?.let { CodeBlock(it, language = stringResource(R.string.tool_input)) }
     for (output in call.output) {

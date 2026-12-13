@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use core_ports::{CloseReason, Transport};
+use core_schema::bulk::{FileEnd, FileSource};
 use core_schema::control::{
     ChangesFrom, Control, HostSession, KnownPeer, NewSession, Notice, PathKind, PeerRole,
     PendingApproval, Reply, Request, SessionCommand,
@@ -246,6 +247,11 @@ pub enum Update {
         ticket: u64,
         result: Result<Patch, String>,
     },
+    /// A file for a viewer, or why not.
+    FileRead {
+        ticket: u64,
+        result: Result<(Vec<u8>, FileEnd), String>,
+    },
 }
 
 /// Which file's patch of a session's changes.
@@ -303,6 +309,12 @@ pub(crate) enum Msg {
         host: DeviceId,
         ticket: u64,
         patch: PatchOf,
+    },
+    ReadFile {
+        host: DeviceId,
+        ticket: u64,
+        source: FileSource,
+        around: Option<u32>,
     },
     CancelFetch(u64),
     Term(terms::TermMsg),
@@ -454,6 +466,17 @@ impl Engine {
             host,
             ticket,
             patch,
+        });
+    }
+
+    /// Reads a file of the host for a viewer; it comes as
+    /// [`Update::FileRead`] with `ticket`.
+    pub fn read_file(&self, host: DeviceId, ticket: u64, source: FileSource, around: Option<u32>) {
+        self.send(Msg::ReadFile {
+            host,
+            ticket,
+            source,
+            around,
         });
     }
 
@@ -701,6 +724,12 @@ impl<D: Dialer> State<D> {
                 ticket,
                 patch,
             } => self.fetch_patch(host, ticket, patch),
+            Msg::ReadFile {
+                host,
+                ticket,
+                source,
+                around,
+            } => self.read_file(host, ticket, source, around),
             Msg::CancelFetch(ticket) => self.cancel_fetch(ticket),
             Msg::Term(msg) => self.term(msg),
             Msg::DialFailed { target, failure } => {
