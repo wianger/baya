@@ -354,3 +354,12 @@ Decided against: squash as the default landing (Gemini's): it loses the agent's 
 | ☐ | `Request::CreateRun{agents, repo, base, prompt}`: the base resolved once, the run's intent kept before any member starts; members are worktree sessions whose origin carries `run: (RunId, ordinal)`. Idempotent; members that fail are recorded with why, and the rest go on | `core-schema`, `store-sqlite`, `collied` | e2e |
 | ☐ | Phone: a run's members side by side (state, files changed, lines, final reply); land one, discard others by hand (never automatically) | `apps/android` | UI |
 
+Refined before building (Claude's proposal, GPT against the code, Gemini on the design, 2026-12-13):
+
+- A run is kept in its own `runs.db` (store-sqlite, collied its one writer): the whole request (agents with their counts, repository, the base resolved to a commit once, the branch it named, the prompt) and each member (ordinal, agent, a `SessionId` chosen before anything starts, its stage, why it failed). Not `index.db`, which stays derived; not origins alone, which cannot hold members that never started. Each member's origin also says its run and ordinal.
+- `RunId` is the client's: a retry with the same parameters answers what the first did; different parameters are refused. Worktrees are made one at a time (the repository's lock); workers launch beside each other. The reply comes once the intent is stored; members' progress follows as notices, so a run all of whose members failed is still seen.
+- A host that stops midway marks members not yet started failed when it comes back, never starting them unasked. `CancelRun` stops the members not yet started; started ones go on as sessions.
+- `Request::RunSummary` compares them on demand, off the daemon loop: each member's state, how its last turn ended, its last reply (an excerpt), its diff totals (a landed one's from the repository), how it ended for good.
+- Phone: agents chosen with a count each (the same agent twice is two samples); a run shows as one entry in the Inbox, its screen a vertical stack of members with the comparison at a glance, each opening onto its session and its changes. Landing and discarding stay per member, by hand.
+- Decided against: a pager of members (hides them from each other); the last reply on every inbox row (it cannot be rebuilt after a restart without reading logs, and grows every row); resuming unfinished members after a restart (spends the user's agents unasked); "discard the others" in one tap, for now: each discard is confirmed against what it loses.
+
