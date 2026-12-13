@@ -77,8 +77,10 @@ pub fn exact(root: &Path, path: &str) -> Option<Entry> {
     })
 }
 
-/// `relative` joined to `root`, refusing a way out (`..`, an absolute path).
-fn inside(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+/// `relative` (`/` or `\\` between its parts) joined to `root`, refusing a
+/// way out (`..`, a drive).
+#[must_use]
+pub fn inside(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
     let mut out = root.to_path_buf();
     for part in relative
         .split(['/', '\\'])

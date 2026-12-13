@@ -181,6 +181,24 @@ pub enum BlockContent {
 }
 
 impl BlockContent {
+    /// The block as plain text names it: its text, or `@name` for a file
+    /// or link; nothing for what has no name.
+    #[must_use]
+    pub fn plain(&self) -> Option<String> {
+        match self {
+            Self::Text(t) => Some(t.clone()),
+            Self::ResourceLink(link) => Some(format!("@{}", link.name)),
+            Self::Resource(r) => Some(format!(
+                "@{}",
+                r.name
+                    .as_deref()
+                    .unwrap_or_else(|| r.uri.rsplit('/').next().unwrap_or(&r.uri))
+            )),
+            Self::Skill(name) => Some(format!("/{name}")),
+            Self::Thinking(_) | Self::Image(_) | Self::Audio(_) => None,
+        }
+    }
+
     /// The streamable text of the block, if it has any.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
@@ -246,6 +264,9 @@ pub struct ResourceLink {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct Resource {
     pub uri: String,
+    /// What a person calls it (`src/a.rs` for a mention); an agent's own
+    /// resources have none.
+    pub name: Option<String>,
     pub mime: Option<String>,
     pub body: ResourceBody,
 }
@@ -643,6 +664,18 @@ pub struct AgentInfo {
     pub version: String,
     /// The ACP protocol version negotiated with it.
     pub protocol: u16,
+    /// What its prompts may hold besides text and links.
+    pub prompt: PromptSupport,
+}
+
+/// What an agent takes in a prompt besides text and resource links, which
+/// every ACP agent must take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct PromptSupport {
+    pub image: bool,
+    pub audio: bool,
+    /// Files' contents embedded in the prompt.
+    pub embedded: bool,
 }
 
 // ---------------------------------------------------------------- turns
@@ -847,6 +880,7 @@ mod tests {
                 id: BlockId(0),
                 content: BlockContent::Resource(Resource {
                     uri: "file:///a".to_owned(),
+                    name: None,
                     mime: None,
                     body: ResourceBody::Blob {
                         hash: BlobHash([5; 32]),

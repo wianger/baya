@@ -9,7 +9,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v2::{ConnectionTo, Responder, schema as v2};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
-use core_schema::event::{AgentInfo, Decision, Severity};
+use core_schema::event::{AgentInfo, Decision, PromptSupport, Severity};
 use core_schema::worker::ConfigValue;
 use tokio::sync::mpsc;
 
@@ -244,6 +244,18 @@ async fn run(
             title: initialized.info.title.clone(),
             version: initialized.info.version.clone(),
             protocol: 2,
+            prompt: {
+                let can = initialized
+                    .capabilities
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.prompt.as_ref());
+                PromptSupport {
+                    image: can.is_some_and(|p| p.image.is_some()),
+                    audio: can.is_some_and(|p| p.audio.is_some()),
+                    embedded: can.is_some_and(|p| p.embedded_context.is_some()),
+                }
+            },
         },
         agent_session: session_id,
         steering: Steering::Native,

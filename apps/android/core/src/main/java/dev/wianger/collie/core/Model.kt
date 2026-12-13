@@ -150,6 +150,8 @@ sealed interface Block {
 
     data class Resource(
         val uri: String,
+        /** What a person calls it: a mention's path, else the URI's last part. */
+        val name: String,
         val mime: String?,
         val text: String?,
         val ref: BlobRef?,

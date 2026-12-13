@@ -13,6 +13,7 @@ pub mod import;
 pub mod link;
 pub mod list;
 pub mod mcp;
+pub mod mention;
 pub mod patch;
 pub mod runtime;
 pub mod serve;

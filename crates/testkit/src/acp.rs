@@ -39,6 +39,9 @@ pub struct Script {
     /// The sessions it keeps itself, as `session/list` gives them, two to
     /// a page. With none, a v1 agent does not offer listing.
     pub kept: Vec<Kept>,
+    /// Its prompts take only text and links: no images, audio or
+    /// embedded files.
+    pub text_only: bool,
 }
 
 /// A session the fake keeps itself.
@@ -325,17 +328,27 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .and_then(|v| u16::try_from(v).ok());
                 self.log.offered.get_or_insert(offered.unwrap_or(0));
                 let result = match self.protocol {
-                    Protocol::V2 => json!({
-                        "protocolVersion": 2,
-                        "info": { "name": "fake-agent", "version": "1.0.0" },
-                        "capabilities": if self.script.no_stdio_mcp {
-                            json!({})
-                        } else {
-                            json!({ "session": { "mcp": { "stdio": {} } } })
-                        },
-                    }),
+                    Protocol::V2 => {
+                        let mut session = json!({});
+                        if !self.script.no_stdio_mcp {
+                            session["mcp"] = json!({ "stdio": {} });
+                        }
+                        if !self.script.text_only {
+                            session["prompt"] =
+                                json!({ "image": {}, "audio": {}, "embeddedContext": {} });
+                        }
+                        json!({
+                            "protocolVersion": 2,
+                            "info": { "name": "fake-agent", "version": "1.0.0" },
+                            "capabilities": { "session": session },
+                        })
+                    }
                     Protocol::V1 => {
                         let mut capabilities = json!({ "loadSession": true });
+                        if !self.script.text_only {
+                            capabilities["promptCapabilities"] =
+                                json!({ "image": true, "audio": true, "embeddedContext": true });
+                        }
                         if !self.script.kept.is_empty() {
                             capabilities["sessionCapabilities"] =
                                 json!({ "list": {}, "additionalDirectories": {} });

@@ -15,6 +15,7 @@ dependencies = [
  "dunce",
  "futures",
  "getrandom 0.4.3",
+ "host-files",
  "imagesize",
  "ipc-local",
  "proptest",

@@ -12,13 +12,12 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use core_schema::collab::{ChangeKind, Entry, FileChange};
 use core_schema::control::{ChangesFrom, Integration, NewSession, Place, Reply, SessionCommand};
 use core_schema::control::{Refusal, Refused};
-use core_schema::event::{
-    Block, BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody,
-};
+use core_schema::event::{BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
-    BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, RunId, SessionId, TermId, TurnId,
+    BlobHash, DeviceId, FenceEpoch, PromptId, RequestId, RunId, SessionId, TermId, TurnId,
 };
+use core_schema::prompt::Part;
 use core_schema::run::{NewRun, RunAgent};
 use core_schema::worker::ConfigValue;
 use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
@@ -524,18 +523,18 @@ pub struct Attachment {
     pub name: String,
 }
 
-/// A prompt's blocks: its text, if any, then each attachment, an image,
+/// A prompt's parts: its text, if any, then each attachment, an image,
 /// audio or an embedded file by its MIME type.
-fn blocks(text: String, attachments: Vec<Attachment>) -> Result<Vec<Block>, CoreError> {
-    let mut contents = Vec::new();
+fn parts(text: String, attachments: Vec<Attachment>) -> Result<Vec<Part>, CoreError> {
+    let mut parts = Vec::new();
     if !text.trim().is_empty() {
-        contents.push(BlockContent::Text(text));
+        parts.push(Part::Block(BlockContent::Text(text)));
     }
     for a in attachments {
         let blob = unhex(&a.blob)
             .map(BlobHash)
             .ok_or_else(|| invalid("blob", &a.blob))?;
-        contents.push(if a.mime.starts_with("image/") {
+        parts.push(Part::Block(if a.mime.starts_with("image/") {
             BlockContent::Image(ImageRef {
                 blob,
                 size: a.size,
@@ -551,23 +550,17 @@ fn blocks(text: String, attachments: Vec<Attachment>) -> Result<Vec<Block>, Core
             })
         } else {
             BlockContent::Resource(Resource {
-                uri: a.name,
+                uri: a.name.clone(),
+                name: Some(a.name),
                 mime: Some(a.mime),
                 body: ResourceBody::Blob {
                     hash: blob,
                     size: a.size,
                 },
             })
-        });
+        }));
     }
-    Ok(contents
-        .into_iter()
-        .zip(0..)
-        .map(|(content, id)| Block {
-            id: BlockId(id),
-            content,
-        })
-        .collect())
+    Ok(parts)
 }
 
 /// Dials hosts over the Tailnet: the phone's VPN carries plain TCP.
@@ -872,7 +865,7 @@ impl CollieCore {
             (None, Some(repo)) => Place::Worktree { repo, base },
             _ => return Err(invalid("place", "give a directory or a repository")),
         };
-        let prompt = blocks(prompt, attachments)?;
+        let prompt = parts(prompt, attachments)?;
         self.ask(
             host,
             Ask::Create(NewSession {
@@ -898,7 +891,7 @@ impl CollieCore {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
-        let content = blocks(text, attachments)?;
+        let content = parts(text, attachments)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).expect("the OS provides randomness");
         self.command(
@@ -923,7 +916,7 @@ impl CollieCore {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
-        let content = blocks(text, attachments)?;
+        let content = parts(text, attachments)?;
         self.command(
             host,
             session,
@@ -1248,7 +1241,7 @@ impl CollieCore {
                 .collect(),
             repo,
             base,
-            prompt: blocks(prompt, attachments)?,
+            prompt: parts(prompt, attachments)?,
         };
         self.ask(host, Ask::CreateRun(new))
     }

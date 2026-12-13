@@ -16,7 +16,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
 use core_ports::{PortError, PortResult};
-use core_schema::event::{AgentInfo, Decision, Severity, Unopened};
+use core_schema::event::{AgentInfo, Decision, PromptSupport, Severity, Unopened};
 use core_schema::worker::ConfigValue;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -506,6 +506,14 @@ async fn run(
             title: info.and_then(|i| i.title.clone()),
             version: info.map_or_else(String::new, |i| i.version.clone()),
             protocol: 1,
+            prompt: {
+                let can = &initialized.agent_capabilities.prompt_capabilities;
+                PromptSupport {
+                    image: can.image,
+                    audio: can.audio,
+                    embedded: can.embedded_context,
+                }
+            },
         },
         agent_session: session.0.to_string(),
         steering: Steering::Emulated(config.v1_steering),

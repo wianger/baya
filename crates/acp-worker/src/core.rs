@@ -18,7 +18,7 @@ use core_ports::{Rng, SessionMeta};
 use core_schema::event::{
     Activity, AgentInfo, ApprovalContext, ApprovalOption, ApprovalRequested, ApprovalResolved,
     Block, Closed, Decision, Event, EventKey, Notice, NoticeSource, Persisted, PromptQueued,
-    Severity, StateField, StateKey, StopReason, Unopened,
+    PromptSupport, Severity, StateField, StateKey, StopReason, Unopened,
 };
 use core_schema::ids::{
     DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
@@ -358,6 +358,19 @@ impl Core {
             now,
         );
         self.state(StateField::Closed(closed));
+    }
+
+    /// What the agent last said its prompts take, if it has said yet.
+    #[must_use]
+    pub fn prompt_support(&self) -> Option<PromptSupport> {
+        match self
+            .entities
+            .current(&EventKey::State(StateKey::Agent))
+            .map(|p| &p.event)
+        {
+            Some(Event::StateUpdate(StateField::Agent(info))) => Some(info.prompt),
+            _ => None,
+        }
     }
 
     /// How the session ended for good, if it did.

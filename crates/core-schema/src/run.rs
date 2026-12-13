@@ -10,9 +10,10 @@ use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::control::ChangeTotals;
-use crate::event::{Block, Closed, StopReason};
+use crate::event::{Closed, StopReason};
 use crate::hex::{hex, unhex};
 use crate::ids::{RunId, SessionId, UnixMillis};
+use crate::prompt::Part;
 
 /// Most members a run has.
 pub const MAX_MEMBERS: usize = 8;
@@ -65,7 +66,7 @@ pub struct NewRun {
     /// One of the host's repository aliases, or an absolute path.
     pub repo: String,
     pub base: Option<String>,
-    pub prompt: Vec<Block>,
+    pub prompt: Vec<Part>,
 }
 
 /// A run as the host keeps it.

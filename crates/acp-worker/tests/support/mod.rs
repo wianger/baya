@@ -11,8 +11,8 @@ use acp_worker::core::SteerPolicy;
 use acp_worker::link::{AgentRead, AgentSpawn, AgentWrite, LinkConfig, McpStdio, Open};
 use acp_worker::runtime::{self, Input, Ports, Stopped};
 use core_ports::PortResult;
-use core_schema::event::{Block, BlockContent, Event};
-use core_schema::ids::{BlockId, SessionId, UnixMillis};
+use core_schema::event::Event;
+use core_schema::ids::{SessionId, UnixMillis};
 use core_schema::live::LiveBody;
 use core_schema::worker::{FromWorker, WorkerError, WorkerReply, WorkerRequest};
 use testkit::acp::{Log, Protocol, Script, serve};
@@ -23,11 +23,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 
 pub(crate) const SESSION: SessionId = SessionId([1; 16]);
 
-pub(crate) fn text(s: &str) -> Vec<Block> {
-    vec![Block {
-        id: BlockId(0),
-        content: BlockContent::Text(s.to_owned()),
-    }]
+pub(crate) fn text(s: &str) -> Vec<core_schema::prompt::Part> {
+    core_schema::prompt::text(s)
 }
 
 /// The fake agents' tasks, each done once its log is in.

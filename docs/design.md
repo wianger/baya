@@ -1389,3 +1389,10 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 手机：mobile-ffi 按主机保存运行（`CoreListener::on_runs` 增删），会话行带 `run: RunMemberRef`；`create_run/cancel_run/forget_run/run_summary` 直通请求，成员上限由 `max_run_members()` 给出，不在 Kotlin 里写死。新会话面板多一个“并行”来源：每个 Agent 一个计数胶囊（点名字加一、点减号减一），共享工作树的仓库与基点字段；`RunId` 随参数变化才换新，所以同样的请求重试是同一次运行。收件箱把已知运行的成员会话收成一行（标题为 prompt 的首个非空行，副标题为 Agent 数、仓库与启动中/运行中/失败的计数，审批数合计），未知运行的成员仍单独列出。运行页从上到下排列成员：Agent、状态、`+增 −删 N 个文件`（点开该成员的改动页）、最后回复的前两行；点卡片打开会话。成员任一会话行变化或阶段变化时重新请求摘要。顶栏：未全部结束时“取消”，全部结束且没有会话时“移除”。合入与丢弃仍在各成员自己的改动页逐个进行。
 - 桌面端：运行成员在会话列表第二行标出 `run <ID 前 6 位>/<第几个样本>`，同一运行的成员一眼可辨；比较与合入仍在各自会话中进行。
 - 顺带修正：离开终端页后输入法仍可能调用 `finishComposingText`，打到已释放的 `TerminalView` 上崩溃（手机崩溃日志里的全部 7 次）；`LiveTerminal` 关闭后所有调用变为空操作。
+
+### 2026-12-14 · Phase G-4：@ 文件提及与查看主机文件（与 GPT、Gemini 讨论后）
+
+- 新 L2 crate `host-files`，collied 与 collie-desktop 共用：会话的根（0 为工作区，其后为额外目录，标签取能区分彼此的最短父路径）、一次遍历（遵守 `.gitignore`、`.ignore`、git 全局排除，跳过 `.git`/`.jj`，保留隐藏文件；有界：10 万项或 2 秒，超出后仍可按子目录或确切路径找到）、fzy 式模糊排序（文件名内匹配优先，返回匹配位置）、每个根一份列表供并发调用共享直到被遗忘、主机侧构造 `file:` URI（Windows 盘符、UNC、空格与 `#`）。不用 `git ls-files`（列出已删除与冲突重复项）与 `jj file list`（要么快照工作副本，要么看不到新文件）。
+- 提示词改为有序的 `prompt::Part`（`Block(BlockContent)` 或 `Mention(FileRef)`，`FileRef` 为 `Workspace{root, path}` 或 `Absolute`），`SessionCommand::Prompt/Steer`、`WorkerRequest::Prompt/Steer`、`NewSession.prompt`、`NewRun.prompt` 都用它；块号由 worker 在解析后编排。运行成员的提及在各自工作树中解析。`Run.prompt` 为纯文本（`prompt::plain`：提及与附件显示为 `@名称`）。
+- worker 收到提示词时解析提及（`acp_worker::mention`，在阻塞线程上读文件）：Agent 支持嵌入上下文（v1 `promptCapabilities.embeddedContext`，v2 `session.prompt.embeddedContext`）时，不超过 32 KiB 的 UTF-8 文本文件在原位置嵌入为 `Resource{text}`（此刻的内容，排队的提示词保留它），每个文件只嵌入一次，整条提示词至多 128 KiB；其余（大文件、二进制、目录、不支持的 Agent、Agent 尚未声明能力时）为带大小与 MIME 的 `ResourceLink`。不存在的路径、越出根、相对的绝对路径、设备/套接字/管道都拒绝整条提示词（`WorkerError::Refused`），不再静默丢弃。Agent 不接受的附件（图像、音频、嵌入文件）同样拒绝，取代原先的“附件未能发送”通知。
+- `AgentInfo.prompt: PromptSupport{image, audio, embedded}` 记入日志，重启后仍知道 Agent 接受什么。`Resource` 新增 `name`（提及的路径；Agent 自己的资源没有），手机以它显示。测试用的假 Agent 默认声明全部提示词能力，`text_only` 时一项不声明。

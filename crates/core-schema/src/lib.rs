@@ -14,6 +14,7 @@ pub mod hex;
 pub mod ids;
 pub mod live;
 pub mod net;
+pub mod prompt;
 pub mod run;
 pub mod schema_hash;
 pub mod sha256;

@@ -25,8 +25,9 @@ use collied::daemon::Handle;
 use core_reducer::{SessionView, TimelineItem};
 use core_schema::collab::Liveness;
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
-use core_schema::event::{Block, BlockContent, Closed, ImageRef, Role, StateField, StateKey};
-use core_schema::ids::{BlockId, DeviceId, PromptId, RunId, SessionId, TermId};
+use core_schema::event::{BlockContent, Closed, ImageRef, Role, StateField, StateKey};
+use core_schema::ids::{DeviceId, PromptId, RunId, SessionId, TermId};
+use core_schema::prompt::Part;
 use core_schema::run::{NewRun, RunAgent, RunMember, Stage};
 use isolated::Isolated;
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
@@ -430,20 +431,14 @@ async fn drive(engine: &Engine, updates: &mut Updates, host: DeviceId, id: Sessi
             command: SessionCommand::Prompt {
                 id: PromptId([5; 16]),
                 content: vec![
-                    Block {
-                        id: BlockId(0),
-                        content: BlockContent::Text("look".to_owned()),
-                    },
-                    Block {
-                        id: BlockId(1),
-                        content: BlockContent::Image(ImageRef {
-                            blob: hash,
-                            size: bytes.len() as u64,
-                            mime: "image/png".to_owned(),
-                            pixels: None,
-                            uri: None,
-                        }),
-                    },
+                    Part::Block(BlockContent::Text("look".to_owned())),
+                    Part::Block(BlockContent::Image(ImageRef {
+                        blob: hash,
+                        size: bytes.len() as u64,
+                        mime: "image/png".to_owned(),
+                        pixels: None,
+                        uri: None,
+                    })),
                 ],
             },
         },

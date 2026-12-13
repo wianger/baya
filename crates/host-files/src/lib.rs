@@ -5,14 +5,16 @@
 
 mod list;
 mod rank;
+mod read;
 mod uri;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use list::{Bound, Entry, Listing, exact, list, under};
+pub use list::{Bound, Entry, Listing, exact, inside, list, under};
 pub use rank::{Matched, rank};
+pub use read::{Kind, kind, mime_of, small_text};
 pub use uri::{file_uri, uri_of};
 
 /// What names each of a session's roots to a person: its folder's name,

@@ -19,10 +19,10 @@ use core_ports::{PortError, WorkerIpc};
 use core_schema::collab::NoChanges;
 use core_schema::collab::Workspace;
 use core_schema::control::{Control, Notice, Refusal, Refused, Reply};
-use core_schema::event::{Block, BlockContent};
 use core_schema::event::{Event, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
+use core_schema::prompt::Part;
 use core_schema::run::{
     Compared, Diff, Excerpt, MAX_MEMBERS, Member, MemberSummary, NewRun, Run, RunMember,
     RunSummary, Stage,
@@ -46,7 +46,7 @@ pub(super) struct Running {
     /// Where they start, until they are being made.
     from: Option<vcs::StartPoint>,
     /// The prompt, while members are still to start.
-    prompt: Vec<Block>,
+    prompt: Vec<Part>,
     /// Set by a cancel: the members not yet made are not.
     cancel: Arc<AtomicBool>,
 }
@@ -85,18 +85,6 @@ pub(super) enum RunEvent {
 /// The fingerprint of a request, to tell it asked again from another.
 fn fingerprint(new: &NewRun) -> [u8; 32] {
     *blake3::hash(&core_schema::codec::encode(new)).as_bytes()
-}
-
-/// A prompt's text, for whoever looks at the run.
-fn prompt_text(prompt: &[Block]) -> String {
-    prompt
-        .iter()
-        .filter_map(|b| match &b.content {
-            BlockContent::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Reads the runs kept at the last stop. A member that had not started
@@ -312,7 +300,7 @@ where
                 repo: new.repo,
                 base: from.base.clone(),
                 branch: from.branch.clone(),
-                prompt: prompt_text(&new.prompt),
+                prompt: core_schema::prompt::plain(&new.prompt),
                 cancelled: false,
                 members,
             },

@@ -104,6 +104,7 @@ pub fn content(wire: Wire<'_>, blobs: &mut Blobs) -> Result<BlockContent, Unmapp
         Wire::ResourceLink(link) => BlockContent::ResourceLink(link),
         Wire::TextResource { uri, mime, text } => BlockContent::Resource(Resource {
             uri: uri.to_owned(),
+            name: None,
             mime: mime.map(str::to_owned),
             body: if text.len() > INLINE_LIMIT {
                 ResourceBody::Blob {
@@ -119,6 +120,7 @@ pub fn content(wire: Wire<'_>, blobs: &mut Blobs) -> Result<BlockContent, Unmapp
             let size = bytes.len() as u64;
             BlockContent::Resource(Resource {
                 uri: uri.to_owned(),
+                name: None,
                 mime: mime.map(str::to_owned),
                 body: ResourceBody::Blob {
                     hash: blobs.put(bytes, mime.unwrap_or("application/octet-stream")),

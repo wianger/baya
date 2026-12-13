@@ -7,12 +7,14 @@
 //! in the same process.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use core_ports::{BlobStore, Clock, EventStore, PortError, PortResult, Rng};
 use core_schema::event::{Block, BlockContent, Persisted, ResourceBody, Severity};
 use core_schema::ids::{BlobHash, SessionId};
 use core_schema::live::LiveBody;
+use core_schema::prompt::Part;
 use core_schema::worker::{
     CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
     WorkerRequest,
@@ -22,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{AgentCommand, Core, Now, Steering};
 use crate::link::{self, FromAgent, LinkConfig, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::mention;
 use crate::patch::Canonical;
 use crate::streamed::Streamed;
 
@@ -108,6 +111,8 @@ struct Runtime<S, B, C> {
     /// Resources the session holds, as the arbiter granted them.
     holding: BTreeSet<String>,
     to_agent: Option<mpsc::UnboundedSender<ToAgent>>,
+    /// Where the session works, its workspace first: what mentions name.
+    roots: Arc<Vec<PathBuf>>,
     /// Replies that say a request was carried out, held until the write
     /// that records what it did has committed and the agent has been told.
     held: Vec<(ConnId, u32, WorkerReply)>,
@@ -154,6 +159,11 @@ where
     if core.closed().is_some() {
         return Ok(Stopped::Closed);
     }
+    let roots = Arc::new(
+        std::iter::once(config.cwd.clone())
+            .chain(config.dirs.iter().cloned())
+            .collect::<Vec<_>>(),
+    );
     let (to_agent, commands) = mpsc::unbounded_channel();
     let (events, mut from_agent) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
@@ -175,6 +185,7 @@ where
         next_ask: 0,
         holding: BTreeSet::new(),
         to_agent: Some(to_agent),
+        roots,
         held: Vec::new(),
     };
     rt.settle().await?;
@@ -411,6 +422,26 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         out
     }
 
+    /// A prompt as written into the blocks it is logged and sent as, its
+    /// mentions resolved now (off this task: they read files), and its
+    /// attachments checked.
+    async fn taken(&self, parts: Vec<Part>) -> PortResult<Result<Vec<Block>, WorkerError>> {
+        let roots = Arc::clone(&self.roots);
+        let support = self.core.prompt_support();
+        let resolved =
+            tokio::task::spawn_blocking(move || mention::blocks(parts, &roots, support)).await;
+        let blocks = match resolved {
+            Ok(Ok(blocks)) => blocks,
+            Ok(Err(why)) => return Ok(Err(WorkerError::Refused(why))),
+            Err(e) => {
+                return Ok(Err(WorkerError::Refused(format!(
+                    "reading mentions failed: {e}"
+                ))));
+            }
+        };
+        Ok(self.attached(&blocks).await?.map(|()| blocks))
+    }
+
     /// Checks that every blob `content` refers to is still stored, and
     /// keeps each from the next sweep until the prompt that refers to it
     /// is written: an upload left waiting in a draft may have been swept.
@@ -617,13 +648,13 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             WorkerRequest::Prompt {
                 id: prompt,
                 content,
-            } => match self.attached(&content).await? {
-                Ok(()) => self.core.prompt(prompt, content, now(&self.ports.clock)),
-                Err(gone) => Err(gone),
+            } => match self.taken(content).await? {
+                Ok(blocks) => self.core.prompt(prompt, blocks, now(&self.ports.clock)),
+                Err(refused) => Err(refused),
             },
-            WorkerRequest::Steer { turn, content } => match self.attached(&content).await? {
-                Ok(()) => self.core.steer(turn, content),
-                Err(gone) => Err(gone),
+            WorkerRequest::Steer { turn, content } => match self.taken(content).await? {
+                Ok(blocks) => self.core.steer(turn, blocks),
+                Err(refused) => Err(refused),
             },
             WorkerRequest::Cancel { turn } => self.core.cancel(turn),
             WorkerRequest::Abort => Ok(self.core.abort()),

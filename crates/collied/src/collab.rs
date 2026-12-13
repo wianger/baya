@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use core_schema::collab::{Delivery, EventSummary, ReadOut, ReadView, Waited, Workspace};
 use core_schema::event::{Block, BlockContent, ConfigCategory, Event, Persisted, Role, StopReason};
-use core_schema::ids::{BlockId, PromptId, SessionId, TurnId};
+use core_schema::ids::{PromptId, SessionId, TurnId};
+use core_schema::prompt::Part;
 use core_schema::worker::{ConfigValue, SessionStatus, WorkerReply, WorkerRequest};
 use store_sqlite::{Access, SqliteEventStore, StoreRoot, read_all};
 
@@ -23,11 +24,8 @@ pub enum Until {
     Idle,
 }
 
-pub(crate) fn text(prompt: &str) -> Vec<Block> {
-    vec![Block {
-        id: BlockId(0),
-        content: BlockContent::Text(prompt.to_owned()),
-    }]
+pub(crate) fn text(prompt: &str) -> Vec<Part> {
+    core_schema::prompt::text(prompt)
 }
 
 /// # Errors
@@ -59,7 +57,7 @@ pub enum Mode {
 pub async fn start(
     link: &Link,
     mode: Option<Mode>,
-    prompt: Vec<Block>,
+    prompt: Vec<Part>,
     id: PromptId,
 ) -> Result<Option<TurnId>, String> {
     let ready = async {
@@ -113,7 +111,7 @@ pub async fn start(
 /// The worker is gone or refused.
 pub async fn send(
     link: &Link,
-    prompt: Vec<Block>,
+    prompt: Vec<Part>,
     steering: bool,
     id: PromptId,
 ) -> Result<Delivery, String> {
@@ -400,11 +398,11 @@ mod tests {
             role,
             blocks: vec![
                 Block {
-                    id: BlockId(0),
+                    id: core_schema::ids::BlockId(0),
                     content: BlockContent::Thinking("hmm".to_owned()),
                 },
                 Block {
-                    id: BlockId(1),
+                    id: core_schema::ids::BlockId(1),
                     content: BlockContent::Text(text.to_owned()),
                 },
             ],

@@ -122,6 +122,7 @@ internal fun BlockView.toBlock(host: String): Block =
         is BlockView.Resource ->
             Block.Resource(
                 uri,
+                name,
                 mime,
                 text,
                 blob?.let { b -> size?.let { BlobRef(host, b, it.toLong()) } },

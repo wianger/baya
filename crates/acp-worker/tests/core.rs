@@ -32,6 +32,7 @@ fn info() -> AgentInfo {
         title: None,
         version: "1".to_owned(),
         protocol: 2,
+        prompt: core_schema::event::PromptSupport::default(),
     }
 }
 

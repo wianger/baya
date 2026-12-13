@@ -308,6 +308,8 @@ pub enum BlockView {
     /// Embedded contents: `text` inline, or a `blob` of `size` bytes.
     Resource {
         uri: String,
+        /// What a person calls it: a mention's path, else the URI's last part.
+        name: String,
         mime: Option<String>,
         text: Option<String>,
         blob: Option<String>,
@@ -543,6 +545,14 @@ fn block(content: &BlockContent) -> BlockView {
             };
             BlockView::Resource {
                 uri: resource.uri.clone(),
+                name: resource.name.clone().unwrap_or_else(|| {
+                    resource
+                        .uri
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&resource.uri)
+                        .to_owned()
+                }),
                 mime: resource.mime.clone(),
                 text,
                 blob,

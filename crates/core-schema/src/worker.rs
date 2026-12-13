@@ -17,9 +17,10 @@ use crate::collab::{
     Delivery, ReadOut, SessionRef, SessionRequest, SessionSummary, WaitLimit, Waited,
 };
 use crate::control::AgentSession;
-use crate::event::{Block, ConfigOption, Decision};
+use crate::event::{ConfigOption, Decision};
 use crate::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis};
 use crate::live::LiveBody;
+use crate::prompt::Part;
 
 pub static WORKER_HASH: [u8; 32] =
     crate::schema_hash!(WorkerHello, ToWorker, FromWorker, WorkerRecord, Listing);
@@ -90,12 +91,12 @@ pub enum WorkerRequest {
     /// Starts a turn, or queues the prompt for the next one.
     Prompt {
         id: PromptId,
-        content: Vec<Block>,
+        content: Vec<Part>,
     },
     /// Adds to the running `turn`.
     Steer {
         turn: TurnId,
-        content: Vec<Block>,
+        content: Vec<Part>,
     },
     /// Stops the running `turn`.
     Cancel {

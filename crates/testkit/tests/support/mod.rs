@@ -448,11 +448,8 @@ async fn stop(endpoint: &WorkerEndpoint) {
     }
 }
 
-pub(crate) fn text(s: &str) -> Vec<core_schema::event::Block> {
-    vec![core_schema::event::Block {
-        id: core_schema::ids::BlockId(0),
-        content: BlockContent::Text(s.to_owned()),
-    }]
+pub(crate) fn text(s: &str) -> Vec<core_schema::prompt::Part> {
+    core_schema::prompt::text(s)
 }
 
 /// The fake agent's command line.

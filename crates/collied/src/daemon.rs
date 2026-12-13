@@ -234,7 +234,7 @@ struct Spawning {
     to: To,
     /// Who asked for it.
     caller: SessionRef,
-    prompt: Vec<core_schema::event::Block>,
+    prompt: Vec<core_schema::prompt::Part>,
     mode: Option<collab::Mode>,
     prompt_id: PromptId,
     root: SessionRef,

@@ -308,7 +308,7 @@ private fun BlockView(
             )
         is Block.Link -> Text(link(block.name, block.uri), style = MaterialTheme.typography.bodyMedium)
         is Block.Resource ->
-            Foldable(block.uri, Icons.drawable.ic_paperclip, Modifier) {
+            Foldable(block.name, Icons.drawable.ic_paperclip, Modifier) {
                 when {
                     block.text != null -> CodeBlock(block.text.orEmpty())
                     block.ref != null -> Quiet(size(block.ref?.size ?: 0), Icons.drawable.ic_paperclip, Modifier)

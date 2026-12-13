@@ -18,10 +18,11 @@ use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::collab::{FileChange, Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
-use crate::event::{ApprovalContext, Block, Decision};
+use crate::event::{ApprovalContext, Decision};
 use crate::ids::{
     DeviceId, FenceEpoch, MessageId, PromptId, RequestId, RunId, Seq, SessionId, TurnId, UnixMillis,
 };
+use crate::prompt::Part;
 use crate::run::{NewRun, Run, RunMember, RunSummary};
 use crate::worker::{ConfigValue, CoordOutcome};
 
@@ -434,11 +435,11 @@ pub enum Refused {
 pub enum SessionCommand {
     Prompt {
         id: PromptId,
-        content: Vec<Block>,
+        content: Vec<Part>,
     },
     Steer {
         turn: TurnId,
-        content: Vec<Block>,
+        content: Vec<Part>,
     },
     Cancel {
         turn: TurnId,
@@ -463,7 +464,7 @@ pub struct NewSession {
     /// option.
     pub mode: Option<String>,
     /// The first prompt; empty starts the session idle.
-    pub prompt: Vec<Block>,
+    pub prompt: Vec<Part>,
 }
 
 /// A session an agent keeps itself, and the Collie session it already

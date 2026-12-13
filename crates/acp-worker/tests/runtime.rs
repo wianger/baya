@@ -9,6 +9,7 @@ use core_ports::EventStore as _;
 use core_schema::event::{Activity, Closed, Decision, Event, StateField, StopReason};
 use core_schema::ids::{DeviceId, FenceEpoch, PromptId, RequestId, Seq, TurnId};
 use core_schema::live::LiveBody;
+use core_schema::prompt::Part;
 use core_schema::worker::{
     CoordOutcome, CoordRequest, FromWorker, ResourceRequest, WorkerError, WorkerReply,
     WorkerRequest,
@@ -581,8 +582,7 @@ async fn a_prompt_that_cannot_be_written_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_whose_attachment_is_gone_is_refused() {
     use core_ports::BlobStore as _;
-    use core_schema::event::{Block, BlockContent, ImageRef};
-    use core_schema::ids::BlockId;
+    use core_schema::event::{BlockContent, ImageRef};
 
     let worktree = tempfile::tempdir().unwrap();
     let mut h = Harness::start(
@@ -598,16 +598,13 @@ async fn a_prompt_whose_attachment_is_gone_is_refused() {
         .await
         .unwrap();
     let image = |hash| {
-        vec![Block {
-            id: BlockId(0),
-            content: BlockContent::Image(ImageRef {
-                blob: hash,
-                size: 3,
-                mime: "image/png".to_owned(),
-                pixels: None,
-                uri: None,
-            }),
-        }]
+        vec![Part::Block(BlockContent::Image(ImageRef {
+            blob: hash,
+            size: 3,
+            mime: "image/png".to_owned(),
+            pixels: None,
+            uri: None,
+        }))]
     };
     let reply = h
         .ask(WorkerRequest::Prompt {
@@ -841,4 +838,87 @@ async fn a_closed_session_drops_what_waits_and_never_runs_again() {
     let (stopped, store) = h.stopped().await;
     assert_eq!(stopped, acp_worker::runtime::Stopped::Closed);
     assert_eq!(store.max_updated_seq().await.unwrap(), written);
+}
+
+/// What the fake agent was sent for a prompt mentioning `src/a.rs`, once
+/// it is up, when it takes embedded files or (`text_only`) does not.
+async fn mentioned(protocol: Protocol, text_only: bool) -> serde_json::Value {
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(worktree.path().join("src")).unwrap();
+    std::fs::write(worktree.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    let mut h = Harness::start(
+        protocol,
+        Script {
+            turns: vec![Vec::new(), Vec::new()],
+            text_only,
+            ..Script::default()
+        },
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    // The first turn: the agent has said what it takes by its end.
+    prompt(&mut h, 1, "go").await;
+    ended(&mut h, TurnId(1)).await;
+    let missing = h
+        .ask(WorkerRequest::Prompt {
+            id: PromptId([2; 16]),
+            content: vec![Part::Mention(core_schema::prompt::FileRef::Workspace {
+                root: 0,
+                path: "gone.rs".to_owned(),
+            })],
+        })
+        .await;
+    assert_eq!(
+        missing,
+        Err(WorkerError::Refused(
+            "@gone.rs is not on the host".to_owned()
+        ))
+    );
+    let reply = h
+        .ask(WorkerRequest::Prompt {
+            id: PromptId([3; 16]),
+            content: vec![
+                Part::Block(core_schema::event::BlockContent::Text(
+                    "look at ".to_owned(),
+                )),
+                Part::Mention(core_schema::prompt::FileRef::Workspace {
+                    root: 0,
+                    path: "src/a.rs".to_owned(),
+                }),
+            ],
+        })
+        .await;
+    assert!(
+        matches!(reply, Ok(WorkerReply::PromptAccepted { .. })),
+        "{reply:?}"
+    );
+    ended(&mut h, TurnId(2)).await;
+    let logs = h.logs.clone();
+    h.shutdown().await;
+    let logs = logs.lock().unwrap();
+    let prompts: Vec<_> = logs.iter().flat_map(|l| l.prompts.clone()).collect();
+    assert_eq!(prompts.len(), 2);
+    prompts[1].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mention_is_the_files_text_in_place_or_a_link_to_it() {
+    for protocol in [Protocol::V1, Protocol::V2] {
+        let sent = mentioned(protocol, false).await;
+        assert_eq!(sent[0]["type"], "text", "{protocol:?}: {sent}");
+        assert_eq!(sent[0]["text"], "look at ");
+        assert_eq!(sent[1]["type"], "resource", "{protocol:?}: {sent}");
+        assert_eq!(sent[1]["resource"]["text"], "fn a() {}\n");
+        let uri = sent[1]["resource"]["uri"].as_str().unwrap();
+        assert!(
+            uri.starts_with("file://") && uri.ends_with("/src/a.rs"),
+            "{uri}"
+        );
+
+        let linked = mentioned(protocol, true).await;
+        assert_eq!(linked[1]["type"], "resource_link", "{protocol:?}: {linked}");
+        assert_eq!(linked[1]["name"], "src/a.rs");
+        assert_eq!(linked[1]["size"], 10);
+    }
 }

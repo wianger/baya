@@ -9,9 +9,9 @@ use base64::Engine as _;
 use core_ports::{RunSpec, VtEngine as _};
 use core_schema::bulk::MAX_PATCH;
 use core_schema::collab::{ChangesSource, FileChange};
-use core_schema::event::{Block, BlockContent, Decision};
+use core_schema::event::Decision;
 use core_schema::ids::TermId;
-use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, UnixMillis};
+use core_schema::ids::{DeviceId, PromptId, SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
 use desktop_tui::feed::{self, Feed, Update};
 use desktop_tui::model::{Desk, Effect};
@@ -438,11 +438,8 @@ struct Outside {
     tx: mpsc::UnboundedSender<Happened>,
 }
 
-fn text(text: String) -> Vec<Block> {
-    vec![Block {
-        id: BlockId(0),
-        content: BlockContent::Text(text),
-    }]
+fn text(text: String) -> Vec<core_schema::prompt::Part> {
+    core_schema::prompt::text(text)
 }
 
 impl Outside {
