@@ -55,6 +55,7 @@ import dev.wianger.collie.core.Launch
 import dev.wianger.collie.core.TokenKind
 import dev.wianger.collie.feature.hosts.HostsScreen
 import dev.wianger.collie.feature.inbox.InboxScreen
+import dev.wianger.collie.feature.inbox.RunScreen
 import dev.wianger.collie.feature.screen.DesktopScreen
 import dev.wianger.collie.feature.session.ChangesScreen
 import dev.wianger.collie.feature.session.SessionScreen
@@ -175,6 +176,7 @@ private fun App(
             Home(
                 collie,
                 openSession = { host, session -> navigator.navigate(sessionRoute(host, session)) },
+                openRun = { host, run -> navigator.navigate("run/$host/$run") },
                 openTerminal = { host, terminal -> navigator.navigate("terminal/$host/$terminal") },
                 openDesktop = { host -> navigator.navigate("desktop/$host") },
                 openLicences = { navigator.navigate("licences") },
@@ -221,6 +223,20 @@ private fun App(
                 )
             }
         }
+        composable("run/{host}/{run}") { back ->
+            val args = back.arguments
+            val host = args?.getString("host").orEmpty()
+            Pushed {
+                RunScreen(
+                    collie,
+                    host = host,
+                    run = args?.getString("run").orEmpty(),
+                    onBack = { navigator.popBackStack() },
+                    onOpen = { navigator.navigate(sessionRoute(host, it)) },
+                    onChanges = { navigator.navigate(changesRoute(host, it)) },
+                )
+            }
+        }
         composable("changes/{host}/{session}") { back ->
             val args = back.arguments
             Pushed {
@@ -258,6 +274,7 @@ private fun Pushed(content: @Composable () -> Unit) {
 private fun Home(
     collie: Collie,
     openSession: (String, String) -> Unit,
+    openRun: (String, String) -> Unit,
     openTerminal: (String, Int) -> Unit,
     openDesktop: (String) -> Unit,
     openLicences: () -> Unit,
@@ -286,7 +303,7 @@ private fun Home(
         Crossfade(tab, Modifier.padding(inset).consumeWindowInsets(inset), tween(TAB_FADE_MS), label = "tab") {
             saved.SaveableStateProvider(it.name) {
                 when (it) {
-                    Tab.Inbox -> InboxScreen(collie, onOpen = openSession)
+                    Tab.Inbox -> InboxScreen(collie, onOpen = openSession, onOpenRun = openRun)
                     Tab.Terminals -> TerminalsScreen(collie, onOpen = openTerminal)
                     Tab.Hosts -> HostsScreen(collie, onDesktop = openDesktop, onLicences = openLicences)
                 }

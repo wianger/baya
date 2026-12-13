@@ -61,7 +61,9 @@
     <string name="refused_no_such_base">主机上的这个仓库里没有 %1$s 这个提交</string>
     <string name="refused_no_such_run">这台主机没有这次并行运行</string>
     <string name="refused_run_differs">同一 ID 的并行运行已经以不同的参数发起过</string>
-    <string name="refused_run_size">请选择 1 到 8 个 Agent</string>
+    <plurals name="refused_run_size">
+        <item quantity="other">请选择 1 到 %d 个 Agent</item>
+    </plurals>
     <string name="refused_run_in_use">其中的 Agent 可能还会启动，或仍有会话；请先删除那些会话</string>
     <string name="refused_not_served">这台主机不提供这项操作</string>
     <string name="host_offline">离线</string>

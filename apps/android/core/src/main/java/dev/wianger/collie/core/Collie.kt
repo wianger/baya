@@ -15,6 +15,8 @@ import dev.wianger.collie.ffi.CollieCore
 import dev.wianger.collie.ffi.CoreException
 import dev.wianger.collie.ffi.CoreListener
 import dev.wianger.collie.ffi.HostView
+import dev.wianger.collie.ffi.RunAgentArg
+import dev.wianger.collie.ffi.RunView
 import dev.wianger.collie.ffi.SessionPatch
 import dev.wianger.collie.ffi.SessionRow
 import dev.wianger.collie.ffi.TermView
@@ -63,6 +65,12 @@ class Collie private constructor(
 
     /** Every host's sessions, the latest first. */
     val inbox: StateFlow<List<SessionSummary>> = inboxState.asStateFlow()
+
+    private val runsByHost = MutableStateFlow<Map<String, Map<String, Run>>>(emptyMap())
+    private val runsState = MutableStateFlow<List<Run>>(emptyList())
+
+    /** Every host's parallel runs, the latest first. */
+    val runs: StateFlow<List<Run>> = runsState.asStateFlow()
 
     private val approvalsState = MutableStateFlow<List<Approval>>(emptyList())
 
@@ -298,6 +306,48 @@ class Collie private constructor(
         accept: String?,
     ) = ask { core.discard(host, session, accept) }
 
+    /**
+     * Gives [prompt] to [agents] on [host] at once, each in a new worktree of [repo] from [base];
+     * [run] is [newRunId]'s, the same for every retry. [Outcome.RunKept] once the host keeps it.
+     */
+    suspend fun createRun(
+        host: String,
+        run: String,
+        agents: List<RunAgent>,
+        repo: String,
+        base: String?,
+        prompt: String,
+        attachments: List<Attachment> = emptyList(),
+    ) = ask {
+        core.createRun(
+            host,
+            run,
+            agents.map { RunAgentArg(it.agent, it.count.toUByte(), it.mode) },
+            repo,
+            base,
+            prompt,
+            attachments.map { it.toFfi() },
+        )
+    }
+
+    /** No more of [run]'s members start; [Outcome.RunKept]. */
+    suspend fun cancelRun(
+        host: String,
+        run: String,
+    ) = ask { core.cancelRun(host, run) }
+
+    /** Forgets [run], none of whose members has a session. */
+    suspend fun forgetRun(
+        host: String,
+        run: String,
+    ) = ask { core.forgetRun(host, run) }
+
+    /** [run]'s members compared as they are now; [Outcome.Summary]. */
+    suspend fun runSummary(
+        host: String,
+        run: String,
+    ) = ask { core.runSummary(host, run) }
+
     /** The patch of [file] in the listing of [session]'s changes at [at]; stops when no one waits. */
     suspend fun patch(
         host: String,
@@ -520,6 +570,19 @@ class Collie private constructor(
                     hosts + (host to sessions)
                 }
             inboxState.value = all.values.flatMap { it.values }.sortedByDescending { it.updatedAtMs }
+        }
+
+        override fun onRuns(
+            host: String,
+            upserted: List<RunView>,
+            removed: List<String>,
+        ) {
+            val all =
+                runsByHost.updateAndGet { hosts ->
+                    val runs = hosts[host].orEmpty() - removed.toSet() + upserted.associate { it.id to it.toRun(host) }
+                    hosts + (host to runs)
+                }
+            runsState.value = all.values.flatMap { it.values }.sortedByDescending { it.createdAtMs }
         }
 
         override fun onApprovals(approvals: List<ApprovalView>) {

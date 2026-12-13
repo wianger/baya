@@ -83,8 +83,10 @@ import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Liveness
 import dev.wianger.collie.core.Outcome
+import dev.wianger.collie.core.Run
 import dev.wianger.collie.core.SearchHit
 import dev.wianger.collie.core.SessionSummary
+import dev.wianger.collie.core.Stage
 import dev.wianger.collie.core.describe
 import dev.wianger.collie.core.reach
 import dev.wianger.collie.ui.BreathingDot
@@ -112,23 +114,28 @@ import dev.wianger.collie.ui.R as Icons
 fun InboxScreen(
     collie: Collie,
     onOpen: (host: String, session: String) -> Unit,
+    onOpenRun: (host: String, run: String) -> Unit,
 ) {
     val live by collie.inbox.collectAsStateWithLifecycle()
+    val liveRuns by collie.runs.collectAsStateWithLifecycle()
     val approvals by collie.approvals.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     // Rows wait for the thumb to leave the list before they reorder under it.
     var sessions by remember { mutableStateOf(live) }
-    LaunchedEffect(live) {
+    var runs by remember { mutableStateOf(liveRuns) }
+    LaunchedEffect(live, liveRuns) {
         snapshotFlow { list.isScrollInProgress }.first { !it }
         sessions = live
+        runs = liveRuns
     }
     val labels = remember(hosts.hosts) { hosts.hosts.associate { it.id to it.label } }
     val byId = remember(sessions) { sessions.associateBy { it.host to it.id } }
+    val listed = remember(sessions, runs) { listed(sessions, runs) }
     val groups =
-        remember(sessions, hosts.hosts, labels) {
-            hostsOf(sessions, hosts.hosts, labels).map { heading ->
-                heading to sessions.filter { it.host == heading.id }
+        remember(listed, hosts.hosts, labels) {
+            hostsOf(listed, hosts.hosts, labels).map { heading ->
+                heading to listed.filter { it.host == heading.id }
             }
         }
     val waitingBy = remember(approvals) { approvals.groupingBy { it.host }.eachCount() }
@@ -215,13 +222,13 @@ fun InboxScreen(
                 searching -> SearchResults(search, list, labels, onOpen)
                 hosts.hosts.isEmpty() && hosts.unreached.isEmpty() ->
                     EmptyState(Icons.drawable.ic_server, stringResource(R.string.inbox_no_hosts))
-                sessions.isEmpty() &&
+                listed.isEmpty() &&
                     approvals.isEmpty() &&
                     hosts.hosts.any { it.linked } &&
                     hosts.hosts.none { it.linked && it.agents.isNotEmpty() } ->
                     // Nothing can start here until a host has an agent.
                     EmptyState(Icons.drawable.ic_bot, stringResource(R.string.inbox_no_agents))
-                sessions.isEmpty() && approvals.isEmpty() ->
+                listed.isEmpty() && approvals.isEmpty() ->
                     EmptyState(Icons.drawable.ic_inbox, stringResource(R.string.inbox_empty))
                 else ->
                     LazyColumn(
@@ -263,7 +270,7 @@ fun InboxScreen(
                             )
                         }
                         if (recent) {
-                            sessionCard(sessions, labels, onOpen)
+                            sessionCard(listed, labels, onOpen, onOpenRun)
                         } else {
                             for ((heading, own) in groups) {
                                 item(key = "h:${heading.id}") {
@@ -276,7 +283,7 @@ fun InboxScreen(
                                                 .padding(top = 18.dp, bottom = 8.dp),
                                     )
                                 }
-                                sessionCard(own, null, onOpen)
+                                sessionCard(own, null, onOpen, onOpenRun)
                             }
                         }
                     }
@@ -294,6 +301,10 @@ fun InboxScreen(
                 creating = false
                 onOpen(host, session)
             },
+            onRun = { host, run ->
+                creating = false
+                onOpenRun(host, run)
+            },
         )
     }
 }
@@ -305,34 +316,155 @@ private data class Heading(
     val host: Host?,
 )
 
-/** The hosts that have sessions, in the order their latest session moved. */
-private fun hostsOf(
+/** What the inbox lists: a session on its own, or a run standing for its members' sessions. */
+private sealed interface Listed {
+    val host: String
+    val key: String
+
+    /** When it last moved. */
+    val at: Long
+
+    data class Lone(
+        val session: SessionSummary,
+    ) : Listed {
+        override val host get() = session.host
+        override val key get() = "s:${session.host}:${session.id}"
+        override val at get() = session.updatedAtMs
+    }
+
+    data class Grouped(
+        val run: Run,
+        val members: List<SessionSummary>,
+    ) : Listed {
+        override val host get() = run.host
+        override val key get() = "r:${run.host}:${run.id}"
+        override val at get() = maxOf(run.createdAtMs, members.maxOfOrNull { it.updatedAtMs } ?: 0)
+    }
+}
+
+/** Sessions and runs, the latest first; a known run's members only within it. */
+private fun listed(
     sessions: List<SessionSummary>,
+    runs: List<Run>,
+): List<Listed> {
+    val known = runs.mapTo(HashSet()) { it.host to it.id }
+    val (members, lone) = sessions.partition { s -> s.run?.let { (s.host to it.run) in known } == true }
+    val byRun = members.groupBy { it.host to it.run?.run }
+    val grouped =
+        runs.map { run ->
+            Listed.Grouped(run, byRun[run.host to run.id].orEmpty().sortedBy { it.run?.ordinal })
+        }
+    return (lone.map { Listed.Lone(it) } + grouped).sortedByDescending { it.at }
+}
+
+/** The hosts that have something listed, in the order their latest moved. */
+private fun hostsOf(
+    listed: List<Listed>,
     hosts: List<Host>,
     labels: Map<String, String>,
 ): List<Heading> =
-    sessions.map { it.host }.distinct().map { id -> Heading(id, labels[id] ?: id, hosts.firstOrNull { it.id == id }) }
+    listed.map { it.host }.distinct().map { id -> Heading(id, labels[id] ?: id, hosts.firstOrNull { it.id == id }) }
 
-/** Sessions as rows of one raised card, each row its own list item so they move on their own. */
+/** Sessions and runs as rows of one raised card, each row its own list item so they move on their own. */
 private fun LazyListScope.sessionCard(
-    sessions: List<SessionSummary>,
+    listed: List<Listed>,
     labels: Map<String, String>?,
     onOpen: (String, String) -> Unit,
+    onOpenRun: (String, String) -> Unit,
 ) {
-    sessions.forEachIndexed { index, session ->
+    listed.forEachIndexed { index, entry ->
         // Keyed the same in either grouping, so switching glides the rows rather than replacing them.
-        item(key = "s:${session.host}:${session.id}") {
+        item(key = entry.key) {
             CardRow(
                 first = index == 0,
-                last = index == sessions.lastIndex,
+                last = index == listed.lastIndex,
                 modifier =
                     Modifier
                         .animateItem(placementSpec = CollieMotion.GentleOffset)
                         .padding(top = if (index == 0 && labels != null) 8.dp else 0.dp),
             ) {
-                SessionRow(session, labels?.get(session.host)) { onOpen(session.host, session.id) }
+                when (entry) {
+                    is Listed.Lone ->
+                        SessionRow(entry.session, labels?.get(entry.host)) { onOpen(entry.host, entry.session.id) }
+                    is Listed.Grouped ->
+                        RunRow(entry, labels?.get(entry.host)) { onOpenRun(entry.host, entry.run.id) }
+                }
             }
         }
+    }
+}
+
+/** A run in one row: its prompt, how many agents, and how they are doing. */
+@Composable
+private fun RunRow(
+    entry: Listed.Grouped,
+    host: String?,
+    onClick: () -> Unit,
+) {
+    val run = entry.run
+    val running = entry.members.count { it.runningTurn != null }
+    val failed = run.members.count { it.stage is Stage.Failed }
+    val starting = run.members.count { !it.stage.settled }
+    val approvals = entry.members.sumOf { it.approvals }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(Icons.drawable.ic_git_fork),
+            null,
+            Modifier.size(14.dp),
+            tint = if (running > 0) Tokens.colors.live else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                run.prompt
+                    .lineSequence()
+                    .firstOrNull { it.isNotBlank() }
+                    ?.trim()
+                    ?: stringResource(R.string.inbox_untitled),
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                listOfNotNull(
+                    pluralStringResource(R.plurals.inbox_run_agents, run.members.size, run.members.size),
+                    host,
+                    run.repo,
+                    starting.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.inbox_run_starting, it, it) },
+                    running.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.inbox_run_running, it, it) },
+                    failed.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.inbox_run_failed, it, it) },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = JetBrainsMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        if (approvals > 0) {
+            Text(
+                "$approvals",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.tertiary,
+                modifier =
+                    Modifier
+                        .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f), CircleShape)
+                        .padding(horizontal = 7.dp, vertical = 1.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            ago(entry.at),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.outline,
+        )
     }
 }
 

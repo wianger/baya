@@ -43,7 +43,7 @@ fun Outcome.Refused.describe(resources: Resources): String =
         is Why.NoSuchBase -> resources.getString(R.string.refused_no_such_base, why.base)
         Why.NoSuchRun -> resources.getString(R.string.refused_no_such_run)
         Why.RunDiffers -> resources.getString(R.string.refused_run_differs)
-        Why.RunSize -> resources.getString(R.string.refused_run_size)
+        Why.RunSize -> resources.getQuantityString(R.plurals.refused_run_size, mostRunMembers(), mostRunMembers())
         Why.RunInUse -> resources.getString(R.string.refused_run_in_use)
         Why.NotServed -> resources.getString(R.string.refused_not_served)
         Why.Other -> detail

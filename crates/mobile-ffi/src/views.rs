@@ -18,6 +18,7 @@ use core_schema::ids::RequestId;
 use core_schema::term::TermEntry;
 
 use crate::engine::{self, DialFailure, OpenSession, Phase};
+use crate::runs::RunMemberRef;
 
 // ---------------------------------------------------------------- hosts
 
@@ -113,6 +114,8 @@ pub struct SessionRow {
     pub lands_on: Option<String>,
     /// `host/session` of the session that spawned it.
     pub parent: Option<String>,
+    /// The parallel run it is a member of.
+    pub run: Option<RunMemberRef>,
     pub liveness: LivenessView,
     pub running: Option<u32>,
     pub ended: Option<u32>,
@@ -141,6 +144,10 @@ pub(crate) fn session_row(host: &str, s: &HostSession) -> SessionRow {
         parent: s
             .parent
             .map(|p| format!("{}/{}", p.host, hex(&p.session.0))),
+        run: s.run.map(|r| RunMemberRef {
+            run: hex(&r.run.0),
+            ordinal: r.ordinal,
+        }),
         liveness: match s.liveness {
             Liveness::Live => LivenessView::Live,
             Liveness::Unresponsive => LivenessView::Unresponsive,
@@ -549,7 +556,17 @@ fn blocks(blocks: &[Block]) -> Vec<BlockView> {
     blocks.iter().map(|b| block(&b.content)).collect()
 }
 
-fn stop(stop: &StopReason) -> StopView {
+pub(crate) fn closed_view(closed: &Closed) -> ClosedView {
+    match closed {
+        Closed::Landed { commit, into } => ClosedView::Landed {
+            commit: commit.clone(),
+            into: into.clone(),
+        },
+        Closed::Discarded { kept } => ClosedView::Discarded { kept: kept.clone() },
+    }
+}
+
+pub(crate) fn stop(stop: &StopReason) -> StopView {
     match stop {
         StopReason::EndTurn => StopView::EndTurn,
         StopReason::MaxTokens => StopView::MaxTokens,
@@ -923,13 +940,7 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
             _ => None,
         },
         closed: match view.state.get(&StateKey::Closed) {
-            Some(StateField::Closed(Closed::Landed { commit, into })) => Some(ClosedView::Landed {
-                commit: commit.clone(),
-                into: into.clone(),
-            }),
-            Some(StateField::Closed(Closed::Discarded { kept })) => {
-                Some(ClosedView::Discarded { kept: kept.clone() })
-            }
+            Some(StateField::Closed(closed)) => Some(closed_view(closed)),
             _ => None,
         },
     }

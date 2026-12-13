@@ -64,6 +64,7 @@ internal fun SessionRow.toSummary() =
             },
         landsOn = landsOn,
         parent = parent,
+        run = run?.let { RunRef(it.run, it.ordinal.toInt()) },
         liveness =
             when (liveness) {
                 LivenessView.LIVE -> Liveness.Live
@@ -246,6 +247,8 @@ internal fun Answer.toOutcome(): Outcome =
                 ),
             )
         is Answer.Discarded -> Outcome.Discarded(kept)
+        is Answer.Run -> Outcome.RunKept(run.id)
+        is Answer.RunSummary -> Outcome.Summary(summary.toSummary())
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
     }

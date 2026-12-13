@@ -17,13 +17,15 @@ use core_schema::event::{
 };
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
-    BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, SessionId, TermId, TurnId,
+    BlobHash, BlockId, DeviceId, FenceEpoch, PromptId, RequestId, RunId, SessionId, TermId, TurnId,
 };
+use core_schema::run::{NewRun, RunAgent};
 use core_schema::worker::ConfigValue;
 use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, PatchOf, RunTerm, Update};
+use crate::runs::{RunAgentArg, RunSummaryView, RunView};
 use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
 use crate::views::{
     self, ApprovalView, HostView, SessionPatch, SessionRow, TermView, Told, UnreachedView,
@@ -39,6 +41,8 @@ pub trait CoreListener: Send + Sync {
     fn on_hosts(&self, hosts: Vec<HostView>, unreached: Vec<UnreachedView>, me: Option<String>);
     /// A host's sessions changed: `removed` are session IDs.
     fn on_sessions(&self, host: String, upserted: Vec<SessionRow>, removed: Vec<String>);
+    /// A host's parallel runs changed: `removed` are run IDs.
+    fn on_runs(&self, host: String, upserted: Vec<RunView>, removed: Vec<String>);
     /// Every approval waiting, on every host.
     fn on_approvals(&self, approvals: Vec<ApprovalView>);
     fn on_answer(&self, ticket: u64, answer: Answer);
@@ -255,6 +259,13 @@ pub enum Answer {
     Discarded {
         kept: Option<String>,
     },
+    /// A run as the host keeps it now.
+    Run {
+        run: RunView,
+    },
+    RunSummary {
+        summary: RunSummaryView,
+    },
     /// The host's streamer serves its screen, `width` by `height`
     /// pixels, at this HTTP port of the host's address.
     Screen {
@@ -418,6 +429,12 @@ pub(crate) fn answer(reply: Reply) -> Answer {
             },
         },
         Reply::Discarded { kept } => Answer::Discarded { kept },
+        Reply::Run(run) => Answer::Run {
+            run: crate::runs::run_view(&run),
+        },
+        Reply::RunSummary(summary) => Answer::RunSummary {
+            summary: crate::runs::summary_view(summary),
+        },
         Reply::Hits(hits) => Answer::Hits {
             hits: hits
                 .into_iter()
@@ -485,6 +502,10 @@ fn invalid(what: &str, value: &str) -> CoreError {
 
 fn device(id: &str) -> Result<DeviceId, CoreError> {
     DeviceId::new(id).map_err(|_| invalid("host", id))
+}
+
+fn run_id(id: &str) -> Result<RunId, CoreError> {
+    unhex(id).map(RunId).ok_or_else(|| invalid("run", id))
 }
 
 fn session(id: &str) -> Result<SessionId, CoreError> {
@@ -612,6 +633,15 @@ impl Teller {
                     removed.iter().map(|s| hex(&s.0)).collect(),
                 );
             }
+            Update::Runs {
+                host,
+                upserted,
+                removed,
+            } => l.on_runs(
+                host.to_string(),
+                upserted.iter().map(crate::runs::run_view).collect(),
+                removed.iter().map(|r| hex(&r.0)).collect(),
+            ),
             Update::Approvals(all) => l.on_approvals(all.iter().map(views::approval).collect()),
             Update::Answer { ticket, reply } => l.on_answer(ticket, answer(reply)),
             Update::Session(open) => {
@@ -1183,6 +1213,71 @@ impl CollieCore {
     ) -> Result<u64, CoreError> {
         let session = self::session(session)?;
         self.ask(host, Ask::Discard { session, accept })
+    }
+
+    /// Gives `prompt` to several of the host's agents at once, each in a
+    /// new worktree of `repo` from `base`. `run` is the client's own ID
+    /// for it, 32 hex digits: asking again with it is safe. Answered with
+    /// [`Answer::Run`] once the host keeps the run.
+    ///
+    /// # Errors
+    /// An unknown host, a run ID that is not one, or an attachment.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a UniFFI call takes no records it needn't"
+    )]
+    pub fn create_run(
+        &self,
+        host: &str,
+        run: &str,
+        agents: Vec<RunAgentArg>,
+        repo: String,
+        base: Option<String>,
+        prompt: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<u64, CoreError> {
+        let new = NewRun {
+            run: run_id(run)?,
+            agents: agents
+                .into_iter()
+                .map(|a| RunAgent {
+                    agent: a.agent,
+                    count: a.count,
+                    mode: a.mode,
+                })
+                .collect(),
+            repo,
+            base,
+            prompt: blocks(prompt, attachments)?,
+        };
+        self.ask(host, Ask::CreateRun(new))
+    }
+
+    /// No more of the run's members start ([`Answer::Run`]).
+    ///
+    /// # Errors
+    /// An unknown host or run.
+    pub fn cancel_run(&self, host: &str, run: &str) -> Result<u64, CoreError> {
+        let run = run_id(run)?;
+        self.ask(host, Ask::CancelRun { run })
+    }
+
+    /// Forgets a run none of whose members has a session ([`Answer::Done`]).
+    ///
+    /// # Errors
+    /// An unknown host or run.
+    pub fn forget_run(&self, host: &str, run: &str) -> Result<u64, CoreError> {
+        let run = run_id(run)?;
+        self.ask(host, Ask::ForgetRun { run })
+    }
+
+    /// The run's members compared as they are now ([`Answer::RunSummary`]).
+    ///
+    /// # Errors
+    /// An unknown host or run.
+    pub fn run_summary(&self, host: &str, run: &str) -> Result<u64, CoreError> {
+        let run = run_id(run)?;
+        self.ask(host, Ask::RunSummary { run })
     }
 
     /// Pulls one file's patch from a listing of `session`'s changes at

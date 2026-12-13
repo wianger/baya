@@ -26,7 +26,8 @@ use core_reducer::{SessionView, TimelineItem};
 use core_schema::collab::Liveness;
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
 use core_schema::event::{Block, BlockContent, Closed, ImageRef, Role, StateField, StateKey};
-use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, TermId};
+use core_schema::ids::{BlockId, DeviceId, PromptId, RunId, SessionId, TermId};
+use core_schema::run::{NewRun, RunAgent, RunMember, Stage};
 use isolated::Isolated;
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
 use store_sqlite::{Mirror, PhoneHosts};
@@ -790,6 +791,75 @@ async fn an_open_session_hears_it_was_closed() {
         closed.view.state.get(&StateKey::Closed),
         Some(&StateField::Closed(Closed::Discarded { kept: None }))
     );
+}
+
+/// A run the phone asked for: it hears of it, of each member's progress,
+/// and its members' rows say their run.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn the_phone_follows_a_run() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "--quiet", "--initial-branch=main"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.com"],
+        &["commit", "--quiet", "--allow-empty", "-m", "one"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let (host, peers, _seen) = start_daemon(&root).await;
+    let (engine, mut updates) = start(
+        &dir.path().join("phone"),
+        MemDialer {
+            host,
+            peers,
+            up: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    engine.add_host("desk".to_owned());
+    linked(&mut updates, host).await;
+    let run = RunId([7; 16]);
+    let new = NewRun {
+        run,
+        agents: vec![RunAgent {
+            agent: "echo".to_owned(),
+            count: 2,
+            mode: None,
+        }],
+        repo: repo.to_str().unwrap().to_owned(),
+        base: None,
+        prompt: text("hello"),
+    };
+    let asked = match answer(&engine, &mut updates, host, 1, Ask::CreateRun(new)).await {
+        Reply::Run(asked) => asked,
+        other => panic!("{other:?}"),
+    };
+    let prompted = until(&mut updates, |u| match u {
+        Update::Runs { upserted, .. } => upserted
+            .iter()
+            .find(|r| r.run == run && r.members.iter().all(|m| m.stage == Stage::Prompted))
+            .cloned(),
+        _ => None,
+    })
+    .await;
+    assert_eq!(prompted.base, asked.base);
+    let member = prompted.members[1].session;
+    let row = until(&mut updates, |u| match u {
+        Update::Sessions { upserted, .. } => upserted.iter().find(|s| s.id == member).cloned(),
+        _ => None,
+    })
+    .await;
+    assert_eq!(row.run, Some(RunMember { run, ordinal: 1 }));
 }
 
 /// Asks `host` and waits for its answer.

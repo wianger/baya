@@ -10,6 +10,7 @@ mod core;
 pub mod engine;
 mod highlight;
 mod keys;
+mod runs;
 mod terminal;
 mod views;
 
@@ -18,6 +19,10 @@ pub use core::{
 };
 pub use highlight::{CodeClass, CodeSpan, highlight_code};
 pub use keys::{KeyView, ModsView};
+pub use runs::{
+    ComparedView, DiffView, MemberSummaryView, RunAgentArg, RunMemberRef, RunMemberView,
+    RunSummaryView, RunView, StageView, max_run_members,
+};
 pub use terminal::{
     BackendView, FailureView, GridSize, RenderDiagnostics, RenderSettings, TerminalError,
     TerminalListener, TerminalView, ThemeView, set_terminal_fonts,

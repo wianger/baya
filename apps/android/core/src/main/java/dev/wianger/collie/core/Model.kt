@@ -58,6 +58,8 @@ data class SessionSummary(
     val landsOn: String?,
     /** `host/session` of the session that spawned it. */
     val parent: String?,
+    /** The parallel run it is a member of. */
+    val run: RunRef?,
     val liveness: Liveness,
     val runningTurn: Int?,
     val endedTurn: Int?,
@@ -472,6 +474,15 @@ sealed interface Outcome {
     /** The worktree is gone and the session closed; in jj, its change [kept] is kept. */
     data class Discarded(
         val kept: String?,
+    ) : Outcome
+
+    /** The host keeps the run [id], as [Collie.runs] shows it. */
+    data class RunKept(
+        val id: String,
+    ) : Outcome
+
+    data class Summary(
+        val summary: RunSummary,
     ) : Outcome
 
     /** The host's streamer serves its screen, [width] × [height] pixels, at this HTTP port. */

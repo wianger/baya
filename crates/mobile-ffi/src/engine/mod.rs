@@ -24,7 +24,10 @@ use core_schema::control::{
 };
 use core_schema::control::{Refusal, Refused};
 use core_schema::event::Decision;
-use core_schema::ids::{BlobHash, DeviceId, FenceEpoch, RequestId, SessionId, TermId, UnixMillis};
+use core_schema::ids::{
+    BlobHash, DeviceId, FenceEpoch, RequestId, RunId, SessionId, TermId, UnixMillis,
+};
+use core_schema::run::{NewRun, Run};
 use core_schema::term::TermEntry;
 use store_sqlite::{Mirror, PhoneHosts};
 use tokio::sync::{mpsc, oneshot};
@@ -108,6 +111,16 @@ pub enum Ask {
         session: SessionId,
         accept: Option<String>,
     },
+    CreateRun(NewRun),
+    CancelRun {
+        run: RunId,
+    },
+    ForgetRun {
+        run: RunId,
+    },
+    RunSummary {
+        run: RunId,
+    },
     Resolve {
         session: SessionId,
         request_id: RequestId,
@@ -167,6 +180,12 @@ pub enum Update {
         host: DeviceId,
         upserted: Vec<HostSession>,
         removed: Vec<SessionId>,
+    },
+    /// A host's parallel runs changed.
+    Runs {
+        host: DeviceId,
+        upserted: Vec<Run>,
+        removed: Vec<RunId>,
     },
     /// Every approval waiting, on every host.
     Approvals(Vec<PendingApproval>),
@@ -514,6 +533,7 @@ struct Host {
     /// It shows its desktop, as its welcome said.
     desktop: bool,
     sessions: BTreeMap<SessionId, HostSession>,
+    runs: BTreeMap<RunId, Run>,
 }
 
 /// The milliseconds since the Unix epoch.
@@ -946,6 +966,10 @@ impl<D: Dialer> State<D> {
                 integrate,
             },
             Ask::Discard { session, accept } => Request::Discard { session, accept },
+            Ask::CreateRun(new) => Request::CreateRun(new),
+            Ask::CancelRun { run } => Request::CancelRun { run },
+            Ask::ForgetRun { run } => Request::ForgetRun { run },
+            Ask::RunSummary { run } => Request::RunSummary { run },
             Ask::Import {
                 agent,
                 agent_session,
@@ -1044,12 +1068,52 @@ impl<D: Dialer> State<D> {
                     self.dirty_approvals();
                 }
             }
-            // Between hosts only; and runs, shown from G-3's phone step on.
-            Notice::Withdraw { .. }
-            | Notice::CancelWait { .. }
-            | Notice::Runs(_)
-            | Notice::Run(_)
-            | Notice::RunGone(_) => {}
+            notice @ (Notice::Runs(_) | Notice::Run(_) | Notice::RunGone(_)) => {
+                self.runs_notice(host, notice);
+            }
+            // Between hosts only.
+            Notice::Withdraw { .. } | Notice::CancelWait { .. } => {}
+        }
+    }
+
+    /// The host's parallel runs, all of them or one.
+    fn runs_notice(&mut self, host: DeviceId, notice: Notice) {
+        let Some(h) = self.hosts.get_mut(&host) else {
+            return;
+        };
+        let (upserted, removed) = match notice {
+            Notice::Runs(all) => {
+                let now: BTreeMap<RunId, Run> = all.into_iter().map(|r| (r.run, r)).collect();
+                let removed = h
+                    .runs
+                    .keys()
+                    .filter(|r| !now.contains_key(r))
+                    .copied()
+                    .collect();
+                let upserted = now
+                    .values()
+                    .filter(|r| h.runs.get(&r.run) != Some(*r))
+                    .cloned()
+                    .collect();
+                h.runs = now;
+                (upserted, removed)
+            }
+            Notice::Run(run) => {
+                h.runs.insert(run.run, run.clone());
+                (vec![run], Vec::new())
+            }
+            Notice::RunGone(run) => {
+                h.runs.remove(&run);
+                (Vec::new(), vec![run])
+            }
+            _ => return,
+        };
+        if !upserted.is_empty() || !removed.is_empty() {
+            self.tell(Update::Runs {
+                host,
+                upserted,
+                removed,
+            });
         }
     }
 

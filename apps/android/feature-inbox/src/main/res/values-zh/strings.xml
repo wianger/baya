@@ -12,6 +12,18 @@
     <string name="inbox_running">运行中</string>
     <string name="inbox_idle">空闲</string>
     <string name="inbox_ended">已结束</string>
+    <plurals name="inbox_run_agents">
+        <item quantity="other">%d 个 Agent</item>
+    </plurals>
+    <plurals name="inbox_run_starting">
+        <item quantity="other">%d 个启动中</item>
+    </plurals>
+    <plurals name="inbox_run_running">
+        <item quantity="other">%d 个运行中</item>
+    </plurals>
+    <plurals name="inbox_run_failed">
+        <item quantity="other">%d 个失败</item>
+    </plurals>
     <string name="inbox_queued">%1$d 条排队</string>
     <string name="inbox_stale">已在别处决定。</string>
     <string name="inbox_refused">未决定：%1$s</string>
@@ -26,6 +38,11 @@
     <string name="new_prompt">第一条提示（可选）</string>
     <string name="new_start">开始</string>
     <string name="new_import">导入</string>
+    <string name="new_agents">Agent</string>
+    <string name="new_run">并行</string>
+    <plurals name="new_start_run">
+        <item quantity="other">启动 %d 个 Agent</item>
+    </plurals>
     <string name="import_close_first">请先在 Agent 自己的应用中关闭这个会话：两边会同时写入它。</string>
     <string name="import_asking">正在询问 Agent…</string>
     <string name="import_none">这个 Agent 没有保存自己的会话。</string>
@@ -44,4 +61,22 @@
     </plurals>
     <string name="inbox_allowed">已允许</string>
     <string name="inbox_denied">已拒绝</string>
+    <string name="run_title">并行运行</string>
+    <string name="run_back">返回</string>
+    <string name="run_cancel">取消</string>
+    <string name="run_forget">移除</string>
+    <string name="run_gone">此运行已不存在</string>
+    <string name="run_waiting">等待中</string>
+    <string name="run_starting">启动中</string>
+    <string name="run_cancelled">已取消</string>
+    <string name="run_failed">失败</string>
+    <string name="run_landed">已合入</string>
+    <string name="run_discarded_state">已丢弃</string>
+    <string name="run_errored">因错误停止</string>
+    <string name="run_done">完成</string>
+    <string name="run_no_changes">无改动</string>
+    <string name="run_discarded">工作树已删除</string>
+    <plurals name="run_files">
+        <item quantity="other">共 %d 个文件</item>
+    </plurals>
 </resources>

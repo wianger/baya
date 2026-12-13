@@ -12,6 +12,22 @@
     <string name="inbox_running">Running</string>
     <string name="inbox_idle">Idle</string>
     <string name="inbox_ended">Ended</string>
+    <plurals name="inbox_run_agents">
+        <item quantity="one">%d agent</item>
+        <item quantity="other">%d agents</item>
+    </plurals>
+    <plurals name="inbox_run_starting">
+        <item quantity="one">%d starting</item>
+        <item quantity="other">%d starting</item>
+    </plurals>
+    <plurals name="inbox_run_running">
+        <item quantity="one">%d running</item>
+        <item quantity="other">%d running</item>
+    </plurals>
+    <plurals name="inbox_run_failed">
+        <item quantity="one">%d failed</item>
+        <item quantity="other">%d failed</item>
+    </plurals>
     <!-- "Queued" is an adjective here: the same for one and for many. -->
     <string name="inbox_queued" tools:ignore="PluralsCandidate">%1$d queued</string>
     <string name="inbox_stale">Already decided elsewhere.</string>
@@ -27,6 +43,12 @@
     <string name="new_prompt">First prompt (optional)</string>
     <string name="new_start">Start</string>
     <string name="new_import">Import</string>
+    <string name="new_agents">Agents</string>
+    <string name="new_run">Run</string>
+    <plurals name="new_start_run">
+        <item quantity="one">Start %d agent</item>
+        <item quantity="other">Start %d agents</item>
+    </plurals>
     <string name="import_close_first">Close the session in the agent\'s own app first: both would write to it.</string>
     <string name="import_asking">Asking the agent…</string>
     <string name="import_none">This agent keeps no sessions of its own.</string>
@@ -46,4 +68,23 @@
     </plurals>
     <string name="inbox_allowed">Allowed</string>
     <string name="inbox_denied">Denied</string>
+    <string name="run_title">Run</string>
+    <string name="run_back">Back</string>
+    <string name="run_cancel">Cancel</string>
+    <string name="run_forget">Forget</string>
+    <string name="run_gone">This run is gone</string>
+    <string name="run_waiting">Waiting</string>
+    <string name="run_starting">Starting</string>
+    <string name="run_cancelled">Cancelled</string>
+    <string name="run_failed">Failed</string>
+    <string name="run_landed">Landed</string>
+    <string name="run_discarded_state">Discarded</string>
+    <string name="run_errored">Stopped on an error</string>
+    <string name="run_done">Done</string>
+    <string name="run_no_changes">No changes</string>
+    <string name="run_discarded">Its worktree is gone</string>
+    <plurals name="run_files">
+        <item quantity="one">in %d file</item>
+        <item quantity="other">in %d files</item>
+    </plurals>
 </resources>
