@@ -18,7 +18,9 @@
 //!   timeline with. `stream` stays its worst case, one long paragraph.
 //!
 //! Each keeps three sessions of its own to list: `kept-1` and `kept-2` in
-//! the directory it runs in, `kept-3` in `/elsewhere`.
+//! the directory it runs in, `kept-3` in `/elsewhere`. `kept-1` has a
+//! history to import: a question, an answer, a tool call that finished and
+//! one left running; it works in the system's temporary directory too.
 
 use std::process::ExitCode;
 
@@ -133,9 +135,37 @@ fn kept() -> Vec<Kept> {
         cwd: cwd.to_owned(),
         title: Some(format!("Kept session {n}")),
         updated: Some(updated.to_owned()),
+        dirs: Vec::new(),
+        history: Vec::new(),
+    };
+    let s = |text: &str| text.to_owned();
+    let tool = |id: &str| Step::Tool {
+        id: s(id),
+        title: format!("Run {id}"),
+        kind: s("execute"),
+    };
+    let first = Kept {
+        dirs: vec![std::env::temp_dir().to_string_lossy().into_owned()],
+        history: vec![
+            Step::User {
+                message: s("asked"),
+                text: s("What is in this directory?"),
+            },
+            tool("ls"),
+            Step::ToolStatus {
+                id: s("ls"),
+                status: s("completed"),
+            },
+            Step::Say {
+                message: s("answered"),
+                text: s("A Cargo workspace."),
+            },
+            tool("build"),
+        ],
+        ..kept(1, &here, "2025-12-13T04:34:56Z")
     };
     vec![
-        kept(1, &here, "2025-12-13T04:34:56Z"),
+        first,
         kept(2, &here, "2025-12-12T04:34:56Z"),
         kept(3, "/elsewhere", "2025-12-11T04:34:56Z"),
     ]

@@ -1,7 +1,8 @@
 //! The worker's ACP v1 session: the upgrade layer's I/O. The blocking
 //! `session/prompt` runs beside the event loop, at most one at a time
 //! under the steering state machine ([`crate::steer`]); `session/load`
-//! replays history the worker already has, so it is dropped; the `fs`
+//! replays history the worker already has, so it is dropped (an import
+//! keeps it: it has none yet); the `fs`
 //! capability is served against the session's cwd ([`crate::fs`]), and the
 //! `terminal` capability by the host's terminals ([`crate::terminal`]).
 
@@ -23,7 +24,7 @@ use tokio::time::Instant;
 use crate::content::{Blobs, encode};
 use crate::core::Steering;
 use crate::fs::Workspace;
-use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::link::{Ended, FromAgent, Open, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::{AgentApproval, Canonical};
 use crate::steer::{self, Action};
 use crate::terminal::{AgentTerminals, ExitStatus};
@@ -393,13 +394,42 @@ async fn run(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let mut notices = Vec::new();
+    let importing = config.open == Open::Import;
+    // A v1 agent takes further directories only when it says so.
+    let dirs = if initialized
+        .agent_capabilities
+        .session_capabilities
+        .additional_directories
+        .is_some()
+    {
+        config.dirs.clone()
+    } else {
+        if !config.dirs.is_empty() {
+            notices.push(Canonical::Notice {
+                severity: Severity::Warning,
+                title: "The agent takes no further directories: it works in its own only"
+                    .to_owned(),
+                description: Some(
+                    config
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+            });
+        }
+        Vec::new()
+    };
     let mut opened = None;
     if let Some(id) = resume {
         if initialized.agent_capabilities.load_session {
             replaying.store(true, Ordering::SeqCst);
             let loaded = cx
                 .send_request(
-                    v1::LoadSessionRequest::new(id.clone(), cwd.clone()).mcp_servers(mcp.clone()),
+                    v1::LoadSessionRequest::new(id.clone(), cwd.clone())
+                        .additional_directories(dirs.clone())
+                        .mcp_servers(mcp.clone()),
                 )
                 .block_task()
                 .await;
@@ -412,12 +442,16 @@ async fn run(
                         response.config_options,
                     ));
                 }
+                // An import is of that session's history or nothing.
+                Err(e) if importing => return Err(e),
                 Err(e) => notices.push(Canonical::Notice {
                     severity: Severity::Warning,
                     title: "The agent could not load the session; it starts afresh".to_owned(),
                     description: Some(e.to_string()),
                 }),
             }
+        } else if importing {
+            return Err(Error::internal_error().data("the agent cannot load sessions"));
         } else {
             notices.push(Canonical::Notice {
                 severity: Severity::Warning,
@@ -426,11 +460,18 @@ async fn run(
             });
         }
     }
+    if importing && opened.is_none() {
+        return Err(Error::internal_error().data("an import needs the agent's session"));
+    }
     let (session, modes, options) = if let Some(opened) = opened {
         opened
     } else {
         let created = cx
-            .send_request(v1::NewSessionRequest::new(cwd.clone()).mcp_servers(mcp))
+            .send_request(
+                v1::NewSessionRequest::new(cwd.clone())
+                    .additional_directories(dirs)
+                    .mcp_servers(mcp),
+            )
             .block_task()
             .await?;
         (created.session_id, created.modes, created.config_options)
@@ -444,7 +485,10 @@ async fn run(
     setup.extend(notices);
     shared.emit(setup, Vec::new());
     let info = initialized.agent_info.as_ref();
-    shared.send(FromAgent::Ready {
+    // What the agent said while the session was opened (an import's whole
+    // history) comes first: Ready goes once it is folded, and no command
+    // is taken before.
+    let mut ready = Some(FromAgent::Ready {
         info: AgentInfo {
             name: info.map_or_else(|| "unknown".to_owned(), |i| i.name.clone()),
             title: info.and_then(|i| i.title.clone()),
@@ -461,10 +505,15 @@ async fn run(
         BTreeMap::new();
     let mut commands = shared.commands.lock().await;
     loop {
+        if inbox.is_empty()
+            && let Some(ready) = ready.take()
+        {
+            shared.send(ready);
+        }
         let mut actions = Vec::new();
         let deadline = steering.deadline().map(|d| epoch + d);
         tokio::select! {
-            command = commands.recv() => {
+            command = commands.recv(), if ready.is_none() => {
                 let Some(command) = command else {
                     shared.end(Ended::Shutdown);
                     return Ok(());
@@ -503,8 +552,9 @@ async fn run(
                     // History the worker already has; what the session is
                     // now (its commands, mode, options, title, usage) is
                     // taken, whether it came amid the history or after.
+                    // An import keeps all of it.
                     Inbound::Notification { message, replay: true } => {
-                        if says_how_it_stands(&message) {
+                        if importing || says_how_it_stands(&message) {
                             notification(&mut mapper, &message, &mut blobs)
                         } else {
                             Vec::new()

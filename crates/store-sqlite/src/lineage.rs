@@ -12,6 +12,7 @@ pub(crate) const COLUMNS: &str = "
     workspace_mode TEXT NOT NULL CHECK (workspace_mode IN ('direct', 'worktree', 'snapshot')),
     workspace_path TEXT NOT NULL,
     workspace_base TEXT,
+    workspace_dirs BLOB NOT NULL,
     parent_host TEXT CHECK (length(parent_host) BETWEEN 1 AND 64),
     parent_session BLOB CHECK (length(parent_session) = 16),
     budget_depth INTEGER CHECK (budget_depth BETWEEN 0 AND 255),
@@ -22,11 +23,11 @@ pub(crate) const COLUMNS: &str = "
         AND (root_host IS NULL) = (root_session IS NULL))";
 
 /// The column names in [`values`] order.
-pub(crate) const NAMES: &str = "workspace_mode, workspace_path, workspace_base, parent_host, \
-    parent_session, budget_depth, root_host, root_session";
+pub(crate) const NAMES: &str = "workspace_mode, workspace_path, workspace_base, workspace_dirs, \
+    parent_host, parent_session, budget_depth, root_host, root_session";
 
 /// How many columns.
-pub(crate) const COUNT: usize = 8;
+pub(crate) const COUNT: usize = 9;
 
 fn mode_text(mode: WorkspaceMode) -> &'static str {
     match mode {
@@ -49,6 +50,7 @@ pub(crate) fn values(
         Value::Text(mode_text(workspace.mode).to_owned()),
         Value::Text(workspace.path.clone()),
         opt(workspace.base.clone().map(Value::Text)),
+        blob(&core_schema::codec::encode(&workspace.dirs)),
         opt(parent.map(|p| text(p.host))),
         opt(parent.map(|p| blob(&p.session.0))),
         opt(budget.map(|b| Value::Integer(i64::from(b.remaining_depth)))),
@@ -65,6 +67,7 @@ pub(crate) type Raw = (
     String,
     String,
     Option<String>,
+    Vec<u8>,
     Option<String>,
     Option<Vec<u8>>,
     Option<i64>,
@@ -83,11 +86,12 @@ pub(crate) fn raw(row: &Row<'_>, at: usize) -> rusqlite::Result<Raw> {
         row.get(at + 5)?,
         row.get(at + 6)?,
         row.get(at + 7)?,
+        row.get(at + 8)?,
     ))
 }
 
 pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
-    let (mode, path, base, parent_host, parent_session, depth, root_host, root_session) = raw;
+    let (mode, path, base, dirs, parent_host, parent_session, depth, root_host, root_session) = raw;
     let corrupt = |what: &str| PortError::Corrupt(format!("lineage: {what}"));
     let mode = match mode.as_str() {
         "direct" => WorkspaceMode::Direct,
@@ -118,7 +122,17 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
         }),
         _ => return Err(corrupt("half a budget")),
     };
-    Ok((Workspace { mode, path, base }, parent, budget))
+    let dirs = core_schema::codec::decode(&dirs).map_err(|_| corrupt("workspace dirs"))?;
+    Ok((
+        Workspace {
+            mode,
+            path,
+            base,
+            dirs,
+        },
+        parent,
+        budget,
+    ))
 }
 
 /// `?1, ?2, …, ?n`.

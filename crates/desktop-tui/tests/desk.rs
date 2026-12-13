@@ -31,6 +31,7 @@ fn origin(n: u8) -> SessionOrigin {
             mode: WorkspaceMode::Direct,
             path: format!("/src/app{n}"),
             base: None,
+            dirs: Vec::new(),
         },
         parent: None,
         budget: None,

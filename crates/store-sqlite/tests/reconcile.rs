@@ -145,6 +145,7 @@ fn a_deleted_index_comes_back_with_the_lineage() {
             mode: WorkspaceMode::Direct,
             path: "/src/app".to_owned(),
             base: None,
+            dirs: Vec::new(),
         },
         parent: None,
         budget: None,
@@ -157,6 +158,7 @@ fn a_deleted_index_comes_back_with_the_lineage() {
             mode: WorkspaceMode::Worktree,
             path: "/data/workspaces/worktrees/02".to_owned(),
             base: Some("abc123".to_owned()),
+            dirs: Vec::new(),
         },
         parent: Some(at(parent)),
         budget: Some(SpawnBudget {

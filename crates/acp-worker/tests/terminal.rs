@@ -87,7 +87,7 @@ async fn a_v1_agent_runs_a_command_in_a_host_terminal() {
 
     let said = h
         .event(|e| match e {
-            Event::MessageUpsert(m) if m.id.0 == "term" => {
+            Event::MessageUpsert(m) if m.id.0 == "a:term" => {
                 m.blocks.iter().find_map(|b| match &b.content {
                     BlockContent::Text(t) => Some(t.clone()),
                     _ => None,

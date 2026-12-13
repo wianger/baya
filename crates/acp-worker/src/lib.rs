@@ -8,6 +8,7 @@ pub mod core;
 pub mod detach;
 pub mod fold;
 pub mod fs;
+pub mod import;
 pub mod link;
 pub mod list;
 pub mod mcp;

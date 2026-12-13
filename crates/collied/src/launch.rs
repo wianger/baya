@@ -48,6 +48,7 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
             mode: WorkspaceMode::Direct,
             path: plan.source.to_string_lossy().into_owned(),
             base,
+            dirs: Vec::new(),
         });
     };
     if let Some(parent) = dir.parent() {
@@ -63,6 +64,7 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
         mode: plan.mode,
         path: dir.to_string_lossy().into_owned(),
         base: Some(made.base),
+        dirs: Vec::new(),
     })
 }
 

@@ -12,7 +12,7 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 4;
+pub const INDEX_DB_VERSION: i32 = 5;
 
 fn sessions_schema() -> String {
     format!(

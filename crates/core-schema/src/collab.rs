@@ -69,6 +69,9 @@ pub struct Workspace {
     /// The commit the workspace started from: what its diff is taken
     /// against. `None` for a directory that is not a repository.
     pub base: Option<String>,
+    /// Further directories the agent works in besides `path`, in the
+    /// agent's order: an imported session keeps those its agent listed.
+    pub dirs: Vec<String>,
 }
 
 /// `session_spawn`.

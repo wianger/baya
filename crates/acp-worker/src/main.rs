@@ -6,6 +6,10 @@
 //!                [--parent <host>:<session>] [--budget <depth>:<host>:<session>]
 //!                [--v1-steering queue|merge] [--hc <program>]
 //!                -- <agent program> [args…]
+//! acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args…]
+//! acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir>
+//!                   --agent-session <id> [--title <title>] [--base <commit>]
+//!                   [--dir <dir>]… -- <agent program> [args…]
 //! acp-worker mcp <endpoint>
 //! ```
 //!
@@ -21,11 +25,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use acp_worker::core::SteerPolicy;
-use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio};
+use acp_worker::link::{AgentSpawn, Launch, LinkConfig, McpStdio, Open};
 use acp_worker::runtime::{self, Ports, Stopped};
 use acp_worker::system::{OsRng, SystemClock};
 use acp_worker::terminal::AgentTerminals;
-use core_ports::{Clock as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
+use core_ports::{Clock as _, EventStore as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
@@ -44,6 +48,9 @@ usage:
 [--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
 -- <agent program> [args...]
   acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args...]
+  acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir> \
+--agent-session <id> [--title <title>] [--base <commit>] [--dir <dir>]... \
+-- <agent program> [args...]
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -59,7 +66,8 @@ struct Args {
 }
 
 impl Args {
-    fn parse(args: &[String], known: &[&str]) -> Result<Self, String> {
+    /// `known` names may be given once, `many` names any number of times.
+    fn parse(args: &[String], known: &[&str], many: &[&str]) -> Result<Self, String> {
         let mut named = Vec::new();
         let mut it = args.iter();
         while let Some(arg) = it.next() {
@@ -69,10 +77,13 @@ impl Args {
                     rest: it.cloned().collect(),
                 });
             }
-            let Some(name) = arg.strip_prefix("--").filter(|n| known.contains(n)) else {
+            let Some(name) = arg
+                .strip_prefix("--")
+                .filter(|n| known.contains(n) || many.contains(n))
+            else {
                 return Err(format!("unexpected argument {arg}"));
             };
-            if named.iter().any(|(n, _)| n == name) {
+            if !many.contains(&name) && named.iter().any(|(n, _)| n == name) {
                 return Err(format!("--{name} given twice"));
             }
             let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -88,6 +99,13 @@ impl Args {
         self.named
             .iter()
             .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.named
+            .iter()
+            .filter(move |(n, _)| n == name)
             .map(|(_, v)| v.as_str())
     }
 
@@ -116,6 +134,7 @@ fn main() -> ExitCode {
         }
         "run" => run(args),
         "list" => list(args),
+        "import" => import(args),
         "mcp" => mcp(args),
         _ => Err(USAGE.to_owned()),
     };
@@ -196,6 +215,7 @@ fn lineage(
         },
         path: cwd.to_string_lossy().into_owned(),
         base: args.get("base").map(str::to_owned),
+        dirs: args.all("dir").map(str::to_owned).collect(),
     };
     let parent = args
         .get("parent")
@@ -221,7 +241,7 @@ fn lineage(
 /// Writes the agent's own sessions on stdout, a postcard [`Listing`]
 /// (`--only`: those of one directory). The agent runs in `--cwd`.
 fn list(args: &[String]) -> Result<(), String> {
-    let args = Args::parse(args, &["cwd", "only"])?;
+    let args = Args::parse(args, &["cwd", "only"], &[])?;
     let cwd = PathBuf::from(args.need("cwd")?);
     let (program, agent_args) = args
         .rest
@@ -246,6 +266,74 @@ fn list(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot write the listing: {e}"))
 }
 
+/// Makes session `--session` of the agent's own `--agent-session`, with its
+/// history: its log appears whole once the history is in, or not at all.
+fn import(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(
+        args,
+        &[
+            "root",
+            "session",
+            "agent",
+            "cwd",
+            "agent-session",
+            "title",
+            "base",
+        ],
+        &["dir"],
+    )?;
+    let root = StoreRoot::new(PathBuf::from(args.need("root")?));
+    let session = unhex::<16>(args.need("session")?)
+        .map(SessionId)
+        .ok_or("--session must be 32 lowercase hex digits")?;
+    let cwd = dunce::canonicalize(args.need("cwd")?)
+        .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
+    let (workspace, parent, budget) = lineage(&args, &cwd)?;
+    let (program, agent_args) = args
+        .rest
+        .split_first()
+        .ok_or("the agent's command follows --")?;
+    let clock = SystemClock::default();
+    let origin = SessionOrigin {
+        session,
+        agent: args.need("agent")?.to_owned(),
+        workspace,
+        parent,
+        budget,
+        created_at: clock.now(),
+    };
+    let ask = acp_worker::import::Ask {
+        link: LinkConfig {
+            agent: AgentSpawn::Process(Launch {
+                program: PathBuf::from(program),
+                args: agent_args.to_vec(),
+                env: Vec::new(),
+            }),
+            cwd,
+            dirs: args.all("dir").map(PathBuf::from).collect(),
+            open: Open::Import,
+            // Nothing runs in it: it needs no other sessions, nor terminals.
+            mcp: Vec::new(),
+            v1_steering: SteerPolicy::CancelAndMerge,
+            terminals: None,
+            client_name: "collie".to_owned(),
+            client_version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        agent_session: args.need("agent-session")?.to_owned(),
+        title: args.get("title").map(str::to_owned),
+    };
+    let blobs = FileBlobStore::new(root.blobs_dir());
+    let imported = runtime()?.block_on(acp_worker::import::import(
+        ask,
+        &blobs,
+        &clock,
+        Arc::new(OsRng),
+    ))?;
+    SqliteEventStore::import(&root, &origin, &imported.events, &imported.meta)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 const RUN_ARGS: &[&str] = &[
     "root",
     "session",
@@ -259,8 +347,22 @@ const RUN_ARGS: &[&str] = &[
     "hc",
 ];
 
+/// The host's terminals through herdr core `hc`, each labelled with the
+/// session it runs for.
+fn terminals(hc: &str, session: SessionId, agent: &str) -> Arc<AgentTerminals> {
+    let runtime = HerdrRuntime::new(HcCommand {
+        program: PathBuf::from(hc),
+        ..HcCommand::default()
+    });
+    let labels = BTreeMap::from([
+        ("collie.session".to_owned(), hex(&session.0)),
+        ("collie.agent".to_owned(), agent.to_owned()),
+    ]);
+    Arc::new(AgentTerminals::new(Arc::new(runtime), labels))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
-    let args = Args::parse(args, RUN_ARGS)?;
+    let args = Args::parse(args, RUN_ARGS, &["dir"])?;
     let root = StoreRoot::new(PathBuf::from(args.need("root")?));
     let session = unhex::<16>(args.need("session")?)
         .map(SessionId)
@@ -316,23 +418,21 @@ fn run(args: &[String]) -> Result<(), String> {
             env: Vec::new(),
         }),
         cwd,
+        dirs: store
+            .origin()
+            .workspace
+            .dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        open: Open::Serve,
         mcp: vec![McpStdio {
             name: "collie".to_owned(),
             command: exe,
             args: vec!["mcp".to_owned(), endpoint.0.clone()],
         }],
         v1_steering,
-        terminals: args.get("hc").map(|hc| {
-            let runtime = HerdrRuntime::new(HcCommand {
-                program: PathBuf::from(hc),
-                ..HcCommand::default()
-            });
-            let labels = BTreeMap::from([
-                ("collie.session".to_owned(), hex(&session.0)),
-                ("collie.agent".to_owned(), agent.clone()),
-            ]);
-            Arc::new(AgentTerminals::new(Arc::new(runtime), labels))
-        }),
+        terminals: args.get("hc").map(|hc| terminals(hc, session, &agent)),
         client_name: "collie".to_owned(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
     };

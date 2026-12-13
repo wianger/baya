@@ -17,6 +17,8 @@ fn kept(id: &str, cwd: &str, updated: Option<&str>) -> Kept {
         cwd: cwd.to_owned(),
         title: Some(format!("about {id}")),
         updated: updated.map(str::to_owned),
+        dirs: Vec::new(),
+        history: Vec::new(),
     }
 }
 

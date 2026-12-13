@@ -69,6 +69,11 @@ pub struct LinkConfig {
     pub agent: AgentSpawn,
     /// The session's worktree: the agent's working directory.
     pub cwd: PathBuf,
+    /// Further directories the agent works in, offered on every session
+    /// it opens (a v1 agent only when it says it takes them).
+    pub dirs: Vec<PathBuf>,
+    /// How the agent's session is opened.
+    pub open: Open,
     pub mcp: Vec<McpStdio>,
     /// How a v1 agent takes input mid-turn.
     pub v1_steering: SteerPolicy,
@@ -77,6 +82,18 @@ pub struct LinkConfig {
     /// This client, as the agent sees it.
     pub client_name: String,
     pub client_version: String,
+}
+
+/// How a link opens the agent's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// A worker's: resumes the agent session it is bound to, without its
+    /// history (the log has it), or starts one.
+    Serve,
+    /// An import's: opens the bound agent session with its whole history
+    /// replayed, and fails rather than start afresh. `Ready` follows the
+    /// last of the history.
+    Import,
 }
 
 /// Prompt content with its payloads read back from the blob store.
@@ -330,59 +347,70 @@ impl ConnectTo<Client> for AgentProcess {
     }
 }
 
+/// Starts the agent and runs its session until it ends: `Ok` when the
+/// worker shut it down, `Err(None)` when it is to be replaced, otherwise
+/// why it went away, with the end of its stderr.
+pub(crate) async fn connect(shared: &Arc<Shared>) -> Result<(), Option<String>> {
+    *shared
+        .ended
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    shared
+        .stderr
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let v2 = shared.clone();
+    let v1 = shared.clone();
+    let agent = shared.clone();
+    let outcome = Client
+        .protocol_connector()
+        .with_v2(move || crate::client_v2::Session::new(v2.clone()))
+        .with_v1(move || crate::client_v1::Session::new(v1.clone()))
+        .connect_to(move || AgentProcess {
+            spawn: agent.config.agent.clone(),
+            cwd: agent.config.cwd.clone(),
+            stderr: agent.stderr.clone(),
+        })
+        .await;
+    let ended = shared
+        .ended
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let why = match ended {
+        Some(Ended::Shutdown) => return Ok(()),
+        Some(Ended::Replace) => return Err(None),
+        Some(Ended::Lost(why)) => why,
+        None => match outcome {
+            Ok(()) => "the agent closed the connection".to_owned(),
+            Err(e) => e.to_string(),
+        },
+    };
+    let stderr = shared.stderr_tail();
+    Err(Some(if stderr.is_empty() {
+        why
+    } else {
+        format!("{why}\n{stderr}")
+    }))
+}
+
 /// Runs the agent until the worker shuts down: connects, and after the
 /// agent dies, starts it again (with growing pauses while it keeps dying)
 /// and resumes its session.
 pub async fn run(shared: Arc<Shared>) {
     let mut backoff = Duration::from_millis(500);
     loop {
-        *shared
-            .ended
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        shared
-            .stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         let started = tokio::time::Instant::now();
-        let v2 = shared.clone();
-        let v1 = shared.clone();
-        let agent = shared.clone();
-        let outcome = Client
-            .protocol_connector()
-            .with_v2(move || crate::client_v2::Session::new(v2.clone()))
-            .with_v1(move || crate::client_v1::Session::new(v1.clone()))
-            .connect_to(move || AgentProcess {
-                spawn: agent.config.agent.clone(),
-                cwd: agent.config.cwd.clone(),
-                stderr: agent.stderr.clone(),
-            })
-            .await;
-        let ended = shared
-            .ended
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let why = match ended {
-            Some(Ended::Shutdown) => return,
-            Some(Ended::Replace) => {
+        let why = match connect(&shared).await {
+            Ok(()) => return,
+            Err(None) => {
                 shared.send(FromAgent::Restarting {
                     why: "the agent did not stop the cancelled turn in time".to_owned(),
                 });
                 continue;
             }
-            Some(Ended::Lost(why)) => why,
-            None => match outcome {
-                Ok(()) => "the agent closed the connection".to_owned(),
-                Err(e) => e.to_string(),
-            },
-        };
-        let stderr = shared.stderr_tail();
-        let why = if stderr.is_empty() {
-            why
-        } else {
-            format!("{why}\n{stderr}")
+            Err(Some(why)) => why,
         };
         shared.send(FromAgent::Restarting { why });
         // An agent that ran for a while gets a quick restart.

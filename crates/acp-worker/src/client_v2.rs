@@ -3,6 +3,7 @@
 //! every update maps one to one ([`crate::v2`]).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -14,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::content::{Blobs, encode};
 use crate::core::Steering;
-use crate::link::{Ended, FromAgent, OutBlock, OutPrompt, Shared, ToAgent};
+use crate::link::{Ended, FromAgent, Open, OutBlock, OutPrompt, Shared, ToAgent};
 use crate::patch::{AgentApproval, Canonical};
 use crate::v1::prompt_key;
 use crate::v2::{Mapper, config_options};
@@ -171,10 +172,14 @@ async fn run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let dirs = config.dirs.iter().map(PathBuf::as_path);
+    let importing = config.open == Open::Import;
     let resumed = match resume {
         Some(id) => {
-            let request =
-                v2::ResumeSessionRequest::new(id.clone(), cwd.as_path()).mcp_servers(mcp.clone());
+            let request = v2::ResumeSessionRequest::new(id.clone(), cwd.as_path())
+                .additional_directories(dirs.clone())
+                .mcp_servers(mcp.clone())
+                .replay_from(importing.then(|| v2::ReplayFrom::Start(v2::ReplayFromStart::new())));
             match cx
                 .resume_session_from(request)
                 .start_session()
@@ -186,6 +191,8 @@ async fn run(
                     setup.response.config_options,
                     setup.response.available_commands,
                 )),
+                // An import is of that session's history or nothing.
+                Err(e) if importing => return Err(e),
                 Err(e) => {
                     notices.push(Canonical::Notice {
                         severity: Severity::Warning,
@@ -197,13 +204,20 @@ async fn run(
                 }
             }
         }
+        None if importing => {
+            return Err(Error::internal_error().data("an import needs the agent's session"));
+        }
         None => None,
     };
     let (session, options, commands) = if let Some(resumed) = resumed {
         resumed
     } else {
         let setup = cx
-            .build_session_from(v2::NewSessionRequest::new(cwd.as_path()).mcp_servers(mcp))
+            .build_session_from(
+                v2::NewSessionRequest::new(cwd.as_path())
+                    .additional_directories(dirs)
+                    .mcp_servers(mcp),
+            )
             .start_session()
             .block_task()
             .await?;

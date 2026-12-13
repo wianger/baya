@@ -46,10 +46,20 @@ pub struct Kept {
     pub title: Option<String>,
     /// As the agent writes it: any text.
     pub updated: Option<String>,
+    /// Its further directories.
+    pub dirs: Vec<String>,
+    /// What happened in it, replayed when it is loaded (v1) or resumed
+    /// from its start (v2).
+    pub history: Vec<Step>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Step {
+    /// The user's message, as a history replays it.
+    User {
+        message: String,
+        text: String,
+    },
     Think {
         message: String,
         text: String,
@@ -137,6 +147,8 @@ pub struct Log {
     pub resumed: Vec<String>,
     /// The MCP servers' names each new or resumed session was given.
     pub mcp_offered: Vec<Vec<String>>,
+    /// The further directories each new or resumed session was given.
+    pub dirs_offered: Vec<Vec<String>>,
 }
 
 /// The session the fake hands out.
@@ -165,6 +177,7 @@ where
         next_id: 0,
         log: Log::default(),
         cwd: String::new(),
+        session: SESSION.to_owned(),
         mcp: Vec::new(),
     };
     agent.run().await?;
@@ -196,6 +209,9 @@ struct Agent<'a, R, W> {
     next_id: u64,
     log: Log,
     cwd: String,
+    /// The session it serves: its own new one, or one it was asked to
+    /// open.
+    session: String,
     /// The stdio MCP servers of the session: `(command, args)`.
     mcp: Vec<(String, Vec<String>)>,
 }
@@ -265,7 +281,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
         self.write(&json!({
             "jsonrpc": "2.0",
             "method": "session/update",
-            "params": { "sessionId": SESSION, "update": update },
+            "params": { "sessionId": self.session, "update": update },
         }))
         .await
     }
@@ -312,7 +328,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     Protocol::V1 => {
                         let mut capabilities = json!({ "loadSession": true });
                         if !self.script.kept.is_empty() {
-                            capabilities["sessionCapabilities"] = json!({ "list": {} });
+                            capabilities["sessionCapabilities"] =
+                                json!({ "list": {}, "additionalDirectories": {} });
                         }
                         json!({
                             "protocolVersion": 1,
@@ -333,8 +350,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .clone_into(&mut self.cwd);
+                SESSION.clone_into(&mut self.session);
                 self.mcp = mcp_servers(&params);
                 self.log.mcp_offered.push(mcp_names(&params));
+                self.log.dirs_offered.push(dirs(&params));
                 let result = self.session_setup();
                 self.respond(id, result).await?;
                 self.v1_commands().await
@@ -350,9 +369,31 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                self.log.resumed.push(session);
+                self.log.resumed.push(session.clone());
                 self.mcp = mcp_servers(&params);
                 self.log.mcp_offered.push(mcp_names(&params));
+                self.log.dirs_offered.push(dirs(&params));
+                let kept = self.script.kept.iter().find(|k| k.id == session);
+                if session != SESSION && kept.is_none() {
+                    return self.fail(id, "no such session").await;
+                }
+                // v1 replays what it loads; v2 only what it is asked for,
+                // before it answers, and says when that is all.
+                let replay = match self.protocol {
+                    Protocol::V1 => method == "session/load",
+                    Protocol::V2 => params.get("replayFrom").is_some(),
+                };
+                let history = kept.map_or_else(Vec::new, |k| k.history.clone());
+                self.session = session;
+                if replay {
+                    for step in history {
+                        self.step(step).await?;
+                    }
+                    if self.protocol == Protocol::V2 {
+                        self.update(json!({ "sessionUpdate": "replay_complete" }))
+                            .await?;
+                    }
+                }
                 let mut result = self.session_setup();
                 if let Some(o) = result.as_object_mut() {
                     o.remove("sessionId");
@@ -368,7 +409,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
     }
 
     fn session_setup(&self) -> Value {
-        let mut result = json!({ "sessionId": SESSION });
+        let mut result = json!({ "sessionId": self.session });
         match self.protocol {
             Protocol::V2 => {
                 if let Some((current, modes)) = &self.script.modes {
@@ -427,6 +468,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     "cwd": k.cwd,
                     "title": k.title,
                     "updatedAt": k.updated,
+                    "additionalDirectories": k.dirs,
                 })
             })
             .collect();
@@ -493,6 +535,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
     async fn step(&mut self, step: Step) -> io::Result<bool> {
         let v2 = self.protocol == Protocol::V2;
         match step {
+            Step::User { message, text } => {
+                let content = json!({ "type": "text", "text": text });
+                let update = if v2 {
+                    json!({
+                        "sessionUpdate": "user_message",
+                        "messageId": message,
+                        "content": [content],
+                    })
+                } else {
+                    json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "messageId": message,
+                        "content": content,
+                    })
+                };
+                self.update(update).await?;
+            }
             Step::Think { message, text } => {
                 self.update(json!({
                     "sessionUpdate": "agent_thought_chunk",
@@ -569,14 +628,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 let params = if v2 {
                     self.state(json!({ "state": "requires_action" })).await?;
                     json!({
-                        "sessionId": SESSION,
+                        "sessionId": self.session,
                         "title": self.title_of(&tool),
                         "subject": { "type": "tool_call", "toolCall": { "toolCallId": tool } },
                         "options": options,
                     })
                 } else {
                     json!({
-                        "sessionId": SESSION,
+                        "sessionId": self.session,
                         "toolCall": { "toolCallId": tool },
                         "options": options,
                     })
@@ -598,7 +657,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     self.next_id += 1;
                     let id = json!(format!("fake-{}", self.next_id));
                     let params = json!({
-                        "sessionId": SESSION,
+                        "sessionId": self.session,
                         "toolCall": { "toolCallId": tool },
                         "options": options,
                     });
@@ -798,13 +857,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
         let Some(created) = self
             .ask(
                 "terminal/create",
-                json!({ "sessionId": SESSION, "command": command, "args": rest }),
+                json!({ "sessionId": self.session, "command": command, "args": rest }),
             )
             .await?
         else {
             return Ok(None);
         };
-        let term = json!({ "sessionId": SESSION, "terminalId": created["terminalId"] });
+        let term = json!({ "sessionId": self.session, "terminalId": created["terminalId"] });
         let Some(exited) = self.ask("terminal/wait_for_exit", term.clone()).await? else {
             return Ok(None);
         };
@@ -858,6 +917,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
         self.later = later;
         message
     }
+}
+
+fn dirs(params: &Value) -> Vec<String> {
+    params
+        .get("additionalDirectories")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn mcp_names(params: &Value) -> Vec<String> {
