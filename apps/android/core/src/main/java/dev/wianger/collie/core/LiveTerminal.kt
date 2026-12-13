@@ -163,6 +163,19 @@ class LiveTerminal internal constructor(
     /** The latest picture, when the backend is [RenderBackend.Canvas]. */
     val picture: StateFlow<Bitmap?> = pictureState.asStateFlow()
 
+    /**
+     * Closed when its screen is gone for good. The keyboard and the view may
+     * still call in after that (finishing a composition on a focus change):
+     * those calls do nothing rather than reach a freed view.
+     */
+    private var closed = false
+
+    /** [call] on the view while it is open; [gone] once it is closed. */
+    private inline fun <T> live(
+        gone: T,
+        call: (TerminalView) -> T,
+    ): T = if (closed) gone else call(view)
+
     private val view =
         open(
             object : TerminalListener {
@@ -190,6 +203,7 @@ class LiveTerminal internal constructor(
         width: Int,
         height: Int,
     ): Boolean {
+        if (closed) return false
         val id = NativeWindows.acquire(surface)
         if (id == 0L) return false
         return try {
@@ -202,42 +216,42 @@ class LiveTerminal internal constructor(
     }
 
     /** Lets go of the window; returns once the render thread has. */
-    fun detach() = view.detachWindow()
+    fun detach() = live(Unit) { it.detachWindow() }
 
     /** Draws [picture]s for a view this big instead of a window. */
     fun canvas(
         width: Int,
         height: Int,
-    ) = view.canvas(width.toUInt(), height.toUInt())
+    ) = live(Unit) { it.canvas(width.toUInt(), height.toUInt()) }
 
     fun resize(
         width: Int,
         height: Int,
-    ) = view.resize(width.toUInt(), height.toUInt())
+    ) = live(Unit) { it.resize(width.toUInt(), height.toUInt()) }
 
-    fun focus(focused: Boolean) = view.focus(focused)
+    fun focus(focused: Boolean) = live(Unit) { it.focus(focused) }
 
     /** The keyboard's composing text, shown at the cursor and sent nowhere. */
-    fun preedit(text: String) = view.preedit(text)
+    fun preedit(text: String) = live(Unit) { it.preedit(text) }
 
     /** Text the keyboard committed. */
-    fun type(text: String) = view.typeText(text)
+    fun type(text: String) = live(Unit) { it.typeText(text) }
 
     fun key(
         key: Key,
         mods: Mods = Mods.NONE,
-    ) = view.key(key.toFfi(), ModsView(mods.shift, mods.alt, mods.ctrl, mods.meta))
+    ) = live(Unit) { it.key(key.toFfi(), ModsView(mods.shift, mods.alt, mods.ctrl, mods.meta)) }
 
-    fun paste(text: String) = view.paste(text)
+    fun paste(text: String) = live(Unit) { it.paste(text) }
 
     /** A pinch under way: [scale] since it began, centred on [x], [y]. */
     fun pinch(
         scale: Float,
         x: Float,
         y: Float,
-    ) = view.pinch(scale, x, y)
+    ) = live(Unit) { it.pinch(scale, x, y) }
 
-    fun pinchEnd() = view.pinchEnd()
+    fun pinchEnd() = live(Unit) { it.pinchEnd() }
 
     /**
      * Moves the picture [dx] right and the rows [dy] down, toward history:
@@ -246,13 +260,13 @@ class LiveTerminal internal constructor(
     fun pan(
         dx: Float,
         dy: Float,
-    ): Float = view.pan(dx, dy)
+    ): Float = live(0f) { it.pan(dx, dy) }
 
     /** The address of the link at [x], [y], if there is one. */
     fun linkAt(
         x: Float,
         y: Float,
-    ): String? = view.linkAt(x, y)
+    ): String? = live(null) { it.linkAt(x, y) }
 
     /**
      * Starts selecting the word or link at [x], [y]; the picture holds
@@ -261,39 +275,45 @@ class LiveTerminal internal constructor(
     fun selectWord(
         x: Float,
         y: Float,
-    ): Boolean = view.selectWord(x, y)
+    ): Boolean = live(false) { it.selectWord(x, y) }
 
     /** Moves the selection's first end, or its [last], to [x], [y]. */
     fun selectMove(
         last: Boolean,
         x: Float,
         y: Float,
-    ) = view.selectMove(last, x, y)
+    ) = live(Unit) { it.selectMove(last, x, y) }
 
     /** Where the selection's ends are: the foot of each, in pixels. */
     fun selectionHandles(): SelectionEnds? =
-        view.selectionHandles()?.let { SelectionEnds(it.startX, it.startY, it.endX, it.endY, it.lineHeight) }
+        live(
+            null,
+        ) { it.selectionHandles() }?.let { SelectionEnds(it.startX, it.startY, it.endX, it.endY, it.lineHeight) }
 
     /** The selected text; null while some of it is still on its way. */
-    fun selectedText(): String? = view.selectedText()
+    fun selectedText(): String? = live(null) { it.selectedText() }
 
-    fun selectNone() = view.selectNone()
+    fun selectNone() = live(Unit) { it.selectNone() }
 
     fun settings(
         fontPx: Int,
         colors: TerminalColors,
         prefs: RenderPrefs,
-    ) = view.settings(renderSettings(fontPx, colors, prefs))
+    ) = live(Unit) { it.settings(renderSettings(fontPx, colors, prefs)) }
 
     /** Takes the terminal over at the size a view [width]×[height] holds. */
     fun takeOver(
         width: Int,
         height: Int,
-    ) = view.takeOver(view.gridFor(width.toUInt(), height.toUInt()))
+    ) = live(Unit) { it.takeOver(it.gridFor(width.toUInt(), height.toUInt())) }
 
     fun diagnostics(): RenderInfo = view.diagnostics().toInfo()
 
-    override fun close() = view.close()
+    override fun close() {
+        if (closed) return
+        closed = true
+        view.close()
+    }
 }
 
 internal fun renderSettings(
