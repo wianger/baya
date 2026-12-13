@@ -489,14 +489,16 @@ impl Drawn {
 /// What scrolls off the screen is the host's history, read page by page
 /// over Bulk; rows numbered in a past generation are refused.
 async fn history(drawn: &mut Drawn, ch2: &mut Ch2, phone: &Phone, term: TermId) {
+    // One at a time: sent at once, the tty's echoes could all come before
+    // the program's answers, which would then still be on the screen.
     for i in 0..12 {
         ch2.send(&TermUp::Input {
             term,
             bytes: format!("h{i}\r").into_bytes(),
         })
         .await;
+        drawn.shows(ch2, &format!("got h{i}")).await;
     }
-    drawn.shows(ch2, "got h11").await;
     let history = drawn.screen.screen().unwrap().history;
     assert!(history.top > history.first, "{history:?}");
     let mut bulk = phone.channel(Channel::Bulk);
