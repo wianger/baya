@@ -3,7 +3,12 @@
 //! commands as the current user: the repository's hooks, filters and LFS
 //! behave as they always do (design, "安全边界").
 
+mod land;
 mod patch;
+mod retire;
+
+pub use land::{Integration, Landed, Landing, land};
+pub use retire::{AtRisk, at_risk, discard_worktree, retire};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +39,8 @@ pub enum Error {
     Exists(PathBuf),
     #[error("{0}")]
     Unresolved(String),
+    #[error("the workspace changed since it was reviewed")]
+    Changed,
     #[error("`{command}` failed: {stderr}")]
     Command { command: String, stderr: String },
     #[error("{}: {source}", .path.display())]
@@ -423,7 +430,7 @@ fn between(workspace: &Path, base: &str, at: &str) -> Result<Command, Error> {
 }
 
 /// `path` as the inside of a jj string literal.
-fn fileset_escape(path: &str) -> String {
+pub(crate) fn fileset_escape(path: &str) -> String {
     let mut escaped = String::with_capacity(path.len());
     for c in path.chars() {
         match c {
@@ -546,21 +553,27 @@ pub fn discard(workspace: &Path) -> Result<Option<Error>, Error> {
     }
 }
 
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut command = hidden("git");
     command.arg("-C").arg(dir);
     command
 }
 
-fn jj(dir: &Path) -> Command {
+pub(crate) fn jj(dir: &Path) -> Command {
     let mut command = hidden("jj");
-    command.arg("-R").arg(dir).args(["--color", "never"]);
+    // Run in the workspace too: the paths jj prints are relative to where
+    // it runs.
+    command
+        .current_dir(dir)
+        .arg("-R")
+        .arg(dir)
+        .args(["--color", "never"]);
     command
 }
 
 /// `program`, which on Windows never opens a window of its own, even when
 /// started from a process without a console.
-fn hidden(program: &str) -> Command {
+pub(crate) fn hidden(program: &str) -> Command {
     #[allow(unused_mut, reason = "only Windows changes it")]
     let mut command = Command::new(program);
     #[cfg(windows)]
@@ -573,7 +586,7 @@ fn hidden(program: &str) -> Command {
     command
 }
 
-fn describe(command: &Command) -> String {
+pub(crate) fn describe(command: &Command) -> String {
     let mut text = command.get_program().to_string_lossy().into_owned();
     for arg in command.get_args() {
         text.push(' ');
@@ -582,7 +595,7 @@ fn describe(command: &Command) -> String {
     text
 }
 
-fn run(command: &mut Command) -> Result<(), Error> {
+pub(crate) fn run(command: &mut Command) -> Result<(), Error> {
     output(command).map(drop)
 }
 
@@ -619,7 +632,7 @@ fn said(command: &mut Command) -> Result<String, Error> {
 }
 
 /// Stdout of a command that must succeed.
-fn output(command: &mut Command) -> Result<String, Error> {
+pub(crate) fn output(command: &mut Command) -> Result<String, Error> {
     let out = command.output().map_err(|source| Error::Command {
         command: describe(command),
         stderr: source.to_string(),

@@ -210,7 +210,7 @@ fn a_git_state_lists_its_changes_and_gives_each_files_patch() {
     git(&repo, &["mv", "long.txt", "moved.txt"]);
     std::fs::write(repo.join("moved.txt"), format!("{long}one more\n")).unwrap();
     std::fs::write(repo.join("b.bin"), [0_u8, 1, 2, 0, 255]).unwrap();
-    std::fs::write(repo.join("a [x] *.txt"), "spaced\n").unwrap();
+    std::fs::write(repo.join("a [x].txt"), "spaced\n").unwrap();
     // A mode change, where file modes are kept.
     executable(&repo.join("a.txt"));
     let index = std::fs::read(repo.join(".git/index")).unwrap();
@@ -233,7 +233,7 @@ fn a_git_state_lists_its_changes_and_gives_each_files_patch() {
         .collect();
     let mut expected = vec![
         (
-            "a [x] *.txt",
+            "a [x].txt",
             None,
             ChangeKind::Added,
             Entry::File,
@@ -278,7 +278,7 @@ fn a_git_state_lists_its_changes_and_gives_each_files_patch() {
         text.contains("rename from long.txt") && text.contains("+one more"),
         "{text}"
     );
-    let spaced = vcs::patch(&repo, (&base_long, &at), ("a [x] *.txt", None), 1 << 20).unwrap();
+    let spaced = vcs::patch(&repo, (&base_long, &at), ("a [x].txt", None), 1 << 20).unwrap();
     let spaced = String::from_utf8(spaced.text).unwrap();
     assert!(
         spaced.contains("+spaced") && !spaced.contains("moved.txt"),

@@ -337,6 +337,14 @@ Decided against: collied speaking ACP (ACP stays in acp-worker); a `from` field 
 | ☐ | Landed and discarded sessions are marked in their log (`Landed{commit}`, `Discarded`) and cannot be resumed or landed again | `core-schema`, `collied` | e2e |
 | ☐ | Phone: a session's changes (files with their counts, a file's patch on tap), Land (with the message, integrate or commit only) and Discard; collie-desktop shows the diff | `apps/android`, `desktop-tui` | UI |
 
+Refined after `vcs::land` was written (GPT against the code, Gemini on the design, 2026-12-13):
+
+- Only a land that brings the work into its branch (fast-forward, merged, already there) closes the session. Commit-only, a checked-out branch, no branch, conflicts, a moved branch or a hook-altered commit leave the commit on the session's branch and the session resumable: the agent can merge the branch in and land again, or the user merges by hand and landing again finds it there (that check comes before the checked-out one).
+- Landing commits only on the session's own `collie-<id>` branch; afterwards that branch is deleted only if it still holds the landed commit (compare-and-swap). jj: the merge is made as `@` in the session's own workspace, so it is the one made, and the bookmark is checked after it moves.
+- Order: integrate, then the mark (`StateField::Closed`, written by a one-shot `acp-worker close`, the only writer of a log; queued prompts dropped), then cleanup, best-effort and idempotent: cleanliness checked again first, never the forced fallback. A worker that finds its session closed does not run. Refused while another worker shares the workspace, and while another land, discard, resume or delete of it runs.
+- Discard refuses unless `force`, naming what would be lost: uncommitted and untracked files, unlanded commits, and ignored files. jj forgets the workspace and keeps its changes (abandoning can rebase descendants), naming the change.
+- A landed session's changes stay readable from its repository, base to landed commit.
+
 Decided against: squash as the default landing (Gemini's): it loses the agent's commits and the ancestry that tells a landed branch; it can be an option later. A 2 MiB patch in a Ch0 reply: it blocks heartbeats and turns, and a cap after generating saves no memory.
 
 ### G-3 Parallel runs (agreed with G-2)
