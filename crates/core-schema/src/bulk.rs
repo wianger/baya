@@ -6,8 +6,8 @@
 //! of a session's log ([`BulkBody::Page`]) or of a terminal's history
 //! ([`BulkBody::Rows`], [`BulkBody::RowsRefused`]) goes out at once, even
 //! between the chunks of blobs and patches being sent, which share the
-//! connection chunk by chunk and end with [`BulkBody::BlobEnd`] or
-//! [`BulkBody::PatchEnd`]. An upload's chunks
+//! connection chunk by chunk and end with [`BulkBody::BlobEnd`],
+//! [`BulkBody::PatchEnd`] or [`BulkBody::FileEnd`]. An upload's chunks
 //! follow its [`BulkUp::Put`] with nothing between them; it is answered
 //! with [`BulkBody::Stored`]. Anything that cannot be had is
 //! [`BulkBody::Failed`].
@@ -30,6 +30,64 @@ pub const PAGE_BYTES: usize = 4 << 20;
 pub const MAX_UPLOAD: u64 = 32 << 20;
 /// The most bytes of one file's patch ([`BulkUp::Patch`]).
 pub const MAX_PATCH: usize = 4 << 20;
+/// The most of a text file one [`BulkUp::File`] sends: a window of its
+/// lines, cut where a character ends.
+pub const MAX_FILE_TEXT: usize = 2 << 20;
+/// The largest image [`BulkUp::File`] sends whole; a larger one is
+/// described, as a binary is.
+pub const MAX_FILE_IMAGE: u64 = 16 << 20;
+
+/// A file a viewer reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum FileSource {
+    /// `path` under the session's root `root` (0 its workspace).
+    Workspace {
+        session: SessionId,
+        root: u8,
+        path: String,
+    },
+    /// Any path of the host its user can read: what agents name lies
+    /// anywhere, toolchains and temporary files included.
+    Absolute { path: String },
+    /// `path` as it is in `at`, a state of the session's changes (a
+    /// [`ChangesPage`]'s `base` or `at`): what was reviewed, which outlives
+    /// a worktree landed or discarded while it is kept.
+    ///
+    /// [`ChangesPage`]: crate::control::ChangesPage
+    Revision {
+        session: SessionId,
+        at: String,
+        path: String,
+    },
+}
+
+/// What a file read with [`BulkUp::File`] turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum FileKind {
+    /// UTF-8 text: the chunks are a window of its lines.
+    Text,
+    /// An image of at most [`MAX_FILE_IMAGE`] bytes: the chunks are all of
+    /// it.
+    Image { mime: String },
+    /// Anything else, or an image too large: nothing of it is sent.
+    Binary { mime: Option<String> },
+}
+
+/// How a file read went, after its chunks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct FileEnd {
+    pub kind: FileKind,
+    /// The whole file's bytes, when known: a revision's is known only when
+    /// read to its end.
+    pub size: Option<u64>,
+    /// The line (from 1) the text sent starts at: past 1 when the line
+    /// asked for lies beyond [`MAX_FILE_TEXT`] from the file's start.
+    pub first_line: u32,
+    /// The text sent stops before the file ends.
+    pub cut: bool,
+    /// The file changed while it was read: what came may mix two versions.
+    pub changed: bool,
+}
 
 /// What a client sends on Bulk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -82,8 +140,17 @@ pub enum BulkUp {
         path: String,
         from: Option<String>,
     },
-    /// Stops sending blob or patch `id`; nothing more comes for it. A request
-    /// already answered, or not a blob's, is not affected.
+    /// A file, for a viewer: its chunks, then [`BulkBody::FileEnd`]. A text
+    /// file sends at most [`MAX_FILE_TEXT`] of it: from its start, or, when
+    /// line `around` lies past that, a window holding that line. Devices,
+    /// sockets and pipes are refused before they are opened.
+    File {
+        id: u32,
+        source: FileSource,
+        around: Option<u32>,
+    },
+    /// Stops sending blob, patch or file `id`; nothing more comes for it. A
+    /// request already answered, or not one of those, is not affected.
     Cancel {
         id: u32,
     },
@@ -109,6 +176,8 @@ pub enum BulkBody {
     PatchEnd {
         cut: bool,
     },
+    /// A file's last.
+    FileEnd(FileEnd),
     Stored(BlobHash),
     Rows(TermRows),
     RowsRefused(RowsRefused),

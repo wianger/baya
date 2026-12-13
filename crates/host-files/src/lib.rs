@@ -7,6 +7,7 @@ mod list;
 mod rank;
 mod read;
 mod uri;
+mod view;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub use list::{Bound, Entry, Listing, exact, inside, list, under};
 pub use rank::{Matched, rank};
 pub use read::{Kind, kind, mime_of, small_text};
 pub use uri::{file_uri, uri_of};
+pub use view::{FileRead, Limits, PIECE, Viewed, view, view_file};
 
 /// What names each of a session's roots to a person: its folder's name,
 /// with as many parent folders as tell it from the others.

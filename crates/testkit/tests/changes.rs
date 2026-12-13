@@ -7,6 +7,9 @@
 //!   the state its first page took, whatever changed meanwhile.
 //! - Bulk sends one file's patch of that state, renames with where they
 //!   came from; a state that is no id is refused.
+//! - A viewer reads a file as it is now, or as it was in a state reviewed
+//!   (a deleted one at the base); paths out of the session's folders, and
+//!   relative ones given as absolute, are refused; binaries are described.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
@@ -16,7 +19,7 @@ use std::path::Path;
 use std::process::Command;
 
 use core_ports::{Channel, EventStore as _};
-use core_schema::bulk::{BulkBody, BulkDown, BulkUp};
+use core_schema::bulk::{BulkBody, BulkDown, BulkUp, FileEnd, FileKind, FileSource};
 use core_schema::collab::{ChangeKind, WorkspaceSource};
 use core_schema::control::{
     CHANGES_PAGE, ChangesFrom, ChangesPage, NewSession, Place, Refused, Reply, Request,
@@ -227,6 +230,142 @@ async fn patch_of(
                 assert!(!cut);
                 return Ok(String::from_utf8(text).unwrap());
             }
+            BulkBody::Failed(why) => return Err(why),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_viewer_reads_files_as_they_are_and_as_reviewed() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let repo = repo(dir.path());
+    let (host, peers, _seen) = start_daemon(&root).await;
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let Reply::Created { session } = phone
+        .ask(Request::Create(NewSession {
+            agent: "echo".to_owned(),
+            place: Place::Worktree {
+                repo: repo.to_str().unwrap().to_owned(),
+                base: None,
+            },
+            mode: None,
+            prompt: text("hello"),
+        }))
+        .await
+    else {
+        panic!("the session did not start");
+    };
+    until(&mut phone, session, ended(1)).await;
+    let tree = {
+        let store = store_sqlite::SqliteEventStore::open(
+            &store_sqlite::StoreRoot::new(root.clone()),
+            session,
+            store_sqlite::Access::Reader,
+        )
+        .unwrap();
+        std::path::PathBuf::from(&store.origin().workspace.path)
+    };
+    std::fs::write(tree.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::remove_file(tree.join("old.txt")).unwrap();
+    std::fs::write(tree.join("b.bin"), [0_u8, 1, 2]).unwrap();
+    let reviewed = changes(&mut phone, session, None).await;
+    // Changed since it was reviewed.
+    std::fs::write(tree.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+    let mut bulk = phone.channel(Channel::Bulk);
+    let workspace = |path: &str| FileSource::Workspace {
+        session,
+        root: 0,
+        path: path.to_owned(),
+    };
+    let revision = |at: &str, path: &str| FileSource::Revision {
+        session,
+        at: at.to_owned(),
+        path: path.to_owned(),
+    };
+    let text_end = |size| FileEnd {
+        kind: FileKind::Text,
+        size: Some(size),
+        first_line: 1,
+        cut: false,
+        changed: false,
+    };
+    assert_eq!(
+        file_of(&mut bulk, 1, workspace("a.txt")).await,
+        Ok(("one\ntwo\nthree\n".to_owned(), text_end(14)))
+    );
+    assert_eq!(
+        file_of(&mut bulk, 2, revision(&reviewed.at, "a.txt")).await,
+        Ok(("one\ntwo\n".to_owned(), text_end(8)))
+    );
+    assert_eq!(
+        file_of(&mut bulk, 3, revision(&reviewed.base, "old.txt")).await,
+        Ok(("kept\nas it was\n".to_owned(), text_end(15)))
+    );
+    let absolute = FileSource::Absolute {
+        path: tree.join("a.txt").to_str().unwrap().to_owned(),
+    };
+    assert!(file_of(&mut bulk, 4, absolute).await.is_ok());
+    let (_, binary) = file_of(&mut bulk, 5, workspace("b.bin")).await.unwrap();
+    assert_eq!(binary.kind, FileKind::Binary { mime: None });
+
+    let refused = [
+        workspace("../outside"),
+        FileSource::Absolute {
+            path: "relative.txt".to_owned(),
+        },
+        workspace("gone.txt"),
+        revision(&reviewed.at, "gone.txt"),
+        workspace("."),
+    ];
+    for (id, source) in (10..).zip(refused) {
+        let got = file_of(&mut bulk, id, source.clone()).await;
+        assert!(got.is_err(), "{source:?}: {got:?}");
+    }
+
+    // A read cancelled sends nothing past what had gone; the next is whole.
+    bulk.send(&BulkUp::File {
+        id: 20,
+        source: workspace("a.txt"),
+        around: None,
+    })
+    .await;
+    bulk.send(&BulkUp::Cancel { id: 20 }).await;
+    let read = file_of(&mut bulk, 21, workspace("a.txt")).await;
+    assert!(read.is_ok(), "{read:?}");
+}
+
+/// A file read whole, as text, and how it ended; or why not. Frames of
+/// other reads, cancelled, are passed over.
+async fn file_of(
+    bulk: &mut Stream,
+    id: u32,
+    source: FileSource,
+) -> Result<(String, FileEnd), String> {
+    bulk.send(&BulkUp::File {
+        id,
+        source,
+        around: None,
+    })
+    .await;
+    let mut text = Vec::new();
+    loop {
+        let down: BulkDown = bulk.recv().await;
+        if down.id != id {
+            assert!(
+                matches!(down.body, BulkBody::Chunk(_) | BulkBody::FileEnd(_)),
+                "{down:?}"
+            );
+            continue;
+        }
+        match down.body {
+            BulkBody::Chunk(chunk) => text.extend_from_slice(&chunk),
+            BulkBody::FileEnd(end) => return Ok((String::from_utf8(text).unwrap(), end)),
             BulkBody::Failed(why) => return Err(why),
             other => panic!("{other:?}"),
         }

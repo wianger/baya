@@ -30,6 +30,10 @@ const E2E: &[&str] = &[
     "engine",
     "screen",
     "desktop",
+    "changes",
+    "landing",
+    "import",
+    "runs",
 ];
 
 fn main() -> ExitCode {

@@ -404,3 +404,52 @@ fn jj_workspaces_snapshots_and_diffs() {
     vcs::remove(&snap).unwrap();
     assert!(!snap.exists());
 }
+
+/// A file is read as it is in a state of the workspace; a path not in it
+/// fails as it is read, a state not kept fails at once.
+#[test]
+fn a_file_is_read_as_it_was_in_a_state() {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    let at = vcs::state(&repo).unwrap();
+    let read = |at: &str, path: &str| {
+        let mut text = String::new();
+        vcs::file_at(&repo, at, path)
+            .map_err(|e| e.to_string())?
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(text)
+    };
+    assert_eq!(read(&at, "a.txt").unwrap(), "changed\n");
+    assert_ne!(read(&base, "a.txt").unwrap(), "changed\n");
+    assert!(read(&at, "gone.txt").is_err());
+    let unkept = "0".repeat(40);
+    assert!(
+        read(&unkept, "a.txt")
+            .unwrap_err()
+            .contains("no longer kept")
+    );
+    // Dropped half read: nothing is left running.
+    let mut half = vcs::file_at(&repo, &at, "a.txt").unwrap();
+    let mut one = [0; 1];
+    half.read_exact(&mut one).unwrap();
+    drop(half);
+}
+
+#[test]
+fn a_jj_file_is_read_as_it_was_in_a_commit() {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = jj_repo(dir.path());
+    let committed = jj(&repo, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    let mut text = String::new();
+    vcs::file_at(&repo, &committed, "a.txt")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "one\n");
+}

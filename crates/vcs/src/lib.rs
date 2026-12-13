@@ -384,6 +384,104 @@ pub fn patch(
     Ok(Patch { text, cut })
 }
 
+/// A file as it is in a state of a workspace (a [`state`] or a commit),
+/// read as git or jj gives it. Dropped before its end, the reading stops.
+#[derive(Debug)]
+pub struct FileAt {
+    child: std::process::Child,
+    out: std::process::ChildStdout,
+    said: Option<std::thread::JoinHandle<String>>,
+    command: String,
+}
+
+impl std::io::Read for FileAt {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.out.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            let status = self.child.wait()?;
+            let stderr = self
+                .said
+                .take()
+                .and_then(|s| s.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "`{}` failed: {}",
+                    self.command,
+                    stderr.trim()
+                )));
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for FileAt {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `path` (from the workspace's root) as it is in `at`.
+///
+/// # Errors
+/// `at` is not an id, or is no longer kept; or git/jj cannot start. That
+/// `path` is not in `at` shows when it is read.
+pub fn file_at(workspace: &Path, at: &str, path: &str) -> Result<FileAt, Error> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    if !is_id(at) {
+        return Err(Error::Unresolved(format!("{at} is not a commit id")));
+    }
+    let mut command = match kind(workspace) {
+        Kind::Git => {
+            // Gone once collected: said so, apart from a path not in it.
+            let mut exists = git(workspace);
+            exists.args(["cat-file", "-e", at]);
+            if output(&mut exists).is_err() {
+                return Err(Error::Unresolved(format!("{at} is no longer kept")));
+            }
+            let mut command = git(workspace);
+            command
+                .args(["cat-file", "blob"])
+                .arg(format!("{at}:{path}"));
+            command
+        }
+        Kind::Jj => {
+            let mut command = jj(workspace);
+            command
+                .args(["file", "show", "-r", at])
+                .arg(format!("root-file:\"{}\"", fileset_escape(path)));
+            command
+        }
+    };
+    let described = describe(&command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Command {
+            command: described.clone(),
+            stderr: e.to_string(),
+        })?;
+    let (Some(mut stderr), Some(out)) = (child.stderr.take(), child.stdout.take()) else {
+        unreachable!("both were piped");
+    };
+    let said = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    Ok(FileAt {
+        child,
+        out,
+        said: Some(said),
+        command: described,
+    })
+}
+
 /// The workspace's changes since `base`, its whole patch with them: what
 /// an agent reads of another session's work.
 ///
