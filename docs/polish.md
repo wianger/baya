@@ -325,3 +325,24 @@ viewing the host's files; terminal images (Kitty graphics).
 | ☑ | Phone: Import on a host → agent → its sessions by directory, newest first (unknown dates last), with a warning to close the session in the agent's own app. Deviation: collie-desktop has no import, as it creates no sessions: it reads the logs and follows the workers of sessions started elsewhere | `apps/android`, `desktop-tui` | UI |
 
 Decided against: collied speaking ACP (ACP stays in acp-worker); a `from` field on `NewSession` (an import has no place, mode or prompt); a visible `import_pending` session that is deleted when replay fails; refusing an import because the agent's own app may have it open (no protocol tells, so the phone warns).
+
+### G-2 Session diff, landing and discarding (Claude's proposal, GPT against the code, Gemini on the design; agreed 2026-12-13)
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☐ | A workspace keeps where it came from, apart from its base commit: the repository, and the branch or bookmark it started from (none when detached). Direct sessions resolve their base with the backend's own head (jj: `@-`), not a hard-coded `HEAD` | `core-schema`, `store-sqlite`, `collied`, `vcs` | unit |
+| ☐ | Diff without holding the patch: statistics from `--numstat -z` and raw metadata (binary, mode, symlink and submodule changes named), apart from the patch. `Request::Diff{session}` answers on Ch0 with a bounded summary, a revision token and the files a page at a time; each file's patch comes over Bulk, cancellable. Direct sessions' diffs say they include the user's own edits | `vcs`, `core-schema`, `collied`, `mobile-ffi` | unit, e2e |
+| ☐ | `Request::Land{session, message, how}` for a worktree session whose worker is stopped (no resume, delete or second land meanwhile): commits what the worktree holds on its branch (respecting ignores, filters, LFS and line endings; the tree checked against the one reviewed), then integrates into the branch it came from without touching any checkout: fast-forward if it can, else a merge commit from `merge-tree --write-tree`, moved by compare-and-swap. A branch checked out anywhere is never moved: the commit stays on the session's branch, with how to integrate it. Conflicts, a moved tip or a dirty submodule refuse with the paths; a commit that succeeded with an integration that did not is reported as such. jj: finalize the workspace's change, fast-forward the bookmark or make a two-parent merge with `jj new --no-edit`, checking conflicts before moving it. `how`: integrate, or commit only | `vcs`, `collied`, `core-schema` | unit (git and jj), e2e |
+| ☐ | `Request::Discard{session}`: a stopped worktree session's worktree and branch go, checked first for dirty, untracked, ignored and unlanded work (refused unless `force`); never the force-removal fallback snapshots use. The log stays, marked | `vcs`, `collied` | unit, e2e |
+| ☐ | Landed and discarded sessions are marked in their log (`Landed{commit}`, `Discarded`) and cannot be resumed or landed again | `core-schema`, `collied` | e2e |
+| ☐ | Phone: a session's changes (files with their counts, a file's patch on tap), Land (with the message, integrate or commit only) and Discard; collie-desktop shows the diff | `apps/android`, `desktop-tui` | UI |
+
+Decided against: squash as the default landing (Gemini's): it loses the agent's commits and the ancestry that tells a landed branch; it can be an option later. A 2 MiB patch in a Ch0 reply: it blocks heartbeats and turns, and a cap after generating saves no memory.
+
+### G-3 Parallel runs (agreed with G-2)
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☐ | `Request::CreateRun{agents, repo, base, prompt}`: the base resolved once, the run's intent kept before any member starts; members are worktree sessions whose origin carries `run: (RunId, ordinal)`. Idempotent; members that fail are recorded with why, and the rest go on | `core-schema`, `store-sqlite`, `collied` | e2e |
+| ☐ | Phone: a run's members side by side (state, files changed, lines, final reply); land one, discard others by hand (never automatically) | `apps/android` | UI |
+
