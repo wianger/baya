@@ -73,6 +73,7 @@ class DecideWorker(
                 is Outcome.Importable,
                 is Outcome.ChangesPage,
                 is Outcome.Landed,
+                is Outcome.Discarding,
                 is Outcome.Discarded,
                 is Outcome.Screen,
                 ->

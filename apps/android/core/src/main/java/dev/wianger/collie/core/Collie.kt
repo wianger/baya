@@ -288,14 +288,15 @@ class Collie private constructor(
     ) = ask { core.land(host, session, at, message, integrate) }
 
     /**
-     * Throws stopped [session]'s worktree away and closes it; without [force], refused with
-     * [Why.WouldLose] when that loses anything; [Outcome.Discarded].
+     * What throwing stopped [session]'s worktree away would lose ([Outcome.Discarding]) with
+     * [accept] null; with the token that gave, throws it away and closes the session while it still
+     * holds just that ([Outcome.Discarded]), else refuses with [Why.WorkspaceChanged].
      */
     suspend fun discard(
         host: String,
         session: String,
-        force: Boolean,
-    ) = ask { core.discard(host, session, force) }
+        accept: String?,
+    ) = ask { core.discard(host, session, accept) }
 
     /** The patch of [file] in the listing of [session]'s changes at [at]; stops when no one waits. */
     suspend fun patch(

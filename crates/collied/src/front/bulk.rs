@@ -251,7 +251,7 @@ async fn patch(
     let at = reading.landed.unwrap_or(at);
     tokio::task::spawn_blocking(move || {
         vcs::patch(
-            &reading.dir,
+            std::path::Path::new(&reading.dir),
             (&reading.base, &at),
             (&path, from.as_deref()),
             MAX_PATCH,

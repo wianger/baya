@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,6 +31,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -58,10 +61,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.wianger.collie.core.Closed
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.FileChange
 import dev.wianger.collie.core.FileEntry
 import dev.wianger.collie.core.FileKind
+import dev.wianger.collie.core.Landing
+import dev.wianger.collie.core.Liveness
+import dev.wianger.collie.core.WorkspaceMode
 import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.CardRow
 import dev.wianger.collie.ui.CodeStyle
@@ -92,12 +99,25 @@ fun ChangesScreen(
     val model = viewModel(key = "changes/$host/$session") { ChangesViewModel(collie, host, session) }
     val listing by model.listing.collectAsStateWithLifecycle()
     val open by model.open.collectAsStateWithLifecycle()
+    val row by model.row.collectAsStateWithLifecycle()
+    val closed by model.closed.collectAsStateWithLifecycle()
+    val ending by model.ending.collectAsStateWithLifecycle()
+    val landed by model.landed.collectAsStateWithLifecycle()
     // A session working in the directory itself: what changed there is not its own only.
-    val direct by remember(collie, host, session) {
-        collie.inbox
-            .map { inbox -> inbox.firstOrNull { it.host == host && it.id == session }?.workspaceMode == "direct" }
-            .distinctUntilChanged()
-    }.collectAsStateWithLifecycle(false)
+    val direct = row?.workspaceMode == WorkspaceMode.Direct
+    val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
+    val changedNote = stringResource(R.string.end_changed)
+    LaunchedEffect(model) {
+        model.notes.collect { note ->
+            snackbar.showSnackbar(
+                when (note) {
+                    EndNote.Changed -> changedNote
+                    is EndNote.Refused -> note.why.describe(resources)
+                },
+            )
+        }
+    }
     val list = rememberLazyListState()
     val lifted by remember { derivedStateOf { list.canScrollBackward } }
     val hairline by animateFloatAsState(if (lifted) 1f else 0f, tween(160), label = "hairline")
@@ -145,27 +165,80 @@ fun ChangesScreen(
                 )
             }
         },
+        bottomBar = {
+            val summary = row
+            // Only a worktree of its own lands, until the session ends for good.
+            if (summary?.workspaceMode == WorkspaceMode.Worktree && closed == null && listed != null) {
+                EndBar(
+                    running = summary.liveness != Liveness.Dead,
+                    landsOn = summary.landsOn,
+                    ending = ending,
+                    enabled = ending == Ending.Idle && !listed.refreshing,
+                    onShutDown = model::shutDown,
+                    onLand = model::composeLand,
+                    onDiscard = model::lookToDiscard,
+                )
+            }
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
         containerColor = MaterialTheme.colorScheme.background,
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            when (val shown = listing) {
-                Listing.Asking ->
-                    CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), strokeWidth = 2.5.dp)
-                is Listing.Failed ->
-                    EmptyState(Icons.drawable.ic_file_diff, shown.why.describe(LocalResources.current))
-                is Listing.Listed ->
-                    if (shown.changes.files.isEmpty()) {
-                        Column(Modifier.fillMaxSize()) {
-                            if (direct) DirectNote(Modifier.padding(16.dp))
-                            EmptyState(Icons.drawable.ic_file_diff, stringResource(R.string.changes_none))
+            val ended = closed
+            val shown = listing
+            if (shown is Listing.Failed && ended is Closed.Discarded) {
+                // Its changes went with its worktree.
+                ClosedNote(ended, Modifier.padding(16.dp))
+            } else {
+                when (shown) {
+                    Listing.Asking ->
+                        CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), strokeWidth = 2.5.dp)
+                    is Listing.Failed ->
+                        EmptyState(Icons.drawable.ic_file_diff, shown.why.describe(LocalResources.current))
+                    is Listing.Listed ->
+                        if (shown.changes.files.isEmpty()) {
+                            Column(
+                                Modifier.fillMaxSize().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ended?.let { ClosedNote(it) }
+                                landed?.let { LandedCard(it) }
+                                if (direct) DirectNote()
+                                EmptyState(Icons.drawable.ic_file_diff, stringResource(R.string.changes_none))
+                            }
+                        } else {
+                            Files(shown, open, Tops(ended, landed, direct), list, model)
                         }
-                    } else {
-                        Files(shown, open, direct, list, model)
-                    }
+                }
             }
         }
     }
+    when (val now = ending) {
+        is Ending.Composing -> {
+            val message by model.message.collectAsStateWithLifecycle()
+            val integrate by model.integrate.collectAsStateWithLifecycle()
+            LandSheet(
+                composing = now,
+                message = message.orEmpty(),
+                onMessage = { model.message.value = it },
+                landsOn = row?.landsOn,
+                integrate = integrate,
+                onIntegrate = { model.integrate.value = it },
+                onLand = model::land,
+                onDismiss = model::dismiss,
+            )
+        }
+        is Ending.Confirming -> DiscardDialog(now, onDiscard = model::discard, onDismiss = model::dismiss)
+        Ending.Idle, Ending.Looking -> {}
+    }
 }
+
+/** What shows above the files: how the session ended, what the last land did, whose edits these are. */
+private data class Tops(
+    val closed: Closed?,
+    val landed: Landing?,
+    val direct: Boolean,
+)
 
 /** "12 files · +340 −25 · since 1a2b3c4". */
 @Composable
@@ -188,7 +261,7 @@ private const val SHORT_ID = 7
 private fun Files(
     listed: Listing.Listed,
     open: Map<String, PatchState>,
-    direct: Boolean,
+    tops: Tops,
     list: LazyListState,
     model: ChangesViewModel,
 ) {
@@ -208,7 +281,9 @@ private fun Files(
         state = list,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
-        if (direct) item(key = "direct") { DirectNote(Modifier.padding(bottom = 12.dp)) }
+        tops.closed?.let { item(key = "closed") { ClosedNote(it, Modifier.padding(bottom = 12.dp)) } }
+        tops.landed?.let { item(key = "landed") { LandedCard(it, Modifier.padding(bottom = 12.dp)) } }
+        if (tops.direct) item(key = "direct") { DirectNote(Modifier.padding(bottom = 12.dp)) }
         itemsIndexed(files, key = { _, file -> file.path }) { i, file ->
             CardRow(first = i == 0, last = i == files.lastIndex && !listed.changes.more) {
                 FileRow(file, open[file.path], onClick = { model.toggle(file) })

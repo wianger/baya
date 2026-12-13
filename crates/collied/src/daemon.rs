@@ -35,7 +35,7 @@ use core_ports::{
 };
 use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
-use core_schema::event::Event;
+use core_schema::event::{Event, Persisted};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
@@ -328,8 +328,11 @@ enum Msg {
     Indexed(SessionId),
     /// A client's import ended.
     Imported(Box<clients::ImportEnded>),
-    /// Landing or discarding a session ended.
-    Closing(SessionId),
+    /// Landing or discarding a session ended, having written these.
+    Closing {
+        session: SessionId,
+        wrote: Vec<Persisted>,
+    },
     /// Where a session stands, as its worker answered.
     Status {
         session: SessionId,
@@ -1123,7 +1126,7 @@ where
             }
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
-            Msg::Closing(session) => self.closing_ended(session),
+            Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
             Msg::Pending { session, approvals } => {
                 let told = self.approvals.found(session, approvals);
                 self.tell_approvals(told);

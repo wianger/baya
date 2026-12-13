@@ -43,6 +43,9 @@ sealed interface Path {
 
 enum class Liveness { Live, Unresponsive, Dead }
 
+/** Where a session works: beside the user, in a worktree of its own, or in a throwaway copy. */
+enum class WorkspaceMode { Direct, Worktree, Snapshot }
+
 /** A session of a host as the Inbox lists it. */
 data class SessionSummary(
     val host: String,
@@ -50,7 +53,9 @@ data class SessionSummary(
     val title: String,
     val agent: String,
     val workspace: String,
-    val workspaceMode: String,
+    val workspaceMode: WorkspaceMode,
+    /** The branch (jj: bookmark) a worktree came from, which it lands on. */
+    val landsOn: String?,
     /** `host/session` of the session that spawned it. */
     val parent: String?,
     val liveness: Liveness,
@@ -459,6 +464,11 @@ sealed interface Outcome {
         val landed: Landing,
     ) : Outcome
 
+    /** What discarding the worktree would lose now. */
+    data class Discarding(
+        val risk: AtRisk,
+    ) : Outcome
+
     /** The worktree is gone and the session closed; in jj, its change [kept] is kept. */
     data class Discarded(
         val kept: String?,
@@ -571,19 +581,8 @@ sealed interface Why {
     /** Another live session works in the same workspace. */
     data object WorkspaceShared : Why
 
-    /** The workspace changed since its changes were listed. */
+    /** The workspace changed since its changes, or what discarding it loses, were shown. */
     data object WorkspaceChanged : Why
-
-    /**
-     * Discarding would lose [changed] changed and untracked files, the first of them [paths],
-     * [unlanded] commits, and the ignored files and directories [ignored] (the first of them).
-     */
-    data class WouldLose(
-        val changed: Int,
-        val paths: List<String>,
-        val unlanded: Int,
-        val ignored: List<String>,
-    ) : Why
 
     data object NotServed : Why
 

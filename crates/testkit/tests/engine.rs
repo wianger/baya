@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use collied::daemon::Handle;
 use core_reducer::{SessionView, TimelineItem};
+use core_schema::collab::Liveness;
 use core_schema::control::{NewSession, PathKind, Place, Reply, SessionCommand};
-use core_schema::event::{Block, BlockContent, ImageRef, Role};
+use core_schema::event::{Block, BlockContent, Closed, ImageRef, Role, StateField, StateKey};
 use core_schema::ids::{BlockId, DeviceId, PromptId, SessionId, TermId};
 use isolated::Isolated;
 use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
@@ -700,4 +701,109 @@ async fn the_engine_asks_for_the_desktop() {
             ScreenCall::Stop,
         ]
     );
+}
+
+/// A stopped session open on the phone hears that it was closed: its log
+/// went on without a worker.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn an_open_session_hears_it_was_closed() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "--quiet", "--initial-branch=main"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.com"],
+        &["commit", "--quiet", "--allow-empty", "-m", "one"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let (host, peers, _seen) = start_daemon(&root).await;
+    let (engine, mut updates) = start(
+        &dir.path().join("phone"),
+        MemDialer {
+            host,
+            peers,
+            up: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    engine.add_host("desk".to_owned());
+    linked(&mut updates, host).await;
+    let new = NewSession {
+        agent: "echo".to_owned(),
+        place: Place::Worktree {
+            repo: repo.to_str().unwrap().to_owned(),
+            base: None,
+        },
+        mode: None,
+        prompt: text("hello"),
+    };
+    let id = match answer(&engine, &mut updates, host, 1, Ask::Create(new)).await {
+        Reply::Created { session } => session,
+        other => panic!("{other:?}"),
+    };
+    engine.open(host, id);
+    session(&mut updates, says("echo: hello")).await;
+    let shutdown = Ask::Command {
+        session: id,
+        command: SessionCommand::Shutdown,
+    };
+    answer(&engine, &mut updates, host, 2, shutdown).await;
+    // Only once the host saw its worker go.
+    until(&mut updates, |u| match u {
+        Update::Sessions { upserted, .. } => upserted
+            .iter()
+            .any(|s| s.id == id && s.liveness == Liveness::Dead)
+            .then_some(()),
+        _ => None,
+    })
+    .await;
+
+    let look = Ask::Discard {
+        session: id,
+        accept: None,
+    };
+    let risk = match answer(&engine, &mut updates, host, 3, look).await {
+        Reply::AtRisk(risk) => risk,
+        other => panic!("{other:?}"),
+    };
+    let accept = Ask::Discard {
+        session: id,
+        accept: Some(risk.token),
+    };
+    let discarded = answer(&engine, &mut updates, host, 4, accept).await;
+    assert_eq!(discarded, Reply::Discarded { kept: None });
+    let closed = session(&mut updates, |o| {
+        o.phase == Phase::Settled && o.view.state.contains_key(&StateKey::Closed)
+    })
+    .await;
+    assert_eq!(
+        closed.view.state.get(&StateKey::Closed),
+        Some(&StateField::Closed(Closed::Discarded { kept: None }))
+    );
+}
+
+/// Asks `host` and waits for its answer.
+async fn answer(
+    engine: &Engine,
+    updates: &mut Updates,
+    host: DeviceId,
+    ticket: u64,
+    ask: Ask,
+) -> Reply {
+    engine.ask(host, ticket, ask);
+    until(updates, |u| match u {
+        Update::Answer { ticket: t, reply } if *t == ticket => Some(reply.clone()),
+        _ => None,
+    })
+    .await
 }

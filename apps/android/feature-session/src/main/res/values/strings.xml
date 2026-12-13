@@ -158,4 +158,56 @@
     <string name="entry_executable">executable</string>
     <string name="entry_symlink">symlink</string>
     <string name="entry_submodule">submodule</string>
+    <string name="end_running">Shut the session down to land its work or discard it</string>
+    <string name="end_shut_down">Shut down</string>
+    <string name="end_discard">Discard</string>
+    <string name="end_land_into">Land into %1$s</string>
+    <string name="end_commit">Commit</string>
+    <string name="end_changed">The worktree changed since it was listed; review the changes again</string>
+    <string name="land_title">Land these changes</string>
+    <string name="land_message">Commit message</string>
+    <string name="land_integrate">Bring into %1$s</string>
+    <string name="land_integrate_on">Brought in without touching any checkout. The session then closes and its worktree goes.</string>
+    <string name="land_integrate_off">Committed on the session\'s own branch only; the session stays open.</string>
+    <string name="land_no_branch">This worktree started from a commit, not a branch: its work is committed on its own branch.</string>
+    <string name="discard_title">Discard this worktree?</string>
+    <string name="discard_changed_since">It changed since you looked; this is what it holds now.</string>
+    <string name="discard_nothing">Everything in it has landed. The worktree and its branch go, and the session closes.</string>
+    <string name="discard_loses">The worktree and its branch go, and the session closes. Lost with them:</string>
+    <plurals name="discard_files">
+        <item quantity="one">%d changed or new file</item>
+        <item quantity="other">%d changed or new files</item>
+    </plurals>
+    <plurals name="discard_unlanded">
+        <item quantity="one">%d commit that has not landed</item>
+        <item quantity="other">%d commits that have not landed</item>
+    </plurals>
+    <plurals name="discard_ignored">
+        <item quantity="one">%d ignored file or folder</item>
+        <item quantity="other">%d ignored files or folders</item>
+    </plurals>
+    <plurals name="discard_more">
+        <item quantity="one">and %d more</item>
+        <item quantity="other">and %d more</item>
+    </plurals>
+    <string name="discard_kept">jj keeps its change %1$s, with the files in it.</string>
+    <string name="discard_confirm">Discard</string>
+    <string name="discard_keep">Keep</string>
+    <string name="landed_committed_on">Committed on %1$s as %2$s</string>
+    <string name="landed_committed">Committed as %1$s</string>
+    <string name="landed_checked_out">%1$s is checked out at %2$s, which Collie never changes: merge it there, then land again.</string>
+    <plurals name="landed_conflicts">
+        <item quantity="one">Merging into %1$s conflicts in %2$d file: resume the session to have the agent merge it, or merge by hand, then land again.</item>
+        <item quantity="other">Merging into %1$s conflicts in %2$d files: resume the session to have the agent merge it, or merge by hand, then land again.</item>
+    </plurals>
+    <string name="landed_moved">%1$s moved while it was landing: land again.</string>
+    <string name="landed_no_branch">There is no branch to bring it into.</string>
+    <string name="landed_altered">A hook changed what was committed, so it was not brought in: review the changes and land again.</string>
+    <string name="closed_landed">Landed in %1$s as %2$s</string>
+    <string name="closed_discarded">The worktree was discarded</string>
+    <string name="closed_kept">jj kept its change %1$s</string>
+    <string name="phase_landed">Landed</string>
+    <string name="phase_discarded">Discarded</string>
+    <string name="banner_landed">Its work landed in %1$s as %2$s.</string>
+    <string name="banner_discarded">Its worktree was discarded.</string>
 </resources>

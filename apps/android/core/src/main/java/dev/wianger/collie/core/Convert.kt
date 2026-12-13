@@ -24,6 +24,7 @@ import dev.wianger.collie.ffi.StopView
 import dev.wianger.collie.ffi.TermView
 import dev.wianger.collie.ffi.ToolOutputView
 import dev.wianger.collie.ffi.UnreachedView
+import dev.wianger.collie.ffi.WorkspaceModeView
 import dev.wianger.collie.ffi.Attachment as FfiAttachment
 
 // The FFI's records into the app's types. Only :core sees the former.
@@ -55,7 +56,13 @@ internal fun SessionRow.toSummary() =
         title = title,
         agent = agent,
         workspace = workspace,
-        workspaceMode = workspaceMode,
+        workspaceMode =
+            when (workspaceMode) {
+                WorkspaceModeView.DIRECT -> WorkspaceMode.Direct
+                WorkspaceModeView.WORKTREE -> WorkspaceMode.Worktree
+                WorkspaceModeView.SNAPSHOT -> WorkspaceMode.Snapshot
+            },
+        landsOn = landsOn,
         parent = parent,
         liveness =
             when (liveness) {
@@ -226,6 +233,18 @@ internal fun Answer.toOutcome(): Outcome =
         Answer.Stale -> Outcome.Stale
         is Answer.Changes -> Outcome.ChangesPage(changes.toChanges())
         is Answer.Landed -> Outcome.Landed(landed.toLanding())
+        is Answer.AtRisk ->
+            Outcome.Discarding(
+                AtRisk(
+                    changed = risk.changed.toInt(),
+                    paths = risk.paths,
+                    unlanded = risk.unlanded.toInt(),
+                    ignored = risk.ignored.toInt(),
+                    ignoredPaths = risk.ignoredPaths,
+                    kept = risk.kept,
+                    token = risk.token,
+                ),
+            )
         is Answer.Discarded -> Outcome.Discarded(kept)
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
@@ -330,7 +349,6 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.SessionBusy -> Why.SessionBusy
         RefusedView.WorkspaceShared -> Why.WorkspaceShared
         RefusedView.WorkspaceChanged -> Why.WorkspaceChanged
-        is RefusedView.WouldLose -> Why.WouldLose(changed.toInt(), paths, unlanded.toInt(), ignored)
         RefusedView.NotServed -> Why.NotServed
         RefusedView.Other -> Why.Other
     }

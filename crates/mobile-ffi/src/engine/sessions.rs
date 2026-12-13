@@ -474,21 +474,17 @@ impl<D: Dialer> State<D> {
         }
     }
 
-    /// A session's news on Ch0: one that came back to life is tailed again.
+    /// A session's news on Ch0: a settled one is read on when it came back
+    /// to life, or its log went on without a worker (it was closed).
     pub(super) fn session_changed(
         &mut self,
         host: DeviceId,
-        session: SessionId,
-        liveness: Liveness,
+        row: &core_schema::control::HostSession,
     ) {
-        if liveness == Liveness::Live
-            && self
-                .sessions
-                .open
-                .get(&(host, session))
-                .is_some_and(|o| o.phase == Phase::Settled)
-        {
-            self.sync(host, session);
+        if self.sessions.open.get(&(host, row.id)).is_some_and(|o| {
+            o.phase == Phase::Settled && (row.liveness == Liveness::Live || row.max_seq > o.seq)
+        }) {
+            self.sync(host, row.id);
         }
     }
 

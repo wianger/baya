@@ -97,9 +97,14 @@ pub enum Request {
         integrate: bool,
     },
     /// Throws a stopped worktree session's worktree and branch away and
-    /// closes it: refused with [`Refused::WouldLose`] when that loses
-    /// anything, unless `force`. Answered with [`Reply::Discarded`].
-    Discard { session: SessionId, force: bool },
+    /// closes it. Without `accept` nothing is done: answered with
+    /// [`Reply::AtRisk`], what it would lose now. With the token that gave,
+    /// done while the worktree still holds just that ([`Reply::Discarded`]),
+    /// refused with [`Refused::WorkspaceChanged`] once it does not.
+    Discard {
+        session: SessionId,
+        accept: Option<String>,
+    },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -165,6 +170,7 @@ pub enum Reply {
     },
     Changes(ChangesPage),
     Landed(Landed),
+    AtRisk(AtRisk),
     /// The worktree is gone and the session closed; in jj, its change
     /// `kept` is kept.
     Discarded {
@@ -172,6 +178,26 @@ pub enum Reply {
     },
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
+}
+
+/// What discarding a worktree would lose, as it is now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct AtRisk {
+    /// Changed and untracked files, the first [`NAMED_PATHS`] of them
+    /// named.
+    pub changed: u32,
+    pub paths: Vec<String>,
+    /// Commits not in the branch it came from.
+    pub unlanded: u32,
+    /// Ignored files and directories (`.env` among them, as like as not),
+    /// the first [`NAMED_PATHS`] of them named.
+    pub ignored: u32,
+    pub ignored_paths: Vec<String>,
+    /// jj keeps the workspace's change, this one: only its ignored files
+    /// are lost.
+    pub kept: Option<String>,
+    /// What `Request::Discard` accepts to discard just this.
+    pub token: String,
 }
 
 /// What landing did.
@@ -359,18 +385,9 @@ pub enum Refused {
     SessionBusy,
     /// Another live session works in the same workspace.
     WorkspaceShared,
-    /// The workspace is no longer what was reviewed: list its changes
-    /// again.
+    /// The workspace is no longer what was reviewed: list its changes, or
+    /// what discarding it loses, again.
     WorkspaceChanged,
-    /// Discarding would lose these: changed and untracked files (the first
-    /// [`NAMED_PATHS`] of `changed` of them), commits not landed, and
-    /// ignored files and directories (the first of them).
-    WouldLose {
-        changed: u32,
-        paths: Vec<String>,
-        unlanded: u32,
-        ignored: Vec<String>,
-    },
     /// Not served by this host, or not to this peer.
     NotServed,
     /// Nothing more specific; `detail` says what happened.

@@ -274,8 +274,8 @@ where
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }
-            Request::Discard { session, force } => {
-                if let Err(why) = self.discard((peer, id), session, force) {
+            Request::Discard { session, accept } => {
+                if let Err(why) = self.discard((peer, id), session, accept) {
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }

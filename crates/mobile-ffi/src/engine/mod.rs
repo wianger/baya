@@ -106,7 +106,7 @@ pub enum Ask {
     },
     Discard {
         session: SessionId,
-        force: bool,
+        accept: Option<String>,
     },
     Resolve {
         session: SessionId,
@@ -945,7 +945,7 @@ impl<D: Dialer> State<D> {
                 message,
                 integrate,
             },
-            Ask::Discard { session, force } => Request::Discard { session, force },
+            Ask::Discard { session, accept } => Request::Discard { session, accept },
             Ask::Import {
                 agent,
                 agent_session,
@@ -1056,7 +1056,7 @@ impl<D: Dialer> State<D> {
             Notice::Session(session) => {
                 if let Some(h) = self.hosts.get_mut(&host) {
                     h.sessions.insert(session.id, session.clone());
-                    self.session_changed(host, session.id, session.liveness);
+                    self.session_changed(host, &session);
                     self.tell(Update::Sessions {
                         host,
                         upserted: vec![session],

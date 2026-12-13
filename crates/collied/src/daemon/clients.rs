@@ -45,7 +45,7 @@ pub(super) struct Row {
     updated_at: UnixMillis,
     running: Option<TurnId>,
     ended: Option<TurnId>,
-    queued: u32,
+    pub(super) queued: u32,
 }
 
 impl Row {

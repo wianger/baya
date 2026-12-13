@@ -22,7 +22,7 @@ use std::process::Command;
 use core_ports::EventStore as _;
 use core_schema::collab::Liveness;
 use core_schema::control::{
-    ChangesPage, Integration, NewSession, Place, Refused, Reply, Request, SessionCommand,
+    AtRisk, ChangesPage, Integration, NewSession, Place, Refused, Reply, Request, SessionCommand,
 };
 use core_schema::event::{Closed, Event, StateField};
 use core_schema::hex::hex;
@@ -141,31 +141,28 @@ async fn discarding(phone: &mut Phone, root: &Path, repo: &Path) {
     let tree = workspace(root, session);
     stop(phone, session).await;
     std::fs::write(tree.join("draft.txt"), "draft\n").unwrap();
-    let refused = phone
-        .ask(Request::Discard {
-            session,
-            force: false,
-        })
-        .await;
-    let Reply::Refused(refusal) = &refused else {
-        panic!("{refused:?}");
-    };
+    std::fs::write(tree.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(tree.join(".env"), "SECRET=1\n").unwrap();
+    let seen = at_risk(phone, session).await;
     assert_eq!(
-        refusal.why,
-        Refused::WouldLose {
-            changed: 1,
-            paths: vec!["draft.txt".to_owned()],
-            unlanded: 0,
-            ignored: Vec::new(),
-        }
+        (seen.changed, seen.paths.as_slice()),
+        (
+            2,
+            [".gitignore".to_owned(), "draft.txt".to_owned()].as_slice()
+        )
     );
+    assert_eq!((seen.unlanded, seen.ignored), (0, 1));
+    assert_eq!(seen.ignored_paths, [".env"]);
+    assert_eq!(seen.kept, None);
+
+    // What was shown no longer holds: nothing goes.
+    std::fs::write(tree.join("draft.txt"), "draft, more\n").unwrap();
+    let stale = discard(phone, session, Some(seen.token)).await;
+    assert!(refused_for(&stale, &Refused::WorkspaceChanged), "{stale:?}");
     assert!(tree.join("draft.txt").is_file());
-    let discarded = phone
-        .ask(Request::Discard {
-            session,
-            force: true,
-        })
-        .await;
+
+    let seen = at_risk(phone, session).await;
+    let discarded = discard(phone, session, Some(seen.token)).await;
     assert_eq!(discarded, Reply::Discarded { kept: None });
     assert!(!tree.exists());
     let own = format!("collie-{}", hex(&session.0));
@@ -174,6 +171,9 @@ async fn discarding(phone: &mut Phone, root: &Path, repo: &Path) {
         closed(root, session).await,
         Some(Closed::Discarded { kept: None })
     );
+    // The phones hear the log went on without a worker.
+    let written = max_seq(root, session).await;
+    until(phone, session, |s| s.max_seq == written && s.queued == 0).await;
     let listed = phone
         .ask(Request::Changes {
             session,
@@ -181,14 +181,22 @@ async fn discarding(phone: &mut Phone, root: &Path, repo: &Path) {
         })
         .await;
     assert!(refused_for(&listed, &Refused::SessionClosed), "{listed:?}");
-    // Discarding again finds nothing left, and says what it said.
-    let again = phone
-        .ask(Request::Discard {
-            session,
-            force: false,
-        })
-        .await;
+    // Nothing is left to look at; discarding again says what it said.
+    let looked = discard(phone, session, None).await;
+    assert!(refused_for(&looked, &Refused::SessionClosed), "{looked:?}");
+    let again = discard(phone, session, Some("any".to_owned())).await;
     assert_eq!(again, Reply::Discarded { kept: None });
+}
+
+async fn discard(phone: &mut Phone, session: SessionId, accept: Option<String>) -> Reply {
+    phone.ask(Request::Discard { session, accept }).await
+}
+
+async fn at_risk(phone: &mut Phone, session: SessionId) -> AtRisk {
+    match discard(phone, session, None).await {
+        Reply::AtRisk(risk) => risk,
+        other => panic!("{other:?}"),
+    }
 }
 
 async fn worktree_session(phone: &mut Phone, repo: &Path) -> SessionId {
@@ -266,4 +274,11 @@ async fn closed(root: &Path, session: SessionId) -> Option<Closed> {
             Event::StateUpdate(StateField::Closed(closed)) => Some(closed),
             _ => None,
         })
+}
+
+/// The last event of `session`'s log.
+async fn max_seq(root: &Path, session: SessionId) -> core_schema::ids::Seq {
+    let store =
+        SqliteEventStore::open(&StoreRoot::new(root.to_owned()), session, Access::Reader).unwrap();
+    store.max_updated_seq().await.unwrap().unwrap()
 }

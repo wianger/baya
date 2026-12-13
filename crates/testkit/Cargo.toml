@@ -13,7 +13,6 @@ core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
 futures = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
@@ -31,7 +30,7 @@ store-sqlite = { path = "../store-sqlite" }
 tempfile = { workspace = true }
 term-herdr = { path = "../term-herdr" }
 term-vt = { path = "../term-vt" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }

@@ -14,6 +14,24 @@ data class Changes(
     val more: Boolean,
 )
 
+/** What discarding a worktree would lose, as it is now. */
+data class AtRisk(
+    /** Changed and untracked files; [paths] names the first of them. */
+    val changed: Int,
+    val paths: List<String>,
+    /** Commits not in the branch it came from. */
+    val unlanded: Int,
+    /** Ignored files and directories; [ignoredPaths] names the first of them. */
+    val ignored: Int,
+    val ignoredPaths: List<String>,
+    /** jj keeps the workspace's change, this one. */
+    val kept: String?,
+    /** What discarding accepts to discard just this. */
+    val token: String,
+) {
+    val nothing: Boolean get() = changed == 0 && unlanded == 0 && ignored == 0
+}
+
 /** What landing a session's work did. */
 data class Landing(
     val commit: String,

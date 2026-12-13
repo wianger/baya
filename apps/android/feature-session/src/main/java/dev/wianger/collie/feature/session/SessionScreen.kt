@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.wianger.collie.core.Closed
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Entry
 import dev.wianger.collie.core.Phase
@@ -172,10 +173,13 @@ fun SessionScreen(
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             val live = state.phase == Phase.Live
-                            DropdownMenuItem(text = { Text(stringResource(R.string.session_changes)) }, onClick = {
-                                menu = false
-                                onChanges()
-                            })
+                            // A discarded worktree took its changes with it.
+                            if (state.closed !is Closed.Discarded) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.session_changes)) }, onClick = {
+                                    menu = false
+                                    onChanges()
+                                })
+                            }
                             if (live && state.config.isNotEmpty()) {
                                 DropdownMenuItem(text = { Text(stringResource(R.string.session_settings)) }, onClick = {
                                     menu = false
@@ -199,10 +203,17 @@ fun SessionScreen(
                                 })
                             }
                             if (state.phase == Phase.Settled) {
-                                DropdownMenuItem(text = { Text(stringResource(R.string.session_resume)) }, onClick = {
-                                    menu = false
-                                    model.resume()
-                                })
+                                // A closed session never runs again.
+                                if (state.closed == null) {
+                                    DropdownMenuItem(text = {
+                                        Text(
+                                            stringResource(R.string.session_resume),
+                                        )
+                                    }, onClick = {
+                                        menu = false
+                                        model.resume()
+                                    })
+                                }
                                 DropdownMenuItem(text = { Text(stringResource(R.string.session_delete)) }, onClick = {
                                     menu = false
                                     confirmDelete = true
@@ -475,7 +486,12 @@ private fun phase(state: SessionState): String? =
         Phase.Live ->
             state.runningTurn?.let { stringResource(R.string.phase_running, it) }
                 ?: stop(state.lastStop)
-        Phase.Settled -> stringResource(R.string.phase_settled)
+        Phase.Settled ->
+            when (state.closed) {
+                is Closed.Landed -> stringResource(R.string.phase_landed)
+                is Closed.Discarded -> stringResource(R.string.phase_discarded)
+                null -> stringResource(R.string.phase_settled)
+            }
         Phase.Offline -> stringResource(R.string.phase_offline)
         Phase.Gone -> stringResource(R.string.phase_gone)
         is Phase.Failed -> stringResource(R.string.phase_failed, phase.why)
@@ -488,6 +504,7 @@ private fun Banner(
     onStartHere: () -> Unit,
 ) {
     val unopened = state.unopened
+    val closed = state.closed
     val (text, action) =
         when (val phase = state.phase) {
             Phase.Offline -> stringResource(R.string.banner_offline) to null
@@ -495,6 +512,10 @@ private fun Banner(
             // session: gone for good, a new session goes on.
             Phase.Settled ->
                 when {
+                    // How it ended for good comes before why it last would not open.
+                    closed is Closed.Landed ->
+                        stringResource(R.string.banner_landed, closed.into, closed.commit.take(SHORT_COMMIT)) to null
+                    closed is Closed.Discarded -> stringResource(R.string.banner_discarded) to null
                     unopened?.gone == true ->
                         stringResource(R.string.banner_unopened_gone) to stringResource(R.string.session_start_here)
                     unopened != null ->
@@ -517,6 +538,9 @@ private fun Banner(
         }
     }
 }
+
+/** How much of a commit ID is shown. */
+private const val SHORT_COMMIT = 7
 
 /** Why the last turn ended, when that is worth saying: not for an ordinary end. */
 @Composable

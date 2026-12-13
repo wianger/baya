@@ -146,4 +146,51 @@
     <string name="entry_executable">可执行文件</string>
     <string name="entry_symlink">符号链接</string>
     <string name="entry_submodule">子模块</string>
+    <string name="end_running">关闭会话后才能合入或丢弃它的工作</string>
+    <string name="end_shut_down">关闭</string>
+    <string name="end_discard">丢弃</string>
+    <string name="end_land_into">合入 %1$s</string>
+    <string name="end_commit">提交</string>
+    <string name="end_changed">工作树在列出之后有了变化，请重新审阅改动</string>
+    <string name="land_title">合入这些改动</string>
+    <string name="land_message">提交说明</string>
+    <string name="land_integrate">并入 %1$s</string>
+    <string name="land_integrate_on">并入时不改动任何检出。随后会话关闭，工作树被移除。</string>
+    <string name="land_integrate_off">只提交到会话自己的分支，会话保持打开。</string>
+    <string name="land_no_branch">这个工作树从某个提交而非分支出发：工作提交到它自己的分支。</string>
+    <string name="discard_title">丢弃这个工作树？</string>
+    <string name="discard_changed_since">在你查看之后它有了变化，以下是它现在的内容。</string>
+    <string name="discard_nothing">其中的一切都已合入。工作树和它的分支将被移除，会话关闭。</string>
+    <string name="discard_loses">工作树和它的分支将被移除，会话关闭。随之丢失：</string>
+    <plurals name="discard_files">
+        <item quantity="other">%d 个改动或新增的文件</item>
+    </plurals>
+    <plurals name="discard_unlanded">
+        <item quantity="other">%d 个尚未合入的提交</item>
+    </plurals>
+    <plurals name="discard_ignored">
+        <item quantity="other">%d 个被忽略的文件或文件夹</item>
+    </plurals>
+    <plurals name="discard_more">
+        <item quantity="other">还有 %d 个</item>
+    </plurals>
+    <string name="discard_kept">jj 会保留它的变更 %1$s 及其中的文件。</string>
+    <string name="discard_confirm">丢弃</string>
+    <string name="discard_keep">保留</string>
+    <string name="landed_committed_on">已提交到 %1$s，提交为 %2$s</string>
+    <string name="landed_committed">已提交，提交为 %1$s</string>
+    <string name="landed_checked_out">%1$s 已检出在 %2$s，Collie 从不改动它：请在那里合并，然后再次合入。</string>
+    <plurals name="landed_conflicts">
+        <item quantity="other">并入 %1$s 时有 %2$d 个文件冲突：恢复会话让 Agent 合并，或手动合并，然后再次合入。</item>
+    </plurals>
+    <string name="landed_moved">合入期间 %1$s 有了新的提交：请再次合入。</string>
+    <string name="landed_no_branch">没有可以并入的分支。</string>
+    <string name="landed_altered">钩子改动了提交的内容，因此没有并入：请审阅改动后再次合入。</string>
+    <string name="closed_landed">已合入 %1$s，提交为 %2$s</string>
+    <string name="closed_discarded">工作树已丢弃</string>
+    <string name="closed_kept">jj 保留了它的变更 %1$s</string>
+    <string name="phase_landed">已合入</string>
+    <string name="phase_discarded">已丢弃</string>
+    <string name="banner_landed">它的工作已合入 %1$s，提交为 %2$s。</string>
+    <string name="banner_discarded">它的工作树已丢弃。</string>
 </resources>

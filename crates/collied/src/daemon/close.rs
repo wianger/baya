@@ -8,10 +8,10 @@
 
 use std::path::PathBuf;
 
-use core_ports::WorkerIpc;
+use core_ports::{EventStore as _, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
-use core_schema::control::{Integration, Landed, NAMED_PATHS, Refusal, Refused, Reply};
-use core_schema::event::{Closed, Event, StateField};
+use core_schema::control::{AtRisk, Integration, Landed, NAMED_PATHS, Refusal, Refused, Reply};
+use core_schema::event::{Closed, Event, Persisted, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
 use store_sqlite::{Access, SqliteEventStore, StoreRoot};
@@ -45,10 +45,24 @@ impl Job {
             .and_then(|s| s.branch.clone())
     }
 
-    async fn mark(&self, closed: &Closed) -> Result<(), Refusal> {
+    /// Closes the session: the events that wrote in its log.
+    async fn mark(&self, closed: &Closed) -> Result<Vec<Persisted>, Refusal> {
+        let store = SqliteEventStore::open(&self.root, self.session, Access::Reader)
+            .map_err(|e| Refusal::other(format!("its log cannot be opened: {e}")))?;
+        let before = store
+            .max_updated_seq()
+            .await
+            .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))?;
         launch::close(&self.worker, self.root.path(), self.session, closed)
             .await
-            .map_err(Refusal::other)
+            .map_err(Refusal::other)?;
+        let log = store_sqlite::read_all(&store)
+            .await
+            .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))?;
+        Ok(log
+            .into_iter()
+            .filter(|p| before.is_none_or(|before| p.updated_seq > before))
+            .collect())
     }
 }
 
@@ -67,41 +81,50 @@ where
         let job = self.closing(session)?;
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
-            let reply = match land(&job, at, message, integrate).await {
+            let mut wrote = Vec::new();
+            let reply = match land(&job, (at, message, integrate), &mut wrote).await {
                 Ok(landed) => Reply::Landed(landed),
                 Err(why) => Reply::Refused(why),
             };
-            let _ = msgs.send(Msg::Closing(session));
+            let _ = msgs.send(Msg::Closing { session, wrote });
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
         Ok(())
     }
 
-    /// A client discards a stopped worktree session's worktree:
-    /// [`Reply::Discarded`].
+    /// A client asks what discarding a stopped worktree session's worktree
+    /// loses ([`Reply::AtRisk`]), or discards it ([`Reply::Discarded`]).
     pub(super) fn discard(
         &mut self,
         (peer, id): (u64, u32),
         session: SessionId,
-        force: bool,
+        accept: Option<String>,
     ) -> Result<(), Refusal> {
         let job = self.closing(session)?;
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
-            let reply = match discard(&job, force).await {
-                Ok(kept) => Reply::Discarded { kept },
-                Err(why) => Reply::Refused(why),
-            };
-            let _ = msgs.send(Msg::Closing(session));
+            let mut wrote = Vec::new();
+            let reply = discard(&job, accept, &mut wrote)
+                .await
+                .unwrap_or_else(Reply::Refused);
+            let _ = msgs.send(Msg::Closing { session, wrote });
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
         Ok(())
     }
 
-    /// Landing or discarding `session` ended: it may run, be resumed or be
-    /// deleted again, and what its log says now is indexed.
-    pub(super) fn closing_ended(&mut self, session: SessionId) {
+    /// Landing or discarding `session` ended, having written `wrote` in its
+    /// log: it may be resumed or deleted again, and its clients and index
+    /// hear what its log says now.
+    pub(super) fn closing_ended(&mut self, session: SessionId, wrote: &[Persisted]) {
         self.closing.remove(&session);
+        for persisted in wrote {
+            self.inbox_event(session, persisted);
+        }
+        if let Some(row) = self.rows.get_mut(&session).filter(|_| !wrote.is_empty()) {
+            // Closing dropped what waited.
+            row.queued = 0;
+        }
         self.index_session(session);
         self.touch(session);
     }
@@ -164,7 +187,11 @@ where
     }
 }
 
-async fn land(job: &Job, at: String, message: String, integrate: bool) -> Result<Landed, Refusal> {
+async fn land(
+    job: &Job,
+    (at, message, integrate): (String, String, bool),
+    wrote: &mut Vec<Persisted>,
+) -> Result<Landed, Refusal> {
     if ended(&job.root, job.session).await?.is_some() {
         return Err(closed_already());
     }
@@ -192,17 +219,16 @@ async fn land(job: &Job, at: String, message: String, integrate: bool) -> Result
         Integration::Already | Integration::FastForward | Integration::Merged { .. }
     );
     if let (true, Some(branch)) = (closed, &into) {
-        job.mark(&Closed::Landed {
+        let mark = Closed::Landed {
             commit: landed.commit.clone(),
             into: branch.clone(),
-        })
-        .await
-        .map_err(|why| {
+        };
+        wrote.extend(job.mark(&mark).await.map_err(|why| {
             Refusal::other(format!(
                 "it landed as {} in {branch}, but closing it failed; land again: {}",
                 landed.commit, why.detail
             ))
-        })?;
+        })?);
         let (dir, own, commit) = (job.dir(), job.own(), landed.commit.clone());
         match blocking(move || vcs::retire(&dir, &own, &commit)).await {
             Ok(Ok(())) => {}
@@ -219,36 +245,41 @@ async fn land(job: &Job, at: String, message: String, integrate: bool) -> Result
     })
 }
 
-/// Discards the worktree: the change jj keeps, if any. A closed session's
-/// worktree left behind is discarded too, without closing it again.
-async fn discard(job: &Job, force: bool) -> Result<Option<String>, Refusal> {
+/// What discarding would lose; with `accept`, the token of what it would
+/// lose as the user saw it, the discard, while that is still so. A closed
+/// session's worktree left behind is discarded too, without closing it
+/// again.
+async fn discard(
+    job: &Job,
+    accept: Option<String>,
+    wrote: &mut Vec<Persisted>,
+) -> Result<Reply, Refusal> {
     let ended = ended(&job.root, job.session).await?;
     let dir = job.dir();
-    let present = dir.try_exists().unwrap_or(true);
-    if !present {
-        return match ended {
-            Some(Closed::Discarded { kept }) => Ok(kept),
-            Some(Closed::Landed { .. }) => Ok(None),
-            None => Err(Refusal::other(format!("{} is gone", dir.display()))),
+    if !dir.try_exists().unwrap_or(true) {
+        return match (ended, accept) {
+            (Some(Closed::Discarded { kept }), Some(_)) => Ok(Reply::Discarded { kept }),
+            (Some(Closed::Landed { .. }), Some(_)) => Ok(Reply::Discarded { kept: None }),
+            (Some(_), None) => Err(closed_already()),
+            (None, _) => Err(Refusal::other(format!("{} is gone", dir.display()))),
         };
     }
-    if !force {
-        at_risk(job).await?;
-    }
-    let kept = match &ended {
-        Some(Closed::Discarded { kept }) => kept.clone(),
-        Some(Closed::Landed { .. }) => None,
-        None => {
-            let kept = {
-                let dir = dir.clone();
-                blocking(move || vcs::kept(&dir))
-                    .await?
-                    .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?
-            };
-            job.mark(&Closed::Discarded { kept: kept.clone() }).await?;
-            kept
-        }
+    let risk = at_risk(job, ended.as_ref()).await?;
+    let Some(accept) = accept else {
+        return Ok(Reply::AtRisk(risk));
     };
+    if accept != risk.token {
+        return Err(Refusal::new(
+            Refused::WorkspaceChanged,
+            "it changed since what discarding loses was shown: look again",
+        ));
+    }
+    if ended.is_none() {
+        let closed = Closed::Discarded {
+            kept: risk.kept.clone(),
+        };
+        wrote.extend(job.mark(&closed).await?);
+    }
     let own = job.own();
     blocking(move || vcs::discard_worktree(&dir, &own))
         .await?
@@ -257,40 +288,55 @@ async fn discard(job: &Job, force: bool) -> Result<Option<String>, Refusal> {
                 "it is closed, but its worktree was not removed; discard again: {e}"
             ))
         })?;
-    Ok(kept)
+    Ok(Reply::Discarded { kept: risk.kept })
 }
 
-/// Refuses when discarding would lose anything.
-async fn at_risk(job: &Job) -> Result<(), Refusal> {
-    let Some(base) = job.workspace.base.clone() else {
-        return Ok(());
-    };
-    let (dir, into) = (job.dir(), job.into());
-    let risk = blocking(move || vcs::at_risk(&dir, &base, into.as_deref()))
-        .await?
-        .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?;
-    if risk.is_empty() {
-        return Ok(());
+/// What discarding the worktree would lose now, named by a token of all
+/// it holds: its files' state, its head, and what it ignores.
+async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<AtRisk, Refusal> {
+    let (dir, base, into) = (job.dir(), job.workspace.base.clone(), job.into());
+    let read = blocking(move || {
+        let risk = match &base {
+            Some(base) => vcs::at_risk(&dir, base, into.as_deref())?,
+            None => vcs::AtRisk::default(),
+        };
+        let state = vcs::state(&dir)?;
+        let head = vcs::head(&dir)?;
+        let kept = vcs::kept(&dir)?;
+        Ok::<_, vcs::Error>((risk, state, head, kept))
+    })
+    .await?
+    .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?;
+    let (risk, state, head, kept) = read;
+    let mut token = blake3::Hasher::new();
+    for part in [&state, &head]
+        .into_iter()
+        .chain(&risk.changed)
+        .chain(&risk.ignored)
+    {
+        token.update(part.as_bytes());
+        token.update(b"\0");
     }
-    let changed = u32::try_from(risk.changed.len()).unwrap_or(u32::MAX);
-    let detail = format!(
-        "discarding loses {changed} changed files, {} commits not landed and {} ignored files",
-        risk.unlanded,
-        risk.ignored.len()
-    );
-    let mut paths = risk.changed;
-    paths.truncate(NAMED_PATHS);
-    let mut ignored = risk.ignored;
-    ignored.truncate(NAMED_PATHS);
-    Err(Refusal::new(
-        Refused::WouldLose {
-            changed,
-            paths,
-            unlanded: risk.unlanded,
-            ignored,
+    token.update(&risk.unlanded.to_le_bytes());
+    let count = |paths: &[String]| u32::try_from(paths.len()).unwrap_or(u32::MAX);
+    let named = |mut paths: Vec<String>| {
+        paths.truncate(NAMED_PATHS);
+        paths
+    };
+    Ok(AtRisk {
+        changed: count(&risk.changed),
+        unlanded: risk.unlanded,
+        ignored: count(&risk.ignored),
+        paths: named(risk.changed),
+        ignored_paths: named(risk.ignored),
+        // A closed session's change was kept when it closed.
+        kept: match ended {
+            Some(Closed::Discarded { kept }) => kept.clone(),
+            Some(Closed::Landed { .. }) => None,
+            None => kept,
         },
-        detail,
-    ))
+        token: token.finalize().to_hex()[..32].to_owned(),
+    })
 }
 
 /// How `session` ended for good, as its log says, if it did.

@@ -5,7 +5,7 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::StopReason;
+use crate::event::{Closed, StopReason};
 use crate::hex::{hex, unhex};
 use crate::ids::{DeviceId, RequestId, Seq, SessionId, TurnId};
 
@@ -85,6 +85,50 @@ pub struct WorkspaceSource {
     /// The branch (jj: bookmark) the worktree started from; `None` when it
     /// started from a commit or a detached head, so landing it names one.
     pub branch: Option<String>,
+}
+
+/// Where a session's changes are read: its workspace, from its base to
+/// what the workspace holds; once its work landed, its repository, from
+/// its base to the landed commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangesSource {
+    pub dir: String,
+    pub base: String,
+    /// The landed commit: the state its changes are of.
+    pub landed: Option<String>,
+}
+
+/// Why a session has no changes to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoChanges {
+    /// Its workspace is in no repository.
+    NotARepository,
+    /// Its worktree was thrown away, its changes with it.
+    Discarded,
+}
+
+impl Workspace {
+    /// Where the changes of a session working here are read, `closed` being
+    /// how it ended, if it did.
+    ///
+    /// # Errors
+    /// It has none to read.
+    pub fn changes_source(&self, closed: Option<&Closed>) -> Result<ChangesSource, NoChanges> {
+        let base = self.base.clone().ok_or(NoChanges::NotARepository)?;
+        match (closed, &self.source) {
+            (None, _) => Ok(ChangesSource {
+                dir: self.path.clone(),
+                base,
+                landed: None,
+            }),
+            (Some(Closed::Landed { commit, .. }), Some(source)) => Ok(ChangesSource {
+                dir: source.repo.clone(),
+                base,
+                landed: Some(commit.clone()),
+            }),
+            (Some(_), _) => Err(NoChanges::Discarded),
+        }
+    }
 }
 
 /// `session_spawn`.

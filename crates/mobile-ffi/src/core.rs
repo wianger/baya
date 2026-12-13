@@ -170,6 +170,23 @@ pub struct LandedView {
     pub closed: bool,
 }
 
+/// What discarding a worktree would lose, as it is now.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AtRiskView {
+    /// Changed and untracked files, the first of them named.
+    pub changed: u32,
+    pub paths: Vec<String>,
+    /// Commits not in the branch it came from.
+    pub unlanded: u32,
+    /// Ignored files and directories, the first of them named.
+    pub ignored: u32,
+    pub ignored_paths: Vec<String>,
+    /// jj keeps the workspace's change, this one.
+    pub kept: Option<String>,
+    /// What discarding accepts to discard just this.
+    pub token: String,
+}
+
 /// What became of bringing the work into the branch it came from.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum IntegrationView {
@@ -228,6 +245,10 @@ pub enum Answer {
     },
     Landed {
         landed: LandedView,
+    },
+    /// What discarding the worktree would lose now.
+    AtRisk {
+        risk: AtRiskView,
     },
     /// The worktree is gone and the session closed; in jj, its change
     /// `kept` is kept.
@@ -296,15 +317,6 @@ pub enum RefusedView {
     SessionBusy,
     WorkspaceShared,
     WorkspaceChanged,
-    /// Discarding would lose `changed` changed and untracked files, the
-    /// first of them `paths`, `unlanded` commits and the ignored files and
-    /// directories `ignored` (the first of them).
-    WouldLose {
-        changed: u32,
-        paths: Vec<String>,
-        unlanded: u32,
-        ignored: Vec<String>,
-    },
     NotServed,
     Other,
 }
@@ -343,17 +355,6 @@ impl From<Refused> for RefusedView {
             Refused::SessionBusy => Self::SessionBusy,
             Refused::WorkspaceShared => Self::WorkspaceShared,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
-            Refused::WouldLose {
-                changed,
-                paths,
-                unlanded,
-                ignored,
-            } => Self::WouldLose {
-                changed,
-                paths,
-                unlanded,
-                ignored,
-            },
             Refused::NotServed => Self::NotServed,
             Refused::Other => Self::Other,
         }
@@ -391,6 +392,17 @@ pub(crate) fn answer(reply: Reply) -> Answer {
                 into: landed.into,
                 integration: landed.integration.into(),
                 closed: landed.closed,
+            },
+        },
+        Reply::AtRisk(risk) => Answer::AtRisk {
+            risk: AtRiskView {
+                changed: risk.changed,
+                paths: risk.paths,
+                unlanded: risk.unlanded,
+                ignored: risk.ignored,
+                ignored_paths: risk.ignored_paths,
+                kept: risk.kept,
+                token: risk.token,
             },
         },
         Reply::Discarded { kept } => Answer::Discarded { kept },
@@ -1144,15 +1156,21 @@ impl CollieCore {
         )
     }
 
-    /// Throws stopped `session`'s worktree away and closes it; without
-    /// `force`, refused with [`RefusedView::WouldLose`] when that loses
-    /// anything. Answered with [`Answer::Discarded`].
+    /// What throwing stopped `session`'s worktree away would lose
+    /// ([`Answer::AtRisk`]) with `accept` none; with the token that gave,
+    /// throws it away and closes the session while it still holds just
+    /// that ([`Answer::Discarded`]).
     ///
     /// # Errors
     /// An unknown host or session.
-    pub fn discard(&self, host: &str, session: &str, force: bool) -> Result<u64, CoreError> {
+    pub fn discard(
+        &self,
+        host: &str,
+        session: &str,
+        accept: Option<String>,
+    ) -> Result<u64, CoreError> {
         let session = self::session(session)?;
-        self.ask(host, Ask::Discard { session, force })
+        self.ask(host, Ask::Discard { session, accept })
     }
 
     /// Pulls one file's patch from a listing of `session`'s changes at

@@ -90,6 +90,17 @@ pub enum LivenessView {
     Dead,
 }
 
+/// Where a session works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WorkspaceModeView {
+    /// In a directory of the user's, beside them.
+    Direct,
+    /// In a worktree of its own, which lands on the branch it came from.
+    Worktree,
+    /// In a throwaway copy.
+    Snapshot,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SessionRow {
     pub host: String,
@@ -97,8 +108,9 @@ pub struct SessionRow {
     pub title: String,
     pub agent: String,
     pub workspace: String,
-    /// `direct`, `worktree` or `snapshot`.
-    pub workspace_mode: String,
+    pub workspace_mode: WorkspaceModeView,
+    /// The branch (jj: bookmark) a worktree came from, which it lands on.
+    pub lands_on: Option<String>,
     /// `host/session` of the session that spawned it.
     pub parent: Option<String>,
     pub liveness: LivenessView,
@@ -117,11 +129,15 @@ pub(crate) fn session_row(host: &str, s: &HostSession) -> SessionRow {
         agent: s.agent.clone(),
         workspace: s.workspace.path.clone(),
         workspace_mode: match s.workspace.mode {
-            WorkspaceMode::Direct => "direct",
-            WorkspaceMode::Worktree => "worktree",
-            WorkspaceMode::Snapshot => "snapshot",
-        }
-        .to_owned(),
+            WorkspaceMode::Direct => WorkspaceModeView::Direct,
+            WorkspaceMode::Worktree => WorkspaceModeView::Worktree,
+            WorkspaceMode::Snapshot => WorkspaceModeView::Snapshot,
+        },
+        lands_on: s
+            .workspace
+            .source
+            .as_ref()
+            .and_then(|source| source.branch.clone()),
         parent: s
             .parent
             .map(|p| format!("{}/{}", p.host, hex(&p.session.0))),
