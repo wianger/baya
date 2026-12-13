@@ -13,6 +13,7 @@ use core_schema::control::AgentSession;
 use core_schema::event::Closed;
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
+use core_schema::run::RunMember;
 use core_schema::worker::Listing;
 
 /// Where a new session will work, from where its parent works.
@@ -38,12 +39,20 @@ pub fn workspace_dir(root: &Path, mode: WorkspaceMode, session: SessionId) -> Op
     Some(root.join("workspaces").join(kind).join(hex(&session.0)))
 }
 
+/// The directory of `session`'s worktree under the data root.
+#[must_use]
+pub fn worktree_dir(root: &Path, session: SessionId) -> PathBuf {
+    root.join("workspaces")
+        .join("worktrees")
+        .join(hex(&session.0))
+}
+
 /// Makes the workspace. Blocking: git and jj run to completion.
 ///
 /// # Errors
 /// What git or jj said, or why the plan cannot work.
 pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
-    let name = format!("collie-{}", hex(&plan.session.0));
+    let name = own_branch(plan.session);
     let Some(dir) = workspace_dir(root, plan.mode, plan.session) else {
         // Beside the parent, in its directory: the diff is taken from where
         // it stood at the spawn, when it is a repository at all.
@@ -56,26 +65,61 @@ pub fn prepare(root: &Path, plan: &Plan) -> Result<Workspace, String> {
             source: None,
         });
     };
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if plan.mode == WorkspaceMode::Worktree {
+        let from =
+            vcs::start_point(&plan.source, plan.base.as_deref()).map_err(|e| e.to_string())?;
+        return worktree(root, plan.session, &plan.source, &from);
     }
-    let made = match plan.mode {
-        WorkspaceMode::Worktree => vcs::worktree(&plan.source, &dir, &name, plan.base.as_deref()),
-        WorkspaceMode::Snapshot => vcs::snapshot(&plan.source, &dir, &name),
-        WorkspaceMode::Direct => unreachable!("handled above"),
-    }
-    .map_err(|e| e.to_string())?;
+    make_parent(&dir)?;
+    let made = vcs::snapshot(&plan.source, &dir, &name).map_err(|e| e.to_string())?;
     Ok(Workspace {
-        mode: plan.mode,
+        mode: WorkspaceMode::Snapshot,
         path: dir.to_string_lossy().into_owned(),
         base: Some(made.base),
         dirs: Vec::new(),
-        // Where it lands: a snapshot never does.
-        source: (plan.mode == WorkspaceMode::Worktree).then(|| WorkspaceSource {
-            repo: plan.source.to_string_lossy().into_owned(),
+        // A snapshot never lands.
+        source: None,
+    })
+}
+
+/// The name of a session's own branch (jj: workspace).
+#[must_use]
+pub fn own_branch(session: SessionId) -> String {
+    format!("collie-{}", hex(&session.0))
+}
+
+/// Makes `session`'s worktree of `repo`, from `from`. Blocking.
+///
+/// # Errors
+/// What git or jj said.
+pub fn worktree(
+    root: &Path,
+    session: SessionId,
+    repo: &Path,
+    from: &vcs::StartPoint,
+) -> Result<Workspace, String> {
+    let dir = worktree_dir(root, session);
+    make_parent(&dir)?;
+    let made = vcs::worktree(repo, &dir, &own_branch(session), from).map_err(|e| e.to_string())?;
+    Ok(Workspace {
+        mode: WorkspaceMode::Worktree,
+        path: dir.to_string_lossy().into_owned(),
+        base: Some(made.base),
+        dirs: Vec::new(),
+        source: Some(WorkspaceSource {
+            repo: repo.to_string_lossy().into_owned(),
             branch: made.branch,
         }),
     })
+}
+
+fn make_parent(dir: &Path) -> Result<(), String> {
+    match dir.parent() {
+        Some(parent) => {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))
+        }
+        None => Ok(()),
+    }
 }
 
 /// What a worker is started with.
@@ -90,6 +134,8 @@ pub struct Launch {
     /// `None` for a session a person started: the root of its own tree.
     pub parent: Option<SessionRef>,
     pub budget: Option<SpawnBudget>,
+    /// The parallel run it is a member of.
+    pub run: Option<RunMember>,
     /// The herdr core serving the agent's terminals.
     pub hc: PathBuf,
 }
@@ -139,6 +185,9 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
             "--budget",
             &format!("{}:{}", budget.remaining_depth, budget.root.text()),
         ]);
+    }
+    if let Some(run) = launch.run {
+        command.args(["--run", &run.text()]);
     }
     command
         .arg("--hc")

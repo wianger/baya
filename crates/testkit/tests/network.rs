@@ -154,6 +154,10 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         );
         assert_eq!(
             phone.frame().await,
+            Control::Notice(Notice::Runs(Vec::new()))
+        );
+        assert_eq!(
+            phone.frame().await,
             Control::Notice(Notice::Approvals(Vec::new()))
         );
     }

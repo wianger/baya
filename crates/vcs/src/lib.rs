@@ -147,45 +147,53 @@ fn default_base(dir: &Path) -> &'static str {
     }
 }
 
-/// A worktree of `repo` at `path` on the new branch (jj: workspace)
-/// `name`, from `base` or the repository's default.
+/// Where worktrees start: a commit, resolved once, and the branch (jj:
+/// bookmark) that named it, which their work lands on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartPoint {
+    /// The full commit ID.
+    pub base: String,
+    /// The branch named as the base, or the one checked out when none
+    /// was; `None` for a commit, or a detached head.
+    pub branch: Option<String>,
+}
+
+/// Resolves `base`, or the repository's default, to where worktrees of
+/// `repo` start. Nothing is fetched.
 ///
 /// # Errors
-/// The path exists, the base does not resolve locally, or git/jj fails.
-pub fn worktree(
-    repo: &Path,
-    path: &Path,
-    name: &str,
-    base: Option<&str>,
-) -> Result<Created, Error> {
+/// The base does not resolve locally.
+pub fn start_point(repo: &Path, base: Option<&str>) -> Result<StartPoint, Error> {
+    Ok(StartPoint {
+        branch: branch(repo, base),
+        base: resolve(repo, base.unwrap_or(default_base(repo)))?,
+    })
+}
+
+/// A worktree of `repo` at `path` on the new branch (jj: workspace)
+/// `name`, from `from`.
+///
+/// # Errors
+/// The path exists, or git/jj fails.
+pub fn worktree(repo: &Path, path: &Path, name: &str, from: &StartPoint) -> Result<Created, Error> {
     if path.exists() {
         return Err(Error::Exists(path.to_owned()));
     }
-    let branch = branch(repo, base);
-    let base = resolve(repo, base.unwrap_or(default_base(repo)))?;
-    match kind(repo) {
-        Kind::Git => {
-            run(git(repo)
-                .args(["worktree", "add", "--quiet", "-b", name])
-                .arg(path)
-                .arg(&base))?;
-            Ok(Created {
-                kind: Kind::Git,
-                base,
-                branch,
-            })
-        }
-        Kind::Jj => {
-            run(jj(repo)
-                .args(["workspace", "add", "--name", name, "--revision", &base])
-                .arg(path))?;
-            Ok(Created {
-                kind: Kind::Jj,
-                base,
-                branch,
-            })
-        }
+    let kind = kind(repo);
+    match kind {
+        Kind::Git => run(git(repo)
+            .args(["worktree", "add", "--quiet", "-b", name])
+            .arg(path)
+            .arg(&from.base))?,
+        Kind::Jj => run(jj(repo)
+            .args(["workspace", "add", "--name", name, "--revision", &from.base])
+            .arg(path))?,
     }
+    Ok(Created {
+        kind,
+        base: from.base.clone(),
+        branch: from.branch.clone(),
+    })
 }
 
 /// A detached worktree at `path` holding the parent workspace's current

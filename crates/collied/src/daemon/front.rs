@@ -279,6 +279,15 @@ where
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }
+            Request::CreateRun(new) => self.create_run((peer, id), new),
+            Request::CancelRun { run } => {
+                let reply = self.cancel_run(run);
+                self.reply(peer, id, reply);
+            }
+            Request::ForgetRun { run } => {
+                let reply = self.forget_run(run).await;
+                self.reply(peer, id, reply);
+            }
             other => return Some(other),
         }
         None
@@ -328,6 +337,9 @@ where
             | Notice::Sessions(_)
             | Notice::Session(_)
             | Notice::SessionGone(_)
+            | Notice::Runs(_)
+            | Notice::Run(_)
+            | Notice::RunGone(_)
             | Notice::Agents(_)
             | Notice::Withdraw { .. }
             | Notice::CancelWait { .. } => {}

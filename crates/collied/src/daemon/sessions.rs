@@ -81,6 +81,11 @@ where
                     },
                 )),
             ),
+            // A member's failure goes to its run in `spawn_failed`.
+            To::Run { run, ordinal } => super::log(&format!(
+                "run {} member {ordinal}: unexpected {outcome:?}",
+                core_schema::hex::hex(&run.0)
+            )),
         }
     }
 
@@ -407,6 +412,7 @@ where
                 remaining_depth: remaining - 1,
                 root,
             }),
+            run: None,
             hc: self.config.terminal.hc.clone(),
         };
         let plan = Plan {
@@ -461,6 +467,9 @@ where
             return;
         };
         let why = format!("could not start {}: {why}", self.me(session).text());
+        if let To::Run { run, ordinal } = spawning.to {
+            return self.member_failed((run, ordinal), session, why);
+        }
         if let To::Client {
             peer,
             id,
@@ -491,6 +500,9 @@ where
             return;
         };
         let me = self.me(session);
+        if let To::Run { run, ordinal } = spawning.to {
+            return self.member_started((run, ordinal), spawning);
+        }
         if let To::Client { peer, id, resume } = spawning.to {
             let msgs = self.msgs.clone();
             let root = self.root.clone();

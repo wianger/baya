@@ -150,6 +150,7 @@ fn a_deleted_index_comes_back_with_the_lineage() {
         },
         parent: None,
         budget: None,
+        run: None,
         created_at: UnixMillis(1),
     };
     let child_origin = core_ports::SessionOrigin {
@@ -166,6 +167,10 @@ fn a_deleted_index_comes_back_with_the_lineage() {
         budget: Some(SpawnBudget {
             remaining_depth: 2,
             root: at(parent),
+        }),
+        run: Some(core_schema::run::RunMember {
+            run: core_schema::ids::RunId([4; 16]),
+            ordinal: 1,
         }),
         created_at: UnixMillis(2),
     };
@@ -189,6 +194,10 @@ fn a_deleted_index_comes_back_with_the_lineage() {
         assert_eq!(report.rebuilt.len(), 2);
         let sessions = index.sessions().await.unwrap();
         let found = |id| sessions.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            (found(parent).run, found(child).run),
+            (None, child_origin.run)
+        );
         assert_eq!(
             (
                 found(parent).parent,

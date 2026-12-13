@@ -55,7 +55,13 @@ fn git_landing(dir: &Path) -> (PathBuf, PathBuf) {
     git(&repo, &["commit", "--quiet", "-m", "one"]);
     git(&repo, &["switch", "--quiet", "-c", "elsewhere"]);
     let wt = dir.join("wt");
-    let made = vcs::worktree(&repo, &wt, OWN, Some("main")).unwrap();
+    let made = vcs::worktree(
+        &repo,
+        &wt,
+        OWN,
+        &vcs::start_point(&repo, Some("main")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(made.branch.as_deref(), Some("main"));
     (repo, wt)
 }
@@ -194,7 +200,13 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
 
     // Another, with work committed and not landed, discarded.
     let other = dir.path().join("other");
-    vcs::worktree(&repo, &other, "collie/two", Some("main")).unwrap();
+    vcs::worktree(
+        &repo,
+        &other,
+        "collie/two",
+        &vcs::start_point(&repo, Some("main")).unwrap(),
+    )
+    .unwrap();
     std::fs::write(other.join("c.txt"), "c\n").unwrap();
     land(&other, "collie/two", Some("main"), Landing::CommitOnly);
     std::fs::write(other.join("d.txt"), "d\n").unwrap();
@@ -219,7 +231,13 @@ fn jj_landing(dir: &Path) -> (PathBuf, PathBuf) {
     jj(&repo, &["commit", "--quiet", "-m", "one"]);
     jj(&repo, &["bookmark", "create", "trunk", "-r", "@-"]);
     let ws = dir.join("ws");
-    let made = vcs::worktree(&repo, &ws, "lander", None).unwrap();
+    let made = vcs::worktree(
+        &repo,
+        &ws,
+        "lander",
+        &vcs::start_point(&repo, None).unwrap(),
+    )
+    .unwrap();
     assert_eq!(made.branch.as_deref(), Some("trunk"));
     (repo, ws)
 }
@@ -328,7 +346,13 @@ fn a_jj_workspace_retires_when_empty_and_keeps_its_changes_when_discarded() {
     assert!(!ws.exists());
 
     let other = dir.path().join("other");
-    vcs::worktree(&repo, &other, "other", None).unwrap();
+    vcs::worktree(
+        &repo,
+        &other,
+        "other",
+        &vcs::start_point(&repo, None).unwrap(),
+    )
+    .unwrap();
     std::fs::write(other.join("c.txt"), "c\n").unwrap();
     let risk = vcs::at_risk(&other, &base, Some("trunk")).unwrap();
     assert_eq!(risk.changed, ["c.txt"]);

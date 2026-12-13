@@ -11,6 +11,7 @@ use core_schema::ids::{BlobHash, DeviceId, SessionId};
 /// ```text
 /// <root>/sessions/<session id hex>.db   one per session, its worker writes
 /// <root>/index.db                       collied's derived index
+/// <root>/runs.db                        collied's parallel runs
 /// <root>/blobs/<2 hex>/<62 hex>         zstd blobs named by BLAKE3
 /// <root>/blobs/tmp/                     blobs being written
 /// <root>/host                           the host's Tailnet ID, once known
@@ -202,6 +203,29 @@ impl StoreRoot {
     #[must_use]
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
+    }
+
+    #[must_use]
+    pub fn runs_path(&self) -> PathBuf {
+        self.root.join("runs.db")
+    }
+
+    /// Whether `runs.db` is from another build; `None` when it is this
+    /// build's, or there is none.
+    ///
+    /// # Errors
+    /// It cannot be read at all.
+    pub fn stale_runs(&self) -> Result<Option<Mismatch>, OpenError> {
+        crate::runs::probe(&self.runs_path())
+    }
+
+    /// Deletes `runs.db` with its write-ahead files. Nothing may have it
+    /// open.
+    ///
+    /// # Errors
+    /// A file exists and cannot be removed.
+    pub fn remove_runs(&self) -> Result<(), OpenError> {
+        remove_db(&self.runs_path())
     }
 
     #[must_use]

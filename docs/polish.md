@@ -351,7 +351,7 @@ Decided against: squash as the default landing (Gemini's): it loses the agent's 
 
 | | What | Where | Proof |
 |---|---|---|---|
-| ☐ | `Request::CreateRun{agents, repo, base, prompt}`: the base resolved once, the run's intent kept before any member starts; members are worktree sessions whose origin carries `run: (RunId, ordinal)`. Idempotent; members that fail are recorded with why, and the rest go on | `core-schema`, `store-sqlite`, `collied` | e2e |
+| ☑ | `Request::CreateRun{agents, repo, base, prompt}`: the base resolved once, the run's intent kept before any member starts; members are worktree sessions whose origin carries `run: (RunId, ordinal)`. Idempotent; members that fail are recorded with why, and the rest go on | `core-schema`, `store-sqlite`, `collied` | e2e |
 | ☐ | Phone: a run's members side by side (state, files changed, lines, final reply); land one, discard others by hand (never automatically) | `apps/android` | UI |
 
 Refined before building (Claude's proposal, GPT against the code, Gemini on the design, 2026-12-13):

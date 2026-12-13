@@ -16,8 +16,10 @@ use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
 use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
 use core_schema::ids::{
-    BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
+    BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, RunId, Seq, SessionId, TermId, TurnId,
+    UnixMillis,
 };
+use core_schema::run::RunMember;
 use core_schema::term::{Row, TermFrame};
 
 #[must_use]
@@ -43,6 +45,10 @@ pub fn origin(session: SessionId) -> SessionOrigin {
         budget: Some(SpawnBudget {
             remaining_depth: 1,
             root,
+        }),
+        run: Some(RunMember {
+            run: RunId([9; 16]),
+            ordinal: 2,
         }),
         created_at: UnixMillis(1_000),
     }
@@ -265,6 +271,10 @@ fn entry(id: u8, updated_at: u64) -> SessionEntry {
             root,
         }),
         // Bound to the agent's own session, for the roots.
+        run: child.then_some(RunMember {
+            run: RunId([id; 16]),
+            ordinal: id,
+        }),
         agent_session: (!child).then(|| format!("agent-{id}")),
         max_updated_seq: Seq(u64::from(id)),
         updated_at: UnixMillis(updated_at),

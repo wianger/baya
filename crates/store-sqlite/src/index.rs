@@ -12,7 +12,7 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 6;
+pub const INDEX_DB_VERSION: i32 = 7;
 
 fn sessions_schema() -> String {
     format!(
@@ -203,7 +203,12 @@ fn raw_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntry> {
 fn entry(
     (id, title, agent, agent_session, max, updated, raw): RawEntry,
 ) -> PortResult<SessionEntry> {
-    let (workspace, parent, budget) = lineage::decode(raw)?;
+    let lineage::Lineage {
+        workspace,
+        parent,
+        budget,
+        run,
+    } = lineage::decode(raw)?;
     Ok(SessionEntry {
         id: session_id(id)?,
         title,
@@ -211,6 +216,7 @@ fn entry(
         workspace,
         parent,
         budget,
+        run,
         agent_session,
         max_updated_seq: Seq(from_sql(max, "max_updated_seq")?),
         updated_at: UnixMillis(from_sql(updated, "updated_at")?),
@@ -337,11 +343,12 @@ impl IndexStore for SqliteIndexStore {
                 Value::Integer(to_sql(entry.max_updated_seq.0, "max_updated_seq")?),
                 Value::Integer(to_sql(entry.updated_at.0, "updated_at")?),
             ];
-            values.extend(lineage::values(
-                &entry.workspace,
-                entry.parent,
-                entry.budget,
-            ));
+            values.extend(lineage::values(&lineage::Lineage {
+                workspace: entry.workspace,
+                parent: entry.parent,
+                budget: entry.budget,
+                run: entry.run,
+            }));
             let updates = [
                 "title",
                 "agent",

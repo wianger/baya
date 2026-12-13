@@ -5,7 +5,7 @@
 //!                [--workspace direct|worktree|snapshot] [--base <commit>]
 //!                [--repo <dir> [--branch <name>]]
 //!                [--parent <host>:<session>] [--budget <depth>:<host>:<session>]
-//!                [--v1-steering queue|merge] [--hc <program>]
+//!                [--run <run>:<ordinal>] [--v1-steering queue|merge] [--hc <program>]
 //!                -- <agent program> [args…]
 //! acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args…]
 //! acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir>
@@ -35,6 +35,7 @@ use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, Wor
 use core_schema::event::Closed;
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::SessionId;
+use core_schema::run::RunMember;
 use core_schema::worker::{Listing, WorkerRecord};
 use ipc_local::LocalIpc;
 use ipc_local::presence::Presence;
@@ -47,7 +48,8 @@ it is not meant to be run by hand.
 usage:
   acp-worker run --root <data dir> --session <id> --agent <name> --cwd <dir> \
 [--workspace direct|worktree|snapshot] [--base <commit>] [--repo <dir> [--branch <name>]] \
-[--parent <host>:<session>] [--budget <depth>:<host>:<session>] [--v1-steering queue|merge] [--hc <program>] \
+[--parent <host>:<session>] [--budget <depth>:<host>:<session>] [--run <run>:<ordinal>] \
+[--v1-steering queue|merge] [--hc <program>] \
 -- <agent program> [args...]
   acp-worker list --cwd <dir> [--only <dir>] -- <agent program> [args...]
   acp-worker import --root <data dir> --session <id> --agent <name> --cwd <dir> \
@@ -202,11 +204,16 @@ fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
     }
 }
 
-/// The session's workspace and place in its collaboration tree.
-fn lineage(
-    args: &Args,
-    cwd: &std::path::Path,
-) -> Result<(Workspace, Option<SessionRef>, Option<SpawnBudget>), String> {
+/// The session's workspace, its place in its collaboration tree, and its
+/// run.
+type Lineage = (
+    Workspace,
+    Option<SessionRef>,
+    Option<SpawnBudget>,
+    Option<RunMember>,
+);
+
+fn lineage(args: &Args, cwd: &std::path::Path) -> Result<Lineage, String> {
     let workspace = Workspace {
         mode: match args.get("workspace").unwrap_or("direct") {
             "direct" => WorkspaceMode::Direct,
@@ -247,7 +254,11 @@ fn lineage(
             })
         })
         .transpose()?;
-    Ok((workspace, parent, budget))
+    let run = args
+        .get("run")
+        .map(|text| RunMember::parse(text).ok_or(format!("--run {text}: expected <run>:<ordinal>")))
+        .transpose()?;
+    Ok((workspace, parent, budget, run))
 }
 
 /// The named arguments of `run`.
@@ -337,7 +348,7 @@ fn import(args: &[String]) -> Result<(), String> {
         .ok_or("--session must be 32 lowercase hex digits")?;
     let cwd = dunce::canonicalize(args.need("cwd")?)
         .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
-    let (workspace, parent, budget) = lineage(&args, &cwd)?;
+    let (workspace, parent, budget, run) = lineage(&args, &cwd)?;
     let (program, agent_args) = args
         .rest
         .split_first()
@@ -349,6 +360,7 @@ fn import(args: &[String]) -> Result<(), String> {
         workspace,
         parent,
         budget,
+        run,
         created_at: clock.now(),
     };
     let ask = acp_worker::import::Ask {
@@ -394,6 +406,7 @@ const RUN_ARGS: &[&str] = &[
     "branch",
     "parent",
     "budget",
+    "run",
     "v1-steering",
     "hc",
 ];
@@ -423,7 +436,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // many programs cannot take; dunce keeps it only where it is needed.
     let cwd = dunce::canonicalize(args.need("cwd")?)
         .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
-    let (workspace, parent, budget) = lineage(&args, &cwd)?;
+    let (workspace, parent, budget, run) = lineage(&args, &cwd)?;
     let v1_steering = match args.get("v1-steering").unwrap_or("merge") {
         "queue" => SteerPolicy::Queue,
         "merge" => SteerPolicy::CancelAndMerge,
@@ -446,6 +459,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 workspace,
                 parent,
                 budget,
+                run,
                 created_at: clock.now(),
             },
         )

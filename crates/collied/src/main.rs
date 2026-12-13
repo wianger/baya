@@ -356,13 +356,12 @@ async fn prepare(
     let stale = store
         .stale_stores()
         .map_err(|e| start.fail(log, e.to_string()))?;
-    if !stale.is_empty() {
-        return Err(start.stop(
-            log,
-            Why::StaleStores {
-                stores: stale.len(),
-            },
-        ));
+    let runs = store
+        .stale_runs()
+        .map_err(|e| start.fail(log, e.to_string()))?;
+    let stores = stale.len() + usize::from(runs.is_some());
+    if stores > 0 {
+        return Err(start.stop(log, Why::StaleStores { stores }));
     }
     let known = store.host().map_err(|e| start.fail(log, e.to_string()))?;
     if let Some(host) = known {

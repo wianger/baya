@@ -62,6 +62,11 @@
     <string name="refused_session_busy">This session is being landed or discarded; try again in a moment</string>
     <string name="refused_workspace_shared">Another live session works in the same worktree; shut it down first</string>
     <string name="refused_workspace_changed">The worktree changed since you reviewed it; review the changes again</string>
+    <string name="refused_no_such_base">%1$s names no commit in this repository on the host</string>
+    <string name="refused_no_such_run">This host has no such run</string>
+    <string name="refused_run_differs">A run with this ID was already asked for differently</string>
+    <string name="refused_run_size">Choose between 1 and 8 agents</string>
+    <string name="refused_run_in_use">Some of its agents may still start, or have sessions; delete those first</string>
     <string name="refused_not_served">This host doesn\'t do that</string>
     <string name="host_offline">Offline</string>
     <string name="host_direct">Direct</string>

@@ -77,7 +77,7 @@ where
     I: WorkerIpc + Clone + Send + Sync + 'static,
     I::Stream: 'static,
 {
-    fn clients(&self) -> impl Iterator<Item = &PeerConn> {
+    pub(super) fn clients(&self) -> impl Iterator<Item = &PeerConn> {
         self.peers.values().filter(|c| c.is_client())
     }
 
@@ -101,6 +101,7 @@ where
             agent: member.agent.clone(),
             workspace: member.workspace.clone(),
             parent: member.parent,
+            run: member.run,
             liveness: self.liveness(session),
             running: row.running,
             ended: row.ended,
@@ -126,6 +127,7 @@ where
             .filter_map(|s| self.host_session(*s))
             .collect();
         conn.send(Control::Notice(Notice::Sessions(sessions)));
+        conn.send(Control::Notice(Notice::Runs(self.runs_known())));
     }
 
     /// `session` may look different now: the clients hear of it once
@@ -301,7 +303,7 @@ where
     }
 
     /// The command line of the host's agent `name`.
-    fn agent_command(&self, name: &str) -> Result<Vec<String>, Refusal> {
+    pub(super) fn agent_command(&self, name: &str) -> Result<Vec<String>, Refusal> {
         if let Some(agent) = self.config.agents.get(name) {
             return Ok(agent.command.clone());
         }
@@ -389,6 +391,7 @@ where
             command,
             parent: None,
             budget: None,
+            run: None,
             hc: self.config.terminal.hc.clone(),
         };
         let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
@@ -481,6 +484,7 @@ where
             command,
             parent: None,
             budget: None,
+            run: None,
             hc: self.config.terminal.hc.clone(),
         };
         let me = self.me(session);
@@ -560,6 +564,7 @@ where
             command: agent.command.clone(),
             parent: member.parent,
             budget: member.budget,
+            run: member.run,
             hc: self.config.terminal.hc.clone(),
         };
         let workspace = member.workspace.clone();
@@ -624,11 +629,14 @@ where
             Ok(()) | Err(PortError::NotFound) => {}
             Err(e) => log(&format!("removing {} from the index: {e}", hex(&session.0))),
         }
-        self.members.remove(&session);
+        let run = self.members.remove(&session).and_then(|m| m.run);
         self.rows.remove(&session);
         self.dead.remove(&session);
         self.touch(session);
         self.collect_garbage();
+        if let Some(run) = run {
+            self.member_deleted(run).await;
+        }
         Reply::Done
     }
 

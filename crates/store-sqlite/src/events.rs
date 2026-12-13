@@ -18,7 +18,7 @@ use crate::lineage;
 /// Layout version of a session file. Event bodies are postcard, so a file
 /// is also tied to `EVENTS_HASH`, which it records; the wire is not its
 /// concern.
-pub const SESSION_DB_VERSION: i32 = 7;
+pub const SESSION_DB_VERSION: i32 = 8;
 
 /// The `info` table: the session's origin, written once.
 fn info_schema() -> String {
@@ -249,11 +249,12 @@ impl SqliteEventStore {
             Value::Text(origin.agent.clone()),
             Value::Integer(created_at),
         ];
-        values.extend(lineage::values(
-            &origin.workspace,
-            origin.parent,
-            origin.budget,
-        ));
+        values.extend(lineage::values(&lineage::Lineage {
+            workspace: origin.workspace.clone(),
+            parent: origin.parent,
+            budget: origin.budget,
+            run: origin.run,
+        }));
         tx.execute(
             &format!(
                 "INSERT INTO info (id, events_hash, session, agent, created_at, {}) VALUES (0, {})",
@@ -305,14 +306,19 @@ impl SqliteEventStore {
         if session != id.0 {
             return Err(corrupt(format!("holds session {}", hex(&session))));
         }
-        let (workspace, parent, budget) =
-            lineage::decode(raw).map_err(|e| corrupt(e.to_string()))?;
+        let lineage::Lineage {
+            workspace,
+            parent,
+            budget,
+            run,
+        } = lineage::decode(raw).map_err(|e| corrupt(e.to_string()))?;
         let origin = SessionOrigin {
             session: id,
             agent,
             workspace,
             parent,
             budget,
+            run,
             created_at: UnixMillis(
                 from_sql(created_at, "created_at").map_err(|e| corrupt(e.to_string()))?,
             ),

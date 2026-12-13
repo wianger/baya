@@ -14,6 +14,7 @@ pub mod hex;
 pub mod ids;
 pub mod live;
 pub mod net;
+pub mod run;
 pub mod schema_hash;
 pub mod sha256;
 pub mod term;
@@ -23,6 +24,11 @@ pub mod worker;
 /// in a fixed order; peers whose hashes differ refuse each other in the
 /// Hello. Adding a channel means adding its roots here. A `static`:
 /// evaluated once, here, not in every crate that uses it.
+#[allow(
+    long_running_const_eval,
+    reason = "the control channel's tree is larger than rustc's default step budget; \
+              the walk is linear in it and always ends"
+)]
 pub static WIRE_HASH: [u8; 32] = schema_hash!(
     net::ChannelBind,
     net::PrimaryReady,
@@ -41,6 +47,10 @@ pub static WIRE_HASH: [u8; 32] = schema_hash!(
 /// a change that touches only control, live, terminal or bulk messages
 /// keeps every history; one that touches a stored event does not.
 pub static EVENTS_HASH: [u8; 32] = schema_hash!(event::EventKey, event::Persisted);
+
+/// Hash of the runs a host keeps in its `runs.db`: a file of another shape
+/// is refused, as a session log is.
+pub static RUNS_HASH: [u8; 32] = schema_hash!(run::Run);
 
 /// [`WIRE_HASH`] as lowercase hex.
 #[must_use]

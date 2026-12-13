@@ -23,6 +23,7 @@ mod close;
 mod deadlocks;
 mod front;
 mod hosts;
+mod runs;
 mod sessions;
 
 pub use hosts::{Dialing, Net};
@@ -37,10 +38,11 @@ use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
 use core_schema::event::{Event, Persisted};
 use core_schema::hex::{hex, unhex};
-use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
+use core_schema::ids::{DeviceId, PromptId, RunId, SessionId, TurnId};
+use core_schema::run::RunMember;
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
-use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, StoreRoot};
+use store_sqlite::{Access, SqliteEventStore, SqliteIndexStore, SqliteRunStore, StoreRoot};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -120,6 +122,7 @@ struct Member {
     workspace: Workspace,
     parent: Option<SessionRef>,
     budget: Option<SpawnBudget>,
+    run: Option<RunMember>,
 }
 
 impl Member {
@@ -129,6 +132,7 @@ impl Member {
             workspace: origin.workspace.clone(),
             parent: origin.parent,
             budget: origin.budget,
+            run: origin.run,
         }
     }
 }
@@ -155,8 +159,8 @@ struct Wait {
 }
 
 /// Where the answer to a session primitive goes: the worker of one of
-/// this host's sessions, a host's request, or a client's request to start
-/// or resume a session.
+/// this host's sessions, a host's request, a client's request to start
+/// or resume a session, or a run's member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum To {
     Worker(Ticket),
@@ -171,6 +175,11 @@ enum To {
         peer: u64,
         id: u32,
         resume: bool,
+    },
+    /// A member of one of the host's runs.
+    Run {
+        run: RunId,
+        ordinal: u8,
     },
 }
 
@@ -247,6 +256,8 @@ enum Msg {
         session: SessionId,
         origin: core_ports::SessionOrigin,
     },
+    /// Something happened to one of the runs.
+    Run(RunId, Box<runs::RunEvent>),
     Launched {
         session: SessionId,
         result: Result<(), String>,
@@ -524,6 +535,11 @@ pub struct Daemon<I> {
     /// The last turn each caller's prompt reached each target in.
     delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
+    /// The parallel runs, as `runs.db` keeps them.
+    runs: BTreeMap<RunId, runs::Running>,
+    /// Runs asked for whose base is being resolved.
+    resolving: BTreeMap<RunId, runs::Resolving>,
+    run_store: Arc<SqliteRunStore>,
     /// What the Inbox shows of each session beyond its origin.
     rows: BTreeMap<SessionId, clients::Row>,
     /// What the clients were last told of each session.
@@ -604,7 +620,7 @@ pub async fn open<I>(
         .iter()
         .map(|e| (e.id, clients::Row::from_entry(e)))
         .collect();
-    let members = entries
+    let members: BTreeMap<SessionId, Member> = entries
         .into_iter()
         .map(|e| {
             (
@@ -614,10 +630,13 @@ pub async fn open<I>(
                     workspace: e.workspace,
                     parent: e.parent,
                     budget: e.budget,
+                    run: e.run,
                 },
             )
         })
         .collect();
+    let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
+    let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
     let mut arbiter = Arbiter::new(host);
     let mut recorded: BTreeMap<SessionId, Vec<String>> = BTreeMap::new();
     for (resource, session) in index.claims().await.map_err(|e| e.to_string())? {
@@ -666,6 +685,9 @@ pub async fn open<I>(
         reprobes: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
+        runs,
+        resolving: BTreeMap::new(),
+        run_store: Arc::new(run_store),
         rows,
         sent: BTreeMap::new(),
         dirty: BTreeSet::new(),
@@ -1058,6 +1080,7 @@ where
                 }
             }
             Msg::Imported(ended) => self.imported(*ended),
+            Msg::Run(run, event) => self.run_event(run, *event),
             Msg::Origin { session, origin } => {
                 self.members.insert(session, Member::from_origin(&origin));
                 self.appeared(session, origin.created_at);
@@ -1251,7 +1274,7 @@ where
             To::Worker(ticket) => self.received.get(&ticket).map_or(after, |at| {
                 (*at + after).saturating_duration_since(Instant::now())
             }),
-            To::Peer { .. } | To::Client { .. } => after,
+            To::Peer { .. } | To::Client { .. } | To::Run { .. } => after,
         };
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
@@ -1339,7 +1362,7 @@ where
                 }
             }
             To::Peer { .. } => self.waits.remove(&to).is_some(),
-            To::Client { .. } => false,
+            To::Client { .. } | To::Run { .. } => false,
         };
         if ended {
             self.answer(to, CoordOutcome::TimedOut);

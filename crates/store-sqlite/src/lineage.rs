@@ -3,7 +3,8 @@
 
 use core_ports::{PortError, PortResult};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
-use core_schema::ids::{DeviceId, SessionId};
+use core_schema::ids::{DeviceId, RunId, SessionId};
+use core_schema::run::RunMember;
 use rusqlite::Row;
 use rusqlite::types::Value;
 
@@ -20,6 +21,9 @@ pub(crate) const COLUMNS: &str = "
     budget_depth INTEGER CHECK (budget_depth BETWEEN 0 AND 255),
     root_host TEXT CHECK (length(root_host) BETWEEN 1 AND 64),
     root_session BLOB CHECK (length(root_session) = 16),
+    run BLOB CHECK (length(run) = 16),
+    run_ordinal INTEGER CHECK (run_ordinal BETWEEN 0 AND 255),
+    CHECK ((run IS NULL) = (run_ordinal IS NULL)),
     CHECK (workspace_repo IS NOT NULL OR workspace_branch IS NULL),
     CHECK ((parent_host IS NULL) = (parent_session IS NULL)),
     CHECK ((budget_depth IS NULL) = (root_host IS NULL)
@@ -27,10 +31,10 @@ pub(crate) const COLUMNS: &str = "
 
 /// The column names in [`values`] order.
 pub(crate) const NAMES: &str = "workspace_mode, workspace_path, workspace_base, workspace_dirs, \
-    workspace_repo, workspace_branch, parent_host, parent_session, budget_depth, root_host, root_session";
+    workspace_repo, workspace_branch, parent_host, parent_session, budget_depth, root_host, root_session, run, run_ordinal";
 
 /// How many columns.
-pub(crate) const COUNT: usize = 11;
+pub(crate) const COUNT: usize = 13;
 
 fn mode_text(mode: WorkspaceMode) -> &'static str {
     match mode {
@@ -40,12 +44,25 @@ fn mode_text(mode: WorkspaceMode) -> &'static str {
     }
 }
 
+/// A session's workspace, its place in its collaboration tree, and its
+/// run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Lineage {
+    pub(crate) workspace: Workspace,
+    pub(crate) parent: Option<SessionRef>,
+    pub(crate) budget: Option<SpawnBudget>,
+    pub(crate) run: Option<RunMember>,
+}
+
 /// The values for [`NAMES`].
-pub(crate) fn values(
-    workspace: &Workspace,
-    parent: Option<SessionRef>,
-    budget: Option<SpawnBudget>,
-) -> [Value; COUNT] {
+pub(crate) fn values(lineage: &Lineage) -> [Value; COUNT] {
+    let Lineage {
+        workspace,
+        parent,
+        budget,
+        run,
+    } = lineage;
+    let (parent, budget) = (*parent, *budget);
     let blob = |bytes: &[u8]| Value::Blob(bytes.to_vec());
     let text = |id: DeviceId| Value::Text(id.as_str().to_owned());
     let opt = |v: Option<Value>| v.unwrap_or(Value::Null);
@@ -68,11 +85,10 @@ pub(crate) fn values(
         opt(budget.map(|b| Value::Integer(i64::from(b.remaining_depth)))),
         opt(budget.map(|b| text(b.root.host))),
         opt(budget.map(|b| blob(&b.root.session.0))),
+        opt(run.map(|r| blob(&r.run.0))),
+        opt(run.map(|r| Value::Integer(i64::from(r.ordinal)))),
     ]
 }
-
-/// A session's workspace, parent and budget.
-pub(crate) type Lineage = (Workspace, Option<SessionRef>, Option<SpawnBudget>);
 
 /// The raw columns, read inside a row closure.
 pub(crate) type Raw = (
@@ -87,6 +103,8 @@ pub(crate) type Raw = (
     Option<i64>,
     Option<String>,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<i64>,
 );
 
 /// The columns starting at column `at` of `row`.
@@ -103,6 +121,8 @@ pub(crate) fn raw(row: &Row<'_>, at: usize) -> rusqlite::Result<Raw> {
         row.get(at + 8)?,
         row.get(at + 9)?,
         row.get(at + 10)?,
+        row.get(at + 11)?,
+        row.get(at + 12)?,
     ))
 }
 
@@ -119,6 +139,8 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
         depth,
         root_host,
         root_session,
+        run,
+        ordinal,
     ) = raw;
     let corrupt = |what: &str| PortError::Corrupt(format!("lineage: {what}"));
     let mode = match mode.as_str() {
@@ -150,9 +172,17 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
         }),
         _ => return Err(corrupt("half a budget")),
     };
+    let run = match (run, ordinal) {
+        (None, None) => None,
+        (Some(run), Some(ordinal)) => Some(RunMember {
+            run: RunId(run.try_into().map_err(|_| corrupt("run id length"))?),
+            ordinal: u8::try_from(ordinal).map_err(|_| corrupt("run ordinal"))?,
+        }),
+        _ => return Err(corrupt("half a run")),
+    };
     let dirs = core_schema::codec::decode(&dirs).map_err(|_| corrupt("workspace dirs"))?;
-    Ok((
-        Workspace {
+    Ok(Lineage {
+        workspace: Workspace {
             mode,
             path,
             base,
@@ -165,7 +195,8 @@ pub(crate) fn decode(raw: Raw) -> PortResult<Lineage> {
         },
         parent,
         budget,
-    ))
+        run,
+    })
 }
 
 /// `?1, ?2, …, ?n`.

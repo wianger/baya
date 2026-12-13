@@ -349,6 +349,11 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.SessionBusy -> Why.SessionBusy
         RefusedView.WorkspaceShared -> Why.WorkspaceShared
         RefusedView.WorkspaceChanged -> Why.WorkspaceChanged
+        is RefusedView.NoSuchBase -> Why.NoSuchBase(base)
+        RefusedView.NoSuchRun -> Why.NoSuchRun
+        RefusedView.RunDiffers -> Why.RunDiffers
+        RefusedView.RunSize -> Why.RunSize
+        RefusedView.RunInUse -> Why.RunInUse
         RefusedView.NotServed -> Why.NotServed
         RefusedView.Other -> Why.Other
     }

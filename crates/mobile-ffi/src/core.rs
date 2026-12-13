@@ -317,6 +317,13 @@ pub enum RefusedView {
     SessionBusy,
     WorkspaceShared,
     WorkspaceChanged,
+    NoSuchBase {
+        base: String,
+    },
+    NoSuchRun,
+    RunDiffers,
+    RunSize,
+    RunInUse,
     NotServed,
     Other,
 }
@@ -355,6 +362,11 @@ impl From<Refused> for RefusedView {
             Refused::SessionBusy => Self::SessionBusy,
             Refused::WorkspaceShared => Self::WorkspaceShared,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
+            Refused::NoSuchBase { base } => Self::NoSuchBase { base },
+            Refused::NoSuchRun => Self::NoSuchRun,
+            Refused::RunDiffers => Self::RunDiffers,
+            Refused::RunSize => Self::RunSize,
+            Refused::RunInUse => Self::RunInUse,
             Refused::NotServed => Self::NotServed,
             Refused::Other => Self::Other,
         }

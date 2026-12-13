@@ -1025,6 +1025,37 @@ impl<D: Dialer> State<D> {
                     self.dirty_hosts();
                 }
             }
+            notice @ (Notice::Sessions(_) | Notice::Session(_) | Notice::SessionGone(_)) => {
+                self.sessions_notice(host, notice);
+            }
+            Notice::Approvals(approvals) => self.replace_approvals(host, approvals),
+            Notice::Approval(approval) => {
+                // A host speaks only for its own sessions.
+                if approval.host == host {
+                    self.approvals.insert((host, approval.request_id), approval);
+                    self.dirty_approvals();
+                }
+            }
+            Notice::Cancel {
+                host: of,
+                request_id,
+            } => {
+                if of == host && self.approvals.remove(&(host, request_id)).is_some() {
+                    self.dirty_approvals();
+                }
+            }
+            // Between hosts only; and runs, shown from G-3's phone step on.
+            Notice::Withdraw { .. }
+            | Notice::CancelWait { .. }
+            | Notice::Runs(_)
+            | Notice::Run(_)
+            | Notice::RunGone(_) => {}
+        }
+    }
+
+    /// The host's sessions, all of them or one.
+    fn sessions_notice(&mut self, host: DeviceId, notice: Notice) {
+        match notice {
             Notice::Sessions(all) => {
                 let Some(h) = self.hosts.get_mut(&host) else {
                     return;
@@ -1075,24 +1106,7 @@ impl<D: Dialer> State<D> {
                     removed: vec![session],
                 });
             }
-            Notice::Approvals(approvals) => self.replace_approvals(host, approvals),
-            Notice::Approval(approval) => {
-                // A host speaks only for its own sessions.
-                if approval.host == host {
-                    self.approvals.insert((host, approval.request_id), approval);
-                    self.dirty_approvals();
-                }
-            }
-            Notice::Cancel {
-                host: of,
-                request_id,
-            } => {
-                if of == host && self.approvals.remove(&(host, request_id)).is_some() {
-                    self.dirty_approvals();
-                }
-            }
-            // Between hosts only.
-            Notice::Withdraw { .. } | Notice::CancelWait { .. } => {}
+            _ => {}
         }
     }
 

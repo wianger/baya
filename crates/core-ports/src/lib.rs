@@ -14,6 +14,7 @@ use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
     BlobHash, DeviceId, FenceEpoch, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
 };
+use core_schema::run::RunMember;
 use core_schema::term::{RowId, RowsRefused, TermFrame, TermRows, TermSnapshot};
 
 /// Failure of an adapter, reduced to what callers act on.
@@ -154,6 +155,8 @@ pub struct SessionOrigin {
     /// `None` for a root session, whose own budget is
     /// [`SpawnBudget::ROOT_DEPTH`] below itself.
     pub budget: Option<SpawnBudget>,
+    /// The parallel run it is a member of.
+    pub run: Option<RunMember>,
     pub created_at: UnixMillis,
 }
 
@@ -206,6 +209,7 @@ pub struct SessionEntry {
     pub workspace: Workspace,
     pub parent: Option<SessionRef>,
     pub budget: Option<SpawnBudget>,
+    pub run: Option<RunMember>,
     /// The agent's own ID for the session, once it has one
     /// ([`SessionMeta::agent_session`]): one Collie session per agent
     /// session.

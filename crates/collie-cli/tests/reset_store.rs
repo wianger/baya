@@ -64,7 +64,7 @@ fn deletes_what_another_build_wrote_and_its_snapshots_and_keeps_worktrees() {
     );
     // No daemon starts while a reset is planned.
     assert!(RootLock::claim(&dir.path().join("run")).is_err());
-    assert_eq!(plan.carry_out().unwrap(), 1);
+    assert_eq!(plan.carry_out(dir.path()).unwrap(), 1);
     assert_eq!(root.session_ids().unwrap(), [NEW]);
     assert!(worktree.join("work.txt").exists());
     assert!(!snapshot.exists());
@@ -100,4 +100,29 @@ fn refuses_while_a_worker_runs_a_stale_session() {
     drop(worker);
     let _other = Presence::claim(&workers, NEW).unwrap();
     assert_eq!(collie_cli::plan(dir.path()).unwrap().stale.len(), 1);
+}
+
+/// The runs another build wrote go; the sessions of this build stay.
+#[test]
+fn deletes_runs_another_build_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    drop(SqliteEventStore::create(&root, &contract::origin(NEW)).unwrap());
+    drop(store_sqlite::SqliteRunStore::open(&root).unwrap());
+    assert!(collie_cli::plan(dir.path()).unwrap().is_empty());
+
+    let conn = Connection::open(root.runs_path()).unwrap();
+    conn.execute("UPDATE info SET runs_hash = zeroblob(32)", [])
+        .unwrap();
+    drop(conn);
+    let plan = collie_cli::plan(dir.path()).unwrap();
+    assert!(!plan.is_empty());
+    assert!(
+        plan.describe()
+            .contains("the parallel runs, not their sessions")
+    );
+    assert_eq!(plan.carry_out(dir.path()).unwrap(), 1);
+    assert!(!root.runs_path().exists());
+    assert_eq!(root.session_ids().unwrap(), [NEW]);
+    assert!(collie_cli::plan(dir.path()).unwrap().is_empty());
 }

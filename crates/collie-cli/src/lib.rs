@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use core_schema::hex::hex;
 use ipc_local::presence::{self, Found, RootLock};
-use store_sqlite::{Stale, StoreRoot};
+use store_sqlite::{Mismatch, Stale, StoreRoot};
 
 /// Where this host's programs are installed: the directory holding the
 /// launchers when this program runs from a version directory, else its own
@@ -67,6 +67,9 @@ pub fn this_version_runs() -> Result<(), String> {
 pub struct Plan {
     _held: RootLock,
     pub stale: Vec<Stale>,
+    /// `runs.db`, when another build wrote it: the runs go, their members'
+    /// sessions stay.
+    pub runs: Option<Mismatch>,
     /// Snapshots of sessions about to go: deleted with them, a snapshot is
     /// disposable (design §6).
     pub snapshots: Vec<PathBuf>,
@@ -119,16 +122,24 @@ pub fn plan(root: &Path) -> Result<Plan, String> {
     };
     let snapshots = workspaces("snapshots");
     let kept = workspaces("worktrees");
+    let runs = store.stale_runs().map_err(|e| e.to_string())?;
     Ok(Plan {
         _held: held,
         stale,
+        runs,
         snapshots,
         kept,
     })
 }
 
 impl Plan {
-    /// What will go and what stays, one session per line.
+    /// Whether every store is this build's: nothing to delete.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stale.is_empty() && self.runs.is_none()
+    }
+
+    /// What will go and what stays, one store per line.
     #[must_use]
     pub fn describe(&self) -> String {
         let mut text = String::from("Written by another build, to be deleted:\n");
@@ -140,6 +151,13 @@ impl Plan {
                 stale.path.display(),
                 stale.mismatch.found,
                 stale.mismatch.expected
+            );
+        }
+        if let Some(runs) = &self.runs {
+            let _ = writeln!(
+                text,
+                "  the parallel runs, not their sessions\n    runs.db ({}, this build: {})",
+                runs.found, runs.expected
             );
         }
         if !self.snapshots.is_empty() {
@@ -158,17 +176,22 @@ impl Plan {
     }
 
     /// Deletes the stale stores and their snapshots. collied drops their
-    /// sessions from its index when it next starts.
+    /// sessions from its index when it next starts. How many stores went.
     ///
     /// # Errors
     /// A store or a snapshot cannot be deleted; those before it are gone.
-    pub fn carry_out(self) -> Result<usize, String> {
+    pub fn carry_out(self, root: &Path) -> Result<usize, String> {
         for stale in &self.stale {
             stale.remove().map_err(|e| e.to_string())?;
+        }
+        if self.runs.is_some() {
+            StoreRoot::new(root)
+                .remove_runs()
+                .map_err(|e| e.to_string())?;
         }
         for snapshot in &self.snapshots {
             vcs::discard(snapshot).map_err(|e| format!("the snapshot {e}"))?;
         }
-        Ok(self.stale.len())
+        Ok(self.stale.len() + usize::from(self.runs.is_some()))
     }
 }

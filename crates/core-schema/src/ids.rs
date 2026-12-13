@@ -42,6 +42,12 @@ byte_id!(
     PromptId,
     16
 );
+byte_id!(
+    /// Random identifier of a parallel run, chosen by the client that asks
+    /// for it: asking again with the same one is safe.
+    RunId,
+    16
+);
 
 impl SessionId {
     /// Builds a UUID version 7 (RFC 9562) from a Unix time in milliseconds and 74

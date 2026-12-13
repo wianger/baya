@@ -584,6 +584,22 @@ sealed interface Why {
     /** The workspace changed since its changes, or what discarding it loses, were shown. */
     data object WorkspaceChanged : Why
 
+    /** The base names no commit of the repository on the host; nothing is fetched. */
+    data class NoSuchBase(
+        val base: String,
+    ) : Why
+
+    data object NoSuchRun : Why
+
+    /** A run with this ID was asked for with other parameters. */
+    data object RunDiffers : Why
+
+    /** A run has no member, or more than the host allows. */
+    data object RunSize : Why
+
+    /** The run's members may still start, or have sessions. */
+    data object RunInUse : Why
+
     data object NotServed : Why
 
     data object Other : Why

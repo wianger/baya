@@ -263,7 +263,7 @@ fn reset_store(root: &std::path::Path, yes: bool) -> ExitCode {
         Err(e) => return fail(&e),
     };
     let mut out = std::io::stdout();
-    if plan.stale.is_empty() {
+    if plan.is_empty() {
         let _ = writeln!(
             out,
             "Every store under {} is this build's: nothing to reset.",
@@ -287,7 +287,7 @@ fn reset_store(root: &std::path::Path, yes: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let n = match plan.carry_out() {
+    let n = match plan.carry_out(root) {
         Ok(n) => n,
         Err(e) => return fail(&e),
     };

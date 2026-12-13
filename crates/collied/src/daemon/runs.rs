@@ -1,0 +1,747 @@
+//! Parallel runs: one prompt given to several agents at once, each member
+//! a worktree session started from one commit.
+//!
+//! A run is kept before any member starts, with every member's session ID
+//! chosen up front; each member's worktree is made one after another (the
+//! repository's lock), and its worker launched while the next is made. The
+//! clients hear each member's progress as [`Notice::Run`]. A host that
+//! stops midway does not start the members it had not: they fail, so the
+//! user's agents are never spent unasked.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::time::Instant;
+
+use core_ports::{PortError, WorkerIpc};
+use core_schema::collab::Workspace;
+use core_schema::control::{Control, Notice, Refusal, Refused, Reply};
+use core_schema::event::{Block, BlockContent};
+use core_schema::hex::hex;
+use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
+use core_schema::run::{MAX_MEMBERS, Member, NewRun, Run, RunMember, Stage};
+use store_sqlite::{KeptRun, SqliteRunStore, StoreRoot};
+
+use super::front::now_ms;
+use super::{Daemon, LAUNCH_TIMEOUT, Msg, Spawning, To, Where, log, random};
+use crate::collab;
+use crate::launch::{self, Launch};
+
+/// A run the host keeps, and what only this process knows of it.
+pub(super) struct Running {
+    kept: KeptRun,
+    /// Asked for it, waiting for it to be kept.
+    waiting: Vec<(u64, u32)>,
+    /// Kept in `runs.db`: the clients know of it.
+    stored: bool,
+    /// Its repository, while members are still to be made.
+    repo: PathBuf,
+    /// Where they start, until they are being made.
+    from: Option<vcs::StartPoint>,
+    /// The prompt, while members are still to start.
+    prompt: Vec<Block>,
+    /// Set by a cancel: the members not yet made are not.
+    cancel: Arc<AtomicBool>,
+}
+
+/// A run whose base is being resolved: who asked, and with what.
+pub(super) struct Resolving {
+    fingerprint: [u8; 32],
+    waiting: Vec<(u64, u32)>,
+}
+
+/// What a run's preparation or launch reports.
+pub(super) enum RunEvent {
+    /// Its base resolved, or not: the run can be kept.
+    Resolved {
+        new: NewRun,
+        repo: PathBuf,
+        result: Result<vcs::StartPoint, Refusal>,
+    },
+    /// Kept in `runs.db`, or not.
+    Kept(Result<(), String>),
+    /// A member's worktree is made, or could not be.
+    Prepared {
+        ordinal: u8,
+        result: Result<Workspace, String>,
+    },
+    /// A member is done with as part of its run, what it left behind
+    /// thrown away.
+    Settled { ordinal: u8, stage: Stage },
+    /// A started member's prompt was given, or not.
+    Prompted {
+        ordinal: u8,
+        result: Result<(), String>,
+    },
+}
+
+/// The fingerprint of a request, to tell it asked again from another.
+fn fingerprint(new: &NewRun) -> [u8; 32] {
+    *blake3::hash(&core_schema::codec::encode(new)).as_bytes()
+}
+
+/// A prompt's text, for whoever looks at the run.
+fn prompt_text(prompt: &[Block]) -> String {
+    prompt
+        .iter()
+        .filter_map(|b| match &b.content {
+            BlockContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Reads the runs kept at the last stop. A member that had not started
+/// then never will: it failed, and its worktree, if it got one but no
+/// session, is thrown away. A run whose members' sessions are all deleted
+/// is forgotten.
+pub(super) async fn recover(
+    root: &StoreRoot,
+    store: &SqliteRunStore,
+    exists: impl Fn(SessionId) -> bool,
+) -> Result<BTreeMap<RunId, Running>, String> {
+    let mut runs = BTreeMap::new();
+    for mut kept in store.all().await.map_err(|e| e.to_string())? {
+        let mut changed = false;
+        for member in &mut kept.run.members {
+            let has_log = root.session_path(member.session).exists();
+            let why = match member.stage {
+                Stage::Waiting => "the host stopped before it started",
+                Stage::Started => "the host stopped before its prompt was given",
+                _ => continue,
+            };
+            if !has_log {
+                throw_away(root.path(), member.session);
+            }
+            member.stage = Stage::Failed {
+                why: why.to_owned(),
+                started: has_log,
+            };
+            changed = true;
+        }
+        if spent(&kept.run, &exists) {
+            store
+                .remove(kept.run.run)
+                .await
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        if changed {
+            store.put(kept.clone()).await.map_err(|e| e.to_string())?;
+        }
+        runs.insert(
+            kept.run.run,
+            Running {
+                kept,
+                waiting: Vec::new(),
+                stored: true,
+                repo: PathBuf::new(),
+                from: None,
+                prompt: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(true)),
+            },
+        );
+    }
+    Ok(runs)
+}
+
+/// Whether a run has nothing left to show: settled, and every member
+/// that had a session has had it deleted. One whose members all failed
+/// before their sessions began is kept until the user forgets it.
+fn spent(run: &Run, exists: impl Fn(SessionId) -> bool) -> bool {
+    run.is_settled()
+        && run.members.iter().any(|m| m.stage.has_session())
+        && !run.members.iter().any(|m| exists(m.session))
+}
+
+/// Throws away a member's worktree that never got a session. Blocking.
+fn throw_away(root: &Path, session: SessionId) {
+    let dir = launch::worktree_dir(root, session);
+    if dir.exists()
+        && let Err(e) = vcs::discard_worktree(&dir, &launch::own_branch(session))
+    {
+        log(&format!("throwing away {}: {e}", dir.display()));
+    }
+}
+
+impl<I> Daemon<I>
+where
+    I: WorkerIpc + Clone + Send + Sync + 'static,
+    I::Stream: 'static,
+{
+    /// Every run the clients know of.
+    pub(super) fn runs_known(&self) -> Vec<Run> {
+        self.runs
+            .values()
+            .filter(|r| r.stored)
+            .map(|r| r.kept.run.clone())
+            .collect()
+    }
+
+    /// A client asks for a run.
+    pub(super) fn create_run(&mut self, (peer, id): (u64, u32), new: NewRun) {
+        if let Err(why) = self.ask_run((peer, id), new) {
+            self.reply(peer, id, Reply::Refused(why));
+        }
+    }
+
+    fn ask_run(&mut self, (peer, id): (u64, u32), new: NewRun) -> Result<(), Refusal> {
+        let fingerprint = fingerprint(&new);
+        let differs = || {
+            Refusal::new(
+                Refused::RunDiffers,
+                "a run with this ID was asked for with other parameters",
+            )
+        };
+        if let Some(running) = self.runs.get_mut(&new.run) {
+            if running.kept.fingerprint != fingerprint {
+                return Err(differs());
+            }
+            if running.stored {
+                let reply = Reply::Run(running.kept.run.clone());
+                self.reply(peer, id, reply);
+            } else {
+                running.waiting.push((peer, id));
+            }
+            return Ok(());
+        }
+        if let Some(resolving) = self.resolving.get_mut(&new.run) {
+            if resolving.fingerprint != fingerprint {
+                return Err(differs());
+            }
+            resolving.waiting.push((peer, id));
+            return Ok(());
+        }
+        let members: usize = new.agents.iter().map(|a| usize::from(a.count)).sum();
+        if members == 0 || members > MAX_MEMBERS || new.agents.iter().any(|a| a.count == 0) {
+            return Err(Refusal::new(
+                Refused::RunSize,
+                format!("a run has 1 to {MAX_MEMBERS} members, each agent at least one"),
+            ));
+        }
+        for agent in &new.agents {
+            self.agent_command(&agent.agent)?;
+        }
+        let repo = self.config.repo(&new.repo).ok_or_else(|| {
+            Refusal::new(
+                Refused::NoSuchRepository {
+                    repo: new.repo.clone(),
+                },
+                format!(
+                    "no repository {}: not an alias here, nor an absolute path",
+                    new.repo
+                ),
+            )
+        })?;
+        self.resolving.insert(
+            new.run,
+            Resolving {
+                fingerprint,
+                waiting: vec![(peer, id)],
+            },
+        );
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let (dir, base) = (repo.clone(), new.base.clone());
+            let result = tokio::task::spawn_blocking(move || resolve(&dir, base.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(Refusal::other(e.to_string())));
+            let run = new.run;
+            let event = RunEvent::Resolved { new, repo, result };
+            let _ = msgs.send(Msg::Run(run, Box::new(event)));
+        });
+        Ok(())
+    }
+
+    /// What happened to one of the runs.
+    pub(super) fn run_event(&mut self, run: RunId, event: RunEvent) {
+        match event {
+            RunEvent::Resolved { new, repo, result } => self.resolved(new, repo, result),
+            RunEvent::Kept(result) => self.kept(run, result),
+            RunEvent::Prepared { ordinal, result } => self.prepared(run, ordinal, result),
+            RunEvent::Settled { ordinal, stage } => self.set_stage(run, ordinal, stage),
+            RunEvent::Prompted { ordinal, result } => {
+                let stage = match result {
+                    Ok(()) => Stage::Prompted,
+                    Err(why) => Stage::Failed { why, started: true },
+                };
+                self.set_stage(run, ordinal, stage);
+            }
+        }
+    }
+
+    fn resolved(&mut self, new: NewRun, repo: PathBuf, result: Result<vcs::StartPoint, Refusal>) {
+        let Some(resolving) = self.resolving.remove(&new.run) else {
+            return;
+        };
+        let from = match result {
+            Ok(from) => from,
+            Err(why) => {
+                for (peer, id) in resolving.waiting {
+                    self.reply(peer, id, Reply::Refused(why.clone()));
+                }
+                return;
+            }
+        };
+        let created_at = now_ms();
+        let members = new
+            .agents
+            .iter()
+            .flat_map(|a| std::iter::repeat_n(a, usize::from(a.count)))
+            .zip(0..)
+            .map(|(agent, ordinal)| Member {
+                ordinal,
+                agent: agent.agent.clone(),
+                mode: agent.mode.clone(),
+                session: SessionId::from_v7(created_at, random()),
+                stage: Stage::Waiting,
+            })
+            .collect();
+        let kept = KeptRun {
+            run: Run {
+                run: new.run,
+                created_at: UnixMillis(created_at),
+                repo: new.repo,
+                base: from.base.clone(),
+                branch: from.branch.clone(),
+                prompt: prompt_text(&new.prompt),
+                cancelled: false,
+                members,
+            },
+            fingerprint: resolving.fingerprint,
+        };
+        let put = self.run_store.put(kept.clone());
+        let msgs = self.msgs.clone();
+        let run = new.run;
+        tokio::spawn(async move {
+            let result = put.await.map_err(|e| e.to_string());
+            let _ = msgs.send(Msg::Run(run, Box::new(RunEvent::Kept(result))));
+        });
+        self.runs.insert(
+            run,
+            Running {
+                kept,
+                waiting: resolving.waiting,
+                stored: false,
+                repo,
+                from: Some(from),
+                prompt: new.prompt,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+    }
+
+    /// The run is kept: whoever asked hears of it, and its members are
+    /// made one after another.
+    fn kept(&mut self, run: RunId, result: Result<(), String>) {
+        if let Err(why) = result {
+            let Some(running) = self.runs.remove(&run) else {
+                return;
+            };
+            let refusal = Refusal::other(format!("the run cannot be kept: {why}"));
+            for (peer, id) in running.waiting {
+                self.reply(peer, id, Reply::Refused(refusal.clone()));
+            }
+            return;
+        }
+        let Some(running) = self.runs.get_mut(&run) else {
+            return;
+        };
+        running.stored = true;
+        let now = running.kept.run.clone();
+        for (peer, id) in std::mem::take(&mut running.waiting) {
+            self.reply(peer, id, Reply::Run(now.clone()));
+        }
+        self.tell_clients(&Notice::Run(now.clone()));
+        let Some(running) = self.runs.get_mut(&run) else {
+            return;
+        };
+        let Some(from) = running.from.take() else {
+            return;
+        };
+        let root = self.root.path().to_owned();
+        let repo = running.repo.clone();
+        let cancel = running.cancel.clone();
+        let members: Vec<(u8, SessionId)> =
+            now.members.iter().map(|m| (m.ordinal, m.session)).collect();
+        let msgs = self.msgs.clone();
+        tokio::task::spawn_blocking(move || {
+            for (ordinal, session) in members {
+                let event = if cancel.load(Ordering::Acquire) {
+                    RunEvent::Settled {
+                        ordinal,
+                        stage: Stage::Cancelled,
+                    }
+                } else {
+                    let result = launch::worktree(&root, session, &repo, &from);
+                    RunEvent::Prepared { ordinal, result }
+                };
+                let _ = msgs.send(Msg::Run(run, Box::new(event)));
+            }
+        });
+    }
+
+    /// A member's worktree is made: its worker starts, unless the run was
+    /// cancelled meanwhile.
+    fn prepared(&mut self, run: RunId, ordinal: u8, result: Result<Workspace, String>) {
+        let workspace = match result {
+            Ok(workspace) => workspace,
+            Err(why) => {
+                let why = format!("its worktree could not be made: {why}");
+                return self.set_stage(
+                    run,
+                    ordinal,
+                    Stage::Failed {
+                        why,
+                        started: false,
+                    },
+                );
+            }
+        };
+        let Some(running) = self.runs.get(&run) else {
+            return;
+        };
+        let Some(member) = running.kept.run.members.get(usize::from(ordinal)).cloned() else {
+            return;
+        };
+        let command = match self.agent_command(&member.agent) {
+            Ok(command) if !running.kept.run.cancelled => command,
+            other => {
+                let stage = match other {
+                    Err(why) => Stage::Failed {
+                        why: why.detail,
+                        started: false,
+                    },
+                    Ok(_) => Stage::Cancelled,
+                };
+                return self.settle_without_session((run, ordinal), member.session, stage);
+            }
+        };
+        let prompt = running.prompt.clone();
+        let session = member.session;
+        let me = self.me(session);
+        self.spawning.insert(
+            session,
+            Spawning {
+                to: To::Run { run, ordinal },
+                caller: me,
+                prompt,
+                mode: member.mode.map(collab::Mode::Required),
+                prompt_id: PromptId(random()),
+                root: me,
+                deadline: Instant::now() + LAUNCH_TIMEOUT,
+            },
+        );
+        let launch = Launch {
+            root: self.root.path().to_owned(),
+            worker: self.settings.worker.clone(),
+            session,
+            agent: member.agent,
+            command,
+            parent: None,
+            budget: None,
+            run: Some(RunMember { run, ordinal }),
+            hc: self.config.terminal.hc.clone(),
+        };
+        self.launch(launch, Where::Ready(workspace));
+    }
+
+    /// A member's worker is up: it is a session now, and its prompt goes
+    /// to it.
+    pub(super) fn member_started(&mut self, (run, ordinal): (RunId, u8), spawning: Spawning) {
+        self.set_stage(run, ordinal, Stage::Started);
+        let session = spawning.caller.session;
+        let Some(link) = self.link(session).cloned() else {
+            return;
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let started =
+                collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await;
+            let result = match started {
+                Ok(_) => Ok(()),
+                Err(why) => Err(format!("its prompt could not be given: {why}")),
+            };
+            let event = RunEvent::Prompted { ordinal, result };
+            let _ = msgs.send(Msg::Run(run, Box::new(event)));
+        });
+    }
+
+    /// A member's worker did not start. Its worktree goes unless its
+    /// session began, which the user may still want to look at.
+    pub(super) fn member_failed(
+        &mut self,
+        (run, ordinal): (RunId, u8),
+        session: SessionId,
+        why: String,
+    ) {
+        if self.root.session_path(session).exists() {
+            let stage = Stage::Failed { why, started: true };
+            return self.set_stage(run, ordinal, stage);
+        }
+        let stage = Stage::Failed {
+            why,
+            started: false,
+        };
+        self.settle_without_session((run, ordinal), session, stage);
+    }
+
+    /// Settles a member that has no session, once its worktree is gone.
+    fn settle_without_session(
+        &self,
+        (run, ordinal): (RunId, u8),
+        session: SessionId,
+        stage: Stage,
+    ) {
+        let root = self.root.path().to_owned();
+        let msgs = self.msgs.clone();
+        tokio::task::spawn_blocking(move || {
+            throw_away(&root, session);
+            let event = RunEvent::Settled { ordinal, stage };
+            let _ = msgs.send(Msg::Run(run, Box::new(event)));
+        });
+    }
+
+    /// Moves a member on, keeps that and tells the clients.
+    fn set_stage(&mut self, run: RunId, ordinal: u8, stage: Stage) {
+        let Some(running) = self.runs.get_mut(&run) else {
+            return;
+        };
+        let Some(member) = running.kept.run.members.get_mut(usize::from(ordinal)) else {
+            return;
+        };
+        if member.stage == stage {
+            return;
+        }
+        member.stage = stage;
+        if running.kept.run.is_settled() {
+            running.prompt = Vec::new();
+            running.repo = PathBuf::new();
+        }
+        let kept = running.kept.clone();
+        let put = self.run_store.put(kept.clone());
+        tokio::spawn(async move {
+            if let Err(e) = put.await {
+                log(&format!("keeping run {}: {e}", hex(&run.0)));
+            }
+        });
+        self.tell_clients(&Notice::Run(kept.run));
+    }
+
+    /// No more of the run's members start.
+    pub(super) fn cancel_run(&mut self, run: RunId) -> Reply {
+        if self.resolving.contains_key(&run) {
+            return Reply::Refused(Refusal::new(
+                Refused::RunInUse,
+                "it is still being set up: ask again",
+            ));
+        }
+        let Some(running) = self.runs.get_mut(&run).filter(|r| r.stored) else {
+            return Reply::Refused(Refusal::new(Refused::NoSuchRun, "no such run"));
+        };
+        if !running.kept.run.cancelled {
+            running.kept.run.cancelled = true;
+            running.cancel.store(true, Ordering::Release);
+            let kept = running.kept.clone();
+            let put = self.run_store.put(kept.clone());
+            tokio::spawn(async move {
+                if let Err(e) = put.await {
+                    log(&format!("keeping run {}: {e}", hex(&run.0)));
+                }
+            });
+            self.tell_clients(&Notice::Run(kept.run));
+        }
+        Reply::Run(self.runs[&run].kept.run.clone())
+    }
+
+    /// Forgets a run that has nothing left: none of its members will
+    /// start, and none has a session.
+    pub(super) async fn forget_run(&mut self, run: RunId) -> Reply {
+        let Some(running) = self.runs.get(&run).filter(|r| r.stored) else {
+            return Reply::Refused(Refusal::new(Refused::NoSuchRun, "no such run"));
+        };
+        let members = &running.kept.run.members;
+        if !running.kept.run.is_settled()
+            || members
+                .iter()
+                .any(|m| self.members.contains_key(&m.session))
+        {
+            return Reply::Refused(Refusal::new(
+                Refused::RunInUse,
+                "its members may still start, or have sessions: delete those first",
+            ));
+        }
+        match self.run_store.remove(run).await {
+            Ok(()) | Err(PortError::NotFound) => {}
+            Err(e) => {
+                return Reply::Refused(Refusal::other(format!("it cannot be forgotten: {e}")));
+            }
+        }
+        self.runs.remove(&run);
+        self.tell_clients(&Notice::RunGone(run));
+        Reply::Done
+    }
+
+    /// A member's session was deleted: its run goes once nothing is left
+    /// of it.
+    pub(super) async fn member_deleted(&mut self, member: RunMember) {
+        let Some(running) = self.runs.get(&member.run) else {
+            return;
+        };
+        if !spent(&running.kept.run, |s| self.members.contains_key(&s)) {
+            return;
+        }
+        if let Err(e) = self.run_store.remove(member.run).await {
+            log(&format!("forgetting run {}: {e}", hex(&member.run.0)));
+            return;
+        }
+        self.runs.remove(&member.run);
+        self.tell_clients(&Notice::RunGone(member.run));
+    }
+
+    fn tell_clients(&self, notice: &Notice) {
+        for conn in self.clients() {
+            conn.send(Control::Notice(notice.clone()));
+        }
+    }
+}
+
+/// Where the run's members start. Blocking.
+fn resolve(repo: &Path, base: Option<&str>) -> Result<vcs::StartPoint, Refusal> {
+    vcs::start_point(repo, base).map_err(|e| match e {
+        vcs::Error::Unresolved(detail) => Refusal::new(
+            Refused::NoSuchBase {
+                base: base.unwrap_or_default().to_owned(),
+            },
+            detail,
+        ),
+        other => Refusal::new(Refused::NotARepository, other.to_string()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use core_schema::collab::{Workspace, WorkspaceMode};
+    use core_schema::run::{Member, Run, Stage};
+    use store_sqlite::{KeptRun, SqliteEventStore, SqliteRunStore, StoreRoot};
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn kept(n: u8, stages: Vec<Stage>) -> KeptRun {
+        KeptRun {
+            run: Run {
+                run: RunId([n; 16]),
+                created_at: UnixMillis(u64::from(n)),
+                repo: "app".to_owned(),
+                base: "0".repeat(40),
+                branch: Some("main".to_owned()),
+                prompt: "hello".to_owned(),
+                cancelled: false,
+                members: stages
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(stage, ordinal)| Member {
+                        ordinal,
+                        agent: "echo".to_owned(),
+                        mode: None,
+                        session: SessionId([n * 16 + ordinal; 16]),
+                        stage,
+                    })
+                    .collect(),
+            },
+            fingerprint: [n; 32],
+        }
+    }
+
+    fn failed(started: bool) -> Stage {
+        Stage::Failed {
+            why: "no".to_owned(),
+            started,
+        }
+    }
+
+    /// What was under way when the host stopped fails and leaves no
+    /// worktree without a session; a run with nothing left goes; one whose
+    /// members never had sessions stays.
+    #[tokio::test]
+    async fn a_host_that_stopped_midway_starts_nothing_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoreRoot::new(dir.path().join("data"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+        let store = SqliteRunStore::open(&root).unwrap();
+
+        let midway = kept(1, vec![Stage::Waiting, Stage::Started, Stage::Prompted]);
+        let [waiting, started, prompted] = [0, 1, 2].map(|i| midway.run.members[i].session);
+        let from = vcs::start_point(&repo, None).unwrap();
+        launch::worktree(root.path(), waiting, &repo, &from).unwrap();
+        let tree = launch::worktree_dir(root.path(), waiting);
+        assert!(tree.is_dir());
+        let mut origin = testkit::contract::origin(started);
+        origin.workspace = Workspace {
+            mode: WorkspaceMode::Direct,
+            path: dir.path().to_string_lossy().into_owned(),
+            base: None,
+            dirs: Vec::new(),
+            source: None,
+        };
+        drop(SqliteEventStore::create(&root, &origin).unwrap());
+        let spent = kept(2, vec![Stage::Prompted, failed(true)]);
+        let never = kept(3, vec![failed(false), Stage::Cancelled]);
+        for run in [&midway, &spent, &never] {
+            store.put(run.clone()).await.unwrap();
+        }
+
+        let exists = |s: SessionId| s == started || s == prompted;
+        let runs = recover(&root, &store, exists).await.unwrap();
+        assert_eq!(
+            runs.keys().copied().collect::<Vec<_>>(),
+            [midway.run.run, never.run.run]
+        );
+        let stages: Vec<Stage> = runs[&midway.run.run]
+            .kept
+            .run
+            .members
+            .iter()
+            .map(|m| m.stage.clone())
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                Stage::Failed {
+                    why: "the host stopped before it started".to_owned(),
+                    started: false
+                },
+                Stage::Failed {
+                    why: "the host stopped before its prompt was given".to_owned(),
+                    started: true
+                },
+                Stage::Prompted,
+            ]
+        );
+        assert!(!tree.exists());
+        let kept_now: Vec<KeptRun> = store.all().await.unwrap();
+        assert_eq!(kept_now.len(), 2);
+        assert_eq!(kept_now[0].run, runs[&midway.run.run].kept.run);
+        assert_eq!(kept_now[1], never);
+    }
+}

@@ -34,7 +34,7 @@ impl Job {
 
     /// The session's own branch, and its jj workspace's name.
     fn own(&self) -> String {
-        format!("collie-{}", hex(&self.session.0))
+        launch::own_branch(self.session)
     }
 
     /// The branch it came from, to land on.

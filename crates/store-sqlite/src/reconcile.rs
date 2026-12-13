@@ -48,6 +48,7 @@ pub fn index_entry(
         workspace: store_origin.workspace.clone(),
         parent: store_origin.parent,
         budget: store_origin.budget,
+        run: store_origin.run,
         agent_session,
         max_updated_seq,
         updated_at,

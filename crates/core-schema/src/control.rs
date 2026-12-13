@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::collab::{FileChange, Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
 use crate::event::{ApprovalContext, Block, Decision};
 use crate::ids::{
-    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, Seq, SessionId, TurnId, UnixMillis,
+    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, RunId, Seq, SessionId, TurnId, UnixMillis,
 };
+use crate::run::{NewRun, Run, RunMember};
 use crate::worker::{ConfigValue, CoordOutcome};
 
 /// Most hops a probe travels before it is taken for "no cycle", the first
@@ -105,6 +106,20 @@ pub enum Request {
         session: SessionId,
         accept: Option<String>,
     },
+    /// A client gives one prompt to several agents at once, each in a new
+    /// worktree of the same repository from the same commit. Answered with
+    /// [`Reply::Run`] once the run is kept, before any member starts;
+    /// [`Notice::Run`] follows each member. Asking again with the same
+    /// run answers the same; with other parameters, it is refused.
+    CreateRun(NewRun),
+    /// No more of the run's members start; those started go on as
+    /// sessions. Answered with [`Reply::Run`].
+    CancelRun { run: RunId },
+    /// The host forgets a run none of whose members has a session (every
+    /// one failed before its session began). A run is forgotten by itself
+    /// once its last member's session is deleted. Answered with
+    /// [`Reply::Done`].
+    ForgetRun { run: RunId },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -176,6 +191,8 @@ pub enum Reply {
     Discarded {
         kept: Option<String>,
     },
+    /// A run as the host keeps it now.
+    Run(Run),
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
 }
@@ -388,6 +405,19 @@ pub enum Refused {
     /// The workspace is no longer what was reviewed: list its changes, or
     /// what discarding it loses, again.
     WorkspaceChanged,
+    /// The base names no commit of the repository here; nothing is
+    /// fetched.
+    NoSuchBase {
+        base: String,
+    },
+    /// The host keeps no such run.
+    NoSuchRun,
+    /// A run with this ID was asked for with other parameters.
+    RunDiffers,
+    /// A run has no member, or more than [`MAX_MEMBERS`](crate::run::MAX_MEMBERS).
+    RunSize,
+    /// The run still has members that may start, or that have sessions.
+    RunInUse,
     /// Not served by this host, or not to this peer.
     NotServed,
     /// Nothing more specific; `detail` says what happened.
@@ -490,6 +520,8 @@ pub struct HostSession {
     pub queued: u32,
     /// Approvals waiting for a person.
     pub approvals: u32,
+    /// The run it is a member of.
+    pub run: Option<RunMember>,
     /// The highest `updated_seq` of its log: a client's mirror is current
     /// when it holds this much.
     pub max_seq: Seq,
@@ -526,6 +558,12 @@ pub enum Notice {
     Sessions(Vec<HostSession>),
     Session(HostSession),
     SessionGone(SessionId),
+    /// Every run the host keeps, to a client after
+    /// [`Notice::Sessions`]: it replaces what the client knew of the
+    /// host's. [`Notice::Run`] and [`Notice::RunGone`] follow each change.
+    Runs(Vec<Run>),
+    Run(Run),
+    RunGone(RunId),
     /// The agents the host can start, to a client after its first
     /// [`Notice::Welcome`]. [`Notice::Repos`] follows it too.
     Agents(Vec<String>),

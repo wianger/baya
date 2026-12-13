@@ -40,6 +40,11 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.SessionBusy -> resources.getString(R.string.refused_session_busy)
         Why.WorkspaceShared -> resources.getString(R.string.refused_workspace_shared)
         Why.WorkspaceChanged -> resources.getString(R.string.refused_workspace_changed)
+        is Why.NoSuchBase -> resources.getString(R.string.refused_no_such_base, why.base)
+        Why.NoSuchRun -> resources.getString(R.string.refused_no_such_run)
+        Why.RunDiffers -> resources.getString(R.string.refused_run_differs)
+        Why.RunSize -> resources.getString(R.string.refused_run_size)
+        Why.RunInUse -> resources.getString(R.string.refused_run_in_use)
         Why.NotServed -> resources.getString(R.string.refused_not_served)
         Why.Other -> detail
     }

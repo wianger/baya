@@ -440,7 +440,23 @@ impl<D: Dialer> State<D> {
             LiveDown::Ended {
                 ending: Ending::Stopped,
                 ..
-            } => set_phase(open, Phase::Settled),
+            } => {
+                set_phase(open, Phase::Settled);
+                let seq = open.seq;
+                open.dirty = true;
+                self.schedule_flush();
+                // The host's word that its log went on (it was closed) may
+                // have come while the stream was still ending.
+                if self
+                    .hosts
+                    .get(&host)
+                    .and_then(|h| h.sessions.get(&session))
+                    .is_some_and(|row| row.max_seq > seq)
+                {
+                    self.sync(host, session);
+                }
+                return;
+            }
             // The worker runs on: the session is not settled, only unseen
             // for a moment. Watched again after a while.
             LiveDown::Ended {
