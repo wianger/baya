@@ -121,6 +121,11 @@ pub enum Ask {
     RunSummary {
         run: RunId,
     },
+    Files {
+        session: SessionId,
+        query: String,
+        limit: u16,
+    },
     Resolve {
         session: SessionId,
         request_id: RequestId,
@@ -970,6 +975,15 @@ impl<D: Dialer> State<D> {
             Ask::CancelRun { run } => Request::CancelRun { run },
             Ask::ForgetRun { run } => Request::ForgetRun { run },
             Ask::RunSummary { run } => Request::RunSummary { run },
+            Ask::Files {
+                session,
+                query,
+                limit,
+            } => Request::Files {
+                session,
+                query,
+                limit,
+            },
             Ask::Import {
                 agent,
                 agent_session,

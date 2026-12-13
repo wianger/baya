@@ -15,7 +15,7 @@ use core_schema::term::TermSnapshot;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::feed::Update;
-use crate::input::Input;
+use crate::input::{Draft, Input};
 use crate::shells::News;
 
 /// Where keys go.
@@ -49,6 +49,46 @@ pub struct Search {
     pub unavailable: Option<String>,
 }
 
+/// The most files a picker shows.
+pub const FILES_LIMIT: usize = 30;
+
+/// The `@` picker over the editor, while a query is typed: the session's
+/// files the host finds for it. The last answer stays, narrowed by the
+/// host's next, until that comes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picker {
+    pub session: SessionId,
+    /// The query the hits answer, and the one last asked.
+    pub answered: Option<String>,
+    pub query: String,
+    pub asked: u64,
+    /// What names each root, the workspace first.
+    pub roots: Vec<String>,
+    pub hits: Vec<host_files::Hit>,
+    pub complete: bool,
+    pub cursor: usize,
+}
+
+impl Picker {
+    /// What the editor shows for `hit`.
+    #[must_use]
+    pub fn shown(&self, hit: &host_files::Hit) -> String {
+        match self.roots.get(hit.root).filter(|_| hit.root > 0) {
+            Some(label) => format!("@{label}/{}", hit.path),
+            None => format!("@{}", hit.path),
+        }
+    }
+}
+
+/// Where the session `origin` works: its workspace, then its other folders.
+#[must_use]
+pub fn roots(origin: &SessionOrigin) -> Vec<std::path::PathBuf> {
+    std::iter::once(&origin.workspace.path)
+        .chain(&origin.workspace.dirs)
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 /// What the desktop shows beside its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
@@ -79,17 +119,26 @@ pub enum Worker {
 /// Something to be done outside the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Starts a turn, or queues `text` for the next one.
+    /// Starts a turn, or queues `draft` for the next one.
     Prompt {
         session: SessionId,
-        text: String,
+        draft: Draft,
     },
-    /// Adds `text` to the running `turn`.
+    /// Adds `draft` to the running `turn`.
     Steer {
         session: SessionId,
         turn: TurnId,
-        text: String,
+        draft: Draft,
     },
+    /// Finds the files under `roots` best matching `query`; the answer
+    /// comes to [`Desk::files`].
+    FindFiles {
+        asked: u64,
+        roots: Vec<std::path::PathBuf>,
+        query: String,
+    },
+    /// The files under `roots` may have changed: list them afresh.
+    ForgetFiles(Vec<std::path::PathBuf>),
     Cancel {
         session: SessionId,
         turn: TurnId,
@@ -299,6 +348,11 @@ pub struct Desk {
     pub search: Option<Search>,
     /// A session's changes, while they are shown.
     pub changes: Option<crate::changes::Changes>,
+    /// The `@` picker, while a query is typed in the editor.
+    pub picker: Option<Picker>,
+    /// Where the `@` of a query the picker was closed on is: it stays
+    /// closed while that query is typed.
+    dismissed: Option<(SessionId, usize)>,
     /// The last thing asked outside: answers to older ones are dropped.
     pub(crate) asked: u64,
     /// What went wrong lately, newest last.
@@ -343,6 +397,8 @@ impl Default for Desk {
             shell: None,
             search: None,
             changes: None,
+            picker: None,
+            dismissed: None,
             asked: 0,
             troubles: Vec::new(),
             shown: None,
@@ -432,8 +488,15 @@ impl Desk {
                     return Vec::new();
                 };
                 let reduced = std::mem::take(&mut tab.reduced);
+                let mut effects = Vec::new();
                 tab.reduced = match *body {
-                    LiveBody::Event(event) => reduced.reduce(event),
+                    LiveBody::Event(event) => {
+                        // A turn may have changed the session's files.
+                        if let Event::TurnEnded { .. } = event.event {
+                            effects.push(Effect::ForgetFiles(roots(&tab.origin)));
+                        }
+                        reduced.reduce(event)
+                    }
                     body => {
                         let (reduced, outcome) = reduced.apply_live(body);
                         if let LiveOutcome::NeedSnapshot(_) = outcome {
@@ -446,6 +509,7 @@ impl Desk {
                 };
                 tab.touched = now;
                 tab.refresh();
+                return effects;
             }
             Update::Trouble(what) => self.trouble(what),
         }
@@ -467,6 +531,12 @@ impl Desk {
         }
         if self.focus == Focus::Changes {
             return self.changes_key(key);
+        }
+        if self.focus == Focus::Input
+            && self.picker.is_some()
+            && let Some(effects) = self.picker_key(key)
+        {
+            return effects;
         }
         match key.code {
             KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
@@ -521,7 +591,11 @@ impl Desk {
         match self.focus {
             Focus::Sessions => self.sessions_key(key),
             Focus::Timeline => self.timeline_key(key),
-            Focus::Input => self.input_key(key),
+            Focus::Input => {
+                let mut effects = self.input_key(key);
+                effects.extend(self.follow_query());
+                effects
+            }
             Focus::Terminals => self.terminals_key(key),
             Focus::Shell => self.shell_key(key),
             Focus::Search => self.search_key(key),
@@ -548,7 +622,112 @@ impl Desk {
             tab.input.insert_str(text);
             self.focus = Focus::Input;
         }
-        Vec::new()
+        self.follow_query()
+    }
+
+    /// Opens, follows or closes the picker as the editor's `@` query is
+    /// typed, asking for the files of each new query.
+    fn follow_query(&mut self) -> Vec<Effect> {
+        let query = (self.focus == Focus::Input)
+            .then(|| self.tab())
+            .flatten()
+            .and_then(|tab| Some((tab.origin.session, tab.input.query()?, roots(&tab.origin))));
+        let Some((session, query, roots)) = query else {
+            self.picker = None;
+            self.dismissed = None;
+            return Vec::new();
+        };
+        if self.dismissed == Some((session, query.range.start)) {
+            return Vec::new();
+        }
+        self.dismissed = None;
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.session == session && p.query == query.text)
+        {
+            return Vec::new();
+        }
+        self.asked += 1;
+        let asked = self.asked;
+        let picker = self
+            .picker
+            .take()
+            .filter(|p| p.session == session)
+            .unwrap_or(Picker {
+                session,
+                answered: None,
+                query: String::new(),
+                asked,
+                roots: Vec::new(),
+                hits: Vec::new(),
+                complete: true,
+                cursor: 0,
+            });
+        self.picker = Some(Picker {
+            query: query.text.clone(),
+            asked,
+            cursor: 0,
+            ..picker
+        });
+        vec![Effect::FindFiles {
+            asked,
+            roots,
+            query: query.text,
+        }]
+    }
+
+    /// A key while the picker is open: moving through it, picking, or
+    /// closing it; `None` for one the editor takes.
+    fn picker_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let picker = self.picker.as_mut()?;
+        let last = picker.hits.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up => picker.cursor = picker.cursor.saturating_sub(1),
+            KeyCode::Char('p') if ctrl => picker.cursor = picker.cursor.saturating_sub(1),
+            KeyCode::Down => picker.cursor = (picker.cursor + 1).min(last),
+            KeyCode::Char('n') if ctrl => picker.cursor = (picker.cursor + 1).min(last),
+            KeyCode::Esc => {
+                let session = picker.session;
+                self.picker = None;
+                let at = self
+                    .tab()
+                    .and_then(|t| t.input.query())
+                    .map(|q| q.range.start);
+                self.dismissed = at.map(|at| (session, at));
+            }
+            KeyCode::Tab | KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                let hit = picker.hits.get(picker.cursor)?.clone();
+                let shown = picker.shown(&hit);
+                let file = core_schema::prompt::FileRef::Workspace {
+                    root: u8::try_from(hit.root).ok()?,
+                    path: hit.path,
+                };
+                let tab = self.tab_mut()?;
+                let query = tab.input.query()?;
+                tab.input.pick(&query, file, &shown);
+                self.picker = None;
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    /// The files found for picker query `asked`, under roots named `roots`.
+    pub fn files(&mut self, asked: u64, roots: Vec<String>, found: host_files::Found) {
+        let Some(picker) = self.picker.as_mut().filter(|p| p.asked == asked) else {
+            return;
+        };
+        picker.answered = Some(picker.query.clone());
+        picker.roots = roots;
+        picker.hits = found.hits;
+        picker.complete = found.complete;
+        picker.cursor = picker.cursor.min(picker.hits.len().saturating_sub(1));
     }
 
     fn cancel(&mut self) -> Vec<Effect> {
@@ -670,20 +849,19 @@ impl Desk {
             KeyCode::Enter if shift => tab.input.insert('\n'),
             KeyCode::Char('j') if ctrl => tab.input.insert('\n'),
             KeyCode::Enter => {
-                let text = tab.input.text().trim().to_owned();
-                if text.is_empty() {
+                if tab.input.text().trim().is_empty() && tab.input.mentions().is_empty() {
                     return Vec::new();
                 }
                 let session = tab.origin.session;
+                let draft = tab.input.take();
                 let effect = match tab.running() {
                     Some(turn) if !alt => Effect::Steer {
                         session,
                         turn,
-                        text,
+                        draft,
                     },
-                    _ => Effect::Prompt { session, text },
+                    _ => Effect::Prompt { session, draft },
                 };
-                tab.input.clear();
                 tab.cursor = None;
                 return vec![effect];
             }
@@ -745,15 +923,9 @@ impl Desk {
     /// What was typed for `session` and sent was not taken (`why`): it
     /// goes back into that session's input, before anything typed since,
     /// so nothing typed is lost.
-    pub fn unsent(&mut self, session: SessionId, text: &str, why: &str) {
+    pub fn unsent(&mut self, session: SessionId, draft: Draft, why: &str) {
         if let Some(tab) = self.tabs.get_mut(&session) {
-            let typed = tab.input.text().to_owned();
-            tab.input.clear();
-            tab.input.insert_str(text);
-            if !typed.is_empty() {
-                tab.input.insert('\n');
-                tab.input.insert_str(&typed);
-            }
+            tab.input.put_back(draft);
         }
         self.trouble(format!("not sent, back in the input: {why}"));
     }

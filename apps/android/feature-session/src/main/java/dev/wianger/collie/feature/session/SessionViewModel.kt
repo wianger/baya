@@ -8,6 +8,10 @@ import androidx.lifecycle.viewModelScope
 import dev.wianger.collie.core.Approval
 import dev.wianger.collie.core.Attachment
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.Draft
+import dev.wianger.collie.core.Entry
+import dev.wianger.collie.core.FileRef
+import dev.wianger.collie.core.FilesFound
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.SessionState
@@ -51,6 +55,31 @@ sealed interface Notice {
     ) : Notice
 }
 
+/** A file the `@` picker offers. */
+data class PickHit(
+    val file: FileRef,
+    /** What the draft shows for it. */
+    val shown: String,
+    val path: String,
+    val dir: Boolean,
+    /** Which characters of [path] matched the query. */
+    val matched: List<Int>,
+) {
+    val key: String get() = "$file"
+}
+
+/** What the `@` picker shows while a query is typed. */
+data class Picker(
+    val query: String,
+    /** What this session's tool calls worked on, latest first. */
+    val inPlay: List<PickHit> = emptyList(),
+    val hits: List<PickHit> = emptyList(),
+    /** Every folder was listed: nothing matching is missing. */
+    val complete: Boolean = true,
+    /** The host has not answered this query yet: what shows is the last answer, narrowed. */
+    val waiting: Boolean = true,
+)
+
 /** Where the user's answer to an approval stands, until the approval goes. */
 sealed interface Answer {
     val choice: String
@@ -91,10 +120,99 @@ class SessionViewModel(
     /** The user's answers, by approval request ID. */
     val answers: StateFlow<Map<String, Answer>> = answersState.asStateFlow()
 
-    private val unsentState = MutableStateFlow<String?>(null)
+    private val unsentState = MutableStateFlow<Draft?>(null)
 
-    /** Text of a send that failed, until the composer takes it back. */
-    val unsent: StateFlow<String?> = unsentState.asStateFlow()
+    /** What a send that failed held, until the composer takes it back. */
+    val unsent: StateFlow<Draft?> = unsentState.asStateFlow()
+
+    private val pickerState = MutableStateFlow<Picker?>(null)
+
+    /** The `@` picker, while a query is typed. */
+    val picker: StateFlow<Picker?> = pickerState.asStateFlow()
+
+    /** Counts the queries asked: an answer to any but the last is dropped. */
+    private var asked = 0L
+
+    /** The host's last answer, and the query it answered: refined while the next is on its way. */
+    private var found: Pair<String, FilesFound>? = null
+
+    /**
+     * Finds the files matching [query] as the user types it after an `@`;
+     * `null` closes the picker. What the host last found shows at once,
+     * narrowed to [query], until it answers.
+     */
+    fun find(query: String?) {
+        val generation = ++asked
+        if (query == null) {
+            pickerState.value = null
+            return
+        }
+        val inPlay = inPlay(query)
+        pickerState.value =
+            Picker(
+                query,
+                inPlay,
+                found?.let { (asked, found) -> hits(found, asked, query, inPlay) }.orEmpty(),
+                found?.second?.complete ?: true,
+                waiting = true,
+            )
+        viewModelScope.launch {
+            val outcome = collie.findFiles(host, session, query)
+            if (generation != asked) return@launch
+            when (outcome) {
+                is Outcome.Files -> {
+                    found = query to outcome.found
+                    pickerState.value =
+                        Picker(query, inPlay, hits(outcome.found, query, query, inPlay), outcome.found.complete, false)
+                }
+                else -> {
+                    pickerState.update { it?.copy(waiting = false) }
+                    report(outcome)
+                }
+            }
+        }
+    }
+
+    /** [found]'s hits for [asked], as the host ranked them, narrowed here to [query]. */
+    private fun hits(
+        found: FilesFound,
+        asked: String,
+        query: String,
+        inPlay: List<PickHit>,
+    ): List<PickHit> {
+        val shown =
+            refine(found.hits, query) { it.path }.map { (hit, matched) ->
+                val label = found.roots.getOrNull(hit.root)?.takeIf { hit.root > 0 }
+                PickHit(
+                    FileRef.Workspace(hit.root, hit.path),
+                    "@" + (label?.let { "$it/" } ?: "") + hit.path,
+                    hit.path,
+                    hit.dir,
+                    if (query == asked) hit.matched else matched,
+                )
+            }
+        // A file in play is listed once, under that heading.
+        val played = inPlay.map { it.path.replace('\\', '/') }
+        return shown.filterNot { hit -> played.any { it == hit.path || it.endsWith("/${hit.path}") } }
+    }
+
+    /** The paths this session's tool calls worked on that match [query], latest first. */
+    private fun inPlay(query: String): List<PickHit> {
+        val paths =
+            state.value.timeline
+                .asReversed()
+                .asSequence()
+                .mapNotNull { it.entry as? Entry.ToolCall }
+                .flatMap { it.locations }
+                .map { it.path }
+                .distinct()
+                .take(IN_PLAY_LOOKED_AT)
+                .toList()
+        return refine(paths, query) { it }.take(IN_PLAY_SHOWN).map { (path, matched) ->
+            val name = path.substringAfterLast('/').substringAfterLast('\\')
+            PickHit(FileRef.Absolute(path), "@$name", path, dir = false, matched)
+        }
+    }
 
     /** The composer has the unsent text back. */
     fun tookUnsent() {
@@ -161,9 +279,9 @@ class SessionViewModel(
 
     fun drop(key: Long) = pendingState.update { list -> list.filterNot { it.key == key } }
 
-    /** Sends [text] and the uploaded files: steering the running turn, or as the next prompt. */
+    /** Sends [draft] and the uploaded files: steering the running turn, or as the next prompt. */
     fun send(
-        text: String,
+        draft: Draft,
         steer: Boolean,
     ): Boolean {
         val files = pendingState.value
@@ -173,17 +291,17 @@ class SessionViewModel(
         val turn = state.value.runningTurn
         run(SEND) {
             if (steer && turn != null) {
-                collie.steer(host, session, turn, text, attachments)
+                collie.steer(host, session, turn, draft, attachments)
             } else {
-                collie.prompt(host, session, text, attachments)
+                collie.prompt(host, session, draft, attachments)
             }.also { outcome ->
                 // Sent: the files that went with it leave, not those picked
-                // since. Not sent: nothing is lost, the text goes back to the
-                // composer and the files stay.
+                // since. Not sent: nothing is lost, the draft goes back to the
+                // composer, its mentions with it, and the files stay.
                 if (outcome is Outcome.Turn) {
                     pendingState.update { list -> list.filterNot { it.key in sent } }
-                } else if (text.isNotBlank()) {
-                    unsentState.update { earlier -> listOfNotNull(earlier, text).joinToString("\n\n") }
+                } else if (!draft.isBlank) {
+                    unsentState.update { earlier -> earlier?.plus(draft) ?: draft }
                 }
             }
         }
@@ -295,6 +413,12 @@ class SessionViewModel(
 
     companion object {
         const val SEND = "send"
+
+        /** The tool calls' paths looked through for those in play. */
+        private const val IN_PLAY_LOOKED_AT = 50
+
+        /** The most files in play the picker shows. */
+        private const val IN_PLAY_SHOWN = 5
 
         /** The host takes no upload larger than this. */
         const val MAX_ATTACHMENT = 32 * 1024 * 1024

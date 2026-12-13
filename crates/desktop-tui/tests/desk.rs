@@ -13,6 +13,7 @@ use core_schema::ids::{
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta};
 use core_schema::run::RunMember;
 use desktop_tui::feed::{Loaded, Update};
+use desktop_tui::input::Draft;
 use desktop_tui::model::{Desk, Effect, Focus};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -125,6 +126,13 @@ fn alt(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::ALT)
 }
 
+fn draft(text: &str) -> Draft {
+    Draft {
+        text: text.to_owned(),
+        mentions: Vec::new(),
+    }
+}
+
 fn typed(desk: &mut Desk, text: &str) {
     for c in text.chars() {
         desk.key(key(KeyCode::Char(c)));
@@ -226,7 +234,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
         [Effect::Steer {
             session: id(1),
             turn: TurnId(3),
-            text: "also the docs".to_owned()
+            draft: draft("also the docs")
         }]
     );
     assert!(desk.tab().unwrap().input.is_empty());
@@ -235,7 +243,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
         desk.key(alt(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            text: "then deploy".to_owned()
+            draft: draft("then deploy")
         }]
     );
     // Shift+Enter is a new line, not a send.
@@ -265,7 +273,7 @@ fn an_idle_session_is_prompted() {
         desk.key(key(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            text: "hello".to_owned()
+            draft: draft("hello")
         }]
     );
     assert_eq!(
@@ -605,13 +613,13 @@ fn a_refused_prompt_goes_back_into_the_input() {
     typed(&mut desk, "first");
     assert_eq!(desk.key(key(KeyCode::Enter)).len(), 1);
     typed(&mut desk, "second");
-    desk.unsent(id(1), "first", "the worker refused");
+    desk.unsent(id(1), draft("first"), "the worker refused");
     // Sent again as it was, with what was typed since after it.
     assert_eq!(
         desk.key(key(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            text: "first\nsecond".to_owned()
+            draft: draft("first\nsecond")
         }]
     );
     let rows = screen(&desk, 80, 24);
@@ -707,4 +715,79 @@ fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
         (desk.focus, desk.changes.is_none()),
         (Focus::Sessions, true)
     );
+}
+
+/// An `@` where a word starts asks for the session's files; Tab picks the
+/// one under the cursor into the editor, and the prompt sent carries it
+/// in its place.
+#[test]
+fn a_picked_file_goes_with_the_prompt() {
+    use core_schema::event::BlockContent;
+    use core_schema::prompt::{FileRef, Part};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    let mut desk = Desk::default();
+    let mut loaded = loaded(1, 5, Vec::new());
+    if let Update::Loaded(l) = &mut loaded {
+        l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
+    }
+    desk.update(loaded, UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "see a@b ");
+    assert!(desk.picker.is_none(), "an address is no query");
+    typed(&mut desk, "@l");
+    let effects = desk.key(key(KeyCode::Char('i')));
+    let [
+        Effect::FindFiles {
+            asked,
+            roots,
+            query,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(query, "li");
+    let finder = host_files::Finder::new();
+    let found = finder.find(roots, query, 10);
+    desk.files(*asked, host_files::labels(roots), found);
+    let rows = screen(&desk, 80, 24);
+    assert!(shows(&rows, "lib.rs  src"), "{rows:#?}");
+    assert_eq!(desk.key(key(KeyCode::Tab)), NONE);
+    assert!(desk.picker.is_none());
+    assert_eq!(desk.tab().unwrap().input.text(), "see a@b @src/lib.rs ");
+    typed(&mut desk, "now");
+    let sent = desk.key(key(KeyCode::Enter));
+    let [Effect::Prompt { draft, .. }] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        draft.parts(),
+        [
+            Part::Block(BlockContent::Text("see a@b ".to_owned())),
+            Part::Mention(FileRef::Workspace {
+                root: 0,
+                path: "src/lib.rs".to_owned()
+            }),
+            Part::Block(BlockContent::Text(" now".to_owned())),
+        ]
+    );
+}
+
+/// Esc closes the picker for the query typed, which goes on as text.
+#[test]
+fn a_closed_picker_stays_closed_for_its_query() {
+    let mut desk = Desk::default();
+    desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.focus = Focus::Input;
+    typed(&mut desk, "@x");
+    assert!(desk.picker.is_some());
+    assert_eq!(desk.key(key(KeyCode::Esc)), NONE);
+    assert_eq!(desk.focus, Focus::Input);
+    typed(&mut desk, "y");
+    assert!(desk.picker.is_none());
+    typed(&mut desk, " @");
+    assert!(desk.picker.is_some(), "a new @ opens it again");
 }

@@ -346,6 +346,13 @@ pub struct PlanItemView {
     pub priority: String,
 }
 
+/// A place a tool call worked on: a host path, and a line of it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LocationView {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum EntryView {
     Message {
@@ -360,7 +367,7 @@ pub enum EntryView {
         kind: String,
         status: String,
         input: Option<String>,
-        locations: Vec<String>,
+        locations: Vec<LocationView>,
         output: Vec<ToolOutputView>,
     },
     Plan {
@@ -674,9 +681,9 @@ fn tool_call(t: &core_schema::event::ToolCallUpsert) -> EntryView {
         locations: t
             .locations
             .iter()
-            .map(|l| {
-                l.line
-                    .map_or_else(|| l.path.clone(), |n| format!("{}:{n}", l.path))
+            .map(|l| LocationView {
+                path: l.path.clone(),
+                line: l.line,
             })
             .collect(),
         output: t

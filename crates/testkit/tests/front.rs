@@ -676,3 +676,109 @@ async fn phones_run_share_and_kill_a_terminal() {
         LinkEnd::ClosedByPeer(CloseReason::Protocol)
     );
 }
+
+/// A picker's queries find the session's files, ignored ones left out,
+/// and see files made since once a turn has ended; a prompt mentioning
+/// what is not there is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_picker_finds_a_sessions_files() {
+    use core_schema::control::FileHit;
+    use core_schema::prompt::{FileRef, Part};
+
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(cwd.path().join("src")).unwrap();
+    std::fs::create_dir_all(cwd.path().join("target")).unwrap();
+    std::fs::write(cwd.path().join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(cwd.path().join("src/lib.rs"), "").unwrap();
+    std::fs::write(cwd.path().join("target/lib.rlib"), "").unwrap();
+    let (host, peers, _seen) = start_daemon(&root).await;
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let Reply::Created { session } = phone
+        .ask(Request::Create(NewSession {
+            agent: "echo".to_owned(),
+            place: Place::Directory {
+                path: cwd.path().to_str().unwrap().to_owned(),
+            },
+            mode: None,
+            prompt: text("hello"),
+        }))
+        .await
+    else {
+        panic!("the session did not start");
+    };
+    until(&mut phone, session, ended(1)).await;
+
+    let find = |query: &str| Request::Files {
+        session,
+        query: query.to_owned(),
+        limit: 10,
+    };
+    let Reply::Files(found) = phone.ask(find("lib")).await else {
+        panic!("no files");
+    };
+    assert!(found.complete);
+    assert_eq!(found.roots.len(), 1);
+    assert_eq!(
+        found.hits,
+        [FileHit {
+            root: 0,
+            path: "src/lib.rs".to_owned(),
+            dir: false,
+            matched: vec![4, 5, 6],
+        }]
+    );
+
+    // Made now: found once a turn has ended.
+    std::fs::write(cwd.path().join("src/later.rs"), "").unwrap();
+    let missing = phone
+        .ask(Request::Command {
+            session,
+            command: SessionCommand::Prompt {
+                id: PromptId([2; 16]),
+                content: vec![Part::Mention(FileRef::Workspace {
+                    root: 0,
+                    path: "src/gone.rs".to_owned(),
+                })],
+            },
+        })
+        .await;
+    assert!(
+        matches!(&missing, Reply::Refused(r) if r.detail.contains("@src/gone.rs")),
+        "{missing:?}"
+    );
+    let reply = phone
+        .ask(Request::Command {
+            session,
+            command: SessionCommand::Prompt {
+                id: PromptId([3; 16]),
+                content: vec![Part::Mention(FileRef::Workspace {
+                    root: 0,
+                    path: "src/later.rs".to_owned(),
+                })],
+            },
+        })
+        .await;
+    assert!(matches!(reply, Reply::Turn { .. }), "{reply:?}");
+    until(&mut phone, session, ended(2)).await;
+    let Reply::Files(found) = phone.ask(find("later")).await else {
+        panic!("no files");
+    };
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].path, "src/later.rs");
+
+    let Reply::Refused(_) = phone
+        .ask(Request::Files {
+            session: SessionId([9; 16]),
+            query: "x".to_owned(),
+            limit: 10,
+        })
+        .await
+    else {
+        panic!("an unknown session's files");
+    };
+}

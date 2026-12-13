@@ -124,6 +124,14 @@ pub enum Request {
     /// The run's members compared as they are now. Answered with
     /// [`Reply::RunSummary`].
     RunSummary { run: RunId },
+    /// The session's files and folders that best match `query` (fuzzy,
+    /// as a picker types it), at most `limit` (at most [`MOST_FILES`]).
+    /// Answered with [`Reply::Files`].
+    Files {
+        session: SessionId,
+        query: String,
+        limit: u16,
+    },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -198,6 +206,7 @@ pub enum Reply {
     /// A run as the host keeps it now.
     Run(Run),
     RunSummary(RunSummary),
+    Files(FilesFound),
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
 }
@@ -279,6 +288,33 @@ pub struct ChangesFrom {
 
 /// The most files one [`ChangesPage`] holds.
 pub const CHANGES_PAGE: u32 = 512;
+
+/// The most hits one [`Request::Files`] is answered with.
+pub const MOST_FILES: u16 = 50;
+
+/// What a [`Request::Files`] found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct FilesFound {
+    /// What names each of the session's roots, its workspace first.
+    pub roots: Vec<String>,
+    /// Best first.
+    pub hits: Vec<FileHit>,
+    /// Every root was listed whole; otherwise a hit may lie in a folder
+    /// not reached yet, found by typing its path.
+    pub complete: bool,
+}
+
+/// A file or folder found, in one of the session's roots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct FileHit {
+    /// Index into [`FilesFound::roots`].
+    pub root: u8,
+    /// Relative to its root, `/` between its parts.
+    pub path: String,
+    pub dir: bool,
+    /// Which characters of `path` matched (Unicode scalars, ascending).
+    pub matched: Vec<u32>,
+}
 
 /// A page of a session's changes since its base.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

@@ -12,6 +12,7 @@ name = "collie-desktop"
 path = "src/main.rs"
 
 [dependencies]
+host-files = { path = "../host-files" }
 code-highlight = { path = "../code-highlight" }
 collie-config = { path = "../collie-config" }
 base64 = { workspace = true }

@@ -193,4 +193,8 @@
     <string name="phase_discarded">已丢弃</string>
     <string name="banner_landed">它的工作已合入 %1$s，提交为 %2$s。</string>
     <string name="banner_discarded">它的工作树已丢弃。</string>
+    <string name="picker_in_session">本会话涉及</string>
+    <string name="picker_files">文件</string>
+    <string name="picker_none">没有匹配的文件</string>
+    <string name="picker_partial">尚未列出全部文件夹：输入更多路径以找到更深处的文件</string>
 </resources>

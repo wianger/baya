@@ -1,15 +1,86 @@
 //! The prompt editor: multi-line text and a cursor, moved and edited a
-//! grapheme at a time, and wrapped by display width.
+//! grapheme at a time, and wrapped by display width. Files mentioned in it
+//! are ranges of its text that stand for them: the cursor steps over one
+//! whole, a deletion at its edge takes it whole, an edit inside turns it
+//! back into text.
 
+use std::ops::Range;
+
+use core_schema::event::BlockContent;
+use core_schema::prompt::{FileRef, Part};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+
+/// The text over `range` (bytes) stands for `file`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub range: Range<usize>,
+    pub file: FileRef,
+}
+
+/// What the editor held: text, and the mentions in it in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub text: String,
+    pub mentions: Vec<Mention>,
+}
+
+impl Draft {
+    /// The prompt it makes: the text between mentions as it is, each
+    /// mention in its place; blank space at either end left out.
+    #[must_use]
+    pub fn parts(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        let mut from = 0;
+        for m in &self.mentions {
+            if m.range.start > from {
+                parts.push(Part::Block(BlockContent::Text(
+                    self.text[from..m.range.start].to_owned(),
+                )));
+            }
+            parts.push(Part::Mention(m.file.clone()));
+            from = m.range.end;
+        }
+        if from < self.text.len() {
+            parts.push(Part::Block(BlockContent::Text(
+                self.text[from..].to_owned(),
+            )));
+        }
+        if let Some(Part::Block(BlockContent::Text(first))) = parts.first_mut() {
+            *first = first.trim_start().to_owned();
+        }
+        if let Some(Part::Block(BlockContent::Text(last))) = parts.last_mut() {
+            *last = last.trim_end().to_owned();
+        }
+        parts.retain(|p| !matches!(p, Part::Block(BlockContent::Text(t)) if t.is_empty()));
+        parts
+    }
+
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        self.mentions.is_empty() && self.text.trim().is_empty()
+    }
+}
+
+/// The `@` query being typed: where it is, `@` included, and what follows
+/// the `@`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// Before an `@` that starts a mention: what opens a phrase.
+const OPENERS: &str = "([{<\"'“‘「『（【《";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Input {
     text: String,
     /// A byte offset on a grapheme boundary.
     cursor: usize,
+    /// In order, never overlapping.
+    mentions: Vec<Mention>,
 }
 
 /// The editor laid out for a width: its rows, and the cursor's row and
@@ -17,6 +88,8 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub rows: Vec<String>,
+    /// For each row, the byte ranges of it that are mentions.
+    pub marks: Vec<Vec<Range<usize>>>,
     pub cursor: (usize, usize),
 }
 
@@ -34,32 +107,158 @@ impl Input {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.mentions.clear();
+    }
+
+    /// What it holds, leaving it empty.
+    pub fn take(&mut self) -> Draft {
+        let draft = Draft {
+            text: std::mem::take(&mut self.text),
+            mentions: std::mem::take(&mut self.mentions),
+        };
+        self.cursor = 0;
+        draft
+    }
+
+    /// Puts `draft` back before what it holds, a line between, the cursor
+    /// where it was in what was typed since.
+    pub fn put_back(&mut self, draft: Draft) {
+        if draft.text.is_empty() {
+            return;
+        }
+        let typed = !self.text.is_empty();
+        let joint = if typed { "\n" } else { "" };
+        let shift = draft.text.len() + joint.len();
+        self.text = format!("{}{joint}{}", draft.text, self.text);
+        self.cursor = if typed {
+            self.cursor + shift
+        } else {
+            self.text.len()
+        };
+        for m in &mut self.mentions {
+            m.range = m.range.start + shift..m.range.end + shift;
+        }
+        let mut mentions = draft.mentions;
+        mentions.append(&mut self.mentions);
+        self.mentions = mentions;
+    }
+
+    #[must_use]
+    pub fn mentions(&self) -> &[Mention] {
+        &self.mentions
+    }
+
+    /// Replaces `range` with `with`: mentions after it move, one it cuts
+    /// into or inserts inside goes back to being text.
+    fn splice(&mut self, range: Range<usize>, with: &str) {
+        let delta = with.len().cast_signed() - range.len().cast_signed();
+        self.text.replace_range(range.clone(), with);
+        self.mentions.retain_mut(|m| {
+            if m.range.end <= range.start {
+                true
+            } else if m.range.start >= range.end {
+                m.range = m.range.start.saturating_add_signed(delta)
+                    ..m.range.end.saturating_add_signed(delta);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn insert(&mut self, c: char) {
-        self.text.insert(self.cursor, c);
+        let mut buf = [0; 4];
+        self.splice(self.cursor..self.cursor, c.encode_utf8(&mut buf));
         self.cursor += c.len_utf8();
     }
 
     /// Inserts `text`, with line endings made `\n`.
     pub fn insert_str(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.text.insert_str(self.cursor, &text);
+        self.splice(self.cursor..self.cursor, &text);
         self.cursor += text.len();
     }
 
+    /// Deletes from `start` to `end` and leaves the cursor at `start`.
+    fn delete(&mut self, start: usize, end: usize) {
+        self.splice(start..end, "");
+        self.cursor = start;
+    }
+
+    /// One step back: a grapheme, or a mention that ends here whole.
     fn previous(&self) -> usize {
+        if let Some(m) = self.mentions.iter().find(|m| m.range.end == self.cursor) {
+            return m.range.start;
+        }
         self.text[..self.cursor]
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i)
     }
 
+    /// One step on: a grapheme, or a mention that starts here whole.
     fn next(&self) -> usize {
+        if let Some(m) = self.mentions.iter().find(|m| m.range.start == self.cursor) {
+            return m.range.end;
+        }
         self.text[self.cursor..]
             .graphemes(true)
             .next()
             .map_or(self.cursor, |g| self.cursor + g.len())
+    }
+
+    /// The `@` query at the cursor: an `@` at the start or after a space
+    /// or an opening mark (so `a@b.com` is never one), no space since, and
+    /// outside every mention.
+    #[must_use]
+    pub fn query(&self) -> Option<Query> {
+        let cursor = self.cursor;
+        if self
+            .mentions
+            .iter()
+            .any(|m| cursor > m.range.start && cursor <= m.range.end)
+        {
+            return None;
+        }
+        let before = &self.text[..cursor];
+        let (at, _) = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| !c.is_whitespace())
+            .find(|(_, c)| *c == '@')?;
+        let opens = before[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || OPENERS.contains(c));
+        opens.then(|| Query {
+            range: at..cursor,
+            text: before[at + 1..].to_owned(),
+        })
+    }
+
+    /// The query typed becomes a mention of `file` shown as `shown`, a
+    /// space after it unless one follows already.
+    pub fn pick(&mut self, query: &Query, file: FileRef, shown: &str) {
+        let spaced = self.text[query.range.end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        let inserted = if spaced {
+            shown.to_owned()
+        } else {
+            format!("{shown} ")
+        };
+        self.splice(query.range.clone(), &inserted);
+        let start = query.range.start;
+        let at = self.mentions.partition_point(|m| m.range.start < start);
+        self.mentions.insert(
+            at,
+            Mention {
+                range: start..start + shown.len(),
+                file,
+            },
+        );
+        self.cursor = start + shown.len() + 1;
     }
 
     fn line_start(&self) -> usize {
@@ -127,35 +326,13 @@ impl Input {
         match key.code {
             KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
             KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
-            KeyCode::Char('u') if ctrl => {
-                let start = self.line_start();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-            }
-            KeyCode::Char('k') if ctrl => {
-                let end = self.line_end();
-                self.text.replace_range(self.cursor..end, "");
-            }
-            KeyCode::Char('w') if ctrl => {
-                let start = self.word_back();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-            }
-            KeyCode::Backspace if ctrl || alt => {
-                let start = self.word_back();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-            }
+            KeyCode::Char('u') if ctrl => self.delete(self.line_start(), self.cursor),
+            KeyCode::Char('k') if ctrl => self.delete(self.cursor, self.line_end()),
+            KeyCode::Char('w') if ctrl => self.delete(self.word_back(), self.cursor),
+            KeyCode::Backspace if ctrl || alt => self.delete(self.word_back(), self.cursor),
             KeyCode::Char(c) if !ctrl => self.insert(c),
-            KeyCode::Backspace => {
-                let start = self.previous();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-            }
-            KeyCode::Delete => {
-                let end = self.next();
-                self.text.replace_range(self.cursor..end, "");
-            }
+            KeyCode::Backspace => self.delete(self.previous(), self.cursor),
+            KeyCode::Delete => self.delete(self.cursor, self.next()),
             KeyCode::Left if ctrl || alt => self.cursor = self.word_back(),
             KeyCode::Right if ctrl || alt => self.cursor = self.word_forward(),
             KeyCode::Left => self.cursor = self.previous(),
@@ -174,39 +351,57 @@ impl Input {
     pub fn layout(&self, width: usize) -> Layout {
         let width = width.max(1);
         let mut rows = Vec::new();
+        let mut marks = Vec::new();
         let mut row = String::new();
+        let mut marked: Vec<Range<usize>> = Vec::new();
         let mut used = 0;
         let mut cursor = (0, 0);
+        let mut next_row =
+            |rows: &mut Vec<String>, row: &mut String, marked: &mut Vec<Range<usize>>| {
+                rows.push(std::mem::take(row));
+                marks.push(std::mem::take(marked));
+            };
         for (i, g) in self.text.grapheme_indices(true) {
             if i == self.cursor {
                 if used >= width {
-                    rows.push(std::mem::take(&mut row));
+                    next_row(&mut rows, &mut row, &mut marked);
                     used = 0;
                 }
                 cursor = (rows.len(), used);
             }
             if g == "\n" {
-                rows.push(std::mem::take(&mut row));
+                next_row(&mut rows, &mut row, &mut marked);
                 used = 0;
                 continue;
             }
             let w = g.width();
             if used + w > width && used > 0 {
-                rows.push(std::mem::take(&mut row));
+                next_row(&mut rows, &mut row, &mut marked);
                 used = 0;
+            }
+            if self.mentions.iter().any(|m| m.range.contains(&i)) {
+                let at = row.len()..row.len() + g.len();
+                match marked.last_mut() {
+                    Some(last) if last.end == at.start => last.end = at.end,
+                    _ => marked.push(at),
+                }
             }
             row.push_str(g);
             used += w;
         }
         if self.cursor == self.text.len() {
             if used >= width {
-                rows.push(std::mem::take(&mut row));
+                next_row(&mut rows, &mut row, &mut marked);
                 used = 0;
             }
             cursor = (rows.len(), used);
         }
-        rows.push(row);
-        Layout { rows, cursor }
+        next_row(&mut rows, &mut row, &mut marked);
+        Layout {
+            rows,
+            marks,
+            cursor,
+        }
     }
 }
 
@@ -259,6 +454,97 @@ mod tests {
         assert_eq!(input.text(), "run the  ");
         input.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(input.text(), "run ");
+    }
+
+    fn lib() -> FileRef {
+        FileRef::Workspace {
+            root: 0,
+            path: "src/lib.rs".to_owned(),
+        }
+    }
+
+    /// "see " then a mention of src/lib.rs, and the cursor after it.
+    fn mentioned() -> Input {
+        let mut input = typed("see @li");
+        let query = input.query().unwrap();
+        assert_eq!(query.text, "li");
+        input.pick(&query, lib(), "@src/lib.rs");
+        input
+    }
+
+    #[test]
+    fn a_pick_makes_the_query_a_mention_and_a_space() {
+        let input = mentioned();
+        assert_eq!(input.text(), "see @src/lib.rs ");
+        assert_eq!(input.mentions()[0].range, 4..15);
+        assert_eq!(input.query(), None);
+        let draft = input.clone().take();
+        assert_eq!(
+            draft.parts(),
+            [
+                Part::Block(BlockContent::Text("see ".to_owned())),
+                Part::Mention(lib())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_at_starts_a_query_only_where_a_word_starts() {
+        assert_eq!(typed("a@b.com").query(), None);
+        assert_eq!(typed("@x y").query(), None);
+        assert_eq!(typed("(@x").query().unwrap().range, 1..3);
+        assert_eq!(typed("「@").query().unwrap().text, "");
+    }
+
+    #[test]
+    fn a_mention_is_stepped_over_and_deleted_whole() {
+        let mut input = mentioned();
+        input.key(key(KeyCode::Backspace));
+        input.key(key(KeyCode::Backspace));
+        assert_eq!(input.text(), "see ");
+        assert_eq!(input.mentions(), []);
+
+        let mut input = mentioned();
+        input.key(key(KeyCode::Left));
+        input.key(key(KeyCode::Left));
+        input.insert('!');
+        assert_eq!(input.text(), "see !@src/lib.rs ");
+        assert_eq!(input.mentions()[0].range, 5..16);
+        input.key(key(KeyCode::Delete));
+        assert_eq!(input.text(), "see ! ");
+    }
+
+    #[test]
+    fn an_edit_inside_a_mention_leaves_it_text() {
+        let mut input = mentioned();
+        input.key(key(KeyCode::Home));
+        for _ in 0..6 {
+            input.key(key(KeyCode::Right));
+        }
+        // "see " is four steps, the mention one, the space one.
+        assert_eq!(input.cursor, 16);
+        input.cursor = 8;
+        input.insert('x');
+        assert_eq!(input.mentions(), []);
+    }
+
+    #[test]
+    fn a_draft_put_back_goes_first_with_its_mentions() {
+        let draft = mentioned().take();
+        let mut input = typed("@a");
+        let query = input.query().unwrap();
+        input.pick(&query, FileRef::Absolute("/a".to_owned()), "@a");
+        input.put_back(draft);
+        assert_eq!(input.text(), "see @src/lib.rs \n@a ");
+        let ranges: Vec<_> = input.mentions().iter().map(|m| m.range.clone()).collect();
+        assert_eq!(ranges, [4..15, 17..19]);
+        let layout = input.layout(80);
+        let marks: Vec<Vec<(usize, usize)>> = layout
+            .marks
+            .iter()
+            .map(|row| row.iter().map(|r| (r.start, r.end)).collect())
+            .collect();
+        assert_eq!(marks, [[(4, 15)], [(0, 2)]]);
     }
 
     #[test]

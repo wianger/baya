@@ -21,6 +21,7 @@ pub(crate) mod changes;
 mod clients;
 mod close;
 mod deadlocks;
+mod files;
 mod front;
 mod hosts;
 mod runs;
@@ -540,6 +541,8 @@ pub struct Daemon<I> {
     /// Runs asked for whose base is being resolved.
     resolving: BTreeMap<RunId, runs::Resolving>,
     run_store: Arc<SqliteRunStore>,
+    /// Each root's files, as pickers find them.
+    finder: Arc<host_files::Finder>,
     /// What the Inbox shows of each session beyond its origin.
     rows: BTreeMap<SessionId, clients::Row>,
     /// What the clients were last told of each session.
@@ -688,6 +691,7 @@ pub async fn open<I>(
         runs,
         resolving: BTreeMap::new(),
         run_store: Arc::new(run_store),
+        finder: Arc::new(host_files::Finder::new()),
         rows,
         sent: BTreeMap::new(),
         dirty: BTreeSet::new(),

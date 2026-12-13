@@ -264,6 +264,11 @@ where
             Request::Changes { session, more_of } => {
                 self.changes((peer, id), session, more_of);
             }
+            Request::Files {
+                session,
+                query,
+                limit,
+            } => self.files((peer, id), session, query, limit),
             Request::Land {
                 session,
                 at,

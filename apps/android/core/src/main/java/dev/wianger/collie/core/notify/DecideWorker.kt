@@ -70,6 +70,7 @@ class DecideWorker(
                 is Outcome.Created,
                 is Outcome.Turn,
                 is Outcome.Hits,
+                is Outcome.Files,
                 is Outcome.Importable,
                 is Outcome.ChangesPage,
                 is Outcome.Landed,

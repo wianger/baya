@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::highlight::Highlighter;
-use crate::model::{Desk, Focus, Fold, Pane, Search, Tab, Worker};
+use crate::model::{Desk, Focus, Fold, Pane, Picker, Search, Tab, Worker};
 use crate::{diff, markdown, text};
 
 /// The session list's width, borders included.
@@ -330,9 +330,10 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
     let rows: Vec<Line> = input
         .rows
         .iter()
+        .zip(&input.marks)
         .skip(first)
         .take(input_rows)
-        .map(|r| Line::raw(r.clone()))
+        .map(|(row, marks)| marked_row(row, marks))
         .collect();
     let hint = match (tab.worker, tab.running()) {
         (Worker::Stopped, _) => " No worker runs this session ",
@@ -348,7 +349,138 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
         let x = input_area.x + 1 + u16::try_from(input.cursor.1).unwrap_or(0);
         let y = input_area.y + 1 + u16::try_from(input.cursor.0 - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x, y));
+        if let Some(picker) = desk
+            .picker
+            .as_ref()
+            .filter(|p| p.session == tab.origin.session)
+        {
+            self::picker(frame, picker, Position::new(x, y), area);
+        }
     }
+}
+
+/// A row of the editor, its mentions marked.
+fn marked_row(row: &str, marks: &[std::ops::Range<usize>]) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for m in marks {
+        if m.start > at {
+            spans.push(Span::raw(row[at..m.start].to_owned()));
+        }
+        spans.push(Span::styled(row[m.clone()].to_owned(), MENTION));
+        at = m.end;
+    }
+    spans.push(Span::raw(row[at..].to_owned()));
+    Line::from(spans)
+}
+
+/// How a mention shows in the editor.
+const MENTION: Style = Style::new()
+    .fg(Color::Cyan)
+    .add_modifier(Modifier::UNDERLINED);
+
+/// The most rows of files the picker shows at once.
+const PICKER_ROWS: usize = 8;
+
+/// The `@` picker: a bordered popup just above the cursor (below it when
+/// there is no room above), within `bounds`.
+fn picker(frame: &mut Frame, picker: &Picker, cursor: Position, bounds: Rect) {
+    let waiting = picker.answered.as_deref() != Some(picker.query.as_str());
+    let mut lines: Vec<Line> = Vec::new();
+    let first = (picker.cursor + 1).saturating_sub(PICKER_ROWS);
+    for (i, hit) in picker.hits.iter().enumerate().skip(first).take(PICKER_ROWS) {
+        let chosen = i == picker.cursor;
+        let mut line = file_line(hit, picker, !waiting);
+        if chosen {
+            line = line.patch_style(Style::new().add_modifier(Modifier::REVERSED));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(
+            Line::from(if waiting {
+                "Looking…"
+            } else {
+                "No matching files"
+            })
+            .dim(),
+        );
+    }
+    if !picker.complete {
+        lines.push(Line::from("Not every folder listed yet: type more of the path").dim());
+    }
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .clamp(24, 72);
+    let width = u16::try_from(width + 2)
+        .unwrap_or(u16::MAX)
+        .min(bounds.width);
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let above = cursor.y.saturating_sub(bounds.y) >= height;
+    let y = if above {
+        cursor.y - height
+    } else {
+        (cursor.y + 1).min(bounds.bottom().saturating_sub(height))
+    };
+    let x = cursor
+        .x
+        .saturating_sub(1)
+        .min(bounds.right().saturating_sub(width))
+        .max(bounds.x);
+    let area = Rect::new(x, y, width, height.min(bounds.height));
+    let title = if waiting { " Files … " } else { " Files " };
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(title)
+                .title_bottom(" ↑↓ · Tab picks · Esc ")
+                .border_style(Style::new().fg(Color::Cyan)),
+        ),
+        area,
+    );
+}
+
+/// A file found: its name with the matched letters bold, then its folder
+/// dimmed. Letters are marked only for the query they were found for.
+fn file_line(hit: &host_files::Hit, picker: &Picker, marked: bool) -> Line<'static> {
+    let path = hit.path.trim_end_matches('/');
+    let cut = path.rfind('/').map_or(0, |i| i + 1);
+    let matched: std::collections::BTreeSet<usize> = if marked {
+        hit.positions.iter().copied().collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let mut spans = Vec::new();
+    for (i, c) in path.chars().enumerate().skip(path[..cut].chars().count()) {
+        let style = if matched.contains(&i) {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        spans.push(Span::styled(c.to_string(), style));
+    }
+    if hit.dir {
+        spans.push(Span::raw("/"));
+    }
+    let mut folder = path[..cut].trim_end_matches('/').to_owned();
+    if hit.root > 0
+        && let Some(label) = picker.roots.get(hit.root)
+    {
+        folder = if folder.is_empty() {
+            label.clone()
+        } else {
+            format!("{label}/{folder}")
+        };
+    }
+    if !folder.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(folder, Style::new().dim()));
+    }
+    Line::from(spans)
 }
 
 fn header(tab: &Tab, width: u16) -> Line<'static> {

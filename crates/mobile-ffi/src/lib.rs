@@ -8,6 +8,7 @@ uniffi::setup_scaffolding!();
 mod android;
 mod core;
 pub mod engine;
+mod files;
 mod highlight;
 mod keys;
 mod runs;
@@ -17,6 +18,7 @@ mod views;
 pub use core::{
     Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, reset_hosts,
 };
+pub use files::{FileHitView, FileRefArg, FilesView, MentionArg};
 pub use highlight::{CodeClass, CodeSpan, highlight_code};
 pub use keys::{KeyView, ModsView};
 pub use runs::{
@@ -28,8 +30,8 @@ pub use terminal::{
     TerminalListener, TerminalView, ThemeView, set_terminal_fonts,
 };
 pub use views::{
-    ApprovalOptionView, ApprovalView, BlockView, EntryView, HostView, LivenessView, PhaseView,
-    PlanItemView, QueuedPromptView, SessionPatch, SessionRow, TermView, TimelineEntry,
+    ApprovalOptionView, ApprovalView, BlockView, EntryView, HostView, LivenessView, LocationView,
+    PhaseView, PlanItemView, QueuedPromptView, SessionPatch, SessionRow, TermView, TimelineEntry,
     ToolOutputView, UnreachedView,
 };
 

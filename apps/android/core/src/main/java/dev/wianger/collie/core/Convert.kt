@@ -150,7 +150,15 @@ internal fun EntryView.toEntry(host: String): Entry =
                 from,
                 blocks.map { it.toBlock(host) },
             )
-        is EntryView.ToolCall -> Entry.ToolCall(title, kind, status, input, locations, output.map { it.toOutput(host) })
+        is EntryView.ToolCall ->
+            Entry.ToolCall(
+                title,
+                kind,
+                status,
+                input,
+                locations.map { Location(it.path, it.line?.toInt()) },
+                output.map { it.toOutput(host) },
+            )
         is EntryView.Plan -> Entry.Plan(items.map { PlanItem(it.content, it.status, it.priority) }, markdown)
         is EntryView.Terminal -> Entry.Command(id, command, cwd, output, truncated, exit)
         is EntryView.Compaction -> Entry.Compaction(status, summary.map { it.toBlock(host) }, error)
@@ -250,6 +258,7 @@ internal fun Answer.toOutcome(): Outcome =
         is Answer.Discarded -> Outcome.Discarded(kept)
         is Answer.Run -> Outcome.RunKept(run.id)
         is Answer.RunSummary -> Outcome.Summary(summary.toSummary())
+        is Answer.Files -> Outcome.Files(found.toFound())
         is Answer.Screen -> Outcome.Screen(port.toInt(), width.toInt(), height.toInt(), hold)
         is Answer.Refused -> Outcome.Refused(why.toWhy(), detail)
     }

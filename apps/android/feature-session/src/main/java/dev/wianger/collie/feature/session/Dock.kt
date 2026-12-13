@@ -46,9 +46,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.clearText
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -61,6 +58,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -401,7 +399,8 @@ private fun Composer(
 ) {
     val resolver = LocalContext.current.contentResolver
     val haptics = LocalHapticFeedback.current
-    val text = rememberTextFieldState()
+    val draft = remember { DraftState { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) } }
+    val text = draft.editor
     var attach by remember { mutableStateOf(false) }
     val images =
         rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
@@ -419,15 +418,20 @@ private fun Composer(
     val unsent by model.unsent.collectAsStateWithLifecycle()
     LaunchedEffect(unsent) {
         val back = unsent ?: return@LaunchedEffect
-        val since = text.text.toString()
-        text.setTextAndPlaceCursorAtEnd(if (since.isBlank()) back else "$back\n\n$since")
+        draft.set(back + draft.draft)
         model.tookUnsent()
     }
 
+    // An `@` at the start of a word opens the picker; it follows the query
+    // as it is typed and closes once the cursor leaves it.
+    val query by remember { derivedStateOf { draft.query } }
+    LaunchedEffect(query?.text, query == null) { model.find(query?.text) }
+    val picker by model.picker.collectAsStateWithLifecycle()
+
     fun send(steer: Boolean) {
-        if (model.send(text.text.toString(), steer)) {
+        if (model.send(draft.draft, steer)) {
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            text.clearText()
+            draft.clear()
             onSent()
         }
     }
@@ -450,10 +454,16 @@ private fun Composer(
                     ?: stringResource(R.string.composer_hint)
         }
     val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+    val chip = MaterialTheme.colorScheme.primary
+    val mentionTint = remember(chip) { draft.tint(chip.copy(alpha = 0.12f), chip) }
     // Stop only when there is nothing at all to send: half-typed or uploading, the button waits.
     val stop = running && text.text.isBlank() && pending.isEmpty()
 
     Column(Modifier.animateContentSize(CollieMotion.StandardSize).padding(vertical = 2.dp)) {
+        FilePicker(picker) { hit ->
+            query?.let { draft.pick(it, hit) }
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
         if (pending.isNotEmpty()) {
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -492,6 +502,8 @@ private fun Composer(
                     {
                         BasicTextField(
                             state = text,
+                            inputTransformation = draft.input,
+                            outputTransformation = mentionTint,
                             textStyle = textStyle,
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),

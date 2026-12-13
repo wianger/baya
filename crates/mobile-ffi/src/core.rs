@@ -24,6 +24,7 @@ use net_tailscale::{COLLIE_PORT, DialError, DialOptions, LinkConfig, TcpLink};
 use store_sqlite::{Mirror, OpenError, PhoneHosts};
 
 use crate::engine::{Ask, DialFailure, Dialer, Engine, PatchOf, RunTerm, Update};
+use crate::files::{FilesView, MentionArg};
 use crate::runs::{RunAgentArg, RunSummaryView, RunView};
 use crate::terminal::{RenderSettings, TerminalError, TerminalListener, TerminalView, Views};
 use crate::views::{
@@ -265,6 +266,10 @@ pub enum Answer {
     RunSummary {
         summary: RunSummaryView,
     },
+    /// A picker's query, answered.
+    Files {
+        found: FilesView,
+    },
     /// The host's streamer serves its screen, `width` by `height`
     /// pixels, at this HTTP port of the host's address.
     Screen {
@@ -434,6 +439,9 @@ pub(crate) fn answer(reply: Reply) -> Answer {
         Reply::RunSummary(summary) => Answer::RunSummary {
             summary: crate::runs::summary_view(summary),
         },
+        Reply::Files(found) => Answer::Files {
+            found: crate::files::files_view(found),
+        },
         Reply::Hits(hits) => Answer::Hits {
             hits: hits
                 .into_iter()
@@ -521,6 +529,22 @@ pub struct Attachment {
     pub mime: String,
     /// What the user called it: a file name, say.
     pub name: String,
+}
+
+/// A draft's parts: its text with its mentions in place, then each
+/// attachment.
+fn drafted(
+    text: String,
+    mentions: Vec<MentionArg>,
+    attachments: Vec<Attachment>,
+) -> Result<Vec<Part>, CoreError> {
+    if mentions.is_empty() {
+        return parts(text, attachments);
+    }
+    let mut out =
+        crate::files::draft_parts(&text, mentions).map_err(|why| invalid("mentions", &why))?;
+    out.extend(parts(String::new(), attachments)?);
+    Ok(out)
 }
 
 /// A prompt's parts: its text, if any, then each attachment, an image,
@@ -889,9 +913,10 @@ impl CollieCore {
         host: &str,
         session: &str,
         text: String,
+        mentions: Vec<MentionArg>,
         attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
-        let content = parts(text, attachments)?;
+        let content = drafted(text, mentions, attachments)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id).expect("the OS provides randomness");
         self.command(
@@ -914,9 +939,10 @@ impl CollieCore {
         session: &str,
         turn: u32,
         text: String,
+        mentions: Vec<MentionArg>,
         attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
-        let content = parts(text, attachments)?;
+        let content = drafted(text, mentions, attachments)?;
         self.command(
             host,
             session,
@@ -1262,6 +1288,29 @@ impl CollieCore {
     pub fn forget_run(&self, host: &str, run: &str) -> Result<u64, CoreError> {
         let run = run_id(run)?;
         self.ask(host, Ask::ForgetRun { run })
+    }
+
+    /// The session's files that best match `query`, at most `limit`
+    /// ([`Answer::Files`]): what a picker shows as the user types.
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn find_files(
+        &self,
+        host: &str,
+        session: &str,
+        query: String,
+        limit: u16,
+    ) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(
+            host,
+            Ask::Files {
+                session,
+                query,
+                limit,
+            },
+        )
     }
 
     /// The run's members compared as they are now ([`Answer::RunSummary`]).

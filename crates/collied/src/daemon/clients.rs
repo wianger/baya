@@ -190,6 +190,7 @@ where
         }
         if let Event::TurnEnded { .. } = persisted.event {
             self.index_session(session);
+            self.files_changed(session);
         }
         self.touch(session);
     }

@@ -204,7 +204,7 @@ sealed interface Entry {
         /** `pending`, `in_progress`, `completed`, `failed` or the agent's word. */
         val status: String,
         val input: String?,
-        val locations: List<String>,
+        val locations: List<Location>,
         val output: List<ToolOutput>,
     ) : Entry
 
@@ -266,6 +266,17 @@ sealed interface Entry {
         val at: Long,
         val elapsedMs: Long?,
     ) : Entry
+}
+
+/** A place a tool call worked on: a path of the host, and a line of it. */
+data class Location(
+    val path: String,
+    val line: Int?,
+) {
+    /** Its last part, whichever separator the host uses. */
+    val name: String get() = path.substringAfterLast('/').substringAfterLast('\\')
+
+    val shown: String get() = line?.let { "$path:$it" } ?: path
 }
 
 data class TimelineRow(
@@ -449,6 +460,11 @@ sealed interface Outcome {
 
     data class Hits(
         val hits: List<SearchHit>,
+    ) : Outcome
+
+    /** What a picker's query found. */
+    data class Files(
+        val found: FilesFound,
     ) : Outcome
 
     /** The sessions an agent keeps itself; all of them unless [complete] is false. */

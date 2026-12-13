@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+host-files = { path = "../host-files" }
 blake3 = { workspace = true }
 collie-config = { path = "../collie-config" }
 core-ports = { path = "../core-ports" }

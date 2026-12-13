@@ -210,4 +210,8 @@
     <string name="phase_discarded">Discarded</string>
     <string name="banner_landed">Its work landed in %1$s as %2$s.</string>
     <string name="banner_discarded">Its worktree was discarded.</string>
+    <string name="picker_in_session">In this session</string>
+    <string name="picker_files">Files</string>
+    <string name="picker_none">No matching files</string>
+    <string name="picker_partial">Not every folder has been listed: type more of the path to reach deeper ones</string>
 </resources>

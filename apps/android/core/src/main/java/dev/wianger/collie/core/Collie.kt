@@ -183,17 +183,36 @@ class Collie private constructor(
     suspend fun prompt(
         host: String,
         session: String,
-        text: String,
+        draft: Draft,
         attachments: List<Attachment> = emptyList(),
-    ) = ask { core.prompt(host, session, text, attachments.map { it.toFfi() }) }
+    ) = ask {
+        core.prompt(host, session, draft.text, draft.mentions.map { it.toFfi() }, attachments.map { it.toFfi() })
+    }
 
     suspend fun steer(
         host: String,
         session: String,
         turn: Int,
-        text: String,
+        draft: Draft,
         attachments: List<Attachment> = emptyList(),
-    ) = ask { core.steer(host, session, turn.toUInt(), text, attachments.map { it.toFfi() }) }
+    ) = ask {
+        core.steer(
+            host,
+            session,
+            turn.toUInt(),
+            draft.text,
+            draft.mentions.map { it.toFfi() },
+            attachments.map { it.toFfi() },
+        )
+    }
+
+    /** [session]'s files best matching [query], as a picker shows them; [Outcome.Files]. */
+    suspend fun findFiles(
+        host: String,
+        session: String,
+        query: String,
+        limit: Int = FILES_SHOWN,
+    ) = ask { core.findFiles(host, session, query, limit.toUShort()) }
 
     suspend fun cancel(
         host: String,
@@ -641,6 +660,9 @@ class Collie private constructor(
 
     companion object {
         private const val TAG = "Collie"
+
+        /** The most files a picker's query is answered with. */
+        const val FILES_SHOWN = 30
         private const val PREFS = "terminal"
         private const val PREF_FONT_SP = "font_sp"
         private const val PREF_NO_VULKAN = "no_vulkan"

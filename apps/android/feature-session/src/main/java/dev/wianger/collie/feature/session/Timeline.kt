@@ -584,14 +584,11 @@ private fun Run(
 
 /** The file a tool call worked on, by its name alone. */
 private fun Entry.ToolCall.file(): String? {
-    val path =
-        locations.firstOrNull()
-            ?: output.firstNotNullOfOrNull { (it as? ToolOutput.Diff)?.files?.firstOrNull() }
-            ?: return null
+    locations.firstOrNull()?.let { return it.name.ifEmpty { null } }
+    val path = output.firstNotNullOfOrNull { (it as? ToolOutput.Diff)?.files?.firstOrNull() } ?: return null
     return path
         .substringAfterLast('/')
         .substringAfterLast('\\')
-        .substringBefore(':')
         .ifEmpty { null }
 }
 
@@ -743,7 +740,7 @@ private fun ToolBody(
 ) {
     if (call.locations.isNotEmpty()) {
         Text(
-            call.locations.joinToString("\n"),
+            call.locations.joinToString("\n") { it.shown },
             style = CodeStyle,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -173,9 +173,11 @@ enum Happened {
     /// What was typed for a session was not taken.
     Unsent {
         session: SessionId,
-        text: String,
+        draft: desktop_tui::input::Draft,
         why: String,
     },
+    /// The files found for a picker's query, and what names each root.
+    Files(u64, Vec<String>, host_files::Found),
 }
 
 /// The fastest the desktop redraws: 60 times a second.
@@ -241,6 +243,7 @@ async fn run(
     let mut painter = view::Painter::default();
     let mut links: std::collections::BTreeMap<SessionId, Link> = std::collections::BTreeMap::new();
     let outside = Outside { feed, host, tx };
+    let finder = std::sync::Arc::new(host_files::Finder::new());
     loop {
         if let Some(w) = watched.as_mut().filter(|w| w.dirty)
             && let Some(engine) = w.engine.as_mut()
@@ -331,8 +334,16 @@ async fn run(
                     desk.trouble(why);
                     Vec::new()
                 }
-                Happened::Unsent { session, text, why } => {
-                    desk.unsent(session, &text, &why);
+                Happened::Unsent {
+                    session,
+                    draft,
+                    why,
+                } => {
+                    desk.unsent(session, draft, &why);
+                    Vec::new()
+                }
+                Happened::Files(asked, roots, found) => {
+                    desk.files(asked, roots, found);
                     Vec::new()
                 }
             };
@@ -378,6 +389,24 @@ async fn run(
                             });
                             let _ = tx.send(Happened::Found(asked, hits));
                         });
+                    }
+                    Effect::FindFiles {
+                        asked,
+                        roots,
+                        query,
+                    } => {
+                        let (tx, finder) = (outside.tx.clone(), finder.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let found =
+                                finder.find(&roots, &query, desktop_tui::model::FILES_LIMIT);
+                            let labels = host_files::labels(&roots);
+                            let _ = tx.send(Happened::Files(asked, labels, found));
+                        });
+                    }
+                    Effect::ForgetFiles(roots) => {
+                        for root in &roots {
+                            finder.forget(root);
+                        }
                     }
                     Effect::ListChanges { asked, source } => {
                         let tx = outside.tx.clone();
@@ -438,10 +467,6 @@ struct Outside {
     tx: mpsc::UnboundedSender<Happened>,
 }
 
-fn text(text: String) -> Vec<core_schema::prompt::Part> {
-    core_schema::prompt::text(text)
-}
-
 impl Outside {
     fn carry_out(
         &self,
@@ -456,6 +481,8 @@ impl Outside {
             | Effect::RunShell
             | Effect::ShellInput(_)
             | Effect::Search { .. }
+            | Effect::FindFiles { .. }
+            | Effect::ForgetFiles(_)
             | Effect::ListChanges { .. }
             | Effect::ReadPatch { .. } => return,
             Effect::Copy(text) => {
@@ -466,27 +493,27 @@ impl Outside {
                 let _ = out.flush();
                 return;
             }
-            Effect::Prompt { session, text: t } => {
+            Effect::Prompt { session, draft } => {
                 let mut id = [0; 16];
                 if let Err(e) = getrandom::fill(&mut id) {
-                    return desk.unsent(session, &t, &e.to_string());
+                    return desk.unsent(session, draft, &e.to_string());
                 }
                 let request = WorkerRequest::Prompt {
                     id: PromptId(id),
-                    content: text(t.clone()),
+                    content: draft.parts(),
                 };
-                return self.send_typed(session, t, request, links, desk);
+                return self.send_typed(session, draft, request, links, desk);
             }
             Effect::Steer {
                 session,
                 turn,
-                text: t,
+                draft,
             } => {
                 let request = WorkerRequest::Steer {
                     turn,
-                    content: text(t.clone()),
+                    content: draft.parts(),
                 };
-                return self.send_typed(session, t, request, links, desk);
+                return self.send_typed(session, draft, request, links, desk);
             }
             Effect::Cancel { session, turn } => (session, WorkerRequest::Cancel { turn }),
             Effect::Resolve {
@@ -528,20 +555,20 @@ impl Outside {
     fn send_typed(
         &self,
         session: SessionId,
-        typed: String,
+        typed: desktop_tui::input::Draft,
         request: WorkerRequest,
         links: &std::collections::BTreeMap<SessionId, Link>,
         desk: &mut Desk,
     ) {
         let Some(link) = links.get(&session).cloned() else {
-            return desk.unsent(session, &typed, "no worker runs this session");
+            return desk.unsent(session, typed, "no worker runs this session");
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Err(e) = link.call(request).await {
                 let _ = tx.send(Happened::Unsent {
                     session,
-                    text: typed,
+                    draft: typed,
                     why: feed::describe(&e),
                 });
             }
