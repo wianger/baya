@@ -46,6 +46,9 @@ pub enum OpenError {
     },
     #[error("{}: {source}", .path.display())]
     Io { path: PathBuf, source: io::Error },
+    /// A log made with its first events refused them.
+    #[error("{}: its first events were refused: {reason}", .path.display())]
+    Refused { path: PathBuf, reason: String },
 }
 
 /// How a store differs from what this build writes.

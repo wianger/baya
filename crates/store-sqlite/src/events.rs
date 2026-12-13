@@ -137,6 +137,30 @@ impl SqliteEventStore {
     /// # Errors
     /// The file exists or cannot be created.
     pub fn create(root: &StoreRoot, origin: &SessionOrigin) -> Result<Self, OpenError> {
+        Self::make(root, origin, None)
+    }
+
+    /// Creates the log of a session that starts with a history, as an
+    /// import does: the log appears with `events` and `meta` in it, or not
+    /// at all.
+    ///
+    /// # Errors
+    /// The file exists or cannot be created, or the events are refused as
+    /// [`EventStore::write`] refuses them.
+    pub fn import(
+        root: &StoreRoot,
+        origin: &SessionOrigin,
+        events: &[Persisted],
+        meta: &SessionMeta,
+    ) -> Result<Self, OpenError> {
+        Self::make(root, origin, Some((events, meta)))
+    }
+
+    fn make(
+        root: &StoreRoot,
+        origin: &SessionOrigin,
+        first: Option<(&[Persisted], &SessionMeta)>,
+    ) -> Result<Self, OpenError> {
         static DRAFTS: AtomicU64 = AtomicU64::new(0);
         let path = root.session_path(origin.session);
         let io_err = |source| OpenError::Io {
@@ -161,10 +185,17 @@ impl SqliteEventStore {
             }
         };
         remove_draft();
-        let built = Self::initialize(&draft, origin).map(|conn| {
+        let built = Self::initialize(&draft, origin).and_then(|mut conn| {
+            if let Some((events, meta)) = first {
+                write(&mut conn, events, meta).map_err(|e| OpenError::Refused {
+                    path: path.clone(),
+                    reason: e.to_string(),
+                })?;
+            }
             // Closing the only connection checkpoints and deletes the WAL,
             // so the draft is one self-contained file.
             drop(conn);
+            Ok(())
         });
         if let Err(e) = built {
             remove_draft();

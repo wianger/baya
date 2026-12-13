@@ -307,3 +307,38 @@ fn a_hosts_data_is_owner_only() {
     }
     assert_eq!(mode(blob.parent().unwrap()), 0o700);
 }
+
+/// An imported session's log appears with its history in it, or not at
+/// all: refused events leave no file behind, and the session can be
+/// imported again.
+#[test]
+fn an_imported_log_appears_whole_or_not_at_all() {
+    let (_dir, root) = root();
+    let origin = contract::origin(ID);
+    let bound = SessionMeta {
+        agent_session: Some("agent-1".to_owned()),
+        ..meta(3)
+    };
+    // `next_seq` below an event's seq: refused.
+    let refused = SqliteEventStore::import(&root, &origin, &[title(5)], &bound);
+    assert!(
+        matches!(refused, Err(OpenError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(root.session_ids().unwrap(), Vec::<SessionId>::new());
+    let leftovers = std::fs::read_dir(root.sessions_dir()).unwrap().count();
+    assert_eq!(leftovers, 0, "no draft is left behind");
+
+    let store = SqliteEventStore::import(&root, &origin, &[title(2)], &bound).unwrap();
+    block_on(async {
+        assert_eq!(
+            store_sqlite::read_all(&store).await.unwrap(),
+            vec![title(2)]
+        );
+        assert_eq!(store.meta().await.unwrap(), Some(bound.clone()));
+    });
+    assert!(matches!(
+        SqliteEventStore::import(&root, &origin, &[title(2)], &bound),
+        Err(OpenError::Exists(_))
+    ));
+}
