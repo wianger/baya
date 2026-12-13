@@ -68,6 +68,14 @@ pub enum Request {
     /// import one (`only`: those of one directory); answered with
     /// [`Reply::Importable`].
     Importable { agent: String, only: Option<String> },
+    /// A client makes a session of one its agent keeps, with its history:
+    /// where it works and what it is called are the agent's own listing's
+    /// on the host. Answered with [`Reply::Created`] once it is live, or
+    /// at once with the session it already is.
+    Import {
+        agent: String,
+        agent_session: String,
+    },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:

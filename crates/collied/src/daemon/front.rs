@@ -144,7 +144,7 @@ where
         }
     }
 
-    fn reply(&self, peer: u64, id: u32, body: Reply) {
+    pub(super) fn reply(&self, peer: u64, id: u32, body: Reply) {
         if let Some(conn) = self.peers.get(&peer) {
             conn.send(Control::Reply { id, body });
         }
@@ -198,21 +198,17 @@ where
                             self.reply(peer, id, Reply::Refused(why));
                         }
                     }
-                    Request::ScreenStart if conn.is_client() => {
-                        // A stream through a relay starves Ch0 and shows
-                        // nothing (design §8): direct paths only.
-                        if self.paths.get(&conn.peer.id) == Some(&PathKind::Direct) {
-                            self.screen_call(peer, id, |screens| screens.start(peer));
-                        } else {
-                            self.reply(
-                                peer,
-                                id,
-                                Reply::Refused(Refusal::new(
-                                    Refused::DirectPathOnly,
-                                    "the remote desktop streams over a direct path only",
-                                )),
-                            );
+                    Request::Import {
+                        agent,
+                        agent_session,
+                    } if conn.is_client() => {
+                        if let Err(why) = self.import((peer, id), agent, agent_session) {
+                            self.reply(peer, id, Reply::Refused(why));
                         }
+                    }
+                    Request::ScreenStart if conn.is_client() => {
+                        let direct = self.paths.get(&conn.peer.id) == Some(&PathKind::Direct);
+                        self.screen_start((peer, id), direct);
                     }
                     Request::ScreenPair { hold, pin } if conn.is_client() => {
                         let (name, addrs) = (conn.peer.label.clone(), conn.peer.addrs.clone());
@@ -247,6 +243,24 @@ where
                 let from = (conn.peer.role, conn.peer.id);
                 self.notice(peer, from, notice);
             }
+        }
+    }
+
+    /// A client starts streaming the host's screen; `direct`: it is
+    /// reached by a direct path. A stream through a relay starves Ch0 and
+    /// shows nothing (design §8): direct paths only.
+    fn screen_start(&mut self, (peer, id): (u64, u32), direct: bool) {
+        if direct {
+            self.screen_call(peer, id, |screens| screens.start(peer));
+        } else {
+            self.reply(
+                peer,
+                id,
+                Reply::Refused(Refusal::new(
+                    Refused::DirectPathOnly,
+                    "the remote desktop streams over a direct path only",
+                )),
+            );
         }
     }
 

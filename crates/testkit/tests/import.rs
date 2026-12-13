@@ -76,3 +76,113 @@ async fn a_phone_lists_what_an_agent_keeps() {
         ))
     );
 }
+
+/// A phone imports `kept-1`: the session it becomes holds the agent's
+/// history and works where the agent listed it, live once it is answered.
+/// Asking again gives the same session; the listing says it is imported.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_phone_imports_what_an_agent_keeps() {
+    use core_ports::EventStore as _;
+    use core_schema::event::{BlockContent, Event, Role, ToolStatus};
+
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let (host, peers, _seen) = start_daemon(&root).await;
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let import = |agent_session: &str| Request::Import {
+        agent: "echo".to_owned(),
+        agent_session: agent_session.to_owned(),
+    };
+
+    let session = match phone.ask(import("kept-1")).await {
+        Reply::Created { session } => session,
+        other => panic!("not imported: {other:?}"),
+    };
+    let store = store_sqlite::SqliteEventStore::open(
+        &store_sqlite::StoreRoot::new(root.clone()),
+        session,
+        store_sqlite::Access::Reader,
+    )
+    .unwrap();
+    let workspace = &store.origin().workspace;
+    assert_eq!(
+        std::fs::canonicalize(&workspace.path).ok(),
+        std::fs::canonicalize(&root).ok()
+    );
+    assert_eq!(
+        workspace.dirs,
+        [std::env::temp_dir().to_string_lossy().into_owned()]
+    );
+    let log: Vec<Event> = store_sqlite::read_all(&store)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.event)
+        .collect();
+    let said: Vec<(Role, String)> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageUpsert(m) => Some((
+                m.role.clone(),
+                m.blocks
+                    .iter()
+                    .filter_map(|b| match &b.content {
+                        BlockContent::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Role::User, "What is in this directory?".to_owned()),
+            (Role::Agent, "A Cargo workspace.".to_owned()),
+        ]
+    );
+    let tools: Vec<ToolStatus> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCallUpsert(t) => Some(t.status.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools, [ToolStatus::Completed, ToolStatus::Cancelled]);
+    assert_eq!(
+        store
+            .meta()
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_session
+            .as_deref(),
+        Some("kept-1")
+    );
+
+    // Once: the same session again, and the listing knows it.
+    assert_eq!(
+        phone.ask(import("kept-1")).await,
+        Reply::Created { session }
+    );
+    let Reply::Importable { sessions, .. } = phone
+        .ask(Request::Importable {
+            agent: "echo".to_owned(),
+            only: None,
+        })
+        .await
+    else {
+        panic!("no listing");
+    };
+    assert_eq!(sessions[0].imported, Some(session));
+
+    // A session the agent does not keep.
+    let Reply::Refused(why) = phone.ask(import("kept-9")).await else {
+        panic!("imported nothing");
+    };
+    assert_eq!(why.why, Refused::NoSuchSession, "{}", why.detail);
+}

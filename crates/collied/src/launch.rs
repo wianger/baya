@@ -3,10 +3,13 @@
 //! and never holds its lifetime. Also listing an agent's own sessions,
 //! with a worker that lives only as long as that.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
+use core_schema::control::AgentSession;
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
 use core_schema::worker::Listing;
@@ -167,11 +170,55 @@ fn spawn(command: &mut tokio::process::Command) -> std::io::Result<tokio::proces
 
 /// The longest a listing may take: the worker gives up on the agent
 /// sooner, and says so.
-const LISTING: std::time::Duration = std::time::Duration::from_secs(45);
+const LISTING: Duration = Duration::from_secs(45);
+
+/// The longest an import may take: a long history replays for a while.
+const IMPORTING: Duration = Duration::from_secs(300);
+
+/// Runs `acp-worker <args> -- <command>` in `cwd` for at most `limit`:
+/// what it wrote on stdout. It is killed if collied stops waiting, and
+/// what it wrote on stderr says why it failed.
+async fn one_shot(
+    worker: &Path,
+    cwd: &Path,
+    args: &[&OsStr],
+    command: &[String],
+    limit: Duration,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let (program, agent_args) = command.split_first().ok_or("the agent has no command")?;
+    let mut run = tokio::process::Command::new(worker);
+    run.args(args)
+        .arg("--")
+        .arg(program)
+        .args(agent_args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // No window of its own on the host's screen.
+    #[cfg(windows)]
+    run.creation_flags(0x0800_0000);
+    let child = run
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", worker.display()))?;
+    let out = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| format!("the {what} took longer than {limit:?}"))?
+        .map_err(|e| format!("the {what} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the {what} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
 
 /// The sessions the agent run by `command` keeps itself (`only`: those of
-/// one directory), as `acp-worker list` finds them, run in `cwd`. The
-/// worker is killed if collied stops waiting.
+/// one directory), as `acp-worker list` finds them, run in `cwd`.
 ///
 /// # Errors
 /// The worker could not run, or said nothing that reads as a listing.
@@ -181,36 +228,54 @@ pub async fn list(
     only: Option<&str>,
     command: &[String],
 ) -> Result<Listing, String> {
-    let (program, args) = command.split_first().ok_or("the agent has no command")?;
-    let mut list = tokio::process::Command::new(worker);
-    list.arg("list").arg("--cwd").arg(cwd);
+    let mut args: Vec<&OsStr> = vec!["list".as_ref(), "--cwd".as_ref(), cwd.as_os_str()];
     if let Some(only) = only {
-        list.args(["--only", only]);
+        args.extend([OsStr::new("--only"), OsStr::new(only)]);
     }
-    list.arg("--")
-        .arg(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // No window of its own on the host's screen.
-    #[cfg(windows)]
-    list.creation_flags(0x0800_0000);
-    let child = list
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", worker.display()))?;
-    let out = tokio::time::timeout(LISTING, child.wait_with_output())
-        .await
-        .map_err(|_| format!("the listing took longer than {LISTING:?}"))?
-        .map_err(|e| format!("the listing failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "the listing failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let out = one_shot(worker, cwd, &args, command, LISTING, "listing").await?;
+    core_schema::codec::decode(&out).map_err(|e| format!("the listing is unreadable: {e}"))
+}
+
+/// Makes `session` of the agent's own session `listed`, with its history,
+/// as `acp-worker import` does: its log is in the store once this
+/// returns, and nowhere if it fails.
+///
+/// # Errors
+/// The worker could not run, or the agent would not replay the session.
+pub async fn import(launch: &Launch, listed: &AgentSession) -> Result<(), String> {
+    let cwd = Path::new(&listed.cwd);
+    let session = hex(&launch.session.0);
+    let base = vcs::resolve(cwd, "HEAD").ok();
+    let mut args: Vec<&OsStr> = vec![
+        "import".as_ref(),
+        "--root".as_ref(),
+        launch.root.as_os_str(),
+        "--session".as_ref(),
+        session.as_ref(),
+        "--agent".as_ref(),
+        launch.agent.as_ref(),
+        "--cwd".as_ref(),
+        cwd.as_os_str(),
+        "--agent-session".as_ref(),
+        listed.id.as_ref(),
+    ];
+    if let Some(title) = &listed.title {
+        args.extend([OsStr::new("--title"), OsStr::new(title)]);
     }
-    core_schema::codec::decode(&out.stdout).map_err(|e| format!("the listing is unreadable: {e}"))
+    if let Some(base) = &base {
+        args.extend([OsStr::new("--base"), OsStr::new(base)]);
+    }
+    for dir in &listed.dirs {
+        args.extend([OsStr::new("--dir"), OsStr::new(dir)]);
+    }
+    one_shot(
+        &launch.worker,
+        cwd,
+        &args,
+        &launch.command,
+        IMPORTING,
+        "import",
+    )
+    .await
+    .map(drop)
 }

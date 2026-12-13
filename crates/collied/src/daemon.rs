@@ -324,6 +324,8 @@ enum Msg {
     },
     /// An update of a session's index finished.
     Indexed(SessionId),
+    /// A client's import ended.
+    Imported(Box<clients::ImportEnded>),
     /// Where a session stands, as its worker answered.
     Status {
         session: SessionId,
@@ -524,6 +526,9 @@ pub struct Daemon<I> {
     /// Sessions whose index is being updated, and whether it must be
     /// again once that is done.
     indexing: BTreeMap<SessionId, bool>,
+    /// The agent sessions being imported, as `(agent, agent session)`:
+    /// one import of each at a time.
+    importing: BTreeSet<(String, String)>,
     /// A flush of the Inbox is on its way.
     flushing: bool,
     /// A blob collection is running.
@@ -655,6 +660,7 @@ pub async fn open<I>(
         sent: BTreeMap::new(),
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
+        importing: BTreeSet::new(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -1040,6 +1046,7 @@ where
                     self.ended(session, why);
                 }
             }
+            Msg::Imported(ended) => self.imported(*ended),
             Msg::Origin { session, origin } => {
                 self.members.insert(session, Member::from_origin(&origin));
                 self.appeared(session, origin.created_at);

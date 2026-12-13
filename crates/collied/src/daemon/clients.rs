@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use core_ports::{IndexStore as _, PortError, SessionEntry, WorkerIpc};
+use core_ports::{EventStore as _, IndexStore as _, PortError, SessionEntry, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{
     AgentSession, Control, HostSession, Importable, NewSession, Notice, Place, Refusal, Refused,
@@ -28,7 +28,7 @@ use core_schema::worker::{Listing, SessionStatus, WorkerError, WorkerReply, Work
 use tokio::time::Instant;
 
 use super::front::{PeerConn, now_ms};
-use super::{Daemon, LAUNCH_TIMEOUT, Msg, Spawning, To, Where, log, random};
+use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, To, Where, log, random};
 use crate::collab;
 use crate::launch::{Launch, Plan};
 use crate::link::CallError;
@@ -300,11 +300,6 @@ where
         });
     }
 
-    /// A client starts a session: [`Reply::Created`] once it is live and
-    /// its prompt sent.
-    ///
-    /// Unlike an agent's spawn it need not wait for the start's barrier: a
-    /// root session holds nothing and counts against no tree.
     /// The command line of the host's agent `name`.
     fn agent_command(&self, name: &str) -> Result<Vec<String>, Refusal> {
         if let Some(agent) = self.config.agents.get(name) {
@@ -366,6 +361,93 @@ where
         Ok(())
     }
 
+    /// A client imports a session its agent keeps: [`Reply::Created`] once
+    /// it is live, or at once with the session it already is. One import
+    /// of a session runs at a time, and the index's binding, written
+    /// before the import ends, turns away any later one.
+    pub(super) fn import(
+        &mut self,
+        (peer, id): (u64, u32),
+        agent: String,
+        agent_session: String,
+    ) -> Result<(), Refusal> {
+        // A new session, as one a client creates: it needs no scan of the
+        // live workers first.
+        let command = self.agent_command(&agent)?;
+        let key = (agent.clone(), agent_session.clone());
+        if !self.importing.insert(key.clone()) {
+            return Err(Refusal::new(
+                Refused::SessionStarting,
+                "it is being imported already",
+            ));
+        }
+        let launch = Launch {
+            root: self.root.path().to_owned(),
+            worker: self.settings.worker.clone(),
+            session: SessionId::from_v7(now_ms(), random()),
+            agent,
+            command,
+            parent: None,
+            budget: None,
+            hc: self.config.terminal.hc.clone(),
+        };
+        let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
+        tokio::spawn(async move {
+            let done = import(&launch, &agent_session, &root, &index).await;
+            let _ = msgs.send(Msg::Imported(Box::new(ImportEnded {
+                to: (peer, id),
+                key,
+                launch,
+                done,
+            })));
+        });
+        Ok(())
+    }
+
+    /// An import ended: the session it made starts, as a resumed one does.
+    pub(super) fn imported(&mut self, ended: ImportEnded) {
+        let ImportEnded {
+            to: (peer, id),
+            key,
+            launch,
+            done,
+        } = ended;
+        self.importing.remove(&key);
+        let origin = match done {
+            Ok(Imported::Made(origin)) => origin,
+            Ok(Imported::Already(session)) => {
+                return self.reply(peer, id, Reply::Created { session });
+            }
+            Err(why) => return self.reply(peer, id, Reply::Refused(why)),
+        };
+        let session = launch.session;
+        self.members.insert(session, Member::from_origin(&origin));
+        self.appeared(session, origin.created_at);
+        let me = self.me(session);
+        self.spawning.insert(
+            session,
+            Spawning {
+                to: To::Client {
+                    peer,
+                    id,
+                    resume: false,
+                },
+                caller: me,
+                prompt: Vec::new(),
+                mode: None,
+                prompt_id: PromptId(random()),
+                root: me,
+                deadline: Instant::now() + LAUNCH_TIMEOUT,
+            },
+        );
+        self.launch(launch, Where::Ready(origin.workspace));
+    }
+
+    /// A client starts a session: [`Reply::Created`] once it is live and
+    /// its prompt sent.
+    ///
+    /// Unlike an agent's spawn it need not wait for the start's barrier: a
+    /// root session holds nothing and counts against no tree.
     pub(super) fn create(
         &mut self,
         (peer, id): (u64, u32),
@@ -614,6 +696,84 @@ fn refusal(error: WorkerError) -> Refusal {
             Refusal::other(format!("the worker refused a command with {other:?}"))
         }
     }
+}
+
+/// An import that ended: `key` is the agent and its session, `to` the
+/// client's request, and `launch` starts the session it made.
+#[derive(Debug)]
+pub(super) struct ImportEnded {
+    to: (u64, u32),
+    key: (String, String),
+    launch: Launch,
+    done: Result<Imported, Refusal>,
+}
+
+/// What an import came to.
+#[derive(Debug)]
+pub(super) enum Imported {
+    /// The session the agent's session already is here.
+    Already(SessionId),
+    /// The log of the session it made, now in the store and the index.
+    Made(Box<core_ports::SessionOrigin>),
+}
+
+/// Makes `launch.session` of the agent's session `agent_session`, as the
+/// agent lists it on this host: where it works, what it is called and its
+/// further directories are the listing's, never a client's.
+async fn import(
+    launch: &Launch,
+    agent_session: &str,
+    root: &store_sqlite::StoreRoot,
+    index: &store_sqlite::SqliteIndexStore,
+) -> Result<Imported, Refusal> {
+    let unreadable = |e: PortError| Refusal::other(format!("the host's index cannot be read: {e}"));
+    let entries = index.sessions().await.map_err(unreadable)?;
+    if let Some(entry) = entries
+        .iter()
+        .find(|e| e.agent == launch.agent && e.agent_session.as_deref() == Some(agent_session))
+    {
+        return Ok(Imported::Already(entry.id));
+    }
+    let agent = &launch.agent;
+    let listed = match crate::launch::list(&launch.worker, root.path(), None, &launch.command).await
+    {
+        Ok(Listing::Listed { sessions, complete }) => sessions
+            .into_iter()
+            .find(|s| s.id == agent_session)
+            .ok_or_else(|| {
+                let detail = if complete {
+                    format!("{agent} keeps no session {agent_session}")
+                } else {
+                    format!("{agent} keeps too many sessions to find {agent_session} among them")
+                };
+                Refusal::new(Refused::NoSuchSession, detail)
+            })?,
+        Ok(Listing::Unsupported) => {
+            return Err(Refusal::new(
+                Refused::NoListing,
+                format!("{agent} does not list the sessions it keeps"),
+            ));
+        }
+        Ok(Listing::Failed(why)) | Err(why) => return Err(Refusal::new(Refused::Agent, why)),
+    };
+    if !PathBuf::from(&listed.cwd).is_dir() {
+        let detail = format!("{} is not a directory of this host", listed.cwd);
+        return Err(Refusal::new(
+            Refused::NotADirectory { path: listed.cwd },
+            detail,
+        ));
+    }
+    crate::launch::import(launch, &listed)
+        .await
+        .map_err(|why| Refusal::new(Refused::Agent, why))?;
+    let store =
+        store_sqlite::SqliteEventStore::open(root, launch.session, store_sqlite::Access::Reader)
+            .map_err(|e| Refusal::other(format!("the imported log cannot be read: {e}")))?;
+    // Indexed before the answer, so a second import finds it bound.
+    if let Err(e) = store_sqlite::update_session(&store, index).await {
+        log(&format!("indexing {}: {e}", hex(&launch.session.0)));
+    }
+    Ok(Imported::Made(Box::new(store.origin().clone())))
 }
 
 /// `agent`'s listed sessions, each with the session here bound to it.
