@@ -284,6 +284,7 @@ where
                 let reply = self.cancel_run(run);
                 self.reply(peer, id, reply);
             }
+            Request::RunSummary { run } => self.run_summary((peer, id), run),
             Request::ForgetRun { run } => {
                 let reply = self.forget_run(run).await;
                 self.reply(peer, id, reply);

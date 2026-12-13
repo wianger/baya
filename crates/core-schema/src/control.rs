@@ -22,7 +22,7 @@ use crate::event::{ApprovalContext, Block, Decision};
 use crate::ids::{
     DeviceId, FenceEpoch, MessageId, PromptId, RequestId, RunId, Seq, SessionId, TurnId, UnixMillis,
 };
-use crate::run::{NewRun, Run, RunMember};
+use crate::run::{NewRun, Run, RunMember, RunSummary};
 use crate::worker::{ConfigValue, CoordOutcome};
 
 /// Most hops a probe travels before it is taken for "no cycle", the first
@@ -120,6 +120,9 @@ pub enum Request {
     /// once its last member's session is deleted. Answered with
     /// [`Reply::Done`].
     ForgetRun { run: RunId },
+    /// The run's members compared as they are now. Answered with
+    /// [`Reply::RunSummary`].
+    RunSummary { run: RunId },
     /// A host carries out a session primitive for an agent on another
     /// host: `caller` asked, within the tree `budget.root` names. `asked`
     /// is the asking host's number for it, never reused while it runs:
@@ -193,6 +196,7 @@ pub enum Reply {
     },
     /// A run as the host keeps it now.
     Run(Run),
+    RunSummary(RunSummary),
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
 }

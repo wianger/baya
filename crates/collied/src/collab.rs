@@ -174,7 +174,7 @@ fn ended(events: &[Persisted], turn: TurnId) -> Option<Waited> {
     })
 }
 
-fn last_ended(events: &[Persisted]) -> Option<(TurnId, Option<StopReason>)> {
+pub(crate) fn last_ended(events: &[Persisted]) -> Option<(TurnId, Option<StopReason>)> {
     events
         .iter()
         .filter_map(|p| match &p.event {
@@ -261,7 +261,7 @@ fn message_text(blocks: &[Block]) -> String {
 
 /// The agent's last message in the last ended turn: the last agent message
 /// that first appeared between that turn's start and its end.
-fn final_reply(log: &[Persisted]) -> Option<String> {
+pub(crate) fn final_reply(log: &[Persisted]) -> Option<String> {
     let (turn, _) = last_ended(log)?;
     let seq_of = |wanted: &dyn Fn(&Event) -> bool| {
         log.iter().find(|p| wanted(&p.event)).map(|p| p.created_seq)

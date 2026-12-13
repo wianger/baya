@@ -21,8 +21,9 @@ use std::process::Command;
 
 use core_schema::collab::Liveness;
 use core_schema::control::{Notice, Refused, Reply, Request, SessionCommand};
+use core_schema::event::StopReason;
 use core_schema::ids::RunId;
-use core_schema::run::{MAX_MEMBERS, NewRun, Run, RunAgent, RunMember, Stage};
+use core_schema::run::{Diff, Excerpt, MAX_MEMBERS, NewRun, Run, RunAgent, RunMember, Stage};
 use support::phone::{Phone, configure_echo, start_daemon, until};
 use support::{Logs, text};
 
@@ -131,6 +132,7 @@ async fn a_phone_runs_one_prompt_in_several_worktrees() {
     }
     let refused = phone.ask(Request::ForgetRun { run: asked.run }).await;
     assert!(refused_for(&refused, &Refused::RunInUse), "{refused:?}");
+    summarised(&mut phone, &root, &done).await;
 
     // A client that connects now hears of it.
     let mut later = Phone::connect(2, host, &peers).await;
@@ -165,6 +167,48 @@ async fn a_phone_runs_one_prompt_in_several_worktrees() {
 
     drop((phone, later));
     all_failing(&dir.path().join("broken"), &repo).await;
+}
+
+/// Side by side: how each member's last turn stopped, what it said, and
+/// what it changed.
+async fn summarised(phone: &mut Phone, root: &Path, run: &Run) {
+    let first = run.members[0].session;
+    let tree = root
+        .join("workspaces")
+        .join("worktrees")
+        .join(core_schema::hex::hex(&first.0));
+    std::fs::write(tree.join("b.txt"), "two\nthree\n").unwrap();
+    let Reply::RunSummary(summary) = phone.ask(Request::RunSummary { run: run.run }).await else {
+        panic!("no summary");
+    };
+    assert_eq!(summary.run, run.run);
+    let totals: Vec<_> = summary
+        .members
+        .iter()
+        .map(|m| {
+            let compared = m.compared.as_ref().expect("a session");
+            assert_eq!(compared.stop, Some(StopReason::EndTurn));
+            assert_eq!(
+                compared.reply,
+                Some(Excerpt {
+                    text: "echo: hello".to_owned(),
+                    cut: false
+                })
+            );
+            assert_eq!(compared.closed, None);
+            match &compared.changes {
+                Diff::Totals(t) => (m.ordinal, t.files, t.added, t.removed),
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(totals, [(0, 1, 2, 0), (1, 0, 0, 0)]);
+    let unknown = phone
+        .ask(Request::RunSummary {
+            run: RunId([0xee; 16]),
+        })
+        .await;
+    assert!(refused_for(&unknown, &Refused::NoSuchRun), "{unknown:?}");
 }
 
 async fn refusals(phone: &mut Phone, repo: &Path) {
@@ -244,6 +288,13 @@ async fn all_failing(root: &Path, repo: &Path) {
             "{member:?}"
         );
     }
+    let Reply::RunSummary(summary) = phone.ask(Request::RunSummary { run: asked.run }).await else {
+        panic!("no summary");
+    };
+    assert!(
+        summary.members.iter().all(|m| m.compared.is_none()),
+        "{summary:?}"
+    );
     assert_eq!(
         phone.ask(Request::ForgetRun { run: asked.run }).await,
         Reply::Done

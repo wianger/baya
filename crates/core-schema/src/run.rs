@@ -9,12 +9,16 @@
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::Block;
+use crate::control::ChangeTotals;
+use crate::event::{Block, Closed, StopReason};
 use crate::hex::{hex, unhex};
 use crate::ids::{RunId, SessionId, UnixMillis};
 
 /// Most members a run has.
 pub const MAX_MEMBERS: usize = 8;
+
+/// Most characters of a member's final reply a summary carries.
+pub const REPLY_EXCERPT: usize = 600;
 
 /// A session's place in a run: its `ordinal`, from 0, in the order the
 /// run's agents were asked for.
@@ -132,5 +136,95 @@ impl Run {
     #[must_use]
     pub fn is_settled(&self) -> bool {
         self.members.iter().all(|m| m.stage.is_settled())
+    }
+}
+
+/// A run's members side by side, as they are when asked: what a client
+/// compares them by beyond their sessions' rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct RunSummary {
+    pub run: RunId,
+    pub members: Vec<MemberSummary>,
+}
+
+/// One member; `compared` is `None` while it has no session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct MemberSummary {
+    pub ordinal: u8,
+    pub compared: Option<Compared>,
+}
+
+/// What a member's session came to so far.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Compared {
+    /// How its last ended turn stopped; `None` before one ended.
+    pub stop: Option<StopReason>,
+    /// The agent's last message in its last ended turn.
+    pub reply: Option<Excerpt>,
+    /// Its work landed, or its worktree was discarded.
+    pub closed: Option<Closed>,
+    pub changes: Diff,
+}
+
+/// The start of a text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Excerpt {
+    /// At most [`REPLY_EXCERPT`] characters.
+    pub text: String,
+    /// More follows.
+    pub cut: bool,
+}
+
+impl Excerpt {
+    /// The first [`REPLY_EXCERPT`] characters of `text`.
+    #[must_use]
+    pub fn of(text: &str) -> Self {
+        match text.char_indices().nth(REPLY_EXCERPT) {
+            Some((at, _)) => Self {
+                text: text[..at].to_owned(),
+                cut: true,
+            },
+            None => Self {
+                text: text.to_owned(),
+                cut: false,
+            },
+        }
+    }
+}
+
+/// What a member changed: since its base, or in what landed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum Diff {
+    Totals(ChangeTotals),
+    /// Its worktree was discarded, and its changes with it.
+    Discarded,
+    /// They could not be read: why.
+    Unreadable(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Excerpt, REPLY_EXCERPT, RunMember};
+    use crate::ids::RunId;
+
+    #[test]
+    fn an_excerpt_is_cut_between_characters() {
+        let short = Excerpt::of("done");
+        assert_eq!((short.text.as_str(), short.cut), ("done", false));
+        let exact = "字".repeat(REPLY_EXCERPT);
+        assert!(!Excerpt::of(&exact).cut);
+        let long = Excerpt::of(&format!("{exact}多"));
+        assert_eq!((long.text, long.cut), (exact, true));
+    }
+
+    #[test]
+    fn a_member_reads_back_as_it_was_written() {
+        let member = RunMember {
+            run: RunId([0xab; 16]),
+            ordinal: 7,
+        };
+        assert_eq!(RunMember::parse(&member.text()), Some(member));
+        assert_eq!(RunMember::parse("ab:7"), None);
+        assert_eq!(RunMember::parse(&format!("{}:256", "ab".repeat(16))), None);
     }
 }

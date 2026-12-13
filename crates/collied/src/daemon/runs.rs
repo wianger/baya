@@ -14,14 +14,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 
+use core_ports::EventStore as _;
 use core_ports::{PortError, WorkerIpc};
+use core_schema::collab::NoChanges;
 use core_schema::collab::Workspace;
 use core_schema::control::{Control, Notice, Refusal, Refused, Reply};
 use core_schema::event::{Block, BlockContent};
+use core_schema::event::{Event, StateField};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
-use core_schema::run::{MAX_MEMBERS, Member, NewRun, Run, RunMember, Stage};
-use store_sqlite::{KeptRun, SqliteRunStore, StoreRoot};
+use core_schema::run::{
+    Compared, Diff, Excerpt, MAX_MEMBERS, Member, MemberSummary, NewRun, Run, RunMember,
+    RunSummary, Stage,
+};
+use store_sqlite::{Access, KeptRun, SqliteEventStore, SqliteRunStore, StoreRoot};
 
 use super::front::now_ms;
 use super::{Daemon, LAUNCH_TIMEOUT, Msg, Spawning, To, Where, log, random};
@@ -601,10 +607,97 @@ where
         self.tell_clients(&Notice::RunGone(member.run));
     }
 
+    /// Answers with the run's members compared, read off the daemon's
+    /// loop, each member on a task of its own.
+    pub(super) fn run_summary(&self, (peer, id): (u64, u32), run: RunId) {
+        let Some(running) = self.runs.get(&run).filter(|r| r.stored) else {
+            let refusal = Refusal::new(Refused::NoSuchRun, "no such run");
+            return self.reply(peer, id, Reply::Refused(refusal));
+        };
+        let members: Vec<(u8, Option<SessionId>)> = running
+            .kept
+            .run
+            .members
+            .iter()
+            .map(|m| {
+                let session = self.members.contains_key(&m.session).then_some(m.session);
+                (m.ordinal, session)
+            })
+            .collect();
+        let (root, msgs) = (self.root.clone(), self.msgs.clone());
+        tokio::spawn(async move {
+            let reading: Vec<_> = members
+                .into_iter()
+                .map(|(ordinal, session)| {
+                    let root = root.clone();
+                    let compared =
+                        session.map(|s| tokio::spawn(async move { compare(&root, s).await }));
+                    (ordinal, compared)
+                })
+                .collect();
+            let mut summary = RunSummary {
+                run,
+                members: Vec::new(),
+            };
+            for (ordinal, compared) in reading {
+                let compared = match compared {
+                    Some(task) => Some(task.await.unwrap_or_else(|e| unreadable(&e.to_string()))),
+                    None => None,
+                };
+                summary.members.push(MemberSummary { ordinal, compared });
+            }
+            let reply = Reply::RunSummary(summary);
+            let _ = msgs.send(Msg::Replied { peer, id, reply });
+        });
+    }
+
     fn tell_clients(&self, notice: &Notice) {
         for conn in self.clients() {
             conn.send(Control::Notice(notice.clone()));
         }
+    }
+}
+
+fn unreadable(why: &str) -> Compared {
+    Compared {
+        stop: None,
+        reply: None,
+        closed: None,
+        changes: Diff::Unreadable(why.to_owned()),
+    }
+}
+
+/// What a member's session came to: its log, and its changes as the
+/// Changes request reads them.
+async fn compare(root: &StoreRoot, session: SessionId) -> Compared {
+    let store = match SqliteEventStore::open(root, session, Access::Reader) {
+        Ok(store) => store,
+        Err(e) => return unreadable(&format!("its log cannot be opened: {e}")),
+    };
+    let log = match store_sqlite::read_all(&store).await {
+        Ok(log) => log,
+        Err(e) => return unreadable(&format!("its log cannot be read: {e}")),
+    };
+    let closed = log.iter().rev().find_map(|p| match &p.event {
+        Event::StateUpdate(StateField::Closed(closed)) => Some(closed.clone()),
+        _ => None,
+    });
+    let changes = match store.origin().workspace.changes_source(closed.as_ref()) {
+        Err(NoChanges::Discarded) => Diff::Discarded,
+        Err(NoChanges::NotARepository) => Diff::Unreadable("it works in no repository".to_owned()),
+        Ok(source) => {
+            match tokio::task::spawn_blocking(move || super::changes::listed(&source, None)).await {
+                Ok(Ok((_, files))) => Diff::Totals(super::changes::totals(&files)),
+                Ok(Err(e)) => Diff::Unreadable(e.to_string()),
+                Err(e) => Diff::Unreadable(e.to_string()),
+            }
+        }
+    };
+    Compared {
+        stop: collab::last_ended(&log).and_then(|(_, stop)| stop),
+        reply: collab::final_reply(&log).map(|text| Excerpt::of(&text)),
+        closed,
+        changes,
     }
 }
 

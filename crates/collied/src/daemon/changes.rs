@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use core_ports::{EventStore as _, WorkerIpc};
-use core_schema::collab::{ChangesSource, NoChanges};
+use core_schema::collab::{ChangesSource, FileChange, NoChanges};
 use core_schema::control::{
     CHANGES_PAGE, ChangeTotals, ChangesFrom, ChangesPage, Refusal, Refused, Reply,
 };
@@ -66,6 +66,31 @@ pub(crate) async fn reading(store: &SqliteEventStore) -> Result<ChangesSource, R
         })
 }
 
+/// The files changed as `source` says, at `at` or as they are now, and
+/// the state they were taken at. Blocking.
+pub(super) fn listed(
+    source: &ChangesSource,
+    at: Option<String>,
+) -> Result<(String, Vec<FileChange>), vcs::Error> {
+    let dir = Path::new(&source.dir);
+    let at = match (&source.landed, at) {
+        (Some(landed), _) => landed.clone(),
+        (None, Some(at)) => at,
+        (None, None) => vcs::state(dir)?,
+    };
+    let files = vcs::changes(dir, &source.base, &at)?;
+    Ok((at, files))
+}
+
+/// How many files and lines `files` changed.
+pub(super) fn totals(files: &[FileChange]) -> ChangeTotals {
+    ChangeTotals {
+        files: u32::try_from(files.len()).unwrap_or(u32::MAX),
+        added: files.iter().filter_map(|f| f.lines).map(|l| l.0).sum(),
+        removed: files.iter().filter_map(|f| f.lines).map(|l| l.1).sum(),
+    }
+}
+
 async fn page(
     root: &StoreRoot,
     session: SessionId,
@@ -86,25 +111,16 @@ async fn page(
         }
         None => (None, 0),
     };
-    let from = base.clone();
-    let (at, files) = tokio::task::spawn_blocking(move || {
-        let dir = Path::new(&dir);
-        let at = match (landed, at) {
-            (Some(landed), _) => landed,
-            (None, Some(at)) => at,
-            (None, None) => vcs::state(dir)?,
-        };
-        let files = vcs::changes(dir, &from, &at)?;
-        Ok::<_, vcs::Error>((at, files))
-    })
-    .await
-    .map_err(|e| Refusal::other(e.to_string()))?
-    .map_err(|e| Refusal::other(format!("its changes cannot be read: {e}")))?;
-    let total = ChangeTotals {
-        files: u32::try_from(files.len()).unwrap_or(u32::MAX),
-        added: files.iter().filter_map(|f| f.lines).map(|l| l.0).sum(),
-        removed: files.iter().filter_map(|f| f.lines).map(|l| l.1).sum(),
+    let source = ChangesSource {
+        dir,
+        base: base.clone(),
+        landed,
     };
+    let (at, files) = tokio::task::spawn_blocking(move || listed(&source, at))
+        .await
+        .map_err(|e| Refusal::other(e.to_string()))?
+        .map_err(|e| Refusal::other(format!("its changes cannot be read: {e}")))?;
+    let total = totals(&files);
     let start = (after as usize).min(files.len());
     let mut taken = 0;
     let mut bytes = 0;
