@@ -27,6 +27,22 @@ fn program(dir: &Path, version: &str, name: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// [command]'s output. Another test's child, between its fork and its exec,
+/// can still hold a program this test just wrote open for writing; running
+/// it then fails as busy until that child has exec'd, so it is tried again.
+fn output(command: &mut Command) -> std::process::Output {
+    let mut tries = 0;
+    loop {
+        match command.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 fn launcher(dir: &Path, name: &str) -> std::path::PathBuf {
     let path = dir.join(name);
     std::fs::copy(env!("CARGO_BIN_EXE_collie-launch"), &path).unwrap();
@@ -49,10 +65,7 @@ fn each_program_runs_its_version_pinned() {
     .write(dir)
     .unwrap();
     let run = |name: &str| {
-        let out = Command::new(launcher(dir, name))
-            .args(["doctor", "a b"])
-            .output()
-            .unwrap();
+        let out = output(Command::new(launcher(dir, name)).args(["doctor", "a b"]));
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     // On trial: collied runs the new version, collie the old.
@@ -69,9 +82,7 @@ fn each_program_runs_its_version_pinned() {
 #[test]
 fn without_an_installation_it_says_what_to_run() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(launcher(tmp.path(), "collie"))
-        .output()
-        .unwrap();
+    let out = output(&mut Command::new(launcher(tmp.path(), "collie")));
     assert!(!out.status.success());
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("run collie update"), "{said}");
