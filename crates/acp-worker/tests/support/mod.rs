@@ -217,6 +217,21 @@ impl Harness {
         self.store
     }
 
+    /// Waits for the worker to stop by itself: how it stopped, and its
+    /// log.
+    pub(crate) async fn stopped(self) -> (Stopped, MemEventStore) {
+        let stopped = tokio::time::timeout(Duration::from_secs(10), self.worker)
+            .await
+            .expect("the worker stops")
+            .unwrap()
+            .expect("its store works");
+        let agents = std::mem::take(&mut *self.agents.lock().unwrap());
+        for agent in agents {
+            let _ = tokio::time::timeout(Duration::from_secs(5), agent).await;
+        }
+        (stopped, self.store)
+    }
+
     /// Ends the worker as a crash does: nothing more is written.
     pub(crate) async fn crash(self) -> MemEventStore {
         self.worker.abort();

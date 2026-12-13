@@ -191,16 +191,16 @@ async fn run(
                     setup.response.config_options,
                     setup.response.available_commands,
                 )),
-                // An import is of that session's history or nothing.
-                Err(e) if importing => return Err(e),
+                // Never a fresh session in its place: the log is bound to
+                // this one (an import is of its history or nothing). A
+                // final refusal stops a worker's link; anything else is
+                // tried again.
                 Err(e) => {
-                    notices.push(Canonical::Notice {
-                        severity: Severity::Warning,
-                        title: "The agent could not resume the session; it starts afresh"
-                            .to_owned(),
-                        description: Some(e.to_string()),
-                    });
-                    None
+                    if !importing && let Some(unopened) = crate::link::unopened(&e) {
+                        shared.end(Ended::Unopened(unopened));
+                        return Ok(());
+                    }
+                    return Err(e);
                 }
             }
         }

@@ -125,6 +125,9 @@ pub enum Stopped {
     /// the session stops as a crashed worker does, and resuming it starts a
     /// new link. Why the link ended.
     LinkFailed(String),
+    /// The agent would not reopen the session bound to this one: the log
+    /// says why, and resuming it asks again. The agent's words.
+    Unopened(String),
 }
 
 /// Runs the session until a client shuts it down.
@@ -169,6 +172,7 @@ where
         held: Vec::new(),
     };
     rt.settle().await?;
+    let mut stopping = None;
     let stopped = loop {
         let wait = [rt.batcher.deadline(), rt.streamed.deadline()]
             .into_iter()
@@ -188,6 +192,9 @@ where
                 let Some(event) = event else {
                     break Stopped::LinkFailed(String::new());
                 };
+                if let FromAgent::Unopened(unopened) = &event {
+                    stopping = Some(Stopped::Unopened(unopened.why.clone()));
+                }
                 rt.agent(event).await?;
             }
             () = rt.ports.clock.sleep(wait.unwrap_or_default()), if wait.is_some() => {}
@@ -200,6 +207,9 @@ where
         }
         if rt.batcher.is_due(now) {
             rt.flush().await?;
+        }
+        if let Some(stopped) = stopping.take() {
+            break stopped;
         }
     };
     rt.flush().await?;
@@ -490,6 +500,9 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 }
             }
             FromAgent::Restarting { why } => self.core.agent_lost(&why, now(&self.ports.clock)),
+            FromAgent::Unopened(unopened) => {
+                self.core.agent_unopened(unopened, now(&self.ports.clock));
+            }
         }
         Ok(())
     }

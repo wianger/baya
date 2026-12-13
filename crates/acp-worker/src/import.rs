@@ -13,7 +13,7 @@ use core_schema::event::{Event, Persisted, Severity, StateField, ToolStatus};
 use tokio::sync::mpsc;
 
 use crate::core::{Core, Now, Steering};
-use crate::link::{self, FromAgent, LinkConfig, Open, Shared, ToAgent};
+use crate::link::{self, Closed, FromAgent, LinkConfig, Open, Shared, ToAgent};
 use crate::patch::{Canonical, ToolCallPatch};
 
 /// How long the agent has to close the session once its history is in.
@@ -106,14 +106,18 @@ pub async fn import<B: BlobStore, C: Clock>(
                     core.agent_ready(info, agent_session, steering, now());
                     break;
                 }
-                // One connection: it is never replaced.
+                // One connection: it is never replaced, nor stopped.
                 Some(FromAgent::Restarting { why }) => return Err(why),
+                Some(FromAgent::Unopened(unopened)) => return Err(unopened.why),
                 None => return Err("the link went away".to_owned()),
             },
             ended = &mut agent => {
                 return Err(match ended {
-                    Ok(Err(Some(why))) => why,
-                    Ok(_) => "the agent ended the session before its history was in".to_owned(),
+                    Ok(Closed::Lost(why)) => why,
+                    Ok(Closed::Unopened(unopened)) => unopened.why,
+                    Ok(Closed::Shutdown | Closed::Replace) => {
+                        "the agent ended the session before its history was in".to_owned()
+                    }
                     Err(e) => format!("the link failed: {e}"),
                 });
             }

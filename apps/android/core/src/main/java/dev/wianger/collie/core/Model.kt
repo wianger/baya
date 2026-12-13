@@ -384,6 +384,15 @@ data class SessionState(
     val config: List<ConfigOption> = emptyList(),
     val approvals: List<Approval> = emptyList(),
     val queued: List<QueuedPrompt> = emptyList(),
+    /** Why the agent last would not reopen its session, while that stands. */
+    val unopened: Unopened? = null,
+)
+
+/** The agent refused to reopen the session bound to this one, in its own [why]. */
+data class Unopened(
+    val why: String,
+    /** Gone for good: a new session goes on, resuming will not. */
+    val gone: Boolean,
 )
 
 /** A file to send with a prompt, uploaded already. */

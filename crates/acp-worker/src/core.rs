@@ -18,7 +18,7 @@ use core_ports::{Rng, SessionMeta};
 use core_schema::event::{
     Activity, AgentInfo, ApprovalContext, ApprovalOption, ApprovalRequested, ApprovalResolved,
     Block, Decision, Event, EventKey, Notice, NoticeSource, Persisted, PromptQueued, Severity,
-    StateField, StopReason,
+    StateField, StateKey, StopReason, Unopened,
 };
 use core_schema::ids::{
     DeviceId, FenceEpoch, NoticeId, PromptId, RequestId, Seq, TurnId, UnixMillis,
@@ -299,8 +299,35 @@ impl Core {
         self.agent_session = Some(agent_session);
         self.steering = steering;
         self.state(StateField::Agent(info));
+        // It opened: whatever kept it from opening before is past.
+        let key = EventKey::State(StateKey::Unopened);
+        if let Some(Event::StateUpdate(StateField::Unopened(Some(_)))) =
+            self.entities.current(&key).map(|p| &p.event)
+        {
+            self.state(StateField::Unopened(None));
+        }
         self.ready = true;
         self.start_queued(now);
+    }
+
+    /// The agent would not reopen the bound session, and the worker stops:
+    /// the log says why, and the queued prompts wait for a resume.
+    pub fn agent_unopened(&mut self, unopened: Unopened, now: Now) {
+        self.ready = false;
+        let title = if unopened.gone {
+            "The agent's session cannot be reopened: start a new session to go on"
+        } else {
+            "The agent would not reopen its session: resume once it can"
+        };
+        self.apply(
+            Canonical::Notice {
+                severity: Severity::Error,
+                title: title.to_owned(),
+                description: Some(unopened.why.clone()),
+            },
+            now,
+        );
+        self.state(StateField::Unopened(Some(unopened)));
     }
 
     /// The agent is gone; a running turn ends with it. A turn being

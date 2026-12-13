@@ -35,6 +35,9 @@
     <string name="phase_failed">失败：%1$s</string>
     <string name="banner_offline">主机不可达：以下是手机保存的内容。</string>
     <string name="banner_settled">Agent 未运行。</string>
+    <string name="session_start_here">在此新建会话</string>
+    <string name="banner_unopened_gone">Agent 自己的会话已不存在，这个会话无法继续。</string>
+    <string name="banner_unopened">Agent 不肯重新打开它的会话。</string>
     <string name="banner_gone">这个会话已在主机上删除。</string>
     <string name="composer_hint">消息</string>
     <string name="composer_steer_hint">引导第 %1$d 轮…</string>

@@ -37,6 +37,9 @@
     <string name="phase_failed">Failed: %1$s</string>
     <string name="banner_offline">The host is out of reach: this is what the phone kept.</string>
     <string name="banner_settled">The agent is not running.</string>
+    <string name="session_start_here">New session here</string>
+    <string name="banner_unopened_gone">The agent\'s own session is gone, so this one cannot go on.</string>
+    <string name="banner_unopened">The agent would not reopen its session.</string>
     <string name="banner_gone">This session was deleted on the host.</string>
     <string name="composer_hint">Message</string>
     <string name="composer_steer_hint">Steer turn %1$d…</string>

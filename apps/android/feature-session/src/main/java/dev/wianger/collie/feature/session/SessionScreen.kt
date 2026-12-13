@@ -94,6 +94,7 @@ fun SessionScreen(
     host: String,
     session: String,
     onBack: () -> Unit,
+    onOpen: (host: String, session: String) -> Unit,
 ) {
     val model = viewModel(key = "$host/$session") { SessionViewModel(collie, host, session) }
     val state by model.state.collectAsStateWithLifecycle()
@@ -122,7 +123,11 @@ fun SessionScreen(
     val messages = noticeTexts()
     LaunchedEffect(model) {
         model.notice.collect { notice ->
-            if (notice == Notice.Deleted) onBack() else snackbar.showSnackbar(messages(notice))
+            when (notice) {
+                Notice.Deleted -> onBack()
+                is Notice.Started -> onOpen(host, notice.session)
+                else -> snackbar.showSnackbar(messages(notice))
+            }
         }
     }
 
@@ -256,7 +261,7 @@ fun SessionScreen(
             ) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            Banner(state, onResume = model::resume)
+            Banner(state, onResume = model::resume, onStartHere = model::startHere)
             Box(Modifier.weight(1f)) {
                 // Index 0 is the newest entry (the list is reversed). The list
                 // keeps whatever item is in view when entries arrive, so while
@@ -452,7 +457,7 @@ private fun noticeTexts(): (Notice) -> String {
             Notice.Stale -> stale
             is Notice.Refused -> refused.format(notice.refused.describe(resources))
             is Notice.TooLarge -> tooLarge.format(notice.name)
-            Notice.Deleted -> ""
+            Notice.Deleted, is Notice.Started -> ""
         }
     }
 }
@@ -475,11 +480,22 @@ private fun phase(state: SessionState): String? =
 private fun Banner(
     state: SessionState,
     onResume: () -> Unit,
+    onStartHere: () -> Unit,
 ) {
+    val unopened = state.unopened
     val (text, action) =
         when (val phase = state.phase) {
             Phase.Offline -> stringResource(R.string.banner_offline) to null
-            Phase.Settled -> stringResource(R.string.banner_settled) to stringResource(R.string.session_resume)
+            // The worker stopped because the agent would not reopen its
+            // session: gone for good, a new session goes on.
+            Phase.Settled ->
+                when {
+                    unopened?.gone == true ->
+                        stringResource(R.string.banner_unopened_gone) to stringResource(R.string.session_start_here)
+                    unopened != null ->
+                        stringResource(R.string.banner_unopened) to stringResource(R.string.session_resume)
+                    else -> stringResource(R.string.banner_settled) to stringResource(R.string.session_resume)
+                }
             Phase.Gone -> stringResource(R.string.banner_gone) to null
             is Phase.Failed -> stringResource(R.string.phase_failed, phase.why) to null
             else -> return
@@ -490,7 +506,9 @@ private fun Banner(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-            action?.let { TextButton(onClick = onResume) { Text(it) } }
+            action?.let {
+                TextButton(onClick = if (unopened?.gone == true) onStartHere else onResume) { Text(it) }
+            }
         }
     }
 }

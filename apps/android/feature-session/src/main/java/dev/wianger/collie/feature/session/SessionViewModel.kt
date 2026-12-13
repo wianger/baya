@@ -44,6 +44,11 @@ sealed interface Notice {
     ) : Notice
 
     data object Deleted : Notice
+
+    /** A session was started in this one's place: open it. */
+    data class Started(
+        val session: String,
+    ) : Notice
 }
 
 /** Where the user's answer to an approval stands, until the approval goes. */
@@ -205,6 +210,22 @@ class SessionViewModel(
     ) = run("config:$option") { collie.setSwitch(host, session, option, on) }
 
     fun resume() = run("resume") { collie.resume(host, session) }
+
+    /**
+     * Starts a session with this one's agent, in its directory: how to go
+     * on once the agent's own session is gone.
+     */
+    fun startHere() =
+        run("start") {
+            val here = collie.inbox.value.find { it.host == host && it.id == session }
+            if (here == null) {
+                Outcome.Stale
+            } else {
+                collie
+                    .createSession(host, here.agent, here.workspace, repo = null, base = null, mode = null, prompt = "")
+                    .also { if (it is Outcome.Created) notices.send(Notice.Started(it.session)) }
+            }
+        }
 
     fun delete() =
         run("delete") {

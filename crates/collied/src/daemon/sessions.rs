@@ -479,16 +479,25 @@ where
         let me = self.me(session);
         if let To::Client { peer, id, resume } = spawning.to {
             let msgs = self.msgs.clone();
+            let root = self.root.clone();
             tokio::spawn(async move {
                 let started =
                     collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await;
                 let reply = match started {
                     Ok(_) if resume => Reply::Done,
                     Ok(_) => Reply::Created { session },
-                    Err(why) => Reply::Refused(Refusal::new(
-                        Refused::LaunchFailed,
-                        format!("{} started, but {why}", me.text()),
-                    )),
+                    // The worker stopped because the agent would not reopen
+                    // the session: its words, as the log keeps them.
+                    Err(why) => Reply::Refused(match unopened(&root, session).await {
+                        Some(unopened) => Refusal::new(
+                            Refused::Agent,
+                            format!("the agent would not reopen the session: {}", unopened.why),
+                        ),
+                        None => Refusal::new(
+                            Refused::LaunchFailed,
+                            format!("{} started, but {why}", me.text()),
+                        ),
+                    }),
                 };
                 let _ = msgs.send(Msg::Replied { peer, id, reply });
             });
@@ -709,4 +718,21 @@ where
             (None, _) => Err(format!("no Collie host {name} in the Tailnet")),
         }
     }
+}
+
+/// Why the agent last would not reopen `session`'s agent session, if that
+/// still stands.
+async fn unopened(
+    root: &store_sqlite::StoreRoot,
+    session: SessionId,
+) -> Option<core_schema::event::Unopened> {
+    let store =
+        store_sqlite::SqliteEventStore::open(root, session, store_sqlite::Access::Reader).ok()?;
+    let log = store_sqlite::read_all(&store).await.ok()?;
+    log.into_iter().rev().find_map(|p| match p.event {
+        core_schema::event::Event::StateUpdate(core_schema::event::StateField::Unopened(u)) => {
+            Some(u)
+        }
+        _ => None,
+    })?
 }

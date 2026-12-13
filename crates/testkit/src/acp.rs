@@ -33,6 +33,9 @@ pub struct Script {
     pub played: Arc<AtomicUsize>,
     /// As v2, it does not advertise stdio MCP servers.
     pub no_stdio_mcp: bool,
+    /// It refuses to reopen any session with this JSON-RPC error code,
+    /// as many times as the count says, then reopens them.
+    pub refuse_reopen: Option<(i64, Arc<AtomicUsize>)>,
     /// The sessions it keeps itself, as `session/list` gives them, two to
     /// a page. With none, a v1 agent does not offer listing.
     pub kept: Vec<Kept>,
@@ -145,6 +148,8 @@ pub struct Log {
     pub cancels: u32,
     /// Session IDs the client asked to resume.
     pub resumed: Vec<String>,
+    /// How many new sessions it was asked for.
+    pub created: u32,
     /// The MCP servers' names each new or resumed session was given.
     pub mcp_offered: Vec<Vec<String>>,
     /// The further directories each new or resumed session was given.
@@ -269,10 +274,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
     }
 
     async fn fail(&mut self, id: Value, message: &str) -> io::Result<()> {
+        self.fail_with(id, -32601, message).await
+    }
+
+    async fn fail_with(&mut self, id: Value, code: i64, message: &str) -> io::Result<()> {
         self.write(&json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": -32601, "message": message },
+            "error": { "code": code, "message": message },
         }))
         .await
     }
@@ -351,6 +360,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                     .unwrap_or_default()
                     .clone_into(&mut self.cwd);
                 SESSION.clone_into(&mut self.session);
+                self.log.created += 1;
                 self.mcp = mcp_servers(&params);
                 self.log.mcp_offered.push(mcp_names(&params));
                 self.log.dirs_offered.push(dirs(&params));
@@ -358,54 +368,65 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 self.respond(id, result).await?;
                 self.v1_commands().await
             }
-            "session/load" | "session/resume" => {
-                params
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .clone_into(&mut self.cwd);
-                let session = params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.log.resumed.push(session.clone());
-                self.mcp = mcp_servers(&params);
-                self.log.mcp_offered.push(mcp_names(&params));
-                self.log.dirs_offered.push(dirs(&params));
-                let kept = self.script.kept.iter().find(|k| k.id == session);
-                if session != SESSION && kept.is_none() {
-                    return self.fail(id, "no such session").await;
-                }
-                // v1 replays what it loads; v2 only what it is asked for,
-                // before it answers, and says when that is all.
-                let replay = match self.protocol {
-                    Protocol::V1 => method == "session/load",
-                    Protocol::V2 => params.get("replayFrom").is_some(),
-                };
-                let history = kept.map_or_else(Vec::new, |k| k.history.clone());
-                self.session = session;
-                if replay {
-                    for step in history {
-                        self.step(step).await?;
-                    }
-                    if self.protocol == Protocol::V2 {
-                        self.update(json!({ "sessionUpdate": "replay_complete" }))
-                            .await?;
-                    }
-                }
-                let mut result = self.session_setup();
-                if let Some(o) = result.as_object_mut() {
-                    o.remove("sessionId");
-                }
-                self.respond(id, result).await?;
-                self.v1_commands().await
-            }
+            "session/load" | "session/resume" => self.reopen(id, method, &params).await,
             "session/prompt" => self.prompt(id, params).await,
             "session/close" => self.respond(id, json!({})).await,
             "session/set_mode" | "session/set_config_option" => self.fail(id, "not scripted").await,
             other => self.fail(id, &format!("{other} is not scripted")).await,
         }
+    }
+
+    /// `session/load` (v1) or `session/resume`: opens a session it keeps
+    /// or its own, replaying the history when asked.
+    async fn reopen(&mut self, id: Value, method: &str, params: &Value) -> io::Result<()> {
+        params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .clone_into(&mut self.cwd);
+        let session = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.log.resumed.push(session.clone());
+        self.mcp = mcp_servers(params);
+        self.log.mcp_offered.push(mcp_names(params));
+        self.log.dirs_offered.push(dirs(params));
+        if let Some((code, left)) = &self.script.refuse_reopen
+            && left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return self.fail_with(id, *code, "refused, as scripted").await;
+        }
+        let kept = self.script.kept.iter().find(|k| k.id == session);
+        if session != SESSION && kept.is_none() {
+            return self.fail_with(id, -32002, "no such session").await;
+        }
+        // v1 replays what it loads; v2 only what it is asked for,
+        // before it answers, and says when that is all.
+        let replay = match self.protocol {
+            Protocol::V1 => method == "session/load",
+            Protocol::V2 => params.get("replayFrom").is_some(),
+        };
+        let history = kept.map_or_else(Vec::new, |k| k.history.clone());
+        self.session = session;
+        if replay {
+            for step in history {
+                self.step(step).await?;
+            }
+            if self.protocol == Protocol::V2 {
+                self.update(json!({ "sessionUpdate": "replay_complete" }))
+                    .await?;
+            }
+        }
+        let mut result = self.session_setup();
+        if let Some(o) = result.as_object_mut() {
+            o.remove("sessionId");
+        }
+        self.respond(id, result).await?;
+        self.v1_commands().await
     }
 
     fn session_setup(&self) -> Value {

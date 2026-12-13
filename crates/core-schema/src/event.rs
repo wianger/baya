@@ -475,6 +475,20 @@ pub enum StateField {
     Agent(AgentInfo),
     /// The worker's current approval fence.
     FenceEpoch(FenceEpoch),
+    /// Why the agent would not reopen the session it is bound to, the
+    /// last time it was asked; `None` once it has.
+    Unopened(Option<Unopened>),
+}
+
+/// The agent refused to reopen the session bound to this one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct Unopened {
+    /// The agent's words.
+    pub why: String,
+    /// The agent's session is gone, or the agent cannot reopen sessions
+    /// at all: asking again will not help, a new session will. Otherwise
+    /// (it wants authentication first) resuming may.
+    pub gone: bool,
 }
 
 #[derive(
@@ -489,6 +503,7 @@ pub enum StateKey {
     ConfigOptions,
     Agent,
     FenceEpoch,
+    Unopened,
 }
 
 impl StateField {
@@ -503,6 +518,7 @@ impl StateField {
             Self::ConfigOptions(_) => StateKey::ConfigOptions,
             Self::Agent(_) => StateKey::Agent,
             Self::FenceEpoch(_) => StateKey::FenceEpoch,
+            Self::Unopened(_) => StateKey::Unopened,
         }
     }
 }

@@ -460,6 +460,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match stopped {
         Stopped::Shutdown | Stopped::Orphaned => Ok(()),
         Stopped::LinkFailed(why) => Err(format!("the agent link ended: {why}")),
+        Stopped::Unopened(why) => Err(format!("the agent would not reopen the session: {why}")),
     }
 }
 

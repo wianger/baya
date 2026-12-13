@@ -448,6 +448,15 @@ pub struct ConfigView {
     pub kind: ConfigKindView,
 }
 
+/// Why the agent would not reopen the session bound to this one.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UnopenedView {
+    /// The agent's words.
+    pub why: String,
+    /// Gone for good: a new session goes on, resuming will not.
+    pub gone: bool,
+}
+
 /// An open session's change since the last one told.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SessionPatch {
@@ -468,6 +477,8 @@ pub struct SessionPatch {
     pub config: Option<Vec<ConfigView>>,
     pub approvals: Vec<ApprovalView>,
     pub queued: Vec<QueuedPromptView>,
+    /// Why the agent last would not reopen its session, while that stands.
+    pub unopened: Option<UnopenedView>,
 }
 
 fn block(content: &BlockContent) -> BlockView {
@@ -877,6 +888,13 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
                 blocks: blocks(&p.content),
             })
             .collect(),
+        unopened: match view.state.get(&StateKey::Unopened) {
+            Some(StateField::Unopened(Some(u))) => Some(UnopenedView {
+                why: u.why.clone(),
+                gone: u.gone,
+            }),
+            _ => None,
+        },
     }
 }
 

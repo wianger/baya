@@ -669,3 +669,123 @@ async fn stdio_mcp_servers_go_only_to_an_agent_that_takes_them() {
         assert_eq!(warned, !takes);
     }
 }
+
+async fn opened(h: &mut Harness) {
+    h.event(|e| matches!(e, Event::StateUpdate(StateField::Agent(_))).then_some(()))
+        .await;
+}
+
+/// The agent's session is gone when the worker comes back: the worker says
+/// so and stops, and never opens a fresh session in its place. Resumed
+/// once the agent can reopen it, the session goes on and the mark goes.
+async fn a_gone_session_is_never_replaced(protocol: Protocol) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(protocol, script(Vec::new()), worktree.path(), None);
+    subscribe(&mut h).await;
+    opened(&mut h).await;
+    let store = h.crash().await;
+
+    let refusing = Script {
+        refuse_reopen: Some((-32002, Arc::new(AtomicUsize::new(1)))),
+        ..script(Vec::new())
+    };
+    let h = Harness::start(protocol, refusing, worktree.path(), Some(store));
+    let logs = h.logs.clone();
+    let (stopped, store) = h.stopped().await;
+    assert!(
+        matches!(&stopped, acp_worker::runtime::Stopped::Unopened(why) if why.contains("refused, as scripted")),
+        "{protocol:?}: {stopped:?}"
+    );
+    assert_eq!(
+        logs.lock().unwrap().iter().map(|l| l.created).sum::<u32>(),
+        0,
+        "{protocol:?}: nothing starts afresh"
+    );
+    let events = log(&store).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::StateUpdate(StateField::Unopened(Some(u))) if u.gone
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Notice(n) if n.severity == core_schema::event::Severity::Error
+    )));
+
+    let mut h = Harness::start(protocol, script(Vec::new()), worktree.path(), Some(store));
+    subscribe(&mut h).await;
+    h.event(|e| matches!(e, Event::StateUpdate(StateField::Unopened(None))).then_some(()))
+        .await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_session_is_never_replaced_v2() {
+    a_gone_session_is_never_replaced(Protocol::V2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_session_is_never_replaced_v1() {
+    a_gone_session_is_never_replaced(Protocol::V1).await;
+}
+
+/// An agent that fails to reopen the session with an error that may pass
+/// is asked again: the session opens, with no mark left.
+async fn a_passing_failure_to_reopen_is_tried_again(protocol: Protocol) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(protocol, script(Vec::new()), worktree.path(), None);
+    subscribe(&mut h).await;
+    opened(&mut h).await;
+    let store = h.crash().await;
+
+    let flaky = Script {
+        refuse_reopen: Some((-32603, Arc::new(AtomicUsize::new(1)))),
+        ..script(Vec::new())
+    };
+    let mut h = Harness::start(protocol, flaky, worktree.path(), Some(store));
+    let logs = h.logs.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            h.ask(WorkerRequest::Status).await,
+            Ok(WorkerReply::Status(status)) if status.ready
+        ) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the agent reopens the session");
+    let store = h.shutdown().await;
+    let logs = logs.lock().unwrap().clone();
+    assert_eq!(
+        logs.iter().map(|l| l.created).sum::<u32>(),
+        0,
+        "{protocol:?}"
+    );
+    assert_eq!(
+        logs.iter().map(|l| l.resumed.len()).sum::<usize>(),
+        2,
+        "{protocol:?}: asked twice"
+    );
+    assert!(
+        !log(&store)
+            .await
+            .iter()
+            .any(|e| matches!(e, Event::StateUpdate(StateField::Unopened(_)))),
+        "{protocol:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passing_failure_to_reopen_is_tried_again_v2() {
+    a_passing_failure_to_reopen_is_tried_again(Protocol::V2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passing_failure_to_reopen_is_tried_again_v1() {
+    a_passing_failure_to_reopen_is_tried_again(Protocol::V1).await;
+}

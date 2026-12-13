@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::{Client, ConnectTo};
-use core_schema::event::{AgentInfo, BlockContent, Decision, ResourceLink};
+use core_schema::event::{AgentInfo, BlockContent, Decision, ResourceLink, Unopened};
 use core_schema::ids::{PromptId, TurnId};
 use core_schema::worker::ConfigValue;
 use tokio::io::AsyncReadExt as _;
@@ -170,6 +170,9 @@ pub enum FromAgent {
     },
     /// The agent is being replaced; nothing reaches it until `Ready`.
     Restarting { why: String },
+    /// The agent will not reopen the session bound to this one, and
+    /// asking again at once would not change that: the link has stopped.
+    Unopened(Unopened),
 }
 
 /// How a protocol client's session ended.
@@ -179,7 +182,42 @@ pub enum Ended {
     Shutdown,
     /// A v1 agent did not drain a cancelled turn and must be replaced.
     Replace,
+    /// The agent would not reopen the bound session.
+    Unopened(Unopened),
     /// The agent went away.
+    Lost(String),
+}
+
+/// Whether `e`, the agent's answer to reopening the bound session, is
+/// final: the session is gone or cannot be reopened that way (`gone`), or
+/// the agent wants authentication first. Anything else, an internal error
+/// or a code it made up, may pass: the link tries again.
+#[must_use]
+pub fn unopened(e: &agent_client_protocol::Error) -> Option<Unopened> {
+    use agent_client_protocol::ErrorCode;
+    let gone = match e.code {
+        ErrorCode::RESOURCE_NOT_FOUND | ErrorCode::METHOD_NOT_FOUND | ErrorCode::INVALID_PARAMS => {
+            true
+        }
+        ErrorCode::AUTH_REQUIRED => false,
+        _ => return None,
+    };
+    Some(Unopened {
+        why: e.to_string(),
+        gone,
+    })
+}
+
+/// How one connection to the agent closed.
+#[derive(Debug)]
+pub(crate) enum Closed {
+    /// The worker shut it down.
+    Shutdown,
+    /// It is to be replaced.
+    Replace,
+    /// The agent would not reopen the bound session.
+    Unopened(Unopened),
+    /// It went away: why, with the end of its stderr.
     Lost(String),
 }
 
@@ -347,10 +385,8 @@ impl ConnectTo<Client> for AgentProcess {
     }
 }
 
-/// Starts the agent and runs its session until it ends: `Ok` when the
-/// worker shut it down, `Err(None)` when it is to be replaced, otherwise
-/// why it went away, with the end of its stderr.
-pub(crate) async fn connect(shared: &Arc<Shared>) -> Result<(), Option<String>> {
+/// Starts the agent and runs its session until it ends.
+pub(crate) async fn connect(shared: &Arc<Shared>) -> Closed {
     *shared
         .ended
         .lock()
@@ -379,8 +415,9 @@ pub(crate) async fn connect(shared: &Arc<Shared>) -> Result<(), Option<String>> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     let why = match ended {
-        Some(Ended::Shutdown) => return Ok(()),
-        Some(Ended::Replace) => return Err(None),
+        Some(Ended::Shutdown) => return Closed::Shutdown,
+        Some(Ended::Replace) => return Closed::Replace,
+        Some(Ended::Unopened(unopened)) => return Closed::Unopened(unopened),
         Some(Ended::Lost(why)) => why,
         None => match outcome {
             Ok(()) => "the agent closed the connection".to_owned(),
@@ -388,11 +425,11 @@ pub(crate) async fn connect(shared: &Arc<Shared>) -> Result<(), Option<String>> 
         },
     };
     let stderr = shared.stderr_tail();
-    Err(Some(if stderr.is_empty() {
+    Closed::Lost(if stderr.is_empty() {
         why
     } else {
         format!("{why}\n{stderr}")
-    }))
+    })
 }
 
 /// Runs the agent until the worker shuts down: connects, and after the
@@ -403,14 +440,19 @@ pub async fn run(shared: Arc<Shared>) {
     loop {
         let started = tokio::time::Instant::now();
         let why = match connect(&shared).await {
-            Ok(()) => return,
-            Err(None) => {
+            Closed::Shutdown => return,
+            Closed::Replace => {
                 shared.send(FromAgent::Restarting {
                     why: "the agent did not stop the cancelled turn in time".to_owned(),
                 });
                 continue;
             }
-            Err(Some(why)) => why,
+            // Until a client resumes the session: a new link.
+            Closed::Unopened(unopened) => {
+                shared.send(FromAgent::Unopened(unopened));
+                return;
+            }
+            Closed::Lost(why) => why,
         };
         shared.send(FromAgent::Restarting { why });
         // An agent that ran for a while gets a quick restart.

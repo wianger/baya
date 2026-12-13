@@ -203,6 +203,10 @@ private fun App(
                     host = args?.getString("host").orEmpty(),
                     session = args?.getString("session").orEmpty(),
                     onBack = { navigator.popBackStack() },
+                    onOpen = { host, session ->
+                        navigator.popBackStack()
+                        navigator.navigate(sessionRoute(host, session))
+                    },
                 )
             }
         }

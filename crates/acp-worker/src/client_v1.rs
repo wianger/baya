@@ -16,7 +16,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, UntypedMessage};
 use core_ports::{PortError, PortResult};
-use core_schema::event::{AgentInfo, Decision, Severity};
+use core_schema::event::{AgentInfo, Decision, Severity, Unopened};
 use core_schema::worker::ConfigValue;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -423,7 +423,19 @@ async fn run(
     };
     let mut opened = None;
     if let Some(id) = resume {
-        if initialized.agent_capabilities.load_session {
+        let can = &initialized.agent_capabilities;
+        // A worker reopens without the history it has (`session/resume`)
+        // when the agent can; an import needs it (`session/load`).
+        let reopened = if !importing && can.session_capabilities.resume.is_some() {
+            cx.send_request(
+                v1::ResumeSessionRequest::new(id.clone(), cwd.clone())
+                    .additional_directories(dirs.clone())
+                    .mcp_servers(mcp.clone()),
+            )
+            .block_task()
+            .await
+            .map(|r| (r.modes, r.config_options))
+        } else if can.load_session {
             replaying.store(true, Ordering::SeqCst);
             let loaded = cx
                 .send_request(
@@ -434,30 +446,30 @@ async fn run(
                 .block_task()
                 .await;
             replaying.store(false, Ordering::SeqCst);
-            match loaded {
-                Ok(response) => {
-                    opened = Some((
-                        v1::SessionId::new(id),
-                        response.modes,
-                        response.config_options,
-                    ));
-                }
-                // An import is of that session's history or nothing.
-                Err(e) if importing => return Err(e),
-                Err(e) => notices.push(Canonical::Notice {
-                    severity: Severity::Warning,
-                    title: "The agent could not load the session; it starts afresh".to_owned(),
-                    description: Some(e.to_string()),
-                }),
-            }
-        } else if importing {
-            return Err(Error::internal_error().data("the agent cannot load sessions"));
+            loaded.map(|r| (r.modes, r.config_options))
         } else {
-            notices.push(Canonical::Notice {
-                severity: Severity::Warning,
-                title: "The agent cannot load sessions; it starts afresh".to_owned(),
-                description: None,
-            });
+            let why = "the agent cannot reopen sessions";
+            if importing {
+                return Err(Error::internal_error().data(why));
+            }
+            shared.end(Ended::Unopened(Unopened {
+                why: why.to_owned(),
+                gone: true,
+            }));
+            return Ok(());
+        };
+        match reopened {
+            Ok((modes, options)) => opened = Some((v1::SessionId::new(id), modes, options)),
+            // Never a fresh session in its place: the log is bound to this
+            // one (an import is of its history or nothing). A final
+            // refusal stops a worker's link; anything else is tried again.
+            Err(e) => {
+                if !importing && let Some(unopened) = crate::link::unopened(&e) {
+                    shared.end(Ended::Unopened(unopened));
+                    return Ok(());
+                }
+                return Err(e);
+            }
         }
     }
     if importing && opened.is_none() {

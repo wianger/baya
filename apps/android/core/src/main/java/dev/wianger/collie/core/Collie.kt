@@ -439,6 +439,7 @@ class Collie private constructor(
                     config = held.config,
                     approvals = patch.approvals.map { it.toApproval() },
                     queued = patch.queued.map { it.toQueued(host) },
+                    unopened = patch.unopened?.let { Unopened(it.why, it.gone) },
                 )
         }
     }

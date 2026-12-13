@@ -132,6 +132,22 @@ up, and never beyond 300 s.
   comes to `Turn { turn, queued }` for a prompt or a steer, `Done` for
   the rest, or a `Refused` naming why: the worker's own IPC replies never
   reach the network.
+- **Importing:** `Importable { agent, only }` lists the sessions an agent
+  keeps itself (ACP `session/list`, every page in one agent process), each
+  with the session it already is on this host; `complete` is false past
+  2,000 of them or 30 s, and `only` asks for one directory's. `Import {
+  agent, agent_session }` makes a session of one, with its history
+  replayed: where it works, its title and further directories are the
+  agent's own listing's on the host, never the client's. It is answered
+  `Created` once the session is live, at once with the session it already
+  is, or `Refused` (`NoListing`, `NoSuchSession`, `NotADirectory`, `Agent`
+  with the agent's words); nothing is left of a refused import.
+- **A bound session never starts afresh:** when the agent will not reopen
+  the session a log is bound to, its worker stops and the log says why
+  (`StateField::Unopened { why, gone }`, cleared once it opens). `gone`
+  (the session is gone, or the agent cannot reopen sessions): a new
+  session goes on; otherwise (authentication) resuming may. A resume that
+  meets it is refused with the agent's words.
 - **Host to host:** sessions working with sessions (`collab.rs`): spawn,
   send, wait and read on behalf of an agent. A spawn budget limits how
   many sessions an agent can start. Edge-chasing probes find wait cycles

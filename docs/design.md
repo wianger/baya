@@ -1349,3 +1349,13 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
 - 存储与 vcs：完整重建索引时先以序号 0 写入条目、再写文本、最后写真实序号，中途停下由下一次 reconcile 重建；jj 快照取 jj 报告中以 `templates.commit_summary` 标出的副本，而不是最新的兄弟提交。
 - CLI：`collie screen setup` 在 Sunshine 停止后某步失败时，若它之前在运行就重新启动并说明；Windows 上 doctor 从注册表读取登录时的 PATH（系统的在前、用户的在后、展开变量），并检查已安装版本旁的 acp-worker 与服务 PATH 上的 hc。
 - 测试：每项都有在旧代码上失败的测试（单元或 e2e），例外如下：后台重探的放弃路径与 Android 视图模型（依赖原生核心）没有自动测试，后者留待真机验收。CI 上偶发的 worker 测试失败是测试自身的竞态（写失败开得过早，打到 agent 启动事件的批量写），改为只让 prompt 的写失败。
+
+### 2026-12-13 · Phase G-1：导入 Agent 自己保存的会话（与 GPT、Gemini 讨论后）
+
+- 消息标识：ACP v2 的用户消息、Agent 消息与思考各有一套 ID，worker 以（种类，ID）为键；思考是独立的消息。v1 同样按种类区分。
+- v2 只在 Agent 声明 stdio MCP 时提供 MCP 服务器；v1 与 v2 都在会话打开期间收到的内容折叠后才发 `Ready`。
+- 列出：`acp-worker list` 在一个 Agent 进程内跟完所有分页（至多 2,000 个或 30 秒）。偏离 GPT 的分页 worker：ACP 的游标不必在进程之外有意义。
+- 导入：`acp-worker import` 以重放打开 Agent 的会话（v2 `replayFrom: start`，v1 `session/load` 并保留重放），按 worker 的方式折叠，但不含轮次与审批；历史中未结束的工具调用标为取消。日志在草稿中建好后整体发布（`SqliteEventStore::import`），失败不留任何东西。之后由普通 worker 接手（v2 不重放地 resume，v1 优先 `session/resume`）。
+- 工作区带上 Agent 的附加目录（`Workspace.dirs`），每次打开会话都提供给 Agent（v1 仅在其声明支持时）。
+- collied：`Request::Import` 以主机上 Agent 自己的列表为准（目录、标题、附加目录不取自客户端）；写入索引后才答复，同一会话同时只导入一次，已导入的直接返回原会话。偏离：没有跨进程预约，因为只有 collied 导入（collie-desktop 不创建会话），因此 collie-desktop 也没有导入界面。
+- 已绑定的会话不再悄悄新开 Agent 会话：Agent 明确拒绝重新打开时（`ResourceNotFound`、`MethodNotFound`、`InvalidParams`、不能重开会话；或 `AuthRequired`），worker 记下 `StateField::Unopened{why, gone}` 后停止，排队的提示保留；其余错误照旧退避重试。手机在 `gone` 时提供"在此新建会话"（同一 Agent、同一目录），否则提供恢复。不提供改绑：一份日志只绑定一个 Agent 会话。
