@@ -125,7 +125,9 @@ impl Harness {
         let (inputs, rx) = mpsc::unbounded_channel();
         let worker = tokio::spawn(runtime::run(ports, config, rx));
         let (sink, frames) = mpsc::unbounded_channel();
-        inputs.send(Input::Opened { conn: 1, sink }).unwrap();
+        // A worker with nothing to do (a closed session) may have stopped
+        // already; what it stopped with is the test's to check.
+        let _ = inputs.send(Input::Opened { conn: 1, sink });
         Self {
             store,
             blobs,
