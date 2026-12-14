@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -23,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,10 +56,14 @@ private sealed interface Kept {
     ) : Kept
 }
 
+/** The most sessions drawn at once; more on asking. */
+private const val PAGE = 100
+
 /**
- * The sessions [agent] keeps itself on [host], by directory and newest
- * first, to import one: [onOpen] is given the session it becomes, or the
- * one it already is.
+ * The sessions [agent] keeps itself on [host], by directory and newest first, to import one:
+ * [onOpen] is given the session it becomes, or the one it already is. Searched by title,
+ * directory or ID; when the agent keeps more than a listing holds, narrowed to one directory,
+ * which the import is then checked against too. What failed is said on its row.
  */
 @Composable
 internal fun ImportPane(
@@ -66,74 +74,153 @@ internal fun ImportPane(
 ) {
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
+    var narrowed by remember(host.id, agent) { mutableStateOf<String?>(null) }
     var kept by remember(host.id, agent) { mutableStateOf<Kept>(Kept.Asking) }
-    // The session being imported: one at a time.
+    var query by remember(host.id, agent) { mutableStateOf("") }
+    var shown by remember(host.id, agent) { mutableIntStateOf(PAGE) }
+    // The session being imported: one at a time; and what failed, by session.
     var importing by remember(host.id, agent) { mutableStateOf<String?>(null) }
-    var error by remember(host.id, agent) { mutableStateOf<String?>(null) }
-    LaunchedEffect(host.id, agent) {
+    var failed by remember(host.id, agent) { mutableStateOf(emptyMap<String, String>()) }
+    LaunchedEffect(host.id, agent, narrowed) {
+        kept = Kept.Asking
         kept =
-            when (val outcome = collie.importable(host.id, agent)) {
+            when (val outcome = collie.importable(host.id, agent, narrowed)) {
                 is Outcome.Importable -> Kept.Listed(byDirectory(outcome.sessions), outcome.complete)
                 is Outcome.Refused -> Kept.Failed(outcome.describe(resources))
                 else -> Kept.Failed(outcome.toString())
             }
     }
 
+    fun import(session: AgentSession) {
+        session.imported?.let {
+            onOpen(it)
+            return
+        }
+        importing = session.id
+        failed = failed - session.id
+        scope.launch {
+            when (val outcome = collie.import(host.id, agent, session.id, narrowed)) {
+                is Outcome.Created -> onOpen(outcome.session)
+                is Outcome.Refused -> failed = failed + (session.id to outcome.describe(resources))
+                else -> failed = failed + (session.id to outcome.toString())
+            }
+            importing = null
+        }
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Note(stringResource(R.string.import_close_first))
-        when (val shown = kept) {
+        narrowed?.let { dir ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Note(stringResource(R.string.import_narrowed, dir))
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { narrowed = null }) { Text(stringResource(R.string.import_all)) }
+            }
+        }
+        when (val listed = kept) {
             Kept.Asking ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Note(stringResource(R.string.import_asking))
                 }
-            is Kept.Failed -> Error(shown.why)
+            is Kept.Failed -> Error(listed.why)
             is Kept.Listed -> {
-                if (shown.groups.isEmpty()) Note(stringResource(R.string.import_none))
-                if (!shown.complete) Note(stringResource(R.string.import_more))
-                for (group in shown.groups) {
+                if (!listed.complete && narrowed == null) Narrow(onNarrow = { narrowed = it })
+                val total = listed.groups.sumOf { it.sessions.size }
+                if (total > 8) {
+                    OutlinedTextField(
+                        query,
+                        onValueChange = {
+                            query = it
+                            shown = PAGE
+                        },
+                        placeholder = { Text(stringResource(R.string.import_search)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                val groups = remember(listed, query) { filtered(listed.groups, query) }
+                if (groups.isEmpty()) Note(stringResource(R.string.import_none))
+                var left = shown
+                for (group in groups) {
+                    if (left <= 0) break
+                    val sessions = group.sessions.take(left)
+                    left -= sessions.size
                     Text(
                         group.cwd,
                         style = CodeStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.StartEllipsis,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                        modifier =
+                            Modifier
+                                .padding(start = 4.dp, top = 4.dp)
+                                // Past what a listing holds, a directory narrows to itself.
+                                .clickable(enabled = !listed.complete && narrowed == null) { narrowed = group.cwd },
                     )
                     Column {
-                        group.sessions.forEachIndexed { i, session ->
-                            CardRow(first = i == 0, last = i == group.sessions.lastIndex) {
+                        sessions.forEachIndexed { i, session ->
+                            CardRow(first = i == 0, last = i == sessions.lastIndex) {
                                 KeptRow(
                                     session,
                                     importing = importing == session.id,
                                     enabled = importing == null,
-                                    onClick = {
-                                        val already = session.imported
-                                        if (already != null) {
-                                            onOpen(already)
-                                            return@KeptRow
-                                        }
-                                        importing = session.id
-                                        error = null
-                                        scope.launch {
-                                            when (val outcome = collie.import(host.id, agent, session.id)) {
-                                                is Outcome.Created -> onOpen(outcome.session)
-                                                is Outcome.Refused -> error = outcome.describe(resources)
-                                                else -> error = outcome.toString()
-                                            }
-                                            importing = null
-                                        }
-                                    },
+                                    failed = failed[session.id],
+                                    onClick = { import(session) },
                                 )
                             }
                         }
                     }
                 }
+                val all = groups.sumOf { it.sessions.size }
+                if (all > shown) {
+                    TextButton(onClick = { shown += PAGE }, Modifier.fillMaxWidth()) {
+                        Text(pluralStringResource(R.plurals.import_show_more, all - shown, all - shown))
+                    }
+                }
             }
         }
-        error?.let { Error(it) }
         Spacer(Modifier.padding(bottom = 16.dp))
+    }
+}
+
+/** [groups] with only the sessions whose title, ID or directory holds [query]. */
+private fun filtered(
+    groups: List<KeptIn>,
+    query: String,
+): List<KeptIn> {
+    val q = query.trim()
+    if (q.isEmpty()) return groups
+    return groups.mapNotNull { group ->
+        val inDir = group.cwd.contains(q, ignoreCase = true)
+        val sessions =
+            group.sessions.filter {
+                inDir || it.id.contains(q, ignoreCase = true) || it.title?.contains(q, ignoreCase = true) == true
+            }
+        if (sessions.isEmpty()) null else group.copy(sessions = sessions)
+    }
+}
+
+/** A directory typed to narrow the listing to: what a listing cut short leaves out may be there. */
+@Composable
+private fun Narrow(onNarrow: (String) -> Unit) {
+    var dir by remember { mutableStateOf("") }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Note(stringResource(R.string.import_more))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                dir,
+                onValueChange = { dir = it },
+                placeholder = { Text(stringResource(R.string.import_narrow_hint)) },
+                singleLine = true,
+                textStyle = CodeStyle,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { onNarrow(dir.trim()) }, enabled = dir.isNotBlank()) {
+                Text(stringResource(R.string.import_narrow))
+            }
+        }
     }
 }
 
@@ -143,6 +230,7 @@ private fun KeptRow(
     session: AgentSession,
     importing: Boolean,
     enabled: Boolean,
+    failed: String?,
     onClick: () -> Unit,
 ) {
     Row(
@@ -166,6 +254,14 @@ private fun KeptRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            // Said where it happened; a tap tries again.
+            failed?.let {
+                Text(
+                    stringResource(R.string.import_failed_row, it),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         }
         Spacer(Modifier.width(12.dp))
         when {

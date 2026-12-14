@@ -377,6 +377,7 @@ where
         (peer, id): (u64, u32),
         agent: String,
         agent_session: String,
+        only: Option<String>,
     ) -> Result<(), Refusal> {
         // A new session, as one a client creates: it needs no scan of the
         // live workers first.
@@ -405,7 +406,7 @@ where
         };
         let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
         tokio::spawn(async move {
-            let done = import(&launch, &agent_session, &root, &index).await;
+            let done = import(&launch, (&agent_session, only), &root, &index).await;
             let _ = msgs.send(Msg::Imported(Box::new(ImportEnded {
                 to: (peer, id),
                 key,
@@ -752,7 +753,7 @@ pub(super) enum Imported {
 /// further directories are the listing's, never a client's.
 async fn import(
     launch: &Launch,
-    agent_session: &str,
+    (agent_session, only): (&str, Option<String>),
     root: &store_sqlite::StoreRoot,
     index: &store_sqlite::SqliteIndexStore,
 ) -> Result<Imported, Refusal> {
@@ -765,7 +766,15 @@ async fn import(
         return Ok(Imported::Already(entry.id));
     }
     let agent = &launch.agent;
-    let listed = match crate::launch::list(&launch.worker, root.path(), None, &launch.command).await
+    // Checked against the agent's own listing, narrowed as the client's
+    // was: a session past a whole listing's cap is in its directory's.
+    let listed = match crate::launch::list(
+        &launch.worker,
+        root.path(),
+        only.as_deref(),
+        &launch.command,
+    )
+    .await
     {
         Ok(Listing::Listed { sessions, complete }) => sessions
             .into_iter()

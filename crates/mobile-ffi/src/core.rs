@@ -1103,8 +1103,9 @@ impl CollieCore {
         self.ask(host, Ask::Importable { agent, only })
     }
 
-    /// Makes a session of `host`'s of one `agent` keeps, with its history;
-    /// answered with the session, once it is live.
+    /// Makes a session of `host`'s of one `agent` keeps, with its history
+    /// (`only`: the directory its listing was narrowed to); answered with
+    /// the session, once it is live.
     ///
     /// # Errors
     /// An unknown host.
@@ -1113,12 +1114,14 @@ impl CollieCore {
         host: &str,
         agent: String,
         agent_session: String,
+        only: Option<String>,
     ) -> Result<u64, CoreError> {
         self.ask(
             host,
             Ask::Import {
                 agent,
                 agent_session,
+                only,
             },
         )
     }

@@ -256,8 +256,9 @@ where
             Request::Import {
                 agent,
                 agent_session,
+                only,
             } => {
-                if let Err(why) = self.import((peer, id), agent, agent_session) {
+                if let Err(why) = self.import((peer, id), agent, agent_session, only) {
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }

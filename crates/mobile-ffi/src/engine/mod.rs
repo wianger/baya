@@ -98,6 +98,7 @@ pub enum Ask {
     Import {
         agent: String,
         agent_session: String,
+        only: Option<String>,
     },
     /// A page of what a session changed in its workspace.
     Changes {
@@ -1092,9 +1093,11 @@ impl<D: Dialer> State<D> {
             Ask::Import {
                 agent,
                 agent_session,
+                only,
             } => Request::Import {
                 agent,
                 agent_session,
+                only,
             },
             Ask::Resolve {
                 session,

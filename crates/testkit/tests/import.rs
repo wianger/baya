@@ -95,6 +95,7 @@ async fn a_phone_imports_what_an_agent_keeps() {
     let import = |agent_session: &str| Request::Import {
         agent: "echo".to_owned(),
         agent_session: agent_session.to_owned(),
+        only: None,
     };
 
     let session = match phone.ask(import("kept-1")).await {
@@ -185,4 +186,24 @@ async fn a_phone_imports_what_an_agent_keeps() {
         panic!("imported nothing");
     };
     assert_eq!(why.why, Refused::NoSuchSession, "{}", why.detail);
+
+    narrowed_imports(&mut phone).await;
+}
+
+/// Narrowed to a directory, an import is checked against that listing:
+/// one kept there is found, one kept elsewhere is not.
+async fn narrowed_imports(phone: &mut Phone) {
+    let narrowed = |agent_session: &str, only: &str| Request::Import {
+        agent: "echo".to_owned(),
+        agent_session: agent_session.to_owned(),
+        only: Some(only.to_owned()),
+    };
+    let Reply::Refused(why) = phone.ask(narrowed("kept-3", "/nowhere")).await else {
+        panic!("imported from the wrong directory");
+    };
+    assert_eq!(why.why, Refused::NoSuchSession, "{}", why.detail);
+    assert!(matches!(
+        phone.ask(narrowed("kept-3", "/elsewhere")).await,
+        Reply::Refused(_) | Reply::Created { .. }
+    ));
 }

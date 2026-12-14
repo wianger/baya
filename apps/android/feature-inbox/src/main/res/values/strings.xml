@@ -52,7 +52,7 @@
     <string name="import_close_first">Close the session in the agent\'s own app first: both would write to it.</string>
     <string name="import_asking">Asking the agent…</string>
     <string name="import_none">This agent keeps no sessions of its own.</string>
-    <string name="import_more">The agent keeps more sessions than it could list at once.</string>
+    <string name="import_more">The agent keeps more sessions than it could list at once: narrow to the directory one is in.</string>
     <string name="import_undated">No date</string>
     <string name="import_imported">Imported</string>
     <string name="inbox_by_host">By host</string>
@@ -86,5 +86,15 @@
     <plurals name="run_files">
         <item quantity="one">in %d file</item>
         <item quantity="other">in %d files</item>
+    </plurals>
+    <string name="import_search">Search these sessions</string>
+    <string name="import_narrowed">In %1$s</string>
+    <string name="import_all">All</string>
+    <string name="import_narrow">Narrow</string>
+    <string name="import_narrow_hint">A directory, e.g. /home/me/project</string>
+    <string name="import_failed_row">%1$s · tap to try again</string>
+    <plurals name="import_show_more">
+        <item quantity="one">Show %1$d more</item>
+        <item quantity="other">Show %1$d more</item>
     </plurals>
 </resources>

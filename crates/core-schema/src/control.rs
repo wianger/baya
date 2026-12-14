@@ -72,11 +72,13 @@ pub enum Request {
     Importable { agent: String, only: Option<String> },
     /// A client makes a session of one its agent keeps, with its history:
     /// where it works and what it is called are the agent's own listing's
-    /// on the host. Answered with [`Reply::Created`] once it is live, or
-    /// at once with the session it already is.
+    /// on the host (`only`: as it lists one directory's, for a session
+    /// past what a whole listing holds). Answered with [`Reply::Created`]
+    /// once it is live, or at once with the session it already is.
     Import {
         agent: String,
         agent_session: String,
+        only: Option<String>,
     },
     /// What the session changed in its workspace since its base: its files
     /// as they are now, a page of them; with `more_of`, the next page of

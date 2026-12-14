@@ -317,7 +317,8 @@ class Collie private constructor(
         host: String,
         agent: String,
         agentSession: String,
-    ) = ask { core.import(host, agent, agentSession) }
+        only: String? = null,
+    ) = ask { core.import(host, agent, agentSession, only) }
 
     /**
      * A page of what [session] changed in its workspace: the first with [at] null, the next with

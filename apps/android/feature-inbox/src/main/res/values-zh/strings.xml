@@ -79,4 +79,13 @@
     <plurals name="run_files">
         <item quantity="other">共 %d 个文件</item>
     </plurals>
+    <string name="import_search">搜索这些会话</string>
+    <string name="import_narrowed">仅 %1$s</string>
+    <string name="import_all">全部</string>
+    <string name="import_narrow">缩小</string>
+    <string name="import_narrow_hint">目录，例如 /home/me/project</string>
+    <string name="import_failed_row">%1$s · 点按重试</string>
+    <plurals name="import_show_more">
+        <item quantity="other">再显示 %1$d 个</item>
+    </plurals>
 </resources>
