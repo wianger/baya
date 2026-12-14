@@ -375,6 +375,18 @@ Refined before building (Claude's proposal, GPT against the code, Gemini on the 
 
 Decided against: links only (ACP prefers embedded content and the adapters only turn a link into a Markdown reference); viewing limited to the workspace (taps on toolchain, build and `/tmp` paths agents name are legitimate); shipping every path to the client (bandwidth, memory); a desktop viewer (the user has an editor beside it); chunked highlighting (breaks multi-line syntax).
 
+### G-6 Agents run by hand in terminals (the user asked; Claude, GPT and Gemini decided 2026-12-19)
+
+The user's report: an agent started by hand in a terminal on the phone never shows in the Inbox. Measured: hc already reports each terminal's foreground program (pid, name, argv, cwd, every 500 ms, with change events); term-herdr dropped it. hc gives up when it cannot read the process's directory (GPT found Codex does this, as sandboxed programs make themselves non-dumpable).
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☑ | `TermInfo` carries the terminal's root `pid` and its `foreground`; hc's `foreground` events are folded (the record itself, or null); on Linux, when hc has none for a live terminal, the foreground process group of the root's session is read from `/proc` | `core-ports`, `term-herdr` | unit, real hc (a shell's program and back, a non-dumpable program) |
+| ☑ | collied knows agents' commands by the program or the script an interpreter runs (`node …/codex.js`, `…/claude-code/cli.js`); terminals of Collie's own sessions (`collie.session`) and ended ones are not counted; `TermEntry.agent{program, cwd}` | `collied`, `core-schema` | unit, e2e |
+| ☑ | Phone: the Inbox follows every linked host's terminals and lists each such agent as its own kind of row (its directory, command, host, terminal, the status the program reports or "running"), live so first; tapping opens the terminal. No chat, approvals or unread counts are made up for it. Desktop: a terminal's name leads with what its shell runs | `apps/android`, `desktop-tui` | Android build and lint, manual |
+
+Decided against: importing them automatically (would race the agent still writing its own session, and floods the Inbox with throwaway runs); listing the agents' own histories from ACP `session/list` in the background (stale, costly, and not "running"); telling an agent's session from its directory or timestamps; reading titles, screens or the agents' record files; status guessed from output. Import stays the deliberate way in, after the agent is closed.
+
 ### G-5 Terminal images, Kitty graphics (Claude's proposal and measurements, GPT against the code and Ghostty, Gemini on the design; agreed 2026-12-14)
 
 Measured with hc 0.1.23: programs see `TERM_PROGRAM=ghostty`; hc answers no graphics query (DA1 only), so query-first tools (`kitty icat`) send nothing while environment-detecting ones (yazi, chafa, timg) do; hc reports 10×20 px cells; after its replay hc forwards raw output, APC included; its repaint (attach, resize, dropped backlog: `CAN, DECSTR, …, CSI 2J`) deletes direct placements in the pinned Ghostty, while virtual placements survive and hc reproduces their placeholder cells exactly. The pinned Ghostty (a887df42) mishandles relative placements, retransmission, `d=r`, deletes during an upload, RIS limits, exact-quota eviction and pruned pins, and has no animation; libghostty-vt 1.1.0 fixes all of them and resolves virtual and relative placements in a render-state image iterator.

@@ -110,6 +110,7 @@ internal fun TermView.toTerminal() =
         rows = rows.toInt(),
         status = status,
         ended = ended,
+        agent = agent?.let { TerminalAgent(it.program, it.cwd) },
     )
 
 internal fun BlockView.toBlock(host: String): Block =

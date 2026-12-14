@@ -53,7 +53,7 @@ impl State {
 
     fn changed(&mut self, id: TermId) {
         if let Some(term) = self.terms.get(&id) {
-            let event = TermEvent::Upsert(term.info.clone());
+            let event = TermEvent::Upsert(Box::new(term.info.clone()));
             self.publish(&event);
         }
     }
@@ -147,6 +147,19 @@ impl FakeTerminalRuntime {
             let _ = waiter.send(TermWait::Exited(exit.clone()));
         }
         term.info.state = TermState::Finished(exit);
+        term.info.pid = None;
+        term.info.foreground = None;
+        state.changed(id);
+    }
+
+    /// Sets what runs in the terminal's foreground, as hc reports it.
+    ///
+    /// # Panics
+    /// If the terminal does not exist.
+    pub fn set_foreground(&self, id: TermId, foreground: Option<core_ports::Foreground>) {
+        let mut state = self.state();
+        let term = state.terms.get_mut(&id).expect("unknown terminal");
+        term.info.foreground = foreground;
         state.changed(id);
     }
 }
@@ -224,6 +237,8 @@ impl TerminalRuntime for FakeTerminalRuntime {
             rows: spec.rows,
             status: None,
             state: TermState::Live,
+            pid: None,
+            foreground: None,
         };
         state.terms.insert(
             info.id,

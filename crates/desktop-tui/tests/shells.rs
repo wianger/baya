@@ -265,6 +265,8 @@ fn keys_follow_the_screens_modes() {
         rows: 1,
         status: None,
         state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
     }));
     assert_eq!(
         desk.key(key(KeyCode::Up)),

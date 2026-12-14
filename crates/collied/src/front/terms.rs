@@ -343,6 +343,7 @@ fn entry(info: &TermInfo) -> TermEntry {
                 (None, None) => exit.reason.clone(),
             }),
         },
+        agent: super::term_agents::agent(info),
     }
 }
 
@@ -372,7 +373,7 @@ where
                             known = all.into_iter().map(|t| (t.id, t)).collect();
                         }
                         Ok(Some(TermEvent::Upsert(info))) => {
-                            known.insert(info.id, info);
+                            known.insert(info.id, *info);
                         }
                         Ok(Some(TermEvent::Removed(id))) => {
                             known.remove(&id);

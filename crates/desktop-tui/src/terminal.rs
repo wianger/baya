@@ -13,9 +13,19 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use crate::model::{Desk, Focus};
 use crate::view::border;
 
-/// What a terminal is called: the title its program set, else its name,
-/// else its command line.
+/// What a terminal is called: what its shell runs now, if anything, then
+/// the title its program set, else its name, else its command line.
 fn name(info: &TermInfo) -> String {
+    let called = called(info);
+    match info.foreground.as_ref().filter(|f| Some(f.pid) != info.pid) {
+        Some(running) if !called.starts_with(&running.name) => {
+            format!("{} · {called}", running.name)
+        }
+        _ => called,
+    }
+}
+
+fn called(info: &TermInfo) -> String {
     if !info.title.trim().is_empty() {
         info.title.trim().to_owned()
     } else if let Some(name) = &info.name {

@@ -118,7 +118,7 @@ impl HerdrEvents {
         if matches!(event.kind.as_str(), "created" | "restarted") {
             let info = wire::local(event.data)?;
             self.known.insert(id, info.clone());
-            self.ready.push_back(TermEvent::Upsert(info));
+            self.ready.push_back(TermEvent::Upsert(Box::new(info)));
             return Ok(());
         }
         let Some(info) = self.known.get_mut(&id) else {
@@ -129,6 +129,8 @@ impl HerdrEvents {
                 info.state =
                     TermState::Finished(wire::parse::<Ending>("finished", event.data)?.exit());
                 info.status = None;
+                info.pid = None;
+                info.foreground = None;
             }
             "status" => {
                 #[derive(Deserialize)]
@@ -138,6 +140,12 @@ impl HerdrEvents {
                 info.status = wire::parse::<Data>("status", event.data)?
                     .status
                     .map(|s| s.state);
+            }
+            "foreground" => {
+                // The record itself, or null.
+                let told = wire::parse::<Option<wire::WireForeground>>("foreground", event.data)?;
+                info.foreground =
+                    crate::foreground::of(told.and_then(wire::WireForeground::port), info.pid);
             }
             "title" => {
                 #[derive(Deserialize)]
@@ -162,10 +170,11 @@ impl HerdrEvents {
                 let size = wire::parse::<Data>("size", event.data)?;
                 (info.cols, info.rows) = (size.cols, size.rows);
             }
-            // `lost`, `keep`, `turn`, `foreground`: nothing Collie keeps.
+            // `lost`, `keep`, `turn`: nothing Collie keeps.
             _ => return Ok(()),
         }
-        self.ready.push_back(TermEvent::Upsert(info.clone()));
+        self.ready
+            .push_back(TermEvent::Upsert(Box::new(info.clone())));
         Ok(())
     }
 

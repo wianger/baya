@@ -234,6 +234,17 @@ pub struct TermView {
     pub status: Option<String>,
     /// How it ended, once it did.
     pub ended: Option<String>,
+    /// An agent run by hand in it, now in its foreground.
+    pub agent: Option<TermAgentView>,
+}
+
+/// An agent's own program running in a terminal: not a Collie session.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TermAgentView {
+    /// Its command, as typed (`claude`, `codex`).
+    pub program: String,
+    /// Where it runs now; empty when the host cannot read it.
+    pub cwd: String,
 }
 
 pub(crate) fn term(t: &TermEntry) -> TermView {
@@ -247,6 +258,10 @@ pub(crate) fn term(t: &TermEntry) -> TermView {
         rows: t.rows,
         status: t.status.clone(),
         ended: t.ended.clone(),
+        agent: t.agent.as_ref().map(|a| TermAgentView {
+            program: a.program.clone(),
+            cwd: a.cwd.clone(),
+        }),
     }
 }
 

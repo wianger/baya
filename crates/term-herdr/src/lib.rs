@@ -16,6 +16,7 @@
 mod attach;
 mod connection;
 mod events;
+mod foreground;
 mod frame;
 mod wire;
 

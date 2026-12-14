@@ -220,7 +220,7 @@ async fn follow<R: TerminalRuntime>(runtime: Arc<R>, news: mpsc::UnboundedSender
                         }
                     }
                     Ok(Some(TermEvent::Upsert(info))) => {
-                        let _ = news.send(News::Changed(info));
+                        let _ = news.send(News::Changed(*info));
                     }
                     Ok(Some(TermEvent::Removed(id))) => {
                         let _ = news.send(News::Removed(id));

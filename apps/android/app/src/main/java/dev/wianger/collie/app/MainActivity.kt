@@ -425,7 +425,8 @@ private fun Home(
         Crossfade(tab, Modifier.padding(inset).consumeWindowInsets(inset), tween(TAB_FADE_MS), label = "tab") {
             saved.SaveableStateProvider(it.name) {
                 when (it) {
-                    Tab.Inbox -> InboxScreen(collie, onOpen = openSession, onOpenRun = openRun)
+                    Tab.Inbox ->
+                        InboxScreen(collie, onOpen = openSession, onOpenRun = openRun, onOpenTerminal = openTerminal)
                     Tab.Terminals -> TerminalsScreen(collie, onOpen = openTerminal)
                     Tab.Hosts -> HostsScreen(collie, onDesktop = openDesktop, onLicences = openLicences)
                 }

@@ -113,6 +113,19 @@ pub struct TermEntry {
     pub status: Option<String>,
     /// How it ended; `None` while it runs.
     pub ended: Option<String>,
+    /// An agent run by hand in it, in its foreground now.
+    pub agent: Option<TermAgent>,
+}
+
+/// An agent's own program running in a terminal, started there by hand: not
+/// a Collie session (its conversation is the agent's own), listed so it
+/// can be found and opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermAgent {
+    /// The agent's command, as typed (`claude`, `codex`).
+    pub program: String,
+    /// Where it runs now; empty when the host cannot read it.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

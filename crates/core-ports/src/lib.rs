@@ -321,6 +321,23 @@ pub struct TermInfo {
     /// if it reports one.
     pub status: Option<String>,
     pub state: TermState,
+    /// The process the terminal started, while it runs.
+    pub pid: Option<u32>,
+    /// What runs in it right now (a shell's program, or the shell), while
+    /// it runs and the runtime can tell.
+    pub foreground: Option<Foreground>,
+}
+
+/// The program in a terminal's foreground.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreground {
+    /// The leader of the foreground process group.
+    pub pid: u32,
+    /// Its name as the OS has it (`node`, `vim`, `bash`).
+    pub name: String,
+    pub argv: Vec<String>,
+    /// Its working directory now; empty when it cannot be read.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,7 +392,7 @@ pub enum TermEvent {
     /// the subscriber fell behind.
     Reset(Vec<TermInfo>),
     /// A terminal appeared or changed.
-    Upsert(TermInfo),
+    Upsert(Box<TermInfo>),
     Removed(TermId),
 }
 

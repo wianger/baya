@@ -728,6 +728,46 @@ async fn phones_run_share_and_kill_a_terminal() {
     );
 }
 
+/// An agent run by hand in a terminal is listed with it, from what the
+/// terminal runs now: here a program called `claude`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn an_agent_run_in_a_terminal_is_listed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let core = Isolated::start("agents");
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let _logs = Logs(root.clone());
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    // Not exec'd: the process keeps the script's name.
+    std::fs::write(&claude, "#!/bin/sh\nsleep 600\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone(), None).await;
+    let phone = Phone::connect(1, host, &peers).await;
+    let mut ch2 = Ch2::of(&phone);
+    ch2.send(&TermUp::List).await;
+    ch2.listed(<[TermEntry]>::is_empty).await;
+    let cwd = core.root().to_string_lossy().into_owned();
+    let argv = vec![claude.to_string_lossy().into_owned()];
+    ch2.send(&TermUp::Run {
+        id: 1,
+        cwd: cwd.clone(),
+        argv,
+        cols: 40,
+        rows: 10,
+    })
+    .await;
+    let listed = ch2.listed(|t| t.iter().any(|e| e.agent.is_some())).await;
+    let agent = listed.iter().find_map(|e| e.agent.clone()).unwrap();
+    assert_eq!(agent.program, "claude");
+    assert_eq!(agent.cwd, cwd);
+}
+
 /// A picker's queries find the session's files, ignored ones left out,
 /// and see files made since once a turn has ended; a prompt mentioning
 /// what is not there is refused.

@@ -9,8 +9,8 @@ use std::time::Duration;
 use core_ports::{
     AttachEvent, BlobStore, Channel, CloseReason, Duplex, EventStore, FrameSink as _,
     FrameSource as _, IndexStore, LinkEnd, PortError, RunSpec, SessionEntry, SessionMeta,
-    SessionOrigin, SplitDuplex as _, TermAttachment, TermEvent, TermEvents, TermInfo, TermState,
-    TermWait, TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
+    SessionOrigin, SplitDuplex as _, TermAttachment, TermEvent, TermEvents, TermState, TermWait,
+    TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
@@ -724,7 +724,7 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
     event_about(
         &mut events,
         id,
-        |e| matches!(e, TermEvent::Upsert(TermInfo { labels, .. }) if labels.contains_key("k")),
+        |e| matches!(e, TermEvent::Upsert(info) if info.labels.contains_key("k")),
     )
     .await;
 
@@ -746,10 +746,7 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
     event_about(&mut events, id, |e| {
         matches!(
             e,
-            TermEvent::Upsert(TermInfo {
-                state: TermState::Finished(_),
-                ..
-            })
+            TermEvent::Upsert(info) if matches!(info.state, TermState::Finished(_))
         )
     })
     .await;

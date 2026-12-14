@@ -87,6 +87,7 @@ import dev.wianger.collie.core.Run
 import dev.wianger.collie.core.SearchHit
 import dev.wianger.collie.core.SessionSummary
 import dev.wianger.collie.core.Stage
+import dev.wianger.collie.core.Terminal
 import dev.wianger.collie.core.describe
 import dev.wianger.collie.core.reach
 import dev.wianger.collie.ui.BreathingDot
@@ -115,8 +116,10 @@ fun InboxScreen(
     collie: Collie,
     onOpen: (host: String, session: String) -> Unit,
     onOpenRun: (host: String, run: String) -> Unit,
+    onOpenTerminal: (host: String, terminal: Int) -> Unit,
 ) {
     val live by collie.inbox.collectAsStateWithLifecycle()
+    val terminals by collie.terminals.collectAsStateWithLifecycle()
     val liveRuns by collie.runs.collectAsStateWithLifecycle()
     val approvals by collie.approvals.collectAsStateWithLifecycle()
     val hosts by collie.hosts.collectAsStateWithLifecycle()
@@ -130,8 +133,19 @@ fun InboxScreen(
         runs = liveRuns
     }
     val labels = remember(hosts.hosts) { hosts.hosts.associate { it.id to it.label } }
+    // Agents run by hand in terminals are found through every host's terminals.
+    val linked = hosts.hosts.filter { it.linked }.map { it.id }
+    LaunchedEffect(linked) { linked.forEach { collie.followTerminals(it) } }
+    val inTerminals =
+        remember(terminals) {
+            terminals.flatMap { (host, listed) ->
+                listed.terminals
+                    .filter { it.agent != null && it.ended == null }
+                    .map { Listed.InTerminal(host, it) }
+            }
+        }
     val byId = remember(sessions) { sessions.associateBy { it.host to it.id } }
-    val listed = remember(sessions, runs) { listed(sessions, runs) }
+    val listed = remember(sessions, runs, inTerminals) { inTerminals + listed(sessions, runs) }
     val groups =
         remember(listed, hosts.hosts, labels) {
             hostsOf(listed, hosts.hosts, labels).map { heading ->
@@ -270,7 +284,7 @@ fun InboxScreen(
                             )
                         }
                         if (recent) {
-                            sessionCard(listed, labels, onOpen, onOpenRun)
+                            sessionCard(listed, labels, onOpen, onOpenRun, onOpenTerminal)
                         } else {
                             for ((heading, own) in groups) {
                                 item(key = "h:${heading.id}") {
@@ -283,7 +297,7 @@ fun InboxScreen(
                                                 .padding(top = 18.dp, bottom = 8.dp),
                                     )
                                 }
-                                sessionCard(own, null, onOpen, onOpenRun)
+                                sessionCard(own, null, onOpen, onOpenRun, onOpenTerminal)
                             }
                         }
                     }
@@ -340,6 +354,15 @@ private sealed interface Listed {
         override val key get() = "r:${run.host}:${run.id}"
         override val at get() = maxOf(run.createdAtMs, members.maxOfOrNull { it.updatedAtMs } ?: 0)
     }
+
+    /** An agent run by hand in a terminal: live now, so first. */
+    data class InTerminal(
+        override val host: String,
+        val terminal: Terminal,
+    ) : Listed {
+        override val key get() = "t:$host:${terminal.id}"
+        override val at get() = Long.MAX_VALUE
+    }
 }
 
 /** Sessions and runs, the latest first; a known run's members only within it. */
@@ -371,6 +394,7 @@ private fun LazyListScope.sessionCard(
     labels: Map<String, String>?,
     onOpen: (String, String) -> Unit,
     onOpenRun: (String, String) -> Unit,
+    onOpenTerminal: (String, Int) -> Unit,
 ) {
     listed.forEachIndexed { index, entry ->
         // Keyed the same in either grouping, so switching glides the rows rather than replacing them.
@@ -388,6 +412,10 @@ private fun LazyListScope.sessionCard(
                         SessionRow(entry.session, labels?.get(entry.host)) { onOpen(entry.host, entry.session.id) }
                     is Listed.Grouped ->
                         RunRow(entry, labels?.get(entry.host)) { onOpenRun(entry.host, entry.run.id) }
+                    is Listed.InTerminal ->
+                        TerminalAgentRow(entry.terminal, labels?.get(entry.host)) {
+                            onOpenTerminal(entry.host, entry.terminal.id)
+                        }
                 }
             }
         }
@@ -667,6 +695,64 @@ private fun HostHeading(
                 color = MaterialTheme.colorScheme.tertiary,
             )
         }
+    }
+}
+
+/**
+ * An agent run by hand in a terminal: its command, the terminal, where it runs and what it says it
+ * is doing. It is not a session: opening it opens the terminal.
+ */
+@Composable
+private fun TerminalAgentRow(
+    terminal: Terminal,
+    host: String?,
+    onClick: () -> Unit,
+) {
+    val colors = Tokens.colors
+    val agent = terminal.agent ?: return
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(10.dp), contentAlignment = Alignment.Center) {
+            if (terminal.status == "working") BreathingDot(colors.live) else StatusDot(colors.idle)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                agent.cwd
+                    .trimEnd('/', '\\')
+                    .substringAfterLast('/')
+                    .substringAfterLast('\\')
+                    .ifEmpty { agent.program },
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                listOfNotNull(
+                    agent.program,
+                    host,
+                    stringResource(R.string.inbox_in_terminal, terminal.id),
+                    terminal.status ?: stringResource(R.string.inbox_running),
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = JetBrainsMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Icon(
+            painterResource(Icons.drawable.ic_square_terminal),
+            null,
+            Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.outline,
+        )
     }
 }
 

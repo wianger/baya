@@ -151,6 +151,59 @@ async fn events_carry_whole_records() {
     runtime.kill(id).await.unwrap();
 }
 
+/// What runs in a shell's foreground is told as it changes: the program
+/// typed, then the shell again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreground_program_follows_what_the_shell_runs() {
+    let core = Isolated::start("foreground");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let mut events = runtime.events().await.unwrap();
+    let info = runtime
+        .run(spec(["sh".to_owned()].to_vec(), &core))
+        .await
+        .unwrap();
+    assert!(info.pid.is_some(), "{info:?}");
+    let id = info.id;
+    let mut attached = runtime.attach(id, 0).await.unwrap();
+    attached.input(b"sleep 600\r".to_vec()).await.unwrap();
+    let sleeping = foreground_named(&mut events, id, "sleep").await;
+    assert_eq!(sleeping.argv, ["sleep", "600"]);
+    assert_eq!(sleeping.cwd, core.root().to_string_lossy());
+    // The listing says the same.
+    let listed = runtime.get(id).await.unwrap().foreground.unwrap();
+    assert_eq!(listed.name, "sleep");
+    attached.input(b"\x03".to_vec()).await.unwrap();
+    foreground_named(&mut events, id, "sh").await;
+    // A program whose directory cannot be read (as a sandboxed agent makes
+    // itself): hc gives up on it, the process group still says who it is.
+    let hidden = b"python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(600)'\r";
+    attached.input(hidden.to_vec()).await.unwrap();
+    let python = foreground_named(&mut events, id, "python3").await;
+    assert_eq!(python.argv[0], "python3");
+    runtime.kill(id).await.unwrap();
+}
+
+/// The foreground of `id` once a program called `name` runs there.
+#[cfg(unix)]
+async fn foreground_named(
+    events: &mut term_herdr::HerdrEvents,
+    id: core_schema::ids::TermId,
+    name: &str,
+) -> core_ports::Foreground {
+    patiently(name, async {
+        loop {
+            if let Some(TermEvent::Upsert(info)) = events.next().await.unwrap()
+                && info.id == id
+                && let Some(foreground) = info.foreground.filter(|f| f.name == name)
+            {
+                return foreground;
+            }
+        }
+    })
+    .await
+}
+
 /// A connection that ends (here: the core stopped) is replaced on the next
 /// call, which starts the core again.
 #[tokio::test(flavor = "multi_thread")]

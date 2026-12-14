@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use core_ports::{PortError, PortResult, TermExit, TermInfo, TermState};
+use core_ports::{Foreground, PortError, PortResult, TermExit, TermInfo, TermState};
 use core_schema::ids::TermId;
 use serde::Deserialize;
 use serde_json::Value;
@@ -95,6 +95,30 @@ pub(crate) struct Terminal {
     state: String,
     #[serde(flatten)]
     ending: Ending,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    foreground: Option<WireForeground>,
+}
+
+/// hc's `Foreground` record.
+#[derive(Debug, Deserialize)]
+pub(crate) struct WireForeground {
+    pid: i32,
+    name: String,
+    argv: Vec<String>,
+    cwd: String,
+}
+
+impl WireForeground {
+    pub(crate) fn port(self) -> Option<Foreground> {
+        Some(Foreground {
+            pid: u32::try_from(self.pid).ok()?,
+            name: self.name,
+            argv: self.argv,
+            cwd: self.cwd,
+        })
+    }
 }
 
 impl Terminal {
@@ -113,6 +137,9 @@ impl Terminal {
                 )));
             }
         };
+        let live = matches!(state, TermState::Live);
+        let pid = self.pid.filter(|_| live);
+        let foreground = crate::foreground::of(self.foreground.and_then(WireForeground::port), pid);
         Ok(Some(TermInfo {
             id,
             name: self.name,
@@ -124,6 +151,8 @@ impl Terminal {
             rows: self.rows,
             status: self.status.map(|s| s.state),
             state,
+            pid,
+            foreground,
         }))
     }
 }
@@ -151,6 +180,24 @@ pub(crate) fn locals(records: Value) -> PortResult<Vec<TermInfo>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_foreground_record_is_read_as_hc_sends_it() {
+        let told = json!({"pid": 42, "name": "codex", "argv": ["codex"], "cwd": "/w"});
+        let read = parse::<Option<WireForeground>>("foreground", told)
+            .unwrap()
+            .and_then(WireForeground::port)
+            .unwrap();
+        assert_eq!(
+            (read.pid, read.name.as_str(), read.cwd.as_str()),
+            (42, "codex", "/w")
+        );
+        assert!(
+            parse::<Option<WireForeground>>("foreground", json!(null))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn addresses_are_hcs() {
