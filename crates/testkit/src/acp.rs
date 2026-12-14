@@ -45,6 +45,9 @@ pub struct Script {
     /// As v2, how many times it says a replay is complete when it is not
     /// once (as ACP has it): `Some(0)` never, `Some(2)` twice.
     pub replay_marks: Option<u8>,
+    /// V2 only. Fail the first prompt before insertion. Report idle now,
+    /// but withhold its JSON-RPC error until the next prompt arrives.
+    pub late_first_refusal: bool,
 }
 
 /// A session the fake keeps itself.
@@ -185,6 +188,7 @@ where
         lines: BufReader::new(reader),
         writer,
         later: VecDeque::new(),
+        refused: None,
         next_id: 0,
         log: Log::default(),
         cwd: String::new(),
@@ -217,6 +221,7 @@ struct Agent<'a, R, W> {
     writer: W,
     /// Read while waiting for something else.
     later: VecDeque<Message>,
+    refused: Option<Value>,
     next_id: u64,
     log: Log,
     cwd: String,
@@ -533,7 +538,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
     async fn prompt(&mut self, id: Value, params: Value) -> io::Result<()> {
         let prompt = params.get("prompt").cloned().unwrap_or(Value::Null);
         self.log.prompts.push(prompt.clone());
-        if self.protocol == Protocol::V2 {
+        if let Some(first) = self.refused.take() {
+            self.fail_with(first, -32603, "first prompt refused")
+                .await?;
+        }
+        if self.protocol == Protocol::V2
+            && self.script.late_first_refusal
+            && self.log.prompts.len() == 1
+        {
+            self.refused = Some(id.clone());
+            self.state(json!({ "state": "running" })).await?;
+        } else if self.protocol == Protocol::V2 {
             let key = params
                 .get("idempotencyKey")
                 .and_then(Value::as_str)
@@ -561,6 +576,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
             }
         }
         match self.protocol {
+            Protocol::V2 if self.refused.is_some() => {
+                self.state(json!({ "state": "idle", "stopReason": "error",
+                    "error": { "code": -32603, "message": "first prompt refused" }
+                }))
+                .await
+            }
             Protocol::V2 => {
                 self.state(json!({ "state": "idle", "stopReason": stop }))
                     .await

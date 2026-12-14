@@ -470,8 +470,8 @@ impl Core {
                     }));
                 }
             }
-            Canonical::TurnFailed { message } => {
-                if self.running.is_some() {
+            Canonical::TurnFailed { message, turn } => {
+                if self.running.as_ref().is_some_and(|r| r.turn == turn) {
                     self.end_turn(Some(StopReason::Error(Some(message))), now);
                     self.state(StateField::Activity(Activity::Idle { stop: None }));
                     self.start_queued(now);

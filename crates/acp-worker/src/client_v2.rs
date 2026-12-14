@@ -2,6 +2,7 @@
 //! steering are both `session/prompt`, the agent reports its own state, and
 //! every update maps one to one ([`crate::v2`]).
 
+use core_schema::ids::TurnId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -297,7 +298,7 @@ async fn run(
                     return Ok(());
                 };
                 match command {
-                    ToAgent::Prompt { prompts, .. } => {
+                    ToAgent::Prompt { turn, prompts } => {
                         let sent: Vec<_> = prompts
                             .into_iter()
                             .map(|OutPrompt { id, blocks, .. }| {
@@ -312,7 +313,8 @@ async fn run(
                             .collect();
                         let answered = inbound.clone();
                         tokio::spawn(async move {
-                            let refused = refusals(futures::future::join_all(sent).await);
+                            // Of this turn: a refusal heard late ends no later one.
+                            let refused = refusals(turn, futures::future::join_all(sent).await);
                             if !refused.is_empty() {
                                 let _ = answered.send(Inbound::Answered(refused));
                             }
@@ -439,7 +441,7 @@ fn notification(mapper: &Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<C
 /// What the turn becomes when some of the prompts sent for it together
 /// were refused: it failed if all were, and goes on with a warning for
 /// each one refused otherwise.
-fn refusals<T, E: std::fmt::Display>(answers: Vec<Result<T, E>>) -> Vec<Canonical> {
+fn refusals<T, E: std::fmt::Display>(turn: TurnId, answers: Vec<Result<T, E>>) -> Vec<Canonical> {
     let sent = answers.len();
     let refused: Vec<String> = answers
         .into_iter()
@@ -449,7 +451,7 @@ fn refusals<T, E: std::fmt::Display>(answers: Vec<Result<T, E>>) -> Vec<Canonica
         return refused
             .into_iter()
             .next()
-            .map(|message| Canonical::TurnFailed { message })
+            .map(|message| Canonical::TurnFailed { message, turn })
             .into_iter()
             .collect();
     }
@@ -470,6 +472,7 @@ mod tests {
     fn failed(message: &str) -> Canonical {
         Canonical::TurnFailed {
             message: message.to_owned(),
+            turn: TurnId(1),
         }
     }
 
@@ -477,11 +480,14 @@ mod tests {
     fn a_turn_fails_only_when_every_prompt_of_it_was_refused() {
         let ok = || Ok::<(), String>(());
         let no = |why: &str| Err::<(), String>(why.to_owned());
-        assert_eq!(refusals(vec![ok(), ok()]), Vec::new());
-        assert_eq!(refusals(vec![no("busy")]), vec![failed("busy")]);
-        assert_eq!(refusals(vec![no("a"), no("b")]), vec![failed("a")]);
+        assert_eq!(refusals(TurnId(1), vec![ok(), ok()]), Vec::new());
+        assert_eq!(refusals(TurnId(1), vec![no("busy")]), vec![failed("busy")]);
+        assert_eq!(
+            refusals(TurnId(1), vec![no("a"), no("b")]),
+            vec![failed("a")]
+        );
         assert!(matches!(
-            refusals(vec![ok(), no("too large")]).as_slice(),
+            refusals(TurnId(1), vec![ok(), no("too large")]).as_slice(),
             [Canonical::Notice { severity: Severity::Warning, description: Some(d), .. }] if d == "too large"
         ));
     }

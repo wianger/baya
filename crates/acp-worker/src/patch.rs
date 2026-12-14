@@ -9,7 +9,7 @@ use core_schema::event::{
     Severity, StateField, ToolContent, ToolKind, ToolLocation, ToolStatus,
 };
 use core_schema::ids::{
-    AgentTermId, CompactionId, MessageId, PlanId, SubagentId, TermId, ToolCallId,
+    AgentTermId, CompactionId, MessageId, PlanId, SubagentId, TermId, ToolCallId, TurnId,
 };
 
 /// The adapter's handle for a permission request it holds open; given back
@@ -61,9 +61,11 @@ pub enum Canonical {
     Approval(ApprovalPatch),
     /// The agent no longer waits for the answer.
     ApprovalWithdrawn(AgentApproval),
-    /// The agent refused to start the turn's work.
+    /// The agent refused to start the work of turn `turn`: it ends that
+    /// turn, if it is still the one running, and no other.
     TurnFailed {
         message: String,
+        turn: TurnId,
     },
     Subagent(SubagentPatch),
     Notice {
