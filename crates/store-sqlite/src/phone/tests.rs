@@ -61,6 +61,50 @@ fn hosts_keep_seeds_and_hosts() {
     );
 }
 
+/// An address is a host's once the host answered there, across restarts;
+/// forgetting the host takes every such address with it, at once.
+#[test]
+fn a_seed_is_its_hosts_and_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hosts.db");
+    let id = |s| DeviceId::new(s).unwrap();
+    {
+        let mut hosts = PhoneHosts::open(&path).unwrap();
+        for (address, at) in [("desk", 1), ("10.0.0.5", 2), ("lab", 3)] {
+            hosts.add_seed(address, UnixMillis(at)).unwrap();
+        }
+        hosts.bind_seed("desk", id("desk")).unwrap();
+        hosts.bind_seed("10.0.0.5", id("lab")).unwrap();
+        // The address now answers as another host.
+        hosts.bind_seed("10.0.0.5", id("desk")).unwrap();
+        hosts
+            .replace_hosts(
+                &[peer("desk", PeerRole::Host), peer("lab", PeerRole::Host)],
+                UnixMillis(5),
+            )
+            .unwrap();
+    }
+    let mut hosts = PhoneHosts::open(&path).unwrap();
+    assert_eq!(
+        hosts.seed_hosts().unwrap(),
+        [
+            ("10.0.0.5".to_owned(), id("desk")),
+            ("desk".to_owned(), id("desk"))
+        ]
+    );
+    let peers = hosts.hosts().unwrap();
+    hosts
+        .forget_host(
+            id("desk"),
+            &peers,
+            &["desk.tail.ts.net".to_owned()],
+            UnixMillis(6),
+        )
+        .unwrap();
+    assert_eq!(hosts.seeds().unwrap(), ["lab"]);
+    assert_eq!(hosts.hosts().unwrap(), [peer("lab", PeerRole::Host)]);
+}
+
 #[test]
 fn hosts_from_another_build_are_refused() {
     let dir = tempfile::tempdir().unwrap();

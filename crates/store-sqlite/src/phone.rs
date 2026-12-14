@@ -1,8 +1,9 @@
 //! The phone's two stores (design §3), independent of each other, each
 //! with its own layout version:
 //!
-//! - [`PhoneHosts`] (`hosts.db`): the addresses the user added and the
-//!   hosts the Tailnet's hosts told about. Authoritative: a file from
+//! - [`PhoneHosts`] (`hosts.db`): the addresses the user added, each
+//!   pending until a host answers there and that host's from then on, and
+//!   the hosts the Tailnet's hosts told about. Authoritative: a file from
 //!   another build is refused.
 //! - [`Mirror`] (`mirror.db`): each session's events as the phone last
 //!   synced them, by `(host, session)`, and how far they reach without a
@@ -26,14 +27,16 @@ use crate::db::configure;
 use crate::layout::{OpenError, remove_db};
 
 /// Layout version of `hosts.db`.
-pub const HOSTS_DB_VERSION: i32 = 2;
+pub const HOSTS_DB_VERSION: i32 = 3;
 /// Layout version of `mirror.db`.
 pub const MIRROR_DB_VERSION: i32 = 3;
 
 const HOSTS_SCHEMA: &str = "
 CREATE TABLE seed (
     address TEXT PRIMARY KEY,
-    added_at INTEGER NOT NULL
+    added_at INTEGER NOT NULL,
+    -- The host that last answered at it; NULL until one has.
+    host TEXT
 ) STRICT;
 CREATE TABLE host (
     id TEXT PRIMARY KEY,
@@ -209,6 +212,77 @@ impl PhoneHosts {
         self.conn
             .execute("DELETE FROM seed WHERE address = ?1", [address])
             .map(|n| n > 0)
+    }
+
+    /// The addresses the user added that a host has answered at, and the
+    /// host that last did.
+    ///
+    /// # Errors
+    /// The store is unreadable.
+    pub fn seed_hosts(&self) -> rusqlite::Result<Vec<(String, DeviceId)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, host FROM seed WHERE host IS NOT NULL ORDER BY address")?;
+        stmt.query_map([], |r| {
+            let host: String = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                DeviceId::new(&host).map_err(|e| conversion(1, e))?,
+            ))
+        })?
+        .collect()
+    }
+
+    /// `host` answered at `address`, an address the user added: it is that
+    /// host's from now on, whichever host it was before.
+    ///
+    /// # Errors
+    /// The store is unwritable.
+    pub fn bind_seed(&mut self, address: &str, host: DeviceId) -> rusqlite::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE seed SET host = ?2 WHERE address = ?1",
+                params![address, host.as_str()],
+            )
+            .map(drop)
+    }
+
+    /// Forgets `host` at once: what the Tailnet said of it, every address
+    /// the user added that it answered at, and `addresses` (where it was
+    /// reached or said to be), leaving `peers` as the hosts known.
+    ///
+    /// # Errors
+    /// The store is unwritable; then nothing is forgotten.
+    pub fn forget_host(
+        &mut self,
+        host: DeviceId,
+        peers: &[KnownPeer],
+        addresses: &[String],
+        now: UnixMillis,
+    ) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM seed WHERE host = ?1", [host.as_str()])?;
+        for address in addresses {
+            tx.execute("DELETE FROM seed WHERE address = ?1", [address])?;
+        }
+        tx.execute("DELETE FROM host", [])?;
+        for peer in peers
+            .iter()
+            .filter(|p| p.role == PeerRole::Host && p.id != host)
+        {
+            tx.execute(
+                "INSERT INTO host (id, label, addrs, seen_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    peer.id.as_str(),
+                    peer.label,
+                    peer.addrs.join("\n"),
+                    millis(now)?
+                ],
+            )?;
+        }
+        tx.commit()
     }
 
     /// The hosts other hosts told about, by ID.

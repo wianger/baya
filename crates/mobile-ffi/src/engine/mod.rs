@@ -681,6 +681,11 @@ impl<D: Dialer> State<D> {
             .into_iter()
             .map(|p| (p.id, p))
             .collect();
+        let seeded = store
+            .seed_hosts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
         Ok(Self {
             dialer,
             store,
@@ -694,7 +699,7 @@ impl<D: Dialer> State<D> {
             targets: BTreeMap::new(),
             reached: BTreeMap::new(),
             failures: BTreeMap::new(),
-            seeded: BTreeMap::new(),
+            seeded,
             hosts: BTreeMap::new(),
             waiting: BTreeMap::new(),
             approvals: BTreeMap::new(),
@@ -842,16 +847,17 @@ impl<D: Dialer> State<D> {
             return;
         }
         self.drop_link(host, "forgotten");
-        self.seeded.retain(|_, reached| *reached != host);
         self.failures
             .retain(|t, _| !matches!(t, Target::Known { id, .. } if *id == host));
-        let mut addresses = Vec::new();
+        // Every address it answered at, was said to be at, or was reached at.
+        let mut addresses: Vec<String> = self
+            .seeded
+            .iter()
+            .filter(|(_, h)| **h == host)
+            .map(|(a, _)| a.clone())
+            .collect();
         if let Some(peer) = self.known.remove(&host) {
             addresses.extend(peer.addrs);
-            let peers: Vec<KnownPeer> = self.known.values().cloned().collect();
-            if let Err(e) = self.store.replace_hosts(&peers, now()) {
-                log(&format!("forgetting {host}: {e}"));
-            }
         }
         let sessions = match self.hosts.remove(&host) {
             Some(h) => {
@@ -860,8 +866,14 @@ impl<D: Dialer> State<D> {
             }
             None => Vec::new(),
         };
+        let peers: Vec<KnownPeer> = self.known.values().cloned().collect();
+        if let Err(e) = self.store.forget_host(host, &peers, &addresses, now()) {
+            log(&format!("forgetting {host}: {e}"));
+        }
         for address in &addresses {
-            self.forget_seed(address);
+            self.seeds.remove(address);
+            self.failures.remove(&Target::Seed(address.clone()));
+            self.seeded.remove(address);
         }
         if !sessions.is_empty() {
             self.tell(Update::Sessions {
@@ -933,6 +945,17 @@ impl<D: Dialer> State<D> {
             let _ = decide.send(Verdict::Drop);
             return;
         }
+        // Who answers here is known now, whether this link stays or not: an
+        // address is its host's from now on, kept across restarts.
+        self.failures.remove(&target);
+        if let Target::Seed(seed) = &target
+            && self.seeded.insert(seed.clone(), host) != Some(host)
+        {
+            if let Err(e) = self.store.bind_seed(seed, host) {
+                log(&format!("{seed} reached {host}: {e}"));
+            }
+            self.dirty_hosts();
+        }
         if self.hosts.get(&host).is_some_and(|h| h.link.is_some()) {
             let (free, freed) = oneshot::channel();
             self.waiting.entry(host).or_default().push(free);
@@ -945,10 +968,6 @@ impl<D: Dialer> State<D> {
         let address = match &target {
             Target::Seed(address) | Target::Known { address, .. } => address.clone(),
         };
-        self.failures.remove(&target);
-        if let Target::Seed(seed) = &target {
-            self.seeded.insert(seed.clone(), host);
-        }
         self.reached.insert(target, host);
         if self.pace.is_some() {
             (linked.pace)(self.pace);

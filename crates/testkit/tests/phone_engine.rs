@@ -9,7 +9,7 @@
 //!   host says it is on the Tailnet; a linked one is kept while another
 //!   host is linked too.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,8 +34,16 @@ const PHONE: DeviceId = DeviceId::from_static("phone");
 /// another protocol.
 struct Scripted {
     links: mpsc::UnboundedSender<MemTransport>,
+    net: Net,
+}
+
+/// How the test's network answers: addresses not reached, addresses whose
+/// host runs another protocol, and addresses another host answers at.
+#[derive(Clone, Default)]
+struct Net {
     down: Arc<Mutex<BTreeSet<String>>>,
     newer: Arc<Mutex<BTreeSet<String>>>,
+    aliases: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Dialer for Scripted {
@@ -45,16 +53,17 @@ impl Dialer for Scripted {
         &self,
         address: &str,
     ) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
-        if self.down.lock().unwrap().contains(address) {
+        if self.net.down.lock().unwrap().contains(address) {
             return std::future::ready(Err(DialFailure::Failed("down".to_owned())));
         }
-        if self.newer.lock().unwrap().contains(address) {
+        if self.net.newer.lock().unwrap().contains(address) {
             return std::future::ready(Err(DialFailure::VersionMismatch {
                 peer_build: "9.9.9".to_owned(),
             }));
         }
+        let name = self.net.aliases.lock().unwrap().get(address).cloned();
         let (host, phone) = MemTransport::pair(
-            DeviceId::new(address).unwrap(),
+            DeviceId::new(name.as_deref().unwrap_or(address)).unwrap(),
             PHONE,
             core_schema::net::LinkKind::ClientHost,
         );
@@ -199,7 +208,13 @@ fn engine_newer(
     mpsc::UnboundedReceiver<MemTransport>,
     mpsc::UnboundedReceiver<Update>,
 ) {
-    start_engine(dir, Arc::default(), newer)
+    start_engine(
+        dir,
+        Net {
+            newer,
+            ..Net::default()
+        },
+    )
 }
 
 /// [`engine`], the addresses in `down` not reached.
@@ -211,13 +226,18 @@ fn engine_with(
     mpsc::UnboundedReceiver<MemTransport>,
     mpsc::UnboundedReceiver<Update>,
 ) {
-    start_engine(dir, down, Arc::default())
+    start_engine(
+        dir,
+        Net {
+            down,
+            ..Net::default()
+        },
+    )
 }
 
 fn start_engine(
     dir: &std::path::Path,
-    down: Arc<Mutex<BTreeSet<String>>>,
-    newer: Arc<Mutex<BTreeSet<String>>>,
+    net: Net,
 ) -> (
     Engine,
     mpsc::UnboundedReceiver<MemTransport>,
@@ -227,7 +247,7 @@ fn start_engine(
     let mirror = Mirror::open(&dir.join("mirror.db")).unwrap();
     let (links, dialed) = mpsc::unbounded_channel();
     let (tx, updates) = mpsc::unbounded_channel();
-    let engine = Engine::start(Scripted { links, down, newer }, hosts, mirror, move |u| {
+    let engine = Engine::start(Scripted { links, net }, hosts, mirror, move |u| {
         let _ = tx.send(u);
     })
     .unwrap();
@@ -397,6 +417,85 @@ async fn a_host_that_moved_to_another_protocol_is_shown_once_with_why() {
     })
     .await
     .expect("the host never said why");
+    drop(engine);
+}
+
+/// An address the user added that reaches a host already linked is that
+/// host's: forgotten with it, and never dialled again.
+#[tokio::test]
+async fn an_alias_of_a_linked_host_goes_when_the_host_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let net = Net::default();
+    net.aliases
+        .lock()
+        .unwrap()
+        .insert("10.0.0.5".to_owned(), "desk".to_owned());
+    let (engine, mut dialed, mut updates) = start_engine(dir.path(), net);
+    let desk = next_link(&mut dialed).await;
+    let _desk_ch0 = host_says(&desk, Vec::new()).await;
+    hosts_until(&mut updates, |h| linked(h) == [("desk".to_owned(), true)]).await;
+    engine.add_host("10.0.0.5".to_owned());
+    // Reached, it answers as desk, already linked: no second card.
+    let _alias = next_link(&mut dialed).await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Hosts { unreached, .. } = updates.recv().await.unwrap()
+                && unreached.is_empty()
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the alias stayed a card of its own");
+    engine.forget_host(HOST);
+    hosts_until(&mut updates, <[HostState]>::is_empty).await;
+    let stored = PhoneHosts::open(&dir.path().join("hosts.db")).unwrap();
+    assert_eq!(stored.seeds().unwrap(), Vec::<String>::new());
+    // Nothing dials it again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        dialed.try_recv().is_err(),
+        "a forgotten address was dialled"
+    );
+    drop(engine);
+}
+
+/// Where each address the user added leads is kept across restarts: a
+/// host the Tailnet names, not reached now, is one card saying why, and
+/// its address is not listed beside it.
+#[tokio::test]
+async fn after_a_restart_a_host_is_still_shown_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    {
+        let (engine, mut dialed, mut updates) = engine_newer(dir.path(), newer.clone());
+        let desk = next_link(&mut dialed).await;
+        let _desk_ch0 = host_knows(&desk, vec![peer("lab")], Vec::new()).await;
+        let lab = next_link(&mut dialed).await;
+        // lab's word comes last: the Tailnet's hosts are desk.
+        let _lab_ch0 = host_knows(&lab, vec![peer("desk")], Vec::new()).await;
+        let both = [("desk", true), ("lab", true)].map(|(id, l)| (id.to_owned(), l));
+        hosts_until(&mut updates, |h| linked(h) == both).await;
+        drop(engine);
+    }
+    newer.lock().unwrap().insert("desk".to_owned());
+    let (engine, _dialed, mut updates) = engine_newer(dir.path(), newer);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Hosts {
+                hosts, unreached, ..
+            } = updates.recv().await.unwrap()
+                && let Some(desk) = hosts.iter().find(|h| h.id == HOST)
+                && matches!(desk.problem, Some(DialFailure::VersionMismatch { .. }))
+            {
+                assert_eq!(unreached, [], "the address is listed beside its host");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("desk never said why");
     drop(engine);
 }
 
