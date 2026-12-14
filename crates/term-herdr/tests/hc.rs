@@ -181,6 +181,15 @@ async fn the_foreground_program_follows_what_the_shell_runs() {
     attached.input(hidden.to_vec()).await.unwrap();
     let python = foreground_named(&mut events, id, "python3").await;
     assert_eq!(python.argv[0], "python3");
+    attached.input(b"\x03".to_vec()).await.unwrap();
+    foreground_named(&mut events, id, "sh").await;
+    // A pipeline whose first program, the group's leader, is done at once.
+    attached
+        .input(b"true | sleep 600\r".to_vec())
+        .await
+        .unwrap();
+    let rest = foreground_named(&mut events, id, "sleep").await;
+    assert_eq!(rest.argv, ["sleep", "600"]);
     runtime.kill(id).await.unwrap();
 }
 
