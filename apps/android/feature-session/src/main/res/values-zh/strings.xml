@@ -241,4 +241,5 @@
     <string name="picker_preview">查看</string>
     <string name="changes_view_file">查看整个文件</string>
     <string name="composer_retry">重试</string>
+    <string name="approval_show_all">显示全部</string>
 </resources>

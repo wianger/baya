@@ -258,4 +258,5 @@
     <string name="picker_preview">Look at it</string>
     <string name="changes_view_file">View the whole file</string>
     <string name="composer_retry">Try again</string>
+    <string name="approval_show_all">Show all</string>
 </resources>

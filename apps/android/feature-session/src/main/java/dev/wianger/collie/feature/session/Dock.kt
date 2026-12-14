@@ -42,18 +42,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,6 +82,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -203,6 +209,7 @@ private fun Approvals(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ApprovalPanel(
     approval: Approval,
@@ -245,22 +252,38 @@ private fun ApprovalPanel(
                 }
             }
         }
-        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp)) {
-            approval.summary?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp))
+        // However long the question, its choices stay in reach: the details
+        // take at most a third of the screen and scroll, the whole of them
+        // a tap away.
+        val details = rememberScrollState()
+        val most = with(LocalDensity.current) { (LocalWindowInfo.current.containerSize.height * 0.35f).toDp() }
+        var whole by remember(approval.requestId) { mutableStateOf(false) }
+        Column(
+            Modifier
+                .heightIn(max = most)
+                .verticalScroll(details)
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
+        ) {
+            ApprovalDetails(approval)
+        }
+        if (details.maxValue > 0) {
+            TextButton(onClick = { whole = true }, Modifier.padding(start = 4.dp)) {
+                Text(stringResource(R.string.approval_show_all))
             }
-            approval.command?.let { command ->
+        }
+        if (whole) {
+            ModalBottomSheet(onDismissRequest = { whole = false }) {
                 Column(
                     Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Tokens.colors.inset)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
                 ) {
-                    approval.cwd?.let {
-                        Text(it, style = CodeStyle, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    }
-                    Text("$ $command", style = CodeStyle)
+                    Text(
+                        approval.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+                    ApprovalDetails(approval)
                 }
             }
         }
@@ -288,6 +311,28 @@ private fun ApprovalPanel(
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+    }
+}
+
+/** What an approval asks: its summary, and the command it would run, where. */
+@Composable
+private fun ApprovalDetails(approval: Approval) {
+    approval.summary?.let {
+        Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(bottom = 8.dp))
+    }
+    approval.command?.let { command ->
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Tokens.colors.inset)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            approval.cwd?.let {
+                Text(it, style = CodeStyle, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            }
+            Text("$ $command", style = CodeStyle)
+        }
     }
 }
 
