@@ -439,6 +439,7 @@ fn main() -> ExitCode {
             let config = term_vt::Config {
                 scrollback,
                 generation,
+                capture: true,
             };
             Box::new(term_vt::GhosttyEngine::new(term, cols, rows, config))
         });

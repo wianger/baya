@@ -271,3 +271,25 @@ fn the_alternate_screen_has_its_own_images() {
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].image_width, 10);
 }
+
+/// Pixels are kept for a host only: an engine that draws its own images
+/// keeps none, and a host keeps a bounded number however small they are.
+#[test]
+fn captures_are_a_hosts_and_bounded_by_count() {
+    let mut drawing = engine(20, 5);
+    put(&mut drawing, 1, (1, 1), "");
+    drawing.snapshot();
+    assert_eq!(drawing.captured().len(), 0);
+
+    let mut host = GhosttyEngine::new(TermId(2), 20, 5, Config::new().capturing());
+    for n in 0..400u32 {
+        // One image replaced over and over, each a different grey.
+        let (data, _) = rgb(1, 1, (n % 251) as u8);
+        host.feed(format!("\x1b_Ga=T,i=1,f=24,s=1,v=1,q=2;{data}\x1b\\").as_bytes());
+        host.snapshot();
+    }
+    let captured = host.captured();
+    assert_ne!(captured.len(), 0);
+    assert!(captured.len() <= 256, "{} kept", captured.len());
+    assert_eq!(host.captured().len(), 0, "taken once");
+}

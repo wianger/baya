@@ -209,7 +209,7 @@ async fn a_viewer_that_falls_behind_catches_up() {
             1,
             term_vt::Config {
                 scrollback: 0,
-                generation: 0,
+                ..term_vt::Config::new()
             },
         ),
         fed: 0,

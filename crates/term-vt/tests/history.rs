@@ -11,6 +11,7 @@ use testkit::contract::row_text;
 const CONFIG: Config = Config {
     scrollback: 1 << 20,
     generation: 100,
+    capture: false,
 };
 
 fn engine(cols: u16, rows: u16) -> GhosttyEngine {

@@ -13,7 +13,7 @@
 //! - History's images are fingerprinted when the storage changes, and a
 //!   new fingerprint moves `History::image_rev`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::ids::ImageKey;
@@ -29,10 +29,12 @@ use crate::{CELL_PX, GHOSTTY};
 
 /// The keys of images seen, by image generation, and the pixels of those
 /// keyed since last taken.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Keys {
     by_generation: HashMap<u64, Keyed>,
-    captured: Vec<(ImageKey, TermPixels)>,
+    /// Whether pixels keyed are kept until taken.
+    capture: bool,
+    captured: VecDeque<(ImageKey, TermPixels)>,
     captured_bytes: usize,
 }
 
@@ -47,12 +49,24 @@ struct Keyed {
 /// The most pixels held captured and not yet taken: past it, the oldest
 /// captures go (the image can still be read while the terminal has it).
 const CAPTURED_BYTES: usize = 64 << 20;
+/// The most captures held, however small: an image replaced over and over
+/// is not kept over and over.
+const CAPTURED_COUNT: usize = 256;
 
 /// Generations remembered before they are all forgotten: hashing again is
 /// cheaper than knowing which went.
 const KEYS_KEPT: usize = 4096;
 
 impl Keys {
+    pub(crate) fn new(capture: bool) -> Self {
+        Self {
+            by_generation: HashMap::new(),
+            capture,
+            captured: VecDeque::new(),
+            captured_bytes: 0,
+        }
+    }
+
     /// The key of image `id` at `generation`, unless its pixels are not
     /// all there.
     fn of(&mut self, terminal: &Terminal<'static>, id: u32, generation: u64) -> Option<Keyed> {
@@ -80,11 +94,15 @@ impl Keys {
             self.by_generation.clear();
         }
         self.by_generation.insert(generation, keyed);
-        self.captured_bytes += pixels.pixels.len();
-        self.captured.push((keyed.key, pixels));
-        while self.captured_bytes > CAPTURED_BYTES && !self.captured.is_empty() {
-            let (_, gone) = self.captured.remove(0);
-            self.captured_bytes -= gone.pixels.len();
+        if self.capture {
+            self.captured_bytes += pixels.pixels.len();
+            self.captured.push_back((keyed.key, pixels));
+            while self.captured_bytes > CAPTURED_BYTES || self.captured.len() > CAPTURED_COUNT {
+                let Some((_, gone)) = self.captured.pop_front() else {
+                    break;
+                };
+                self.captured_bytes -= gone.pixels.len();
+            }
         }
         Some(keyed)
     }
@@ -92,7 +110,7 @@ impl Keys {
     /// The pixels keyed since last taken.
     pub(crate) fn take_captured(&mut self) -> Vec<(ImageKey, TermPixels)> {
         self.captured_bytes = 0;
-        std::mem::take(&mut self.captured)
+        std::mem::take(&mut self.captured).into()
     }
 
     /// The pixels of `key`, if the terminal's shown screen still has an

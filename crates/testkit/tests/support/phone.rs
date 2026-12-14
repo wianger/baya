@@ -62,7 +62,12 @@ pub(crate) async fn start_daemon_with(
     };
     let host = daemon.host();
     let engines: Engines = Arc::new(|term, cols, rows| {
-        Box::new(GhosttyEngine::new(term, cols, rows, term_vt::Config::new()))
+        Box::new(GhosttyEngine::new(
+            term,
+            cols,
+            rows,
+            term_vt::Config::new().capturing(),
+        ))
     });
     let front = Front::new(
         LocalIpc,

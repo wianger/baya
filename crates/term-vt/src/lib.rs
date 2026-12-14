@@ -66,16 +66,29 @@ pub struct Config {
     /// numbered by another engine for the same terminal never pass for its
     /// own.
     pub generation: u64,
+    /// Whether the pixels of images keyed are kept for
+    /// [`VtEngine::captured`](core_ports::VtEngine::captured): for a host,
+    /// which serves them to clients; an engine that draws its own images
+    /// reads them when it needs them.
+    pub capture: bool,
 }
 
 impl Config {
-    /// [`DEFAULT_SCROLLBACK`], from generation 0.
+    /// [`DEFAULT_SCROLLBACK`], from generation 0, keeping no captures.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             scrollback: DEFAULT_SCROLLBACK,
             generation: 0,
+            capture: false,
         }
+    }
+
+    /// Keeping the pixels of images keyed, as a host does.
+    #[must_use]
+    pub const fn capturing(mut self) -> Self {
+        self.capture = true;
+        self
     }
 }
 
@@ -487,7 +500,7 @@ impl GhosttyEngine {
             revision,
             image_iter: ImageIterator::new().expect(GHOSTTY),
             placement_iter: PlacementIterator::new().expect(GHOSTTY),
-            keys: images::Keys::default(),
+            keys: images::Keys::new(config.capture),
             images: Vec::new(),
             images_changed_at: 0,
             placements_seen: None,
