@@ -31,4 +31,5 @@
         <item quantity="other">%d 个运行中</item>
     </plurals>
     <string name="hosts_not_reached">未能连接</string>
+    <string name="hosts_not_saved">未保存：%1$s</string>
 </resources>

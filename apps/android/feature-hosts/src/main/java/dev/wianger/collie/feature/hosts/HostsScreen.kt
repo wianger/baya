@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,6 +39,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -46,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Collie
+import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Host
 import dev.wianger.collie.core.Path
 import dev.wianger.collie.core.Unreached
@@ -75,6 +80,7 @@ import dev.wianger.collie.ui.RollingNumber
 import dev.wianger.collie.ui.StatusDot
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import dev.wianger.collie.ui.Collie as Palette
 import dev.wianger.collie.ui.R as Icons
@@ -101,7 +107,23 @@ fun HostsScreen(
     }.collectAsStateWithLifecycle(emptyMap())
     var adding by rememberSaveable { mutableStateOf(false) }
     val empty = state.hosts.isEmpty() && state.unreached.isEmpty()
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val notSaved = stringResource(R.string.hosts_not_saved)
+    // Cards whose edit is being saved: not edited again meanwhile.
+    var saving by remember { mutableStateOf(emptySet<String>()) }
+    val edit = { key: String, save: suspend () -> Got<Unit> ->
+        if (key !in saving) {
+            saving = saving + key
+            scope.launch {
+                val got = save()
+                saving = saving - key
+                if (got is Got.Failed) snackbar.showSnackbar(notSaved.format(got.why))
+            }
+        }
+    }
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.hosts_title), style = MaterialTheme.typography.headlineSmall) },
@@ -135,12 +157,21 @@ fun HostsScreen(
                     desktop = { onDesktop(host.id) },
                     // While another host is linked, it would name this one
                     // again at once: only the last linked can be forgotten.
-                    forget = if (!host.linked || linked == 1) ({ collie.forgetHost(host.id) }) else null,
+                    forget =
+                        if (!host.linked || linked == 1) {
+                            { edit("host/" + host.id) { collie.forgetHost(host.id) } }
+                        } else {
+                            null
+                        },
+                    saving = "host/" + host.id in saving,
                     modifier = Modifier.animateItem(),
                 )
             }
             items(state.unreached, key = { "address/" + it.address }) { unreached ->
-                UnreachedCard(unreached, Modifier.animateItem()) { collie.forgetAddress(unreached.address) }
+                val key = "address/" + unreached.address
+                UnreachedCard(unreached, saving = key in saving, Modifier.animateItem()) {
+                    edit(key) { collie.forgetAddress(unreached.address) }
+                }
             }
             item(key = "version") {
                 // Quiet, but plainly something to tap.
@@ -163,10 +194,8 @@ fun HostsScreen(
         ModalBottomSheet(onDismissRequest = { adding = false }) {
             AddHost(
                 Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp),
-                add = {
-                    collie.addHost(it)
-                    adding = false
-                },
+                add = collie::addHost,
+                added = { adding = false },
             )
         }
     }
@@ -176,7 +205,7 @@ fun HostsScreen(
 @Composable
 private fun FirstHost(
     modifier: Modifier,
-    add: (String) -> Unit,
+    add: suspend (String) -> Got<Unit>,
 ) {
     Column(
         modifier.fillMaxSize().padding(horizontal = 24.dp).imePadding(),
@@ -192,18 +221,37 @@ private fun FirstHost(
         Spacer(Modifier.height(16.dp))
         Text(stringResource(R.string.hosts_empty), style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(24.dp))
-        AddHost(Modifier.fillMaxWidth(), add)
+        AddHost(Modifier.fillMaxWidth(), add, added = {})
     }
 }
 
-/** The address of one host of the Tailnet, and why one is enough. */
+/**
+ * The address of one host of the Tailnet, and why one is enough. It is
+ * saved before [added]; one not saved stays, with why.
+ */
 @Composable
 private fun AddHost(
     modifier: Modifier,
-    add: (String) -> Unit,
+    add: suspend (String) -> Got<Unit>,
+    added: () -> Unit,
 ) {
     var address by rememberSaveable { mutableStateOf("") }
-    val submit = { if (address.isNotEmpty()) add(address) }
+    var saving by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val submit = {
+        if (address.isNotEmpty() && !saving) {
+            saving = true
+            failed = null
+            scope.launch {
+                when (val got = add(address)) {
+                    is Got.Ok -> added()
+                    is Got.Failed -> failed = got.why
+                }
+                saving = false
+            }
+        }
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(stringResource(R.string.hosts_add_title), style = MaterialTheme.typography.titleMedium)
         Text(
@@ -213,8 +261,14 @@ private fun AddHost(
         )
         OutlinedTextField(
             value = address,
-            onValueChange = { address = it.trim() },
+            onValueChange = {
+                address = it.trim()
+                failed = null
+            },
             label = { Text(stringResource(R.string.hosts_address)) },
+            isError = failed != null,
+            supportingText = failed?.let { { Text(stringResource(R.string.hosts_not_saved, it)) } },
+            enabled = !saving,
             placeholder = { Text("100.64.0.1", style = CodeStyle) },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
@@ -222,8 +276,12 @@ private fun AddHost(
             keyboardOptions = CodeKeyboard.copy(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }),
         )
-        Button(onClick = submit, enabled = address.isNotEmpty(), modifier = Modifier.align(Alignment.End)) {
-            Text(stringResource(R.string.hosts_add))
+        Button(onClick = submit, enabled = address.isNotEmpty() && !saving, modifier = Modifier.align(Alignment.End)) {
+            Box(contentAlignment = Alignment.Center) {
+                // The label keeps the button's width while it saves.
+                Text(stringResource(R.string.hosts_add), Modifier.alpha(if (saving) 0f else 1f))
+                if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            }
         }
     }
 }
@@ -274,6 +332,7 @@ private fun HostCard(
     running: Int,
     desktop: () -> Unit,
     forget: (() -> Unit)?,
+    saving: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val faded = animateFloatAsState(if (host.linked) 1f else 0.6f, tween(220), label = "faded")
@@ -312,7 +371,7 @@ private fun HostCard(
                         Text(stringResource(R.string.hosts_desktop))
                     }
                 }
-                if (forget != null) More(forget)
+                if (forget != null) More(forget, saving)
             }
             Row(
                 Modifier.padding(start = 18.dp, end = 12.dp),
@@ -462,10 +521,13 @@ private fun Tag(text: String) {
 }
 
 @Composable
-private fun More(forget: () -> Unit) {
+private fun More(
+    forget: () -> Unit,
+    saving: Boolean,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { open = true }) {
+        IconButton(onClick = { open = true }, enabled = !saving) {
             Icon(painterResource(Icons.drawable.ic_ellipsis_vertical), stringResource(R.string.hosts_more))
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -484,6 +546,7 @@ private fun More(forget: () -> Unit) {
 @Composable
 private fun UnreachedCard(
     unreached: Unreached,
+    saving: Boolean,
     modifier: Modifier,
     forget: () -> Unit,
 ) {
@@ -505,7 +568,7 @@ private fun UnreachedCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                More(forget)
+                More(forget, saving)
             }
             if (unreached.versionMismatch) {
                 Text(

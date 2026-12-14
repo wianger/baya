@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use core_ports::{CloseReason, Transport as _};
 use core_schema::control::{KnownPeer, PeerRole};
 use core_schema::ids::DeviceId;
 use net_tailscale::{COLLIE_PORT, LinkConfig, Listener, Peer, Tailnet, TailnetConfig};
@@ -67,7 +68,9 @@ impl Net for HostNet {
     fn dial(&self, host: DeviceId) -> Dialing {
         let (tailnet, peers) = (self.tailnet.clone(), self.peers.clone());
         Box::pin(async move {
-            let ip = {
+            // Every address it has, IPv4 first: one IPv6 address this host
+            // cannot route keeps it from no peer.
+            let mut ips = {
                 let roster = tailnet.roster();
                 let roster = roster.borrow();
                 let peer = roster
@@ -75,20 +78,25 @@ impl Net for HostNet {
                     .get(&host)
                     .filter(|p| p.role == PeerRole::Host)
                     .ok_or("it is not a Collie host in the Tailnet")?;
-                *peer
-                    .addrs
-                    .iter()
-                    .find(|ip| ip.is_ipv4())
-                    .or_else(|| peer.addrs.first())
-                    .ok_or("it has no address")?
+                peer.addrs.clone()
             };
-            let (link, peer) = tailnet
-                .dial(SocketAddr::new(ip, COLLIE_PORT))
-                .await
-                .map_err(|e| e.to_string())?;
-            if peer.id != host {
-                return Err(format!("{ip} is {} now", peer.id));
+            ips.sort_by_key(|ip| !ip.is_ipv4());
+            let mut why = "it has no address".to_owned();
+            let mut dialed = None;
+            for ip in ips {
+                match tailnet.dial(SocketAddr::new(ip, COLLIE_PORT)).await {
+                    Ok((link, peer)) if peer.id == host => {
+                        dialed = Some((link, peer));
+                        break;
+                    }
+                    Ok((link, peer)) => {
+                        link.close(CloseReason::Normal);
+                        why = format!("{ip} is {} now", peer.id);
+                    }
+                    Err(e) => why = e.to_string(),
+                }
             }
+            let (link, peer) = dialed.ok_or(why)?;
             peers.serve(link, known(&peer));
             Ok(())
         })

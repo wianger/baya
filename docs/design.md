@@ -797,7 +797,7 @@ P6 结束时，主机只对手机提供 Ch0 的审批与推送注册；Inbox、�
   - `mirror.db` 为派生：版本或 `SCHEMA_HASH` 不符即重建；同一事件 `updated_seq` 大者胜，重复写入无害。
   - `push_dedup.db` 为派生（**偏差**：设计只说去重，未说不符时怎么办；按派生库重建，代价只是一条推送可能再显示一次）。每条记录带过期时间，写入前先删过期的。
 - **引擎**：
-  - 每个目标（seed 地址，或 `hosts.db` 里已知主机的地址）一个拨号循环，失败按 1 s 起、60 s 封顶退避；同一主机已有链路时新链路挂起，等旧的结束再接管，不并存。版本不符单独报告（`VersionMismatch{peer_build}`），界面提示两端同步升级。
+  - 每个目标（seed 地址，或 `hosts.db` 里已知主机的地址）一个拨号循环，失败按 1 s 起、60 s 封顶退避；同一主机已有链路时新链路挂起，等旧的结束再接管，不并存。版本不符单独报告（`VersionMismatch{peer_build}`），界面提示两端同步升级。（Phase K 起：已知主机以其全部地址为一个目标，IPv4 在前、上次连通的先试，名字每次重新解析、3 s 为限；拨号循环各有寿命号、每条留下的链路各有编号，两者不符的消息一概不收；链路在被留下后 10 s 内结束也算一次失败，退避各加减五分之一的随机量；增删主机先写 `hosts.db`，写不进则界面不变并告知原因，忘记主机以一次 `HostForgotten` 清去它的会话、并行运行与终端。）
   - 更新每 33 ms 合并一次推出，打开会话的视图与镜像写入（`spawn_blocking`）一起批处理。
   - 打开会话：先从 `mirror.db` 载入（`Loading`），链路在时 Bulk 分页补齐（`Syncing`，每页 512），再 Ch1 `Watch{after}`（`Live`）；`NeedSnapshot` 重新 Watch；worker 结束为 `Settled`，Ch0 的会话通知显示其复活时重新同步；主机不在为 `Offline`，仍显示镜像。
   - 终端：列表、运行票据、Attach 后由 core-reducer 的 `Terminal` 折叠帧；`NeedSnapshot` / `Rejected` 与重连后重新 Attach。画面交给第五步的 GPU 渲染器，此步 UniFFI 面不推送画面。

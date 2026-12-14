@@ -340,7 +340,7 @@ async fn one_long_reply_reaches_the_phone() {
         },
     )
     .unwrap();
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     while !matches!(
         updates.recv().await,
         Some(Update::Hosts { ref hosts, .. }) if hosts.iter().any(|h| h.id == host && h.linked)

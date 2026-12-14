@@ -35,4 +35,5 @@
         <item quantity="other">%d running</item>
     </plurals>
     <string name="hosts_not_reached">Not reached</string>
+    <string name="hosts_not_saved">Not saved: %1$s</string>
 </resources>

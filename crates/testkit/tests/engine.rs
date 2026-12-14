@@ -207,7 +207,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     };
 
     let (engine, mut updates) = start(&phone, dialer(&up));
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
 
     // Started and opened: history, then live.
@@ -351,7 +351,7 @@ async fn deleted_while_away(
     up: &Arc<AtomicBool>,
 ) {
     let (other, mut told) = start(other_phone, dialer(up));
-    other.add_host("desk".to_owned());
+    other.add_host("desk".to_owned(), 0);
     linked(&mut told, host).await;
     other.ask(host, 4, Ask::Delete { session: id });
     until(&mut told, |u| match u {
@@ -503,7 +503,7 @@ async fn the_engine_runs_and_watches_a_terminal() {
     let (host, peers, _seen) = start_daemon_with(&root, core.command.clone(), None).await;
     let up = Arc::new(AtomicBool::new(true));
     let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     engine.list_terms(host);
     until(&mut updates, |u| match u {
         Update::Terms { terms: Ok(t), .. } => t.is_empty().then_some(()),
@@ -732,7 +732,7 @@ async fn the_engine_asks_for_the_desktop() {
     );
     let up = Arc::new(AtomicBool::new(true));
     let (engine, mut updates) = start(&dir.path().join("phone"), MemDialer { host, peers, up });
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
 
     let asks = [
@@ -810,7 +810,7 @@ async fn an_open_session_hears_it_was_closed() {
             up: Arc::new(AtomicBool::new(true)),
         },
     );
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
     let new = NewSession {
         agent: "echo".to_owned(),
@@ -899,7 +899,7 @@ async fn the_phone_follows_a_run() {
             up: Arc::new(AtomicBool::new(true)),
         },
     );
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
     let run = RunId([7; 16]);
     let new = NewRun {

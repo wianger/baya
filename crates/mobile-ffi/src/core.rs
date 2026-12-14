@@ -42,6 +42,11 @@ pub trait CoreListener: Send + Sync {
     fn on_hosts(&self, hosts: Vec<HostView>, unreached: Vec<UnreachedView>, me: Option<String>);
     /// A host's sessions changed: `removed` are session IDs.
     fn on_sessions(&self, host: String, upserted: Vec<SessionRow>, removed: Vec<String>);
+    /// A host is forgotten: all kept of it goes, its sessions, runs and
+    /// terminals. Said once, after the phone's store has it.
+    fn on_host_forgotten(&self, host: String);
+    /// A host edit saved, or why not: then nothing changed.
+    fn on_host_edited(&self, ticket: u64, error: Option<String>);
     /// A host's parallel runs changed: `removed` are run IDs.
     fn on_runs(&self, host: String, upserted: Vec<RunView>, removed: Vec<String>);
     /// Every approval waiting, on every host.
@@ -590,30 +595,42 @@ fn parts(text: String, attachments: Vec<Attachment>) -> Result<Vec<Part>, CoreEr
     Ok(parts)
 }
 
+/// How long a host's name may take to look up.
+const RESOLVE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Dials hosts over the Tailnet: the phone's VPN carries plain TCP.
 pub(crate) struct Tailnet;
 
 impl Dialer for Tailnet {
     type Link = TcpLink;
 
+    /// Every address `address` names is tried, IPv4 first: an IPv6 one
+    /// the phone cannot route keeps it from no host. A name is looked up
+    /// anew each time, within [`RESOLVE`].
     async fn dial(&self, address: &str) -> Result<TcpLink, DialFailure> {
-        let addr = tokio::net::lookup_host((address, COLLIE_PORT))
+        let failed = |why: String| DialFailure::Failed(format!("{address}: {why}"));
+        let found = tokio::time::timeout(RESOLVE, tokio::net::lookup_host((address, COLLIE_PORT)))
             .await
-            .map_err(|e| DialFailure::Failed(format!("{address}: {e}")))?
-            .next()
-            .ok_or_else(|| DialFailure::Failed(format!("{address} has no address")))?;
+            .map_err(|_| failed("no answer to its name".to_owned()))?
+            .map_err(|e| failed(e.to_string()))?;
+        let mut addrs: Vec<std::net::SocketAddr> = found.collect();
+        addrs.sort_by_key(|a| !a.is_ipv4());
+        addrs.dedup();
         let options = DialOptions {
             bind: None,
             link: LinkConfig::default(),
         };
-        net_tailscale::dial(addr, &options)
-            .await
-            .map_err(|e| match e {
-                DialError::VersionMismatch { peer } => {
-                    DialFailure::VersionMismatch { peer_build: peer }
+        let mut why = "it has no address".to_owned();
+        for addr in addrs {
+            match net_tailscale::dial(addr, &options).await {
+                Ok(link) => return Ok(link),
+                Err(DialError::VersionMismatch { peer }) => {
+                    return Err(DialFailure::VersionMismatch { peer_build: peer });
                 }
-                other => DialFailure::Failed(other.to_string()),
-            })
+                Err(other) => why = other.to_string(),
+            }
+        }
+        Err(failed(why))
     }
 }
 
@@ -668,6 +685,8 @@ impl Teller {
                 upserted.iter().map(crate::runs::run_view).collect(),
                 removed.iter().map(|r| hex(&r.0)).collect(),
             ),
+            Update::HostForgotten { host } => l.on_host_forgotten(host.to_string()),
+            Update::Edited { ticket, error } => l.on_host_edited(ticket, error),
             Update::Approvals(all) => l.on_approvals(all.iter().map(views::approval).collect()),
             Update::Answer { ticket, reply } => l.on_answer(ticket, answer(reply)),
             Update::Session(open) => l.on_session(self.patch(&open)),
@@ -858,25 +877,34 @@ impl CollieCore {
         Ok(core)
     }
 
-    /// Links to `address`, an IP address or a MagicDNS name, from now on.
-    pub fn add_host(&self, address: String) {
-        self.engine.add_host(address);
+    /// Links to `address`, an IP address or a MagicDNS name, from now on;
+    /// answered by [`CoreListener::on_host_edited`] under the ticket.
+    pub fn add_host(&self, address: String) -> u64 {
+        let ticket = self.ticket();
+        self.engine.add_host(address, ticket);
+        ticket
     }
 
-    /// Stops trying `address`, one the user added that was not reached.
-    pub fn forget_address(&self, address: String) {
-        self.engine.forget_address(address);
+    /// Stops trying `address`, one the user added that was not reached;
+    /// answered by [`CoreListener::on_host_edited`] under the ticket.
+    pub fn forget_address(&self, address: String) -> u64 {
+        let ticket = self.ticket();
+        self.engine.forget_address(address, ticket);
+        ticket
     }
 
-    /// Forgets `host` and all this phone keeps of it. A host still on the
-    /// Tailnet comes back when another host next says so; while another
-    /// host is linked, a linked one is kept.
+    /// Forgets `host` and all this phone keeps of it; answered by
+    /// [`CoreListener::on_host_edited`] under the ticket. A host still on
+    /// the Tailnet comes back when another host next says so; while
+    /// another host is linked, a linked one is kept.
     ///
     /// # Errors
     /// `host` is no host ID.
-    pub fn forget_host(&self, host: &str) -> Result<(), CoreError> {
-        self.engine.forget_host(device(host)?);
-        Ok(())
+    pub fn forget_host(&self, host: &str) -> Result<u64, CoreError> {
+        let host = device(host)?;
+        let ticket = self.ticket();
+        self.engine.forget_host(host, ticket);
+        Ok(ticket)
     }
 
     /// Whether the app is on screen: links are checked less often while

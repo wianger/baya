@@ -8,6 +8,8 @@
 //! - A host forgotten leaves nothing behind, and comes back only when a
 //!   host says it is on the Tailnet; a linked one is kept while another
 //!   host is linked too.
+//! - A host edit is saved first: one the store will not take changes
+//!   nothing, and is answered with why.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -152,6 +154,26 @@ async fn hosts_until(
     .expect("no such hosts update")
 }
 
+/// The answer to host edit `ticket`, and whether the host was said to be
+/// forgotten before it, and how often.
+async fn edited(
+    updates: &mut mpsc::UnboundedReceiver<Update>,
+    ticket: u64,
+) -> (Option<String>, usize) {
+    tokio::time::timeout(WAIT, async {
+        let mut forgotten = 0;
+        loop {
+            match updates.recv().await.expect("the engine stopped") {
+                Update::Edited { ticket: t, error } if t == ticket => return (error, forgotten),
+                Update::HostForgotten { .. } => forgotten += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the edit was not answered")
+}
+
 /// `(id, linked)` of each host, in order.
 fn linked(hosts: &[HostState]) -> Vec<(String, bool)> {
     hosts.iter().map(|h| (h.id.to_string(), h.linked)).collect()
@@ -251,7 +273,7 @@ fn start_engine(
         let _ = tx.send(u);
     })
     .unwrap();
-    engine.add_host("desk".to_owned());
+    engine.add_host("desk".to_owned(), 0);
     (engine, dialed, updates)
 }
 
@@ -304,8 +326,8 @@ async fn approvals_outlive_a_dropped_link_and_follow_the_host_after() {
     let both = vec![approval(1).request_id, approval(2).request_id];
     assert_eq!(approvals(&mut updates).await, both);
 
-    // The link drops and the engine dials again at once: both approvals
-    // still wait on the host as far as the phone knows.
+    // The link drops and the engine dials again: both approvals still
+    // wait on the host as far as the phone knows.
     first.close(CloseReason::Normal);
     let second = next_link(&mut dialed).await;
     approvals_unchanged(&mut updates).await;
@@ -343,10 +365,12 @@ async fn a_forgotten_host_leaves_nothing_and_comes_back_only_with_the_tailnets_w
     hosts_until(&mut updates, |h| linked(h) == all).await;
 
     // A linked host is kept while another is linked: desk would name it
-    // again at once.
-    engine.forget_host(DeviceId::from_static("lab"));
+    // again at once. The phone says so.
+    engine.forget_host(DeviceId::from_static("lab"), 1);
+    let (refused, forgotten) = edited(&mut updates, 1).await;
+    assert!(refused.is_some() && forgotten == 0, "{refused:?}");
     // old, unreached, is forgotten.
-    engine.forget_host(DeviceId::from_static("old"));
+    engine.forget_host(DeviceId::from_static("old"), 0);
     let kept = [("desk", true), ("lab", true)].map(|(id, l)| (id.to_owned(), l));
     hosts_until(&mut updates, |h| linked(h) == kept).await;
     assert_eq!(stored().0, ["desk", "lab"]);
@@ -369,7 +393,7 @@ async fn a_forgotten_host_leaves_nothing_and_comes_back_only_with_the_tailnets_w
     desk.close(CloseReason::Normal);
     hosts_until(&mut updates, |h| h.iter().all(|h| !h.linked)).await;
     for id in ["lab", "old", "desk"] {
-        engine.forget_host(DeviceId::from_static(id));
+        engine.forget_host(DeviceId::from_static(id), 0);
     }
     hosts_until(&mut updates, <[HostState]>::is_empty).await;
     assert_eq!(stored(), (Vec::new(), Vec::new()));
@@ -434,7 +458,7 @@ async fn an_alias_of_a_linked_host_goes_when_the_host_is_forgotten() {
     let desk = next_link(&mut dialed).await;
     let _desk_ch0 = host_says(&desk, Vec::new()).await;
     hosts_until(&mut updates, |h| linked(h) == [("desk".to_owned(), true)]).await;
-    engine.add_host("10.0.0.5".to_owned());
+    engine.add_host("10.0.0.5".to_owned(), 0);
     // Reached, it answers as desk, already linked: no second card.
     let _alias = next_link(&mut dialed).await;
     tokio::time::timeout(WAIT, async {
@@ -448,7 +472,7 @@ async fn an_alias_of_a_linked_host_goes_when_the_host_is_forgotten() {
     })
     .await
     .expect("the alias stayed a card of its own");
-    engine.forget_host(HOST);
+    engine.forget_host(HOST, 0);
     hosts_until(&mut updates, <[HostState]>::is_empty).await;
     let stored = PhoneHosts::open(&dir.path().join("hosts.db")).unwrap();
     assert_eq!(stored.seeds().unwrap(), Vec::<String>::new());
@@ -506,7 +530,9 @@ async fn the_last_linked_host_can_be_forgotten() {
     let desk = next_link(&mut dialed).await;
     let _ch0 = host_says(&desk, Vec::new()).await;
     hosts_until(&mut updates, |h| linked(h) == [("desk".to_owned(), true)]).await;
-    engine.forget_host(HOST);
+    engine.forget_host(HOST, 4);
+    // Said once, and before the answer.
+    assert_eq!(edited(&mut updates, 4).await, (None, 1));
     hosts_until(&mut updates, <[HostState]>::is_empty).await;
     assert_eq!(
         desk.ended().await,
@@ -515,4 +541,60 @@ async fn the_last_linked_host_can_be_forgotten() {
     // Nothing is dialed again.
     let again = tokio::time::timeout(Duration::from_millis(500), dialed.recv()).await;
     assert!(again.is_err(), "dialed again");
+}
+
+/// The store will not take a write: an address added or forgotten
+/// changes nothing, and the answer says why.
+#[tokio::test]
+async fn a_host_edit_the_store_will_not_take_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (engine, _dialed, mut updates) = engine(dir.path());
+        assert_eq!(edited(&mut updates, 0).await, (None, 0));
+        drop(engine);
+    }
+    let db = dir.path().join("hosts.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_add BEFORE INSERT ON seed BEGIN SELECT RAISE(FAIL, 'full'); END;
+             CREATE TRIGGER no_forget BEFORE DELETE ON seed BEGIN SELECT RAISE(FAIL, 'full'); END;",
+        )
+        .unwrap();
+
+    let (engine, _dialed, mut updates) = start_engine(dir.path(), Net::default());
+    // Adding desk again, as the start does, is no change and no error.
+    assert_eq!(edited(&mut updates, 0).await, (None, 0));
+
+    engine.add_host("lab".to_owned(), 5);
+    let (error, _) = edited(&mut updates, 5).await;
+    assert!(
+        error.is_some_and(|e| e.contains("full")),
+        "a write the store refused was taken"
+    );
+    engine.forget_address("desk".to_owned(), 6);
+    let (error, _) = edited(&mut updates, 6).await;
+    assert!(
+        error.is_some_and(|e| e.contains("full")),
+        "a write the store refused was taken"
+    );
+    // Every card shown since has desk, and none lab.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(update) = updates.try_recv() {
+        if let Update::Hosts {
+            hosts, unreached, ..
+        } = update
+        {
+            let shown: Vec<String> = (hosts.iter().map(|h| h.id.to_string()))
+                .chain(unreached.into_iter().map(|u| u.address))
+                .collect();
+            assert!(
+                shown.contains(&"desk".to_owned()) && !shown.contains(&"lab".to_owned()),
+                "the hosts shown changed: {shown:?}"
+            );
+        }
+    }
+    let stored = PhoneHosts::open(&db).unwrap();
+    assert_eq!(stored.seeds().unwrap(), ["desk"]);
+    drop(engine);
 }

@@ -12,6 +12,8 @@ mod link;
 mod mirror;
 mod sessions;
 mod terms;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -33,7 +35,7 @@ use core_schema::ids::{
 use core_schema::run::{NewRun, Run};
 use core_schema::term::TermEntry;
 use store_sqlite::{Mirror, PhoneHosts};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 pub use sessions::{OpenSession, Phase};
@@ -67,8 +69,17 @@ pub enum DialFailure {
 pub(crate) enum Target {
     /// An address the user added.
     Seed(String),
-    /// A host another host told about.
-    Known { id: DeviceId, address: String },
+    /// A host another host told about, at the addresses it was told at.
+    Known(DeviceId),
+}
+
+/// A dial loop the engine keeps.
+struct Follow {
+    task: AbortHandle,
+    /// Its own: what a loop let go of says is not taken for the next's.
+    lifetime: u64,
+    /// The addresses it dials, as they change.
+    addresses: watch::Sender<Vec<String>>,
 }
 
 /// What the phone asks a host on Ch0.
@@ -192,6 +203,12 @@ pub enum Update {
         upserted: Vec<HostSession>,
         removed: Vec<SessionId>,
     },
+    /// A host is forgotten: all the app kept of it goes, its sessions,
+    /// runs and terminals. Said once, after the store has it.
+    HostForgotten { host: DeviceId },
+    /// A host edit ([`Engine::add_host`], [`Engine::forget_address`],
+    /// [`Engine::forget_host`]) saved, or why not: then nothing changed.
+    Edited { ticket: u64, error: Option<String> },
     /// A host's parallel runs changed.
     Runs {
         host: DeviceId,
@@ -304,9 +321,18 @@ pub struct Patch {
 /// What the engine is told.
 pub(crate) enum Msg {
     // From the phone.
-    AddHost(String),
-    ForgetAddress(String),
-    ForgetHost(DeviceId),
+    AddHost {
+        address: String,
+        ticket: u64,
+    },
+    ForgetAddress {
+        address: String,
+        ticket: u64,
+    },
+    ForgetHost {
+        host: DeviceId,
+        ticket: u64,
+    },
     Away(bool),
     Ask {
         host: DeviceId,
@@ -350,24 +376,31 @@ pub(crate) enum Msg {
     // From links.
     DialFailed {
         target: Target,
+        lifetime: u64,
         failure: DialFailure,
     },
     Linked {
         target: Target,
+        lifetime: u64,
+        /// The address that answered.
+        address: String,
         host: DeviceId,
         linked: Linked,
         decide: oneshot::Sender<Verdict>,
     },
     Unlinked {
         host: DeviceId,
+        conn: u64,
         why: String,
     },
     Rtt {
         host: DeviceId,
+        conn: u64,
         rtt: Duration,
     },
     Down {
         host: DeviceId,
+        conn: u64,
         down: Down,
     },
     // From the engine itself.
@@ -437,20 +470,23 @@ impl Engine {
         let _ = self.msgs.send(msg);
     }
 
-    /// Links to `address` (an IP address or a MagicDNS name) from now on.
-    pub fn add_host(&self, address: String) {
-        self.send(Msg::AddHost(address));
+    /// Links to `address` (an IP address or a MagicDNS name) from now on;
+    /// answered with [`Update::Edited`] under `ticket`.
+    pub fn add_host(&self, address: String, ticket: u64) {
+        self.send(Msg::AddHost { address, ticket });
     }
 
-    /// Stops trying `address`, an address the user added.
-    pub fn forget_address(&self, address: String) {
-        self.send(Msg::ForgetAddress(address));
+    /// Stops trying `address`, an address the user added; answered with
+    /// [`Update::Edited`] under `ticket`.
+    pub fn forget_address(&self, address: String, ticket: u64) {
+        self.send(Msg::ForgetAddress { address, ticket });
     }
 
     /// Forgets `host` and all the phone keeps of it, unless another host
-    /// is linked as well (see [`State::forget_host`]).
-    pub fn forget_host(&self, host: DeviceId) {
-        self.send(Msg::ForgetHost(host));
+    /// is linked as well (see [`State::forget_host`]); answered with
+    /// [`Update::Edited`] under `ticket`.
+    pub fn forget_host(&self, host: DeviceId, ticket: u64) {
+        self.send(Msg::ForgetHost { host, ticket });
     }
 
     /// Whether the app is away: every link is checked at [`AWAY_PACE`]
@@ -628,6 +664,9 @@ struct Host {
     label: Option<String>,
     address: String,
     link: Option<Linked>,
+    /// The number of its link, while it has one: what an older link of
+    /// it says is not taken.
+    conn: u64,
     path: Option<PathKind>,
     rtt: Option<Duration>,
     agents: Vec<String>,
@@ -661,7 +700,10 @@ struct State<D: Dialer> {
     /// How often links are checked: [`AWAY_PACE`] while the app is away,
     /// each link's own heartbeat otherwise.
     pace: Option<Duration>,
-    targets: BTreeMap<Target, AbortHandle>,
+    targets: BTreeMap<Target, Follow>,
+    /// The last dial loop's lifetime, and the last link's number.
+    lifetimes: u64,
+    conns: u64,
     /// The host each linked target reached.
     reached: BTreeMap<Target, DeviceId>,
     /// Why each target was last not reached.
@@ -686,8 +728,8 @@ struct State<D: Dialer> {
 
 impl<D: Dialer> Drop for State<D> {
     fn drop(&mut self) {
-        for task in self.targets.values() {
-            task.abort();
+        for follow in self.targets.values() {
+            follow.task.abort();
         }
         for link in self.hosts.values().filter_map(|h| h.link.as_ref()) {
             (link.close)(CloseReason::Normal);
@@ -730,6 +772,8 @@ impl<D: Dialer> State<D> {
             me: None,
             pace: None,
             targets: BTreeMap::new(),
+            lifetimes: 0,
+            conns: 0,
             reached: BTreeMap::new(),
             failures: BTreeMap::new(),
             seeded,
@@ -764,24 +808,18 @@ impl<D: Dialer> State<D> {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::AddHost(address) => {
-                let address = address.trim().to_owned();
-                if address.is_empty() || !self.seeds.insert(address.clone()) {
-                    return;
-                }
-                if let Err(e) = self.store.add_seed(&address, now()) {
-                    log(&format!("adding {address}: {e}"));
-                }
-                self.retarget();
-                self.dirty_hosts();
+            Msg::AddHost { address, ticket } => {
+                let added = self.add_seed(address.trim());
+                self.edited(ticket, added);
             }
-            Msg::ForgetAddress(address) => {
-                if self.forget_seed(&address) {
-                    self.retarget();
-                    self.dirty_hosts();
-                }
+            Msg::ForgetAddress { address, ticket } => {
+                let forgotten = self.forget_seed(&address);
+                self.edited(ticket, forgotten);
             }
-            Msg::ForgetHost(host) => self.forget_host(host),
+            Msg::ForgetHost { host, ticket } => {
+                let forgotten = self.forget_host(host);
+                self.edited(ticket, forgotten);
+            }
             Msg::Away(away) => {
                 let pace = away.then_some(AWAY_PACE);
                 if std::mem::replace(&mut self.pace, pace) != pace {
@@ -819,26 +857,46 @@ impl<D: Dialer> State<D> {
             Msg::CancelFetch(ticket) => self.cancel_fetch(ticket),
             Msg::Term(msg) => self.term(msg),
             Msg::Images(msg) => self.image_msg(msg),
-            Msg::DialFailed { target, failure } => {
-                if self.targets.contains_key(&target) {
+            Msg::DialFailed {
+                target,
+                lifetime,
+                failure,
+            } => {
+                if self.following(&target, lifetime) {
                     self.failures.insert(target, failure);
                     self.dirty_hosts();
                 }
             }
             Msg::Linked {
                 target,
+                lifetime,
+                address,
                 host,
                 linked,
                 decide,
-            } => self.linked(target, host, linked, decide),
-            Msg::Unlinked { host, why } => self.unlinked(host, &why),
-            Msg::Rtt { host, rtt } => {
-                if let Some(h) = self.hosts.get_mut(&host) {
+            } => {
+                if self.following(&target, lifetime) {
+                    self.linked(target, address, host, linked, decide);
+                } else {
+                    let _ = decide.send(Verdict::Drop);
+                }
+            }
+            Msg::Unlinked { host, conn, why } => {
+                if self.current(host, conn) {
+                    self.unlinked(host, &why);
+                }
+            }
+            Msg::Rtt { host, conn, rtt } => {
+                if self.current(host, conn)
+                    && let Some(h) = self.hosts.get_mut(&host)
+                {
                     h.rtt = Some(rtt);
                     self.dirty_hosts();
                 }
             }
-            Msg::Down { host, down } => match down {
+            // Said on a link gone: not of the host as it is now.
+            Msg::Down { host, conn, .. } if !self.current(host, conn) => {}
+            Msg::Down { host, down, .. } => match down {
                 Down::Control(frame) => self.control(host, *frame),
                 Down::Live(frame) => self.live(host, frame),
                 Down::Bulk(frame) => self.bulk(host, frame),
@@ -853,35 +911,63 @@ impl<D: Dialer> State<D> {
 
     // ------------------------------------------------------------ forgetting
 
-    /// Forgets an address the user added; false if it was none.
-    fn forget_seed(&mut self, address: &str) -> bool {
-        if !self.seeds.remove(address) {
-            return false;
+    /// Adds an address to dial, once it is saved. One added already is
+    /// no error.
+    fn add_seed(&mut self, address: &str) -> Result<(), String> {
+        if address.is_empty() {
+            return Err("no address".to_owned());
         }
-        if let Err(e) = self.store.remove_seed(address) {
-            log(&format!("forgetting {address}: {e}"));
+        if self.seeds.contains(address) {
+            return Ok(());
         }
+        self.store
+            .add_seed(address, now())
+            .map_err(|e| format!("saving {address}: {e}"))?;
+        self.seeds.insert(address.to_owned());
+        self.retarget();
+        self.dirty_hosts();
+        Ok(())
+    }
+
+    /// Forgets an address the user added, once that is saved. One not
+    /// kept is no error.
+    fn forget_seed(&mut self, address: &str) -> Result<(), String> {
+        if !self.seeds.contains(address) {
+            return Ok(());
+        }
+        self.store
+            .remove_seed(address)
+            .map_err(|e| format!("forgetting {address}: {e}"))?;
+        self.seeds.remove(address);
         self.failures.remove(&Target::Seed(address.to_owned()));
         self.seeded.remove(address);
-        true
+        self.retarget();
+        self.dirty_hosts();
+        Ok(())
+    }
+
+    /// Answers host edit `ticket`.
+    fn edited(&self, ticket: u64, saved: Result<(), String>) {
+        self.tell(Update::Edited {
+            ticket,
+            error: saved.err(),
+        });
     }
 
     /// Forgets `host`: the addresses it was reached at, what the Tailnet
-    /// said of it, its sessions and its approvals. The Tailnet is the
-    /// truth: a host still on it comes back with the next host's word on
-    /// it. So while another host is linked, which would say so at once,
-    /// a linked host is not forgotten; the last one linked is, and its
-    /// link closed.
-    fn forget_host(&mut self, host: DeviceId) {
+    /// said of it, its sessions, runs, terminals and approvals. The
+    /// Tailnet is the truth: a host still on it comes back with the next
+    /// host's word on it. So while another host is linked, which would say
+    /// so at once, a linked host is not forgotten; the last one linked is,
+    /// and its link closed. Nothing changes until the store has it, and
+    /// then the app hears it once, as [`Update::HostForgotten`].
+    fn forget_host(&mut self, host: DeviceId) -> Result<(), String> {
         let linked = |h: &Host| h.link.is_some();
         if self.hosts.get(&host).is_some_and(linked)
             && self.hosts.iter().any(|(id, h)| *id != host && linked(h))
         {
-            return;
+            return Err("another host is linked, and would name it again".to_owned());
         }
-        self.drop_link(host, "forgotten");
-        self.failures
-            .retain(|t, _| !matches!(t, Target::Known { id, .. } if *id == host));
         // Every address it answered at, was said to be at, or was reached at.
         let mut addresses: Vec<String> = self
             .seeded
@@ -889,65 +975,75 @@ impl<D: Dialer> State<D> {
             .filter(|(_, h)| **h == host)
             .map(|(a, _)| a.clone())
             .collect();
-        if let Some(peer) = self.known.remove(&host) {
-            addresses.extend(peer.addrs);
-        }
-        let sessions = match self.hosts.remove(&host) {
-            Some(h) => {
-                addresses.push(h.address);
-                h.sessions.into_keys().collect()
-            }
-            None => Vec::new(),
-        };
-        let peers: Vec<KnownPeer> = self.known.values().cloned().collect();
-        if let Err(e) = self.store.forget_host(host, &peers, &addresses, now()) {
-            log(&format!("forgetting {host}: {e}"));
-        }
+        addresses.extend(
+            self.known
+                .get(&host)
+                .into_iter()
+                .flat_map(|p| p.addrs.clone()),
+        );
+        addresses.extend(self.hosts.get(&host).map(|h| h.address.clone()));
+        addresses.retain(|a| !a.is_empty());
+        let peers: Vec<KnownPeer> = self
+            .known
+            .values()
+            .filter(|p| p.id != host)
+            .cloned()
+            .collect();
+        self.store
+            .forget_host(host, &peers, &addresses, now())
+            .map_err(|e| format!("forgetting {host}: {e}"))?;
+        self.drop_link(host, "forgotten");
+        self.failures.remove(&Target::Known(host));
+        self.known.remove(&host);
+        let sessions = self
+            .hosts
+            .remove(&host)
+            .map_or_else(Vec::new, |h| h.sessions.into_keys().collect());
         for address in &addresses {
             self.seeds.remove(address);
             self.failures.remove(&Target::Seed(address.clone()));
             self.seeded.remove(address);
         }
-        if !sessions.is_empty() {
-            self.tell(Update::Sessions {
-                host,
-                upserted: Vec::new(),
-                removed: sessions.clone(),
-            });
-        }
+        self.tell(Update::HostForgotten { host });
         self.host_forgotten(host, sessions);
         self.replace_approvals(host, Vec::new());
         self.retarget();
         self.dirty_hosts();
+        Ok(())
     }
 
     // ------------------------------------------------------------ targets
 
-    /// Dials every seed and every known host, and nothing else.
+    /// Dials every seed and every known host, and nothing else; a known
+    /// host at every address it is said to be at, IPv4 first.
     fn retarget(&mut self) {
-        let mut wanted: BTreeSet<Target> = self.seeds.iter().cloned().map(Target::Seed).collect();
+        let mut wanted: BTreeMap<Target, Vec<String>> = self
+            .seeds
+            .iter()
+            .map(|seed| (Target::Seed(seed.clone()), vec![seed.clone()]))
+            .collect();
         // One link per host: a host reached through an address the user
         // added is followed through that address alone.
         for peer in self.known.values() {
             if peer.role == PeerRole::Host
+                && !peer.addrs.is_empty()
                 && !peer.addrs.iter().any(|a| self.seeds.contains(a))
-                && let Some(address) = peer.addrs.first()
             {
-                wanted.insert(Target::Known {
-                    id: peer.id,
-                    address: address.clone(),
-                });
+                let mut addresses = peer.addrs.clone();
+                addresses
+                    .sort_by_key(|a| !a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv4()));
+                wanted.insert(Target::Known(peer.id), addresses);
             }
         }
         let gone: Vec<Target> = self
             .targets
             .keys()
-            .filter(|t| !wanted.contains(*t))
+            .filter(|t| !wanted.contains_key(*t))
             .cloned()
             .collect();
         for target in gone {
-            if let Some(task) = self.targets.remove(&target) {
-                task.abort();
+            if let Some(follow) = self.targets.remove(&target) {
+                follow.task.abort();
             }
             self.failures.remove(&target);
             if let Some(host) = self.reached.remove(&target) {
@@ -955,29 +1051,57 @@ impl<D: Dialer> State<D> {
                 self.replace_approvals(host, Vec::new());
             }
         }
-        for target in wanted {
-            if !self.targets.contains_key(&target) {
-                let task = tokio::spawn(link::follow(
-                    self.dialer.clone(),
-                    target.clone(),
-                    self.msgs.clone(),
-                ));
-                self.targets.insert(target, task.abort_handle());
+        for (target, addresses) in wanted {
+            if let Some(follow) = self.targets.get(&target) {
+                follow.addresses.send_if_modified(|was| {
+                    let changed = *was != addresses;
+                    *was = addresses;
+                    changed
+                });
+                continue;
             }
+            self.lifetimes += 1;
+            let (send, addresses) = watch::channel(addresses);
+            let task = tokio::spawn(link::follow(
+                self.dialer.clone(),
+                target.clone(),
+                addresses,
+                self.lifetimes,
+                self.msgs.clone(),
+            ));
+            self.targets.insert(
+                target,
+                Follow {
+                    task: task.abort_handle(),
+                    lifetime: self.lifetimes,
+                    addresses: send,
+                },
+            );
         }
+    }
+
+    /// Whether `lifetime` is the loop the engine keeps for `target`.
+    fn following(&self, target: &Target, lifetime: u64) -> bool {
+        self.targets
+            .get(target)
+            .is_some_and(|f| f.lifetime == lifetime)
+    }
+
+    /// Whether `conn` is `host`'s link now.
+    fn current(&self, host: DeviceId, conn: u64) -> bool {
+        self.hosts
+            .get(&host)
+            .is_some_and(|h| h.link.is_some() && h.conn == conn)
     }
 
     fn linked(
         &mut self,
         target: Target,
+        address: String,
         host: DeviceId,
         linked: Linked,
         decide: oneshot::Sender<Verdict>,
     ) {
-        if !self.targets.contains_key(&target) {
-            let _ = decide.send(Verdict::Drop);
-            return;
-        }
         // Who answers here is known now, whether this link stays or not: an
         // address is its host's from now on, kept across restarts.
         self.failures.remove(&target);
@@ -995,12 +1119,10 @@ impl<D: Dialer> State<D> {
             let _ = decide.send(Verdict::Duplicate(freed));
             return;
         }
-        if decide.send(Verdict::Keep).is_err() {
+        self.conns += 1;
+        if decide.send(Verdict::Keep(self.conns)).is_err() {
             return;
         }
-        let address = match &target {
-            Target::Seed(address) | Target::Known { address, .. } => address.clone(),
-        };
         self.reached.insert(target, host);
         if self.pace.is_some() {
             (linked.pace)(self.pace);
@@ -1008,6 +1130,7 @@ impl<D: Dialer> State<D> {
         let entry = self.hosts.entry(host).or_default();
         entry.address = address;
         entry.link = Some(linked);
+        entry.conn = self.conns;
         entry.path = None;
         entry.rtt = None;
         self.relinked(host);
@@ -1464,7 +1587,7 @@ impl<D: Dialer> State<D> {
             .keys()
             .filter_map(|t| match t {
                 Target::Seed(address) => Some(address),
-                Target::Known { .. } => None,
+                Target::Known(_) => None,
             })
             .collect();
         // A host not linked says why its addresses were last not reached:
@@ -1473,7 +1596,7 @@ impl<D: Dialer> State<D> {
             let id = state.id;
             let mut problems = self.failures.iter().filter_map(|(target, failure)| {
                 let of = match target {
-                    Target::Known { id: known, .. } => *known == id,
+                    Target::Known(known) => *known == id,
                     Target::Seed(address) => self.seeded.get(address) == Some(&id),
                 };
                 of.then_some(failure)

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -130,7 +131,11 @@ class MainActivity : ComponentActivity() {
      */
     private fun handle(intent: Intent) {
         Launch.from(intent)?.let { launches.value = it }
-        intent.getStringExtra(EXTRA_HOST)?.let { (Collie.boot(this) as? Boot.Ready)?.collie?.addHost(it) }
+        val address = intent.getStringExtra(EXTRA_HOST) ?: return
+        val collie = (Collie.boot(this) as? Boot.Ready)?.collie ?: return
+        lifecycleScope.launch {
+            (collie.addHost(address) as? Got.Failed)?.let { Log.w("collie", "adding $address: ${it.why}") }
+        }
     }
 
     private companion object {

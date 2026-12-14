@@ -132,6 +132,7 @@ class Collie private constructor(
     private val started = Waiters<Got<Int>>()
 
     private val killed = Waiters<Got<Unit>>()
+    private val edits = Waiters<Got<Unit>>()
 
     private val open = HashMap<Pair<String, String>, OpenSession>()
 
@@ -154,17 +155,25 @@ class Collie private constructor(
         LiveApprovals.start(app, this)
     }
 
-    /** Links to [address], an IP address or MagicDNS name, from now on. */
-    fun addHost(address: String) = core.addHost(address)
+    /**
+     * Links to [address], an IP address or MagicDNS name, from now on:
+     * saved, or why not, and then nothing changed.
+     */
+    suspend fun addHost(address: String): Got<Unit> = edits.await { core.addHost(address) }
 
-    /** Stops trying [address], one added that was not reached. */
-    fun forgetAddress(address: String) = core.forgetAddress(address)
+    /** Stops trying [address], one added that was not reached: saved, or why not. */
+    suspend fun forgetAddress(address: String): Got<Unit> = edits.await { core.forgetAddress(address) }
 
     /**
-     * Forgets host [id] and all the phone keeps of it. One still on the
-     * Tailnet comes back when another host next says so.
+     * Forgets host [id] and all the phone keeps of it: saved, or why not.
+     * One still on the Tailnet comes back when another host next says so.
      */
-    fun forgetHost(id: String) = core.forgetHost(id)
+    suspend fun forgetHost(id: String): Got<Unit> =
+        try {
+            edits.await { core.forgetHost(id) }
+        } catch (e: CoreException) {
+            Got.Failed(e.message.orEmpty())
+        }
 
     /** Shows a session until every [close]: what the phone kept, then live. */
     fun open(
@@ -705,6 +714,20 @@ class Collie private constructor(
                 }
             inboxState.value = all.values.flatMap { it.values }.sortedByDescending { it.updatedAtMs }
         }
+
+        override fun onHostForgotten(host: String) {
+            val sessions = byHost.updateAndGet { it - host }
+            inboxState.value = sessions.values.flatMap { it.values }.sortedByDescending { it.updatedAtMs }
+            val runs = runsByHost.updateAndGet { it - host }
+            runsState.value = runs.values.flatMap { it.values }.sortedByDescending { it.createdAtMs }
+            terminalsState.update { it - host }
+            detachedState.update { all -> all.filterKeys { it.first != host } }
+        }
+
+        override fun onHostEdited(
+            ticket: ULong,
+            error: String?,
+        ) = edits.settle(ticket, error?.let { Got.Failed(it) } ?: Got.Ok(Unit))
 
         override fun onRuns(
             host: String,
