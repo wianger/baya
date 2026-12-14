@@ -395,6 +395,19 @@ impl Core {
         }
     }
 
+    /// The worker shuts down: a running turn ends cancelled, and with it
+    /// every question it asked (the agent is told), before anyone hears
+    /// the worker is shutting down.
+    pub fn shutting_down(&mut self, now: Now) {
+        self.ready = false;
+        if self.running.is_some() {
+            self.end_turn(Some(StopReason::Cancelled), now);
+            self.state(StateField::Activity(Activity::Idle {
+                stop: Some(StopReason::Cancelled),
+            }));
+        }
+    }
+
     /// The agent is gone; a running turn ends with it. A turn being
     /// cancelled ends cancelled: replacing an agent that would not stop is
     /// how its cancellation completes.

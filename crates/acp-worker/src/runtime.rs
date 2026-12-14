@@ -229,11 +229,12 @@ where
     };
     rt.flush().await?;
     rt.stream();
-    // The agent's session ends, and no other is opened.
+    // The agent's session ends, and no other is opened; an agent that will
+    // not close in time is stopped.
     rt.to_agent = None;
     shared.stop();
     drop(from_agent);
-    let ended = agent.await;
+    let ended = closed(agent).await;
     Ok(match stopped {
         Stopped::LinkFailed(_) => Stopped::LinkFailed(match ended {
             Err(e) if e.is_panic() => {
@@ -250,6 +251,19 @@ where
         stopped => stopped,
     })
 }
+
+/// The agent's task once it closed its session, or was stopped for not
+/// closing it in [`CLOSING`].
+async fn closed(mut agent: tokio::task::JoinHandle<()>) -> Result<(), tokio::task::JoinError> {
+    if let Ok(ended) = tokio::time::timeout(CLOSING, &mut agent).await {
+        return ended;
+    }
+    agent.abort();
+    agent.await
+}
+
+/// How long a stopping agent is given to close its session.
+const CLOSING: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
     fn send(&self, conn: ConnId, frame: FromWorker) {
@@ -728,7 +742,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 }
             }
             WorkerRequest::Shutdown => {
-                self.reply(conn, id, Ok(WorkerReply::ShuttingDown));
+                self.shut_down(conn, id).await?;
                 return Ok(true);
             }
         };
@@ -738,6 +752,17 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             outcome => self.reply(conn, id, outcome),
         }
         Ok(false)
+    }
+
+    /// Settled and written before it is said: the log never shows a turn
+    /// or a question left open by a worker that stopped.
+    async fn shut_down(&mut self, conn: ConnId, id: u32) -> PortResult<()> {
+        self.core.shutting_down(now(&self.ports.clock));
+        let settled = self.settle().await;
+        self.release(settled).await?;
+        self.flush().await?;
+        self.reply(conn, id, Ok(WorkerReply::ShuttingDown));
+        Ok(())
     }
 
     fn set_config(
