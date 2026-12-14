@@ -179,7 +179,7 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
     std::fs::create_dir(wt.join("target")).unwrap();
     std::fs::write(wt.join("target").join("out"), "built\n").unwrap();
     std::fs::write(wt.join("b.txt"), "b\n").unwrap();
-    let risk = vcs::at_risk(&wt, &base, Some("main")).unwrap();
+    let risk = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
     assert_eq!(risk.changed, ["b.txt"]);
     assert_eq!(risk.unlanded, 0);
     assert_eq!(risk.ignored, ["target/"]);
@@ -193,6 +193,12 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
         Err(vcs::Error::Changed)
     ));
     std::fs::remove_file(wt.join("late.txt")).unwrap();
+    // What it ignores is the user's to discard: kept too.
+    assert!(matches!(
+        vcs::retire(&wt, OWN, &landed.commit),
+        Err(vcs::Error::Changed)
+    ));
+    std::fs::remove_dir_all(wt.join("target")).unwrap();
     vcs::retire(&wt, OWN, &landed.commit).unwrap();
     assert!(!wt.exists());
     assert_eq!(git(&repo, &["branch", "--list", OWN]), "");
@@ -210,13 +216,13 @@ fn a_git_worktree_retires_only_when_empty_and_discards_after_naming_the_loss() {
     std::fs::write(other.join("c.txt"), "c\n").unwrap();
     land(&other, "collie/two", Some("main"), Landing::CommitOnly);
     std::fs::write(other.join("d.txt"), "d\n").unwrap();
-    let risk = vcs::at_risk(&other, &base, Some("main")).unwrap();
+    let risk = vcs::at_risk(&other, "collie/two", &base, Some("main")).unwrap();
     assert_eq!(
         (risk.changed.as_slice(), risk.unlanded),
         (&["d.txt".to_owned()][..], 1)
     );
     assert_eq!(vcs::kept(&other).unwrap(), None);
-    vcs::discard_worktree(&other, "collie/two").unwrap();
+    vcs::discard_worktree(&other, "collie/two", risk.branch.as_deref()).unwrap();
     assert!(!other.exists());
     assert_eq!(git(&repo, &["branch", "--list", "collie/two"]), "");
 }
@@ -335,7 +341,7 @@ fn a_jj_workspace_retires_when_empty_and_keeps_its_changes_when_discarded() {
     let (repo, ws) = jj_landing(dir.path());
     let base = trunk(&repo);
     std::fs::write(ws.join("b.txt"), "b\n").unwrap();
-    let risk = vcs::at_risk(&ws, &base, Some("trunk")).unwrap();
+    let risk = vcs::at_risk(&ws, "lander", &base, Some("trunk")).unwrap();
     assert_eq!(
         (risk.changed.as_slice(), risk.unlanded),
         (&["b.txt".to_owned()][..], 0)
@@ -354,14 +360,185 @@ fn a_jj_workspace_retires_when_empty_and_keeps_its_changes_when_discarded() {
     )
     .unwrap();
     std::fs::write(other.join("c.txt"), "c\n").unwrap();
-    let risk = vcs::at_risk(&other, &base, Some("trunk")).unwrap();
+    let risk = vcs::at_risk(&other, "other", &base, Some("trunk")).unwrap();
     assert_eq!(risk.changed, ["c.txt"]);
     let kept = vcs::kept(&other).unwrap().unwrap();
-    vcs::discard_worktree(&other, "other").unwrap();
+    vcs::discard_worktree(&other, "other", None).unwrap();
     assert!(!other.exists());
     let still = jj(
         &repo,
         &["log", "--no-graph", "-r", &kept, "-T", "change_id"],
     );
     assert_eq!(still.trim(), kept);
+}
+
+/// Landing never commits a conflict: unmerged paths, or a merge left
+/// under way, refuse it, naming the paths, and change nothing.
+#[test]
+fn a_git_worktree_with_a_conflict_does_not_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, wt) = git_landing(dir.path());
+    std::fs::write(wt.join("a.txt"), "ours\n").unwrap();
+    git(&wt, &["commit", "--quiet", "-am", "ours"]);
+    on_main(&repo, "a.txt", "theirs\n");
+    let merged = Command::new("git")
+        .current_dir(&wt)
+        .args(["merge", "--quiet", "main"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "the merge did not conflict");
+    let main = rev(&repo, "main");
+    let refused = vcs::land(
+        &wt,
+        OWN,
+        &vcs::state(&wt).unwrap(),
+        "w",
+        Some("main"),
+        Landing::Integrate,
+    );
+    assert!(
+        matches!(&refused, Err(vcs::Error::Conflicted(paths)) if paths == &["a.txt"]),
+        "{refused:?}"
+    );
+    // Resolved by hand, but the merge not finished: still refused.
+    std::fs::write(wt.join("a.txt"), "both\n").unwrap();
+    git(&wt, &["add", "a.txt"]);
+    let refused = vcs::land(
+        &wt,
+        OWN,
+        &vcs::state(&wt).unwrap(),
+        "w",
+        Some("main"),
+        Landing::Integrate,
+    );
+    assert!(
+        matches!(&refused, Err(vcs::Error::Unresolved(why)) if why.contains("merge")),
+        "{refused:?}"
+    );
+    assert_eq!(rev(&repo, "main"), main);
+}
+
+/// Staged content unlike both the commit and the file would be lost by
+/// committing the file: landing refuses, naming it.
+#[test]
+fn staged_work_unlike_the_files_does_not_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_repo, wt) = git_landing(dir.path());
+    std::fs::write(wt.join("a.txt"), "staged\n").unwrap();
+    git(&wt, &["add", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "one\n").unwrap();
+    let refused = vcs::land(
+        &wt,
+        OWN,
+        &vcs::state(&wt).unwrap(),
+        "w",
+        Some("main"),
+        Landing::Integrate,
+    );
+    assert!(
+        matches!(&refused, Err(vcs::Error::Staged(paths)) if paths == &["a.txt"]),
+        "{refused:?}"
+    );
+}
+
+/// Discarding is of the session's own branch only, as it was shown: a
+/// worktree switched off it is refused, and a branch moved since is kept.
+#[test]
+fn discarding_takes_only_the_branch_as_it_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, wt) = git_landing(dir.path());
+    let base = rev(&repo, "main");
+    std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+    git(&wt, &["add", "b.txt"]);
+    git(&wt, &["commit", "--quiet", "-m", "b"]);
+    let own = rev(&repo, OWN);
+    git(&wt, &["switch", "--quiet", "--detach", "main"]);
+    assert!(matches!(
+        vcs::at_risk(&wt, OWN, &base, Some("main")),
+        Err(vcs::Error::Unresolved(_))
+    ));
+    git(&wt, &["switch", "--quiet", OWN]);
+    let risk = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    assert_eq!(
+        (risk.unlanded, risk.branch.as_deref()),
+        (1, Some(own.as_str()))
+    );
+    // Moved on since it was shown: kept, nothing removed.
+    std::fs::write(wt.join("c.txt"), "c\n").unwrap();
+    git(&wt, &["add", "c.txt"]);
+    git(&wt, &["commit", "--quiet", "-m", "c"]);
+    assert!(matches!(
+        vcs::discard_worktree(&wt, OWN, risk.branch.as_deref()),
+        Err(vcs::Error::Changed)
+    ));
+    assert!(wt.exists());
+}
+
+/// Every file not in version control is in what discarding shows: an
+/// ignored file changing inside an ignored directory changes it.
+#[test]
+fn what_discarding_shows_covers_ignored_files_inside_ignored_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, wt) = git_landing(dir.path());
+    let base = rev(&repo, "main");
+    std::fs::create_dir(wt.join("target")).unwrap();
+    std::fs::write(wt.join("target/out"), "1\n").unwrap();
+    let before = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    std::fs::write(wt.join("target/out"), "22\n").unwrap();
+    let after = vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap();
+    assert_eq!(before.ignored, after.ignored);
+    assert_ne!(before.extra, after.extra);
+    std::fs::write(wt.join("target/more"), "3\n").unwrap();
+    assert_ne!(
+        vcs::at_risk(&wt, OWN, &base, Some("main")).unwrap().extra,
+        after.extra
+    );
+}
+
+/// A jj file ignored beside tracked ones is named, and keeps the
+/// workspace from being retired.
+#[test]
+fn a_jj_workspace_names_files_it_ignores_among_tracked_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, ws) = jj_landing(dir.path());
+    let base = trunk(&repo);
+    std::fs::create_dir(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib"), "x\n").unwrap();
+    std::fs::write(ws.join(".gitignore"), "*.draft\n").unwrap();
+    let landed = land(&ws, "lander", Some("trunk"), Landing::Integrate);
+    assert_eq!(landed.integrated, Integration::FastForward);
+    std::fs::write(ws.join("src/note.draft"), "mine\n").unwrap();
+    let risk = vcs::at_risk(&ws, "lander", &base, Some("trunk")).unwrap();
+    assert_eq!(risk.ignored, ["src/note.draft"]);
+    assert!(matches!(
+        vcs::retire(&ws, "lander", &landed.commit),
+        Err(vcs::Error::Changed)
+    ));
+    assert!(ws.join("src/note.draft").exists());
+}
+
+/// A jj change with a conflict does not land.
+#[test]
+fn a_jj_workspace_with_a_conflict_does_not_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, ws) = jj_landing(dir.path());
+    std::fs::write(ws.join("a.txt"), "ours\n").unwrap();
+    jj(&ws, &["commit", "-m", "ours"]);
+    on_trunk(&repo, "a.txt", "theirs\n");
+    // Onto the trunk that moved: a.txt conflicts.
+    jj(&ws, &["rebase", "-s", "@-", "-d", "trunk"]);
+    let old = trunk(&repo);
+    let refused = vcs::land(
+        &ws,
+        "lander",
+        &vcs::state(&ws).unwrap(),
+        "w",
+        Some("trunk"),
+        Landing::Integrate,
+    );
+    assert!(
+        matches!(&refused, Err(vcs::Error::Conflicted(paths)) if paths == &["a.txt"]),
+        "{refused:?}"
+    );
+    assert_eq!(trunk(&repo), old);
 }

@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+blake3 = { workspace = true }
 core-schema = { path = "../core-schema" }
 tempfile = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }

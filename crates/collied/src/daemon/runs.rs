@@ -153,8 +153,11 @@ fn spent(run: &Run, exists: impl Fn(SessionId) -> bool) -> bool {
 /// Throws away a member's worktree that never got a session. Blocking.
 fn throw_away(root: &Path, session: SessionId) {
     let dir = launch::worktree_dir(root, session);
+    let own = launch::own_branch(session);
+    // Nothing of a session's is on it: where it is now is what goes.
+    let at = vcs::resolve(&dir, &format!("refs/heads/{own}")).ok();
     if dir.exists()
-        && let Err(e) = vcs::discard_worktree(&dir, &launch::own_branch(session))
+        && let Err(e) = vcs::discard_worktree(&dir, &own, at.as_deref())
     {
         log(&format!("throwing away {}: {e}", dir.display()));
     }

@@ -419,3 +419,23 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☑ | 14. Viewer opens on the preview already decoded, the original fetched meanwhile (a hairline while it loads) and cross-faded in at the same focal point; if it fails, the preview stays with a quiet note | `mobile-ffi`, `apps/android` | UI |
 | ☑ | 15. Zoom: pinch about the centroid, double-tap toggles 2.5× about the tap with a spring, an axis narrower than the view stays centred, pan clamped, fling decays; the original decoded to at most ~3× the screen (region decoding above 4096 px) so zoom stays sharp; transforms in `graphicsLayer`. Deviation: no region decoding; the original is decoded to at most three times the screen and 16 MP, which keeps a screenshot's pixels at the deepest zoom a phone screen shows | `apps/android` | UI |
 
+## Phase I — the features of Phase G, audited (GPT audited 26101d10; Claude proposed fixes; Gemini revised them; agreed 2026-12-14)
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☑ | 1. Land refuses a conflicted state, naming the paths, and leaves it as it is: Git with unmerged index entries or a merge, rebase, cherry-pick or revert in progress; jj when any commit between the base and the candidate has a conflict. Checked before anything is staged or any ref or bookmark moves | `vcs` | both backends |
+| ☑ | 2. Discard deletes only the session's own branch: the worktree's HEAD is that branch, no other worktree has it, the preview counts that branch's unlanded commits, the confirmation carries its OID and the delete is compare-and-swap; jj checks the workspace's own change | `vcs`, `collied` | both backends |
+| ☑ | 3. Staged work is seen: a path staged differently from both HEAD and the file makes Land refuse, naming it. Deviation: named in the refusal, not marked in the Changes list (it would be a wire change for a state an agent rarely leaves); Discard loses it knowingly, as it is among the changed files it lists | `vcs`, `collied` | unit |
+| ☑ | 4. Files outside version control: untracked files listed one by one, ignored directories as one entry each, scan errors fail closed; the confirmation lists them and its token covers their kind, size and mtime; after landing, a workspace with such files is kept and cleaning it is a confirmed action of its own | `vcs`, `collied`, `apps/android` | both backends |
+| ☐ | 5. One import per agent session: collied holds the bindings (seeded from the logs at start), an import reserves its key before the worker starts and a new worker's binding is taken at Bound; the index is written at once; a published log stays found | `collied`, `store-sqlite` | e2e |
+| ☐ | 11. Import's replay needs exactly one `replay_complete`; a missing or second one fails it, and updates after it are not history | `acp-worker` | runtime test |
+| ☐ | 9. A run member's prompt ID is written before it is sent and goes in the worker's log when accepted; after a restart the member is what the log says, "interrupted before it was sent" when the log never had it, unknown only when there is no log; nothing is sent again | `collied`, `acp-worker` | e2e |
+| ☐ | 7. Diffs read machine-readably (`-z`, fixed prefixes, no external diff), a type change one entry with both sides; list keys typed | `vcs`, `apps/android` | unit |
+| ☐ | 12. A session below the repository's root: repository commands run at the root, paths mapped explicitly | `vcs`, `collied` | unit |
+| ☐ | 13. Import narrowed to a directory, carried into the import and checked again through the agent's own listing | `acp-worker`, `collied`, `apps/android` | e2e |
+| ☐ | 6. Long lines: the text viewer stays the viewport's width, with one horizontal offset for all rows; a long line is cut into chunks made once, only those in view laid out; search, selection and copy by logical columns | `apps/android` | unit, UI |
+| ☐ | 8. The composer's draft (text, mentions, selection) lives in the session's view model, a bounded copy saved for process death; an addition from the viewer is taken once | `apps/android` | unit |
+| ☐ | 14. Go to line: each load carries the line asked for; it is highlighted and centred when the window has it, else the viewer says the file has fewer lines, keeping the window it had | `apps/android` | unit |
+| ☐ | 10. A run's comparison refreshes on member changes and every 4 s while one runs and the screen is shown; one in flight and one waiting; late replies dropped; early replies bounded | `apps/android` | unit |
+| ☐ | 15. Import list: lazy, directory headings that stick, stable keys, title search, a retry on the row that failed | `apps/android` | UI |
+

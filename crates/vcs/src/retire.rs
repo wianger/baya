@@ -1,7 +1,9 @@
 //! Ending a session's worktree (design §6, G-2): after its work landed,
-//! only if it holds nothing more; or discarded, once what that loses was
-//! named.
+//! only if it holds nothing more, files it ignores included (those are
+//! the user's to discard, once named); or discarded, once what that loses
+//! was named, its own branch only and only where it was shown.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::{Error, Kind, fileset_escape, git, hidden, jj, kind, output, run};
@@ -14,8 +16,15 @@ pub struct AtRisk {
     /// Commits of its own branch (jj: changes) not in the branch it came
     /// from.
     pub unlanded: u32,
-    /// What it ignores, top-level: build output, and files like `.env`.
+    /// What it ignores, an ignored directory as one entry: build output,
+    /// and files like `.env`.
     pub ignored: Vec<String>,
+    /// Its own branch's commit (git; jj has none).
+    pub branch: Option<String>,
+    /// Of every file not in version control, untracked or ignored, inside
+    /// ignored directories too: its path, kind, size and time changed. Any
+    /// of them changing changes this.
+    pub extra: String,
 }
 
 impl AtRisk {
@@ -25,14 +34,23 @@ impl AtRisk {
     }
 }
 
-/// What discarding the worktree would lose, its work counted against
-/// `into` (the branch it came from) or, with none, `base`.
+/// What discarding the worktree would lose, its work (on `own`, its own
+/// branch) counted against `into` (the branch it came from) or, with none,
+/// `base`.
 ///
 /// # Errors
-/// git/jj fails.
-pub fn at_risk(workspace: &Path, base: &str, into: Option<&str>) -> Result<AtRisk, Error> {
+/// A git worktree off its own branch, or with it checked out elsewhere
+/// ([`Error::Unresolved`]); a file cannot be read; git/jj fails.
+pub fn at_risk(
+    workspace: &Path,
+    own: &str,
+    base: &str,
+    into: Option<&str>,
+) -> Result<AtRisk, Error> {
     match kind(workspace) {
         Kind::Git => {
+            crate::guard::git_own(workspace, own)?;
+            let branch = crate::resolve(workspace, &format!("refs/heads/{own}"))?;
             let changed = porcelain(workspace, &["--untracked-files=all"])?
                 .into_iter()
                 .filter(|(code, _)| code != "!!")
@@ -47,12 +65,23 @@ pub fn at_risk(workspace: &Path, base: &str, into: Option<&str>) -> Result<AtRis
                 .map(|into| format!("refs/heads/{into}"))
                 .filter(|target| crate::resolve(workspace, target).is_ok())
                 .unwrap_or_else(|| base.to_owned());
-            let count =
-                output(git(workspace).args(["rev-list", "--count", &format!("{since}..HEAD")]))?;
+            let count = output(git(workspace).args([
+                "rev-list",
+                "--count",
+                &format!("{since}..{branch}"),
+            ]))?;
+            let untracked: Vec<String> = porcelain(workspace, &["--untracked-files=all"])?
+                .into_iter()
+                .filter(|(code, _)| code == "??")
+                .map(|(_, path)| path)
+                .collect();
+            let extra = fingerprint(workspace, untracked.iter().chain(&ignored))?;
             Ok(AtRisk {
                 changed,
                 unlanded: count.trim().parse().unwrap_or(0),
                 ignored,
+                branch: Some(branch),
+                extra,
             })
         }
         Kind::Jj => {
@@ -75,10 +104,14 @@ pub fn at_risk(workspace: &Path, base: &str, into: Option<&str>) -> Result<AtRis
             ]))?
             .lines()
             .count();
+            let ignored = jj_ignored(workspace)?;
+            let extra = fingerprint(workspace, ignored.iter())?;
             Ok(AtRisk {
                 changed,
                 unlanded: u32::try_from(unlanded).unwrap_or(u32::MAX),
-                ignored: jj_ignored(workspace)?,
+                ignored,
+                branch: None,
+                extra,
             })
         }
     }
@@ -105,24 +138,109 @@ fn porcelain(workspace: &Path, args: &[&str]) -> Result<Vec<(String, String)>, E
     Ok(entries)
 }
 
-/// The workspace's top-level entries jj does not track.
+/// What jj does not track in the workspace: each untracked file, or the
+/// highest directory holding nothing tracked, as one entry.
 fn jj_ignored(workspace: &Path) -> Result<Vec<String>, Error> {
-    let tracked = output(jj(workspace).args(["file", "list", "-r", "@", "-T", r#"path ++ "\n""#]))?;
-    let tracked: std::collections::BTreeSet<&str> = tracked
+    let listed = output(jj(workspace).args(["file", "list", "-r", "@", "-T", r#"path ++ "\n""#]))?;
+    let tracked: BTreeSet<String> = listed
         .lines()
-        .filter_map(|path| path.split(['/', '\\']).next())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace('\\', "/"))
         .collect();
-    let entries = std::fs::read_dir(workspace).map_err(|source| Error::Io {
-        path: workspace.to_owned(),
+    // Every directory holding something tracked.
+    let mut holding: BTreeSet<String> = BTreeSet::new();
+    for path in &tracked {
+        let mut at = path.as_str();
+        while let Some((dir, _)) = at.rsplit_once('/') {
+            holding.insert(dir.to_owned());
+            at = dir;
+        }
+    }
+    let mut extra = Vec::new();
+    walk_untracked(workspace, "", &tracked, &holding, &mut extra)?;
+    extra.sort();
+    Ok(extra)
+}
+
+fn walk_untracked(
+    root: &Path,
+    rel: &str,
+    tracked: &BTreeSet<String>,
+    holding: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) -> Result<(), Error> {
+    let dir = root.join(rel);
+    let io = |source| Error::Io {
+        path: dir.clone(),
         source,
-    })?;
-    let mut ignored: Vec<String> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != ".jj" && name != ".git" && !tracked.contains(name.as_str()))
-        .collect();
-    ignored.sort();
-    Ok(ignored)
+    };
+    for entry in std::fs::read_dir(&dir).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if rel.is_empty() && (name == ".jj" || name == ".git") {
+            continue;
+        }
+        let path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let kind = entry.file_type().map_err(io)?;
+        if kind.is_dir() && !kind.is_symlink() {
+            if holding.contains(&path) {
+                walk_untracked(root, &path, tracked, holding, out)?;
+            } else {
+                out.push(format!("{path}/"));
+            }
+        } else if !tracked.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// A fingerprint of `entries` (paths in `workspace`; a directory with all
+/// it holds): each one's path, kind, size and time changed. A file that
+/// cannot be read fails it: what discarding loses must be known.
+fn fingerprint<'a>(
+    workspace: &Path,
+    entries: impl Iterator<Item = &'a String>,
+) -> Result<String, Error> {
+    fn add(hash: &mut blake3::Hasher, path: &Path, rel: &str) -> Result<(), Error> {
+        let io = |source| Error::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let meta = std::fs::symlink_metadata(path).map_err(io)?;
+        let changed = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        hash.update(rel.as_bytes());
+        hash.update(&[u8::from(meta.is_dir()), u8::from(meta.is_symlink())]);
+        hash.update(&meta.len().to_le_bytes());
+        hash.update(&changed.to_le_bytes());
+        if meta.is_dir() {
+            let mut names: Vec<_> = std::fs::read_dir(path)
+                .map_err(io)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<Result<_, _>>()
+                .map_err(io)?;
+            names.sort();
+            for name in names {
+                let rel = format!("{rel}/{}", name.to_string_lossy());
+                add(hash, &path.join(&name), &rel)?;
+            }
+        }
+        Ok(())
+    }
+    let mut hash = blake3::Hasher::new();
+    for entry in entries {
+        let rel = entry.trim_end_matches('/');
+        add(&mut hash, &workspace.join(rel), rel)?;
+    }
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 /// Removes a worktree whose work landed, only if it holds nothing beyond
@@ -134,10 +252,8 @@ fn jj_ignored(workspace: &Path) -> Result<Vec<String>, Error> {
 pub fn retire(workspace: &Path, own: &str, landed: &str) -> Result<(), Error> {
     match kind(workspace) {
         Kind::Git => {
-            if porcelain(workspace, &["--untracked-files=all"])?
-                .iter()
-                .any(|(code, _)| code != "!!")
-            {
+            // Anything at all, ignored files included: kept for the user.
+            if !porcelain(workspace, &["--untracked-files=normal", "--ignored"])?.is_empty() {
                 return Err(Error::Changed);
             }
             let common = common_dir(workspace)?;
@@ -153,7 +269,7 @@ pub fn retire(workspace: &Path, own: &str, landed: &str) -> Result<(), Error> {
         }
         Kind::Jj => {
             let changed = output(jj(workspace).args(["diff", "--name-only", "-r", "@"]))?;
-            if !changed.trim().is_empty() {
+            if !changed.trim().is_empty() || !jj_ignored(workspace)?.is_empty() {
                 return Err(Error::Changed);
             }
             forget(workspace)
@@ -185,24 +301,27 @@ pub fn kept(workspace: &Path) -> Result<Option<String>, Error> {
 }
 
 /// Discards a worktree and its branch `own`, whatever they hold: what
-/// [`at_risk`] named is lost. jj keeps the workspace's changes ([`kept`]),
-/// forgetting only the workspace.
+/// [`at_risk`] named is lost, the branch only while it is still at
+/// `branch` (what [`at_risk`] said). jj keeps the workspace's changes
+/// ([`kept`]), forgetting only the workspace.
 ///
 /// # Errors
-/// git/jj fails, or the directory cannot be deleted.
-pub fn discard_worktree(workspace: &Path, own: &str) -> Result<(), Error> {
+/// A git worktree off its own branch, or the branch moved; git/jj fails,
+/// or the directory cannot be deleted.
+pub fn discard_worktree(workspace: &Path, own: &str, branch: Option<&str>) -> Result<(), Error> {
     match kind(workspace) {
         Kind::Git => {
+            crate::guard::git_own(workspace, own)?;
+            let target = format!("refs/heads/{own}");
+            let at = crate::resolve(workspace, &target)?;
+            if Some(at.as_str()) != branch {
+                return Err(Error::Changed);
+            }
             let common = common_dir(workspace)?;
             run(common_git(&common)
                 .args(["worktree", "remove", "--force", "--force"])
                 .arg(workspace))?;
-            let branch = format!("refs/heads/{own}");
-            if run(common_git(&common).args(["rev-parse", "--verify", "--quiet", &branch])).is_ok()
-            {
-                run(common_git(&common).args(["update-ref", "-d", &branch]))?;
-            }
-            Ok(())
+            run(common_git(&common).args(["update-ref", "-d", &target, &at]))
         }
         Kind::Jj => forget(workspace),
     }

@@ -3,6 +3,7 @@
 //! commands as the current user: the repository's hooks, filters and LFS
 //! behave as they always do (design, "安全边界").
 
+mod guard;
 mod land;
 mod patch;
 mod retire;
@@ -41,6 +42,13 @@ pub enum Error {
     Unresolved(String),
     #[error("the workspace changed since it was reviewed")]
     Changed,
+    /// Conflicts not resolved, in these paths: nothing is done.
+    #[error("conflicts are not resolved in {}", .0.join(", "))]
+    Conflicted(Vec<String>),
+    /// Staged content unlike both the commit and the files, in these
+    /// paths, which committing the files would lose: nothing is done.
+    #[error("staged changes unlike the files themselves in {}", .0.join(", "))]
+    Staged(Vec<String>),
     #[error("`{command}` failed: {stderr}")]
     Command { command: String, stderr: String },
     #[error("{}: {source}", .path.display())]

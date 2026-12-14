@@ -210,6 +210,14 @@ async fn land(
                     Refused::WorkspaceChanged,
                     "it changed since its changes were listed: review them again",
                 ),
+                vcs::Error::Conflicted(paths) => Refusal::other(format!(
+                    "conflicts are not resolved in {}: resolve them, then land",
+                    named(&paths)
+                )),
+                vcs::Error::Staged(paths) => Refusal::other(format!(
+                    "{} staged unlike the files themselves, which landing would lose: stage or restore them, then land",
+                    named(&paths)
+                )),
                 e => Refusal::other(format!("landing failed: {e}")),
             })?
     };
@@ -231,7 +239,9 @@ async fn land(
         })?);
         let (dir, own, commit) = (job.dir(), job.own(), landed.commit.clone());
         match blocking(move || vcs::retire(&dir, &own, &commit)).await {
-            Ok(Ok(())) => {}
+            // Files it ignores, or written since: kept, for a discard the
+            // user confirms.
+            Ok(Ok(()) | Err(vcs::Error::Changed)) => {}
             Ok(Err(e)) => log(&format!("retiring {}: {e}", job.workspace.path)),
             Err(e) => log(&format!("retiring {}: {}", job.workspace.path, e.detail)),
         }
@@ -264,7 +274,7 @@ async fn discard(
             (None, _) => Err(Refusal::other(format!("{} is gone", dir.display()))),
         };
     }
-    let risk = at_risk(job, ended.as_ref()).await?;
+    let (risk, branch) = at_risk(job, ended.as_ref()).await?;
     let Some(accept) = accept else {
         return Ok(Reply::AtRisk(risk));
     };
@@ -281,7 +291,7 @@ async fn discard(
         wrote.extend(job.mark(&closed).await?);
     }
     let own = job.own();
-    blocking(move || vcs::discard_worktree(&dir, &own))
+    blocking(move || vcs::discard_worktree(&dir, &own, branch.as_deref()))
         .await?
         .map_err(|e| {
             Refusal::other(format!(
@@ -293,11 +303,13 @@ async fn discard(
 
 /// What discarding the worktree would lose now, named by a token of all
 /// it holds: its files' state, its head, and what it ignores.
-async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<AtRisk, Refusal> {
-    let (dir, base, into) = (job.dir(), job.workspace.base.clone(), job.into());
+/// Also the session's own branch's commit (git), which a discard deletes
+/// only while it is still there.
+async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<(AtRisk, Option<String>), Refusal> {
+    let (dir, base, into, own) = (job.dir(), job.workspace.base.clone(), job.into(), job.own());
     let read = blocking(move || {
         let risk = match &base {
-            Some(base) => vcs::at_risk(&dir, base, into.as_deref())?,
+            Some(base) => vcs::at_risk(&dir, &own, base, into.as_deref())?,
             None => vcs::AtRisk::default(),
         };
         let state = vcs::state(&dir)?;
@@ -309,7 +321,8 @@ async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<AtRisk, Refusal> {
     .map_err(|e| Refusal::other(format!("what it holds cannot be read: {e}")))?;
     let (risk, state, head, kept) = read;
     let mut token = blake3::Hasher::new();
-    for part in [&state, &head]
+    let branch = risk.branch.clone().unwrap_or_default();
+    for part in [&state, &head, &branch, &risk.extra]
         .into_iter()
         .chain(&risk.changed)
         .chain(&risk.ignored)
@@ -323,7 +336,8 @@ async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<AtRisk, Refusal> {
         paths.truncate(NAMED_PATHS);
         paths
     };
-    Ok(AtRisk {
+    let at = risk.branch.clone();
+    let shown = AtRisk {
         changed: count(&risk.changed),
         unlanded: risk.unlanded,
         ignored: count(&risk.ignored),
@@ -336,7 +350,17 @@ async fn at_risk(job: &Job, ended: Option<&Closed>) -> Result<AtRisk, Refusal> {
             None => kept,
         },
         token: token.finalize().to_hex()[..32].to_owned(),
-    })
+    };
+    Ok((shown, at))
+}
+
+/// `paths` as a refusal names them: the first few, and how many more.
+fn named(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    match paths.len().saturating_sub(5) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 /// How `session` ended for good, as its log says, if it did.

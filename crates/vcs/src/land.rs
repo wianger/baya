@@ -82,6 +82,18 @@ pub fn land(
     if state(workspace)? != reviewed {
         return Err(Error::Changed);
     }
+    match kind(workspace) {
+        Kind::Git => crate::guard::git_ready(workspace, own)?,
+        Kind::Jj => {
+            // Since where it would land, or the root: no change of its own
+            // may be conflicted.
+            let since = into
+                .map(|i| format!("bookmarks(exact:\"{}\")", fileset_escape(i)))
+                .filter(|b| resolve(workspace, b).is_ok())
+                .unwrap_or_else(|| "root()".to_owned());
+            crate::guard::jj_ready(workspace, &since)?;
+        }
+    }
     let (commit, branch, altered) = match kind(workspace) {
         Kind::Git => git_commit(workspace, own, reviewed, message)?,
         Kind::Jj => (jj_commit(workspace, message)?, None, false),
@@ -113,14 +125,8 @@ fn git_commit(
     reviewed: &str,
     message: &str,
 ) -> Result<(String, Option<String>, bool), Error> {
-    // Never another branch the agent switched to: it may be anybody's.
-    let head = output(git(workspace).args(["symbolic-ref", "--quiet", "HEAD"])).unwrap_or_default();
-    if head.trim() != format!("refs/heads/{own}") {
-        return Err(Error::Unresolved(format!(
-            "{} is not on its own branch {own}",
-            workspace.display()
-        )));
-    }
+    // Checked by [`crate::guard::git_ready`]: its own branch, nothing
+    // conflicted or staged to lose.
     let branch = own.to_owned();
     run(git(workspace).args(["add", "--all"]))?;
     // Nothing staged: the branch holds it all already.
@@ -146,7 +152,10 @@ fn git_integrate(
     if succeeds(git(workspace).args(["merge-base", "--is-ancestor", commit, &old]))? {
         return Ok(Integration::Already);
     }
-    if let Some(worktree) = checked_out(workspace, &target)? {
+    if let Some(worktree) = crate::guard::worktrees_on(workspace, &target)?
+        .into_iter()
+        .next()
+    {
         return Ok(Integration::CheckedOut { worktree });
     }
     let new = if succeeds(git(workspace).args(["merge-base", "--is-ancestor", &old, commit]))? {
@@ -201,21 +210,6 @@ fn git_integrate(
         }
         Err(e) => Err(e),
     }
-}
-
-/// The worktree of the repository that has `target` checked out, if one
-/// does.
-fn checked_out(workspace: &Path, target: &str) -> Result<Option<PathBuf>, Error> {
-    let listed = output(git(workspace).args(["worktree", "list", "--porcelain"]))?;
-    let mut at = None;
-    for line in listed.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            at = Some(PathBuf::from(path));
-        } else if line.strip_prefix("branch ") == Some(target) {
-            return Ok(at);
-        }
-    }
-    Ok(None)
 }
 
 /// Describes the workspace's change with `message` and starts a new one
