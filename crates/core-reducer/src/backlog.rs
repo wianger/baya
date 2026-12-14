@@ -5,8 +5,10 @@
 //! - Pages start at multiples of [`PAGE`]; a page the host cut short (its
 //!   bytes bound) is completed by asking again from where it stopped.
 //! - Frames say where history is ([`Backlog::follow`]). A new generation
-//!   forgets everything, and an answer of another generation is dropped;
-//!   rows pruned at the top are forgotten.
+//!   forgets everything, and the answer to an ask of another generation is
+//!   dropped without a trace; rows pruned at the top are forgotten.
+//! - What is in view is remembered: a page cut short, answered while the
+//!   view stands still, is completed without waiting for it to move.
 //! - A page that contradicts itself, or the terminal's width, is dropped
 //!   and not asked again until the view moves.
 //! - A page's images are those of the `image_rev` it was read at: when
@@ -61,6 +63,8 @@ pub struct Backlog {
     /// Asked and answered with nothing usable: not asked again until the
     /// view moves.
     failed: BTreeSet<RowId>,
+    /// The rows last in view.
+    looking: Option<(RowId, RowId)>,
 }
 
 impl Backlog {
@@ -71,7 +75,10 @@ impl Backlog {
             .is_none_or(|h| h.generation != history.generation)
             || self.cols != cols;
         if renumbered {
-            *self = Self::default();
+            *self = Self {
+                looking: self.looking,
+                ..Self::default()
+            };
         } else {
             // Pruned rows go; a page that straddles the new first row stays
             // until the view moves past it.
@@ -128,6 +135,7 @@ impl Backlog {
     /// The view shows rows `from..to`: what to ask for so the rows around
     /// it are at hand. Pages far from it are let go.
     pub fn look(&mut self, from: RowId, to: RowId) -> Vec<Ask> {
+        self.looking = Some((from, to));
         let Some(history) = self.history else {
             return Vec::new();
         };
@@ -168,9 +176,21 @@ impl Backlog {
         asks
     }
 
-    /// The host's answer to an ask from `from`: true if it holds more rows
-    /// now.
-    pub fn took(&mut self, from: RowId, answer: Result<TermRows, RowsRefused>) -> bool {
+    /// What to ask for the rows last in view: after an answer, the rest of
+    /// a page the host cut short.
+    pub fn again(&mut self) -> Vec<Ask> {
+        self.looking
+            .map_or_else(Vec::new, |(from, to)| self.look(from, to))
+    }
+
+    /// The host's answer to `ask`: true if it holds more rows now. The
+    /// answer to an ask of an earlier generation touches nothing: what is
+    /// asked and failed now is of this one.
+    pub fn took(&mut self, ask: Ask, answer: Result<TermRows, RowsRefused>) -> bool {
+        if self.history.is_none_or(|h| h.generation != ask.generation) {
+            return false;
+        }
+        let from = ask.from;
         self.asked.remove(&from);
         let rows = match answer {
             Ok(rows) => rows,
@@ -256,6 +276,15 @@ mod tests {
         }
     }
 
+    /// A page asked from row `from` in `generation`.
+    fn asked(generation: u64, from: u64) -> Ask {
+        Ask {
+            generation,
+            from: RowId(from),
+            count: PAGE,
+        }
+    }
+
     fn page(generation: u64, from: u64, count: u64) -> TermRows {
         TermRows {
             generation,
@@ -327,7 +356,7 @@ mod tests {
             .iter()
             .find(|a| a.from.0 <= 1500 && 1500 < a.from.0 + size)
             .unwrap();
-        assert!(backlog.took(at.from, Ok(page(5, at.from.0, size))));
+        assert!(backlog.took(*at, Ok(page(5, at.from.0, size))));
         assert_eq!(backlog.row(RowId(1501)).unwrap().0, &row("1"));
         assert!(backlog.row(RowId(1501 + size)).is_none());
     }
@@ -345,7 +374,7 @@ mod tests {
                 count: 128
             }]
         );
-        assert!(backlog.took(RowId(0), Ok(page(1, 0, 50))));
+        assert!(backlog.took(asked(1, 0), Ok(page(1, 0, 50))));
         assert_eq!(
             backlog.look(RowId(0), RowId(10)),
             [Ask {
@@ -361,11 +390,11 @@ mod tests {
         let mut backlog = Backlog::default();
         backlog.follow(history(1, 0, 128), COLS);
         backlog.look(RowId(0), RowId(10));
-        assert!(backlog.took(RowId(0), Ok(page(1, 0, 128))));
+        assert!(backlog.took(asked(1, 0), Ok(page(1, 0, 128))));
         backlog.follow(history(2, 0, 100), COLS);
         assert!(backlog.row(RowId(0)).is_none());
         let asks = backlog.look(RowId(0), RowId(10));
-        assert!(!backlog.took(asks[0].from, Ok(page(1, 0, 100))));
+        assert!(!backlog.took(asks[0], Ok(page(1, 0, 100))));
         // A new width renumbers too.
         backlog.follow(history(2, 0, 100), COLS + 1);
         assert!(backlog.history().is_some());
@@ -377,12 +406,12 @@ mod tests {
         let mut backlog = Backlog::default();
         backlog.follow(history(1, 0, 5000), COLS);
         backlog.look(RowId(0), RowId(10));
-        assert!(backlog.took(RowId(0), Ok(page(1, 0, 128))));
+        assert!(backlog.took(asked(1, 0), Ok(page(1, 0, 128))));
         backlog.follow(history(1, 200, 5000), COLS);
         assert!(backlog.row(RowId(5)).is_none());
         backlog.follow(history(1, 0, 5000), COLS);
         backlog.look(RowId(0), RowId(10));
-        assert!(backlog.took(RowId(0), Ok(page(1, 0, 128))));
+        assert!(backlog.took(asked(1, 0), Ok(page(1, 0, 128))));
         backlog.look(RowId(4000), RowId(4010));
         assert!(backlog.row(RowId(5)).is_none(), "kept far from view");
     }
@@ -398,12 +427,12 @@ mod tests {
             to: 9,
             uri: "https://x".to_owned(),
         });
-        assert!(!backlog.took(RowId(0), Ok(bad)));
+        assert!(!backlog.took(asked(1, 0), Ok(bad)));
         assert_eq!(backlog.look(RowId(0), RowId(10)), []);
         let mut unstyled = page(1, 0, 128);
         unstyled.styles.clear();
         backlog.look(RowId(500), RowId(510));
-        assert!(!backlog.took(RowId(0), Ok(unstyled)));
+        assert!(!backlog.took(asked(1, 0), Ok(unstyled)));
     }
 
     #[test]
@@ -411,13 +440,10 @@ mod tests {
         let mut backlog = Backlog::default();
         backlog.follow(history(1, 0, 1000), COLS);
         let asks = backlog.look(RowId(0), RowId(10));
-        assert!(!backlog.took(
-            asks[0].from,
-            Err(RowsRefused::Outside(history(1, 600, 1000)))
-        ));
+        assert!(!backlog.took(asks[0], Err(RowsRefused::Outside(history(1, 600, 1000)))));
         assert_eq!(backlog.history(), Some(history(1, 600, 1000)));
         assert!(!backlog.took(
-            asks[1].from,
+            asks[1],
             Err(RowsRefused::Unavailable("alternate screen".to_owned()))
         ));
     }
@@ -430,7 +456,7 @@ mod tests {
         assert_eq!(asks.len(), 1);
         let mut first = page(1, 0, 128);
         first.images.push(image(3));
-        assert!(backlog.took(RowId(0), Ok(first)));
+        assert!(backlog.took(asked(1, 0), Ok(first)));
         assert_eq!(
             backlog.images(RowId(0), RowId(10)),
             [(RowId(0), 128, &image(3))]
@@ -453,14 +479,14 @@ mod tests {
         assert_eq!((again[0].from, again[0].count), (RowId(0), 128));
         let mut second = page(1, 0, 128);
         second.image_rev = 1;
-        assert!(backlog.took(RowId(0), Ok(second)));
+        assert!(backlog.took(asked(1, 0), Ok(second)));
         assert_eq!(backlog.images(RowId(0), RowId(10)), []);
         assert_eq!(backlog.look(RowId(0), RowId(10)), []);
 
         // A page read before the frames said so is read again.
         let mut late = page(1, 0, 128);
         late.images.push(image(1));
-        assert!(backlog.took(RowId(0), Ok(late)));
+        assert!(backlog.took(asked(1, 0), Ok(late)));
         assert_eq!(backlog.images(RowId(0), RowId(10)), []);
         assert_eq!(backlog.look(RowId(0), RowId(10)).len(), 1);
 
@@ -470,6 +496,38 @@ mod tests {
         let mut broken = image(2);
         broken.source.width = 11;
         bad.images.push(broken);
-        assert!(!backlog.took(RowId(0), Ok(bad)));
+        assert!(!backlog.took(asked(1, 0), Ok(bad)));
+    }
+
+    #[test]
+    fn an_answer_of_an_earlier_generation_leaves_the_new_asks_alone() {
+        let mut backlog = Backlog::default();
+        backlog.follow(history(1, 0, 128), COLS);
+        let old = backlog.look(RowId(0), RowId(10))[0];
+        backlog.follow(history(2, 0, 128), COLS);
+        let new = backlog.look(RowId(0), RowId(10))[0];
+        assert_eq!(new.generation, 2);
+        assert!(!backlog.took(old, Err(RowsRefused::Stale(history(2, 0, 128)))));
+        // The new ask is still out, and nothing of it failed.
+        assert_eq!(backlog.look(RowId(0), RowId(10)), []);
+        assert!(backlog.took(new, Ok(page(2, 0, 128))));
+        assert_eq!(backlog.row(RowId(3)).unwrap().0, &row("3"));
+    }
+
+    #[test]
+    fn a_short_page_is_followed_up_while_the_view_stands_still() {
+        let mut backlog = Backlog::default();
+        backlog.follow(history(1, 0, 128), COLS);
+        let ask = backlog.look(RowId(0), RowId(100))[0];
+        assert!(backlog.took(ask, Ok(page(1, 0, 3))));
+        assert_eq!(
+            backlog.again(),
+            [Ask {
+                generation: 1,
+                from: RowId(3),
+                count: 125
+            }]
+        );
+        assert_eq!(backlog.again(), [], "asked once");
     }
 }

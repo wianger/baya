@@ -1515,7 +1515,7 @@ mod tests {
         backlog.follow(live.history, COLS);
         let ask = backlog.look(RowId(3), RowId(6))[0];
         assert!(backlog.took(
-            ask.from,
+            ask,
             Ok(TermRows {
                 generation: 7,
                 from: ask.from,

@@ -41,12 +41,14 @@ pub(super) enum Input {
     Resize(u16, u16),
     Feed(Vec<u8>),
     Repaint(Vec<u8>),
+    /// Answered once all that came before it is taken in.
+    Finish(oneshot::Sender<()>),
 }
 
 impl Input {
     fn len(&self) -> usize {
         match self {
-            Self::Resize(..) => 0,
+            Self::Resize(..) | Self::Finish(_) => 0,
             Self::Feed(bytes) | Self::Repaint(bytes) => bytes.len(),
         }
     }
@@ -201,6 +203,14 @@ impl Feed {
         let queued = self.input.send(input).await.is_ok();
         self.bell.0.ring();
         queued
+    }
+
+    /// Returns once the engine took in all that was put before, or went.
+    pub(super) async fn finish(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.put(Input::Finish(tx)).await {
+            let _ = rx.await;
+        }
     }
 }
 
@@ -387,6 +397,11 @@ impl Slot {
             (Input::Feed(bytes), Some(engine)) => engine.feed(&bytes),
             (Input::Repaint(bytes), Some(engine)) => engine.repaint(&bytes),
             (Input::Feed(_) | Input::Repaint(_), None) => {}
+            // Everything before it is in the engine: a frame asked for
+            // from now on shows it.
+            (Input::Finish(done), _) => {
+                let _ = done.send(());
+            }
         }
     }
 }

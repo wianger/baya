@@ -12,6 +12,8 @@
     <string name="terminals_cancel">取消</string>
     <string name="terminal_title">终端 %1$d</string>
     <string name="terminal_back">返回</string>
+    <string name="terminal_reconnecting">正在重新连接：屏幕恢复前输入不会发送</string>
+    <string name="terminal_unsent">未发送</string>
     <string name="terminal_take_over">接管</string>
     <string name="terminal_paste">粘贴</string>
     <string name="terminal_diagnostics">渲染</string>

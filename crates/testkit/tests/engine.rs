@@ -553,7 +553,8 @@ async fn the_engine_runs_and_watches_a_terminal() {
         _ => None,
     })
     .await;
-    engine.attach(host, term);
+    let view = engine.new_view();
+    engine.attach(host, term, view);
     let shows = |line: &'static str| {
         move |u: &Update| match u {
             Update::Screen { screen, .. }
@@ -565,18 +566,18 @@ async fn the_engine_runs_and_watches_a_terminal() {
         }
     };
     assert_eq!(until(&mut updates, shows("ready")).await, (40, 10));
-    engine.input(host, term, b"typed\r".to_vec());
+    engine.input(host, term, view, b"typed\r".to_vec());
     until(&mut updates, shows("got typed")).await;
 
-    history_comes_back(&engine, &mut updates, host, term).await;
-    images_come(&engine, &mut updates, host, term).await;
+    history_comes_back(&engine, &mut updates, (host, term, view)).await;
+    images_come(&engine, &mut updates, (host, term, view)).await;
     // A paste over a frame's limit goes in several frames: the link stays.
     // (Unix: the tty keeps the start of a line that long.)
     #[cfg(unix)]
     {
         let mut paste = vec![b'p'; core_schema::term::MAX_INPUT];
         paste.extend_from_slice(b"\rafter\r");
-        engine.input(host, term, paste);
+        engine.input(host, term, view, paste);
         until(&mut updates, shows("got after")).await;
     }
     engine.kill(host, 2, term);
@@ -601,8 +602,12 @@ async fn the_engine_runs_and_watches_a_terminal() {
 
 /// An image a program draws is given decoded to the view that wants it;
 /// one the terminal does not have fails; the original comes as a PNG.
-async fn images_come(engine: &Engine, updates: &mut Updates, host: DeviceId, term: TermId) {
-    engine.input(host, term, b"img\r".to_vec());
+async fn images_come(
+    engine: &Engine,
+    updates: &mut Updates,
+    (host, term, view): (DeviceId, TermId, u64),
+) {
+    engine.input(host, term, view, b"img\r".to_vec());
     let key = until(updates, |u| match u {
         Update::Screen { screen, .. } => screen.images.first().map(|d| d.key),
         _ => None,
@@ -665,9 +670,13 @@ async fn images_come(engine: &Engine, updates: &mut Updates, host: DeviceId, ter
 
 /// Rows that scrolled off come back as history, asked for where the view
 /// looks.
-async fn history_comes_back(engine: &Engine, updates: &mut Updates, host: DeviceId, term: TermId) {
+async fn history_comes_back(
+    engine: &Engine,
+    updates: &mut Updates,
+    (host, term, view): (DeviceId, TermId, u64),
+) {
     for i in 0..15 {
-        engine.input(host, term, format!("h{i}\r").into_bytes());
+        engine.input(host, term, view, format!("h{i}\r").into_bytes());
     }
     let history = until(updates, |u| match u {
         Update::Screen { screen, .. }

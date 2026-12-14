@@ -46,6 +46,7 @@ import dev.wianger.collie.core.Mods
 import dev.wianger.collie.core.RenderBackend
 import dev.wianger.collie.core.TerminalFonts
 import dev.wianger.collie.ui.EmptyState
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import dev.wianger.collie.ui.R as Shared
 
@@ -137,17 +138,11 @@ fun TerminalScreen(
                     }
                     is Got.Ok -> opened.value
                 }
-            (detached[host to terminal] ?: listed?.ended)?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.errorContainer)
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                )
+            val ended = detached[host to terminal] ?: listed?.ended
+            if (ended != null) {
+                Banner(ended, error = true)
+            } else {
+                TypingNotice(live)
             }
             var sticky by remember { mutableStateOf(Mods.NONE) }
             val info by live.info.collectAsStateWithLifecycle()
@@ -205,4 +200,62 @@ fun TerminalScreen(
             }
         }
     }
+}
+
+/** How long the screen may be behind before it is said to be. */
+private const val STALE_AFTER_MS = 500L
+
+/** How long "not sent" stays. */
+private const val UNSENT_FOR_MS = 2500L
+
+/**
+ * Whether what is typed reaches the terminal: said once a screen that was
+ * the host's has been behind for a moment (the link went, or it is attached
+ * again), and for a while after keys were not sent.
+ */
+@Composable
+private fun TypingNotice(live: LiveTerminal) {
+    val typing by live.live.collectAsStateWithLifecycle()
+    val unsent by live.unsent.collectAsStateWithLifecycle()
+    var wasLive by remember { mutableStateOf(false) }
+    var stale by remember { mutableStateOf(false) }
+    var dropped by remember { mutableStateOf(false) }
+    LaunchedEffect(typing) {
+        if (typing) {
+            wasLive = true
+            stale = false
+        } else {
+            delay(STALE_AFTER_MS)
+            stale = wasLive
+        }
+    }
+    LaunchedEffect(unsent) {
+        if (unsent > 0) {
+            dropped = true
+            delay(UNSENT_FOR_MS)
+            dropped = false
+        }
+    }
+    when {
+        dropped -> Banner(stringResource(R.string.terminal_unsent), error = true)
+        stale -> Banner(stringResource(R.string.terminal_reconnecting), error = false)
+    }
+}
+
+@Composable
+private fun Banner(
+    text: String,
+    error: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (error) colors.onErrorContainer else colors.onSecondaryContainer,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(if (error) colors.errorContainer else colors.secondaryContainer)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+    )
 }

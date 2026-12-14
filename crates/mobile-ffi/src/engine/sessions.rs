@@ -17,7 +17,7 @@ use core_schema::collab::Liveness;
 use core_schema::event::Persisted;
 use core_schema::ids::{BlobHash, DeviceId, Seq, SessionId, TermId};
 use core_schema::live::{Ending, LiveBody, LiveDown, LiveUp};
-use core_schema::term::{RowId, RowsRefused};
+use core_schema::term::RowsRefused;
 
 use super::mirror::{Loaded, Writer};
 use super::{Dialer, Msg, Patch, PatchOf, State, Update, log};
@@ -93,10 +93,10 @@ const MAX_FETCH: u64 = 64 * 1024 * 1024;
 /// What a Bulk request was for.
 enum Bulk {
     Sync(SessionId),
-    /// History of a terminal, asked from a row.
+    /// History of a terminal.
     Rows {
         term: TermId,
-        from: RowId,
+        ask: Ask,
     },
     Upload(u64),
     Fetch {
@@ -247,10 +247,9 @@ impl<D: Dialer> State<D> {
         if self.link(host).is_none_or(|l| l.bulk.send(up).is_err()) {
             return false;
         }
-        let from = ask.from;
         self.sessions
             .bulk
-            .insert((host, id), Bulk::Rows { term, from });
+            .insert((host, id), Bulk::Rows { term, ask });
         true
     }
 
@@ -273,14 +272,14 @@ impl<D: Dialer> State<D> {
         };
         match purpose {
             Bulk::Sync(session) => self.page_answered(host, session, down.body),
-            Bulk::Rows { term, from } => {
+            Bulk::Rows { term, ask } => {
                 let answer = match down.body {
                     BulkBody::Rows(rows) => Ok(rows),
                     BulkBody::RowsRefused(refused) => Err(refused),
                     BulkBody::Failed(why) => Err(RowsRefused::Unavailable(why)),
                     body => Err(RowsRefused::Unavailable(other(&body))),
                 };
-                self.rows_answered(host, term, from, answer);
+                self.rows_answered(host, term, ask, answer);
             }
             Bulk::Upload(ticket) => {
                 let result = match down.body {

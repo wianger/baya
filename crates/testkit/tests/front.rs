@@ -438,16 +438,18 @@ impl Ch2 {
     }
 }
 
-/// What a phone draws of one terminal.
+/// What a phone draws of one terminal, attached as watch `watch`.
 struct Drawn {
     term: TermId,
+    watch: u64,
     screen: Terminal,
 }
 
 impl Drawn {
-    fn new(term: TermId) -> Self {
+    fn new(term: TermId, watch: u64) -> Self {
         Self {
             term,
+            watch,
             screen: Terminal::default(),
         }
     }
@@ -460,13 +462,15 @@ impl Drawn {
                 return lines;
             }
             match ch2.next().await {
-                TermDown::Frame(frame) => {
+                TermDown::Frame { watch, frame } if watch == self.watch => {
                     let screen = std::mem::take(&mut self.screen);
                     let (screen, outcome) = screen.apply(frame);
                     assert_eq!(outcome, TermOutcome::Applied);
                     self.screen = screen;
                 }
-                TermDown::Detached { term, why } if term == self.term => {
+                TermDown::Detached { term, watch, why }
+                    if term == self.term && watch == self.watch =>
+                {
                     panic!("detached: {why}; the screen showed {lines:#?}")
                 }
                 _ => {}
@@ -499,6 +503,7 @@ impl Drawn {
 async fn images(drawn: &mut Drawn, ch2: &mut Ch2, bulk: &mut Stream, term: TermId) {
     ch2.send(&TermUp::Input {
         term,
+        watch: drawn.watch,
         bytes: b"img\r".to_vec(),
     })
     .await;
@@ -544,6 +549,7 @@ async fn history(drawn: &mut Drawn, ch2: &mut Ch2, bulk: &mut Stream, term: Term
     for i in 0..12 {
         ch2.send(&TermUp::Input {
             term,
+            watch: drawn.watch,
             bytes: format!("h{i}\r").into_bytes(),
         })
         .await;
@@ -589,17 +595,51 @@ async fn history(drawn: &mut Drawn, ch2: &mut Ch2, bulk: &mut Stream, term: Term
     );
 }
 
+/// Attached as watch 1, then again as watch 2: what was typed for the
+/// first is not taken, and only the second's frames come after; then a
+/// snapshot at the terminal's size, and what it writes.
+async fn attach(ch2: &mut Ch2, term: TermId) -> Drawn {
+    ch2.send(&TermUp::Attach { term, watch: 1 }).await;
+    ch2.send(&TermUp::Attach { term, watch: 2 }).await;
+    ch2.send(&TermUp::Input {
+        term,
+        watch: 1,
+        bytes: b"stale\r".to_vec(),
+    })
+    .await;
+    let mut drawn = Drawn::new(term, 2);
+    drawn.shows(ch2, "ready 中文").await;
+    assert_eq!(drawn.size(), Some((40, 10)));
+    ch2.send(&TermUp::Input {
+        term,
+        watch: 2,
+        bytes: b"typed\r".to_vec(),
+    })
+    .await;
+    let lines = drawn
+        .until(ch2, |l| l.iter().any(|l| l == "got typed"))
+        .await;
+    assert!(
+        !lines.iter().any(|l| l.contains("stale")),
+        "a replaced watch typed: {lines:#?}"
+    );
+    drawn
+}
+
 /// A second phone shares the screen as it stands, and its resize reaches
 /// both; once it detached, its input is refused, not typed.
 async fn share(drawn: &mut Drawn, ch2: &mut Ch2, host: DeviceId, peers: &Handle) {
     let term = drawn.term;
     let other = Phone::connect(2, host, peers).await;
     let mut ch2b = Ch2::of(&other);
-    ch2b.send(&TermUp::Attach { term }).await;
-    let mut seen = Drawn::new(term);
+    // Numbered by that phone: the same number as the first's is no
+    // matter.
+    ch2b.send(&TermUp::Attach { term, watch: 1 }).await;
+    let mut seen = Drawn::new(term, 1);
     seen.shows(&mut ch2b, "got typed").await;
     ch2b.send(&TermUp::Resize {
         term,
+        watch: 1,
         cols: 30,
         rows: 8,
     })
@@ -609,19 +649,23 @@ async fn share(drawn: &mut Drawn, ch2: &mut Ch2, host: DeviceId, peers: &Handle)
         assert_eq!(drawn.size(), Some((30, 8)));
     }
 
-    ch2b.send(&TermUp::Detach { term }).await;
+    ch2b.send(&TermUp::Detach { term, watch: 1 }).await;
     ch2b.send(&TermUp::Input {
         term,
+        watch: 1,
         bytes: b"lost\r".to_vec(),
     })
     .await;
     ch2b.until(|down: TermDown| match down {
-        TermDown::Detached { term: t, .. } if t == term => Some(()),
+        TermDown::Detached {
+            term: t, watch: 1, ..
+        } if t == term => Some(()),
         _ => None,
     })
     .await;
     ch2.send(&TermUp::Input {
         term,
+        watch: drawn.watch,
         bytes: b"after\r".to_vec(),
     })
     .await;
@@ -678,17 +722,7 @@ async fn phones_run_share_and_kill_a_terminal() {
     assert_eq!((entry[0].cols, entry[0].rows), (40, 10));
 
     // Attached: a snapshot at the terminal's size, then what it writes.
-    ch2.send(&TermUp::Attach { term }).await;
-    let mut drawn = Drawn::new(term);
-    drawn.shows(&mut ch2, "ready 中文").await;
-    assert_eq!(drawn.size(), Some((40, 10)));
-    ch2.send(&TermUp::Input {
-        term,
-        bytes: b"typed\r".to_vec(),
-    })
-    .await;
-    drawn.shows(&mut ch2, "got typed").await;
-
+    let mut drawn = attach(&mut ch2, term).await;
     share(&mut drawn, &mut ch2, host, &peers).await;
     let mut bulk = phone.channel(Channel::Bulk);
     history(&mut drawn, &mut ch2, &mut bulk, term).await;
@@ -700,7 +734,9 @@ async fn phones_run_share_and_kill_a_terminal() {
     ch2.until(|down: TermDown| {
         match down {
             TermDown::Killed { id: 2, result } => killed = result.map(|()| true).expect("killed"),
-            TermDown::Detached { term: t, .. } if t == term => detached = true,
+            TermDown::Detached {
+                term: t, watch: 2, ..
+            } if t == term => detached = true,
             _ => {}
         }
         (killed && detached).then_some(())
@@ -725,6 +761,7 @@ async fn phones_run_share_and_kill_a_terminal() {
     // A size past the limit breaks Ch2's protocol: the link goes.
     ch2.send(&TermUp::Resize {
         term,
+        watch: 2,
         cols: 0,
         rows: 8,
     })

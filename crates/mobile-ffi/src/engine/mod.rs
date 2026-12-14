@@ -231,12 +231,22 @@ pub enum Update {
         term: TermId,
         backlog: Arc<core_reducer::backlog::Backlog>,
     },
-    /// A terminal can no longer be watched.
+    /// A terminal can no longer be watched; its last frame came before.
     Detached {
         host: DeviceId,
         term: TermId,
         why: String,
     },
+    /// Whether what is typed into the terminal goes to it: its screen is
+    /// the host's of now. Not while the link is down, or the terminal is
+    /// being attached again.
+    TermLive {
+        host: DeviceId,
+        term: TermId,
+        live: bool,
+    },
+    /// Input to the terminal was not sent, and will not be.
+    Unsent { host: DeviceId, term: TermId },
     /// The answer to an upload.
     Uploaded {
         ticket: u64,
@@ -375,6 +385,8 @@ pub(crate) enum Msg {
 pub struct Engine {
     msgs: mpsc::UnboundedSender<Msg>,
     task: AbortHandle,
+    /// The last terminal view number given.
+    views: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Engine {
@@ -414,7 +426,11 @@ impl Engine {
             state.run(inbox).await;
         })
         .abort_handle();
-        Ok(Self { msgs, task })
+        Ok(Self {
+            msgs,
+            task,
+            views: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     fn send(&self, msg: Msg) {
@@ -539,25 +555,41 @@ impl Engine {
         self.send(Msg::Term(terms::TermMsg::Run { host, ticket, spec }));
     }
 
-    /// Watches a terminal: [`Update::Screen`] until detached.
-    pub fn attach(&self, host: DeviceId, term: TermId) {
-        self.send(Msg::Term(terms::TermMsg::Attach { host, term }));
+    /// A number for a new terminal view, no other's.
+    pub fn new_view(&self) -> u64 {
+        self.views
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 
-    pub fn detach(&self, host: DeviceId, term: TermId) {
-        self.send(Msg::Term(terms::TermMsg::Detach { host, term }));
+    /// Watches a terminal for view `view`, in place of any other:
+    /// [`Update::Screen`] until detached.
+    pub fn attach(&self, host: DeviceId, term: TermId, view: u64) {
+        self.send(Msg::Term(terms::TermMsg::Attach { host, term, view }));
     }
 
-    /// Types into an attached terminal.
-    pub fn input(&self, host: DeviceId, term: TermId, bytes: Vec<u8>) {
-        self.send(Msg::Term(terms::TermMsg::Input { host, term, bytes }));
+    /// The view stops watching; nothing, if another took its place.
+    pub fn detach(&self, host: DeviceId, term: TermId, view: u64) {
+        self.send(Msg::Term(terms::TermMsg::Detach { host, term, view }));
+    }
+
+    /// Types into an attached terminal: [`Update::Unsent`] if it is not
+    /// taken now.
+    pub fn input(&self, host: DeviceId, term: TermId, view: u64, bytes: Vec<u8>) {
+        self.send(Msg::Term(terms::TermMsg::Input {
+            host,
+            term,
+            view,
+            bytes,
+        }));
     }
 
     /// Gives an attached terminal this size.
-    pub fn resize(&self, host: DeviceId, term: TermId, cols: u16, rows: u16) {
+    pub fn resize(&self, host: DeviceId, term: TermId, view: u64, cols: u16, rows: u16) {
         self.send(Msg::Term(terms::TermMsg::Resize {
             host,
             term,
+            view,
             cols,
             rows,
         }));

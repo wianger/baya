@@ -626,6 +626,12 @@ struct Teller {
 }
 
 impl Teller {
+    /// What changed of an open session since it was last told.
+    fn patch(&self, open: &crate::engine::OpenSession) -> SessionPatch {
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        views::patch(told.entry((open.host, open.session)).or_default(), open)
+    }
+
     fn tell(&self, update: Update) {
         let l = &self.listener;
         match update {
@@ -664,13 +670,7 @@ impl Teller {
             ),
             Update::Approvals(all) => l.on_approvals(all.iter().map(views::approval).collect()),
             Update::Answer { ticket, reply } => l.on_answer(ticket, answer(reply)),
-            Update::Session(open) => {
-                let patch = {
-                    let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
-                    views::patch(told.entry((open.host, open.session)).or_default(), &open)
-                };
-                l.on_session(patch);
-            }
+            Update::Session(open) => l.on_session(self.patch(&open)),
             Update::Terms { host, terms } => match terms {
                 Ok(terms) => l.on_terms(
                     host.to_string(),
@@ -693,6 +693,8 @@ impl Teller {
             Update::Detached { host, term, why } => {
                 l.on_term_detached(host.to_string(), term.0, why);
             }
+            Update::TermLive { host, term, live } => self.views.live(host, term, live),
+            Update::Unsent { host, term } => self.views.unsent(host, term),
             Update::Fetched { ticket, result } => match result {
                 Ok(bytes) => l.on_blob(ticket, Some(bytes), None),
                 Err(why) => l.on_blob(ticket, None, Some(why)),
@@ -1461,44 +1463,6 @@ impl CollieCore {
             },
         );
         Ok(ticket)
-    }
-
-    /// # Errors
-    /// An unknown host.
-    pub fn attach_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
-        self.engine.attach(device(host)?, TermId(term));
-        Ok(())
-    }
-
-    /// # Errors
-    /// An unknown host.
-    pub fn detach_terminal(&self, host: &str, term: u32) -> Result<(), CoreError> {
-        self.engine.detach(device(host)?, TermId(term));
-        Ok(())
-    }
-
-    /// Types into an attached terminal.
-    ///
-    /// # Errors
-    /// An unknown host.
-    pub fn type_into(&self, host: &str, term: u32, bytes: Vec<u8>) -> Result<(), CoreError> {
-        self.engine.input(device(host)?, TermId(term), bytes);
-        Ok(())
-    }
-
-    /// Takes an attached terminal over at this size.
-    ///
-    /// # Errors
-    /// An unknown host.
-    pub fn resize_terminal(
-        &self,
-        host: &str,
-        term: u32,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), CoreError> {
-        self.engine.resize(device(host)?, TermId(term), cols, rows);
-        Ok(())
     }
 
     /// Ends a terminal's program: [`Listener::on_term_killed`] with the

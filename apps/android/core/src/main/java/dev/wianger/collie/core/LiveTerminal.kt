@@ -16,6 +16,7 @@ import dev.wianger.collie.ffi.ThemeView
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.nio.ByteBuffer
 
 /** How a terminal is drawn. */
@@ -163,6 +164,19 @@ class LiveTerminal internal constructor(
     /** The latest picture, when the backend is [RenderBackend.Canvas]. */
     val picture: StateFlow<Bitmap?> = pictureState.asStateFlow()
 
+    private val liveState = MutableStateFlow(false)
+    private val unsentState = MutableStateFlow(0L)
+
+    /**
+     * Whether what is typed goes to the terminal: the screen is the host's
+     * of now. False until the first screen comes, and while the link is down
+     * or the terminal is attached again; the screen shown stays to be read.
+     */
+    val live: StateFlow<Boolean> = liveState.asStateFlow()
+
+    /** How many times keys or a paste were not sent; never sent later. */
+    val unsent: StateFlow<Long> = unsentState.asStateFlow()
+
     /**
      * Closed when its screen is gone for good. The keyboard and the view may
      * still call in after that (finishing a composition on a focus change):
@@ -193,6 +207,14 @@ class LiveTerminal internal constructor(
                     bitmap.isPremultiplied = true
                     bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
                     pictureState.value = bitmap
+                }
+
+                override fun onLive(live: Boolean) {
+                    liveState.value = live
+                }
+
+                override fun onUnsent() {
+                    unsentState.update { it + 1 }
                 }
             },
         )

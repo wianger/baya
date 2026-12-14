@@ -30,6 +30,12 @@ pub trait TerminalListener: Send + Sync {
     fn on_backend(&self, diagnostics: RenderDiagnostics);
     /// A picture for the Canvas: premultiplied RGBA, row by row.
     fn on_picture(&self, width: u32, height: u32, pixels: Vec<u8>);
+    /// Whether what is typed goes to the terminal: its screen is the
+    /// host's of now. False while the link is down or it is attached
+    /// again; the screen shown stays, to be read.
+    fn on_live(&self, live: bool);
+    /// Keys or a paste were not sent, and will not be.
+    fn on_unsent(&self);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -185,7 +191,7 @@ fn settings(s: RenderSettings) -> Settings {
 /// What a renderer says: pictures and its backend to the app, the images
 /// it wants to the engine.
 struct Relay {
-    listener: Box<dyn TerminalListener>,
+    listener: Arc<dyn TerminalListener>,
     core: Weak<CollieCore>,
     host: DeviceId,
     term: TermId,
@@ -309,6 +315,28 @@ impl Views {
         }
     }
 
+    /// Whether typing into the terminal goes to it, for its view.
+    pub(crate) fn live(&self, host: DeviceId, term: TermId, live: bool) {
+        if let Some(view) = self.get(host, term) {
+            view.listener.on_live(live);
+        }
+    }
+
+    /// Input was not sent, for the view of the terminal.
+    pub(crate) fn unsent(&self, host: DeviceId, term: TermId) {
+        if let Some(view) = self.get(host, term) {
+            view.listener.on_unsent();
+        }
+    }
+
+    fn get(&self, host: DeviceId, term: TermId) -> Option<Arc<TerminalView>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(host, term))
+            .and_then(Weak::upgrade)
+    }
+
     fn add(&self, host: DeviceId, term: TermId, view: &Arc<TerminalView>) {
         self.0
             .lock()
@@ -334,6 +362,10 @@ impl Views {
 pub struct TerminalView {
     host: DeviceId,
     term: TermId,
+    /// Its number with the engine: what it asks of the terminal is
+    /// dropped once another view took its place.
+    view: u64,
+    listener: Arc<dyn TerminalListener>,
     core: Arc<CollieCore>,
     renderer: Renderer,
     /// What was last drawn, for taps to find links in.
@@ -451,12 +483,13 @@ impl TerminalView {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or(TerminalError::NoFonts)?;
+        let listener: Arc<dyn TerminalListener> = Arc::from(listener);
         let renderer = Renderer::new(
             &bundled,
             system_fonts(locales),
             settings(settings_view),
             Arc::new(Relay {
-                listener,
+                listener: listener.clone(),
                 core: Arc::downgrade(&core),
                 host,
                 term,
@@ -468,13 +501,15 @@ impl TerminalView {
         let view = Arc::new(Self {
             host,
             term,
+            view: core.engine().new_view(),
+            listener,
             core,
             renderer,
             shown: Mutex::new(Shown::default()),
             wheel: Mutex::new(0.0),
         });
         view.core.views().add(host, term, &view);
-        view.core.engine().attach(host, term);
+        view.core.engine().attach(host, term, view.view);
         Ok(view)
     }
 
@@ -519,7 +554,9 @@ impl TerminalView {
 
     fn send(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            self.core.engine().input(self.host, self.term, bytes);
+            self.core
+                .engine()
+                .input(self.host, self.term, self.view, bytes);
         }
     }
 
@@ -805,7 +842,7 @@ impl TerminalView {
     pub fn take_over(&self, grid: GridSize) {
         self.core
             .engine()
-            .resize(self.host, self.term, grid.cols, grid.rows);
+            .resize(self.host, self.term, self.view, grid.cols, grid.rows);
     }
 
     #[must_use]
@@ -818,7 +855,7 @@ impl TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         self.core.views().remove(self.host, self.term, self);
-        self.core.engine().detach(self.host, self.term);
+        self.core.engine().detach(self.host, self.term, self.view);
     }
 }
 
@@ -905,7 +942,7 @@ mod tests {
                 attrs: 0,
             };
             let held = backlog.took(
-                ask.from,
+                ask,
                 Ok(TermRows {
                     generation,
                     from: ask.from,

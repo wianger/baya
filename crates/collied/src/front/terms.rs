@@ -180,40 +180,36 @@ where
                     }
                     Err(why) => Err(why),
                 },
-                TermUp::Attach { term } => match self.inner.screen(term).await {
-                    Ok(screen) => {
-                        let viewer = Viewer {
-                            screen: Arc::downgrade(&screen),
-                            task: tokio::spawn(view(screen, tx.clone())).abort_handle(),
-                        };
-                        if let Some(old) = viewers.insert(term, viewer) {
-                            old.task.abort();
-                        }
-                        Ok(true)
-                    }
-                    Err(why) => Ok(send(&tx, &TermDown::Detached { term, why }).await),
-                },
-                TermUp::Detach { term } => {
-                    if let Some(viewer) = viewers.remove(&term) {
+                TermUp::Attach { term, watch } => {
+                    Ok(self.attach(&mut viewers, &tx, term, watch).await)
+                }
+                TermUp::Detach { term, watch } => {
+                    if viewers.get(&term).is_some_and(|v| v.watch == watch)
+                        && let Some(viewer) = viewers.remove(&term)
+                    {
                         viewer.task.abort();
                     }
                     Ok(true)
                 }
-                TermUp::Input { term, bytes } => {
+                TermUp::Input { term, watch, bytes } => {
                     if bytes.len() > MAX_INPUT {
                         Err(format!("{} bytes of input in one frame", bytes.len()))
                     } else {
-                        Ok(match viewers.get(&term).and_then(|v| v.screen.upgrade()) {
-                            Some(screen) => screen.control(Control::Input(bytes)),
-                            None => not_attached(&tx, term).await,
-                        })
+                        Ok(control(&viewers, &tx, (term, watch), Control::Input(bytes)).await)
                     }
                 }
-                TermUp::Resize { term, cols, rows } => match size(cols, rows) {
-                    Ok(()) => Ok(match viewers.get(&term).and_then(|v| v.screen.upgrade()) {
-                        Some(screen) => screen.control(Control::Resize(cols, rows)),
-                        None => not_attached(&tx, term).await,
-                    }),
+                TermUp::Resize {
+                    term,
+                    watch,
+                    cols,
+                    rows,
+                } => match size(cols, rows) {
+                    Ok(()) => {
+                        Ok(
+                            control(&viewers, &tx, (term, watch), Control::Resize(cols, rows))
+                                .await,
+                        )
+                    }
                     Err(why) => Err(why),
                 },
                 TermUp::Kill { id, term } => {
@@ -239,6 +235,34 @@ where
             listing.abort();
         }
         ended
+    }
+
+    /// Attaches `term` for a client as watch `watch`, in place of the
+    /// watch before; false once the channel ended.
+    async fn attach(
+        &self,
+        viewers: &mut BTreeMap<TermId, Viewer>,
+        tx: &mpsc::Sender<Vec<u8>>,
+        term: TermId,
+        watch: u64,
+    ) -> bool {
+        // The watch it replaces sends nothing more; what it queued
+        // already, the client knows by its number.
+        if let Some(old) = viewers.remove(&term) {
+            old.task.abort();
+        }
+        match self.inner.screen(term).await {
+            Ok(screen) => {
+                let viewer = Viewer {
+                    watch,
+                    screen: Arc::downgrade(&screen),
+                    task: tokio::spawn(view(screen, watch, tx.clone())).abort_handle(),
+                };
+                viewers.insert(term, viewer);
+                true
+            }
+            Err(why) => send(tx, &TermDown::Detached { term, watch, why }).await,
+        }
     }
 
     /// Tells a client the terminal list from now on.
@@ -311,9 +335,28 @@ where
     }
 }
 
-async fn not_attached(tx: &mpsc::Sender<Vec<u8>>, term: TermId) -> bool {
-    let why = "it is not attached".to_owned();
-    send(tx, &TermDown::Detached { term, why }).await
+/// Hands `control` to the terminal of watch `watch`, if that is its latest
+/// and it still takes any; else tells the client the watch is over, so
+/// what it typed is known not to have been taken. False once the channel
+/// ended.
+async fn control(
+    viewers: &BTreeMap<TermId, Viewer>,
+    tx: &mpsc::Sender<Vec<u8>>,
+    (term, watch): (TermId, u64),
+    control: Control,
+) -> bool {
+    let screen = viewers
+        .get(&term)
+        .filter(|v| v.watch == watch)
+        .and_then(|v| v.screen.upgrade());
+    let why = match screen {
+        Some(screen) => match screen.control(control) {
+            Ok(()) => return true,
+            Err(why) => why,
+        },
+        None => "it is not attached".to_owned(),
+    };
+    send(tx, &TermDown::Detached { term, watch, why }).await
 }
 
 /// A terminal size a client may ask for.
@@ -424,21 +467,28 @@ async fn tell_list(mut listing: watch::Receiver<Listing>, tx: mpsc::Sender<Vec<u
 /// A client watching a terminal. The view task holds the screen, so a
 /// terminal that ended goes once its viewers were told.
 struct Viewer {
+    watch: u64,
     screen: Weak<Screen>,
     task: AbortHandle,
 }
 
-/// Sends `screen`'s frames to a client until the terminal ends or the
-/// client's channel does.
-async fn view(screen: Arc<Screen>, tx: mpsc::Sender<Vec<u8>>) {
+/// Sends `screen`'s frames to a client as watch `watch` until the terminal
+/// ends or the client's channel does. A terminal that ended has taken in
+/// all it said before it reports so: its last frame goes first.
+async fn view(screen: Arc<Screen>, watch: u64, tx: mpsc::Sender<Vec<u8>>) {
     let _watching = Watching::new(screen.clone());
     let (mut frames, mut ended) = (screen.engine.frames.clone(), screen.ended.clone());
     let mut sent = NOTHING_SENT;
     loop {
         let over = ended.borrow_and_update().clone();
         if let Some(why) = over {
+            if let Some(frame) = screen.engine.frame_since(sent).await
+                && !send(&tx, &TermDown::Frame { watch, frame }).await
+            {
+                return;
+            }
             let term = screen.term;
-            send(&tx, &TermDown::Detached { term, why }).await;
+            send(&tx, &TermDown::Detached { term, watch, why }).await;
             return;
         }
         // Waiting for room lets changes pile up into one frame.
@@ -451,7 +501,7 @@ async fn view(screen: Arc<Screen>, tx: mpsc::Sender<Vec<u8>>) {
                 TermFrame::Snapshot(s) => s.frame_no,
                 TermFrame::Diff(d) => d.frame_no,
             };
-            permit.send(codec::encode(&TermDown::Frame(frame)));
+            permit.send(codec::encode(&TermDown::Frame { watch, frame }));
         }
         tokio::time::sleep(FRAME_EVERY).await;
         tokio::select! {
@@ -531,12 +581,17 @@ impl Screen {
         }
     }
 
-    /// Hands `control` to the attachment. True: a terminal that ended
-    /// tells its viewers so itself.
-    fn control(&self, control: Control) -> bool {
-        // Closed only once the pump ended, which `ended` reports.
-        let _ = self.control.send(control);
-        true
+    /// Hands `control` to the attachment; why not, once it takes nothing
+    /// more.
+    fn control(&self, control: Control) -> Result<(), String> {
+        if self.ended.borrow().is_none() && self.control.send(control).is_ok() {
+            return Ok(());
+        }
+        Err(self
+            .ended
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "the terminal ended".to_owned()))
     }
 }
 
@@ -587,6 +642,9 @@ async fn pump<A: TermAttachment>(
             }
         }
     };
+    // The end is told once the engine took in all that came before it, so
+    // viewers send the last of it first.
+    feed.finish().await;
     end.send_replace(Some(why));
 }
 
@@ -631,5 +689,65 @@ mod tests {
         let again = terms.inner.screen(term).await.unwrap();
         assert!(!Arc::ptr_eq(&first, &again));
         assert!(again.ended.borrow().is_none());
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<Vec<u8>>) -> TermDown {
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("in time")
+            .expect("a message");
+        codec::decode(&frame).unwrap()
+    }
+
+    fn cursor(frame: &TermFrame) -> u16 {
+        match frame {
+            TermFrame::Snapshot(s) => s.cursor.col,
+            TermFrame::Diff(d) => d.cursor.col,
+        }
+    }
+
+    /// A program that writes its last and ends within a frame's wait:
+    /// its last frame goes before the end, both of the watch.
+    #[tokio::test]
+    async fn the_last_output_comes_before_the_end() {
+        let runtime = FakeTerminalRuntime::default();
+        let term = runtime
+            .run(RunSpec {
+                argv: Vec::new(),
+                cwd: "/".to_owned(),
+                env: BTreeMap::new(),
+                labels: BTreeMap::new(),
+                cols: 20,
+                rows: 4,
+            })
+            .await
+            .unwrap()
+            .id;
+        let engines: Engines =
+            Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
+        let terms = Terms::start(runtime.clone(), engines);
+        let screen = terms.inner.screen(term).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        runtime.emit(term, b"begin");
+        let task = tokio::spawn(view(screen, 7, tx));
+        loop {
+            match next(&mut rx).await {
+                TermDown::Frame { watch: 7, frame } if cursor(&frame) == 5 => break,
+                TermDown::Frame { watch: 7, .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        runtime.emit(term, b"final");
+        runtime.detach(term);
+        let mut last = 5;
+        loop {
+            match next(&mut rx).await {
+                TermDown::Frame { watch: 7, frame } => last = cursor(&frame),
+                TermDown::Detached { watch: 7, .. } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(last, 10, "the end came before the last frame");
     }
 }

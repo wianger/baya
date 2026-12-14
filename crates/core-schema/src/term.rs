@@ -31,6 +31,12 @@ pub const MAX_IMAGE_DRAWS: usize = MAX_IMAGE_PLACEMENTS + MAX_IMAGE_RUNS;
 /// the program redraws at the client's size. Input and resizing need the
 /// terminal attached. Sizes are 1 to [`MAX_DIM`] cells, input at most
 /// [`MAX_INPUT`] bytes a frame.
+///
+/// Each attaching is a *watch*, numbered by the client, a new number each
+/// time: everything sent for it carries the number, and the host takes
+/// input and sizes only for a terminal's latest watch, so nothing meant
+/// for one that was replaced reaches the terminal, and nothing sent for
+/// it is taken for the new one's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum TermUp {
     /// The host's terminals now, as [`TermDown::Terms`], and again on
@@ -45,21 +51,25 @@ pub enum TermUp {
         cols: u16,
         rows: u16,
     },
-    /// Frames of the terminal from a [`TermSnapshot`] on; again
-    /// resynchronizes.
+    /// Frames of the terminal from a [`TermSnapshot`] on, as watch
+    /// `watch`, replacing the terminal's earlier watch.
     Attach {
         term: TermId,
+        watch: u64,
     },
     Detach {
         term: TermId,
+        watch: u64,
     },
     /// Bytes for the program, already encoded for the terminal's modes.
     Input {
         term: TermId,
+        watch: u64,
         bytes: Vec<u8>,
     },
     Resize {
         term: TermId,
+        watch: u64,
         cols: u16,
         rows: u16,
     },
@@ -89,11 +99,17 @@ pub enum TermDown {
         id: u32,
         result: Result<(), String>,
     },
-    Frame(TermFrame),
-    /// No more frames of an attached terminal: it ended, or it cannot be
-    /// attached.
+    /// A frame for watch `watch`.
+    Frame {
+        watch: u64,
+        frame: TermFrame,
+    },
+    /// No more frames for watch `watch`: the terminal ended (after its last
+    /// frame), it cannot be attached, or the watch is not the terminal's
+    /// latest.
     Detached {
         term: TermId,
+        watch: u64,
         why: String,
     },
 }

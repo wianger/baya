@@ -12,6 +12,8 @@
     <string name="terminals_cancel">Cancel</string>
     <string name="terminal_title">Terminal %1$d</string>
     <string name="terminal_back">Back</string>
+    <string name="terminal_reconnecting">Reconnecting: nothing typed is sent until the screen is back</string>
+    <string name="terminal_unsent">Not sent</string>
     <string name="terminal_take_over">Take over</string>
     <string name="terminal_paste">Paste</string>
     <string name="terminal_diagnostics">Rendering</string>

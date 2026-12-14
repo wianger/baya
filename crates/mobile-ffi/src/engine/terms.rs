@@ -2,11 +2,22 @@
 //! it, and the screen of each attached terminal, folded from the host's
 //! frames by core-reducer. A frame the screen cannot take is answered by
 //! attaching again, which starts from a snapshot.
+//!
+//! - A terminal is attached for one view at a time, the latest opened;
+//!   commands of a view that was replaced do nothing.
+//! - Each attaching is a watch with a number of its own: only frames and
+//!   ends of the latest count, so nothing on its way for one that was
+//!   replaced (attached again, or from before the link came back) moves
+//!   the screen or ends the view.
+//! - Input and sizes go only to a watch that has its first snapshot: until
+//!   then the screen may be old, and keys would be encoded for modes the
+//!   program no longer has. What is not sent is said so, never sent later.
+//! - A terminal that ends shows its last frame before the end.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use core_reducer::backlog::Backlog;
+use core_reducer::backlog::{Ask, Backlog};
 use core_reducer::{TermOutcome, Terminal};
 use core_schema::ids::{DeviceId, TermId};
 use core_schema::term::{MAX_INPUT, RowId, RowsRefused, TermDown, TermFrame, TermRows, TermUp};
@@ -31,22 +42,27 @@ pub(crate) enum TermMsg {
         ticket: u64,
         spec: RunTerm,
     },
+    /// View `view` shows the terminal, in place of any other.
     Attach {
         host: DeviceId,
         term: TermId,
+        view: u64,
     },
     Detach {
         host: DeviceId,
         term: TermId,
+        view: u64,
     },
     Input {
         host: DeviceId,
         term: TermId,
+        view: u64,
         bytes: Vec<u8>,
     },
     Resize {
         host: DeviceId,
         term: TermId,
+        view: u64,
         cols: u16,
         rows: u16,
     },
@@ -65,6 +81,12 @@ pub(crate) enum TermMsg {
 }
 
 struct Watched {
+    /// The view it is attached for.
+    view: u64,
+    /// The watch frames count for: the latest asked.
+    watch: u64,
+    /// The watch has had its snapshot: input goes to the terminal.
+    live: bool,
     screen: Terminal,
     dirty: bool,
     /// The history near the view.
@@ -77,6 +99,8 @@ pub(crate) struct Terms {
     /// Hosts whose list the phone follows.
     listing: BTreeSet<DeviceId>,
     attached: BTreeMap<(DeviceId, TermId), Watched>,
+    /// The last watch number given.
+    watches: u64,
     next: u32,
     runs: BTreeMap<(DeviceId, u32), u64>,
     kills: BTreeMap<(DeviceId, u32), u64>,
@@ -113,43 +137,51 @@ impl<D: Dialer> State<D> {
                     });
                 }
             }
-            TermMsg::Attach { host, term } => {
+            TermMsg::Attach { host, term, view } => {
                 self.terms.attached.insert(
                     (host, term),
                     Watched {
+                        view,
+                        watch: 0,
+                        live: false,
                         screen: Terminal::default(),
                         dirty: false,
                         backlog: Backlog::default(),
                         backlog_dirty: false,
                     },
                 );
-                self.send_term(host, TermUp::Attach { term });
+                self.watch_term(host, term);
             }
-            TermMsg::Detach { host, term } => {
-                if self.terms.attached.remove(&(host, term)).is_some() {
-                    self.send_term(host, TermUp::Detach { term });
-                }
+            TermMsg::Detach { host, term, view } => {
+                let key = (host, term);
+                let Some(watch) = self.watched(key, view).map(|w| w.watch) else {
+                    return;
+                };
+                self.terms.attached.remove(&key);
+                self.send_term(host, TermUp::Detach { term, watch });
                 self.unwant_images(host, term);
             }
-            TermMsg::Input { host, term, bytes } => {
-                if self.terms.attached.contains_key(&(host, term)) {
-                    // A paste over a frame's limit goes in several.
-                    for chunk in bytes.chunks(MAX_INPUT) {
-                        let bytes = chunk.to_vec();
-                        if !self.send_term(host, TermUp::Input { term, bytes }) {
-                            break;
-                        }
-                    }
-                }
-            }
+            TermMsg::Input {
+                host,
+                term,
+                view,
+                bytes,
+            } => self.type_into((host, term), view, &bytes),
             TermMsg::Resize {
                 host,
                 term,
+                view,
                 cols,
                 rows,
             } => {
-                if self.terms.attached.contains_key(&(host, term)) {
-                    self.send_term(host, TermUp::Resize { term, cols, rows });
+                if let Some(watch) = self.typing_watch((host, term), view) {
+                    let up = TermUp::Resize {
+                        term,
+                        watch,
+                        cols,
+                        rows,
+                    };
+                    self.send_term(host, up);
                 }
             }
             TermMsg::Kill { host, ticket, term } => {
@@ -173,37 +205,92 @@ impl<D: Dialer> State<D> {
                 let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
                     return;
                 };
-                for ask in watched.backlog.look(from, to) {
-                    if !self.ask_rows(host, term, ask) {
-                        self.rows_answered(
-                            host,
-                            term,
-                            ask.from,
-                            Err(RowsRefused::Unavailable(format!("{host} is not linked"))),
-                        );
-                    }
-                }
+                let asks = watched.backlog.look(from, to);
+                self.ask_all_rows(host, term, asks);
             }
         }
     }
 
-    /// The answer to rows asked of `term` from `from`.
+    /// Sends what view `view` typed, if it goes to the terminal now; else
+    /// says it was not sent. A paste over a frame's limit goes in several;
+    /// the rest of one cut short is not sent, and said so.
+    fn type_into(&mut self, (host, term): (DeviceId, TermId), view: u64, bytes: &[u8]) {
+        let Some(watch) = self.typing_watch((host, term), view) else {
+            return self.tell(Update::Unsent { host, term });
+        };
+        for chunk in bytes.chunks(MAX_INPUT) {
+            let bytes = chunk.to_vec();
+            if !self.send_term(host, TermUp::Input { term, watch, bytes }) {
+                return self.tell(Update::Unsent { host, term });
+            }
+        }
+    }
+
+    /// The watched terminal `key`, if `view` is the one it is attached
+    /// for.
+    fn watched(&self, key: (DeviceId, TermId), view: u64) -> Option<&Watched> {
+        self.terms.attached.get(&key).filter(|w| w.view == view)
+    }
+
+    /// The watch input of `view` goes with, if it has its snapshot.
+    fn typing_watch(&self, key: (DeviceId, TermId), view: u64) -> Option<u64> {
+        self.watched(key, view).filter(|w| w.live).map(|w| w.watch)
+    }
+
+    /// Attaches `term` afresh as a new watch, from a snapshot; until it
+    /// comes, nothing is typed into it.
+    fn watch_term(&mut self, host: DeviceId, term: TermId) {
+        self.terms.watches += 1;
+        let watch = self.terms.watches;
+        let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
+            return;
+        };
+        watched.watch = watch;
+        let was = std::mem::replace(&mut watched.live, false);
+        if was {
+            self.tell(Update::TermLive {
+                host,
+                term,
+                live: false,
+            });
+        }
+        self.send_term(host, TermUp::Attach { term, watch });
+    }
+
+    fn ask_all_rows(&mut self, host: DeviceId, term: TermId, asks: Vec<Ask>) {
+        for ask in asks {
+            if !self.ask_rows(host, term, ask) {
+                let why = format!("{host} is not linked");
+                self.rows_answered(host, term, ask, Err(RowsRefused::Unavailable(why)));
+            }
+        }
+    }
+
+    /// The answer to rows asked of `term`. The rest of a page cut short is
+    /// asked for while it is in view.
     pub(super) fn rows_answered(
         &mut self,
         host: DeviceId,
         term: TermId,
-        from: RowId,
+        ask: Ask,
         answer: Result<TermRows, RowsRefused>,
     ) {
         let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
             return;
         };
         let before = watched.backlog.history();
-        let more = watched.backlog.took(from, answer);
-        if more || watched.backlog.history() != before {
+        let more = watched.backlog.took(ask, answer);
+        let moved = more || watched.backlog.history() != before;
+        let asks = if more {
+            watched.backlog.again()
+        } else {
+            Vec::new()
+        };
+        if moved {
             watched.backlog_dirty = true;
             self.schedule_flush();
         }
+        self.ask_all_rows(host, term, asks);
     }
 
     pub(super) fn term_down(&mut self, host: DeviceId, down: TermDown) {
@@ -226,23 +313,38 @@ impl<D: Dialer> State<D> {
                     self.tell(Update::Killed { ticket, result });
                 }
             }
-            TermDown::Frame(frame) => self.frame(host, frame),
-            TermDown::Detached { term, why } => {
-                if self.terms.attached.remove(&(host, term)).is_some() {
-                    self.tell(Update::Detached { host, term, why });
+            TermDown::Frame { watch, frame } => self.frame(host, watch, frame),
+            TermDown::Detached { term, watch, why } => {
+                if self
+                    .terms
+                    .attached
+                    .get(&(host, term))
+                    .is_none_or(|w| w.watch != watch)
+                {
+                    return;
                 }
+                // Its last frame is drawn before it is said to have ended.
+                self.flush_screen(host, term);
+                self.terms.attached.remove(&(host, term));
+                self.tell(Update::Detached { host, term, why });
             }
         }
     }
 
-    fn frame(&mut self, host: DeviceId, frame: TermFrame) {
+    fn frame(&mut self, host: DeviceId, watch: u64, frame: TermFrame) {
         let term = match &frame {
             TermFrame::Snapshot(s) => s.term_id,
             TermFrame::Diff(d) => d.term_id,
         };
-        let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
+        let Some(watched) = self
+            .terms
+            .attached
+            .get_mut(&(host, term))
+            .filter(|w| w.watch == watch)
+        else {
             return;
         };
+        let snapshot = matches!(frame, TermFrame::Snapshot(_));
         let (screen, outcome) = std::mem::take(&mut watched.screen).apply(frame);
         watched.screen = screen;
         match outcome {
@@ -254,41 +356,56 @@ impl<D: Dialer> State<D> {
                     watched.backlog.follow(screen.history, screen.cols);
                     watched.backlog_dirty = true;
                 }
+                if snapshot && !watched.live {
+                    watched.live = true;
+                    self.tell(Update::TermLive {
+                        host,
+                        term,
+                        live: true,
+                    });
+                }
                 self.schedule_flush();
             }
-            TermOutcome::NeedSnapshot => {
-                self.send_term(host, TermUp::Attach { term });
-            }
+            TermOutcome::NeedSnapshot => self.watch_term(host, term),
             TermOutcome::Rejected(why) => {
                 log(&format!(
                     "{host} sent terminal {} a bad frame: {why}",
                     term.0
                 ));
-                self.send_term(host, TermUp::Attach { term });
+                self.watch_term(host, term);
             }
         }
     }
 
     pub(super) fn flush_screens(&mut self) {
+        let keys: Vec<(DeviceId, TermId)> = self.terms.attached.keys().copied().collect();
+        for (host, term) in keys {
+            self.flush_screen(host, term);
+        }
+    }
+
+    /// Tells what changed of `term` since last told.
+    fn flush_screen(&mut self, host: DeviceId, term: TermId) {
+        let Some(watched) = self.terms.attached.get_mut(&(host, term)) else {
+            return;
+        };
         let mut told = Vec::new();
-        for ((host, term), watched) in &mut self.terms.attached {
-            // History first: the screen that moves it is drawn with it.
-            if std::mem::take(&mut watched.backlog_dirty) {
-                told.push(Update::Backlog {
-                    host: *host,
-                    term: *term,
-                    backlog: Arc::new(watched.backlog.clone()),
-                });
-            }
-            if std::mem::take(&mut watched.dirty)
-                && let Some(screen) = watched.screen.screen()
-            {
-                told.push(Update::Screen {
-                    host: *host,
-                    term: *term,
-                    screen: Arc::new(screen.clone()),
-                });
-            }
+        // History first: the screen that moves it is drawn with it.
+        if std::mem::take(&mut watched.backlog_dirty) {
+            told.push(Update::Backlog {
+                host,
+                term,
+                backlog: Arc::new(watched.backlog.clone()),
+            });
+        }
+        if std::mem::take(&mut watched.dirty)
+            && let Some(screen) = watched.screen.screen()
+        {
+            told.push(Update::Screen {
+                host,
+                term,
+                screen: Arc::new(screen.clone()),
+            });
         }
         for update in told {
             self.tell(update);
@@ -310,16 +427,28 @@ impl<D: Dialer> State<D> {
             .map(|(_, t)| *t)
             .collect();
         for term in attached {
-            self.send_term(host, TermUp::Attach { term });
+            self.watch_term(host, term);
         }
     }
 
     pub(super) fn terms_unlinked(&mut self, host: DeviceId) {
-        // Rows asked over the link that went are never answered.
-        for ((h, _), watched) in &mut self.terms.attached {
+        // Rows asked over the link that went are never answered; what is
+        // typed waits for the screen as it is when the link is back.
+        let mut stale = Vec::new();
+        for ((h, term), watched) in &mut self.terms.attached {
             if *h == host {
                 watched.backlog.unasked();
+                if std::mem::replace(&mut watched.live, false) {
+                    stale.push(*term);
+                }
             }
+        }
+        for term in stale {
+            self.tell(Update::TermLive {
+                host,
+                term,
+                live: false,
+            });
         }
         let runs: Vec<(DeviceId, u32)> = self
             .terms
@@ -353,3 +482,6 @@ impl<D: Dialer> State<D> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
