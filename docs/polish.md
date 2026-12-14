@@ -439,3 +439,23 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☑ | 10. A run's comparison refreshes on member changes and every 4 s while one runs and the screen is shown; one in flight and one waiting; late replies dropped; early replies bounded | `apps/android` | unit |
 | ☑ | 15. Import list: searched by title, directory or ID; at most 100 rows drawn, more on asking; a failure said on its row, a tap trying again. Deviation: pages of 100 rather than a lazy list with sticky headings, as the pane is inside the new-session sheet's own scroll | `apps/android` | UI |
 
+## Phase J — the core session path, audited (GPT audited 9e35f260; Claude proposed fixes; Gemini revised them; agreed 2026-12-14)
+
+| | What | Where | Proof |
+|---|---|---|---|
+| ☐ | 10. No stored event too large to send: text streams into a new block past 64 KiB, and any event's large fields (tool output, input, diffs) past 512 KiB are cut with a marker of what was cut; Bulk pages stay far below the frame limit; a send that fails fails its ticket and closes the group, never silently | `acp-worker`, `collied`, `net-tailscale`, `mobile-ffi` | unit, e2e |
+| ☐ | 4. Delete waits for worker discovery, counts a starting worker as busy, and holds the worker's presence lock (taken by a worker before it opens its log) while it removes the files | `collied`, `acp-worker`, `store-sqlite` | e2e |
+| ☑ | 9. The log's meta time never goes backwards: each write takes the later of the clock and the last time written, from the log at start; events keep their own times | `acp-worker` | unit |
+| ☐ | 1. Each agent connection has its own command channel, handed over with Ready and tied to that connection; the core alone holds queued work and gives at most one turn at a time to the connection it is on | `acp-worker` | runtime test (GPT's probe) |
+| ☐ | 2. A turn's start records the prompts it consumed (none for a turn the agent began itself); the queue at restart is the prompts accepted and not consumed, in the order they were accepted | `acp-worker`, `core-schema`, `core-reducer` | unit, runtime test |
+| ☐ | 5. A v2 prompt's late failure ends only its own turn | `acp-worker` | runtime test |
+| ☐ | 11. Approval scans carry the worker connection they read; results for another are dropped | `collied` | unit |
+| ☐ | 7. Shutdown: pending approvals cancelled to the agent, the turn ended, the log flushed, then the reply; closing bounded, then the agent killed; connecting and back-off stop for it | `acp-worker` | runtime test |
+| ☐ | 6. A session's watch has a generation; frames of another are dropped; a sync reaches the head it was given before live events count, and the mirror's cursor moves only in order | `collied`, `core-schema`, `mobile-ffi` | engine e2e |
+| ☐ | 8. Live overlays are tied to the log position they were made on; a stored block at a later position drops them; a full resync clears them | `core-reducer`, `mobile-ffi` | unit |
+| ☐ | 3. A prompt sent and not confirmed is kept in an outbox (surviving the app's death): shown as sending or failed, retried with the same prompt ID, cleared once its acceptance is seen; editing it makes a new one | `mobile-ffi`, `apps/android` | unit, engine e2e |
+| ☐ | 13. Desktop streams start and stop through one launcher, a stop finished before the next start; the host's hold-checked cleanup alone cancels remotely | `apps/android` | unit |
+| ☐ | 12. An attachment is read off the main thread, its failure a chip to retry or remove; "too large" only when measured | `apps/android` | unit |
+| ☐ | 14. A long approval: its details scroll, its choices stay in view, a full sheet for the longest | `apps/android` | UI |
+| ☐ | 15. A lock-screen "sending" notice ends with the approval's time; expiry checked again after waiting for the network | `apps/android` | unit |
+

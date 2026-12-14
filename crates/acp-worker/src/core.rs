@@ -122,6 +122,10 @@ pub struct Core {
     /// The last turn started.
     turn: TurnId,
     acp_version: u16,
+    /// The latest time stored in the log's meta: a later write never
+    /// goes below it, whatever the host's clock did meanwhile (meta only
+    /// goes forward; events keep their own times).
+    meta_floor: std::sync::atomic::AtomicU64,
     agent_session: Option<String>,
     steering: Steering,
     ready: bool,
@@ -185,6 +189,7 @@ impl Core {
             }
         }
         let mut core = Self {
+            meta_floor: std::sync::atomic::AtomicU64::new(meta.updated_at.0),
             entities,
             fence: meta.fence_epoch,
             turn: meta.turn.max(started.unwrap_or(TurnId(0))),
@@ -251,7 +256,11 @@ impl Core {
             agent_session: self.agent_session.clone(),
             next_seq: self.entities.next_seq(),
             turn: self.turn,
-            updated_at: now,
+            updated_at: UnixMillis(
+                self.meta_floor
+                    .fetch_max(now.0, std::sync::atomic::Ordering::Relaxed)
+                    .max(now.0),
+            ),
         }
     }
 

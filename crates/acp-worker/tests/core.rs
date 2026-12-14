@@ -501,3 +501,23 @@ fn an_abort_before_the_agent_is_ready_writes_no_turn() {
     core.agent_ready(info(), "agent-1".to_owned(), Steering::Native, NOW);
     assert_eq!(core.take_effects().agent, Vec::new());
 }
+
+/// A host clock set back never makes the log's meta go backwards: it
+/// stays at the latest time it had, so the store takes every write.
+#[test]
+fn the_meta_time_never_goes_backwards() {
+    let rng = Arc::new(SeqRng::new(3));
+    let first = Core::start(Vec::new(), None, Steering::Native, rng.clone(), NOW);
+    let ahead = first.meta(UnixMillis(20_000));
+    assert_eq!(ahead.updated_at, UnixMillis(20_000));
+    let again = Core::start(Vec::new(), Some(ahead), Steering::Native, rng, NOW);
+    assert_eq!(
+        again.meta(UnixMillis(19_999)).updated_at,
+        UnixMillis(20_000)
+    );
+    assert_eq!(
+        again.meta(UnixMillis(25_000)).updated_at,
+        UnixMillis(25_000)
+    );
+    assert_eq!(again.meta(UnixMillis(1)).updated_at, UnixMillis(25_000));
+}
