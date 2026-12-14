@@ -449,6 +449,10 @@ fn run(args: &[String]) -> Result<(), String> {
 
     acp_worker::detach::detach().map_err(|e| format!("cannot detach: {e}"))?;
     let clock = SystemClock::default();
+    let workers = root.path().join("run").join("workers");
+    // The session's lock before its log is touched: only its one worker
+    // opens the log, and nothing deletes it while that worker holds it.
+    let presence = Presence::claim(&workers, session).map_err(|e| e.to_string())?;
     let store = match SqliteEventStore::open(&root, session, Access::Writer) {
         Ok(store) => store,
         Err(OpenError::Missing(_)) => SqliteEventStore::create(
@@ -466,10 +470,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
         Err(e) => return Err(e.to_string()),
     };
-    let workers = root.path().join("run").join("workers");
     let endpoint = endpoint(&workers, session);
-    // The lock first: only the session's one worker may take its endpoint.
-    let presence = Presence::claim(&workers, session).map_err(|e| e.to_string())?;
     let record = WorkerRecord {
         endpoint: endpoint.0.clone(),
         pid: std::process::id(),

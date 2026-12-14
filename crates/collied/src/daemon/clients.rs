@@ -613,6 +613,13 @@ where
                 "it is being landed or discarded",
             ));
         }
+        // Until the workers alive have been found, any session may have one.
+        if !self.ready() {
+            return Reply::Refused(Refusal::new(
+                Refused::SessionStarting,
+                "the host is still finding its workers: ask again",
+            ));
+        }
         if self.liveness(session) != Liveness::Dead
             || self.conns.contains_key(&session)
             || self.spawning.contains_key(&session)
@@ -622,6 +629,19 @@ where
                 "it is live: shut it down first",
             ));
         }
+        // Held while its files go: a worker takes it before opening the
+        // log, so none starts on it meanwhile, and one starting is seen.
+        let dir = self.workers_dir.clone();
+        let claimed = tokio::task::spawn_blocking(move || {
+            ipc_local::presence::Presence::claim(&dir, session)
+        })
+        .await;
+        let Ok(Ok(_held)) = claimed else {
+            return Reply::Refused(Refusal::new(
+                Refused::SessionLive,
+                "a worker is starting on it: shut it down first",
+            ));
+        };
         if let Err(e) = self.root.remove_session(session) {
             return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
         }

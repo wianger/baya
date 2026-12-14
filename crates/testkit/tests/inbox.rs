@@ -119,7 +119,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     assert_eq!(listed[0].id, session);
     assert_eq!(listed[0].max_seq, after.max_seq);
 
-    shut_resume_delete(&mut phone, &mut other, session, &after).await;
+    shut_resume_delete(&mut phone, &mut other, session, &after, &root).await;
     let log = store_sqlite::StoreRoot::new(&root).session_path(session);
     assert!(!log.exists(), "{}", log.display());
     assert!(
@@ -162,6 +162,7 @@ async fn shut_resume_delete(
     other: &mut Phone,
     session: SessionId,
     before: &HostSession,
+    root: &std::path::Path,
 ) {
     assert!(matches!(
         phone.ask(Request::Resume { session }).await,
@@ -186,6 +187,19 @@ async fn shut_resume_delete(
     // Deleted once it is dead again: gone from every phone and the disk.
     phone.ask(shutdown).await;
     until(phone, session, |s| s.liveness == Liveness::Dead).await;
+    // A worker starting on it holds its lock: not deleted from under it.
+    let workers = root.join("run").join("workers");
+    let starting = ipc_local::presence::Presence::claim(&workers, session).unwrap();
+    assert!(matches!(
+        phone.ask(Request::Delete { session }).await,
+        Reply::Refused(r) if r.why == Refused::SessionLive
+    ));
+    assert!(
+        store_sqlite::StoreRoot::new(root)
+            .session_path(session)
+            .exists()
+    );
+    drop(starting);
     assert_eq!(phone.ask(Request::Delete { session }).await, Reply::Done);
     for phone in [phone, other] {
         phone
