@@ -3718,6 +3718,8 @@ dependencies = [
  "bytemuck",
  "core-reducer",
  "core-schema",
+ "crc32fast",
+ "fdeflate",
  "glifo",
  "harfrust",
  "png",

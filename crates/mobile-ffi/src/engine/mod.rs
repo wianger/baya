@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+pub use term_render::image::Wanted;
 
 use core_ports::{CloseReason, Transport};
 use core_schema::bulk::{FileEnd, FileSource};
@@ -507,11 +508,11 @@ impl Engine {
 
     /// The view of `term` wants images `keys` (in view first), decoded to
     /// fit `long_side`: [`Update::Image`] for each.
-    pub fn want_images(&self, host: DeviceId, term: TermId, keys: Vec<ImageKey>, long_side: u32) {
+    pub fn want_images(&self, host: DeviceId, term: TermId, wanted: Vec<Wanted>, long_side: u32) {
         self.send(Msg::Images(images::ImageMsg::Want {
             host,
             term,
-            keys,
+            wanted,
             long_side,
         }));
     }

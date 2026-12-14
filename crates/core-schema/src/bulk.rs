@@ -37,9 +37,34 @@ pub const MAX_FILE_TEXT: usize = 2 << 20;
 /// The largest image [`BulkUp::File`] sends whole; a larger one is
 /// described, as a binary is.
 pub const MAX_FILE_IMAGE: u64 = 16 << 20;
-/// The largest terminal image sent, in decoded bytes (about a 4K picture
-/// with alpha); a larger one is [`ImageRefused::TooLarge`].
-pub const MAX_TERM_IMAGE: u64 = 32 << 20;
+/// The longest side of a terminal image either end takes.
+pub const MAX_IMAGE_SIDE: u32 = 16_384;
+/// The most pixels a terminal image may have, whatever its format (twice
+/// a 4K picture); a larger one is [`ImageRefused::TooLarge`]. Host and
+/// phone hold images to the same size, never to bytes, which differ by
+/// format.
+pub const MAX_IMAGE_PIXELS: u64 = 1 << 24;
+/// The most a terminal image's PNG may take: a PNG is at most a little
+/// larger than its pixels as RGBA.
+pub const MAX_IMAGE_PNG: u64 = MAX_IMAGE_PIXELS * 4 + MAX_IMAGE_PIXELS / 2;
+
+/// Whether a terminal image `width`×`height` is taken, by host and phone.
+#[must_use]
+pub const fn image_fits(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_IMAGE_SIDE
+        && height <= MAX_IMAGE_SIDE
+        && width as u64 * height as u64 <= MAX_IMAGE_PIXELS
+}
+
+/// The most a PNG of a `width`×`height` image may take: what a phone
+/// lets come before it stops a fetch.
+#[must_use]
+pub const fn image_png_bound(width: u32, height: u32) -> u64 {
+    let pixels = width as u64 * height as u64;
+    pixels * 4 + pixels / 2 + (64 << 10)
+}
 
 /// Why a terminal image is not sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -47,7 +72,7 @@ pub enum ImageRefused {
     /// The terminal no longer has it, nor the host a copy: asking again
     /// will not help while the key stays the same.
     Gone,
-    /// Past [`MAX_TERM_IMAGE`].
+    /// Past [`image_fits`].
     TooLarge,
 }
 

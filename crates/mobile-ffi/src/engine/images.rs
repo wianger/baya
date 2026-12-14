@@ -6,6 +6,11 @@
 //!   [`AT_ONCE`] for the phone, every terminal's images in view before
 //!   any near it. A fetch no view wants any more (flung far) is
 //!   cancelled; an image several views want is fetched once.
+//! - What fetching and decoding an image will take (its PNG at most, and
+//!   its bitmap) is reserved before it is asked for, within [`IN_FLIGHT`]:
+//!   past that no more is asked until some is done, the most wanted first
+//!   (an image larger than that alone goes alone). An image no view wants
+//!   once it came is not decoded.
 //! - Decoded off the engine's task, to fit the view's long side; kept,
 //!   decoded, within [`DECODED`], the least recently given going first.
 //! - What a host said is gone, for a terminal, is not asked again; what
@@ -15,9 +20,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use core_schema::bulk::{BulkBody, BulkUp, ImageRefused, MAX_TERM_IMAGE};
+use core_schema::bulk::{BulkBody, BulkUp, ImageRefused, MAX_IMAGE_PNG, image_png_bound};
 use core_schema::ids::{DeviceId, ImageKey, TermId};
-use term_render::image::{Bitmap, decode};
+use term_render::image::{Bitmap, Wanted, decode, decoded_bytes};
 
 use super::{Dialer, Msg, State, Update, log};
 
@@ -29,16 +34,15 @@ pub(crate) const AT_ONCE: usize = 4;
 pub(crate) const DECODED: usize = 96 << 20;
 /// How many gone images are remembered.
 const GONE_KEPT: usize = 4096;
-/// The most a PNG may take: a PNG is at most a little larger than the
-/// pixels it holds.
-const MAX_PNG: u64 = MAX_TERM_IMAGE + MAX_TERM_IMAGE / 8;
+/// What images being fetched and decoded may take, all told.
+pub(crate) const IN_FLIGHT: u64 = 96 << 20;
 
 /// What the engine is asked of images, or tells itself.
 pub(crate) enum ImageMsg {
     Want {
         host: DeviceId,
         term: TermId,
-        keys: Vec<ImageKey>,
+        wanted: Vec<Wanted>,
         long_side: u32,
     },
     Read {
@@ -57,8 +61,8 @@ pub(crate) enum ImageMsg {
 
 /// What a view wants.
 #[derive(Default)]
-struct Wanted {
-    keys: Vec<ImageKey>,
+struct View {
+    keys: Vec<Wanted>,
     long_side: u32,
     /// Given (or said to have failed) since the view last wanted them.
     given: HashSet<ImageKey>,
@@ -69,15 +73,22 @@ pub(crate) struct Fetching {
     term: TermId,
     key: ImageKey,
     png: Vec<u8>,
+    /// The most its PNG may take.
+    bound: u64,
+    /// What it holds of [`IN_FLIGHT`] until it is decoded or let go.
+    reserved: u64,
     /// For the image viewer: the ticket its bytes answer.
     original: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct Images {
-    wanted: BTreeMap<(DeviceId, TermId), Wanted>,
+    wanted: BTreeMap<(DeviceId, TermId), View>,
     fetching: BTreeMap<(DeviceId, u32), Fetching>,
-    decoding: HashSet<ImageKey>,
+    /// Images being decoded, and what each holds of [`IN_FLIGHT`].
+    decoding: HashMap<ImageKey, u64>,
+    /// What fetches and decodes hold now.
+    in_flight: u64,
     decoded: HashMap<ImageKey, (Arc<Bitmap>, u64)>,
     bytes: usize,
     tick: u64,
@@ -89,6 +100,13 @@ impl Images {
     /// Whether Bulk request `id` of `host` is an image's.
     pub(crate) fn take(&mut self, host: DeviceId, id: u32) -> Option<Fetching> {
         self.fetching.remove(&(host, id))
+    }
+
+    /// Whether a view wants `key`.
+    fn wants(&self, key: ImageKey) -> bool {
+        self.wanted
+            .values()
+            .any(|w| w.keys.iter().any(|k| k.key == key))
     }
 
     /// Stops waiting for the original asked with `ticket`: its request.
@@ -146,7 +164,7 @@ impl Images {
 
     /// Whether `key` is on its way to the views already.
     fn coming(&self, key: ImageKey) -> bool {
-        self.decoding.contains(&key)
+        self.decoding.contains_key(&key)
             || self
                 .fetching
                 .values()
@@ -160,15 +178,15 @@ impl<D: Dialer> State<D> {
             ImageMsg::Want {
                 host,
                 term,
-                keys,
+                wanted,
                 long_side,
-            } => self.want_images((host, term), keys, long_side),
+            } => self.want_images((host, term), wanted, long_side),
             ImageMsg::Read {
                 host,
                 term,
                 key,
                 ticket,
-            } => self.fetch_image(host, term, key, Some(ticket)),
+            } => self.fetch_image(host, term, key, Some(ticket), (MAX_IMAGE_PNG, 0)),
             ImageMsg::Decoded {
                 host,
                 term,
@@ -179,14 +197,9 @@ impl<D: Dialer> State<D> {
     }
 
     /// The view of `term` wants `keys` now, decoded to fit `long_side`.
-    fn want_images(
-        &mut self,
-        (host, term): (DeviceId, TermId),
-        keys: Vec<ImageKey>,
-        long_side: u32,
-    ) {
+    fn want_images(&mut self, (host, term): (DeviceId, TermId), keys: Vec<Wanted>, long_side: u32) {
         let wanted = self.images.wanted.entry((host, term)).or_default();
-        let still: HashSet<ImageKey> = keys.iter().copied().collect();
+        let still: HashSet<ImageKey> = keys.iter().map(|w| w.key).collect();
         wanted.given.retain(|k| still.contains(k));
         wanted.keys = keys;
         wanted.long_side = long_side;
@@ -208,11 +221,13 @@ impl<D: Dialer> State<D> {
             .fetching
             .iter()
             .filter(|(_, f)| f.original.is_none())
-            .filter(|(_, f)| !images.wanted.values().any(|w| w.keys.contains(&f.key)))
+            .filter(|(_, f)| !images.wants(f.key))
             .map(|(id, _)| *id)
             .collect();
         for (host, id) in unwanted {
-            self.images.fetching.remove(&(host, id));
+            if let Some(f) = self.images.fetching.remove(&(host, id)) {
+                self.images.in_flight -= f.reserved;
+            }
             self.cancel_bulk(host, id);
         }
     }
@@ -221,7 +236,8 @@ impl<D: Dialer> State<D> {
     /// for: every view's first wanted, then every view's second, and so on.
     pub(super) fn pump_images(&mut self) {
         let mut told = Vec::new();
-        let mut start = Vec::new();
+        let mut start: Vec<(DeviceId, TermId, Wanted, u64)> = Vec::new();
+        let mut full = false;
         let deepest = self.images.wanted.values().map(|w| w.keys.len()).max();
         for rank in 0..deepest.unwrap_or(0) {
             let views: Vec<(DeviceId, TermId)> = self.images.wanted.keys().copied().collect();
@@ -229,9 +245,11 @@ impl<D: Dialer> State<D> {
                 let Some(wanted) = self.images.wanted.get(&(host, term)) else {
                     continue;
                 };
-                let Some(&key) = wanted.keys.get(rank) else {
+                let Some(&want) = wanted.keys.get(rank) else {
                     continue;
                 };
+                let key = want.key;
+                let long_side = wanted.long_side;
                 if wanted.given.contains(&key) {
                     continue;
                 }
@@ -259,35 +277,59 @@ impl<D: Dialer> State<D> {
                         .values()
                         .filter(|f| f.term == term && f.original.is_none())
                         .count()
-                        + start.iter().filter(|(_, t, _)| *t == term).count()
+                        + start.iter().filter(|(_, t, ..)| *t == term).count()
                         >= PER_TERM;
-                if !busy && !images.coming(key) && !start.iter().any(|(_, _, k)| *k == key) {
-                    start.push((host, term, key));
+                if busy
+                    || full
+                    || images.coming(key)
+                    || start.iter().any(|(_, _, w, _)| w.key == key)
+                {
+                    continue;
                 }
+                let cost = image_png_bound(want.width, want.height)
+                    + decoded_bytes(want.width, want.height, long_side);
+                let held = images.in_flight + start.iter().map(|s| s.3).sum::<u64>();
+                // Past the budget, nothing less wanted goes ahead of it.
+                if held > 0 && held + cost > IN_FLIGHT {
+                    full = true;
+                    continue;
+                }
+                start.push((host, term, want, cost));
             }
         }
         for update in told {
             self.tell(update);
         }
-        for (host, term, key) in start {
-            self.fetch_image(host, term, key, None);
+        for (host, term, want, cost) in start {
+            let bound = image_png_bound(want.width, want.height);
+            self.fetch_image(host, term, want.key, None, (bound, cost));
         }
     }
 
-    /// Asks `host` for image `key` of `term`.
-    fn fetch_image(&mut self, host: DeviceId, term: TermId, key: ImageKey, original: Option<u64>) {
+    /// Asks `host` for image `key` of `term`, whose PNG may take `bound`,
+    /// holding `reserved` of [`IN_FLIGHT`] meanwhile.
+    fn fetch_image(
+        &mut self,
+        host: DeviceId,
+        term: TermId,
+        key: ImageKey,
+        original: Option<u64>,
+        (bound, reserved): (u64, u64),
+    ) {
         let id = self.bulk_id();
         let sent = self
             .link(host)
             .is_some_and(|l| l.bulk.send(BulkUp::TermImage { id, term, key }).is_ok());
         if sent {
-            let png = Vec::new();
+            self.images.in_flight += reserved;
             self.images.fetching.insert(
                 (host, id),
                 Fetching {
                     term,
                     key,
-                    png,
+                    png: Vec::new(),
+                    bound,
+                    reserved,
                     original,
                 },
             );
@@ -308,9 +350,9 @@ impl<D: Dialer> State<D> {
     ) {
         let failed = match body {
             BulkBody::Chunk(chunk) => {
-                if (fetching.png.len() + chunk.len()) as u64 > MAX_PNG {
+                if (fetching.png.len() + chunk.len()) as u64 > fetching.bound {
                     self.cancel_bulk(host, id);
-                    format!("the host sent more than {MAX_PNG} bytes")
+                    format!("the host sent more than {} bytes", fetching.bound)
                 } else {
                     fetching.png.extend_from_slice(&chunk);
                     self.images.fetching.insert((host, id), fetching);
@@ -333,6 +375,7 @@ impl<D: Dialer> State<D> {
                 "the host answered something else".to_owned()
             }
         };
+        self.images.in_flight -= fetching.reserved;
         match fetching.original {
             Some(ticket) => self.tell(Update::ImageRead {
                 ticket,
@@ -356,12 +399,16 @@ impl<D: Dialer> State<D> {
         let long_side = self
             .images
             .wanted
-            .iter()
-            .filter(|(_, w)| w.keys.contains(&key))
-            .map(|(_, w)| w.long_side)
-            .max()
-            .unwrap_or(0);
-        self.images.decoding.insert(key);
+            .values()
+            .filter(|w| w.keys.iter().any(|k| k.key == key))
+            .map(|w| w.long_side)
+            .max();
+        // Flung past meanwhile: not decoded for nothing.
+        let Some(long_side) = long_side else {
+            self.images.in_flight -= fetching.reserved;
+            return self.pump_images();
+        };
+        self.images.decoding.insert(key, fetching.reserved);
         let msgs = self.msgs.clone();
         let (term, png) = (fetching.term, fetching.png);
         tokio::task::spawn_blocking(move || {
@@ -384,7 +431,9 @@ impl<D: Dialer> State<D> {
         (host, term, key): (DeviceId, TermId, ImageKey),
         result: Result<Arc<Bitmap>, String>,
     ) {
-        self.images.decoding.remove(&key);
+        if let Some(reserved) = self.images.decoding.remove(&key) {
+            self.images.in_flight -= reserved;
+        }
         match result {
             Ok(bitmap) => self.images.keep(key, bitmap),
             Err(why) => {
@@ -404,7 +453,7 @@ impl<D: Dialer> State<D> {
         let Some(wanted) = self.images.wanted.get_mut(&(host, term)) else {
             return;
         };
-        if wanted.keys.contains(&key) && wanted.given.insert(key) {
+        if wanted.keys.iter().any(|w| w.key == key) && wanted.given.insert(key) {
             self.tell(Update::Image {
                 host,
                 term,
@@ -424,11 +473,11 @@ impl<D: Dialer> State<D> {
             .copied()
             .collect();
         for id in ended {
-            if let Some(Fetching {
-                original: Some(ticket),
-                ..
-            }) = self.images.fetching.remove(&id)
-            {
+            let Some(fetching) = self.images.fetching.remove(&id) else {
+                continue;
+            };
+            self.images.in_flight -= fetching.reserved;
+            if let Some(ticket) = fetching.original {
                 self.tell(Update::ImageRead {
                     ticket,
                     result: Err("the link to the host ended".to_owned()),

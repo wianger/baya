@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_ports::{PixelFormat, TermPixels};
-use core_schema::bulk::{ImageRefused, MAX_TERM_IMAGE};
+use core_schema::bulk::{ImageRefused, image_fits};
 use core_schema::ids::{ImageKey, TermId};
 use tokio::sync::Semaphore;
 
@@ -149,7 +149,7 @@ impl Images {
                 pixels
             }
         };
-        if pixels.pixels.len() as u64 > MAX_TERM_IMAGE {
+        if !image_fits(pixels.width, pixels.height) {
             return Err(ImageRefused::TooLarge);
         }
         let _turn = self
@@ -261,11 +261,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!png.is_empty());
+        // A row past the shared limit, as a phone would refuse it too.
         let huge = TermPixels {
             width: 4096,
-            height: 2049,
-            format: PixelFormat::Rgba,
-            pixels: vec![0; 4096 * 2049 * 4].into(),
+            height: 4097,
+            format: PixelFormat::Gray,
+            pixels: vec![0; 4096 * 4097].into(),
         };
         assert_eq!(
             images.png(TermId(3), key(3), async { Some(huge) }).await,

@@ -1,9 +1,11 @@
 //! Terminal images as drawn (design §9).
 //!
 //! - A fetched PNG becomes a [`Bitmap`] off the UI thread ([`decode`]):
-//!   its size checked before anything is allocated, scaled down to at most
-//!   twice the screen's long side, premultiplied, then halved into mip
-//!   levels down to a pixel.
+//!   its size checked before anything is allocated, then read row by row,
+//!   premultiplied and area-averaged straight into its size on the phone
+//!   (at most twice the screen's long side), so it never takes more than
+//!   that and a row; an interlaced PNG, whose rows come in passes, is read
+//!   whole first. Then halved into mip levels down to a pixel.
 //! - Each frame, the images over the rows in view are placed on the grid
 //!   ([`place`]): host pixels scaled per axis to the view's cells (the
 //!   program laid its images out on cells), clipped to their cells, their
@@ -33,14 +35,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_schema::bulk::MAX_TERM_IMAGE;
+use core_schema::bulk::{MAX_IMAGE_PIXELS, image_fits};
 use core_schema::ids::ImageKey;
 use core_schema::term::{CellPx, ImageDraw, ImageLayer};
 
 use crate::color::Rgba;
-
-/// The longest side of an image taken.
-pub const MAX_SIDE: u32 = 16_384;
 
 /// One mip level: premultiplied RGBA, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,40 +77,187 @@ pub enum BadImage {
 /// # Errors
 /// It is not a PNG, or it would be too large.
 pub fn decode(png: &[u8], long_side: u32) -> Result<Bitmap, BadImage> {
-    let unreadable = |e: png::DecodingError| BadImage::Unreadable(e.to_string());
+    // The decoder's own buffers: a row, or a whole frame when interlaced.
     let limits = png::Limits {
-        bytes: usize::try_from(MAX_TERM_IMAGE).unwrap_or(usize::MAX) * 2,
+        bytes: usize::try_from(MAX_IMAGE_PIXELS * 4).unwrap_or(usize::MAX) + (1 << 20),
     };
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), limits);
     let info = decoder.read_header_info().map_err(unreadable)?;
-    let (width, height) = (info.width, info.height);
-    if width > MAX_SIDE
-        || height > MAX_SIDE
-        || u64::from(width) * u64::from(height) * 4 > MAX_TERM_IMAGE
-    {
+    let (width, height, interlaced) = (info.width, info.height, info.interlaced);
+    if !image_fits(width, height) {
         return Err(BadImage::TooLarge { width, height });
     }
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
     let mut reader = decoder.read_info().map_err(unreadable)?;
+    let to = fitted(width, height, long_side.max(1));
+    let top = if interlaced {
+        whole(&mut reader, (width, height), to)?
+    } else {
+        let color = reader.output_color_type().0;
+        let mut shrink = Shrink::new((width, height), to);
+        while let Some(row) = reader.next_row().map_err(unreadable)? {
+            let data = row.data();
+            shrink.row(&premultiplied(data, color, data.len(), (width, 1)));
+        }
+        shrink.finish()
+    };
+    Ok(Bitmap { levels: mips(top) })
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the decoder's error, as map_err gives it"
+)]
+fn unreadable(e: png::DecodingError) -> BadImage {
+    BadImage::Unreadable(e.to_string())
+}
+
+/// An interlaced PNG, read whole, then brought to `to`.
+fn whole<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut png::Reader<R>,
+    (width, height): (u32, u32),
+    to: (u32, u32),
+) -> Result<Level, BadImage> {
     let size = reader
         .output_buffer_size()
         .ok_or(BadImage::TooLarge { width, height })?;
     let mut raw = vec![0; size];
     let frame = reader.next_frame(&mut raw).map_err(unreadable)?;
     raw.truncate(frame.buffer_size());
-    let rgba = premultiplied(&raw, frame.color_type, frame.line_size, (width, height));
+    let pixels = premultiplied(&raw, frame.color_type, frame.line_size, (width, height));
+    drop(raw);
     let top = Level {
         width,
         height,
-        pixels: rgba,
+        pixels,
     };
-    let (w, h) = fitted(width, height, long_side.max(1));
-    let top = if (w, h) == (width, height) {
+    Ok(if to == (width, height) {
         top
     } else {
-        resample(&top, w, h)
-    };
-    Ok(Bitmap { levels: mips(top) })
+        resample(&top, to.0, to.1)
+    })
+}
+
+/// Rows of premultiplied RGBA, area-averaged to a smaller size as they
+/// come: each source pixel spans at most two target pixels across and two
+/// target rows down, so two rows of sums are all it keeps.
+struct Shrink {
+    from: (u32, u32),
+    to: (u32, u32),
+    across: Vec<f32>,
+    /// The sums of the target row being made, and of the next.
+    rows: [Vec<f32>; 2],
+    /// The target row `rows[0]` makes.
+    first: u32,
+    /// Source rows taken.
+    taken: u32,
+    out: Vec<u8>,
+}
+
+impl Shrink {
+    fn new(from: (u32, u32), to: (u32, u32)) -> Self {
+        let line = to.0 as usize * 4;
+        Self {
+            from,
+            to,
+            across: vec![0.0; line],
+            rows: [vec![0.0; line], vec![0.0; line]],
+            first: 0,
+            taken: 0,
+            out: Vec::with_capacity(line * to.1 as usize),
+        }
+    }
+
+    /// The span `[a, b)` of one source unit in target units, split at the
+    /// next whole target unit: the target it starts in, and the weights
+    /// it gives that one and the next.
+    fn split(a: f64, b: f64, last: u32) -> (u32, f32, f32) {
+        let i = (a.floor() as u32).min(last);
+        let edge = f64::from(i + 1);
+        if b > edge {
+            (i, (edge - a) as f32, (b - edge) as f32)
+        } else {
+            (i, (b - a) as f32, 0.0)
+        }
+    }
+
+    fn row(&mut self, src: &[u8]) {
+        let ((from_w, from_h), (to_w, to_h)) = (self.from, self.to);
+        let sx = f64::from(to_w) / f64::from(from_w);
+        self.across.fill(0.0);
+        for (x, px) in (0..from_w).zip(src.as_chunks::<4>().0) {
+            let (i, w0, w1) = Self::split(f64::from(x) * sx, f64::from(x + 1) * sx, to_w - 1);
+            let o = i as usize * 4;
+            for (c, v) in px.iter().enumerate() {
+                let v = f32::from(*v);
+                self.across[o + c] += v * w0;
+                if w1 > 0.0 && i + 1 < to_w {
+                    self.across[o + 4 + c] += v * w1;
+                }
+            }
+        }
+        let sy = f64::from(to_h) / f64::from(from_h);
+        let (a, b) = (f64::from(self.taken) * sy, f64::from(self.taken + 1) * sy);
+        self.taken += 1;
+        let edge = f64::from(self.first + 1);
+        let (w0, w1) = if b > edge {
+            ((edge - a) as f32, (b - edge) as f32)
+        } else {
+            ((b - a) as f32, 0.0)
+        };
+        let [now, next] = &mut self.rows;
+        for ((n, x), v) in now.iter_mut().zip(next.iter_mut()).zip(&self.across) {
+            *n += v * w0;
+            *x += v * w1;
+        }
+        if b >= edge - 1e-9 {
+            self.emit();
+        }
+    }
+
+    /// The target row made: out, and the next one begun.
+    fn emit(&mut self) {
+        if self.first < self.to.1 {
+            self.out.extend(
+                self.rows[0]
+                    .iter()
+                    .map(|v| v.round().clamp(0.0, 255.0) as u8),
+            );
+        }
+        self.rows.swap(0, 1);
+        self.rows[1].fill(0.0);
+        self.first += 1;
+    }
+
+    fn finish(mut self) -> Level {
+        while self.first < self.to.1 {
+            self.emit();
+        }
+        Level {
+            width: self.to.0,
+            height: self.to.1,
+            pixels: self.out,
+        }
+    }
+}
+
+/// An image a view wants: its key, and its size on the host, which says
+/// what fetching and decoding it will take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    pub key: ImageKey,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The most a `width`×`height` image decoded to fit `long_side` takes,
+/// mip levels included.
+#[must_use]
+pub fn decoded_bytes(width: u32, height: u32, long_side: u32) -> u64 {
+    let (w, h) = fitted(width.max(1), height.max(1), long_side.max(1));
+    u64::from(w) * u64::from(h) * 4 * 4 / 3 + 64
 }
 
 /// The size `width`×`height` takes to fit `long_side`, aspect kept.
@@ -398,17 +544,17 @@ impl PartialEq for Shown {
 pub(crate) struct Shelf {
     held: HashMap<ImageKey, Held>,
     /// What its owner was last told it wants.
-    told: Vec<ImageKey>,
+    told: Vec<Wanted>,
 }
 
 impl Shelf {
     /// Wants `keys` (in view first) and nothing else: what to tell, when
     /// that changed.
-    pub(crate) fn want(&mut self, keys: Vec<ImageKey>, now: Instant) -> Option<Vec<ImageKey>> {
-        let wanted: HashSet<ImageKey> = keys.iter().copied().collect();
+    pub(crate) fn want(&mut self, keys: Vec<Wanted>, now: Instant) -> Option<Vec<Wanted>> {
+        let wanted: HashSet<ImageKey> = keys.iter().map(|w| w.key).collect();
         self.held.retain(|key, _| wanted.contains(key));
-        for key in &keys {
-            self.held.entry(*key).or_insert(Held::Waiting(now));
+        for w in &keys {
+            self.held.entry(w.key).or_insert(Held::Waiting(now));
         }
         (keys != self.told).then(|| {
             self.told.clone_from(&keys);
@@ -478,6 +624,113 @@ pub(crate) mod tests {
         e.set_depth(png::BitDepth::Eight);
         e.write_header().unwrap().write_image_data(rgba).unwrap();
         out
+    }
+
+    /// `rgba`, `w`×`h`, as an interlaced (Adam7) PNG, each pass unfiltered.
+    fn interlaced_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        const PASSES: [(u32, u32, u32, u32); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut raw = Vec::new();
+        for (x0, y0, dx, dy) in PASSES {
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            for y in (y0..h).step_by(dy as usize) {
+                raw.push(0);
+                for x in (x0..w).step_by(dx as usize) {
+                    let p = ((y * w + x) * 4) as usize;
+                    raw.extend_from_slice(&rgba[p..p + 4]);
+                }
+            }
+        }
+        let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.finalize().to_be_bytes());
+        };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&w.to_be_bytes());
+        header.extend_from_slice(&h.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 1]);
+        chunk(&mut out, b"IHDR", &header);
+        chunk(&mut out, b"IDAT", &fdeflate::compress_to_vec(&raw));
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// A `w`×`h` picture: red across, green down, alpha by both.
+    fn gradient(w: u32, h: u32) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| {
+                (0..w).flat_map(move |x| {
+                    [
+                        (x * 255 / w) as u8,
+                        (y * 255 / h) as u8,
+                        90,
+                        (128 + (x + y) % 128) as u8,
+                    ]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_streamed_shrink_as_a_whole_frame_would() {
+        let (w, h) = (301, 157);
+        let pixels = gradient(w, h);
+        for long_side in [301, 120, 37, 1] {
+            let streamed = decode(&png(w, h, &pixels), long_side).unwrap();
+            let whole = decode(&interlaced_png(w, h, &pixels), long_side).unwrap();
+            let (a, b) = (&streamed.levels[0], &whole.levels[0]);
+            assert_eq!((a.width, a.height), (b.width, b.height), "{long_side}");
+            assert!(a.width.max(a.height) <= long_side);
+            let off = a
+                .pixels
+                .iter()
+                .zip(&b.pixels)
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap();
+            assert!(off <= 1, "{long_side}: off by {off}");
+        }
+        // Unshrunk, exactly the pixels, premultiplied.
+        let same = decode(&png(w, h, &pixels), w).unwrap();
+        let p = ((5 * w + 7) * 4) as usize;
+        let [r, g, b, a] = [pixels[p], pixels[p + 1], pixels[p + 2], pixels[p + 3]];
+        assert_eq!(
+            same.levels[0].pixels[p..p + 4],
+            [mul(r, a), mul(g, a), mul(b, a), a]
+        );
+    }
+
+    #[test]
+    fn past_the_shared_limits_nothing_is_decoded() {
+        // Within the side limit, past the pixel one: refused from the header.
+        let header_only = {
+            let mut out = Vec::new();
+            let e = png::Encoder::new(&mut out, 16_384, 1025);
+            drop(e.write_header().unwrap());
+            out
+        };
+        assert_eq!(
+            decode(&header_only, 100),
+            Err(BadImage::TooLarge {
+                width: 16_384,
+                height: 1025
+            })
+        );
     }
 
     pub(crate) fn draw(w: u32, h: u32) -> ImageDraw {
@@ -574,8 +827,16 @@ pub(crate) mod tests {
         let mut shelf = Shelf::default();
         let t0 = Instant::now();
         let (one, two) = (ImageKey([1; 32]), ImageKey([2; 32]));
-        assert_eq!(shelf.want(vec![one, two], t0), Some(vec![one, two]));
-        assert_eq!(shelf.want(vec![one, two], t0), None);
+        let want = |key| Wanted {
+            key,
+            width: 4,
+            height: 4,
+        };
+        assert_eq!(
+            shelf.want(vec![want(one), want(two)], t0),
+            Some(vec![want(one), want(two)])
+        );
+        assert_eq!(shelf.want(vec![want(one), want(two)], t0), None);
         let placed = place(&draw(4, 8), Window { row: 0, rows: 2 }, cells()).unwrap();
         let other = Placed { key: two, ..placed };
         let block = Rgba([1, 2, 3, 4]);
@@ -594,7 +855,7 @@ pub(crate) mod tests {
         assert!(matches!(shown[0].look, Look::Bitmap(_)));
         assert_eq!(due, None);
         // No longer wanted: let go, and not taken.
-        assert_eq!(shelf.want(vec![two], t0), Some(vec![two]));
+        assert_eq!(shelf.want(vec![want(two)], t0), Some(vec![want(two)]));
         assert!(!shelf.give(one, Arc::new(decode(&png(1, 1, &[0; 4]), 10).unwrap())));
     }
 

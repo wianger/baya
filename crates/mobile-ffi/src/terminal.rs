@@ -193,10 +193,10 @@ impl Events for Relay {
             .on_picture(picture.width, picture.height, picture.pixels);
     }
 
-    fn images_wanted(&self, keys: Vec<ImageKey>, long_side: u32) {
+    fn images_wanted(&self, wanted: Vec<term_render::image::Wanted>, long_side: u32) {
         if let Some(core) = self.core.upgrade() {
             core.engine()
-                .want_images(self.host, self.term, keys, long_side);
+                .want_images(self.host, self.term, wanted, long_side);
         }
     }
 }

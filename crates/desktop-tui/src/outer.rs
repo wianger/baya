@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use core_ports::{PixelFormat, TermPixels};
-use core_schema::bulk::MAX_TERM_IMAGE;
+use core_schema::bulk::image_fits;
 use core_schema::ids::ImageKey;
 use core_schema::term::{CellPx, CellRect, ImageDraw, Row, TermSnapshot};
 use ratatui::buffer::Buffer;
@@ -318,7 +318,7 @@ fn next_id(id: u32) -> u32 {
 /// `pixels` as a PNG, quickly; `None` when it is too large to send.
 #[must_use]
 pub fn encode(pixels: &TermPixels) -> Option<Vec<u8>> {
-    if pixels.pixels.len() as u64 > MAX_TERM_IMAGE {
+    if !image_fits(pixels.width, pixels.height) {
         return None;
     }
     let mut out = Vec::new();

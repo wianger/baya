@@ -610,7 +610,15 @@ async fn images_come(engine: &Engine, updates: &mut Updates, host: DeviceId, ter
     })
     .await;
     let nothing = core_schema::ids::ImageKey([0; 32]);
-    engine.want_images(host, term, vec![key, nothing], 100);
+    let want = |key, width, height| mobile_ffi::engine::Wanted { key, width, height };
+    // The second, larger than what images in flight may take, waits for
+    // the first, then goes alone.
+    engine.want_images(
+        host,
+        term,
+        vec![want(key, 2, 1), want(nothing, 8000, 8000)],
+        100,
+    );
     let (mut drawn, mut failed) = (None, false);
     until(updates, |u| {
         match u {
@@ -633,7 +641,7 @@ async fn images_come(engine: &Engine, updates: &mut Updates, host: DeviceId, ter
     );
     // Wanted again, it comes from what the phone kept.
     engine.want_images(host, term, Vec::new(), 100);
-    engine.want_images(host, term, vec![key], 100);
+    engine.want_images(host, term, vec![want(key, 2, 1)], 100);
     until(updates, |u| match u {
         Update::Image {
             key: k,

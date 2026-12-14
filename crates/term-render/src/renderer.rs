@@ -20,14 +20,14 @@ use core_reducer::Screen;
 use core_reducer::backlog::Backlog;
 use core_reducer::selection::{Point, Span};
 use core_schema::ids::ImageKey;
-use core_schema::term::{RowId, TermModes};
+use core_schema::term::{ImageDraw, RowId, TermModes};
 
 use crate::atlas::{Atlas, AtlasStats};
 use crate::color::{Rgba, Theme};
 use crate::cpu::{Canvas, Picture, Place};
 use crate::font::{BadFont, Bundled, Fallback, Fonts};
 use crate::gpu::{AtlasLimits, Gpu, Transform};
-use crate::image::{Bitmap, Cells, Shelf, Shown, Window as ImageWindow, place};
+use crate::image::{Bitmap, Cells, Shelf, Shown, Wanted, Window as ImageWindow, place};
 use crate::layout::{Changed, Grid, Layout, Overlay, Tools, blank, styled};
 use crate::raster::Raster;
 use crate::scroll::{Bounds, Vertical};
@@ -105,7 +105,7 @@ pub trait Events: Send + Sync + 'static {
     /// The images wanted now, those in view first: each to be given with
     /// [`Renderer::image`] (decoded to fit `long_side`), or said to be
     /// failed with [`Renderer::image_failed`]. Any other is let go.
-    fn images_wanted(&self, keys: Vec<ImageKey>, long_side: u32);
+    fn images_wanted(&self, wanted: Vec<Wanted>, long_side: u32);
 }
 
 enum Cmd {
@@ -1170,19 +1170,19 @@ impl Worker {
             let row = i64::try_from(from.0).unwrap_or(i64::MAX) - i64::try_from(first).unwrap_or(0);
             if let Some(p) = place(draw, ImageWindow { row, rows }, cells) {
                 placed.push((p, draw.image_width as f32));
-                wanted.push(draw.key);
+                wanted.push(wanted_of(draw));
             } else {
                 let start = i64::try_from(from.0).unwrap_or(i64::MAX) + i64::from(draw.clip.row);
                 let end = start + i64::from(draw.clip.rows);
                 let (lo, hi) = (i64::try_from(near.0), i64::try_from(near.1));
                 if lo.is_ok_and(|lo| end > lo) && hi.is_ok_and(|hi| start < hi) {
-                    later.push(draw.key);
+                    later.push(wanted_of(draw));
                 }
             }
         }
         wanted.extend(later);
         let mut seen = std::collections::HashSet::new();
-        wanted.retain(|key| seen.insert(*key));
+        wanted.retain(|w| seen.insert(w.key));
         let now = Instant::now();
         if let Some(keys) = self.shelf.want(wanted, now) {
             let long_side = self.size.0.max(self.size.1).saturating_mul(2);
@@ -1375,6 +1375,15 @@ fn configure(
     Ok(config)
 }
 
+/// What a view asks for `draw`.
+fn wanted_of(draw: &ImageDraw) -> Wanted {
+    Wanted {
+        key: draw.key,
+        width: draw.image_width,
+        height: draw.image_height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core_reducer::backlog::Backlog;
@@ -1396,8 +1405,8 @@ mod tests {
             let _ = lock(&self.0).send(picture);
         }
 
-        fn images_wanted(&self, keys: Vec<ImageKey>, _: u32) {
-            lock(&self.1).push(keys);
+        fn images_wanted(&self, wanted: Vec<Wanted>, _: u32) {
+            lock(&self.1).push(wanted.into_iter().map(|w| w.key).collect());
         }
     }
 
