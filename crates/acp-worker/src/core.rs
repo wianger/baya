@@ -786,6 +786,20 @@ impl Core {
         let turn = self.turn;
         self.bump_fence();
         self.write(Event::TurnStarted { turn, at: now.wall });
+        // Prompts still waiting are not this turn's (the agent began it on
+        // its own, or they came after it was given its own): the next one's.
+        for id in self.queue.clone() {
+            if let Some(Event::PromptQueued(p)) = self.entities.get(&EventKey::Prompt(id))
+                && p.turn_target <= turn
+            {
+                let content = p.content.clone();
+                self.write(Event::PromptQueued(PromptQueued {
+                    id,
+                    turn_target: TurnId(turn.0 + 1),
+                    content,
+                }));
+            }
+        }
         // Queued prompts now belong to this turn, whatever they targeted.
         for (id, content) in &prompts {
             if let Some(Event::PromptQueued(p)) = self.entities.get(&EventKey::Prompt(*id))

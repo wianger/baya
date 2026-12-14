@@ -379,7 +379,7 @@ impl Session {
                 _ => None,
             });
         let mut pending: Vec<(&Entry, PendingApproval)> = Vec::new();
-        let mut queued_prompts = Vec::new();
+        let mut queued_prompts: Vec<(Seq, PromptQueued)> = Vec::new();
         let mut state = BTreeMap::new();
         for entry in self.entities.values() {
             match &entry.event {
@@ -408,7 +408,7 @@ impl Session {
                         .latest_turn()
                         .is_none_or(|latest| prompt.turn_target > latest) =>
                 {
-                    queued_prompts.push(prompt.clone());
+                    queued_prompts.push((entry.created_seq, prompt.clone()));
                 }
                 Event::StateUpdate(field) => {
                     state.insert(field.key(), field.clone());
@@ -417,7 +417,9 @@ impl Session {
             }
         }
         pending.sort_by_key(|(e, _)| (e.created_seq, e.updated_seq));
-        queued_prompts.sort_by_key(|p: &PromptQueued| (p.turn_target, p.id));
+        // As they were sent: by the turn they wait for, then by when they came.
+        queued_prompts.sort_by_key(|(created, p)| (p.turn_target, *created));
+        let queued_prompts = queued_prompts.into_iter().map(|(_, p)| p).collect();
         (
             pending.into_iter().map(|(_, p)| p).collect(),
             queued_prompts,
