@@ -457,5 +457,5 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☐ | 13. Desktop streams start and stop through one launcher, a stop finished before the next start; the host's hold-checked cleanup alone cancels remotely | `apps/android` | unit |
 | ☑ | 12. An attachment is read off the main thread, every failure of its provider caught: a chip that says it failed, tapped to read it again, its x to drop it; "too large" only when measured | `apps/android` | build |
 | ☐ | 14. A long approval: its details scroll, its choices stay in view, a full sheet for the longest | `apps/android` | UI |
-| ☐ | 15. A lock-screen "sending" notice ends with the approval's time; expiry checked again after waiting for the network | `apps/android` | unit |
+| ☑ | 15. A lock-screen "sending" notice ends when the approval expires; expiry is checked again after waiting for the network, before the answer is sent. Deviation: a tapped approval is still not withdrawn when it is resolved, as the decide worker replaces its notice with how it ended (withdrawing would race that); the timeout is what ends one left behind | `apps/android` | unit |
 

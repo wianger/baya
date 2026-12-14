@@ -131,7 +131,9 @@ internal object ApprovalNotifications {
             .setContentText(context.getString(R.string.approval_deciding, decision.label))
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setProgress(0, 0, true),
+            .setProgress(0, 0, true)
+            // Never past the request: by then it is answered, or expired.
+            .setTimeoutAfter((decision.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1000)),
     )
 
     /** Shows how [decision] ended, briefly. */

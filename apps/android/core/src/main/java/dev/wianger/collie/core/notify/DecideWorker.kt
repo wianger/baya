@@ -45,6 +45,12 @@ class DecideWorker(
         withTimeoutOrNull(LINK_WAIT_MS) {
             collie.hosts.first { state -> state.hosts.any { it.id == decision.host && it.linked } }
         } ?: return Result.retry()
+        // The wait for the link may have outlasted the request.
+        if (System.currentTimeMillis() >= decision.expiresAtMs) {
+            sent.edit { remove(key) }
+            ApprovalNotifications.decided(context, decision, context.getString(R.string.approval_expired))
+            return Result.failure()
+        }
         val answer =
             collie.resolve(
                 decision.host,
