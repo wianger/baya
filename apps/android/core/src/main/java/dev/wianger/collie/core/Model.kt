@@ -13,6 +13,10 @@ data class Host(
     val repos: List<String>,
     /** It shows its desktop to the phone. */
     val desktop: Boolean,
+    /** Why it was last not reached, while it is not linked. */
+    val problem: String? = null,
+    /** It speaks another protocol: one side needs updating. */
+    val versionMismatch: Boolean = false,
 )
 
 /** An address the user added that has not linked yet. */

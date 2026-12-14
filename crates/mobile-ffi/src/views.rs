@@ -36,6 +36,23 @@ pub struct HostView {
     pub repos: Vec<String>,
     /// The host shows its desktop.
     pub desktop: bool,
+    /// Why it was last not reached, while it is not linked.
+    pub problem: Option<String>,
+    /// It speaks another protocol: one side needs updating.
+    pub version_mismatch: bool,
+}
+
+fn problem(failure: Option<&DialFailure>) -> (Option<String>, bool) {
+    let text = failure.map(|p| match p {
+        DialFailure::VersionMismatch { peer_build } => {
+            format!("the host runs build {peer_build}, which speaks another protocol")
+        }
+        DialFailure::Failed(why) => why.clone(),
+    });
+    (
+        text,
+        matches!(failure, Some(DialFailure::VersionMismatch { .. })),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -66,19 +83,17 @@ pub(crate) fn host(state: &engine::HostState) -> HostView {
         agents: state.agents.clone(),
         repos: state.repos.clone(),
         desktop: state.desktop,
+        problem: problem(state.problem.as_ref()).0,
+        version_mismatch: problem(state.problem.as_ref()).1,
     }
 }
 
 pub(crate) fn unreached(u: &engine::Unreached) -> UnreachedView {
+    let (problem, version_mismatch) = problem(u.problem.as_ref());
     UnreachedView {
         address: u.address.clone(),
-        problem: u.problem.as_ref().map(|p| match p {
-            DialFailure::VersionMismatch { peer_build } => {
-                format!("the host runs build {peer_build}, which speaks another protocol")
-            }
-            DialFailure::Failed(why) => why.clone(),
-        }),
-        version_mismatch: matches!(u.problem, Some(DialFailure::VersionMismatch { .. })),
+        problem,
+        version_mismatch,
     }
 }
 

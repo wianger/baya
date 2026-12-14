@@ -30,10 +30,12 @@ const PHONE: DeviceId = DeviceId::from_static("phone");
 
 /// Hands the host's end of every link dialed to the test. The host at an
 /// address is named after it (`desk` is [`HOST`]); an address in `down`
-/// is not reached.
+/// is not reached, nor one in `newer`, which runs a build that speaks
+/// another protocol.
 struct Scripted {
     links: mpsc::UnboundedSender<MemTransport>,
     down: Arc<Mutex<BTreeSet<String>>>,
+    newer: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Dialer for Scripted {
@@ -45,6 +47,11 @@ impl Dialer for Scripted {
     ) -> impl Future<Output = Result<MemTransport, DialFailure>> + Send {
         if self.down.lock().unwrap().contains(address) {
             return std::future::ready(Err(DialFailure::Failed("down".to_owned())));
+        }
+        if self.newer.lock().unwrap().contains(address) {
+            return std::future::ready(Err(DialFailure::VersionMismatch {
+                peer_build: "9.9.9".to_owned(),
+            }));
         }
         let (host, phone) = MemTransport::pair(
             DeviceId::new(address).unwrap(),
@@ -183,6 +190,18 @@ fn engine(
     engine_with(dir, Arc::default())
 }
 
+/// [`engine_with`], the addresses in `newer` running another protocol.
+fn engine_newer(
+    dir: &std::path::Path,
+    newer: Arc<Mutex<BTreeSet<String>>>,
+) -> (
+    Engine,
+    mpsc::UnboundedReceiver<MemTransport>,
+    mpsc::UnboundedReceiver<Update>,
+) {
+    start_engine(dir, Arc::default(), newer)
+}
+
 /// [`engine`], the addresses in `down` not reached.
 fn engine_with(
     dir: &std::path::Path,
@@ -192,11 +211,23 @@ fn engine_with(
     mpsc::UnboundedReceiver<MemTransport>,
     mpsc::UnboundedReceiver<Update>,
 ) {
+    start_engine(dir, down, Arc::default())
+}
+
+fn start_engine(
+    dir: &std::path::Path,
+    down: Arc<Mutex<BTreeSet<String>>>,
+    newer: Arc<Mutex<BTreeSet<String>>>,
+) -> (
+    Engine,
+    mpsc::UnboundedReceiver<MemTransport>,
+    mpsc::UnboundedReceiver<Update>,
+) {
     let hosts = PhoneHosts::open(&dir.join("hosts.db")).unwrap();
     let mirror = Mirror::open(&dir.join("mirror.db")).unwrap();
     let (links, dialed) = mpsc::unbounded_channel();
     let (tx, updates) = mpsc::unbounded_channel();
-    let engine = Engine::start(Scripted { links, down }, hosts, mirror, move |u| {
+    let engine = Engine::start(Scripted { links, down, newer }, hosts, mirror, move |u| {
         let _ = tx.send(u);
     })
     .unwrap();
@@ -333,6 +364,39 @@ async fn a_forgotten_host_leaves_nothing_and_comes_back_only_with_the_tailnets_w
     })
     .await
     .expect("its approval stayed");
+    drop(engine);
+}
+
+/// A host reached through an address the user added is shown as itself
+/// from then on: when it runs a build that speaks another protocol, its
+/// own card says so, and the address is not listed beside it.
+#[tokio::test]
+async fn a_host_that_moved_to_another_protocol_is_shown_once_with_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let (engine, mut dialed, mut updates) = engine_newer(dir.path(), newer.clone());
+    let desk = next_link(&mut dialed).await;
+    let _desk_ch0 = host_says(&desk, Vec::new()).await;
+    hosts_until(&mut updates, |h| linked(h) == [("desk".to_owned(), true)]).await;
+
+    newer.lock().unwrap().insert("desk".to_owned());
+    desk.close(CloseReason::Normal);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Update::Hosts {
+                hosts, unreached, ..
+            } = updates.recv().await.unwrap()
+                && let [only] = &hosts[..]
+                && !only.linked
+                && matches!(only.problem, Some(DialFailure::VersionMismatch { .. }))
+            {
+                assert_eq!(unreached, [], "the address is listed beside its host");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the host never said why");
     drop(engine);
 }
 

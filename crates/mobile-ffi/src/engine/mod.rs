@@ -162,9 +162,11 @@ pub struct HostState {
     pub repos: Vec<String>,
     /// It shows its desktop (design §8).
     pub desktop: bool,
+    /// Why it was last not reached, while it is not linked.
+    pub problem: Option<DialFailure>,
 }
 
-/// An address the user added that has not linked yet.
+/// An address the user added that has not reached a host yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unreached {
     pub address: String,
@@ -628,7 +630,11 @@ struct State<D: Dialer> {
     targets: BTreeMap<Target, AbortHandle>,
     /// The host each linked target reached.
     reached: BTreeMap<Target, DeviceId>,
-    failures: BTreeMap<String, DialFailure>,
+    /// Why each target was last not reached.
+    failures: BTreeMap<Target, DialFailure>,
+    /// The host each address the user added has reached, once it has:
+    /// shown as that host from then on, never as an address of its own.
+    seeded: BTreeMap<String, DeviceId>,
     hosts: BTreeMap<DeviceId, Host>,
     /// Targets waiting for a host's link to end.
     waiting: BTreeMap<DeviceId, Vec<oneshot::Sender<()>>>,
@@ -687,6 +693,7 @@ impl<D: Dialer> State<D> {
             targets: BTreeMap::new(),
             reached: BTreeMap::new(),
             failures: BTreeMap::new(),
+            seeded: BTreeMap::new(),
             hosts: BTreeMap::new(),
             waiting: BTreeMap::new(),
             approvals: BTreeMap::new(),
@@ -774,8 +781,8 @@ impl<D: Dialer> State<D> {
             Msg::Term(msg) => self.term(msg),
             Msg::Images(msg) => self.image_msg(msg),
             Msg::DialFailed { target, failure } => {
-                if let Target::Seed(address) = target {
-                    self.failures.insert(address, failure);
+                if self.targets.contains_key(&target) {
+                    self.failures.insert(target, failure);
                     self.dirty_hosts();
                 }
             }
@@ -815,7 +822,8 @@ impl<D: Dialer> State<D> {
         if let Err(e) = self.store.remove_seed(address) {
             log(&format!("forgetting {address}: {e}"));
         }
-        self.failures.remove(address);
+        self.failures.remove(&Target::Seed(address.to_owned()));
+        self.seeded.remove(address);
         true
     }
 
@@ -833,6 +841,9 @@ impl<D: Dialer> State<D> {
             return;
         }
         self.drop_link(host, "forgotten");
+        self.seeded.retain(|_, reached| *reached != host);
+        self.failures
+            .retain(|t, _| !matches!(t, Target::Known { id, .. } if *id == host));
         let mut addresses = Vec::new();
         if let Some(peer) = self.known.remove(&host) {
             addresses.extend(peer.addrs);
@@ -892,6 +903,7 @@ impl<D: Dialer> State<D> {
             if let Some(task) = self.targets.remove(&target) {
                 task.abort();
             }
+            self.failures.remove(&target);
             if let Some(host) = self.reached.remove(&target) {
                 self.drop_link(host, "no longer wanted");
                 self.replace_approvals(host, Vec::new());
@@ -932,8 +944,9 @@ impl<D: Dialer> State<D> {
         let address = match &target {
             Target::Seed(address) | Target::Known { address, .. } => address.clone(),
         };
+        self.failures.remove(&target);
         if let Target::Seed(seed) = &target {
-            self.failures.remove(seed);
+            self.seeded.insert(seed.clone(), host);
         }
         self.reached.insert(target, host);
         if self.pace.is_some() {
@@ -1364,6 +1377,7 @@ impl<D: Dialer> State<D> {
                     agents: Vec::new(),
                     repos: Vec::new(),
                     desktop: false,
+                    problem: None,
                 },
             );
         }
@@ -1378,6 +1392,7 @@ impl<D: Dialer> State<D> {
                 agents: Vec::new(),
                 repos: Vec::new(),
                 desktop: false,
+                problem: None,
             });
             if h.link.is_some() {
                 state.address.clone_from(&h.address);
@@ -1397,13 +1412,31 @@ impl<D: Dialer> State<D> {
                 Target::Known { .. } => None,
             })
             .collect();
+        // A host not linked says why its addresses were last not reached:
+        // a build that speaks another protocol before anything else.
+        for state in hosts.values_mut().filter(|s| !s.linked) {
+            let id = state.id;
+            let mut problems = self.failures.iter().filter_map(|(target, failure)| {
+                let of = match target {
+                    Target::Known { id: known, .. } => *known == id,
+                    Target::Seed(address) => self.seeded.get(address) == Some(&id),
+                };
+                of.then_some(failure)
+            });
+            state.problem = problems
+                .clone()
+                .find(|f| matches!(f, DialFailure::VersionMismatch { .. }))
+                .or_else(|| problems.next())
+                .cloned();
+        }
         let unreached = self
             .seeds
             .iter()
             .filter(|s| !reached.contains(s))
+            .filter(|s| !self.seeded.get(*s).is_some_and(|id| hosts.contains_key(id)))
             .map(|address| Unreached {
                 address: address.clone(),
-                problem: self.failures.get(address).cloned(),
+                problem: self.failures.get(&Target::Seed(address.clone())).cloned(),
             })
             .collect();
         Update::Hosts {

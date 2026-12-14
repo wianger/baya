@@ -333,6 +333,14 @@ private fun HostCard(
                 Modifier.padding(end = 12.dp).animateContentSize(CollieMotion.StandardSize),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (!host.linked && (host.versionMismatch || host.problem != null)) {
+                    Text(
+                        if (host.versionMismatch) stringResource(R.string.hosts_upgrade) else host.problem.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(start = 18.dp, top = 6.dp),
+                    )
+                }
                 if (host.linked && host.desktop && host.path != null && host.path != Path.Direct) {
                     Spacer(Modifier.size(0.dp))
                     Note(stringResource(R.string.hosts_desktop_direct_only))

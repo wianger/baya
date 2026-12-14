@@ -45,6 +45,8 @@ internal fun HostView.toHost() =
         agents = agents,
         repos = repos,
         desktop = desktop,
+        problem = problem,
+        versionMismatch = versionMismatch,
     )
 
 internal fun UnreachedView.toUnreached() = Unreached(address, problem, versionMismatch)
