@@ -182,7 +182,17 @@ impl Session {
     }
 
     /// Drops overlay blocks that persisted content has caught up with or
-    /// contradicts.
+    /// contradicts, and those it replaced: a replacement takes fresh block
+    /// IDs, so a live block below the highest stored one, and not stored,
+    /// is gone (one above is still being streamed).
+    /// Forgets every live overlay: what the next watch brings, a fresh
+    /// snapshot of the message in flight, stands for them.
+    #[must_use]
+    pub fn without_live(mut self) -> Self {
+        self.live.clear();
+        self
+    }
+
     fn settle_overlay(&mut self, message: &MessageUpsert) {
         let Some(overlay) = self.live.get_mut(&message.id) else {
             return;
@@ -193,6 +203,9 @@ impl Session {
             {
                 overlay.remove(&block.id);
             }
+        }
+        if let Some(highest) = message.blocks.iter().map(|b| b.id).max() {
+            overlay.retain(|id, _| *id > highest || message.blocks.iter().any(|b| b.id == *id));
         }
         if overlay.is_empty() {
             self.live.remove(&message.id);

@@ -635,8 +635,14 @@ impl<D: Dialer> State<D> {
             .map(|(_, s)| *s)
             .collect();
         for session in open {
-            if self.sessions.open[&(host, session)].phase != Phase::Loading {
-                self.sync(host, session);
+            if let Some(open) = self.sessions.open.get_mut(&(host, session)) {
+                // What streamed before the link went may since have been
+                // replaced; the watch after the sync brings what is live.
+                open.reducer = std::mem::take(&mut open.reducer).without_live();
+                open.dirty = true;
+                if open.phase != Phase::Loading {
+                    self.sync(host, session);
+                }
             }
         }
         self.terms_relinked(host);

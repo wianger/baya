@@ -751,3 +751,62 @@ fn images_drawn_from_outside_themselves_or_too_many_are_rejected() {
         TermOutcome::Rejected("cells without a size")
     );
 }
+
+/// A reply replaced while the phone was away (the replacement's blocks
+/// take fresh IDs) shows only the replacement, not the text streamed
+/// before it beside it.
+#[test]
+fn a_replaced_reply_leaves_no_old_live_block_behind() {
+    use core_schema::event::{Event, MessageUpsert, Persisted, Role};
+    let id = MessageId("m".to_owned());
+    let (session, _) = Session::default().apply_live(LiveBody::Delta(LiveDelta {
+        message_id: id.clone(),
+        block_id: BlockId(0),
+        kind: LiveBlockKind::Text,
+        byte_offset: 0,
+        text: "partial".to_owned(),
+    }));
+    let replaced = Persisted {
+        created_seq: Seq(1),
+        updated_seq: Seq(2),
+        event: Event::MessageUpsert(MessageUpsert {
+            id: id.clone(),
+            role: Role::Agent,
+            blocks: vec![Block {
+                id: BlockId(1),
+                content: BlockContent::Text("replacement".to_owned()),
+            }],
+        }),
+    };
+    let session = session.reduce(replaced.clone());
+    assert_eq!(all_text(&session), "replacement");
+    // And a block above it, still streaming, stays.
+    let (session, outcome) = session.apply_live(LiveBody::Delta(LiveDelta {
+        message_id: id,
+        block_id: BlockId(2),
+        kind: LiveBlockKind::Text,
+        byte_offset: 0,
+        text: " more".to_owned(),
+    }));
+    assert_eq!(outcome, LiveOutcome::Applied);
+    let session = session.reduce(replaced);
+    assert_eq!(all_text(&session), "replacement more");
+}
+
+/// Every block's text of the session's first message, in order.
+fn all_text(session: &Session) -> String {
+    session
+        .view()
+        .timeline
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::Message(m) => Some(
+                m.blocks
+                    .iter()
+                    .filter_map(|b| b.content.text())
+                    .collect::<String>(),
+            ),
+            TimelineItem::Event(_) => None,
+        })
+        .unwrap_or_default()
+}
