@@ -4,6 +4,7 @@
 //! Pure data: no I/O, no clock, no randomness. Anything time-based or random
 //! is produced by the caller and passed in.
 
+pub mod bound;
 pub mod bulk;
 pub mod codec;
 pub mod collab;

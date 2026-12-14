@@ -97,7 +97,9 @@ impl Entities {
 
     /// Writes `event` as its entity's newest version, unless that is what
     /// it already is.
-    pub fn upsert(&mut self, event: Event) -> Option<Changed> {
+    pub fn upsert(&mut self, mut event: Event) -> Option<Changed> {
+        // Never stored past what a page can carry: its largest texts cut.
+        event.bound(core_schema::bound::MAX_EVENT);
         let key = event.key();
         let created_seq = match self.map.get(&key) {
             Some(current) if current.event == event => return None,
@@ -247,6 +249,12 @@ impl Entities {
                 block
             })
             .collect();
+        // Live as it is stored: cut the same way when it is that large.
+        let mut event = Event::MessageUpsert(message);
+        event.bound(core_schema::bound::MAX_EVENT);
+        let Event::MessageUpsert(message) = event else {
+            unreachable!("a message stays a message")
+        };
         let snapshot = LiveSnapshot {
             message_id: id,
             blocks: message.blocks.clone(),

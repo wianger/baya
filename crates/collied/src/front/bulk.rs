@@ -566,6 +566,10 @@ async fn page(
         .map_err(|e| format!("its log cannot be read: {e}"))?;
     let mut more = events.len() > limit as usize;
     events.truncate(limit as usize);
+    // A log written before events were bounded is still sent.
+    for persisted in &mut events {
+        persisted.event.bound(core_schema::bound::MAX_EVENT);
+    }
     let mut bytes = 0;
     let fits = events
         .iter()
