@@ -7,6 +7,10 @@
 //!   the VT threads, [`ENCODING`] at a time); what the store let go is read
 //!   from the terminal again, while it has it; otherwise it is
 //!   [`ImageRefused::Gone`].
+//! - An encode is a task of its own, holding its turn until the PNG is
+//!   made: every fetch of the image waits on that one, and one cancelled
+//!   neither ends it nor frees its turn early. The PNG is in the store
+//!   before the encode is done, so a fetch never encodes it again.
 //! - The store holds [`BUDGET`] of pixels and PNGs, the least recently used
 //!   going first, but nothing used in the last [`KEEP`] while under twice
 //!   the budget. An image is fetched for the terminal it was drawn in.
@@ -20,7 +24,7 @@ use std::time::{Duration, Instant};
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::bulk::{ImageRefused, image_fits};
 use core_schema::ids::{ImageKey, TermId};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// The pixels and PNGs held, together.
 pub const BUDGET: usize = 64 << 20;
@@ -29,11 +33,16 @@ pub const KEEP: Duration = Duration::from_secs(10);
 /// PNGs encoded at once, host-wide.
 const ENCODING: usize = 2;
 
+/// Told once an encode's PNG is made (`None` if it failed).
+type Made = watch::Receiver<Option<Arc<[u8]>>>;
+
 /// The host's terminal images.
 #[derive(Debug)]
 pub struct Images {
     store: Mutex<Store>,
-    encoding: Semaphore,
+    encoding: Arc<Semaphore>,
+    /// Encodes under way, each told once its PNG is made.
+    coming: Mutex<HashMap<ImageKey, Made>>,
 }
 
 #[derive(Debug, Default)]
@@ -69,7 +78,8 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             store: Mutex::default(),
-            encoding: Semaphore::new(ENCODING),
+            encoding: Arc::new(Semaphore::new(ENCODING)),
+            coming: Mutex::default(),
         }
     }
 }
@@ -132,7 +142,7 @@ impl Images {
     /// When encoding the PNG panics, which a size Ghostty took cannot make
     /// it do.
     pub async fn png<F>(
-        &self,
+        self: &Arc<Self>,
         term: TermId,
         key: ImageKey,
         read: F,
@@ -152,17 +162,46 @@ impl Images {
         if !image_fits(pixels.width, pixels.height) {
             return Err(ImageRefused::TooLarge);
         }
-        let _turn = self
-            .encoding
-            .acquire()
+        let mut made = self.encode(key, pixels);
+        let png = made
+            .wait_for(Option::is_some)
             .await
-            .expect("the semaphore is never closed");
-        let png: Arc<[u8]> = tokio::task::spawn_blocking(move || encode(&pixels))
-            .await
-            .expect("encoding a PNG does not panic")
-            .into();
-        self.encoded(key, &png);
-        Ok(png)
+            .map_err(|_| ImageRefused::Gone)?
+            .clone();
+        png.ok_or(ImageRefused::Gone)
+    }
+
+    /// The encode of `key` under way, or one begun now from `pixels`.
+    fn encode(self: &Arc<Self>, key: ImageKey, pixels: TermPixels) -> Made {
+        let mut coming = self.coming.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(made) = coming.get(&key) {
+            return made.clone();
+        }
+        let (tell, made) = watch::channel(None);
+        coming.insert(key, made.clone());
+        drop(coming);
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let turn = Arc::clone(&this.encoding)
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed");
+            let png = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                Arc::<[u8]>::from(encode(&pixels))
+            })
+            .await;
+            // Kept before it is no longer coming: no gap for another encode.
+            if let Ok(png) = &png {
+                this.encoded(key, png);
+            }
+            this.coming
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+            let _ = tell.send(png.ok());
+        });
+        made
     }
 }
 
@@ -233,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_image_is_encoded_once_and_only_for_its_terminal() {
-        let images = Images::default();
+        let images = Arc::new(Images::default());
         images.captured(TermId(1), key(1), pixels(30, 0x80));
         let png = images.png(TermId(1), key(1), async { None }).await.unwrap();
         let decoded = png::Decoder::new(std::io::Cursor::new(png.to_vec()))
@@ -255,7 +294,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_was_let_go_is_read_from_the_terminal() {
-        let images = Images::default();
+        let images = Arc::new(Images::default());
         let png = images
             .png(TermId(3), key(2), async { Some(pixels(6, 1)) })
             .await
@@ -272,6 +311,43 @@ mod tests {
             images.png(TermId(3), key(3), async { Some(huge) }).await,
             Err(ImageRefused::TooLarge)
         );
+    }
+
+    /// Fetches of one image share one encode, which a cancelled fetch
+    /// neither ends nor lets another start beside.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetches_share_an_encode_that_outlives_a_cancelled_one() {
+        let images = Arc::new(Images::default());
+        let big = || TermPixels {
+            width: 2048,
+            height: 2048,
+            format: PixelFormat::Rgb,
+            pixels: (0..2048 * 2048 * 3)
+                .map(|i: u32| u8::try_from(i * 7 % 251).unwrap())
+                .collect::<Vec<u8>>()
+                .into(),
+        };
+        images.captured(TermId(1), key(5), big());
+        // One fetch let go almost at once.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(1),
+            images.png(TermId(1), key(5), async { None }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "encoded too fast to cancel");
+        // Its encode goes on: a fetch now joins it rather than starting one.
+        assert_eq!(images.coming.lock().unwrap().len(), 1);
+        let (a, b) = tokio::join!(
+            images.png(TermId(1), key(5), async { None }),
+            images.png(TermId(1), key(5), async { None }),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(images.coming.lock().unwrap().is_empty());
+        assert!(
+            matches!(images.held(TermId(1), key(5)), Some(Held::Png(p)) if Arc::ptr_eq(&p, &a))
+        );
+        assert_eq!(images.encoding.available_permits(), ENCODING);
     }
 
     #[test]
