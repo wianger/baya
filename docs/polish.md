@@ -435,7 +435,7 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☑ | 13. Import narrowed to a directory (typed, or a heading tapped, when the listing was cut short), carried into the import and checked again through the agent's own listing of that directory | `acp-worker`, `collied`, `apps/android` | e2e |
 | ☐ | 6. Long lines: the text viewer stays the viewport's width, with one horizontal offset for all rows; a long line is cut into chunks made once, only those in view laid out; search, selection and copy by logical columns | `apps/android` | unit, UI |
 | ☐ | 8. The composer's draft (text, mentions, selection) lives in the session's view model, a bounded copy saved for process death; an addition from the viewer is taken once | `apps/android` | unit |
-| ☐ | 14. Go to line: each load carries the line asked for; it is highlighted and centred when the window has it, else the viewer says the file has fewer lines, keeping the window it had | `apps/android` | unit |
+| ☑ | 14. Go to line: each load carries the line asked for; it is highlighted and centred when the window has it, else the viewer says the file has fewer lines, keeping the window it had | `apps/android` | unit |
 | ☐ | 10. A run's comparison refreshes on member changes and every 4 s while one runs and the screen is shown; one in flight and one waiting; late replies dropped; early replies bounded | `apps/android` | unit |
 | ☑ | 15. Import list: searched by title, directory or ID; at most 100 rows drawn, more on asking; a failure said on its row, a tap trying again. Deviation: pages of 100 rather than a lazy list with sticky headings, as the pane is inside the new-session sheet's own scroll | `apps/android` | UI |
 

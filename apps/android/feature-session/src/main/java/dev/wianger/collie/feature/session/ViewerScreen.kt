@@ -114,6 +114,8 @@ sealed interface Viewing {
 
     data class Shown(
         val read: FileRead,
+        /** The line this read was asked to hold, if one was. */
+        val asked: Int? = null,
     ) : Viewing
 }
 
@@ -132,15 +134,30 @@ class ViewerViewModel(
         load(line)
     }
 
+    private val said = MutableStateFlow<String?>(null)
+
+    /** What a jump that failed came to, once, while the window it left stays. */
+    val notice: StateFlow<String?> = said.asStateFlow()
+
+    fun noticed() {
+        said.value = null
+    }
+
     /** Reads it again, around [around]: a line past the window read so far, or as it is now. */
     fun load(around: Int? = line) {
-        viewing.value = Viewing.Loading
+        // A jump keeps the window it leaves until the new one comes.
+        val was = viewing.value as? Viewing.Shown
+        if (was == null || around == null) viewing.value = Viewing.Loading
         viewModelScope.launch {
-            viewing.value =
-                when (val got = collie.readFile(host, source, around)) {
-                    is Got.Ok -> Viewing.Shown(got.value)
-                    is Got.Failed -> Viewing.Failed(got.why)
-                }
+            when (val got = collie.readFile(host, source, around)) {
+                is Got.Ok -> viewing.value = Viewing.Shown(got.value, around)
+                is Got.Failed ->
+                    if (was != null && around != null) {
+                        said.value = got.why
+                    } else {
+                        viewing.value = Viewing.Failed(got.why)
+                    }
+            }
         }
     }
 
@@ -312,6 +329,13 @@ fun ViewerScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
+        val notice by model.notice.collectAsStateWithLifecycle()
+        LaunchedEffect(notice) {
+            notice?.let {
+                model.noticed()
+                snackbar.showSnackbar(it)
+            }
+        }
         Box(Modifier.padding(padding).fillMaxSize()) {
             val preview = model.preview
             if (preview != null) {
@@ -349,6 +373,7 @@ fun ViewerScreen(
                                     model,
                                     s.read,
                                     content,
+                                    asked = s.asked,
                                     wrap = wrap,
                                     query = if (searching) query else "",
                                     goingTo = goingTo,
@@ -465,6 +490,7 @@ private fun TextFile(
     model: ViewerViewModel,
     read: FileRead,
     content: FileContent.Text,
+    asked: Int?,
     wrap: Boolean,
     query: String,
     goingTo: Boolean,
@@ -481,10 +507,15 @@ private fun TextFile(
         value =
             highlighter?.let { h -> withContext(Dispatchers.Default) { runsByLine(lines, h.runs(content.text, name)) } }
     }
+    val outside = stringResource(R.string.viewer_line_unavailable)
     val colors = Tokens.colors
     val found = remember(lines, query) { find(lines, query) }
     var current by remember(found) { mutableStateOf(0) }
-    var target by rememberSaveable { mutableStateOf(model.line?.takeIf { it >= first }) }
+    // The line this window was read for: the route's at first, then each jump's.
+    val wanted = asked ?: model.line
+    var target by rememberSaveable(wanted, first) {
+        mutableStateOf(wanted?.takeIf { it in first until first + lines.count })
+    }
     var picked by rememberSaveable { mutableStateOf<Pair<Int, Int>?>(null) }
     val list = rememberLazyListState()
     val haptics = LocalHapticFeedback.current
@@ -503,10 +534,13 @@ private fun TextFile(
     val gutter = with(density) { (advance * digits).toDp() + 20.dp }
     val wide = remember(lines) { widest(lines) }
     val sideways = rememberScrollState()
-    val outside = stringResource(R.string.viewer_line_unavailable)
     val mentioned = stringResource(R.string.viewer_mentioned)
 
     LaunchedEffect(target) { target?.let { centre(list, it - first) } }
+    // Asked for a line the file does not reach: said, the window as it came.
+    LaunchedEffect(wanted, first) {
+        if (wanted != null && wanted >= first + lines.count && !content.cut) onMentioned(outside.format(wanted))
+    }
     LaunchedEffect(found, current) { found.getOrNull(current)?.let { centre(list, it.line) } }
 
     Column(Modifier.fillMaxSize()) {
