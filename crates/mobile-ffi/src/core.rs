@@ -921,31 +921,26 @@ impl CollieCore {
     }
 
     /// Prompts a live session: a turn, or queued behind the running one.
+    /// `prompt` is the prompt's ID (32 hex digits, made by
+    /// [`new_prompt_id`]): sent again with the same one, a prompt the host
+    /// took already is not taken twice.
     ///
     /// # Errors
-    /// An unknown host or session.
-    ///
-    /// # Panics
-    /// The OS has no randomness.
+    /// An unknown host or session, or a malformed ID.
     pub fn prompt(
         &self,
         host: &str,
         session: &str,
+        prompt: &str,
         text: String,
         mentions: Vec<MentionArg>,
         attachments: Vec<Attachment>,
     ) -> Result<u64, CoreError> {
         let content = drafted(text, mentions, attachments)?;
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).expect("the OS provides randomness");
-        self.command(
-            host,
-            session,
-            SessionCommand::Prompt {
-                id: PromptId(id),
-                content,
-            },
-        )
+        let id = unhex(prompt)
+            .map(PromptId)
+            .ok_or_else(|| invalid("prompt", prompt))?;
+        self.command(host, session, SessionCommand::Prompt { id, content })
     }
 
     /// Adds to the running turn `turn`.
@@ -1555,4 +1550,17 @@ mod tests {
         reset_hosts(dir.path().to_string_lossy().into_owned()).unwrap();
         open_hosts(dir.path()).unwrap();
     }
+}
+
+/// A new prompt's ID, for [`CollieCore::prompt`]: kept with a prompt not
+/// known to be taken, so sending it again is not a second prompt.
+///
+/// # Panics
+/// The OS has no randomness.
+#[uniffi::export]
+#[must_use]
+pub fn new_prompt_id() -> String {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).expect("the OS provides randomness");
+    hex(&id)
 }

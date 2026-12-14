@@ -16,7 +16,8 @@ mod terminal;
 mod views;
 
 pub use core::{
-    Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, reset_hosts,
+    Answer, Attachment, CollieCore, CoreError, CoreListener, SearchHitView, new_prompt_id,
+    reset_hosts,
 };
 pub use files::{
     FileContent, FileHitView, FileRefArg, FileSourceArg, FileView, FilesView, MentionArg,

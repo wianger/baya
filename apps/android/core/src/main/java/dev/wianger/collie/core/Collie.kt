@@ -209,14 +209,24 @@ class Collie private constructor(
         core.createSession(host, agent, directory, repo, base, mode, prompt, attachments.map { it.toFfi() })
     }
 
+    /**
+     * Prompts [session] with [draft], as prompt [id] ([newPromptId]): sent again with the same [id],
+     * a prompt the host took already is not taken twice.
+     */
     suspend fun prompt(
         host: String,
         session: String,
+        id: String,
         draft: Draft,
         attachments: List<Attachment> = emptyList(),
     ) = ask {
-        core.prompt(host, session, draft.text, draft.mentions.map { it.toFfi() }, attachments.map { it.toFfi() })
+        core.prompt(host, session, id, draft.text, draft.mentions.map { it.toFfi() }, attachments.map { it.toFfi() })
     }
+
+    /** A new prompt's ID. */
+    fun newPromptId(): String =
+        dev.wianger.collie.ffi
+            .newPromptId()
 
     suspend fun steer(
         host: String,

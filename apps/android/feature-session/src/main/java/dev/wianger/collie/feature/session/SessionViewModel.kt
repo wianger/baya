@@ -38,6 +38,12 @@ data class Pending(
     val uri: Uri? = null,
 )
 
+/** A prompt as it is sent: its text and mentions, and its files. */
+private data class Submission(
+    val draft: Draft,
+    val attachments: List<Attachment>,
+)
+
 /** What the screen tells the user once. */
 sealed interface Notice {
     data object Stale : Notice
@@ -131,6 +137,9 @@ class SessionViewModel(
     val answers: StateFlow<Map<String, Answer>> = answersState.asStateFlow()
 
     private val unsentState = MutableStateFlow<Draft?>(null)
+
+    /** What was last sent and not known to be taken, and the ID it went with. */
+    private var unsentPrompt: Pair<Submission, String>? = null
 
     /** What a send that failed held, until the composer takes it back. */
     val unsent: StateFlow<Draft?> = unsentState.asStateFlow()
@@ -327,18 +336,24 @@ class SessionViewModel(
         val attachments = files.mapNotNull { it.uploaded }
         val sent = files.map { it.key }.toSet()
         val turn = state.value.runningTurn
+        // The same prompt sent again keeps its ID: if the host took it before
+        // its answer was lost, it does not take it twice. Changed, it is new.
+        val submission = Submission(draft, attachments)
+        val id = unsentPrompt?.takeIf { it.first == submission }?.second ?: collie.newPromptId()
         run(SEND) {
             if (steer && turn != null) {
                 collie.steer(host, session, turn, draft, attachments)
             } else {
-                collie.prompt(host, session, draft, attachments)
+                collie.prompt(host, session, id, draft, attachments)
             }.also { outcome ->
                 // Sent: the files that went with it leave, not those picked
                 // since. Not sent: nothing is lost, the draft goes back to the
                 // composer, its mentions with it, and the files stay.
                 if (outcome is Outcome.Turn) {
                     pendingState.update { list -> list.filterNot { it.key in sent } }
+                    unsentPrompt = null
                 } else if (!draft.isBlank) {
+                    if (!(steer && turn != null)) unsentPrompt = submission to id
                     unsentState.update { earlier -> earlier?.plus(draft) ?: draft }
                 }
             }
