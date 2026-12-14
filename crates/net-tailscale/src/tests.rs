@@ -642,3 +642,64 @@ async fn real_localapi() {
     let mut bus = within("watch", api.watch()).await.unwrap();
     within("first change", bus.changed()).await.unwrap();
 }
+
+/// The bus cannot be watched: `status` is read all the same, and the
+/// roster follows the Tailnet.
+#[tokio::test(start_paused = true)]
+async fn the_roster_stays_current_while_the_bus_cannot_be_watched() {
+    let net = FakeTailnet::new();
+    net.upsert(FakeNode::new("H16", ip(16, 1), 99).tagged(HOST_TAG));
+    net.refuse_bus(true);
+    let host = Tailnet::start_fake(&net, "H16", config(), PeerRole::Host, quick())
+        .await
+        .unwrap();
+    let mut roster = host.roster();
+    net.upsert(FakeNode::new("P16", ip(16, 2), 1));
+    let started = tokio::time::Instant::now();
+    within(
+        "the phone in the roster",
+        roster.wait_for(|r| r.peers.keys().any(|id| id.as_str() == "P16")),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() <= crate::node::POLL * 2);
+}
+
+/// This node is renamed and moves to another address: it is said so, and
+/// listened for at the new address alone.
+#[tokio::test]
+async fn this_nodes_name_and_addresses_are_followed_and_listened_on() {
+    let mut w = World::new(17).await;
+    let mut listener = w
+        .host
+        .listen(COLLIE_PORT, &[PeerRole::Client])
+        .await
+        .unwrap();
+    assert_eq!(*listener.bound().borrow(), [w.host_addr]);
+    let mut me = w.host.me_changes();
+    w.net.update("H17", |node| {
+        node.host_name = "desk".to_owned();
+        node.ips = vec![ip(17, 3)];
+    });
+    let moved = SocketAddr::new(ip(17, 3), COLLIE_PORT);
+    within("the new name", me.wait_for(|me| me.label == "desk"))
+        .await
+        .unwrap();
+    assert_eq!(w.host.me().addrs, [ip(17, 3)]);
+    within(
+        "the new address bound",
+        listener.bound().wait_for(|b| *b == [moved]),
+    )
+    .await
+    .unwrap();
+
+    let old = w.host_addr;
+    w.host_addr = moved;
+    let (phone, accepted) = tokio::join!(w.phone_dial(), listener.accept());
+    phone.unwrap();
+    accepted.unwrap();
+    assert!(
+        TcpStream::connect(old).await.is_err(),
+        "the old address is still listened on"
+    );
+}

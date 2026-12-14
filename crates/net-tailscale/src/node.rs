@@ -2,7 +2,14 @@
 //! Tailscale addresses, authorizing every inbound connection with `WhoIs`,
 //! grouping links, and closing a peer's links within a second of it losing
 //! its place.
+//!
+//! - `status` is read on every message of the IPN bus and every [`POLL`]
+//!   whatever the bus does: one that cannot be watched is watched again
+//!   meanwhile, and the roster stays current.
+//! - This node's own name and addresses are followed as the rest: its
+//!   listeners bind a new address before letting go of one it lost.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +24,6 @@ use core_schema::ids::DeviceId;
 use core_schema::net::{Channel, ChannelBind, CloseReason, ConnEpoch, LinkKind, PrimaryReady};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
 
 use crate::dial::DialError;
 use crate::identity::{Peer, TailnetConfig};
@@ -37,7 +43,7 @@ pub const COLLIE_PORT: u16 = 27_310;
 
 /// How often `status` is read even without a bus message: the path to a
 /// peer changes without one.
-const POLL: Duration = Duration::from_secs(5);
+pub(crate) const POLL: Duration = Duration::from_secs(5);
 /// How long to wait before retrying the LocalAPI.
 const RETRY: Duration = Duration::from_secs(1);
 /// The first wait after an accept error, doubling up to the last while
@@ -105,7 +111,8 @@ struct Inner {
     api: Api,
     config: TailnetConfig,
     link: LinkConfig,
-    me: Peer,
+    /// This device, as `status` last said.
+    me: watch::Sender<Peer>,
     roster: watch::Sender<Roster>,
     /// What is live per device, and the role it was admitted in.
     /// Every link, to end when its peer loses its place.
@@ -131,7 +138,7 @@ pub struct Tailnet {
 impl std::fmt::Debug for Tailnet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tailnet")
-            .field("me", &self.inner.me)
+            .field("me", &*self.inner.me.borrow())
             .finish_non_exhaustive()
     }
 }
@@ -205,7 +212,7 @@ impl Tailnet {
             api,
             config,
             link,
-            me,
+            me: watch::Sender::new(me),
             roster: watch::Sender::new(Roster::default()),
             live: Mutex::new(Vec::new()),
             epochs: AtomicU64::new(0),
@@ -218,10 +225,16 @@ impl Tailnet {
         })
     }
 
-    /// This device.
+    /// This device, as the network says now.
     #[must_use]
-    pub fn me(&self) -> &Peer {
-        &self.inner.me
+    pub fn me(&self) -> Peer {
+        self.inner.me.borrow().clone()
+    }
+
+    /// This device, updated as its name or addresses change.
+    #[must_use]
+    pub fn me_changes(&self) -> watch::Receiver<Peer> {
+        self.inner.me.subscribe()
     }
 
     /// The other devices in Collie roles, updated as the Tailnet changes.
@@ -231,58 +244,39 @@ impl Tailnet {
     }
 
     /// Listens for links on `port` of this device's Tailscale addresses,
-    /// from peers in one of `roles`.
+    /// from peers in one of `roles`; as the addresses change, on the new
+    /// ones, a new one bound before one lost is let go of.
     ///
     /// # Errors
-    /// An address cannot be bound.
+    /// An address it has now cannot be bound.
     pub async fn listen(&self, port: u16, roles: &[PeerRole]) -> io::Result<Listener> {
         let (tx, rx) = mpsc::channel(16);
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let mut tasks = JoinSet::new();
-        for listener in self.bind(port).await? {
-            let inner = Arc::clone(&self.inner);
-            let roles = roles.to_vec();
-            let tx = tx.clone();
-            let pending = Arc::clone(&pending);
-            tasks.spawn(async move {
-                let mut pause = ACCEPT_PAUSE_FIRST;
-                loop {
-                    // An accept error belongs to that one connection or to a
-                    // passing shortage (descriptors, buffers), never to the
-                    // listener: ending here would leave the host deaf for
-                    // good. Wait instead, longer while it lasts.
-                    let Ok((stream, from)) = listener.accept().await else {
-                        tokio::time::sleep(pause).await;
-                        pause = (pause * 2).min(ACCEPT_PAUSE_MAX);
-                        continue;
-                    };
-                    pause = ACCEPT_PAUSE_FIRST;
-                    tokio::spawn(admit(
-                        Arc::clone(&inner),
-                        roles.clone(),
-                        stream,
-                        from,
-                        Arc::clone(&pending),
-                        tx.clone(),
-                    ));
-                }
-            });
-        }
-        Ok(Listener { rx, _tasks: tasks })
-    }
-
-    async fn bind(&self, port: u16) -> io::Result<Vec<TcpListener>> {
-        let mut listeners = Vec::new();
-        for ip in &self.inner.me.addrs {
-            listeners.push(TcpListener::bind(SocketAddr::new(*ip, port)).await?);
-        }
-        if listeners.is_empty() {
+        let accept = Accept {
+            inner: Arc::clone(&self.inner),
+            roles: roles.to_vec(),
+            tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let mut me = self.inner.me.subscribe();
+        let first = me.borrow_and_update().addrs.clone();
+        if first.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "this device has no Tailscale address",
             ));
         }
-        Ok(listeners)
+        let mut listening = BTreeMap::new();
+        for ip in first {
+            let listener = TcpListener::bind(SocketAddr::new(ip, port)).await?;
+            listening.insert(ip, accept.start(listener));
+        }
+        let (bound, bound_rx) = watch::channel(addrs_of(&listening, port));
+        let task = tokio::spawn(follow_addrs(me, port, accept, listening, bound));
+        Ok(Listener {
+            rx,
+            bound: bound_rx,
+            _follow: AbortOnDrop(task.abort_handle()),
+        })
     }
 
     /// Who is at `addr`, if it plays `expected`.
@@ -305,6 +299,7 @@ impl Tailnet {
     fn local_for(&self, addr: SocketAddr) -> Option<IpAddr> {
         self.inner
             .me
+            .borrow()
             .addrs
             .iter()
             .copied()
@@ -346,9 +341,24 @@ impl Inner {
         all.push((id, role, link));
     }
 
-    /// Takes in a new `status`: the roster, the paths, and the end of
-    /// everything whose peer lost its place.
+    /// Takes in a new `status`: this device's name and addresses, the
+    /// roster, the paths, and the end of everything whose peer lost its
+    /// place.
     fn refresh(&self, status: &Status) {
+        if let Some(me) = status
+            .self_
+            .as_ref()
+            .and_then(|me| self.config.peer_of_status(me))
+        {
+            self.me.send_if_modified(|was| {
+                let changed = me.id == was.id && (me.label != was.label || me.addrs != was.addrs);
+                if changed {
+                    was.label = me.label;
+                    was.addrs = me.addrs;
+                }
+                changed
+            });
+        }
         let mut roster = Roster::default();
         for peer in status.peer.iter().flat_map(|p| p.values()) {
             if let Some(found) = self.config.peer_of_status(peer) {
@@ -385,29 +395,33 @@ impl Inner {
     }
 }
 
+/// Reads `status` on every message of the bus and every [`POLL`] in any
+/// case, watching the bus again [`RETRY`] after it failed.
 async fn watch_tailnet(inner: Weak<Inner>) {
+    let mut bus = None;
     loop {
-        let bus = match inner.upgrade() {
-            Some(inner) => inner.api.watch().await,
-            None => return,
+        let Some(node) = inner.upgrade() else {
+            return;
         };
-        let Ok(mut bus) = bus else {
-            tokio::time::sleep(RETRY).await;
-            continue;
-        };
-        loop {
-            let changed = tokio::time::timeout(POLL, bus.changed()).await;
-            if matches!(changed, Ok(Err(_))) {
-                break;
-            }
-            let Some(inner) = inner.upgrade() else {
-                return;
-            };
-            if let Ok(status) = inner.api.status().await {
-                inner.refresh(&status);
-            }
+        if bus.is_none() {
+            bus = node.api.watch().await.ok();
         }
-        tokio::time::sleep(RETRY).await;
+        drop(node);
+        match &mut bus {
+            Some(watching) => {
+                let changed = tokio::time::timeout(POLL, watching.changed()).await;
+                if matches!(changed, Ok(Err(_))) {
+                    bus = None;
+                }
+            }
+            None => tokio::time::sleep(RETRY.min(POLL)).await,
+        }
+        let Some(node) = inner.upgrade() else {
+            return;
+        };
+        if let Ok(status) = node.api.status().await {
+            node.refresh(&status);
+        }
     }
 }
 
@@ -512,7 +526,7 @@ async fn open_group(
     let kind = kind_for(peer.role);
     let ready = PrimaryReady {
         conn_epoch: epoch,
-        acceptor: inner.me.id,
+        acceptor: inner.me.borrow().id,
         kind,
     };
     if stream.set_nodelay(true).is_err()
@@ -586,13 +600,117 @@ async fn join_group(
 }
 
 /// Links as peers complete them.
-#[derive(Debug)]
 pub struct Listener {
     rx: mpsc::Receiver<(TcpLink, Peer)>,
-    _tasks: JoinSet<()>,
+    bound: watch::Receiver<Vec<SocketAddr>>,
+    _follow: AbortOnDrop,
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener")
+            .field("bound", &*self.bound.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What every listener of a node hands its connections to.
+struct Accept {
+    inner: Arc<Inner>,
+    roles: Vec<PeerRole>,
+    tx: mpsc::Sender<(TcpLink, Peer)>,
+    pending: Groups,
+}
+
+impl Accept {
+    /// Accepts on `listener` until what this returns is dropped.
+    fn start(&self, listener: TcpListener) -> AbortOnDrop {
+        let (inner, roles) = (Arc::clone(&self.inner), self.roles.clone());
+        let (tx, pending) = (self.tx.clone(), Arc::clone(&self.pending));
+        let task = tokio::spawn(async move {
+            let mut pause = ACCEPT_PAUSE_FIRST;
+            loop {
+                // An accept error belongs to that one connection or to a
+                // passing shortage (descriptors, buffers), never to the
+                // listener: ending here would leave the host deaf for
+                // good. Wait instead, longer while it lasts.
+                let Ok((stream, from)) = listener.accept().await else {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(ACCEPT_PAUSE_MAX);
+                    continue;
+                };
+                pause = ACCEPT_PAUSE_FIRST;
+                tokio::spawn(admit(
+                    Arc::clone(&inner),
+                    roles.clone(),
+                    stream,
+                    from,
+                    Arc::clone(&pending),
+                    tx.clone(),
+                ));
+            }
+        });
+        AbortOnDrop(task.abort_handle())
+    }
+}
+
+fn addrs_of(listening: &BTreeMap<IpAddr, AbortOnDrop>, port: u16) -> Vec<SocketAddr> {
+    listening
+        .keys()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .collect()
+}
+
+/// Keeps a listener on `port` of every address this device has: a new
+/// one is bound, every [`RETRY`] until it is, before one lost is let go
+/// of. `bound` says where it listens.
+async fn follow_addrs(
+    mut me: watch::Receiver<Peer>,
+    port: u16,
+    accept: Accept,
+    mut listening: BTreeMap<IpAddr, AbortOnDrop>,
+    bound: watch::Sender<Vec<SocketAddr>>,
+) {
+    loop {
+        let wanted: Vec<IpAddr> = me.borrow_and_update().addrs.clone();
+        let mut unbound = false;
+        for &ip in &wanted {
+            if let Entry::Vacant(slot) = listening.entry(ip) {
+                match TcpListener::bind(SocketAddr::new(ip, port)).await {
+                    Ok(listener) => {
+                        slot.insert(accept.start(listener));
+                    }
+                    Err(_) => unbound = true,
+                }
+            }
+        }
+        listening.retain(|ip, _| wanted.contains(ip));
+        bound.send_if_modified(|was| {
+            let now = addrs_of(&listening, port);
+            let changed = *was != now;
+            *was = now;
+            changed
+        });
+        let changed = if unbound {
+            tokio::time::timeout(RETRY, me.changed())
+                .await
+                .unwrap_or(Ok(()))
+        } else {
+            me.changed().await
+        };
+        if changed.is_err() {
+            return;
+        }
+    }
 }
 
 impl Listener {
+    /// Where it listens, as that changes.
+    #[must_use]
+    pub fn bound(&self) -> watch::Receiver<Vec<SocketAddr>> {
+        self.bound.clone()
+    }
+
     /// The next complete link and who is on the other end.
     ///
     /// # Errors

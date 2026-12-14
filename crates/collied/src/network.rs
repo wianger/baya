@@ -16,7 +16,7 @@ use core_ports::{CloseReason, Transport as _};
 use core_schema::control::{KnownPeer, PeerRole};
 use core_schema::ids::DeviceId;
 use net_tailscale::{COLLIE_PORT, LinkConfig, Listener, Peer, Tailnet, TailnetConfig};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::daemon::{Dialing, Handle, Net, Report};
 
@@ -119,7 +119,7 @@ pub async fn run(
     peers: Handle,
     reports: mpsc::UnboundedSender<Report>,
 ) -> Result<(), String> {
-    let me = tailnet.me().clone();
+    let me = tailnet.me();
     if me.id != host {
         return Err(format!(
             "this device is {} on the Tailnet, but its data belong to host {host}: \
@@ -130,13 +130,18 @@ pub async fn run(
     }
     let tailnet = Arc::new(tailnet);
     let mut listener = listen(&tailnet, &reports).await;
-    peers.joined(
-        me.label.clone(),
-        Arc::new(HostNet {
-            tailnet: tailnet.clone(),
-            peers: peers.clone(),
-        }),
-    );
+    let net: Arc<dyn Net> = Arc::new(HostNet {
+        tailnet: tailnet.clone(),
+        peers: peers.clone(),
+    });
+    // Its name and where it listens, now and as they change.
+    let named = tokio::spawn(follow_me(
+        tailnet.me_changes(),
+        listener.bound(),
+        peers.clone(),
+        net,
+        reports.clone(),
+    ));
     let mut roster = tailnet.roster();
     let watcher = peers.clone();
     let watching = tokio::spawn(async move {
@@ -148,19 +153,37 @@ pub async fn run(
             }
         }
     });
-    let _ = reports.send(Report::Online {
-        name: me.label.clone(),
-        addrs: me
-            .addrs
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, COLLIE_PORT))
-            .collect(),
-    });
     while let Ok((link, peer)) = listener.accept().await {
         peers.serve(link, known(&peer));
     }
     watching.abort();
+    named.abort();
     Ok(())
+}
+
+/// Tells the daemon this host's name, and reports where it is online, at
+/// once and on every change.
+async fn follow_me(
+    mut me: watch::Receiver<Peer>,
+    mut bound: watch::Receiver<Vec<SocketAddr>>,
+    peers: Handle,
+    net: Arc<dyn Net>,
+    reports: mpsc::UnboundedSender<Report>,
+) {
+    let mut label = None;
+    loop {
+        let name = me.borrow_and_update().label.clone();
+        if label.as_ref() != Some(&name) {
+            peers.joined(name.clone(), net.clone());
+            label = Some(name.clone());
+        }
+        let addrs = bound.borrow_and_update().clone();
+        let _ = reports.send(Report::Online { name, addrs });
+        tokio::select! {
+            changed = me.changed() => if changed.is_err() { return },
+            changed = bound.changed() => if changed.is_err() { return },
+        }
+    }
 }
 
 /// Listens on the host's port, trying again after a pause that doubles

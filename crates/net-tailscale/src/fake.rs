@@ -93,6 +93,8 @@ impl FakeNode {
 struct Inner {
     nodes: Mutex<BTreeMap<String, FakeNode>>,
     changes: watch::Sender<u64>,
+    /// The IPN bus cannot be watched.
+    no_bus: std::sync::atomic::AtomicBool,
 }
 
 /// A Tailnet of [`FakeNode`]s. Clones share it.
@@ -114,6 +116,7 @@ impl FakeTailnet {
             inner: Arc::new(Inner {
                 nodes: Mutex::new(BTreeMap::new()),
                 changes: watch::Sender::new(0),
+                no_bus: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -156,6 +159,13 @@ impl FakeTailnet {
                 .expect("a node of the fake Tailnet"),
         );
         self.changed();
+    }
+
+    /// Refuses every watch of the IPN bus from now on, or no longer.
+    pub fn refuse_bus(&self, refuse: bool) {
+        self.inner
+            .no_bus
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The LocalAPI as the node `stable_id` sees it.
@@ -243,6 +253,14 @@ impl LocalApi for MemApi {
     }
 
     fn watch(&self) -> impl Future<Output = Result<MemBus, ApiError>> + Send {
+        if self
+            .net
+            .inner
+            .no_bus
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return std::future::ready(Err(ApiError::Status("403 to watch-ipn-bus".to_owned())));
+        }
         let mut changes = self.net.inner.changes.subscribe();
         changes.mark_changed();
         std::future::ready(Ok(MemBus { changes }))

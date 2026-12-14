@@ -7,8 +7,13 @@
 //! HTTP/1.0 keeps it small: one request per connection, the body runs to
 //! the end of the stream, and the IPN bus is one long body of
 //! newline-separated JSON objects.
+//!
+//! Every call has [`CALL`] from connecting to the last byte of its answer,
+//! the bus to the head of its own: a tailscaled that takes a connection
+//! and says nothing holds nothing up for longer.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
@@ -16,6 +21,8 @@ use tokio::io::{
 
 use super::{ApiError, Bus, LocalApi, Status, WhoIs};
 
+/// The longest a call may take.
+const CALL: Duration = Duration::from_secs(5);
 /// Most bytes of a `status` or `whois` body.
 const MAX_BODY: u64 = 16 << 20;
 /// Most bytes of one IPN bus message (a full network map).
@@ -59,8 +66,6 @@ impl HttpApi {
 
     #[cfg(windows)]
     async fn connect(&self) -> Result<Conn, ApiError> {
-        use std::time::Duration;
-
         use tokio::net::windows::named_pipe::ClientOptions;
         /// `ERROR_PIPE_BUSY`: every instance is in use; another frees soon.
         const PIPE_BUSY: i32 = 231;
@@ -92,7 +97,15 @@ impl HttpApi {
         Ok((code, reader))
     }
 
+    /// `path`'s answer, within [`CALL`].
     async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>, ApiError> {
+        within(path, self.answer(path)).await?
+    }
+
+    async fn answer<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> Result<Option<T>, ApiError> {
@@ -114,6 +127,13 @@ impl HttpApi {
             ))),
         }
     }
+}
+
+/// `call`, unless it takes longer than [`CALL`].
+async fn within<T>(path: &str, call: impl Future<Output = T>) -> Result<T, ApiError> {
+    tokio::time::timeout(CALL, call)
+        .await
+        .map_err(|_| ApiError::Unreachable(format!("no answer to {path} in {CALL:?}")))
 }
 
 /// Reads the status line and headers; returns the status code.
@@ -160,11 +180,8 @@ impl LocalApi for HttpApi {
     }
 
     async fn watch(&self) -> Result<HttpBus, ApiError> {
-        let (code, reader) = self
-            .get(&format!(
-                "/localapi/v0/watch-ipn-bus?mask={NOTIFY_INITIAL_STATE}"
-            ))
-            .await?;
+        let path = format!("/localapi/v0/watch-ipn-bus?mask={NOTIFY_INITIAL_STATE}");
+        let (code, reader) = within(&path, self.get(&path)).await??;
         if code != 200 {
             return Err(ApiError::Status(format!("{code} to watch-ipn-bus")));
         }
@@ -226,6 +243,27 @@ mod tests {
         ));
         let mut short = BufReader::new(&b"HTTP/1.0 200 OK\r\n"[..]);
         assert!(read_head(&mut short).await.is_err());
+    }
+
+    /// A tailscaled that takes the connection and says nothing.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_tailscaled_that_says_nothing_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let mute = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                held.push(conn);
+            }
+        });
+        let api = HttpApi::new(path.to_string_lossy().into_owned());
+        let started = tokio::time::Instant::now();
+        assert!(matches!(api.status().await, Err(ApiError::Unreachable(_))));
+        assert!(matches!(api.watch().await, Err(ApiError::Unreachable(_))));
+        assert!(started.elapsed() <= CALL * 2);
+        mute.abort();
     }
 
     #[test]

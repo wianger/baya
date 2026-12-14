@@ -374,7 +374,7 @@ impl std::fmt::Debug for Handle {
 
 impl Handle {
     /// The host is on the network, where it is called `label`; `net`
-    /// dials other hosts from now on.
+    /// dials other hosts from now on. Said again when the name changes.
     pub fn joined(&self, label: String, net: Arc<dyn Net>) {
         let _ = self.msgs.send(Msg::Joined { label, net });
     }
@@ -1202,10 +1202,7 @@ where
             Msg::DialFailed { host, why } => self.dial_failed(host, &why),
             Msg::Roster { peers, paths } => self.roster_changed(peers, paths),
             Msg::Peer { id, event } => self.peer_event(id, event).await,
-            Msg::Joined { label, net } => {
-                self.label = Some(label);
-                self.net = Some(net);
-            }
+            Msg::Joined { label, net } => self.joined(label, net),
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),

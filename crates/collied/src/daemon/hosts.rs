@@ -79,6 +79,19 @@ where
         }))
     }
 
+    /// The host is on the network as `label`, dialing through `net`;
+    /// renamed, every peer hears the new name as it heard the old one.
+    pub(super) fn joined(&mut self, label: String, net: std::sync::Arc<dyn Net>) {
+        let renamed = self.label.as_ref().is_some_and(|was| *was != label);
+        self.label = Some(label);
+        self.net = Some(net);
+        if renamed {
+            for conn in self.peers.values() {
+                conn.send(self.welcome(conn.peer.id));
+            }
+        }
+    }
+
     /// The devices of the Tailnet in a Collie role, or the paths to
     /// them, changed.
     pub(super) fn roster_changed(

@@ -2,8 +2,9 @@
 //! LocalAPI, phones on real TCP links over loopback. The first start takes
 //! the host's ID from the Tailnet and keeps it; every phone hears the
 //! host's welcome first, then its path, agents, repositories and sessions;
-//! a phone that leaves the Tailnet is cut off at once; a node with another
-//! ID never serves the data of this host.
+//! a phone that leaves the Tailnet is cut off at once; a host renamed and
+//! moved is heard by its phones under its new name and found at its new
+//! address; a node with another ID never serves the data of this host.
 //!
 //! Needs the binaries: run through `cargo xtask e2e`.
 
@@ -183,13 +184,33 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         "{refused:?}"
     );
 
+    // Renamed and moved to another address: the phone linked hears the
+    // new name, and the host is found at the new address.
+    let moved = net.ip(6);
+    net.net.update("Hnet", |node| {
+        node.host_name = "hdesk".to_owned();
+        node.ips = vec![moved];
+    });
+    let Control::Notice(Notice::Welcome(welcome)) = kept.frame().await else {
+        panic!("no welcome under the new name");
+    };
+    assert_eq!(welcome.label, "hdesk");
+    let at = SocketAddr::new(moved, COLLIE_PORT).to_string();
+    daemon.expect(&format!("online {at}"));
+    says_it_joined(&root, "hdesk", at);
+    let mut found = Phone::connect(kept_node.ips[0], moved).await;
+    assert!(matches!(
+        found.frame().await,
+        Control::Notice(Notice::Welcome(_))
+    ));
+
     // The host comes back as itself.
     daemon.process.kill();
     drop(daemon);
     let daemon = Daemon::start(&root);
     assert_eq!(daemon.line("host "), "Hnet");
     daemon.line("online ");
-    let mut again = Phone::connect(kept_node.ips[0], host.ips[0]).await;
+    let mut again = Phone::connect(kept_node.ips[0], moved).await;
     assert!(matches!(
         again.frame().await,
         Control::Notice(Notice::Welcome(_))
