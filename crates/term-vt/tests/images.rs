@@ -310,3 +310,70 @@ fn a_kept_image_stays_readable_past_many_others() {
     }
     assert!(vt.image(kept).is_some(), "the kept image was forgotten");
 }
+#[test]
+fn moving_a_relative_placement_in_history_changes_image_rev() {
+    let mut vt = engine(20, 5);
+    put(&mut vt, 1, (1, 1), ",p=1,C=1");
+    let child = put(&mut vt, 2, (1, 2), ",p=2,P=1,Q=1,H=2,V=0");
+    for _ in 0..9 {
+        vt.feed(b"\r\nline");
+    }
+
+    let child_positions = |images: &[ImageDraw]| {
+        images
+            .iter()
+            .filter(|draw| draw.key == child)
+            .map(|draw| (draw.x, draw.y))
+            .collect::<Vec<_>>()
+    };
+    let before = vt.snapshot().history;
+    let old = vt.rows(before.generation, before.first, 5).unwrap();
+    assert_eq!(old.image_rev, before.image_rev);
+    assert_eq!(child_positions(&old.images), [(20, 0)]);
+
+    // libghostty-vt 1.1.0 returns None from rect() for relative placements
+    // even with a pinned parent. Storage exposes pixel offsets X/Y, but
+    // neither the parent IDs P/Q nor the relative cell offsets H/V.
+    vt.feed(b"\x1b_Ga=p,i=2,p=2,P=1,Q=1,H=5,V=0,q=2\x1b\\");
+    let after = vt.snapshot().history;
+    let new = vt.rows(after.generation, after.first, 5).unwrap();
+    assert_eq!(child_positions(&new.images), [(50, 0)]);
+    assert_eq!(new.image_rev, after.image_rev);
+    assert_ne!(
+        after.image_rev, before.image_rev,
+        "the child moved from x=20 to x=50, so the cached page is stale"
+    );
+}
+
+#[test]
+fn a_virtual_parents_relative_child_is_drawn_once_across_history_viewports() {
+    let mut vt = engine(20, 3);
+    put(&mut vt, 1, (1, 6), ",p=1,U=1,c=1,r=6");
+    let child = put(&mut vt, 2, (1, 1), ",p=2,P=1,Q=1,H=2,V=0");
+
+    // Six placeholder rows in column zero span two three-row viewports.
+    for row in [
+        '\u{305}', '\u{30d}', '\u{30e}', '\u{310}', '\u{312}', '\u{33d}',
+    ] {
+        vt.feed(format!("\x1b[38;5;1m\u{10EEEE}{row}\u{305}\x1b[0m\r\n").as_bytes());
+    }
+    vt.feed(b"\r\n\r\n\r\n");
+
+    // libghostty-vt 1.1.0 returns None from rect() for both parent and
+    // child. The render iterator resolves the child from captured rows
+    // alone. kitty_virtual() gives grid coordinates only for parent runs.
+    let history = vt.snapshot().history;
+    let page = vt.rows(history.generation, history.first, 6).unwrap();
+    assert_eq!(page.rows.len(), 6);
+    let children: Vec<_> = page
+        .images
+        .iter()
+        .filter(|draw| draw.key == child)
+        .map(|draw| (draw.x, draw.y))
+        .collect();
+    assert_eq!(
+        children,
+        [(20, 0)],
+        "the second viewport continues the same parent at row 3"
+    );
+}

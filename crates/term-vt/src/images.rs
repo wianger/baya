@@ -13,7 +13,7 @@
 //! - History's images are fingerprinted when the storage changes, and a
 //!   new fingerprint moves `History::image_rev`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::ids::ImageKey;
@@ -186,14 +186,22 @@ impl Ord for ImageDrawKey {
 
 /// Adds what the snapshot's images draw to `out`, a viewport row `r`
 /// being window row `r + shift`.
+///
+/// A window read in several viewports (a page of history) passes the
+/// placements earlier viewports drew in `drawn`, which this one adds to:
+/// a placement is taken from the first viewport that draws it. A direct
+/// placement is where it is in each, but a child placed relative to a
+/// virtual parent is anchored to the parent's first cells in the viewport,
+/// which in a later viewport are a continuation, so it would come again.
 pub(crate) fn read(
     snapshot: &Snapshot<'static, '_>,
     iterator: &mut ImageIterator<'static>,
     terminal: &Terminal<'static>,
     keys: &mut Keys,
-    shift: i32,
+    (shift, drawn): (i32, &mut HashSet<(u32, u32)>),
     out: &mut Vec<Ordered>,
 ) {
+    let earlier = drawn.clone();
     let (cw, ch) = CELL_PX;
     let mut entries = iterator.update(snapshot).expect(GHOSTTY);
     while let Some(entry) = entries.next() {
@@ -201,6 +209,16 @@ pub(crate) fn read(
             continue;
         }
         let id = entry.image_id().expect(GHOSTTY);
+        let placement = entry.kitty_placement_id().expect(GHOSTTY).unwrap_or(0);
+        let virtual_run = entry.kitty_virtual().expect(GHOSTTY);
+        // Runs are a placement's rows, each drawn apart; an unnamed
+        // placement cannot be told from another of its image.
+        if virtual_run.is_none() && placement != 0 {
+            if earlier.contains(&(id, placement)) {
+                continue;
+            }
+            drawn.insert((id, placement));
+        }
         let Some(keyed) = keys.of(terminal, id, entry.image_generation().expect(GHOSTTY)) else {
             continue;
         };
@@ -208,7 +226,6 @@ pub(crate) fn read(
         let row = entry.viewport_row().expect(GHOSTTY).saturating_add(shift);
         let cols = entry.grid_cols().expect(GHOSTTY);
         let rows = entry.grid_rows().expect(GHOSTTY);
-        let virtual_run = entry.kitty_virtual().expect(GHOSTTY);
         let Some((x, y, width, height, source)) = (match virtual_run {
             Some(run) => whole_placement(run, keyed, col, row),
             None => Some((
@@ -274,7 +291,7 @@ pub(crate) fn read(
                 layer,
                 entry.z().expect(GHOSTTY),
                 id,
-                entry.kitty_placement_id().expect(GHOSTTY).unwrap_or(0),
+                placement,
                 row,
                 clip_col,
             ),
@@ -356,6 +373,9 @@ pub(crate) fn finish(mut all: Vec<Ordered>, rows: usize) -> Vec<ImageDraw> {
 /// What decides the images drawn in history: every placement that starts
 /// there (at its row's number, `pruned` rows having gone before history's
 /// first), and every one placed by placeholder cells (which may be there).
+/// Where a placement placed relative to another is cannot be read (Ghostty
+/// tells neither its parent nor its offsets), so while one is there, any
+/// change to the images counts.
 pub(crate) fn history_fingerprint(
     terminal: &Terminal<'static>,
     placements: &mut PlacementIterator<'static>,
@@ -363,22 +383,26 @@ pub(crate) fn history_fingerprint(
 ) -> [u8; 32] {
     let graphics = terminal.kitty_graphics().expect(GHOSTTY);
     let mut seen: Vec<[u64; 16]> = Vec::new();
+    let mut relative = false;
     let mut iteration = placements.update(&graphics).expect(GHOSTTY);
     while let Some(p) = iteration.next() {
         let id = p.image_id().expect(GHOSTTY);
         let Some(image) = graphics.image(id) else {
             continue;
         };
-        let at = match p.rect(&image).expect(GHOSTTY) {
-            Some(rect) => match terminal
+        let at = if let Some(rect) = p.rect(&image).expect(GHOSTTY) {
+            match terminal
                 .point_from_grid_ref(rect.start(), Space::History)
                 .expect(GHOSTTY)
             {
                 Some(at) => [u64::from(at.x), pruned + u64::from(at.y)],
                 // On the screen: not in history.
                 None => continue,
-            },
-            None => [u64::MAX; 2],
+            }
+        } else {
+            // Neither on the grid nor virtual: placed relative to another.
+            relative |= !p.is_virtual().expect(GHOSTTY);
+            [u64::MAX; 2]
         };
         seen.push([
             u64::from(id),
@@ -401,6 +425,9 @@ pub(crate) fn history_fingerprint(
     }
     seen.sort_unstable();
     let mut hash = blake3::Hasher::new();
+    if relative {
+        hash.update(&graphics.generation().expect(GHOSTTY).to_le_bytes());
+    }
     for one in &seen {
         for value in one {
             hash.update(&value.to_le_bytes());

@@ -586,7 +586,7 @@ impl GhosttyEngine {
                 &mut self.image_iter,
                 &self.terminal,
                 &mut self.keys,
-                0,
+                (0, &mut std::collections::HashSet::new()),
                 &mut all,
             );
             let now = images::finish(all, usize::from(self.rows));
@@ -675,6 +675,7 @@ impl GhosttyEngine {
         let mut styles = StyleTable::new();
         let mut rows: Vec<Row> = Vec::with_capacity(want);
         let mut drawn = Vec::new();
+        let mut placed = std::collections::HashSet::new();
         let mut bytes = 0;
         while rows.len() < want && bytes < PAGE_ROW_BYTES {
             let at = from.0 + rows.len() as u64;
@@ -689,7 +690,10 @@ impl GhosttyEngine {
                 &mut self.image_iter,
                 &self.terminal,
                 &mut self.keys,
-                i32::try_from(rows.len()).expect("a page of at most MAX_PAGE_ROWS rows"),
+                (
+                    i32::try_from(rows.len()).expect("a page of at most MAX_PAGE_ROWS rows"),
+                    &mut placed,
+                ),
                 &mut drawn,
             );
             let mut lines = self.row_iter.update(&snapshot).expect(GHOSTTY);
