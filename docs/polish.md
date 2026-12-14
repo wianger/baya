@@ -449,7 +449,7 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☑ | 1. Each agent connection makes its own command channel and hands it over with Ready; a connection lost takes it away, so a command sent as it died reaches no later agent; the core alone holds queued work. Shutdown is its own signal, seen while a connection is open, being made or waited for | `acp-worker` | runtime test (GPT's probe) |
 | ☐ | 2. A turn's start records the prompts it consumed (none for a turn the agent began itself); the queue at restart is the prompts accepted and not consumed, in the order they were accepted | `acp-worker`, `core-schema`, `core-reducer` | unit, runtime test |
 | ☐ | 5. A v2 prompt's late failure ends only its own turn | `acp-worker` | runtime test |
-| ☐ | 11. Approval scans carry the worker connection they read; results for another are dropped | `collied` | unit |
+| ☑ | 11. Approval scans carry the worker connection they were read for; results for another are dropped; a failed read is tried again a few times, then logged | `collied` | e2e (approvals) |
 | ☐ | 7. Shutdown: pending approvals cancelled to the agent, the turn ended, the log flushed, then the reply; closing bounded, then the agent killed; connecting and back-off stop for it | `acp-worker` | runtime test |
 | ☐ | 6. A session's watch has a generation; frames of another are dropped; a sync reaches the head it was given before live events count, and the mirror's cursor moves only in order | `collied`, `core-schema`, `mobile-ffi` | engine e2e |
 | ☐ | 8. Live overlays are tied to the log position they were made on; a stored block at a later position drops them; a full resync clears them | `core-reducer`, `mobile-ffi` | unit |

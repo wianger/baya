@@ -316,9 +316,11 @@ enum Msg {
         id: u32,
         reply: Reply,
     },
-    /// The approvals a session's log shows waiting.
+    /// The approvals a session's log shows waiting, as read for the
+    /// worker connection `generation`.
     Pending {
         session: SessionId,
+        generation: u64,
         approvals: Vec<PendingApproval>,
     },
     /// The host is on the network as `label`: other hosts are dialed
@@ -1050,20 +1052,51 @@ where
 
     /// Reads which approvals `session`'s log shows waiting. Started once
     /// its live events flow, so nothing decided from then on is missed.
+    ///
+    /// What it finds is for the worker connection it was read for: once
+    /// that is gone, it is dropped. A read that fails is tried again.
     fn read_pending(&mut self, session: SessionId) {
+        let Some(generation) = self.conns.get(&session).map(|c| c.generation) else {
+            return;
+        };
         self.approvals.reading(session);
         let (root, msgs, host) = (self.root.clone(), self.msgs.clone(), self.host);
         tokio::spawn(async move {
-            let Ok(store) = SqliteEventStore::open(&root, session, Access::Reader) else {
-                return;
-            };
-            let Ok(log) = store_sqlite::read_all(&store).await else {
-                return;
-            };
-            let events: Vec<Event> = log.into_iter().map(|p| p.event).collect();
-            let approvals = front::pending_in(host, session, &events);
-            let _ = msgs.send(Msg::Pending { session, approvals });
+            let mut pause = Duration::from_millis(100);
+            for _ in 0..6 {
+                let read = async {
+                    let store = SqliteEventStore::open(&root, session, Access::Reader).ok()?;
+                    store_sqlite::read_all(&store).await.ok()
+                };
+                if let Some(log) = read.await {
+                    let events: Vec<Event> = log.into_iter().map(|p| p.event).collect();
+                    let approvals = front::pending_in(host, session, &events);
+                    let _ = msgs.send(Msg::Pending {
+                        session,
+                        generation,
+                        approvals,
+                    });
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+            log(&format!("what {} waits on cannot be read", hex(&session.0)));
         });
+    }
+
+    /// What `session`'s log shows waiting, read for worker connection
+    /// `generation`: dropped when that worker has died or been replaced.
+    fn pending_read(
+        &mut self,
+        session: SessionId,
+        generation: u64,
+        approvals: Vec<PendingApproval>,
+    ) {
+        if self.conns.get(&session).map(|c| c.generation) == Some(generation) {
+            let told = self.approvals.found(session, approvals);
+            self.tell_approvals(told);
+        }
     }
 
     // ------------------------------------------------------------ messages
@@ -1159,10 +1192,11 @@ where
             Msg::Replied { peer, id, reply } => self.replied(peer, id, reply),
             Msg::Indexed(session) => self.indexed(session),
             Msg::Closing { session, wrote } => self.closing_ended(session, &wrote),
-            Msg::Pending { session, approvals } => {
-                let told = self.approvals.found(session, approvals);
-                self.tell_approvals(told);
-            }
+            Msg::Pending {
+                session,
+                generation,
+                approvals,
+            } => self.pending_read(session, generation, approvals),
             Msg::WaitChecked { to, checked } => self.wait_checked(to, checked),
             Msg::Recheck(to) => self.check(to),
             Msg::FlushInbox => self.flush_inbox(),
