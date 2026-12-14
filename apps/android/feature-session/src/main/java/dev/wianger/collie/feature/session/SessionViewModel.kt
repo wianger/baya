@@ -34,6 +34,8 @@ data class Pending(
     val size: Long,
     val uploaded: Attachment? = null,
     val failed: String? = null,
+    /** Where it was picked from, to read it again after a failure. */
+    val uri: Uri? = null,
 )
 
 /** What the screen tells the user once. */
@@ -264,9 +266,8 @@ class SessionViewModel(
         uri: Uri,
     ) {
         val key = nextKey++
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
         val guessed = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
-        pendingState.update { it + Pending(key, guessed, mime, size = 0) }
+        pendingState.update { it + Pending(key, guessed, "application/octet-stream", size = 0, uri = uri) }
 
         fun picked() = pendingState.value.any { it.key == key }
 
@@ -274,32 +275,29 @@ class SessionViewModel(
             pendingState.update { list -> list.map { file -> if (file.key == key) how(file) else file } }
         }
         viewModelScope.launch {
-            val (name, size) = withContext(Dispatchers.IO) { described(resolver, uri) }
-            change { it.copy(name = name) }
-            // Said to be too large: refused before reading. A provider that does
-            // not say is held to the limit while reading.
+            // All of it off the main thread: a provider may be slow, gone, or refuse.
+            val read = withContext(Dispatchers.IO) { readPicked(resolver, uri) }
+            val mime = read.mime
+            change { it.copy(name = read.name, mime = mime) }
             val bytes =
-                if (size != null && size > MAX_ATTACHMENT) {
-                    null
-                } else {
-                    withContext(Dispatchers.IO) {
-                        resolver.openInputStream(uri)?.use { input ->
-                            val read = input.readNBytes(MAX_ATTACHMENT + 1)
-                            read.takeIf { it.size <= MAX_ATTACHMENT }
-                        }
+                when (read) {
+                    is Picked.Read -> read.bytes
+                    is Picked.TooLarge -> {
+                        drop(key)
+                        notices.send(Notice.TooLarge(read.name))
+                        return@launch
+                    }
+                    is Picked.Unreadable -> {
+                        change { it.copy(failed = read.why) }
+                        return@launch
                     }
                 }
-            if (bytes == null) {
-                drop(key)
-                notices.send(Notice.TooLarge(name))
-                return@launch
-            }
             if (!picked()) return@launch
             change { it.copy(size = bytes.size.toLong()) }
             val result = collie.upload(host, mime, bytes)
             change {
                 when (result) {
-                    is Got.Ok -> it.copy(uploaded = Attachment(result.value, bytes.size.toLong(), mime, name))
+                    is Got.Ok -> it.copy(uploaded = Attachment(result.value, bytes.size.toLong(), mime, read.name))
                     is Got.Failed -> it.copy(failed = result.why)
                 }
             }
@@ -307,6 +305,17 @@ class SessionViewModel(
     }
 
     fun drop(key: Long) = pendingState.update { list -> list.filterNot { it.key == key } }
+
+    /** A file that could not be read or sent, read and sent again. */
+    fun retry(
+        resolver: ContentResolver,
+        key: Long,
+    ) {
+        val file = pendingState.value.firstOrNull { it.key == key } ?: return
+        val uri = file.uri ?: return
+        drop(key)
+        attach(resolver, uri)
+    }
 
     /** Sends [draft] and the uploaded files: steering the running turn, or as the next prompt. */
     fun send(
@@ -402,6 +411,58 @@ class SessionViewModel(
                     else -> it + (id to Answer.Sent(choice))
                 }
             }
+        }
+    }
+
+    /** A picked file read: what came of it, its name and type. */
+    private sealed interface Picked {
+        val name: String
+        val mime: String
+
+        data class Read(
+            override val name: String,
+            override val mime: String,
+            val bytes: ByteArray,
+        ) : Picked
+
+        /** Measured past [MAX_ATTACHMENT]: said by its provider, or while read. */
+        data class TooLarge(
+            override val name: String,
+            override val mime: String,
+        ) : Picked
+
+        data class Unreadable(
+            override val name: String,
+            override val mime: String,
+            val why: String,
+        ) : Picked
+    }
+
+    /** Reads what [uri] holds, held to [MAX_ATTACHMENT]; blocking, its failures answers. */
+    private fun readPicked(
+        resolver: ContentResolver,
+        uri: Uri,
+    ): Picked {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+        var mime = "application/octet-stream"
+        return try {
+            mime = resolver.getType(uri) ?: mime
+            val (described, size) = described(resolver, uri)
+            name = described
+            // Said to be too large: refused before reading. A provider that does
+            // not say is held to the limit while reading.
+            if (size != null && size > MAX_ATTACHMENT) return Picked.TooLarge(name, mime)
+            val input = resolver.openInputStream(uri) ?: return Picked.Unreadable(name, mime, "it could not be opened")
+            val bytes = input.use { it.readNBytes(MAX_ATTACHMENT + 1) }
+            if (bytes.size > MAX_ATTACHMENT) Picked.TooLarge(name, mime) else Picked.Read(name, mime, bytes)
+        } catch (e: java.io.IOException) {
+            Picked.Unreadable(name, mime, e.message ?: "it could not be read")
+        } catch (e: SecurityException) {
+            Picked.Unreadable(name, mime, e.message ?: "reading it is not allowed")
+        } catch (e: IllegalArgumentException) {
+            Picked.Unreadable(name, mime, e.message ?: "it is not there")
+        } catch (e: IllegalStateException) {
+            Picked.Unreadable(name, mime, e.message ?: "it could not be read")
         }
     }
 

@@ -240,4 +240,5 @@
     <string name="viewer_open">打开</string>
     <string name="picker_preview">查看</string>
     <string name="changes_view_file">查看整个文件</string>
+    <string name="composer_retry">重试</string>
 </resources>

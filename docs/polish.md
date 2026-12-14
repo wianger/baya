@@ -455,7 +455,7 @@ Decided against: Collie interpreting Kitty itself (Ghostty does; Collie patches 
 | ☐ | 8. Live overlays are tied to the log position they were made on; a stored block at a later position drops them; a full resync clears them | `core-reducer`, `mobile-ffi` | unit |
 | ☐ | 3. A prompt sent and not confirmed is kept in an outbox (surviving the app's death): shown as sending or failed, retried with the same prompt ID, cleared once its acceptance is seen; editing it makes a new one | `mobile-ffi`, `apps/android` | unit, engine e2e |
 | ☐ | 13. Desktop streams start and stop through one launcher, a stop finished before the next start; the host's hold-checked cleanup alone cancels remotely | `apps/android` | unit |
-| ☐ | 12. An attachment is read off the main thread, its failure a chip to retry or remove; "too large" only when measured | `apps/android` | unit |
+| ☑ | 12. An attachment is read off the main thread, every failure of its provider caught: a chip that says it failed, tapped to read it again, its x to drop it; "too large" only when measured | `apps/android` | build |
 | ☐ | 14. A long approval: its details scroll, its choices stay in view, a full sheet for the longest | `apps/android` | UI |
 | ☐ | 15. A lock-screen "sending" notice ends with the approval's time; expiry checked again after waiting for the network | `apps/android` | unit |
 

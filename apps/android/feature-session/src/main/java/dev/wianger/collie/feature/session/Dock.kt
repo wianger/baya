@@ -474,7 +474,9 @@ private fun Composer(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp),
             ) {
-                items(pending, key = { it.key }) { file -> Attachment(file) { model.drop(file.key) } }
+                items(pending, key = { it.key }) { file ->
+                    Attachment(file, onDrop = { model.drop(file.key) }, onRetry = { model.retry(resolver, file.key) })
+                }
             }
         }
         Layout(
@@ -597,18 +599,22 @@ private fun Composer(
     }
 }
 
-/** A file going with the next prompt: tapped, it is dropped. */
+/** A file going with the next prompt: tapped, it is dropped; one that failed is tried again, its x dropping it. */
 @Composable
 private fun Attachment(
     file: Pending,
     onDrop: () -> Unit,
+    onRetry: () -> Unit,
 ) {
+    val failed = file.failed != null
     Row(
         Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(Tokens.colors.inset)
-            .clickable(onClickLabel = stringResource(R.string.composer_remove), onClick = onDrop)
-            .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            .clickable(
+                onClickLabel = stringResource(if (failed) R.string.composer_retry else R.string.composer_remove),
+                onClick = if (failed) onRetry else onDrop,
+            ).padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -626,8 +632,10 @@ private fun Attachment(
         )
         Icon(
             painterResource(Icons.drawable.ic_x),
-            null,
-            Modifier.size(14.dp),
+            if (failed) stringResource(R.string.composer_remove) else null,
+            Modifier
+                .size(14.dp)
+                .then(if (failed) Modifier.clickable(onClick = onDrop) else Modifier),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

@@ -257,4 +257,5 @@
     <string name="viewer_open">Open</string>
     <string name="picker_preview">Look at it</string>
     <string name="changes_view_file">View the whole file</string>
+    <string name="composer_retry">Try again</string>
 </resources>
