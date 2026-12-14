@@ -293,3 +293,20 @@ fn captures_are_a_hosts_and_bounded_by_count() {
     assert!(captured.len() <= 256, "{} kept", captured.len());
     assert_eq!(host.captured().len(), 0, "taken once");
 }
+
+/// An image the terminal still has, scrolled into history, stays readable
+/// however many others come and go.
+#[test]
+fn a_kept_image_stays_readable_past_many_others() {
+    let mut vt = engine(20, 5);
+    let kept = put(&mut vt, 1, (2, 2), "");
+    vt.snapshot();
+    vt.feed(&b"\r\n".repeat(10));
+    vt.snapshot();
+    for n in 0..4200u32 {
+        let (data, _) = rgb(1, 1, u8::try_from(n % 251).unwrap());
+        vt.feed(format!("\x1b_Ga=T,i=2,f=24,s=1,v=1,q=2,C=1;{data}\x1b\\").as_bytes());
+        vt.snapshot();
+    }
+    assert!(vt.image(kept).is_some(), "the kept image was forgotten");
+}

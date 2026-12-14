@@ -30,7 +30,7 @@ use core_schema::ids::{DeviceId, PromptId, RunId, SessionId, TermId};
 use core_schema::prompt::Part;
 use core_schema::run::{NewRun, RunAgent, RunMember, Stage};
 use isolated::Isolated;
-use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Unreached, Update};
+use mobile_ffi::engine::{Ask, DialFailure, Dialer, Engine, Phase, RunTerm, Update};
 use store_sqlite::{Mirror, PhoneHosts};
 use support::phone::{Phone, configure_echo, start_daemon, start_daemon_with};
 use support::{Logs, WAIT, text};
@@ -241,7 +241,8 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
     #[cfg(unix)]
     watch_lost_while_the_worker_runs(&engine, &mut updates, &root, host, id).await;
 
-    // Offline, started again: the mirror and the host it knew.
+    // Offline, started again: the mirror and the host it knew, saying why
+    // it is not reached.
     up.store(false, Ordering::Release);
     engine.ask(
         host,
@@ -261,12 +262,10 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
         } => (hosts.len() == 1
             && hosts[0].id == host
             && !hosts[0].linked
-            && unreached
-                == &[Unreached {
-                    address: "desk".to_owned(),
-                    problem: Some(DialFailure::Failed("desk does not answer".to_owned())),
-                }])
-            .then_some(()),
+            && hosts[0].problem == Some(DialFailure::Failed("desk does not answer".to_owned()))
+            // The address it was added at is its own: not listed beside it.
+            && unreached.is_empty())
+        .then_some(()),
         _ => None,
     })
     .await;

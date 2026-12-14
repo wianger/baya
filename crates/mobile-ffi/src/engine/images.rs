@@ -13,12 +13,16 @@
 //!   once it came is not decoded.
 //! - Decoded off the engine's task, to fit the view's long side; kept,
 //!   decoded, within [`DECODED`], the least recently given going first.
-//! - What a host said is gone, for a terminal, is not asked again; what
-//!   failed otherwise is asked again once a view wants it anew.
+//! - What a host said is gone, for a terminal, is not asked again for
+//!   [`GONE_FOR`], nor until its link is made again (the terminal may draw
+//!   the same pixels again); one too large, or that cannot be decoded, is
+//!   not asked again. What failed otherwise is asked again once a view
+//!   wants it anew.
 //! - The original, for the image viewer, is fetched apart and not kept.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use core_schema::bulk::{BulkBody, BulkUp, ImageRefused, MAX_IMAGE_PNG, image_png_bound};
 use core_schema::ids::{DeviceId, ImageKey, TermId};
@@ -32,8 +36,10 @@ pub(crate) const PER_TERM: usize = 2;
 pub(crate) const AT_ONCE: usize = 4;
 /// What decoded images may take.
 pub(crate) const DECODED: usize = 96 << 20;
-/// How many gone images are remembered.
+/// How many images that will not come are remembered.
 const GONE_KEPT: usize = 4096;
+/// How long an image a host said is gone is not asked again.
+pub(crate) const GONE_FOR: Duration = Duration::from_secs(20);
 /// What images being fetched and decoded may take, all told.
 pub(crate) const IN_FLIGHT: u64 = 96 << 20;
 
@@ -92,7 +98,8 @@ pub(crate) struct Images {
     decoded: HashMap<ImageKey, (Arc<Bitmap>, u64)>,
     bytes: usize,
     tick: u64,
-    gone: HashSet<(DeviceId, TermId, ImageKey)>,
+    /// Images that will not come: until when (`None`: for good).
+    gone: HashMap<(DeviceId, TermId, ImageKey), Option<Instant>>,
     gone_order: VecDeque<(DeviceId, TermId, ImageKey)>,
 }
 
@@ -100,6 +107,15 @@ impl Images {
     /// Whether Bulk request `id` of `host` is an image's.
     pub(crate) fn take(&mut self, host: DeviceId, id: u32) -> Option<Fetching> {
         self.fetching.remove(&(host, id))
+    }
+
+    /// Whether `which` will not come, now.
+    fn is_gone(&self, which: &(DeviceId, TermId, ImageKey), now: Instant) -> bool {
+        match self.gone.get(which) {
+            Some(None) => true,
+            Some(Some(until)) => now < *until,
+            None => false,
+        }
     }
 
     /// Whether a view wants `key`.
@@ -151,8 +167,9 @@ impl Images {
         }
     }
 
-    fn gone(&mut self, which: (DeviceId, TermId, ImageKey)) {
-        if self.gone.insert(which) {
+    /// `which` will not come, until `until` (`None`: for good).
+    fn gone(&mut self, which: (DeviceId, TermId, ImageKey), until: Option<Instant>) {
+        if self.gone.insert(which, until).is_none() {
             self.gone_order.push_back(which);
             if self.gone_order.len() > GONE_KEPT
                 && let Some(old) = self.gone_order.pop_front()
@@ -238,6 +255,7 @@ impl<D: Dialer> State<D> {
         let mut told = Vec::new();
         let mut start: Vec<(DeviceId, TermId, Wanted, u64)> = Vec::new();
         let mut full = false;
+        let now = Instant::now();
         let deepest = self.images.wanted.values().map(|w| w.keys.len()).max();
         for rank in 0..deepest.unwrap_or(0) {
             let views: Vec<(DeviceId, TermId)> = self.images.wanted.keys().copied().collect();
@@ -253,7 +271,7 @@ impl<D: Dialer> State<D> {
                 if wanted.given.contains(&key) {
                     continue;
                 }
-                let image = if self.images.gone.contains(&(host, term, key)) {
+                let image = if self.images.is_gone(&(host, term, key), now) {
                     Some(None)
                 } else {
                     self.images.decoded(key).map(Some)
@@ -362,7 +380,11 @@ impl<D: Dialer> State<D> {
             BulkBody::ImageEnd => return self.fetched(host, fetching),
             BulkBody::ImageRefused(refused) => {
                 if fetching.original.is_none() {
-                    self.images.gone((host, fetching.term, fetching.key));
+                    let until = match refused {
+                        ImageRefused::Gone => Some(Instant::now() + GONE_FOR),
+                        ImageRefused::TooLarge => None,
+                    };
+                    self.images.gone((host, fetching.term, fetching.key), until);
                 }
                 match refused {
                     ImageRefused::Gone => "the terminal no longer has it".to_owned(),
@@ -441,7 +463,7 @@ impl<D: Dialer> State<D> {
                     "an image of terminal {} cannot be drawn: {why}",
                     term.0
                 ));
-                self.images.gone((host, term, key));
+                self.images.gone((host, term, key), None);
                 self.image_failed(host, term, key);
             }
         }
@@ -463,8 +485,15 @@ impl<D: Dialer> State<D> {
         }
     }
 
-    /// The link to `host` went: its fetches end, the viewer's failing.
+    /// The link to `host` went: its fetches end, the viewer's failing; what
+    /// it said was gone may be there once it is back.
     pub(super) fn images_unlinked(&mut self, host: DeviceId) {
+        let images = &mut self.images;
+        images
+            .gone
+            .retain(|(h, ..), until| *h != host || until.is_none());
+        let gone = &images.gone;
+        images.gone_order.retain(|w| gone.contains_key(w));
         let ended: Vec<(DeviceId, u32)> = self
             .images
             .fetching
@@ -484,5 +513,27 @@ impl<D: Dialer> State<D> {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gone_for_a_while_or_for_good() {
+        let mut images = Images::default();
+        let host = DeviceId::from_static("desk");
+        let (gone, large) = (
+            (host, TermId(1), ImageKey([1; 32])),
+            (host, TermId(1), ImageKey([2; 32])),
+        );
+        let now = Instant::now();
+        images.gone(gone, Some(now + GONE_FOR));
+        images.gone(large, None);
+        assert!(images.is_gone(&gone, now));
+        assert!(!images.is_gone(&gone, now + GONE_FOR));
+        assert!(images.is_gone(&large, now + GONE_FOR * 100));
+        assert!(!images.is_gone(&(host, TermId(2), ImageKey([1; 32])), now));
     }
 }

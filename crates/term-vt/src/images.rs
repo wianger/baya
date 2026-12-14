@@ -53,8 +53,9 @@ const CAPTURED_BYTES: usize = 64 << 20;
 /// is not kept over and over.
 const CAPTURED_COUNT: usize = 256;
 
-/// Generations remembered before they are all forgotten: hashing again is
-/// cheaper than knowing which went.
+/// Generations remembered before those of images the terminal no longer
+/// holds are forgotten. Those it still holds never are: a key in a draw
+/// list must stay readable, history's included, which is not keyed again.
 const KEYS_KEPT: usize = 4096;
 
 impl Keys {
@@ -91,7 +92,11 @@ impl Keys {
             height: pixels.height,
         };
         if self.by_generation.len() >= KEYS_KEPT {
-            self.by_generation.clear();
+            self.by_generation.retain(|generation, keyed| {
+                graphics
+                    .image(keyed.id)
+                    .is_some_and(|i| i.generation().expect(GHOSTTY) == *generation)
+            });
         }
         self.by_generation.insert(generation, keyed);
         if self.capture {
