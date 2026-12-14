@@ -32,6 +32,8 @@ pub const SCAN_EVERY: Duration = Duration::from_secs(1);
 
 /// Events read at a time when a log is read on.
 const READ_ON_PAGE: u32 = 512;
+/// And at most this many bytes of them, past the first.
+const READ_ON_BYTES: usize = 4 << 20;
 
 /// When `session`'s log and its write-ahead file were last written, and
 /// their sizes: what shows that the log changed.
@@ -320,14 +322,17 @@ where
         let mut after = after;
         loop {
             let page = log
-                .read_since(after, READ_ON_PAGE)
+                .read_since(after, READ_ON_PAGE, READ_ON_BYTES)
                 .await
                 .map_err(|e| e.to_string())?;
-            let Some(last) = page.last().map(|p| p.updated_seq) else {
+            let Some(last) = page.events.last().map(|p| p.updated_seq) else {
                 return Ok(events);
             };
             after = last;
-            events.extend(page);
+            events.extend(page.events);
+            if !page.more {
+                return Ok(events);
+            }
         }
     }
 

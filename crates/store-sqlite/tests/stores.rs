@@ -2,8 +2,8 @@
 //! creation, versioning and access rules.
 
 use core_ports::{EventStore, IndexStore, PortError, SessionMeta};
-use core_schema::event::{Event, Persisted, StateField};
-use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
+use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
+use core_schema::ids::{BlockId, FenceEpoch, MessageId, Seq, SessionId, TurnId, UnixMillis};
 use futures::executor::block_on;
 use rusqlite::Connection;
 use store_sqlite::{
@@ -58,7 +58,8 @@ fn logs_persist_and_readers_cannot_write() {
         writer.write(vec![title(1)], meta(2)).await.unwrap();
         let reader = SqliteEventStore::open(&root, ID, Access::Reader).unwrap();
         assert_eq!(reader.origin(), &contract::origin(ID));
-        assert_eq!(reader.read_since(Seq(0), 10).await.unwrap(), vec![title(1)]);
+        let read = reader.read_since(Seq(0), 10, usize::MAX).await.unwrap();
+        assert_eq!(read.events, vec![title(1)]);
         assert!(matches!(
             reader.write(vec![title(2)], meta(3)).await,
             Err(PortError::Refused(_))
@@ -71,7 +72,11 @@ fn logs_persist_and_readers_cannot_write() {
         let reopened = SqliteEventStore::open(&root, ID, Access::Writer).unwrap();
         assert_eq!(reopened.meta().await.unwrap(), Some(meta(3)));
         assert_eq!(
-            reopened.read_since(Seq(0), 10).await.unwrap(),
+            reopened
+                .read_since(Seq(0), 10, usize::MAX)
+                .await
+                .unwrap()
+                .events,
             vec![title(2)]
         );
     });
@@ -237,7 +242,7 @@ fn a_reader_searches_the_index_beside_collied() {
             .index_text(
                 ID,
                 vec![(
-                    core_schema::ids::MessageId("m1".to_owned()),
+                    MessageId("m1".to_owned()),
                     "the reader finds 中文 too".to_owned(),
                 )],
             )
@@ -347,4 +352,35 @@ fn an_imported_log_appears_whole_or_not_at_all() {
         SqliteEventStore::import(&root, &origin, &[title(2)], &bound),
         Err(OpenError::Exists(_))
     ));
+}
+
+/// A page of large events stops at its bytes, the next one left unread:
+/// 400 KiB each, ten fit in 4 MiB.
+#[test]
+fn a_page_of_large_events_stops_at_its_bytes() {
+    let (_dir, root) = root();
+    block_on(async {
+        let store = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
+        let large = |seq: u64| Persisted {
+            created_seq: Seq(seq),
+            updated_seq: Seq(seq),
+            event: Event::MessageUpsert(MessageUpsert {
+                id: MessageId(format!("m{seq}")),
+                role: Role::Agent,
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    content: BlockContent::Text("x".repeat(400 << 10)),
+                }],
+            }),
+        };
+        store
+            .write((1..=20).map(large).collect(), meta(21))
+            .await
+            .unwrap();
+        let page = store.read_since(Seq(0), 4096, 4 << 20).await.unwrap();
+        assert_eq!(page.events.len(), 10);
+        assert!(page.more);
+        let rest = store.read_since(Seq(10), 4096, 4 << 20).await.unwrap();
+        assert_eq!((rest.events.len(), rest.more), (10, false));
+    });
 }

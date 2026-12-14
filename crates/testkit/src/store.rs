@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_ports::{
-    BlobStore, Clock as _, EventStore, IndexStore, PortError, PortResult, SearchHit, SessionEntry,
-    SessionMeta, SessionOrigin,
+    BlobStore, Clock as _, EventStore, IndexStore, LogPage, PortError, PortResult, SearchHit,
+    SessionEntry, SessionMeta, SessionOrigin,
 };
+use core_schema::codec;
 use core_schema::event::{BlobRef, Event, EventKey, Persisted};
 use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, UnixMillis};
 
@@ -123,17 +124,28 @@ impl EventStore for MemEventStore {
         Ok(())
     }
 
-    async fn read_since(&self, after: Seq, limit: u32) -> PortResult<Vec<Persisted>> {
+    async fn read_since(&self, after: Seq, limit: u32, bytes: usize) -> PortResult<LogPage> {
         let log = self.log.lock().unwrap();
-        let mut out: Vec<Persisted> = log
+        let mut after_it: Vec<&Persisted> = log
             .events
             .values()
             .filter(|p| p.updated_seq > after)
-            .cloned()
             .collect();
-        out.sort_by_key(|p| p.updated_seq);
-        out.truncate(limit as usize);
-        Ok(out)
+        after_it.sort_by_key(|p| p.updated_seq);
+        let mut page = LogPage::default();
+        let mut taken = 0usize;
+        for persisted in after_it {
+            let size = codec::encode(&persisted.event).len();
+            if page.events.len() == limit as usize
+                || (!page.events.is_empty() && taken + size > bytes)
+            {
+                page.more = true;
+                break;
+            }
+            taken += size;
+            page.events.push(persisted.clone());
+        }
+        Ok(page)
     }
 
     async fn meta(&self) -> PortResult<Option<SessionMeta>> {

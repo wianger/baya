@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use core_ports::{EventStore, PortError, PortResult, SessionMeta, SessionOrigin};
+use core_ports::{EventStore, LogPage, PortError, PortResult, SessionMeta, SessionOrigin};
 use core_schema::codec;
 use core_schema::event::{Event, Persisted};
 use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
@@ -505,36 +505,43 @@ fn write(conn: &mut Connection, events: &[Persisted], meta: &SessionMeta) -> Por
     tx.commit().map_err(sql)
 }
 
-fn read_since(conn: &Connection, after: Seq, limit: u32) -> PortResult<Vec<Persisted>> {
+/// As [`EventStore::read_since`]: each row's size is read before its
+/// body, and the body of a row past the budget is never read.
+fn read_since(conn: &Connection, after: Seq, limit: u32, bytes: usize) -> PortResult<LogPage> {
+    let mut page = LogPage::default();
     // Sequence numbers above i64::MAX are never stored.
     let Ok(after) = i64::try_from(after.0) else {
-        return Ok(Vec::new());
+        return Ok(page);
     };
     let mut stmt = conn
         .prepare_cached(
-            "SELECT created_seq, updated_seq, body FROM events WHERE updated_seq > ?1
-             ORDER BY updated_seq LIMIT ?2",
+            "SELECT created_seq, updated_seq, length(body), body FROM events
+             WHERE updated_seq > ?1 ORDER BY updated_seq LIMIT ?2",
         )
         .map_err(sql)?;
-    let rows = stmt
-        .query_map(params![after, i64::from(limit)], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })
+    // One more than asked: whether more follow.
+    let mut rows = stmt
+        .query(params![after, i64::from(limit) + 1])
         .map_err(sql)?;
-    rows.map(|row| {
-        let (created, updated, body) = row.map_err(sql)?;
-        Ok(Persisted {
-            created_seq: Seq(from_sql(created, "created_seq")?),
-            updated_seq: Seq(from_sql(updated, "updated_seq")?),
+    let mut taken = 0usize;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let size = usize::try_from(row.get::<_, i64>(2).map_err(sql)?).unwrap_or(usize::MAX);
+        if page.events.len() == limit as usize
+            || (!page.events.is_empty() && taken.saturating_add(size) > bytes)
+        {
+            page.more = true;
+            break;
+        }
+        taken = taken.saturating_add(size);
+        let body: Vec<u8> = row.get(3).map_err(sql)?;
+        page.events.push(Persisted {
+            created_seq: Seq(from_sql(row.get(0).map_err(sql)?, "created_seq")?),
+            updated_seq: Seq(from_sql(row.get(1).map_err(sql)?, "updated_seq")?),
             event: codec::decode(&body)
                 .map_err(|e| PortError::Corrupt(format!("event body: {e}")))?,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(page)
 }
 
 impl EventStore for SqliteEventStore {
@@ -561,8 +568,10 @@ impl EventStore for SqliteEventStore {
         &self,
         after: Seq,
         limit: u32,
-    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send {
-        self.db.call(move |conn| read_since(conn, after, limit))
+        bytes: usize,
+    ) -> impl Future<Output = PortResult<LogPage>> + Send {
+        self.db
+            .call(move |conn| read_since(conn, after, limit, bytes))
     }
 
     fn meta(&self) -> impl Future<Output = PortResult<Option<SessionMeta>>> + Send {
@@ -594,13 +603,13 @@ pub async fn read_all<S: EventStore>(store: &S) -> PortResult<Vec<Persisted>> {
 /// As [`EventStore::read_since`].
 pub(crate) async fn read_after<S: EventStore>(store: &S, after: Seq) -> PortResult<Vec<Persisted>> {
     const PAGE: u32 = 1024;
+    const PAGE_BYTES: usize = 4 << 20;
     let mut out: Vec<Persisted> = Vec::new();
     loop {
         let after = out.last().map_or(after, |p| p.updated_seq);
-        let page = store.read_since(after, PAGE).await?;
-        let done = page.len() < PAGE as usize;
-        out.extend(page);
-        if done {
+        let page = store.read_since(after, PAGE, PAGE_BYTES).await?;
+        out.extend(page.events);
+        if !page.more {
             return Ok(out);
         }
     }

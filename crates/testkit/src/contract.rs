@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use core_ports::{
     AttachEvent, BlobStore, Channel, CloseReason, Duplex, EventStore, FrameSink as _,
-    FrameSource as _, IndexStore, LinkEnd, PortError, RunSpec, SessionEntry, SessionMeta,
+    FrameSource as _, IndexStore, LinkEnd, LogPage, PortError, RunSpec, SessionEntry, SessionMeta,
     SessionOrigin, SplitDuplex as _, TermAttachment, TermEvent, TermEvents, TermState, TermWait,
     TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
 };
@@ -89,7 +89,11 @@ fn meta(next_seq: u64) -> SessionMeta {
 }
 
 async fn all<S: EventStore>(store: &S) -> Vec<Persisted> {
-    store.read_since(Seq(0), u32::MAX).await.unwrap()
+    store
+        .read_since(Seq(0), u32::MAX, usize::MAX)
+        .await
+        .unwrap()
+        .events
 }
 
 async fn refused<S: EventStore>(store: &S, events: Vec<Persisted>, meta: SessionMeta, why: &str) {
@@ -215,15 +219,24 @@ pub async fn event_store<S: EventStore>(store: &S) {
         vec![message("m", 2, 2, "hi"), title(1, 4, "c")]
     );
     assert_eq!(store.max_updated_seq().await.unwrap(), Some(Seq(4)));
+    let page = |events, more| LogPage { events, more };
     assert_eq!(
-        store.read_since(Seq(2), 10).await.unwrap(),
-        vec![title(1, 4, "c")]
+        store.read_since(Seq(2), 10, usize::MAX).await.unwrap(),
+        page(vec![title(1, 4, "c")], false)
     );
     assert_eq!(
-        store.read_since(Seq(0), 1).await.unwrap(),
-        vec![message("m", 2, 2, "hi")]
+        store.read_since(Seq(0), 1, usize::MAX).await.unwrap(),
+        page(vec![message("m", 2, 2, "hi")], true)
     );
-    assert_eq!(store.read_since(Seq(4), 10).await.unwrap(), Vec::new());
+    // Past the first, no more than the bytes asked for; the first always.
+    assert_eq!(
+        store.read_since(Seq(0), 10, 0).await.unwrap(),
+        page(vec![message("m", 2, 2, "hi")], true)
+    );
+    assert_eq!(
+        store.read_since(Seq(4), 10, usize::MAX).await.unwrap(),
+        page(Vec::new(), false)
+    );
 
     refusals(store).await;
 

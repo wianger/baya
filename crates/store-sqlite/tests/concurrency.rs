@@ -79,8 +79,13 @@ fn two_workers_and_collied_never_hit_busy() {
                 while !done.load(Ordering::Relaxed) {
                     for id in ids {
                         let reader = SqliteEventStore::open(&root, id, Access::Reader).unwrap();
-                        let page = reader.read_since(Seq(0), 64).await.unwrap();
-                        assert!(page.windows(2).all(|w| w[0].updated_seq < w[1].updated_seq));
+                        let page = reader.read_since(Seq(0), 64, usize::MAX).await.unwrap();
+                        let events = page.events;
+                        assert!(
+                            events
+                                .windows(2)
+                                .all(|w| w[0].updated_seq < w[1].updated_seq)
+                        );
                     }
                     reconcile(&root, &index).await.unwrap();
                     collect_garbage(&root, &blobs, Duration::from_mins(15))
@@ -106,7 +111,7 @@ fn two_workers_and_collied_never_hit_busy() {
                 while !done.load(Ordering::Relaxed) {
                     let reader = SqliteEventStore::open(&root, id, Access::Reader).unwrap();
                     reader.max_updated_seq().await.unwrap();
-                    reader.read_since(Seq(0), 16).await.unwrap();
+                    reader.read_since(Seq(0), 16, usize::MAX).await.unwrap();
                 }
             });
         })

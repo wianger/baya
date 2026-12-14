@@ -190,14 +190,24 @@ pub trait EventStore: Send + Sync {
         events: Vec<Persisted>,
         meta: SessionMeta,
     ) -> impl Future<Output = PortResult<()>> + Send;
-    /// Events with `updated_seq > after`, ascending, at most `limit`.
+    /// Events with `updated_seq > after`, ascending: at most `limit`, and
+    /// past the first no more than `bytes` of them as stored, so one larger
+    /// than that still comes, alone. What it leaves is not read.
     fn read_since(
         &self,
         after: Seq,
         limit: u32,
-    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send;
+        bytes: usize,
+    ) -> impl Future<Output = PortResult<LogPage>> + Send;
     fn meta(&self) -> impl Future<Output = PortResult<Option<SessionMeta>>> + Send;
     fn max_updated_seq(&self) -> impl Future<Output = PortResult<Option<Seq>>> + Send;
+}
+
+/// A run of a log's events, ascending, and whether more follow it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogPage {
+    pub events: Vec<Persisted>,
+    pub more: bool,
 }
 
 /// What the index knows about a session, rebuilt from its log on drift.

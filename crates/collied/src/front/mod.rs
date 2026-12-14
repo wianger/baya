@@ -136,7 +136,7 @@ where
             let (root, blobs, broke) = (self.root.clone(), self.blobs.clone(), broke.clone());
             let terms = self.terms.clone();
             tokio::spawn(async move {
-                if let Err(why) = bulk::serve(&root, &*blobs, &terms, bulk).await {
+                if let Err(why) = bulk::serve(&root, &blobs, &terms, bulk).await {
                     broke("Bulk", why);
                 }
             });

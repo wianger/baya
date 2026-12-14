@@ -14,6 +14,10 @@
 //! - The terminal list follows the runtime's events from the start, which
 //!   is also how screens come and go. A client that asked for the list
 //!   hears every change.
+//! - A screen is opened in a task of its own, outside every lock: one
+//!   terminal slow to attach holds back no other, and whoever wants it
+//!   meanwhile waits for that same opening. One that fails is tried again,
+//!   ever more slowly, while its terminal lives.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -81,9 +85,21 @@ struct Inner<R: TerminalRuntime> {
     runtime: R,
     pool: Pool,
     images: Arc<Images>,
-    /// The live terminals' screens.
-    screens: tokio::sync::Mutex<BTreeMap<TermId, Arc<Screen>>>,
+    /// The live terminals' screens, and those being opened. Never held
+    /// across an await.
+    screens: Mutex<BTreeMap<TermId, Slot>>,
+    /// The terminals live, as the runtime last said.
+    live: Mutex<BTreeSet<TermId>>,
     listed: watch::Sender<Listing>,
+}
+
+/// What an opening comes to, once it has.
+type Opened = Option<Result<Arc<Screen>, String>>;
+
+/// A terminal's screen, or its opening.
+enum Slot {
+    Ready(Arc<Screen>),
+    Opening(watch::Receiver<Opened>),
 }
 
 impl<R> Terms<R>
@@ -100,7 +116,8 @@ where
             runtime,
             pool: Pool::new(engines, images.clone()),
             images,
-            screens: tokio::sync::Mutex::new(BTreeMap::new()),
+            screens: Mutex::new(BTreeMap::new()),
+            live: Mutex::new(BTreeSet::new()),
             listed: watch::Sender::new(Listing::Starting),
         });
         tokio::spawn(follow_list(Arc::downgrade(&inner)));
@@ -115,8 +132,7 @@ where
         from: RowId,
         count: u16,
     ) -> Result<TermRows, RowsRefused> {
-        let screen = self.inner.screens.lock().await.get(&term).cloned();
-        match screen {
+        match self.inner.ready(term) {
             Some(screen) => screen.engine.rows(generation, from, count).await,
             None => Err(RowsRefused::Unavailable("no such live terminal".to_owned())),
         }
@@ -131,7 +147,7 @@ where
         term: TermId,
         key: ImageKey,
     ) -> Result<Arc<[u8]>, ImageRefused> {
-        let screen = self.inner.screens.lock().await.get(&term).cloned();
+        let screen = self.inner.ready(term);
         let read = async {
             match screen {
                 Some(screen) => screen.engine.image(key).await,
@@ -293,21 +309,106 @@ where
     R: TerminalRuntime + 'static,
     R::Attachment: 'static,
 {
-    /// The screen of `term`. One whose terminal can no longer be watched
-    /// is not handed out: the terminal is attached afresh.
-    async fn screen(&self, term: TermId) -> Result<Arc<Screen>, String> {
-        let mut screens = self.screens.lock().await;
-        if let Some(screen) = screens.get(&term)
-            && screen.ended.borrow().is_none()
-        {
-            return Ok(screen.clone());
-        }
-        let screen = self.open(term).await?;
-        screens.insert(term, screen.clone());
-        Ok(screen)
+    fn slots(&self) -> std::sync::MutexGuard<'_, BTreeMap<TermId, Slot>> {
+        self.screens.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn open(&self, term: TermId) -> Result<Arc<Screen>, String> {
+    /// `term`'s screen, if it is open.
+    fn ready(&self, term: TermId) -> Option<Arc<Screen>> {
+        match self.slots().get(&term) {
+            Some(Slot::Ready(screen)) => Some(screen.clone()),
+            _ => None,
+        }
+    }
+
+    /// The screen of `term`, waiting for its opening if one is under way.
+    /// One whose terminal can no longer be watched is not handed out: the
+    /// terminal is attached afresh.
+    async fn screen(self: &Arc<Self>, term: TermId) -> Result<Arc<Screen>, String> {
+        let mut opening = {
+            let mut screens = self.slots();
+            match screens.get(&term) {
+                Some(Slot::Ready(screen)) if screen.ended.borrow().is_none() => {
+                    return Ok(screen.clone());
+                }
+                Some(Slot::Opening(opening)) => opening.clone(),
+                _ => self.open(&mut screens, term, RETRY_FIRST),
+            }
+        };
+        let opened = opening
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "the host stopped".to_owned())?
+            .clone();
+        opened.unwrap_or_else(|| Err("it was not opened".to_owned()))
+    }
+
+    /// Opens `term`'s screen in a task of its own, in its slot meanwhile.
+    /// It takes the slot only if that is still its own: a terminal no
+    /// longer live, or opened afresh meanwhile, is not taken back. One
+    /// that fails is tried again `retry` later while the terminal lives,
+    /// each time twice as late, at most [`RETRY_MAX`].
+    fn open(
+        self: &Arc<Self>,
+        screens: &mut BTreeMap<TermId, Slot>,
+        term: TermId,
+        retry: Duration,
+    ) -> watch::Receiver<Opened> {
+        let (tell, opening) = watch::channel(None);
+        screens.insert(term, Slot::Opening(opening.clone()));
+        let inner = self.clone();
+        let mine = opening.clone();
+        tokio::spawn(async move {
+            let opened = inner.attach(term).await;
+            let failed = opened.is_err();
+            let current = {
+                let mut screens = inner.slots();
+                let current = matches!(
+                    screens.get(&term),
+                    Some(Slot::Opening(now)) if now.same_channel(&mine)
+                );
+                if current {
+                    match &opened {
+                        Ok(screen) => screens.insert(term, Slot::Ready(screen.clone())),
+                        Err(_) => screens.remove(&term),
+                    };
+                }
+                current
+            };
+            if let Err(why) = &opened {
+                log(&format!("terminal {}: {why}", term.0));
+            }
+            let _ = tell.send(Some(if current {
+                opened
+            } else {
+                Err("the terminal is gone".to_owned())
+            }));
+            if failed && current {
+                let inner = Arc::downgrade(&inner);
+                tokio::time::sleep(retry).await;
+                if let Some(inner) = inner.upgrade() {
+                    inner.again(term, (retry * 2).min(RETRY_MAX));
+                }
+            }
+        });
+        opening
+    }
+
+    /// Opens `term` again after it failed, if it is still live and no one
+    /// opened it meanwhile.
+    fn again(self: &Arc<Self>, term: TermId, retry: Duration) {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&term);
+        let mut screens = self.slots();
+        if live && !screens.contains_key(&term) {
+            self.open(&mut screens, term, retry);
+        }
+    }
+
+    async fn attach(&self, term: TermId) -> Result<Arc<Screen>, String> {
         let attachment = self
             .runtime
             .attach(term, SEED_LINES)
@@ -317,24 +418,23 @@ where
         Ok(Arc::new(Screen::open(term, attachment, feed, engine)))
     }
 
-    /// Keeps a screen for every live terminal and none for any other.
-    async fn keep_up(&self, live: &BTreeSet<TermId>) {
-        let mut screens = self.screens.lock().await;
+    /// Keeps a screen, or its opening, for every live terminal and none
+    /// for any other.
+    fn keep_up(self: &Arc<Self>, live: BTreeSet<TermId>) {
+        let mut screens = self.slots();
         screens.retain(|term, _| live.contains(term));
-        for &term in live {
-            if screens
-                .get(&term)
-                .is_some_and(|s| s.ended.borrow().is_none())
-            {
-                continue;
-            }
-            match self.open(term).await {
-                Ok(screen) => {
-                    screens.insert(term, screen);
-                }
-                Err(why) => log(&format!("terminal {}: {why}", term.0)),
+        for &term in &live {
+            let open = match screens.get(&term) {
+                Some(Slot::Ready(screen)) => screen.ended.borrow().is_none(),
+                Some(Slot::Opening(_)) => true,
+                None => false,
+            };
+            if !open {
+                self.open(&mut screens, term, RETRY_FIRST);
             }
         }
+        drop(screens);
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
     }
 }
 
@@ -436,7 +536,7 @@ where
                     let Some(terms) = inner.upgrade() else {
                         return;
                     };
-                    terms.keep_up(&live).await;
+                    terms.keep_up(live);
                 }
             }
             Err(e) => e.to_string(),
@@ -743,6 +843,68 @@ mod tests {
         let again = terms.inner.screen(term).await.unwrap();
         assert!(!Arc::ptr_eq(&first, &again));
         assert!(again.ended.borrow().is_none());
+    }
+
+    fn spec() -> RunSpec {
+        RunSpec {
+            argv: Vec::new(),
+            cwd: "/".to_owned(),
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            cols: 20,
+            rows: 4,
+        }
+    }
+
+    fn engines() -> Engines {
+        Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)))
+    }
+
+    #[tokio::test]
+    async fn one_terminal_slow_to_attach_holds_back_no_other() {
+        let runtime = FakeTerminalRuntime::default();
+        let slow = runtime.run(spec()).await.unwrap().id;
+        let quick = runtime.run(spec()).await.unwrap().id;
+        let go = runtime.hold_attach(slow);
+        let terms = Terms::start(runtime.clone(), engines());
+
+        let waiting = |terms: &Terms<FakeTerminalRuntime>| {
+            let inner = terms.inner.clone();
+            tokio::spawn(async move { inner.screen(slow).await })
+        };
+        let (first, second) = (waiting(&terms), waiting(&terms));
+        tokio::time::timeout(Duration::from_secs(2), terms.inner.screen(quick))
+            .await
+            .expect("a terminal waited on another's attach")
+            .unwrap();
+        assert!(!first.is_finished() && !second.is_finished());
+
+        go.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the terminal was attached twice"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_screen_that_failed_to_open_is_tried_again_while_its_terminal_lives() {
+        let runtime = FakeTerminalRuntime::default();
+        let term = runtime.run(spec()).await.unwrap().id;
+        runtime.refuse_attach(term, 2);
+        let terms = Terms::start(runtime.clone(), engines());
+        let started = tokio::time::Instant::now();
+        while terms.inner.ready(term).is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(started.elapsed() < Duration::from_secs(10), "never opened");
+        }
+        // Refused at once and a second later: open after 1 s and 2 s more.
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(3) && took < Duration::from_secs(4),
+            "{took:?}"
+        );
     }
 
     async fn next(rx: &mut mpsc::Receiver<Vec<u8>>) -> TermDown {

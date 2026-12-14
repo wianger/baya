@@ -11,9 +11,10 @@ use core_schema::term::{
     RowId, RowsRefused, Run, Style, StyleEntry, TermDiff, TermFrame, TermModes, TermRows,
     TermSnapshot, Underline,
 };
-use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
+use futures::future::Shared;
+use futures::{FutureExt as _, StreamExt as _};
 
 #[derive(Debug)]
 struct FakeTerm {
@@ -31,6 +32,10 @@ struct State {
     next_id: u32,
     terms: BTreeMap<TermId, FakeTerm>,
     subscribers: Vec<UnboundedSender<TermEvent>>,
+    /// Attaches that wait until the test lets them go on.
+    held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
+    /// Attaches still to be refused.
+    refusals: BTreeMap<TermId, usize>,
 }
 
 impl State {
@@ -80,6 +85,20 @@ impl FakeTerminalRuntime {
             .expect("the terminal exists")
             .attachments
             .clear();
+    }
+
+    /// Holds every attach of `id` until what this returns is sent to or
+    /// dropped.
+    #[must_use]
+    pub fn hold_attach(&self, id: TermId) -> oneshot::Sender<()> {
+        let (go, held) = oneshot::channel();
+        self.state().held.insert(id, held.shared());
+        go
+    }
+
+    /// Refuses the next `times` attaches of `id`.
+    pub fn refuse_attach(&self, id: TermId, times: usize) {
+        self.state().refusals.insert(id, times);
     }
 
     /// Writes program output to every attachment.
@@ -262,6 +281,17 @@ impl TerminalRuntime for FakeTerminalRuntime {
 
     /// The fake keeps no history: `history` brings nothing.
     async fn attach(&self, id: TermId, _history: u32) -> PortResult<FakeAttachment> {
+        let held = {
+            let mut state = self.state();
+            if let Some(left) = state.refusals.get_mut(&id).filter(|n| **n > 0) {
+                *left -= 1;
+                return Err(PortError::Refused("attach refused".to_owned()));
+            }
+            state.held.get(&id).cloned()
+        };
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         let mut state = self.state();
         let term = state.live(id)?;
         let (tx, rx) = unbounded();

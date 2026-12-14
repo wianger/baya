@@ -1,19 +1,23 @@
 //! Bulk (design §3, §4, §5): history pages, terminal history and blobs.
 //!
 //! - A page reads the session's log as a reader, at most the `limit` asked
-//!   for and never much past [`PAGE_BYTES`]: at least one event, so a
-//!   large one still goes.
-//! - A page of a terminal's history is its engine's, answered at once.
+//!   for and no more than [`PAGE_BYTES`], the store reading no further: at
+//!   least one event, so a large one still goes.
+//! - A page of a terminal's history is its engine's.
+//! - Every request is read as it comes, a Cancel among them: what one
+//!   needs (a page, rows, a blob, a patch) is prepared by a task of its
+//!   own, at most [`PREPARING`] at a time and blobs apart, and its answer
+//!   goes when it is ready. A cancelled one sends nothing more, waiting,
+//!   prepared or on its way.
 //! - A blob is read whole, refused unless it hashes right and has the size
 //!   its reference gives, and sent in [`CHUNK`]s, taking turns with the
-//!   other blobs on their way; requests that come meanwhile are answered
-//!   between chunks. Past [`SENDING`] blobs on their way, the next ones
-//!   wait their turn unread, while every other request is still answered.
-//!   A cancelled blob, on its way or waiting, sends nothing more.
+//!   other blobs on their way. Past [`SENDING`] blobs read or on their
+//!   way, the next ones wait their turn unread.
+//! - Answers and chunks take turns: after a request or an answer, a chunk
+//!   goes, so neither a stream of requests nor a large blob holds back
+//!   the other.
 //! - A file's patch is read from the session's workspace, cut at
-//!   [`MAX_PATCH`], and sent as a blob is, ending with its own end. It is
-//!   read before anything else is answered: one file's diff between two
-//!   fixed states is quick.
+//!   [`MAX_PATCH`], and sent as a blob is, ending with its own end.
 //! - An upload is collected up to the size announced, which may not pass
 //!   [`MAX_UPLOAD`], and stored; the client references it in its prompt.
 //! - A file for a viewer is read by its own task, a piece ahead of what
@@ -25,27 +29,34 @@
 //!   [`IMAGES_AT_ONCE`] at a time. Cancelled, or once the client is gone,
 //!   nothing more is sent.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use core_schema::ids::{BlobHash, ImageKey, TermId};
 
-use core_ports::{BlobStore, EventStore as _, TerminalRuntime};
+use core_ports::{BlobStore, EventStore as _, LogPage, TerminalRuntime};
 use core_schema::bulk::{
     BulkBody, BulkDown, BulkUp, CHUNK, FileEnd, FileKind, FileSource, MAX_FILE_IMAGE,
     MAX_FILE_TEXT, MAX_PAGE, MAX_PATCH, MAX_UPLOAD, PAGE_BYTES,
 };
 use core_schema::codec;
 use core_schema::ids::{Seq, SessionId};
+use core_schema::term::RowId;
 use store_sqlite::{Access, OpenError, SqliteEventStore, StoreRoot};
-use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::terms::Terms;
 use super::{Pipe, send};
 
-/// The most blobs on their way at once; past them, blobs wait.
+/// The most blobs on their way at once; past them, blobs wait unread.
 const SENDING: usize = 4;
 
-/// The most blobs waiting for their turn: more is a client gone wrong.
+/// The most requests prepared at once for a client: pages read, rows
+/// asked for, blobs and patches read. Past them, requests wait.
+const PREPARING: usize = 4;
+
+/// The most requests waiting for their turn: more is a client gone wrong.
 const WAITING: usize = 1024;
 
 /// The most files read for one client at a time.
@@ -60,124 +71,337 @@ const LIMITS: host_files::Limits = host_files::Limits {
     image: MAX_FILE_IMAGE,
 };
 
-/// Serves a client's Bulk until it ends.
+/// Serves a client's Bulk until it ends. Requests are read all along:
+/// what they need is prepared by tasks of their own, so a Cancel is taken
+/// at once, and the answers and the chunks of blobs on their way take
+/// turns.
 ///
 /// # Errors
-/// The client broke the protocol: a frame that is not a [`BulkUp`], or a
-/// chunk of no upload.
-pub(super) async fn serve<B: BlobStore, R>(
+/// The client broke the protocol: a frame that is not a [`BulkUp`], a
+/// chunk of no upload, or more than [`WAITING`] requests waiting.
+pub(super) async fn serve<B, R>(
     root: &StoreRoot,
-    blobs: &B,
+    blobs: &Arc<B>,
     terms: &Terms<R>,
     mut pipe: Pipe,
 ) -> Result<(), String>
 where
+    B: BlobStore + Send + Sync + 'static,
     R: TerminalRuntime + 'static,
     R::Attachment: 'static,
     R::Events: 'static,
 {
-    let mut sending: VecDeque<Sending> = VecDeque::new();
-    let mut waiting_blobs: VecDeque<(u32, BlobHash, u64)> = VecDeque::new();
-    let mut tasks = Tasks::default();
+    let mut bulk = Bulk {
+        root: root.clone(),
+        blobs: blobs.clone(),
+        terms: terms.clone(),
+        sending: VecDeque::new(),
+        jobs: Jobs::default(),
+        tasks: Tasks::default(),
+    };
+    // After a request or an answer, a chunk goes next, if one is on its way.
+    let mut chunk_turn = false;
+    let tx = pipe.tx.clone();
     loop {
-        if !start_waiting(blobs, &pipe, &mut sending, &mut waiting_blobs).await {
-            return Ok(());
-        }
-        // While blobs go out, a request is taken only if one is waiting.
-        let waiting = if sending.is_empty() {
-            Some(pipe.rx.recv().await)
-        } else {
-            match pipe.rx.try_recv() {
-                Ok(frame) => Some(Some(frame)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(None),
-            }
-        };
-        let frame = match waiting {
-            Some(Some(frame)) => frame,
-            Some(None) => return Ok(()),
-            None => {
-                if next_chunk(&pipe, &mut sending).await {
-                    continue;
+        bulk.start();
+        let chunk_first = chunk_turn && !bulk.sending.is_empty();
+        tokio::select! {
+            frame = pipe.rx.recv(), if !chunk_first => {
+                let Some(frame) = frame else {
+                    return Ok(());
+                };
+                chunk_turn = true;
+                let up = codec::decode::<BulkUp>(&frame).map_err(|e| e.to_string())?;
+                if !bulk.take(&mut pipe, up).await? {
+                    return Ok(());
                 }
-                return Ok(());
             }
-        };
-        let up = codec::decode::<BulkUp>(&frame).map_err(|e| e.to_string())?;
-        let answered = match up {
+            Some(done) = bulk.jobs.running.join_next(), if !chunk_first => {
+                chunk_turn = true;
+                if let Ok((id, done)) = done
+                    && !bulk.done(&tx, id, done).await
+                {
+                    return Ok(());
+                }
+            }
+            space = tx.reserve(), if !bulk.sending.is_empty() => {
+                chunk_turn = false;
+                let Ok(space) = space else {
+                    return Ok(());
+                };
+                bulk.next_chunk(space);
+            }
+        }
+    }
+}
+
+/// A client's Bulk as it is served.
+struct Bulk<B, R: TerminalRuntime> {
+    root: StoreRoot,
+    blobs: Arc<B>,
+    terms: Terms<R>,
+    /// Blobs and patches on their way, taking turns chunk by chunk.
+    sending: VecDeque<Sending>,
+    jobs: Jobs,
+    tasks: Tasks,
+}
+
+impl<B, R> Bulk<B, R>
+where
+    B: BlobStore + Send + Sync + 'static,
+    R: TerminalRuntime + 'static,
+    R::Attachment: 'static,
+    R::Events: 'static,
+{
+    /// Takes a request: false once the channel ended.
+    ///
+    /// # Errors
+    /// As [`serve`].
+    async fn take(&mut self, pipe: &mut Pipe, up: BulkUp) -> Result<bool, String> {
+        let job = match up {
             BulkUp::Sync {
                 id,
                 session,
                 after,
                 limit,
-            } => {
-                let body = page(root, session, after, limit).await;
-                let body = body.unwrap_or_else(BulkBody::Failed);
-                send(&pipe.tx, &BulkDown { id, body }).await
-            }
-            BulkUp::Blob { id, hash, size } => {
-                if waiting_blobs.len() >= WAITING {
-                    return Err(format!("more than {WAITING} blobs asked for at once"));
-                }
-                waiting_blobs.push_back((id, hash, size));
-                true
-            }
-            BulkUp::Put { id, mime, size } => {
-                let bytes = upload(&mut pipe, id, size).await?;
-                let body = match blobs.put(bytes, mime).await {
-                    Ok(stored) => BulkBody::Stored(stored.hash),
-                    Err(e) => BulkBody::Failed(format!("the blob cannot be stored: {e}")),
-                };
-                send(&pipe.tx, &BulkDown { id, body }).await
-            }
-            BulkUp::PutChunk { id, .. } => {
-                return Err(format!("a chunk of upload {id}, which never began"));
-            }
+            } => (
+                id,
+                Job::Page {
+                    session,
+                    after,
+                    limit,
+                },
+            ),
+            BulkUp::Blob { id, hash, size } => (id, Job::Blob { hash, size }),
             BulkUp::Rows {
                 id,
                 term,
                 generation,
                 from,
                 count,
-            } => {
-                let rows = terms.rows(term, generation, from, count).await;
-                let body = rows.map_or_else(BulkBody::RowsRefused, BulkBody::Rows);
-                send(&pipe.tx, &BulkDown { id, body }).await
-            }
+            } => (
+                id,
+                Job::Rows {
+                    term,
+                    generation,
+                    from,
+                    count,
+                },
+            ),
             BulkUp::Patch {
                 id,
                 session,
                 at,
                 path,
                 from,
-            } => match patch(root, session, at, path, from).await {
-                Ok(patch) => {
-                    sending.push_back(Sending::patch(id, patch));
-                    true
-                }
-                Err(why) => refuse(&pipe.tx, id, why).await,
-            },
+            } => (
+                id,
+                Job::Patch {
+                    session,
+                    at,
+                    path,
+                    from,
+                },
+            ),
+            BulkUp::Put { id, mime, size } => {
+                let bytes = upload(pipe, id, size).await?;
+                let body = match self.blobs.put(bytes, mime).await {
+                    Ok(stored) => BulkBody::Stored(stored.hash),
+                    Err(e) => BulkBody::Failed(format!("the blob cannot be stored: {e}")),
+                };
+                return Ok(send(&pipe.tx, &BulkDown { id, body }).await);
+            }
+            BulkUp::PutChunk { id, .. } => {
+                return Err(format!("a chunk of upload {id}, which never began"));
+            }
             BulkUp::File { id, source, around } => {
-                tasks.file(root, &pipe.tx, id, source, around).await
+                return Ok(self
+                    .tasks
+                    .file(&self.root, &pipe.tx, id, source, around)
+                    .await);
             }
             BulkUp::TermImage { id, term, key } => {
-                tasks.image(&pipe.tx, terms, id, term, key).await
+                return Ok(self.tasks.image(&pipe.tx, &self.terms, id, term, key).await);
             }
             BulkUp::Cancel { id } => {
-                sending.retain(|blob| blob.id != id);
-                waiting_blobs.retain(|(waiting, ..)| *waiting != id);
-                tasks.cancel(id);
-                true
+                self.sending.retain(|blob| blob.id != id);
+                self.jobs.cancel(id);
+                self.tasks.cancel(id);
+                return Ok(true);
             }
         };
-        if !answered {
-            return Ok(());
+        if self.jobs.waiting.len() >= WAITING {
+            return Err(format!("more than {WAITING} requests waiting at once"));
+        }
+        self.jobs.waiting.push_back(job);
+        Ok(true)
+    }
+
+    /// Starts the jobs waiting that have their turn, in the order asked:
+    /// blobs while fewer than [`SENDING`] are read or on their way, the
+    /// rest while fewer than [`PREPARING`] are prepared. Neither waits for
+    /// the other.
+    fn start(&mut self) {
+        let mut i = 0;
+        while let Some((_, job)) = self.jobs.waiting.get(i) {
+            let blob = matches!(job, Job::Blob { .. });
+            let running = self.jobs.by_id.values().filter(|r| r.0 == blob).count();
+            let room = if blob {
+                SENDING.saturating_sub(self.sending.len())
+            } else {
+                PREPARING
+            };
+            if running >= room {
+                i += 1;
+                continue;
+            }
+            let Some((id, job)) = self.jobs.waiting.remove(i) else {
+                break;
+            };
+            let prepared = job.prepare(self.root.clone(), self.blobs.clone(), self.terms.clone());
+            let task = self.jobs.running.spawn(async move { (id, prepared.await) });
+            self.jobs.by_id.insert(id, (blob, task));
+        }
+    }
+
+    /// Answers job `id`, or sets its bytes on their way: false once the
+    /// channel ended. A job cancelled meanwhile sends nothing.
+    async fn done(&mut self, tx: &mpsc::Sender<Vec<u8>>, id: u32, done: Done) -> bool {
+        if self.jobs.by_id.remove(&id).is_none() {
+            return true;
+        }
+        match done {
+            Done::Answer(body) => send(tx, &BulkDown { id, body }).await,
+            Done::Send(bytes, end) => {
+                self.sending.push_back(Sending {
+                    id,
+                    bytes,
+                    at: 0,
+                    end,
+                });
+                true
+            }
+        }
+    }
+
+    /// Sends the next chunk of the blob whose turn it is, or its end after
+    /// its last, through `space`. Blobs take turns chunk by chunk.
+    fn next_chunk(&mut self, space: mpsc::Permit<'_, Vec<u8>>) {
+        let Some(mut blob) = self.sending.pop_front() else {
+            return;
+        };
+        let id = blob.id;
+        if blob.at < blob.bytes.len() {
+            let end = (blob.at + CHUNK).min(blob.bytes.len());
+            let body = BulkBody::Chunk(blob.bytes[blob.at..end].to_vec());
+            space.send(codec::encode(&BulkDown { id, body }));
+            blob.at = end;
+            // Its end goes on its next turn.
+            self.sending.push_back(blob);
+        } else {
+            space.send(codec::encode(&BulkDown { id, body: blob.end }));
+        }
+    }
+}
+
+/// What a request needs prepared before it is answered.
+enum Job {
+    Page {
+        session: SessionId,
+        after: Seq,
+        limit: u32,
+    },
+    Rows {
+        term: TermId,
+        generation: u64,
+        from: RowId,
+        count: u16,
+    },
+    Blob {
+        hash: BlobHash,
+        size: u64,
+    },
+    Patch {
+        session: SessionId,
+        at: String,
+        path: String,
+        from: Option<String>,
+    },
+}
+
+/// A job prepared: its answer, or bytes to send in chunks and what
+/// follows them.
+enum Done {
+    Answer(BulkBody),
+    Send(Vec<u8>, BulkBody),
+}
+
+impl Job {
+    async fn prepare<B, R>(self, root: StoreRoot, blobs: Arc<B>, terms: Terms<R>) -> Done
+    where
+        B: BlobStore + Send + Sync + 'static,
+        R: TerminalRuntime + 'static,
+        R::Attachment: 'static,
+        R::Events: 'static,
+    {
+        match self {
+            Self::Page {
+                session,
+                after,
+                limit,
+            } => Done::Answer(
+                page(&root, session, after, limit)
+                    .await
+                    .unwrap_or_else(BulkBody::Failed),
+            ),
+            Self::Rows {
+                term,
+                generation,
+                from,
+                count,
+            } => Done::Answer(
+                terms
+                    .rows(term, generation, from, count)
+                    .await
+                    .map_or_else(BulkBody::RowsRefused, BulkBody::Rows),
+            ),
+            Self::Blob { hash, size } => match blobs.get(hash, size).await {
+                Ok(bytes) => Done::Send(bytes, BulkBody::BlobEnd),
+                Err(e) => Done::Answer(BulkBody::Failed(format!("the blob cannot be read: {e}"))),
+            },
+            Self::Patch {
+                session,
+                at,
+                path,
+                from,
+            } => match patch(&root, session, at, path, from).await {
+                Ok(patch) => Done::Send(patch.text, BulkBody::PatchEnd { cut: patch.cut }),
+                Err(why) => Done::Answer(BulkBody::Failed(why)),
+            },
+        }
+    }
+}
+
+/// The jobs of a client's requests: waiting their turn, and running.
+#[derive(Default)]
+struct Jobs {
+    waiting: VecDeque<(u32, Job)>,
+    running: JoinSet<(u32, Done)>,
+    /// Each running job, whether it reads a blob, and its task.
+    by_id: BTreeMap<u32, (bool, AbortHandle)>,
+}
+
+impl Jobs {
+    fn cancel(&mut self, id: u32) {
+        self.waiting.retain(|(waiting, _)| *waiting != id);
+        if let Some((_, task)) = self.by_id.remove(&id) {
+            task.abort();
         }
     }
 }
 
 /// Answers `id` with why it cannot be had: false once the channel ended.
-async fn refuse(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, id: u32, why: String) -> bool {
+async fn refuse(tx: &mpsc::Sender<Vec<u8>>, id: u32, why: String) -> bool {
     send(
         tx,
         &BulkDown {
@@ -186,30 +410,6 @@ async fn refuse(tx: &tokio::sync::mpsc::Sender<Vec<u8>>, id: u32, why: String) -
         },
     )
     .await
-}
-
-/// Starts blobs waiting as soon as fewer are on their way: false once the
-/// channel ended.
-async fn start_waiting<B: BlobStore>(
-    blobs: &B,
-    pipe: &Pipe,
-    sending: &mut VecDeque<Sending>,
-    waiting: &mut VecDeque<(u32, BlobHash, u64)>,
-) -> bool {
-    while sending.len() < SENDING
-        && let Some((id, hash, size)) = waiting.pop_front()
-    {
-        match blobs.get(hash, size).await {
-            Ok(bytes) => sending.push_back(Sending::blob(id, bytes)),
-            Err(e) => {
-                let body = BulkBody::Failed(format!("the blob cannot be read: {e}"));
-                if !send(&pipe.tx, &BulkDown { id, body }).await {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 /// A blob or a patch on its way.
@@ -222,53 +422,9 @@ struct Sending {
     end: BulkBody,
 }
 
-impl Sending {
-    fn blob(id: u32, bytes: Vec<u8>) -> Self {
-        let end = BulkBody::BlobEnd;
-        Self {
-            id,
-            bytes,
-            at: 0,
-            end,
-        }
-    }
-
-    fn patch(id: u32, patch: vcs::Patch) -> Self {
-        let end = BulkBody::PatchEnd { cut: patch.cut };
-        Self {
-            id,
-            bytes: patch.text,
-            at: 0,
-            end,
-        }
-    }
-}
-
-/// Sends the next chunk of the blob whose turn it is, and its end after
-/// its last: false once the channel ended. Blobs take turns chunk by chunk.
-async fn next_chunk(pipe: &Pipe, sending: &mut VecDeque<Sending>) -> bool {
-    let Some(mut blob) = sending.pop_front() else {
-        return true;
-    };
-    let id = blob.id;
-    if blob.at < blob.bytes.len() {
-        let end = (blob.at + CHUNK).min(blob.bytes.len());
-        let body = BulkBody::Chunk(blob.bytes[blob.at..end].to_vec());
-        if !send(&pipe.tx, &BulkDown { id, body }).await {
-            return false;
-        }
-        blob.at = end;
-    }
-    if blob.at < blob.bytes.len() {
-        sending.push_back(blob);
-        return true;
-    }
-    send(&pipe.tx, &BulkDown { id, body: blob.end }).await
-}
-
 /// Sends image `key` of `term` as `id`.
 async fn send_image<R>(
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     terms: Terms<R>,
     id: u32,
     term: TermId,
@@ -304,17 +460,17 @@ enum Kind {
 /// its connection, every one stops.
 #[derive(Default)]
 struct Tasks {
-    tasks: tokio::task::JoinSet<()>,
-    by_id: std::collections::BTreeMap<u32, (Kind, tokio::task::AbortHandle)>,
+    tasks: JoinSet<()>,
+    by_id: BTreeMap<u32, (Kind, AbortHandle)>,
 }
 
 impl Tasks {
-    /// Starts reading `source` as `id`, or answers why it cannot be: false
-    /// once the channel ended.
+    /// Starts finding and reading `source` as `id`, or answers why it
+    /// cannot be: false once the channel ended.
     async fn file(
         &mut self,
         root: &StoreRoot,
-        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        tx: &mpsc::Sender<Vec<u8>>,
         id: u32,
         source: FileSource,
         around: Option<u32>,
@@ -323,20 +479,24 @@ impl Tasks {
             let why = format!("{FILES_AT_ONCE} files are being read already");
             return refuse(tx, id, why).await;
         }
-        match opened(root, source).await {
-            Ok(file) => {
-                self.start(id, Kind::File, read_file(tx.clone(), id, file, around));
-                true
+        // Found by the task too: a slow store holds back no request.
+        let (root, tx) = (root.clone(), tx.clone());
+        self.start(id, Kind::File, async move {
+            match opened(&root, source).await {
+                Ok(file) => read_file(tx, id, file, around).await,
+                Err(why) => {
+                    refuse(&tx, id, why).await;
+                }
             }
-            Err(why) => refuse(tx, id, why).await,
-        }
+        });
+        true
     }
 
     /// Starts sending image `key` of `term` as `id`, unless too many are
     /// on their way: false once the channel ended.
     async fn image<R>(
         &mut self,
-        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        tx: &mpsc::Sender<Vec<u8>>,
         terms: &Terms<R>,
         id: u32,
         term: TermId,
@@ -387,11 +547,6 @@ enum Opened {
 
 /// Where `source` is, refused when it cannot be.
 async fn opened(root: &StoreRoot, source: FileSource) -> Result<Opened, String> {
-    let store = |session| match SqliteEventStore::open(root, session, Access::Reader) {
-        Ok(store) => Ok(store),
-        Err(OpenError::Missing(_)) => Err("no such session".to_owned()),
-        Err(e) => Err(format!("its log cannot be opened: {e}")),
-    };
     match source {
         FileSource::Absolute { path } => {
             let path = std::path::PathBuf::from(path);
@@ -406,7 +561,7 @@ async fn opened(root: &StoreRoot, source: FileSource) -> Result<Opened, String> 
             root: index,
             path,
         } => {
-            let store = store(session)?;
+            let store = log_of(root, session).await?;
             let workspace = &store.origin().workspace;
             let base = std::iter::once(&workspace.path)
                 .chain(&workspace.dirs)
@@ -417,7 +572,7 @@ async fn opened(root: &StoreRoot, source: FileSource) -> Result<Opened, String> 
                 .ok_or_else(|| format!("{path} leads out of its folder"))
         }
         FileSource::Revision { session, at, path } => {
-            let store = store(session)?;
+            let store = log_of(root, session).await?;
             let reading = crate::daemon::changes::reading(&store)
                 .await
                 .map_err(|why| why.detail)?;
@@ -438,13 +593,8 @@ async fn opened(root: &StoreRoot, source: FileSource) -> Result<Opened, String> 
 
 /// Reads `file` and sends it as `id`: its pieces as they are read, then
 /// how it went.
-async fn read_file(
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    id: u32,
-    file: Opened,
-    around: Option<u32>,
-) {
-    let (pieces, mut taken) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+async fn read_file(tx: mpsc::Sender<Vec<u8>>, id: u32, file: Opened, around: Option<u32>) {
+    let (pieces, mut taken) = mpsc::channel::<Vec<u8>>(1);
     let reader = tokio::task::spawn_blocking(move || {
         let each = |piece: &[u8]| pieces.blocking_send(piece.to_vec()).is_ok();
         match file {
@@ -523,11 +673,7 @@ async fn patch(
     path: String,
     from: Option<String>,
 ) -> Result<vcs::Patch, String> {
-    let store = match SqliteEventStore::open(root, session, Access::Reader) {
-        Ok(store) => store,
-        Err(OpenError::Missing(_)) => return Err("no such session".to_owned()),
-        Err(e) => return Err(format!("its log cannot be opened: {e}")),
-    };
+    let store = log_of(root, session).await?;
     let reading = crate::daemon::changes::reading(&store)
         .await
         .map_err(|why| why.detail)?;
@@ -546,6 +692,20 @@ async fn patch(
     .map_err(|e| format!("the patch cannot be read: {e}"))
 }
 
+/// `session`'s log, opened to be read, off the async threads.
+async fn log_of(root: &StoreRoot, session: SessionId) -> Result<SqliteEventStore, String> {
+    let root = root.clone();
+    let opened =
+        tokio::task::spawn_blocking(move || SqliteEventStore::open(&root, session, Access::Reader))
+            .await
+            .map_err(|e| e.to_string())?;
+    match opened {
+        Ok(store) => Ok(store),
+        Err(OpenError::Missing(_)) => Err("no such session".to_owned()),
+        Err(e) => Err(format!("its log cannot be opened: {e}")),
+    }
+}
+
 /// The page of `session`'s log after `after`.
 async fn page(
     root: &StoreRoot,
@@ -553,23 +713,22 @@ async fn page(
     after: Seq,
     limit: u32,
 ) -> Result<BulkBody, String> {
-    let store = match SqliteEventStore::open(root, session, Access::Reader) {
-        Ok(store) => store,
-        Err(OpenError::Missing(_)) => return Err("no such session".to_owned()),
-        Err(e) => return Err(format!("its log cannot be opened: {e}")),
-    };
+    let store = log_of(root, session).await?;
     let limit = limit.clamp(1, MAX_PAGE);
-    // One more than asked: whether more follow.
-    let mut events = store
-        .read_since(after, limit + 1)
+    // The store stops at the budget before it reads past it.
+    let LogPage {
+        mut events,
+        mut more,
+    } = store
+        .read_since(after, limit, PAGE_BYTES)
         .await
         .map_err(|e| format!("its log cannot be read: {e}"))?;
-    let mut more = events.len() > limit as usize;
-    events.truncate(limit as usize);
     // A log written before events were bounded is still sent.
     for persisted in &mut events {
         persisted.event.bound(core_schema::bound::MAX_EVENT);
     }
+    // As sent, each event carries its numbers too: the page is cut again
+    // at the budget, which it passes by those alone.
     let mut bytes = 0;
     let fits = events
         .iter()
@@ -616,4 +775,149 @@ async fn upload(pipe: &mut Pipe, id: u32, size: u64) -> Result<Vec<u8>, String> 
         }
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use core_ports::PortResult;
+    use core_schema::event::BlobRef;
+    use core_schema::ids::UnixMillis;
+    use testkit::{FakeTerminalRuntime, FakeVtEngine, ManualClock, MemBlobStore};
+    use tokio::sync::watch;
+
+    use super::*;
+
+    /// Blobs whose reads wait until the gate is open.
+    struct Held {
+        blobs: MemBlobStore,
+        open: watch::Receiver<bool>,
+    }
+
+    impl BlobStore for Held {
+        fn put(
+            &self,
+            bytes: Vec<u8>,
+            mime: String,
+        ) -> impl Future<Output = PortResult<BlobRef>> + Send {
+            self.blobs.put(bytes, mime)
+        }
+
+        async fn get(&self, hash: BlobHash, size: u64) -> PortResult<Vec<u8>> {
+            let mut open = self.open.clone();
+            let _ = open.wait_for(|open| *open).await;
+            self.blobs.get(hash, size).await
+        }
+
+        fn keep(&self, hash: BlobHash) -> impl Future<Output = PortResult<bool>> + Send {
+            self.blobs.keep(hash)
+        }
+
+        fn sweep(
+            &self,
+            marked: BTreeSet<BlobHash>,
+            grace: Duration,
+        ) -> impl Future<Output = PortResult<u32>> + Send {
+            self.blobs.sweep(marked, grace)
+        }
+    }
+
+    /// A client's Bulk, served; a blob of three chunks stored.
+    struct Rig {
+        up: mpsc::Sender<Vec<u8>>,
+        down: mpsc::Receiver<Vec<u8>>,
+        blob: (BlobHash, u64),
+        open: watch::Sender<bool>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn rig(open: bool) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StoreRoot::new(dir.path().join("data"));
+        let blobs = MemBlobStore::new(ManualClock::new(UnixMillis(1)));
+        let stored = blobs
+            .put(vec![7; 2 * CHUNK + 1], String::new())
+            .await
+            .unwrap();
+        let (gate, held) = watch::channel(open);
+        let blobs = Arc::new(Held { blobs, open: held });
+        let engines: super::super::vt::Engines =
+            Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
+        let terms = Terms::start(FakeTerminalRuntime::default(), engines);
+        let (up, rx) = mpsc::channel(64);
+        let (tx, down) = mpsc::channel(64);
+        tokio::spawn(async move { serve(&root, &blobs, &terms, Pipe { tx, rx }).await });
+        Rig {
+            up,
+            down,
+            blob: (stored.hash, stored.size),
+            open: gate,
+            _dir: dir,
+        }
+    }
+
+    impl Rig {
+        async fn ask(&self, up: &BulkUp) {
+            self.up.send(codec::encode(up)).await.unwrap();
+        }
+
+        fn blob(&self, id: u32) -> BulkUp {
+            let (hash, size) = self.blob;
+            BulkUp::Blob { id, hash, size }
+        }
+
+        async fn next(&mut self) -> BulkDown {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.down.recv())
+                .await
+                .expect("an answer in time")
+                .expect("the channel open");
+            codec::decode(&frame).unwrap()
+        }
+    }
+
+    /// A page of a session this host does not have: answered at once.
+    fn sync(id: u32) -> BulkUp {
+        BulkUp::Sync {
+            id,
+            session: SessionId([3; 16]),
+            after: Seq(0),
+            limit: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_blob_read_holds_back_no_answer_and_is_cancelled_at_once() {
+        let mut rig = rig(false).await;
+        rig.ask(&rig.blob(1)).await;
+        rig.ask(&sync(2)).await;
+        assert_eq!(rig.next().await.id, 2, "the page waited for the blob");
+
+        rig.ask(&BulkUp::Cancel { id: 1 }).await;
+        rig.ask(&sync(3)).await;
+        assert_eq!(rig.next().await.id, 3);
+        rig.open.send_replace(true);
+        let more = tokio::time::timeout(Duration::from_millis(300), rig.down.recv()).await;
+        assert!(more.is_err(), "the cancelled blob was sent");
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_requests_holds_back_no_blob() {
+        let mut rig = rig(true).await;
+        rig.ask(&rig.blob(1)).await;
+        for id in 2..40 {
+            rig.ask(&sync(id)).await;
+        }
+        let mut answered = 0;
+        loop {
+            let down = rig.next().await;
+            match down.body {
+                BulkBody::BlobEnd => break,
+                BulkBody::Chunk(_) => assert_eq!(down.id, 1),
+                _ => answered += 1,
+            }
+        }
+        assert!(answered < 12, "{answered} answers went before the blob");
+    }
 }
