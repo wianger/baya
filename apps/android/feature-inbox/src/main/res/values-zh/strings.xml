@@ -10,7 +10,6 @@
     <string name="inbox_no_agents">已连接的主机都没有配置 Agent。在主机上运行 collie doctor，它会说明如何添加，之后就能从这里开始会话。</string>
     <string name="inbox_untitled">未命名会话</string>
     <string name="inbox_running">运行中</string>
-    <string name="inbox_in_terminal">终端 %1$d</string>
     <string name="inbox_idle">空闲</string>
     <string name="inbox_ended">已结束</string>
     <plurals name="inbox_run_agents">

@@ -10,7 +10,6 @@
     <string name="inbox_no_agents">None of your hosts has an agent configured. On a host, collie doctor says how to add one; then start sessions from here.</string>
     <string name="inbox_untitled">Untitled session</string>
     <string name="inbox_running">Running</string>
-    <string name="inbox_in_terminal">Terminal %1$d</string>
     <string name="inbox_idle">Idle</string>
     <string name="inbox_ended">Ended</string>
     <plurals name="inbox_run_agents">

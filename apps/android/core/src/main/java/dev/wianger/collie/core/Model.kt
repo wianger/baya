@@ -107,16 +107,6 @@ data class Terminal(
     val status: String?,
     /** How it ended, once it did. */
     val ended: String?,
-    /** An agent run by hand in it, now in its foreground. */
-    val agent: TerminalAgent? = null,
-)
-
-/** An agent's own program in a terminal: not a Collie session, only found and opened. */
-data class TerminalAgent(
-    /** Its command, as typed (`claude`, `codex`). */
-    val program: String,
-    /** Where it runs now; empty when the host cannot read it. */
-    val cwd: String,
 )
 
 /** A host's terminals, or why they cannot be listed now. */

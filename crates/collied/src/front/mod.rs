@@ -11,7 +11,6 @@
 mod bulk;
 pub mod images;
 mod live;
-mod term_agents;
 pub mod terms;
 pub mod vt;
 

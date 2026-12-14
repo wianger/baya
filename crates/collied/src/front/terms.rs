@@ -343,7 +343,6 @@ fn entry(info: &TermInfo) -> TermEntry {
                 (None, None) => exit.reason.clone(),
             }),
         },
-        agent: super::term_agents::agent(info),
     }
 }
 
