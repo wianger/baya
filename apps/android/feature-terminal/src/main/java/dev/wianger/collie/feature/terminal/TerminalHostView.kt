@@ -139,12 +139,16 @@ internal class TerminalHostView(
     /** The touches of this gesture go to a selection handle. */
     private var onHandle = false
 
+    /** Where the finger is, or was let go: what the wheel scrolls. */
+    private var touchX = 0f
+    private var touchY = 0f
+
     /** Moves the picture and the rows, and the selection's handles with them. */
     private fun pan(
         dx: Float,
         dy: Float,
     ): Float {
-        val moved = terminal.pan(dx, dy)
+        val moved = terminal.pan(dx, dy, touchX, touchY)
         selection.place()
         return moved
     }
@@ -229,6 +233,8 @@ internal class TerminalHostView(
                     velocityY: Float,
                 ): Boolean {
                     if (scaler.isInProgress) return false
+                    touchX = e2.x
+                    touchY = e2.y
                     flungTo = 0
                     fling.fling(0, 0, 0, velocityY.toInt(), 0, 0, Int.MIN_VALUE, Int.MAX_VALUE)
                     postOnAnimation(flinging)
@@ -242,6 +248,8 @@ internal class TerminalHostView(
                     distanceY: Float,
                 ): Boolean {
                     if (scaler.isInProgress) return false
+                    touchX = e2.x
+                    touchY = e2.y
                     pan(-distanceX, -distanceY)
                     return true
                 }

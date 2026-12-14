@@ -9,6 +9,13 @@
 //!   viewer that types the one whose size counts, so the typing stream
 //!   always asks for the size the terminal already has; only `resize`
 //!   asks for another. Its own copy of the output is credited and dropped.
+//!
+//! Every size change hc makes is announced once on the observer stream,
+//! ours as well as another viewer's. Announcements of our own takeovers
+//! only say what the terminal is now; were each followed, two quick
+//! takeovers would answer each other's announcements for ever. So the
+//! typing stream follows the terminal's size only once every takeover
+//! asked for has been announced.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +47,8 @@ pub struct HerdrAttachment {
     size: (u16, u16),
     /// The size the typing stream last asked for.
     asked: (u16, u16),
+    /// Takeovers asked for whose announcement has not come yet.
+    unheard: u32,
     ended: bool,
     limit: Duration,
 }
@@ -61,6 +70,7 @@ impl HerdrAttachment {
             typing: None,
             size,
             asked: size,
+            unheard: 0,
             ended: false,
             limit,
         }
@@ -85,6 +95,9 @@ impl HerdrAttachment {
             .await?;
         self.typing = Some(channel);
         self.asked = size;
+        if size != self.size {
+            self.unheard += 1;
+        }
         Ok(channel)
     }
 }
@@ -115,13 +128,8 @@ impl TermAttachment for HerdrAttachment {
                         PortError::Corrupt("hc sent a RESIZE of another length".to_owned())
                     })?;
                     self.size = (cols, rows);
-                    if let Some(typing) = self.typing
-                        && self.asked != self.size
-                    {
-                        self.conn
-                            .send_frame(typing, kind::RESIZE, &frame::size(cols, rows))?;
-                        self.asked = self.size;
-                    }
+                    self.unheard = self.unheard.saturating_sub(1);
+                    self.follow()?;
                     return Ok(Some(AttachEvent::Resized { cols, rows }));
                 }
                 kind::CLOSE => self.ended = true,
@@ -152,11 +160,32 @@ impl TermAttachment for HerdrAttachment {
             None => {
                 self.typing((cols, rows)).await?;
             }
+            // Already asked for: hc has it, or will announce it.
+            Some(_) if self.asked == (cols, rows) => {}
             Some(channel) => {
                 self.conn
                     .send_frame(channel, kind::RESIZE, &frame::size(cols, rows))?;
                 self.asked = (cols, rows);
+                self.unheard += 1;
             }
+        }
+        Ok(())
+    }
+}
+
+impl HerdrAttachment {
+    /// Once every takeover has been announced, the typing stream asks for
+    /// the size the terminal has: another viewer's, or the one hc chose
+    /// for ours. Asking for the size it has changes nothing, so hc
+    /// announces nothing.
+    fn follow(&mut self) -> PortResult<()> {
+        if self.unheard > 0 || self.asked == self.size {
+            return Ok(());
+        }
+        if let Some(typing) = self.typing {
+            self.conn
+                .send_frame(typing, kind::RESIZE, &frame::size(self.size.0, self.size.1))?;
+            self.asked = self.size;
         }
         Ok(())
     }

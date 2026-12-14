@@ -94,7 +94,7 @@ pub(crate) fn list(frame: &mut Frame, desk: &Desk, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// Draws the watched terminal; the cells its screen may take.
+/// Draws the watched terminal; the cells its screen may take, if any.
 pub(crate) fn pane(frame: &mut Frame, desk: &Desk, area: Rect) -> Option<(u16, u16)> {
     let focused = desk.focus == Focus::Shell;
     let Some(shell) = &desk.shell else {
@@ -134,7 +134,9 @@ pub(crate) fn pane(frame: &mut Frame, desk: &Desk, area: Rect) -> Option<(u16, u
             frame.set_cursor_position(Position::new(inner.x + cursor.col, inner.y + cursor.row));
         }
     }
-    Some((inner.width, inner.height))
+    // A pane squeezed to no cells has no size to give the terminal: it
+    // keeps the one it has until the pane is wide and tall enough again.
+    (inner.width > 0 && inner.height > 0).then_some((inner.width, inner.height))
 }
 
 fn color(c: term::Color) -> Color {

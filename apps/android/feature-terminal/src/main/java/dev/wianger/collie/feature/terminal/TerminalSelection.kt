@@ -238,7 +238,7 @@ internal class TerminalSelection(
 
             override fun run() {
                 val handle = handle ?: return
-                if (speed == 0f || terminal.pan(0f, speed) == 0f) return
+                if (speed == 0f || terminal.pan(0f, speed, at.first, at.second) == 0f) return
                 handle.move(at.first, at.second)
                 host.postOnAnimation(this)
             }

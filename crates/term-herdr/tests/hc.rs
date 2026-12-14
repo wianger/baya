@@ -315,3 +315,44 @@ async fn repaints_are_told_from_output() {
     .await;
     runtime.kill(id).await.unwrap();
 }
+
+/// Two takeovers asked for before either is announced: the terminal ends at
+/// the last and stays there.
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_takeovers_settle_on_the_last() {
+    let core = Isolated::start("takeovers");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let id = runtime
+        .run(spec(shell("sleep 600", "Start-Sleep 600"), &core))
+        .await
+        .unwrap()
+        .id;
+    let mut attached = runtime.attach(id, 0).await.unwrap();
+    assert!(matches!(
+        patiently("the first size", attached.next()).await.unwrap(),
+        Some(AttachEvent::Resized { cols: 80, .. })
+    ));
+    // Both asked for, the announcements left unread.
+    for cols in [90, 100] {
+        attached.resize(cols, 24).await.unwrap();
+        patiently("the takeover", async {
+            while runtime.get(id).await.unwrap().cols != cols {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+    let mut announced = vec![];
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(500), attached.next()).await {
+        match event.unwrap() {
+            Some(AttachEvent::Resized { cols, .. }) => announced.push(cols),
+            Some(_) => {}
+            None => break,
+        }
+        assert!(announced.len() <= 2, "announced {announced:?}");
+    }
+    assert_eq!(announced, [90, 100]);
+    assert_eq!(runtime.get(id).await.unwrap().cols, 100);
+    drop(attached);
+    runtime.kill(id).await.unwrap();
+}

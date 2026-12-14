@@ -791,3 +791,32 @@ fn a_closed_picker_stays_closed_for_its_query() {
     typed(&mut desk, " @");
     assert!(desk.picker.is_some(), "a new @ opens it again");
 }
+
+/// A window narrower than the list leaves the terminal pane no cells: it
+/// asks for no size, as the terminal cannot have none.
+#[test]
+fn a_pane_with_no_cells_asks_for_no_size() {
+    let mut desk = Desk::default();
+    desk.pane = desktop_tui::model::Pane::Terminals;
+    desk.shell = Some(desktop_tui::model::Shell {
+        term: core_schema::ids::TermId(1),
+        screen: None,
+        ended: None,
+        images: Vec::new(),
+    });
+    let mut painter = desktop_tui::view::Painter::default();
+    let mut terminal = Terminal::new(TestBackend::new(32, 14)).unwrap();
+    terminal
+        .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
+        .unwrap();
+    assert_eq!(painter.shell_size, None);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal
+        .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
+        .unwrap();
+    assert!(
+        painter
+            .shell_size
+            .is_some_and(|(cols, rows)| cols > 0 && rows > 0)
+    );
+}

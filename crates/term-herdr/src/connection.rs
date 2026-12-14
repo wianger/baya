@@ -223,13 +223,46 @@ impl Connection {
             shared.pending.insert(id, Pending { reply: tx, opens });
             id
         };
+        let mut waiting = Waiting {
+            conn: self,
+            id,
+            rx: Some(rx),
+        };
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send_frame(0, kind::DATA, &serde_json::to_vec(&message).expect("JSON"))?;
-        if let Ok(reply) = tokio::time::timeout(limit, rx).await {
-            reply.map_err(|_| PortError::Closed)?
-        } else {
-            lock(&self.shared).pending.remove(&id);
-            Err(PortError::Timeout)
+        let rx = waiting.rx.as_mut().expect("until taken");
+        let reply = tokio::time::timeout(limit, rx)
+            .await
+            .map_err(|_| PortError::Timeout)?;
+        waiting.rx = None;
+        reply.map_err(|_| PortError::Closed)?
+    }
+}
+
+/// A call waiting for its reply. Given up on (timed out, or its caller
+/// gone), it is taken back; a reply already there that opened a stream has
+/// that stream closed, as nobody will read it.
+struct Waiting<'a> {
+    conn: &'a Connection,
+    id: u64,
+    /// Taken once the reply is in the caller's hands.
+    rx: Option<oneshot::Receiver<PortResult<Value>>>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else {
+            return;
+        };
+        // Under the lock the reader either has not answered yet, and never
+        // will to this call, or has answered into `rx` already.
+        if lock(&self.conn.shared).pending.remove(&self.id).is_some() {
+            return;
+        }
+        if let Ok(Ok(result)) = rx.try_recv()
+            && let Some(channel) = channel_of(&result)
+        {
+            self.conn.close_channel(channel);
         }
     }
 }
@@ -395,3 +428,6 @@ fn reply(shared: &Mutex<Shared>, payload: &[u8]) -> Result<Option<u32>, serde_js
     let _ = pending.reply.send(outcome);
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests;

@@ -255,12 +255,15 @@ class LiveTerminal internal constructor(
 
     /**
      * Moves the picture [dx] right and the rows [dy] down, toward history:
-     * how far down they went. Less than [dy] means an edge.
+     * how far down they went. Less than [dy] means an edge. On the
+     * alternate screen what had no room scrolls the program at [x], [y].
      */
     fun pan(
         dx: Float,
         dy: Float,
-    ): Float = live(0f) { it.pan(dx, dy) }
+        x: Float,
+        y: Float,
+    ): Float = live(0f) { it.pan(dx, dy, x, y) }
 
     /** The address of the link at [x], [y], if there is one. */
     fun linkAt(

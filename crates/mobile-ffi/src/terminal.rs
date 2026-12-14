@@ -530,18 +530,20 @@ impl TerminalView {
     }
 
     /// Scrolling there was no room for, as wheel notches for a program on
-    /// the alternate screen, at the screen's middle.
-    fn wheel(&self, px: f32) {
+    /// the alternate screen, over the cell at point `x`, `y` of the view
+    /// (the nearest, if it is beside the screen): a program of several
+    /// panes scrolls the one under the finger.
+    fn wheel(&self, px: f32, x: f32, y: f32) {
         let Some(screen) = self.shown().screen.clone() else {
             return;
         };
         let cell_h = self.renderer.cell_height();
-        if cell_h <= 0.0 {
+        if cell_h <= 0.0 || screen.cols == 0 || screen.rows == 0 {
             return;
         }
+        let (col, row) = wheel_cell(self.renderer.cell_at(x.max(0.0), y.max(0.0)), &screen);
         let mut left = self.wheel.lock().unwrap_or_else(PoisonError::into_inner);
         *left += px;
-        let (col, row) = (screen.cols / 2, screen.rows / 2);
         let mut bytes = Vec::new();
         while left.abs() >= cell_h {
             let up = *left > 0.0;
@@ -551,6 +553,20 @@ impl TerminalView {
         drop(left);
         self.send(bytes);
     }
+}
+
+/// The screen's cell a wheel over `cell` (a row numbered as history is)
+/// goes to: the nearest on the screen, or its middle when the point was
+/// over nothing drawn.
+fn wheel_cell(cell: Option<(RowId, u16)>, screen: &Screen) -> (u16, u16) {
+    let last = (screen.cols.saturating_sub(1), screen.rows.saturating_sub(1));
+    cell.map_or((screen.cols / 2, screen.rows / 2), |(id, col)| {
+        let row = id.0.saturating_sub(screen.history.top.0);
+        (
+            col.min(last.0),
+            u16::try_from(row).map_or(last.1, |r| r.min(last.1)),
+        )
+    })
 }
 
 #[uniffi::export]
@@ -619,15 +635,16 @@ impl TerminalView {
 
     /// Moves the picture `dx` right and the rows `dy` down (toward
     /// history): how far down they went. On the alternate screen, what
-    /// had no room goes to the program as the wheel, and counts as moved.
-    pub fn pan(&self, dx: f32, dy: f32) -> f32 {
+    /// had no room goes to the program as the wheel over point `x`, `y` of
+    /// the view (where the finger is, or let go), and counts as moved.
+    pub fn pan(&self, dx: f32, dy: f32, x: f32, y: f32) -> f32 {
         let moved = self.renderer.pan(dx, dy);
         if let Some((from, to)) = self.renderer.history_shown() {
             self.core.engine().look(self.host, self.term, from, to);
         }
         let alt = self.modes().bits & TermModes::ALT_SCREEN != 0;
         if alt && dy - moved != 0.0 {
-            self.wheel(dy - moved);
+            self.wheel(dy - moved, x, y);
             return dy;
         }
         moved
@@ -942,5 +959,17 @@ mod tests {
         shown.selecting = None;
         shown.screen = Some(screen(2));
         assert_eq!(shown.row(RowId(5)), Some(&row("n")));
+    }
+
+    /// A screen of 4×1 at row 10: the wheel goes to the cell under the
+    /// finger, the nearest on the screen when beside it.
+    #[test]
+    fn the_wheel_goes_to_the_cell_under_the_finger() {
+        let screen = screen(1);
+        assert_eq!(wheel_cell(Some((RowId(10), 1)), &screen), (1, 0));
+        assert_eq!(wheel_cell(Some((RowId(10), 9)), &screen), (3, 0));
+        assert_eq!(wheel_cell(Some((RowId(12), 0)), &screen), (0, 0));
+        assert_eq!(wheel_cell(Some((RowId(3), 2)), &screen), (2, 0));
+        assert_eq!(wheel_cell(None, &screen), (2, 0));
     }
 }
