@@ -520,7 +520,10 @@ fn between(workspace: &Path, base: &str, at: &str) -> Result<Command, Error> {
     }
     Ok(match kind(workspace) {
         Kind::Git => {
-            let mut command = git(workspace);
+            // At the repository's root: a workspace below it (a session
+            // started in a subdirectory) reads and names paths from there.
+            let top = output(git(workspace).args(["rev-parse", "--show-toplevel"]))?;
+            let mut command = git(Path::new(top.trim()));
             command.args([
                 "--literal-pathspecs",
                 "-c",
@@ -530,6 +533,11 @@ fn between(workspace: &Path, base: &str, at: &str) -> Result<Command, Error> {
                 "--no-textconv",
                 "--no-color",
                 "--find-renames",
+                // Whatever the repository's settings: paths from its root,
+                // under the prefixes read.
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 base,
                 at,
             ]);

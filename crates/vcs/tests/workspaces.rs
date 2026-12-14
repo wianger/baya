@@ -453,3 +453,44 @@ fn a_jj_file_is_read_as_it_was_in_a_commit() {
         .unwrap();
     assert_eq!(text, "one\n");
 }
+
+/// A workspace below the repository's root (a session started in a
+/// subdirectory) lists paths from the root, and each one's patch is read
+/// by that same path; a type change is one entry, whatever the
+/// repository's diff settings say.
+#[test]
+fn a_subdirectory_reads_its_patches_by_the_paths_it_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    git(&repo, &["config", "diff.noprefix", "true"]);
+    git(&repo, &["config", "diff.relative", "true"]);
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib"), "one\n").unwrap();
+    std::fs::write(repo.join("src/old"), "x\n").unwrap();
+    git(&repo, &["add", "src"]);
+    git(&repo, &["commit", "--quiet", "-m", "src"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(repo.join("src/lib"), "two\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(repo.join("src/old")).unwrap();
+        std::os::unix::fs::symlink("lib", repo.join("src/old")).unwrap();
+    }
+    let sub = repo.join("src");
+    let at = vcs::state(&sub).unwrap();
+    let files = vcs::changes(&sub, &base, &at).unwrap();
+    let lib = files
+        .iter()
+        .find(|f| f.path == "src/lib")
+        .expect("src/lib listed");
+    assert_eq!(lib.lines, Some((1, 1)));
+    let patch = vcs::patch(&sub, (&base, &at), ("src/lib", None), 1 << 20).unwrap();
+    let text = String::from_utf8(patch.text).unwrap();
+    assert!(text.contains("+two"), "{text}");
+    #[cfg(unix)]
+    {
+        let old: Vec<_> = files.iter().filter(|f| f.path == "src/old").collect();
+        assert_eq!(old.len(), 1, "{files:?}");
+        assert_eq!(old[0].entry, Entry::Symlink);
+    }
+}

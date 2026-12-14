@@ -27,9 +27,34 @@ impl Files {
         self.done
     }
 
+    /// A path whose type changed (a file become a link) comes as its
+    /// deletion and its addition: one change of that path, both sides
+    /// kept.
+    fn merged(&mut self, next: FileChange) -> Option<FileChange> {
+        let Some(last) = self.done.last_mut() else {
+            return Some(next);
+        };
+        if last.kind != ChangeKind::Deleted
+            || next.kind != ChangeKind::Added
+            || last.path != next.path
+        {
+            return Some(next);
+        }
+        last.kind = ChangeKind::Modified;
+        last.was = Some(last.entry);
+        last.entry = next.entry;
+        last.lines = match (last.lines, next.lines) {
+            (Some((_, removed)), Some((added, _))) => Some((added, removed)),
+            _ => None,
+        };
+        None
+    }
+
     fn close(&mut self) {
-        if let Some(section) = self.section.take() {
-            self.done.push(section.finish());
+        if let Some(section) = self.section.take()
+            && let Some(change) = self.merged(section.finish())
+        {
+            self.done.push(change);
         }
     }
 }
@@ -221,6 +246,37 @@ fn unquote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_become_a_link_is_one_change() {
+        let patch = b"diff --git a/src/lib b/src/lib\n\
+deleted file mode 100644\n\
+index 1111111..0000000\n\
+--- a/src/lib\n\
++++ /dev/null\n\
+@@ -1,2 +0,0 @@\n\
+-one\n\
+-two\n\
+diff --git a/src/lib b/src/lib\n\
+new file mode 120000\n\
+index 0000000..2222222\n\
+--- /dev/null\n\
++++ b/src/lib\n\
+@@ -0,0 +1 @@\n\
++target\n";
+        let changes = files(patch);
+        assert_eq!(
+            changes,
+            [FileChange {
+                path: "src/lib".to_owned(),
+                from: None,
+                kind: ChangeKind::Modified,
+                entry: Entry::Symlink,
+                was: Some(Entry::File),
+                lines: Some((1, 2)),
+            }]
+        );
+    }
 
     #[test]
     fn sections_become_files() {

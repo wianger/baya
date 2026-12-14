@@ -286,10 +286,11 @@ private fun Files(
         state = list,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
     ) {
-        tops.closed?.let { item(key = "closed") { ClosedNote(it, Modifier.padding(bottom = 12.dp)) } }
-        tops.landed?.let { item(key = "landed") { LandedCard(it, Modifier.padding(bottom = 12.dp)) } }
-        if (tops.direct) item(key = "direct") { DirectNote(Modifier.padding(bottom = 12.dp)) }
-        itemsIndexed(files, key = { _, file -> file.path }) { i, file ->
+        tops.closed?.let { item(key = "top:closed") { ClosedNote(it, Modifier.padding(bottom = 12.dp)) } }
+        tops.landed?.let { item(key = "top:landed") { LandedCard(it, Modifier.padding(bottom = 12.dp)) } }
+        if (tops.direct) item(key = "top:direct") { DirectNote(Modifier.padding(bottom = 12.dp)) }
+        // Typed, so no file name can be taken for a heading.
+        itemsIndexed(files, key = { _, file -> "file:" + file.path }) { i, file ->
             CardRow(first = i == 0, last = i == files.lastIndex && !listed.changes.more) {
                 FileRow(file, open[file.path], onClick = { model.toggle(file) }) {
                     // As reviewed: a deleted file as it was at the base.
@@ -299,7 +300,7 @@ private fun Files(
             }
         }
         if (listed.changes.more || listed.moreFailed != null) {
-            item(key = "more") {
+            item(key = "end:more") {
                 Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                     val failed = listed.moreFailed
                     if (failed != null) {
