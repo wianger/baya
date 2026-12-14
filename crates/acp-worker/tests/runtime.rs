@@ -103,7 +103,30 @@ async fn a_crash_makes_old_decisions_stale(protocol: Protocol) {
         .await;
     assert_eq!(late, Err(WorkerError::Stale));
     let logs = h.logs.clone();
+    // The new agent is up, the session resumed, before the worker stops: a
+    // worker shut down sooner never connects at all.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(WorkerReply::Status(status)) = h.ask(WorkerRequest::Status).await
+                && status.ready
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new agent never came up");
     let store = h.shutdown().await;
+    // The fake agent tells what it was asked once its connection has ended,
+    // which may be a moment after the worker.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while logs.lock().unwrap().iter().all(|l| l.resumed.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new agent never told it resumed the session");
 
     let events = log(&store).await;
     // The question was withdrawn by nobody, and the turn ended with the worker.
