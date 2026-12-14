@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -64,6 +65,7 @@ import dev.wianger.collie.feature.screen.DesktopScreen
 import dev.wianger.collie.feature.session.ChangesScreen
 import dev.wianger.collie.feature.session.SessionScreen
 import dev.wianger.collie.feature.session.ViewerScreen
+import dev.wianger.collie.feature.session.sweepShared
 import dev.wianger.collie.feature.terminal.TerminalScreen
 import dev.wianger.collie.feature.terminal.TerminalsScreen
 import dev.wianger.collie.ui.CodeHighlighter
@@ -71,7 +73,9 @@ import dev.wianger.collie.ui.CodeKind
 import dev.wianger.collie.ui.CodeRun
 import dev.wianger.collie.ui.CollieTheme
 import dev.wianger.collie.ui.LocalCodeHighlighter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.R as Icons
 
 class MainActivity : ComponentActivity() {
@@ -86,6 +90,8 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handle(intent)
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            // Shares older than a day go; off the main thread, they may be many.
+            lifecycleScope.launch(Dispatchers.IO) { sweepShared(applicationContext) }
         }
         setContent {
             CollieTheme {
@@ -264,7 +270,7 @@ private fun App(
                     terminal = terminal,
                     onBack = { navigator.popBackStack() },
                     onImage = { key ->
-                        val source = FileSource.TermImage(terminal, key, "image.png")
+                        val source = FileSource.TermImage(terminal, key, "terminal-${key.take(12)}.png")
                         navigator.navigate(viewRoute(host, source, null, null))
                     },
                 )

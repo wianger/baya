@@ -81,17 +81,57 @@ internal fun ImageActions(
     }
 }
 
-/** [bytes] as [name] in the folder the app shares from, which holds only the last one shared. */
+/** How long a shared file stays: long enough for a send queued on a slow network. */
+private const val SHARE_KEPT_MS = 24 * 60 * 60 * 1000L
+
+/** The folder the app shares from (the FileProvider's `shared` path). */
+private fun sharedRoot(context: Context) = File(context.cacheDir, "shared")
+
+/** Removes shared files older than a day: called at start and on each share. */
+fun sweepShared(context: Context) = sweepShares(sharedRoot(context), System.currentTimeMillis())
+
+/** [bytes] as [name], in a folder of its own that nothing replaces: an app still reading an earlier share gets its own file. */
 private fun copyToShare(
     context: Context,
     bytes: ByteArray,
     name: String,
 ): File? =
     try {
-        val dir = File(context.cacheDir, "shared")
-        dir.deleteRecursively()
-        dir.mkdirs()
-        File(dir, name.substringAfterLast('/').ifEmpty { "image" }).apply { writeBytes(bytes) }
+        val root = sharedRoot(context)
+        sweepShares(root, System.currentTimeMillis())
+        writeShare(root, bytes, name)
     } catch (_: IOException) {
         null
     }
+
+/** Removes the share folders under [root] last changed [SHARE_KEPT_MS] or more before [now]. */
+internal fun sweepShares(
+    root: File,
+    now: Long,
+) {
+    root.listFiles()?.filter { now - it.lastModified() >= SHARE_KEPT_MS }?.forEach { it.deleteRecursively() }
+}
+
+/** [bytes] as [name] (its last path part, never empty) in a new folder under [root]. */
+internal fun writeShare(
+    root: File,
+    bytes: ByteArray,
+    name: String,
+): File {
+    val dir =
+        File(
+            root,
+            java.util.UUID
+                .randomUUID()
+                .toString(),
+        )
+    if (!dir.mkdirs()) throw IOException("cannot make $dir")
+    val safe =
+        name
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .trim()
+            .trimStart('.')
+            .ifEmpty { "image" }
+    return File(dir, safe).apply { writeBytes(bytes) }
+}
