@@ -230,7 +230,7 @@ enum Happened {
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
     /// An image of a terminal encoded to send, or `None` when it will not be.
-    Encoded(TermId, core_schema::ids::ImageKey, Option<Vec<u8>>),
+    Encoded(TermId, outer::Part, Option<Vec<u8>>),
 }
 
 /// The fastest the desktop redraws: 60 times a second.
@@ -306,12 +306,12 @@ async fn run(
             let screen = engine.snapshot();
             let now = std::time::Instant::now();
             let (cells, encode) = images.plan(&screen.images, screen.cell_px, now);
-            for key in encode {
+            for part in encode {
                 let (tx, term) = (outside.tx.clone(), w.term);
-                let pixels = engine.image(key);
+                let pixels = engine.image(part.0);
                 tokio::task::spawn_blocking(move || {
-                    let png = pixels.as_ref().and_then(outer::encode);
-                    let _ = tx.send(Happened::Encoded(term, key, png));
+                    let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
+                    let _ = tx.send(Happened::Encoded(term, part, png));
                 });
             }
             desk.screen_images(w.term, cells);
@@ -419,9 +419,9 @@ async fn run(
                     desk.files(asked, roots, found);
                     Vec::new()
                 }
-                Happened::Encoded(term, key, png) => {
+                Happened::Encoded(term, part, png) => {
                     if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
-                        images.encoded(key, png.as_deref());
+                        images.encoded(part, png.as_deref());
                         w.dirty = true;
                     }
                     Vec::new()

@@ -117,10 +117,13 @@ fn an_image_is_sent_once_placed_per_size_and_deleted_when_long_gone() {
     let t0 = Instant::now();
     let first = draw(1, (2, 1, 3, 2));
     let (cells, encode) = images.plan(&[first], PX, t0);
-    assert_eq!((cells, encode), (Vec::new(), vec![first.key]));
+    assert_eq!(
+        (cells, encode),
+        (Vec::new(), vec![(first.key, first.source)])
+    );
     // Asked again before it is encoded: not again.
     assert_eq!(images.plan(&[first], PX, t0).1, []);
-    images.encoded(first.key, Some(&[1, 2, 3]));
+    images.encoded((first.key, first.source), Some(&[1, 2, 3]));
     let sent = String::from_utf8(images.take_output()).unwrap();
     assert_eq!(sent, "\x1b_Ga=t,f=100,t=d,i=1,q=2,m=0;AQID\x1b\\");
     let (cells, _) = images.plan(&[first], PX, t0);
@@ -135,10 +138,7 @@ fn an_image_is_sent_once_placed_per_size_and_deleted_when_long_gone() {
         }]
     );
     let placed = String::from_utf8(images.take_output()).unwrap();
-    assert_eq!(
-        placed,
-        "\x1b_Ga=p,U=1,i=1,p=1,c=3,r=2,x=0,y=0,w=80,h=60,q=2\x1b\\"
-    );
+    assert_eq!(placed, "\x1b_Ga=p,U=1,i=1,p=1,c=3,r=2,q=2\x1b\\");
     // The same size again: no new placement; another size: one more.
     images.plan(&[first], PX, t0);
     assert_eq!(images.take_output(), b"");
@@ -159,14 +159,14 @@ fn a_large_image_goes_in_chunks_and_one_too_large_is_a_label() {
     let mut images = Images::new(Outer::Kitty);
     let big = draw(2, (0, 0, 2, 1));
     images.plan(&[big], PX, Instant::now());
-    images.encoded(big.key, Some(&vec![0; 6000]));
+    images.encoded((big.key, big.source), Some(&vec![0; 6000]));
     let sent = String::from_utf8(images.take_output()).unwrap();
     assert_eq!(sent.matches("\x1b_G").count(), 2);
     assert!(sent.contains(",m=1;"));
     assert!(sent.contains("\x1b_Gq=2,m=0;"));
     let refused = draw(3, (0, 0, 2, 1));
     images.plan(&[refused], PX, Instant::now());
-    images.encoded(refused.key, None);
+    images.encoded((refused.key, refused.source), None);
     let (cells, encode) = images.plan(&[refused], PX, Instant::now());
     assert_eq!(encode, []);
     assert!(matches!(cells[..], [ImageCells::Label { .. }]));
@@ -246,4 +246,40 @@ fn a_label_is_boxed_when_it_has_room() {
             .collect::<String>(),
         "[img 8  "
     );
+}
+
+#[test]
+fn each_part_is_its_own_image_and_old_ones_go_past_the_cap() {
+    let mut images = Images::new(Outer::Kitty);
+    let t0 = Instant::now();
+    let whole = draw(4, (0, 0, 2, 1));
+    let mut half = whole;
+    half.source.width = 40;
+    let (_, encode) = images.plan(&[whole, half], PX, t0);
+    assert_eq!(encode, [(whole.key, whole.source), (half.key, half.source)]);
+    images.encoded((whole.key, whole.source), Some(&[1]));
+    images.encoded((half.key, half.source), Some(&[2]));
+    let (cells, _) = images.plan(&[whole, half], PX, t0);
+    let ids: Vec<u32> = cells
+        .iter()
+        .filter_map(|c| match c {
+            ImageCells::Placeholder { id, .. } => Some(*id),
+            ImageCells::Label { .. } => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    images.take_output();
+    // Past the count, the least recently drawn goes.
+    for n in 0..SENT_COUNT {
+        let mut other = draw(9, (0, 0, 2, 1));
+        other.source.x = u32::try_from(n).unwrap();
+        other.source.width = 1;
+        images.plan(&[other], PX, t0 + Duration::from_millis(1));
+        images.encoded((other.key, other.source), Some(&[3]));
+    }
+    let out = String::from_utf8(images.take_output()).unwrap();
+    assert!(out.contains(&format!("a=d,d=I,i={},", ids[0])), "{out}");
+    images.clear();
+    images.take_output();
 }

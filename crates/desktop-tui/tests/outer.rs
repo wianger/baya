@@ -34,6 +34,78 @@ fn sent(buffer: &Buffer) -> Vec<u8> {
     out.into_bytes()
 }
 
+fn whole(width: u32, height: u32) -> ImageRect {
+    ImageRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+}
+
+/// The right half of an 8×4 image, drawn over four cells: Ghostty shows
+/// exactly that half, which the desktop cut out (a virtual placement shows
+/// its image whole, whatever part it names).
+#[test]
+fn ghostty_shows_only_the_part_the_desktop_draws() {
+    term_vt::ghostty_ready();
+    let pixels = TermPixels {
+        width: 8,
+        height: 4,
+        format: PixelFormat::Gray,
+        pixels: (0..32u8).collect::<Vec<u8>>().into(),
+    };
+    let right = ImageRect {
+        x: 4,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    let png = outer::encode(&pixels, right).unwrap();
+    let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new()).snapshot();
+    let draw = ImageDraw {
+        key: ImageKey([8; 32]),
+        image_width: 8,
+        image_height: 4,
+        source: right,
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 20,
+        clip: CellRect {
+            col: 0,
+            row: 0,
+            cols: 4,
+            rows: 1,
+        },
+        layer: ImageLayer::AboveText,
+    };
+    let mut images = Images::new(Outer::Kitty);
+    let now = Instant::now();
+    images.plan(&[draw], inner.cell_px, now);
+    images.encoded((draw.key, right), Some(&png));
+    let (cells, _) = images.plan(&[draw], inner.cell_px, now);
+    let area = Rect::new(0, 0, 10, 4);
+    let mut buffer = Buffer::empty(area);
+    outer::paint(&mut buffer, area, &inner, &cells);
+    let mut outside = GhosttyEngine::new(TermId(2), 10, 4, Config::new());
+    outside.feed(&images.take_output());
+    outside.feed(&sent(&buffer));
+    let shown = outside.snapshot();
+    assert_eq!(shown.images.len(), 1, "{:?}", shown.images);
+    let got = outside.image(shown.images[0].key).unwrap();
+    assert_eq!((got.width, got.height), (4, 4));
+    let grey: Vec<u8> = got
+        .pixels
+        .chunks(got.format.channels())
+        .map(|p| p[0])
+        .collect();
+    let wanted: Vec<u8> = (0..4u8)
+        .flat_map(|y| (4..8u8).map(move |x| y * 8 + x))
+        .collect();
+    assert_eq!(grey, wanted);
+}
+
 #[test]
 fn ghostty_draws_the_desktops_image_over_its_placeholders() {
     term_vt::ghostty_ready();
@@ -43,7 +115,7 @@ fn ghostty_draws_the_desktops_image_over_its_placeholders() {
         format: PixelFormat::Rgb,
         pixels: vec![0x80, 0x80, 0x80, 0xff, 0xff, 0xff].into(),
     };
-    let png = outer::encode(&pixels).unwrap();
+    let png = outer::encode(&pixels, whole(2, 1)).unwrap();
     let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new()).snapshot();
     // Four cells across, from the second column of the second row.
     let draw = ImageDraw {
@@ -70,8 +142,11 @@ fn ghostty_draws_the_desktops_image_over_its_placeholders() {
     };
     let mut images = Images::new(Outer::Kitty);
     let now = Instant::now();
-    assert_eq!(images.plan(&[draw], inner.cell_px, now).1, [draw.key]);
-    images.encoded(draw.key, Some(&png));
+    assert_eq!(
+        images.plan(&[draw], inner.cell_px, now).1,
+        [(draw.key, draw.source)]
+    );
+    images.encoded((draw.key, draw.source), Some(&png));
     let (cells, _) = images.plan(&[draw], inner.cell_px, now);
     assert!(matches!(cells[..], [ImageCells::Placeholder { .. }]));
 

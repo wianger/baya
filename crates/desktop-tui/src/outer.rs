@@ -5,15 +5,19 @@
 //!   Ghostty draw images over placeholder cells, which is what a pane
 //!   needs: the image moves and is cut with its cells, and never covers
 //!   the desktop's own text.
-//! - There, each image goes once (PNG, encoded off the loop, quiet) under
-//!   a 24-bit ID, with a virtual placement for each size and part of it
-//!   drawn; its cells are placeholders, the image's ID in their colour,
-//!   the placement's in their underline colour, row and column in two
-//!   diacritics. Only cells the program left blank take them.
+//! - There, each part of an image drawn goes once (cut out here, PNG,
+//!   encoded off the loop, quiet) under a 24-bit ID: a virtual placement
+//!   shows its image whole, whatever part it names. Each size drawn is a
+//!   placement of its own; its cells are placeholders, the image's ID in
+//!   their colour, the placement's in their underline colour, row and
+//!   column in two diacritics. Only cells the program left blank take
+//!   them.
 //! - Elsewhere, an image is a dim `[img 800×600]` on its blank cells, in a
 //!   box when it has room.
-//! - An image no longer drawn for [`KEEP`] is deleted from the terminal;
-//!   every image sent is deleted when the desktop ends, even in a panic.
+//! - An image no longer drawn for [`KEEP`] is deleted from the terminal,
+//!   and past [`SENT_BYTES`] or [`SENT_COUNT`] the least recently drawn
+//!   goes; every image sent is deleted when the desktop ends, even in a
+//!   panic.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -23,7 +27,7 @@ use base64::Engine as _;
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::bulk::image_fits;
 use core_schema::ids::ImageKey;
-use core_schema::term::{CellPx, CellRect, ImageDraw, Row, TermSnapshot};
+use core_schema::term::{CellPx, CellRect, ImageDraw, ImageRect, Row, TermSnapshot};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
@@ -38,6 +42,21 @@ pub const PROBE_WAIT: Duration = Duration::from_millis(200);
 
 /// How long an image no longer drawn stays in the terminal.
 pub const KEEP: Duration = Duration::from_secs(10);
+/// The most PNG bytes kept in the terminal.
+pub const SENT_BYTES: usize = 64 << 20;
+/// The most images kept in the terminal.
+pub const SENT_COUNT: usize = 64;
+
+/// An image as the outer terminal has it: a key, and the part of it.
+pub type Part = (ImageKey, ImageRect);
+
+fn part_of(draw: &ImageDraw) -> Part {
+    (draw.key, draw.source)
+}
+
+fn rect_key(r: ImageRect) -> [u32; 4] {
+    [r.x, r.y, r.width, r.height]
+}
 
 /// How images show on the terminal the desktop runs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,13 +135,15 @@ fn delete(id: u32) -> Vec<u8> {
 struct Sent {
     id: u32,
     seen: Instant,
+    bytes: usize,
 }
 
 /// The images of the watched terminal on the outer one.
 pub struct Images {
     outer: Outer,
-    sent: HashMap<ImageKey, Sent>,
-    encoding: HashSet<ImageKey>,
+    sent: HashMap<(ImageKey, [u32; 4]), Sent>,
+    sent_bytes: usize,
+    encoding: HashSet<(ImageKey, [u32; 4])>,
     /// Too large, or not to be read: shown as labels.
     refused: HashSet<ImageKey>,
     placements: HashMap<(ImageKey, [u32; 4], u16, u16), u32>,
@@ -146,6 +167,7 @@ impl Images {
         Self {
             outer,
             sent: HashMap::new(),
+            sent_bytes: 0,
             encoding: HashSet::new(),
             refused: HashSet::new(),
             placements: HashMap::new(),
@@ -155,14 +177,14 @@ impl Images {
         }
     }
 
-    /// The cells of `images`, drawn on cells `cell_px` big, and the images
+    /// The cells of `images`, drawn on cells `cell_px` big, and the parts
     /// to encode for [`Images::encoded`] before they can show.
     pub fn plan(
         &mut self,
         images: &[ImageDraw],
         cell_px: CellPx,
         now: Instant,
-    ) -> (Vec<ImageCells>, Vec<ImageKey>) {
+    ) -> (Vec<ImageCells>, Vec<Part>) {
         let (mut cells, mut encode) = (Vec::new(), Vec::new());
         for draw in images.iter().filter(|d| d.is_valid()) {
             let label = ImageCells::Label {
@@ -174,9 +196,10 @@ impl Images {
                 cells.push(label);
                 continue;
             }
-            let Some(sent) = self.sent.get_mut(&draw.key) else {
-                if self.encoding.insert(draw.key) {
-                    encode.push(draw.key);
+            let (key, rect) = part_of(draw);
+            let Some(sent) = self.sent.get_mut(&(key, rect_key(rect))) else {
+                if self.encoding.insert((key, rect_key(rect))) {
+                    encode.push((key, rect));
                 }
                 continue;
             };
@@ -211,8 +234,7 @@ impl Images {
             return None;
         }
         let (cols, rows) = (u16::try_from(cols).ok()?, u16::try_from(rows).ok()?);
-        let s = draw.source;
-        let which = (draw.key, [s.x, s.y, s.width, s.height], cols, rows);
+        let which = (draw.key, rect_key(draw.source), cols, rows);
         let placement = if let Some(p) = self.placements.get(&which) {
             *p
         } else {
@@ -220,11 +242,7 @@ impl Images {
             let p = self.next_placement;
             self.placements.insert(which, p);
             self.out.extend(
-                format!(
-                    "\x1b_Ga=p,U=1,i={id},p={p},c={cols},r={rows},x={},y={},w={},h={},q=2\x1b\\",
-                    s.x, s.y, s.width, s.height
-                )
-                .into_bytes(),
+                format!("\x1b_Ga=p,U=1,i={id},p={p},c={cols},r={rows},q=2\x1b\\").into_bytes(),
             );
             p
         };
@@ -235,9 +253,10 @@ impl Images {
         ))
     }
 
-    /// `key` encoded as `png`, or `None` when it will not be: sent now.
-    pub fn encoded(&mut self, key: ImageKey, png: Option<&[u8]>) {
-        if !self.encoding.remove(&key) {
+    /// `part` encoded as `png`, or `None` when it will not be: sent now.
+    pub fn encoded(&mut self, (key, rect): Part, png: Option<&[u8]>) {
+        let which = (key, rect_key(rect));
+        if !self.encoding.remove(&which) {
             return;
         }
         let Some(png) = png else {
@@ -263,42 +282,63 @@ impl Images {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id);
         self.sent.insert(
-            key,
+            which,
             Sent {
                 id,
                 seen: Instant::now(),
+                bytes: png.len(),
             },
         );
+        self.sent_bytes += png.len();
+        self.trim(which);
+    }
+
+    /// Lets the least recently drawn go while past [`SENT_BYTES`] or
+    /// [`SENT_COUNT`], sparing `fresh`.
+    fn trim(&mut self, fresh: (ImageKey, [u32; 4])) {
+        while self.sent_bytes > SENT_BYTES || self.sent.len() > SENT_COUNT {
+            let oldest = self
+                .sent
+                .iter()
+                .filter(|(w, _)| **w != fresh)
+                .min_by_key(|(_, s)| s.seen)
+                .map(|(w, _)| *w);
+            let Some(oldest) = oldest else {
+                return;
+            };
+            self.drop_image(oldest);
+        }
     }
 
     /// Deletes what has not been drawn for [`KEEP`].
     fn forget(&mut self, now: Instant) {
-        let old: Vec<ImageKey> = self
+        let old: Vec<(ImageKey, [u32; 4])> = self
             .sent
             .iter()
             .filter(|(_, s)| now.duration_since(s.seen) >= KEEP)
-            .map(|(k, _)| *k)
+            .map(|(w, _)| *w)
             .collect();
-        for key in old {
-            self.drop_image(key);
+        for which in old {
+            self.drop_image(which);
         }
     }
 
-    fn drop_image(&mut self, key: ImageKey) {
-        if let Some(sent) = self.sent.remove(&key) {
+    fn drop_image(&mut self, which: (ImageKey, [u32; 4])) {
+        if let Some(sent) = self.sent.remove(&which) {
+            self.sent_bytes -= sent.bytes;
             self.out.extend(delete(sent.id));
             SENT.lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&sent.id);
         }
-        self.placements.retain(|(k, ..), _| *k != key);
+        self.placements.retain(|(k, r, ..), _| (*k, *r) != which);
     }
 
     /// Another terminal is watched: every image goes.
     pub fn clear(&mut self) {
-        let keys: Vec<ImageKey> = self.sent.keys().copied().collect();
-        for key in keys {
-            self.drop_image(key);
+        let all: Vec<(ImageKey, [u32; 4])> = self.sent.keys().copied().collect();
+        for which in all {
+            self.drop_image(which);
         }
         self.encoding.clear();
         self.refused.clear();
@@ -315,12 +355,22 @@ fn next_id(id: u32) -> u32 {
     if id >= 0x00FF_FFFF { 1 } else { id + 1 }
 }
 
-/// `pixels` as a PNG, quickly; `None` when it is too large to send.
+/// The part `rect` of `pixels`, as a PNG, quickly; `None` when it is too
+/// large to send or not in the image.
 #[must_use]
-pub fn encode(pixels: &TermPixels) -> Option<Vec<u8>> {
+pub fn encode(pixels: &TermPixels, rect: ImageRect) -> Option<Vec<u8>> {
     if !image_fits(pixels.width, pixels.height) {
         return None;
     }
+    let whole =
+        rect.x == 0 && rect.y == 0 && rect.width == pixels.width && rect.height == pixels.height;
+    let cut;
+    let pixels = if whole {
+        pixels
+    } else {
+        cut = crop(pixels, rect)?;
+        &cut
+    };
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
     encoder.set_color(match pixels.format {
@@ -335,6 +385,29 @@ pub fn encode(pixels: &TermPixels) -> Option<Vec<u8>> {
     writer.write_image_data(&pixels.pixels).ok()?;
     writer.finish().ok()?;
     Some(out)
+}
+
+/// The part `rect` of `pixels`, cut to the image; `None` if none of it is.
+fn crop(pixels: &TermPixels, rect: ImageRect) -> Option<TermPixels> {
+    let right = rect.x.checked_add(rect.width)?.min(pixels.width);
+    let bottom = rect.y.checked_add(rect.height)?.min(pixels.height);
+    if rect.x >= right || rect.y >= bottom {
+        return None;
+    }
+    let channels = pixels.format.channels();
+    let line = pixels.width as usize * channels;
+    let (from, to) = (rect.x as usize * channels, right as usize * channels);
+    let mut out = Vec::with_capacity((to - from) * (bottom - rect.y) as usize);
+    for y in rect.y..bottom {
+        let start = y as usize * line;
+        out.extend_from_slice(pixels.pixels.get(start + from..start + to)?);
+    }
+    Some(TermPixels {
+        width: right - rect.x,
+        height: bottom - rect.y,
+        format: pixels.format,
+        pixels: out.into(),
+    })
 }
 
 /// Whether the cell at `col` of `row` holds nothing the program drew.
