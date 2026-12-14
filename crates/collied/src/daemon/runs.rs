@@ -89,8 +89,11 @@ fn fingerprint(new: &NewRun) -> [u8; 32] {
 
 /// Reads the runs kept at the last stop. A member that had not started
 /// then never will: it failed, and its worktree, if it got one but no
-/// session, is thrown away. A run whose members' sessions are all deleted
-/// is forgotten.
+/// session, is thrown away. A member whose session began is what its log
+/// says: given its prompt if the log has it (the run's prompt is the only
+/// one a member's new session ever gets), else stopped before it was
+/// given; nothing is given again. A run whose members' sessions are all
+/// deleted is forgotten.
 pub(super) async fn recover(
     root: &StoreRoot,
     store: &SqliteRunStore,
@@ -103,6 +106,17 @@ pub(super) async fn recover(
             let has_log = root.session_path(member.session).exists();
             let why = match member.stage {
                 Stage::Waiting => "the host stopped before it started",
+                Stage::Started if has_log => match prompted(root, member.session).await {
+                    Ok(true) => {
+                        member.stage = Stage::Prompted;
+                        changed = true;
+                        continue;
+                    }
+                    Ok(false) => "the host stopped before its prompt was given",
+                    Err(_) => {
+                        "the host stopped while its prompt was given; whether it was cannot be read"
+                    }
+                },
                 Stage::Started => "the host stopped before its prompt was given",
                 _ => continue,
             };
@@ -139,6 +153,17 @@ pub(super) async fn recover(
         );
     }
     Ok(runs)
+}
+
+/// Whether `session`'s log has a prompt in it: one taken, queued or begun.
+async fn prompted(root: &StoreRoot, session: SessionId) -> Result<bool, String> {
+    let store = SqliteEventStore::open(root, session, Access::Reader).map_err(|e| e.to_string())?;
+    let log = store_sqlite::read_all(&store)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(log
+        .iter()
+        .any(|p| matches!(p.event, Event::TurnStarted { .. } | Event::PromptQueued(_))))
 }
 
 /// Whether a run has nothing left to show: settled, and every member
@@ -774,8 +799,17 @@ mod tests {
         git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
         let store = SqliteRunStore::open(&root).unwrap();
 
-        let midway = kept(1, vec![Stage::Waiting, Stage::Started, Stage::Prompted]);
-        let [waiting, started, prompted] = [0, 1, 2].map(|i| midway.run.members[i].session);
+        let midway = kept(
+            1,
+            vec![
+                Stage::Waiting,
+                Stage::Started,
+                Stage::Prompted,
+                Stage::Started,
+            ],
+        );
+        let [waiting, started, prompted, given] =
+            [0, 1, 2, 3].map(|i| midway.run.members[i].session);
         let from = vcs::start_point(&repo, None).unwrap();
         launch::worktree(root.path(), waiting, &repo, &from).unwrap();
         let tree = launch::worktree_dir(root.path(), waiting);
@@ -789,13 +823,37 @@ mod tests {
             source: None,
         };
         drop(SqliteEventStore::create(&root, &origin).unwrap());
+        // The host stopped once the worker had taken its prompt.
+        let mut taken = origin.clone();
+        taken.session = given;
+        let log = SqliteEventStore::create(&root, &taken).unwrap();
+        let turn = core_schema::event::Persisted {
+            created_seq: core_schema::ids::Seq(1),
+            updated_seq: core_schema::ids::Seq(1),
+            event: Event::TurnStarted {
+                turn: core_schema::ids::TurnId(1),
+                at: UnixMillis(1),
+            },
+        };
+        let meta = core_ports::SessionMeta {
+            fence_epoch: core_schema::ids::FenceEpoch(1),
+            acp_version: 2,
+            agent_session: None,
+            next_seq: core_schema::ids::Seq(2),
+            turn: core_schema::ids::TurnId(1),
+            updated_at: UnixMillis(1),
+        };
+        core_ports::EventStore::write(&log, vec![turn], meta)
+            .await
+            .unwrap();
+        drop(log);
         let spent = kept(2, vec![Stage::Prompted, failed(true)]);
         let never = kept(3, vec![failed(false), Stage::Cancelled]);
         for run in [&midway, &spent, &never] {
             store.put(run.clone()).await.unwrap();
         }
 
-        let exists = |s: SessionId| s == started || s == prompted;
+        let exists = |s: SessionId| s == started || s == prompted || s == given;
         let runs = recover(&root, &store, exists).await.unwrap();
         assert_eq!(
             runs.keys().copied().collect::<Vec<_>>(),
@@ -819,6 +877,8 @@ mod tests {
                     why: "the host stopped before its prompt was given".to_owned(),
                     started: true
                 },
+                Stage::Prompted,
+                // Its log has the prompt: given, and not given again.
                 Stage::Prompted,
             ]
         );
