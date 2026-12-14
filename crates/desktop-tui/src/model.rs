@@ -104,6 +104,8 @@ pub struct Shell {
     pub screen: Option<TermSnapshot>,
     /// Why it can no longer be watched, once it cannot.
     pub ended: Option<String>,
+    /// Where its screen's images go.
+    pub images: Vec<crate::outer::ImageCells>,
 }
 
 /// Whether a session's worker can be reached.
@@ -992,6 +994,7 @@ impl Desk {
                     term,
                     screen: None,
                     ended: None,
+                    images: Vec::new(),
                 });
                 return vec![Effect::Attach(term)];
             }
@@ -1040,6 +1043,7 @@ impl Desk {
                     term,
                     screen: None,
                     ended: None,
+                    images: Vec::new(),
                 });
                 return vec![Effect::Attach(term)];
             }
@@ -1063,6 +1067,13 @@ impl Desk {
     pub fn screen(&mut self, term: TermId, screen: TermSnapshot) {
         if let Some(shell) = self.shell.as_mut().filter(|s| s.term == term) {
             shell.screen = Some(screen);
+        }
+    }
+
+    /// Where the images of `term`'s screen go.
+    pub fn screen_images(&mut self, term: TermId, images: Vec<crate::outer::ImageCells>) {
+        if let Some(shell) = self.shell.as_mut().filter(|s| s.term == term) {
+            shell.images = images;
         }
     }
 

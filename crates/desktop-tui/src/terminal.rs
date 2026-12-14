@@ -113,6 +113,7 @@ pub(crate) fn pane(frame: &mut Frame, desk: &Desk, area: Rect) -> Option<(u16, u
     frame.render_widget(block, area);
     if let Some(screen) = &shell.screen {
         paint(frame.buffer_mut(), inner, screen);
+        crate::outer::paint(frame.buffer_mut(), inner, screen, &shell.images);
         let cursor = screen.cursor;
         if focused
             && shell.ended.is_none()

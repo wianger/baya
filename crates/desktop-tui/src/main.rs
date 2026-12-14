@@ -15,6 +15,7 @@ use core_schema::ids::{DeviceId, PromptId, SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
 use desktop_tui::feed::{self, Feed, Update};
 use desktop_tui::model::{Desk, Effect};
+use desktop_tui::outer::{self, Images, Outer};
 use desktop_tui::shells::{News, Shells};
 use desktop_tui::view;
 use ipc_local::LocalIpc;
@@ -90,7 +91,8 @@ fn main() -> ExitCode {
     };
     let mut terminal = ratatui::init();
     let modes = Modes::enter();
-    let result = runtime.block_on(run(&mut terminal, root, host, hc));
+    let outer = probe();
+    let result = runtime.block_on(run(&mut terminal, root, host, hc, outer));
     drop(modes);
     ratatui::restore();
     match result {
@@ -137,6 +139,9 @@ impl Modes {
             return;
         }
         let mut out = std::io::stdout();
+        // The images sent go while the screen they are on is still shown.
+        let _ = out.write_all(&outer::delete_all());
+        let _ = out.flush();
         if KITTY_ON.swap(false, Ordering::SeqCst) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
@@ -148,6 +153,52 @@ impl Drop for Modes {
     fn drop(&mut self) {
         Self::leave();
     }
+}
+
+/// How the terminal the desktop runs in shows images: asked before any
+/// key is read, its answers drained (keys typed meanwhile go with them).
+#[cfg(unix)]
+fn probe() -> Outer {
+    use std::io::Read as _;
+    let mut out = std::io::stdout();
+    if out
+        .write_all(outer::PROBE)
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return Outer::Text;
+    }
+    let stdin = rustix::stdio::stdin();
+    let until = std::time::Instant::now() + outer::PROBE_WAIT;
+    let mut replies = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let Ok(timeout) = rustix::event::Timespec::try_from(left) else {
+            return Outer::Text;
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &stdin,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(n) if n > 0 => {}
+            _ => return outer::probed(&replies).unwrap_or(Outer::Text),
+        }
+        let mut chunk = [0u8; 256];
+        match std::io::stdin().lock().read(&mut chunk) {
+            Ok(0) | Err(_) => return Outer::Text,
+            Ok(n) => replies.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(found) = outer::probed(&replies) {
+            return found;
+        }
+    }
+}
+
+/// Windows' console has no Kitty graphics placeholders.
+#[cfg(not(unix))]
+fn probe() -> Outer {
+    Outer::Text
 }
 
 fn now() -> UnixMillis {
@@ -178,6 +229,8 @@ enum Happened {
     },
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
+    /// An image of a terminal encoded to send, or `None` when it will not be.
+    Encoded(TermId, core_schema::ids::ImageKey, Option<Vec<u8>>),
 }
 
 /// The fastest the desktop redraws: 60 times a second.
@@ -202,6 +255,7 @@ async fn run(
     root: PathBuf,
     host: Option<DeviceId>,
     hc: PathBuf,
+    outer: Outer,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Happened>();
     let keys = tx.clone();
@@ -244,12 +298,31 @@ async fn run(
     let mut links: std::collections::BTreeMap<SessionId, Link> = std::collections::BTreeMap::new();
     let outside = Outside { feed, host, tx };
     let finder = std::sync::Arc::new(host_files::Finder::new());
+    let mut images = Images::new(outer);
     loop {
         if let Some(w) = watched.as_mut().filter(|w| w.dirty)
             && let Some(engine) = w.engine.as_mut()
         {
-            desk.screen(w.term, engine.snapshot());
+            let screen = engine.snapshot();
+            let now = std::time::Instant::now();
+            let (cells, encode) = images.plan(&screen.images, screen.cell_px, now);
+            for key in encode {
+                let (tx, term) = (outside.tx.clone(), w.term);
+                let pixels = engine.image(key);
+                tokio::task::spawn_blocking(move || {
+                    let png = pixels.as_ref().and_then(outer::encode);
+                    let _ = tx.send(Happened::Encoded(term, key, png));
+                });
+            }
+            desk.screen_images(w.term, cells);
+            desk.screen(w.term, screen);
             w.dirty = false;
+        }
+        let sent = images.take_output();
+        if !sent.is_empty() {
+            let out = terminal.backend_mut();
+            out.write_all(&sent).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
         }
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
@@ -346,11 +419,19 @@ async fn run(
                     desk.files(asked, roots, found);
                     Vec::new()
                 }
+                Happened::Encoded(term, key, png) => {
+                    if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
+                        images.encoded(key, png.as_deref());
+                        w.dirty = true;
+                    }
+                    Vec::new()
+                }
             };
             for effect in effects {
                 match effect {
                     Effect::Attach(term) => {
                         shells.attach(term);
+                        images.clear();
                         watched = Some(Watched {
                             term,
                             engine: None,

@@ -21,6 +21,7 @@ core-reducer = { path = "../core-reducer" }
 core-schema = { path = "../core-schema" }
 ipc-local = { path = "../ipc-local" }
 getrandom = { version = "0.4", features = ["std"] }
+png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
 similar = { version = "2.7", features = ["unicode"] }
@@ -32,6 +33,9 @@ unicode-segmentation = "1.12"
 unicode-width = "0.2"
 vcs = { path = "../vcs" }
 
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "event", "stdio"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
