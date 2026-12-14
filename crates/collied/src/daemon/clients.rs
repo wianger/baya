@@ -180,6 +180,10 @@ where
         row.updated_at = UnixMillis(now_ms());
         match &persisted.event {
             Event::StateUpdate(StateField::Title(title)) => row.title.clone_from(title),
+            // The worker has the agent's session open, and its log says
+            // which: indexed now, so no import makes a second session of
+            // it, rather than once a turn has ended.
+            Event::StateUpdate(StateField::Agent(_)) => self.index_session(session),
             Event::TurnStarted { .. }
             | Event::TurnEnded { .. }
             | Event::PromptQueued(_)
@@ -378,6 +382,10 @@ where
         // live workers first.
         let command = self.agent_command(&agent)?;
         let key = (agent.clone(), agent_session.clone());
+        if let Some(&session) = self.imported.get(&key) {
+            self.reply(peer, id, Reply::Created { session });
+            return Ok(());
+        }
         if !self.importing.insert(key.clone()) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
@@ -425,6 +433,7 @@ where
             Err(why) => return self.reply(peer, id, Reply::Refused(why)),
         };
         let session = launch.session;
+        self.imported.insert(key, session);
         self.members.insert(session, Member::from_origin(&origin));
         self.appeared(session, origin.created_at);
         let me = self.me(session);

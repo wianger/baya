@@ -555,6 +555,10 @@ pub struct Daemon<I> {
     /// The agent sessions being imported, as `(agent, agent session)`:
     /// one import of each at a time.
     importing: BTreeSet<(String, String)>,
+    /// The sessions imports made while this daemon runs, by the agent's
+    /// session: found even when indexing one failed (the index is rebuilt
+    /// from the logs at the next start).
+    imported: BTreeMap<(String, String), SessionId>,
     /// The sessions being landed or discarded: nothing else of them runs
     /// meanwhile.
     closing: BTreeSet<SessionId>,
@@ -697,6 +701,7 @@ pub async fn open<I>(
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
         importing: BTreeSet::new(),
+        imported: BTreeMap::new(),
         closing: BTreeSet::new(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -51,8 +51,18 @@ fn kept() -> Kept {
 }
 
 fn ask(protocol: Protocol, logs: Arc<Mutex<Vec<Log>>>, agent_session: &str) -> Ask {
+    ask_marked(protocol, logs, agent_session, None)
+}
+
+fn ask_marked(
+    protocol: Protocol,
+    logs: Arc<Mutex<Vec<Log>>>,
+    agent_session: &str,
+    replay_marks: Option<u8>,
+) -> Ask {
     let script = Script {
         kept: vec![kept()],
+        replay_marks,
         ..Script::default()
     };
     Ask {
@@ -167,5 +177,24 @@ async fn a_session_the_agent_cannot_open_is_not_imported() {
         .await;
         let why = failed.expect_err("an import of nothing");
         assert!(why.contains("no such session"), "{protocol:?}: {why}");
+    }
+}
+
+/// A v2 replay is whole only once the agent says so, once: without the
+/// marker, or with two, nothing is imported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_not_marked_complete_once_is_not_imported() {
+    for marks in [0, 2] {
+        let clock = ManualClock::new(UnixMillis(1_000));
+        let blobs = MemBlobStore::new(clock.clone());
+        let failed = import(
+            ask_marked(Protocol::V2, Arc::default(), "theirs", Some(marks)),
+            &blobs,
+            &clock,
+            Arc::new(SeqRng::new(7)),
+        )
+        .await;
+        let why = failed.expect_err("an unmarked replay imported");
+        assert!(why.contains("replay was complete"), "{marks}: {why}");
     }
 }

@@ -264,10 +264,21 @@ async fn run(
     let mut held: BTreeMap<AgentApproval, Responder<v2::RequestPermissionResponse>> =
         BTreeMap::new();
     let mut commands = shared.commands.lock().await;
+    // An import's history ends with exactly one replay marker: without it
+    // the replay may be cut short, and nothing is made of it.
+    let mut replays = 0u32;
     loop {
         if inbox.is_empty()
             && let Some(ready) = ready.take()
         {
+            if importing && replays != 1 {
+                let why = if replays == 0 {
+                    "the agent did not say its replay was complete"
+                } else {
+                    "the agent said its replay was complete more than once"
+                };
+                return Err(Error::internal_error().data(why));
+            }
             shared.send(ready);
         }
         tokio::select! {
@@ -354,7 +365,15 @@ async fn run(
                 let Some(message) = message else { continue };
                 let mut blobs = Blobs::default();
                 let events = match message {
-                    Inbound::Notification(n) => notification(&mapper, &n, &mut blobs),
+                    // Importing, what comes after the replay is not history.
+                    Inbound::Notification(n) if importing && ready.is_some() && replays > 0 => {
+                        replays += u32::from(replay_complete(&n));
+                        Vec::new()
+                    }
+                    Inbound::Notification(n) => {
+                        replays += u32::from(replay_complete(&n));
+                        notification(&mapper, &n, &mut blobs)
+                    }
                     Inbound::Permission(asked) => {
                         let (request, responder) = *asked;
                         let handle = shared.handle();
@@ -384,6 +403,15 @@ async fn run(
             }
         }
     }
+}
+
+/// Whether `n` says the agent's replay of a session's history is done.
+fn replay_complete(n: &UntypedMessage) -> bool {
+    n.method == "session/update"
+        && n.params
+            .pointer("/update/sessionUpdate")
+            .and_then(|v| v.as_str())
+            == Some("replay_complete")
 }
 
 fn notification(mapper: &Mapper, n: &UntypedMessage, blobs: &mut Blobs) -> Vec<Canonical> {

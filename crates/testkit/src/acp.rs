@@ -42,6 +42,9 @@ pub struct Script {
     /// Its prompts take only text and links: no images, audio or
     /// embedded files.
     pub text_only: bool,
+    /// As v2, how many times it says a replay is complete when it is not
+    /// once (as ACP has it): `Some(0)` never, `Some(2)` twice.
+    pub replay_marks: Option<u8>,
 }
 
 /// A session the fake keeps itself.
@@ -430,8 +433,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Agent<'_, R, W> {
                 self.step(step).await?;
             }
             if self.protocol == Protocol::V2 {
-                self.update(json!({ "sessionUpdate": "replay_complete" }))
-                    .await?;
+                for _ in 0..self.script.replay_marks.unwrap_or(1) {
+                    self.update(json!({ "sessionUpdate": "replay_complete" }))
+                        .await?;
+                }
             }
         }
         let mut result = self.session_setup();
