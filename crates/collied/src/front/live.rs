@@ -38,10 +38,14 @@ where
             Err(why) => break Err(why),
         };
         match up {
-            LiveUp::Watch { session, after } => {
+            LiveUp::Watch {
+                session,
+                after,
+                watch,
+            } => {
                 let (ipc, workers, tx) = (ipc.clone(), workers.clone(), pipe.tx.clone());
                 let task = tokio::spawn(async move {
-                    let why = match follow(&ipc, &workers, session, after, &tx).await {
+                    let why = match follow(&ipc, &workers, (session, watch), after, &tx).await {
                         Followed::ClientGone => return,
                         Followed::Ended(why) => why,
                     };
@@ -51,7 +55,12 @@ where
                     } else {
                         Ending::Stopped
                     };
-                    send(&tx, &LiveDown::Ended { session, ending }).await;
+                    let ended = LiveDown::Ended {
+                        session,
+                        watch,
+                        ending,
+                    };
+                    send(&tx, &ended).await;
                 });
                 if let Some(old) = watches.insert(session, task.abort_handle()) {
                     old.abort();
@@ -88,12 +97,13 @@ async fn live(workers: &Path, session: SessionId) -> bool {
     )
 }
 
-/// Passes on what `session`'s worker sends a subscriber from `after`,
-/// until the connection or the client's channel ends.
+/// Passes on what `session`'s worker sends a subscriber from `after`, for
+/// the client's watch `watch`, until the connection or the client's
+/// channel ends.
 async fn follow<I>(
     ipc: &I,
     workers: &Path,
-    session: SessionId,
+    (session, watch): (SessionId, u32),
     after: Seq,
     tx: &mpsc::Sender<Vec<u8>>,
 ) -> Followed
@@ -101,7 +111,7 @@ where
     I: WorkerIpc,
     I::Stream: 'static,
 {
-    match following(ipc, workers, session, after, tx).await {
+    match following(ipc, workers, (session, watch), after, tx).await {
         Ok(()) => Followed::ClientGone,
         Err(why) => Followed::Ended(why),
     }
@@ -111,7 +121,7 @@ where
 async fn following<I>(
     ipc: &I,
     workers: &Path,
-    session: SessionId,
+    (session, watch): (SessionId, u32),
     after: Seq,
     tx: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), String>
@@ -149,11 +159,19 @@ where
             return Err("the worker closed the connection".to_owned());
         };
         let down = match codec::decode::<FromWorker>(&frame).map_err(|e| e.to_string())? {
-            FromWorker::Live(body) => LiveDown::Frame(Box::new(LiveFrame { session, body })),
+            FromWorker::Live(body) => LiveDown::Frame(Box::new(LiveFrame {
+                session,
+                watch,
+                body,
+            })),
             FromWorker::Reply {
                 id: 0,
                 outcome: Ok(WorkerReply::CaughtUp { seq }),
-            } => LiveDown::CaughtUp { session, seq },
+            } => LiveDown::CaughtUp {
+                session,
+                watch,
+                seq,
+            },
             FromWorker::Reply {
                 id: 0,
                 outcome: Err(e),

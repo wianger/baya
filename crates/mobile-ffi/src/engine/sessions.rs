@@ -67,6 +67,9 @@ struct Open {
     /// How long to wait before watching again after the next failed
     /// watch.
     rewatch: Duration,
+    /// The number of the watch asked for last: what comes for another
+    /// (replaced, or of the session opened before) is dropped.
+    watch: u32,
 }
 
 /// The first wait before watching a session again after its watch failed;
@@ -116,6 +119,8 @@ enum Bulk {
 pub(crate) struct Sessions {
     open: BTreeMap<(DeviceId, SessionId), Open>,
     next: u32,
+    /// The last watch number given: each watch, of any session, its own.
+    watches: u32,
     bulk: BTreeMap<(DeviceId, u32), Bulk>,
 }
 
@@ -138,6 +143,7 @@ impl<D: Dialer> State<D> {
                 dirty: true,
                 unsaved: Vec::new(),
                 rewatch: REWATCH_FIRST,
+                watch: 0,
             },
         );
         self.schedule_flush();
@@ -210,13 +216,18 @@ impl<D: Dialer> State<D> {
 
     /// Tails `session` live from the last event the phone has.
     fn watch(&mut self, host: DeviceId, session: SessionId) {
-        let Some(open) = self.sessions.open.get(&(host, session)) else {
+        self.sessions.watches = self.sessions.watches.wrapping_add(1);
+        let watch = self.sessions.watches;
+        let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
             return;
         };
+        open.watch = watch;
+        let after = open.seq;
         if let Some(link) = self.link(host) {
             let _ = link.live.send(LiveUp::Watch {
                 session,
-                after: open.seq,
+                after,
+                watch,
             });
         }
     }
@@ -466,11 +477,21 @@ impl<D: Dialer> State<D> {
     }
 
     pub(super) fn live(&mut self, host: DeviceId, down: LiveDown) {
-        let session = match &down {
-            LiveDown::Frame(frame) => frame.session,
-            LiveDown::CaughtUp { session, .. } | LiveDown::Ended { session, .. } => *session,
+        let (session, watch) = match &down {
+            LiveDown::Frame(frame) => (frame.session, frame.watch),
+            LiveDown::CaughtUp { session, watch, .. } | LiveDown::Ended { session, watch, .. } => {
+                (*session, *watch)
+            }
         };
-        let Some(open) = self.sessions.open.get_mut(&(host, session)) else {
+        // Only the watch asked for last: one replaced or of an earlier
+        // opening may still have frames on their way, past what the phone
+        // has synced.
+        let Some(open) = self
+            .sessions
+            .open
+            .get_mut(&(host, session))
+            .filter(|o| o.watch == watch)
+        else {
             return;
         };
         match down {

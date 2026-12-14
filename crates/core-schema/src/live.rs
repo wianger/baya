@@ -6,6 +6,10 @@
 //! then everything as it happens. History of a session that is not live
 //! comes from Bulk. Watching again resynchronizes, with a fresh
 //! [`LiveSnapshot`] of the message in flight.
+//!
+//! Each watch is numbered by the client, and everything sent for it
+//! carries that number: what is still on its way for a watch replaced or
+//! ended is told from what is for the one that followed it.
 
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
@@ -16,10 +20,11 @@ use crate::ids::{BlockId, MessageId, Seq, SessionId};
 /// What a client sends on Ch1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum LiveUp {
-    /// Replaces any earlier watch of the session.
+    /// Replaces any earlier watch of the session; `watch` numbers it.
     Watch {
         session: SessionId,
         after: Seq,
+        watch: u32,
     },
     Unwatch {
         session: SessionId,
@@ -33,12 +38,14 @@ pub enum LiveDown {
     /// Every event up to `seq` was sent; live ones follow.
     CaughtUp {
         session: SessionId,
+        watch: u32,
         seq: Seq,
     },
     /// The watch ended, for the reason `ending` gives. Nothing more comes
     /// for it until it is watched again.
     Ended {
         session: SessionId,
+        watch: u32,
         ending: Ending,
     },
 }
@@ -56,6 +63,8 @@ pub enum Ending {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct LiveFrame {
     pub session: SessionId,
+    /// The watch it is for.
+    pub watch: u32,
     pub body: LiveBody,
 }
 

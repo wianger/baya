@@ -63,20 +63,26 @@ async fn a_phone_tails_pages_and_moves_blobs() {
     live.send(&LiveUp::Watch {
         session,
         after: Seq(0),
+        watch: 7,
     })
     .await;
     let mut tailed = Vec::new();
     let caught_up = live
         .until(|down: LiveDown| match down {
             LiveDown::Frame(frame) => {
-                assert_eq!(frame.session, session);
+                // Each frame says which watch it is for.
+                assert_eq!((frame.session, frame.watch), (session, 7));
                 if let LiveBody::Event(event) = frame.body {
                     tailed.push(event.updated_seq);
                 }
                 None
             }
-            LiveDown::CaughtUp { session: s, seq } => {
-                assert_eq!(s, session);
+            LiveDown::CaughtUp {
+                session: s,
+                watch,
+                seq,
+            } => {
+                assert_eq!((s, watch), (session, 7));
                 Some(seq)
             }
             LiveDown::Ended { ending, .. } => panic!("the watch ended: {ending:?}"),
@@ -149,12 +155,13 @@ async fn watch_ends(phone: &mut Phone, live: &mut Stream, session: SessionId) {
     live.send(&LiveUp::Watch {
         session,
         after: Seq(0),
+        watch: 8,
     })
     .await;
-    let LiveDown::Ended { ending, .. } = live.recv().await else {
+    let LiveDown::Ended { ending, watch, .. } = live.recv().await else {
         panic!("a dead session was watched");
     };
-    assert_eq!(ending, core_schema::live::Ending::Stopped);
+    assert_eq!((ending, watch), (core_schema::live::Ending::Stopped, 8));
 }
 
 /// Pages through `session`'s log: small pages that say more follow, the
