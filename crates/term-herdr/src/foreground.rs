@@ -3,13 +3,43 @@
 //! working directory it cannot read, as sandboxed agents make theirs),
 //! the terminal's foreground process group read from `/proc`: its leader,
 //! or once the leader has gone, the newest member left.
+//!
+//! `/proc` is read off the async threads, once for all the terminals a
+//! list or an event brings; the walk of every process, needed only when
+//! a leader has gone, is kept for [`SCAN_KEPT`].
 
-use core_ports::Foreground;
+use core_ports::{Foreground, TermInfo};
 
-/// The foreground of a terminal whose program is `root` (while it runs),
-/// as hc `told` it.
-pub(crate) fn of(told: Option<Foreground>, root: Option<u32>) -> Option<Foreground> {
-    told.or_else(|| root.and_then(from_proc))
+/// How long a walk of `/proc` stands for the processes there.
+#[cfg(target_os = "linux")]
+const SCAN_KEPT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Fills in the foreground of every live terminal of `infos` hc told
+/// none for, from `/proc`.
+pub(crate) async fn fill(infos: &mut [TermInfo]) {
+    let roots: Vec<u32> = infos
+        .iter()
+        .filter(|t| t.foreground.is_none())
+        .filter_map(|t| t.pid)
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    let Ok(found) = tokio::task::spawn_blocking(move || {
+        roots
+            .into_iter()
+            .map(|root| (root, from_proc(root)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    })
+    .await
+    else {
+        return;
+    };
+    for info in infos.iter_mut().filter(|t| t.foreground.is_none()) {
+        if let Some(pid) = info.pid {
+            info.foreground = found.get(&pid).cloned().flatten();
+        }
+    }
 }
 
 /// What `/proc/<pid>/stat` says of a process that matters here.
@@ -54,10 +84,8 @@ fn from_proc(root: u32) -> Option<Foreground> {
         leader
     } else {
         // The leader has gone (`true | sleep 9`): the newest member left.
-        std::fs::read_dir("/proc")
-            .ok()?
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|pid| Some((pid, stat(pid)?)))
+        scan()
+            .iter()
             .filter(|(_, s)| member(s))
             .max_by_key(|(pid, s)| (s.started, *pid))?
             .0
@@ -79,6 +107,34 @@ fn from_proc(root: u32) -> Option<Foreground> {
     })
 }
 
+/// Every process of this machine, and its stat.
+#[cfg(target_os = "linux")]
+type Processes = std::sync::Arc<Vec<(u32, Stat)>>;
+
+/// Every process and its stat, walked at most every [`SCAN_KEPT`].
+#[cfg(target_os = "linux")]
+fn scan() -> Processes {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Instant;
+    static LAST: Mutex<Option<(Instant, Processes)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, all)) = &*last
+        && at.elapsed() < SCAN_KEPT
+    {
+        return all.clone();
+    }
+    let all: Processes = Arc::new(
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| Some((pid, stat(pid)?)))
+            .collect(),
+    );
+    *last = Some((Instant::now(), all.clone()));
+    all
+}
+
 #[cfg(not(target_os = "linux"))]
 fn from_proc(_: u32) -> Option<Foreground> {
     None
@@ -88,20 +144,40 @@ fn from_proc(_: u32) -> Option<Foreground> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hcs_word_wins_and_proc_reads_a_live_group() {
+    fn info(pid: Option<u32>, foreground: Option<Foreground>) -> TermInfo {
+        TermInfo {
+            id: core_schema::ids::TermId(1),
+            name: None,
+            argv: Vec::new(),
+            cwd: String::new(),
+            title: String::new(),
+            labels: std::collections::BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            status: None,
+            state: core_ports::TermState::Live,
+            pid,
+            foreground,
+        }
+    }
+
+    #[tokio::test]
+    async fn hcs_word_wins_and_proc_reads_a_live_group() {
         let told = Foreground {
             pid: 1,
             name: "vim".to_owned(),
             argv: vec!["vim".to_owned()],
             cwd: "/".to_owned(),
         };
-        assert_eq!(of(Some(told.clone()), Some(1)), Some(told));
-        assert_eq!(of(None, None), None);
+        let mut infos = [info(Some(1), Some(told.clone())), info(None, None)];
+        fill(&mut infos).await;
+        assert_eq!(infos[0].foreground, Some(told));
+        assert_eq!(infos[1].foreground, None);
         // This test's own process: no controlling terminal under cargo
         // (tpgid -1), or a group of its session.
-        let me = std::process::id();
-        if let Some(found) = of(None, Some(me)) {
+        let mut mine = [info(Some(std::process::id()), None)];
+        fill(&mut mine).await;
+        if let Some(found) = &mine[0].foreground {
             assert_ne!(found.name, "");
         }
     }

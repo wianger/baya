@@ -145,7 +145,7 @@ async fn the_engine_shows_what_hc_reads() {
     let mut viewer = Viewer {
         attached: runtime.attach(id, 0).await.unwrap(),
         // Whatever size it starts at, hc announces the real one first.
-        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new()),
+        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new(term_herdr::PROFILE)),
         fed: 0,
     };
 
@@ -209,7 +209,7 @@ async fn a_viewer_that_falls_behind_catches_up() {
             1,
             term_vt::Config {
                 scrollback: 0,
-                ..term_vt::Config::new()
+                ..term_vt::Config::new(term_herdr::PROFILE)
             },
         ),
         fed: 0,
@@ -269,7 +269,7 @@ async fn images_cross_hc_and_placeholders_survive_its_repaint() {
         .id;
     let mut viewer = Viewer {
         attached: runtime.attach(id, 0).await.unwrap(),
-        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new()),
+        vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new(term_herdr::PROFILE)),
         fed: 0,
     };
     tokio::time::timeout(PATIENCE, async {

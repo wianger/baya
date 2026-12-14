@@ -432,11 +432,13 @@ fn main() -> ExitCode {
             ..term_herdr::HcCommand::default()
         });
         let scrollback = daemon.config().terminal.scrollback_mib as usize * (1 << 20);
+        let profile = core_ports::TerminalRuntime::profile(&runtime);
         let engines: collied::front::vt::Engines = Arc::new(move |term, cols, rows| {
             // Random: rows numbered by an engine before a restart never
             // pass for this one's.
             let generation = getrandom::u64().expect("the OS provides randomness");
             let config = term_vt::Config {
+                profile,
                 scrollback,
                 generation,
                 capture: true,

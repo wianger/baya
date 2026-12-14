@@ -18,7 +18,7 @@ const BUDGET: usize = 64 << 10;
 
 #[test]
 fn a_screen_too_large_comes_in_parts_and_is_drawn_whole() {
-    let mut vt = GhosttyEngine::new(TermId(1), 200, 100, Config::new());
+    let mut vt = GhosttyEngine::new(TermId(1), 200, 100, Config::new(testkit::TERM_PROFILE));
     // Every cell a colour of its own beside its neighbours: no run is
     // longer than a cell, and the screen's styles are many.
     let mut screen = String::new();
@@ -53,7 +53,7 @@ fn a_screen_too_large_comes_in_parts_and_is_drawn_whole() {
 
 #[test]
 fn a_cells_text_is_cut_at_a_character() {
-    let mut vt = GhosttyEngine::new(TermId(1), 10, 2, Config::new());
+    let mut vt = GhosttyEngine::new(TermId(1), 10, 2, Config::new(testkit::TERM_PROFILE));
     vt.feed(format!("e{}", "\u{302}".repeat(40)).as_bytes());
     let snapshot = vt.snapshot();
     let first = &snapshot.lines[0].runs[0].cell.grapheme;

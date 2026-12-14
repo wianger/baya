@@ -66,7 +66,7 @@ pub(crate) async fn start_daemon_with(
             term,
             cols,
             rows,
-            term_vt::Config::new().capturing(),
+            term_vt::Config::new(testkit::TERM_PROFILE).capturing(),
         ))
     });
     let front = Front::new(

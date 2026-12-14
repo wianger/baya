@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use core_ports::{RunSpec, VtEngine as _};
+use core_ports::{RunSpec, TerminalRuntime as _, VtEngine as _};
 use core_schema::bulk::MAX_PATCH;
 use core_schema::collab::{ChangesSource, FileChange};
 use core_schema::event::Decision;
@@ -285,13 +285,12 @@ async fn run(
             }
         }
     });
-    let mut shells = Shells::start(
-        HerdrRuntime::new(HcCommand {
-            program: hc,
-            ..HcCommand::default()
-        }),
-        news_tx,
-    );
+    let runtime = HerdrRuntime::new(HcCommand {
+        program: hc,
+        ..HcCommand::default()
+    });
+    let profile = runtime.profile();
+    let mut shells = Shells::start(runtime, news_tx);
     let mut watched: Option<Watched> = None;
     let mut desk = Desk::default();
     let mut painter = view::Painter::default();
@@ -385,8 +384,12 @@ async fn run(
                             match w.engine.as_mut() {
                                 Some(engine) => engine.resize(cols, rows),
                                 None => {
-                                    w.engine =
-                                        Some(GhosttyEngine::new(term, cols, rows, Config::new()));
+                                    w.engine = Some(GhosttyEngine::new(
+                                        term,
+                                        cols,
+                                        rows,
+                                        Config::new(profile),
+                                    ));
                                 }
                             }
                             w.dirty = true;

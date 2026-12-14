@@ -29,10 +29,11 @@ mod images;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Once;
 
+pub use core_ports::TermProfile;
 use core_ports::{TermPixels, VtEngine};
 use core_schema::ids::{ImageKey, StyleId, TermId};
 use core_schema::term::{
-    Cell, CellPx, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, ImageDraw, Link,
+    Cell, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, ImageDraw, Link,
     MAX_CELL_TEXT, MAX_PAGE_ROWS, MAX_URI, PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style,
     StyleEntry, TermDiff, TermFrame, TermModes, TermRows, TermSnapshot, Underline,
 };
@@ -57,9 +58,11 @@ const COMPACT_AT: usize = 4096;
 /// when the cursor sits on a shell's prompt).
 const BEFORE_REPAINT: &[u8] = b"\x18\x1b[?1049l\x1b[H\x1b[J";
 
-/// How an engine keeps history.
+/// How an engine reads its terminal and keeps history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
+    /// What the terminal is like, as its runtime says.
+    pub profile: TermProfile,
     /// The most bytes of history kept; the oldest rows go first.
     pub scrollback: usize,
     /// The engine's first history generation: unique to it, so that rows
@@ -74,10 +77,12 @@ pub struct Config {
 }
 
 impl Config {
-    /// [`DEFAULT_SCROLLBACK`], from generation 0, keeping no captures.
+    /// For a terminal like `profile`: [`DEFAULT_SCROLLBACK`], from
+    /// generation 0, keeping no captures.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(profile: TermProfile) -> Self {
         Self {
+            profile,
             scrollback: DEFAULT_SCROLLBACK,
             generation: 0,
             capture: false,
@@ -92,19 +97,9 @@ impl Config {
     }
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// History kept unless configured otherwise: about 9,000 rows of 110
 /// columns (Ghostty takes 8 bytes a cell).
 pub const DEFAULT_SCROLLBACK: usize = 8 << 20;
-
-/// The cell size hc reports to programs (CSI 16t answers `6;20;10`):
-/// images are sized in these pixels, as the program computed them.
-pub const CELL_PX: (u32, u32) = (10, 20);
 
 /// Image storage per screen (primary, alternate). Uploads in progress
 /// count against it too.
@@ -467,15 +462,15 @@ impl GhosttyEngine {
             .expect(GHOSTTY)
             .set_kitty_image_from_shared_mem_allowed(false)
             .expect(GHOSTTY);
-        // herdr's terminals treat a grapheme cluster as one character
-        // (mode 2027, Ghostty's default) and come back to it after a full
-        // reset, where libghostty-vt's own default is off. Widths must
-        // match herdr's, or the screen tears.
+        // Widths must match the runtime's, or the screen tears: whether a
+        // grapheme cluster is one character (mode 2027), from the start
+        // and after a full reset.
         terminal
-            .set_default_mode(Mode::GRAPHEME_CLUSTER, true)
+            .set_default_mode(Mode::GRAPHEME_CLUSTER, config.profile.grapheme_clusters)
             .expect(GHOSTTY);
+        let cell = config.profile.cell_px;
         terminal
-            .resize(cols, rows, CELL_PX.0, CELL_PX.1)
+            .resize(cols, rows, cell.width.into(), cell.height.into())
             .expect(GHOSTTY);
         let revision = terminal.primary_history().expect(GHOSTTY).revision;
         let mut engine = Self {
@@ -513,7 +508,7 @@ impl GhosttyEngine {
             revision,
             image_iter: ImageIterator::new().expect(GHOSTTY),
             placement_iter: PlacementIterator::new().expect(GHOSTTY),
-            keys: images::Keys::new(config.capture),
+            keys: images::Keys::new(config.capture, cell),
             images: Vec::new(),
             images_changed_at: 0,
             placements_seen: None,
@@ -799,8 +794,9 @@ impl VtEngine for GhosttyEngine {
 
     fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = (cols.max(1), rows.max(1));
+        let cell = self.keys.cell();
         self.terminal
-            .resize(cols, rows, CELL_PX.0, CELL_PX.1)
+            .resize(cols, rows, cell.width.into(), cell.height.into())
             .expect(GHOSTTY);
         self.cols = cols;
         self.rows = rows;
@@ -835,10 +831,7 @@ impl VtEngine for GhosttyEngine {
             history: self.history,
             styles: self.styles.entries(Self::style_ids(&self.lines)),
             lines: self.lines.clone(),
-            cell_px: CellPx {
-                width: u16::try_from(CELL_PX.0).expect("a cell of at most u16 pixels"),
-                height: u16::try_from(CELL_PX.1).expect("a cell of at most u16 pixels"),
-            },
+            cell_px: self.keys.cell(),
             images: self.images.clone(),
         }
     }

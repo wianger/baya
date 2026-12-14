@@ -27,9 +27,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use core_ports::{
-    PortError, PortResult, RunSpec, TermExit, TermInfo, TermState, TermWait, TerminalRuntime,
+    PortError, PortResult, RunSpec, TermExit, TermInfo, TermProfile, TermState, TermWait,
+    TerminalRuntime,
 };
 use core_schema::ids::TermId;
+use core_schema::term::CellPx;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -176,15 +178,32 @@ fn with(id: TermId, extra: Value) -> PortResult<Value> {
     Ok(params)
 }
 
+/// What hc's terminals are like: it tells programs a cell is 10 by 20
+/// pixels (CSI 16t answers `6;20;10`), and treats a grapheme cluster as
+/// one character (mode 2027, Ghostty's default), after a full reset too.
+pub const PROFILE: TermProfile = TermProfile {
+    cell_px: CellPx {
+        width: 10,
+        height: 20,
+    },
+    grapheme_clusters: true,
+};
+
 impl TerminalRuntime for HerdrRuntime {
     type Attachment = HerdrAttachment;
     type Events = HerdrEvents;
+
+    fn profile(&self) -> TermProfile {
+        PROFILE
+    }
 
     async fn list(&self) -> PortResult<Vec<TermInfo>> {
         let result = self
             .call("terminal.list", json!({"all": true}), ANSWER)
             .await?;
-        wire::locals(result.get("terminals").cloned().unwrap_or(Value::Null))
+        let mut all = wire::locals(result.get("terminals").cloned().unwrap_or(Value::Null))?;
+        foreground::fill(&mut all).await;
+        Ok(all)
     }
 
     async fn run(&self, spec: RunSpec) -> PortResult<TermInfo> {
@@ -206,11 +225,15 @@ impl TerminalRuntime for HerdrRuntime {
         if !spec.argv.is_empty() {
             params["argv"] = json!(spec.argv);
         }
-        wire::local(self.call("terminal.run", params, ANSWER).await?)
+        let mut info = wire::local(self.call("terminal.run", params, ANSWER).await?)?;
+        foreground::fill(std::slice::from_mut(&mut info)).await;
+        Ok(info)
     }
 
     async fn get(&self, id: TermId) -> PortResult<TermInfo> {
-        wire::local(self.call("terminal.get", terminal(id)?, ANSWER).await?)
+        let mut info = wire::local(self.call("terminal.get", terminal(id)?, ANSWER).await?)?;
+        foreground::fill(std::slice::from_mut(&mut info)).await;
+        Ok(info)
     }
 
     async fn attach(&self, id: TermId, history: u32) -> PortResult<HerdrAttachment> {

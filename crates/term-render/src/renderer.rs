@@ -574,10 +574,13 @@ impl Worker {
 
     fn run(mut self, rx: &mpsc::Receiver<Cmd>) {
         loop {
+            // The phase change waited for, kept: computed again once it
+            // is past, the next one would be due, and none ever is.
+            let blink_at = self.blink_due();
             let due = if self.settle > 0 {
                 Some(Instant::now() + SETTLE)
             } else {
-                match (self.blink_due(), self.image_due) {
+                match (blink_at, self.image_due) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 }
@@ -605,7 +608,7 @@ impl Worker {
                     self.dirty = true;
                 }
                 None => {
-                    if self.blink_due().is_some_and(|due| due <= Instant::now()) {
+                    if blink_at.is_some_and(|at| at <= Instant::now()) {
                         self.blink();
                     }
                     if self.image_due.is_some_and(|due| due <= Instant::now()) {
@@ -1479,6 +1482,25 @@ mod tests {
         let past = (3 * w) as f32 + 1.0;
         assert_eq!(renderer.image_at(past, 1.0), None);
         assert_eq!(renderer.image_at(1.0, (2 * h) as f32 + 1.0), None);
+    }
+
+    /// An idle cursor that blinks, focused, goes off and on again.
+    #[test]
+    fn an_idle_cursor_blinks() {
+        let (renderer, pictures) = renderer();
+        renderer.focus(true);
+        let mut screen = screen(vec![line("", COLS); ROWS.into()], COLS, Vec::new());
+        screen.cursor.visible = true;
+        screen.cursor.blinking = true;
+        renderer.screen(Arc::new(screen));
+        let shown = settled(&pictures);
+        let wait = BLINK * 3;
+        let off = pictures
+            .recv_timeout(wait)
+            .expect("the cursor never blinked");
+        assert_ne!(off.pixels, shown.pixels);
+        let on = pictures.recv_timeout(wait).expect("the cursor stayed off");
+        assert_eq!(on.pixels, shown.pixels);
     }
 
     /// The last picture once none has come for a while.

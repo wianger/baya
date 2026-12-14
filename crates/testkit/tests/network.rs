@@ -184,25 +184,7 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         "{refused:?}"
     );
 
-    // Renamed and moved to another address: the phone linked hears the
-    // new name, and the host is found at the new address.
-    let moved = net.ip(6);
-    net.net.update("Hnet", |node| {
-        node.host_name = "hdesk".to_owned();
-        node.ips = vec![moved];
-    });
-    let Control::Notice(Notice::Welcome(welcome)) = kept.frame().await else {
-        panic!("no welcome under the new name");
-    };
-    assert_eq!(welcome.label, "hdesk");
-    let at = SocketAddr::new(moved, COLLIE_PORT).to_string();
-    daemon.expect(&format!("online {at}"));
-    says_it_joined(&root, "hdesk", at);
-    let mut found = Phone::connect(kept_node.ips[0], moved).await;
-    assert!(matches!(
-        found.frame().await,
-        Control::Notice(Notice::Welcome(_))
-    ));
+    let moved = renamed_and_moved(&net, &daemon, &root, (&mut kept, kept_node.ips[0])).await;
 
     // The host comes back as itself.
     daemon.process.kill();
@@ -215,6 +197,34 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
         again.frame().await,
         Control::Notice(Notice::Welcome(_))
     ));
+}
+
+/// Renamed and moved to another address: the phone linked hears the new
+/// name, and the host is found at the new address, which it returns.
+async fn renamed_and_moved(
+    net: &FakeNet,
+    daemon: &Daemon,
+    root: &std::path::Path,
+    (kept, from): (&mut Phone, IpAddr),
+) -> IpAddr {
+    let moved = net.ip(6);
+    net.net.update("Hnet", |node| {
+        "hdesk".clone_into(&mut node.host_name);
+        node.ips = vec![moved];
+    });
+    let Control::Notice(Notice::Welcome(welcome)) = kept.frame().await else {
+        panic!("no welcome under the new name");
+    };
+    assert_eq!(welcome.label, "hdesk");
+    let at = SocketAddr::new(moved, COLLIE_PORT).to_string();
+    daemon.expect(&format!("online {at}"));
+    says_it_joined(root, "hdesk", at);
+    let mut found = Phone::connect(from, moved).await;
+    assert!(matches!(
+        found.frame().await,
+        Control::Notice(Notice::Welcome(_))
+    ));
+    moved
 }
 
 #[tokio::test(flavor = "multi_thread")]

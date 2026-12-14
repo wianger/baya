@@ -11,7 +11,7 @@ use core_schema::term::{
 use term_vt::{Config, GhosttyEngine};
 
 fn engine(cols: u16, rows: u16) -> GhosttyEngine {
-    GhosttyEngine::new(TermId(1), cols, rows, Config::new())
+    GhosttyEngine::new(TermId(1), cols, rows, Config::new(testkit::TERM_PROFILE))
 }
 
 /// A `w`×`h` RGB image all of `grey`, base64, and its key.
@@ -281,7 +281,12 @@ fn captures_are_a_hosts_and_bounded_by_count() {
     drawing.snapshot();
     assert_eq!(drawing.captured().len(), 0);
 
-    let mut host = GhosttyEngine::new(TermId(2), 20, 5, Config::new().capturing());
+    let mut host = GhosttyEngine::new(
+        TermId(2),
+        20,
+        5,
+        Config::new(testkit::TERM_PROFILE).capturing(),
+    );
     for n in 0..400u32 {
         // One image replaced over and over, each a different grey.
         let (data, _) = rgb(1, 1, (n % 251) as u8);

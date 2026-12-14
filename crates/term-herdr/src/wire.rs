@@ -139,7 +139,11 @@ impl Terminal {
         };
         let live = matches!(state, TermState::Live);
         let pid = self.pid.filter(|_| live);
-        let foreground = crate::foreground::of(self.foreground.and_then(WireForeground::port), pid);
+        // What hc says; /proc fills in its silence, off the async threads.
+        let foreground = self
+            .foreground
+            .and_then(WireForeground::port)
+            .filter(|_| live);
         Ok(Some(TermInfo {
             id,
             name: self.name,

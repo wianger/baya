@@ -13,16 +13,19 @@
 //!   once it came is not decoded.
 //! - Decoded off the engine's task, to fit the view's long side; kept,
 //!   decoded, within [`DECODED`], the least recently given going first.
-//! - What a host said is gone, for a terminal, is not asked again for
-//!   [`GONE_FOR`], nor until its link is made again (the terminal may draw
-//!   the same pixels again); one too large, or that cannot be decoded, is
-//!   not asked again. What failed otherwise is asked again once a view
-//!   wants it anew.
+//! - What a host said is gone, for a terminal, is said to have failed and
+//!   not asked again for [`GONE_FOR`], nor until its link is made again
+//!   (the terminal may draw the same pixels again); then it is asked
+//!   again while a view wants it. One too large, or that cannot be
+//!   decoded, is not asked again. What failed otherwise is asked again
+//!   once a view wants it anew.
 //! - The original, for the image viewer, is fetched apart and not kept.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use core_schema::bulk::{BulkBody, BulkUp, ImageRefused, MAX_IMAGE_PNG, image_png_bound};
 use core_schema::ids::{DeviceId, ImageKey, TermId};
@@ -63,6 +66,8 @@ pub(crate) enum ImageMsg {
         key: ImageKey,
         result: Result<Arc<Bitmap>, String>,
     },
+    /// What was gone for a while may be asked again.
+    Retry,
 }
 
 /// What a view wants.
@@ -70,8 +75,12 @@ pub(crate) enum ImageMsg {
 struct View {
     keys: Vec<Wanted>,
     long_side: u32,
-    /// Given (or said to have failed) since the view last wanted them.
+    /// Given (or said to have failed, not to be asked again) since the
+    /// view last wanted them.
     given: HashSet<ImageKey>,
+    /// Said to have failed while gone for a while: asked again once it
+    /// may be there, and not said to have failed again meanwhile.
+    absent: HashSet<ImageKey>,
 }
 
 /// A fetch under way.
@@ -107,15 +116,6 @@ impl Images {
     /// Whether Bulk request `id` of `host` is an image's.
     pub(crate) fn take(&mut self, host: DeviceId, id: u32) -> Option<Fetching> {
         self.fetching.remove(&(host, id))
-    }
-
-    /// Whether `which` will not come, now.
-    fn is_gone(&self, which: &(DeviceId, TermId, ImageKey), now: Instant) -> bool {
-        match self.gone.get(which) {
-            Some(None) => true,
-            Some(Some(until)) => now < *until,
-            None => false,
-        }
     }
 
     /// Whether a view wants `key`.
@@ -210,6 +210,7 @@ impl<D: Dialer> State<D> {
                 key,
                 result,
             } => self.decoded((host, term, key), result),
+            ImageMsg::Retry => self.pump_images(),
         }
     }
 
@@ -218,6 +219,7 @@ impl<D: Dialer> State<D> {
         let wanted = self.images.wanted.entry((host, term)).or_default();
         let still: HashSet<ImageKey> = keys.iter().map(|w| w.key).collect();
         wanted.given.retain(|k| still.contains(k));
+        wanted.absent.retain(|k| still.contains(k));
         wanted.keys = keys;
         wanted.long_side = long_side;
         self.drop_unwanted();
@@ -271,14 +273,28 @@ impl<D: Dialer> State<D> {
                 if wanted.given.contains(&key) {
                     continue;
                 }
-                let image = if self.images.is_gone(&(host, term, key), now) {
-                    Some(None)
-                } else {
-                    self.images.decoded(key).map(Some)
+                let image = match self.images.gone.get(&(host, term, key)) {
+                    Some(None) => Some(None),
+                    // Gone for a while: said once, then waited on.
+                    Some(Some(until)) if now < *until => {
+                        if let Some(w) = self.images.wanted.get_mut(&(host, term))
+                            && w.absent.insert(key)
+                        {
+                            told.push(Update::Image {
+                                host,
+                                term,
+                                key,
+                                image: None,
+                            });
+                        }
+                        continue;
+                    }
+                    _ => self.images.decoded(key).map(Some),
                 };
                 if let Some(image) = image {
                     if let Some(w) = self.images.wanted.get_mut(&(host, term)) {
                         w.given.insert(key);
+                        w.absent.remove(&key);
                     }
                     told.push(Update::Image {
                         host,
@@ -381,7 +397,10 @@ impl<D: Dialer> State<D> {
             BulkBody::ImageRefused(refused) => {
                 if fetching.original.is_none() {
                     let until = match refused {
-                        ImageRefused::Gone => Some(Instant::now() + GONE_FOR),
+                        ImageRefused::Gone => {
+                            self.retry_images_in(GONE_FOR);
+                            Some(Instant::now() + GONE_FOR)
+                        }
                         ImageRefused::TooLarge => None,
                     };
                     self.images.gone((host, fetching.term, fetching.key), until);
@@ -470,12 +489,29 @@ impl<D: Dialer> State<D> {
         self.pump_images();
     }
 
-    /// Tells the view of `term` that `key` failed, if it wants it.
+    /// Pumps the images again in `after`, from now.
+    fn retry_images_in(&self, after: Duration) {
+        let msgs = self.msgs.clone();
+        let at = Instant::now() + after;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            let _ = msgs.send(Msg::Images(ImageMsg::Retry));
+        });
+    }
+
+    /// Tells the view of `term` that `key` failed, if it wants it: for
+    /// good, unless it is gone for a while.
     fn image_failed(&mut self, host: DeviceId, term: TermId, key: ImageKey) {
+        let for_a_while = matches!(self.images.gone.get(&(host, term, key)), Some(Some(_)));
         let Some(wanted) = self.images.wanted.get_mut(&(host, term)) else {
             return;
         };
-        if wanted.keys.iter().any(|w| w.key == key) && wanted.given.insert(key) {
+        let first = if for_a_while {
+            wanted.absent.insert(key)
+        } else {
+            wanted.given.insert(key)
+        };
+        if wanted.keys.iter().any(|w| w.key == key) && first {
             self.tell(Update::Image {
                 host,
                 term,
@@ -513,27 +549,5 @@ impl<D: Dialer> State<D> {
                 });
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gone_for_a_while_or_for_good() {
-        let mut images = Images::default();
-        let host = DeviceId::from_static("desk");
-        let (gone, large) = (
-            (host, TermId(1), ImageKey([1; 32])),
-            (host, TermId(1), ImageKey([2; 32])),
-        );
-        let now = Instant::now();
-        images.gone(gone, Some(now + GONE_FOR));
-        images.gone(large, None);
-        assert!(images.is_gone(&gone, now));
-        assert!(!images.is_gone(&gone, now + GONE_FOR));
-        assert!(images.is_gone(&large, now + GONE_FOR * 100));
-        assert!(!images.is_gone(&(host, TermId(2), ImageKey([1; 32])), now));
     }
 }

@@ -474,6 +474,7 @@ hc 协议依据：对 hc 0.1.23 实测，并对照其源码（`schema/README.md`
   - 样式表：ID 0 为默认样式，新样式按出现顺序编号；超过 4096 个时整表重编号并切口，长期运行的终端样式表不会无限增长。
   - **diff 的样式**：携带变更行用到的全部样式，而不是文档写的“自 base 以来新增的样式”。后者要求接收方的样式表与发送方完全同步，重编号或丢帧后就会出错。`TermDiff.styles` 的注释已改为这一含义。
   - **字素簇**：hc 默认开启 mode 2027（字素簇宽度），RIS 后仍保持，只有显式 `?2027l` 才关闭；libghostty 默认关闭，RIS 也会把它复位。引擎在创建时以及每次 RIS 之后开启 2027（RIS 被拆在两次 feed 之间也能识别），宽度与 hc 的权威屏幕一致。
+  - **终端画像**：单元格像素与字素簇模式由运行时端口给出（`TerminalRuntime::profile() -> TermProfile{cell_px, grapheme_clusters}`），term-vt 不含任何 hc 常量；hc 的画像是 `term_herdr::PROFILE`（10×20，2027 开）。
   - 行布局：宽字符只有紧跟 spacer tail 时才算宽，孤立的半个字符与 spacer 一律变成同样式的窄空格，每行宽度严格等于列数（备用屏幕不重排，缩窄会切掉边缘的宽字符，再放宽时会留下半个）。
   - 暂不承载：调色板改写、超链接、回滚区（`max_scrollback` 0，历史由 hc 的 `read` 提供）、图片（kitty 存储保持关闭，P7 与手机渲染一起做）。
 - **testkit** 新增 `contract::terminal_runtime` 与 `contract::vt_engine`，内存假实现与真实适配器跑同一份契约；`FakeTerminalRuntime` 重写以符合新端口。

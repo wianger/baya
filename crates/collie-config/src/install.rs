@@ -168,13 +168,24 @@ pub fn installed(exe: &Path) -> Option<(PathBuf, String)> {
     Some((versions.parent()?.to_owned(), version))
 }
 
+/// Where the launcher tells the program it runs in its place which of
+/// its descriptors holds the pin it took (Linux).
+pub const PIN_FD: &str = "COLLIE_PIN_FD";
+
 /// Pins the version directory this program runs from, if it runs from
-/// one: to be held for as long as it runs.
+/// one: to be held for as long as it runs. On Linux the pin the launcher
+/// passed on is then let go of, so that no child of the program keeps
+/// the version pinned after it.
 #[must_use]
 pub fn pin_self() -> Option<Pin> {
     let exe = std::env::current_exe().ok()?;
     let (dir, version) = installed(&exe)?;
-    Pin::take(&version_dir(&dir, &version)).ok()
+    let pin = Pin::take(&version_dir(&dir, &version)).ok()?;
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = std::env::var(PIN_FD).ok().and_then(|n| n.parse().ok()) {
+        pin.release_passed(fd, &version_dir(&dir, &version));
+    }
+    Some(pin)
 }
 
 /// A shared hold on a version directory: while any is held, the directory
@@ -209,6 +220,34 @@ impl Pin {
         &self.0
     }
 
+    /// Closes the descriptor `fd` the launcher passed on, its hold now
+    /// this pin's: only if it is open on the pin file of `dir`, and not
+    /// this pin's own.
+    #[cfg(target_os = "linux")]
+    fn release_passed(&self, fd: std::os::fd::RawFd, dir: &Path) {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::fs::MetadataExt as _;
+        if fd <= 2 || fd == self.0.as_raw_fd() {
+            return;
+        }
+        let (Ok(passed), Ok(pin)) = (
+            std::fs::metadata(format!("/proc/self/fd/{fd}")),
+            std::fs::metadata(dir.join(PIN)),
+        ) else {
+            return;
+        };
+        if (passed.dev(), passed.ino()) != (pin.dev(), pin.ino()) {
+            return;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "the descriptor is open, on the pin file, and nothing else owns it: \
+                      the launcher left it to this program, which has not used it"
+        )]
+        // SAFETY: as the reason says.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+
     /// Whether no process holds the version directory `dir`; if so, it is
     /// held exclusively until the returned file is dropped, and may be
     /// removed.
@@ -232,6 +271,32 @@ impl Pin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin passed on is let go of once the program holds its own; a
+    /// descriptor on another file is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pin_passed_on_is_let_go_of_once_the_program_holds_its_own() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let passed = Pin::take(dir.path()).unwrap();
+        let other = File::open(dir.path()).unwrap();
+        let own = Pin::take(dir.path()).unwrap();
+        let open = |fd: i32| Path::new(&format!("/proc/self/fd/{fd}")).exists();
+        // Not on the pin file: kept.
+        own.release_passed(other.as_raw_fd(), dir.path());
+        assert!(open(other.as_raw_fd()));
+        // Its own: kept.
+        own.release_passed(own.0.as_raw_fd(), dir.path());
+        assert!(open(own.0.as_raw_fd()));
+        // The launcher's: closed. Forgotten here, as the launcher's is.
+        let fd = passed.0.as_raw_fd();
+        std::mem::forget(passed);
+        own.release_passed(fd, dir.path());
+        assert!(!open(fd));
+        // An exclusive hold still fails: the program's own pin holds.
+        assert!(Pin::unheld(dir.path()).unwrap().is_none());
+    }
 
     #[test]
     fn a_version_on_trial_runs_collied_alone() {

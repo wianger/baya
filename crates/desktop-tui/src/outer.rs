@@ -14,10 +14,14 @@
 //!   them.
 //! - Elsewhere, an image is a dim `[img 800×600]` on its blank cells, in a
 //!   box when it has room.
+//! - What a frame shows is the parts drawn top to bottom, left to right,
+//!   as many as fit in [`SENT_COUNT`] and [`SENT_BYTES`]: the same parts
+//!   for the same screen, never let go of while shown. The rest are
+//!   labels.
 //! - An image no longer drawn for [`KEEP`] is deleted from the terminal,
 //!   and past [`SENT_BYTES`] or [`SENT_COUNT`] the least recently drawn
-//!   goes; every image sent is deleted when the desktop ends, even in a
-//!   panic.
+//!   that is not shown goes; every image sent is deleted when the desktop
+//!   ends, even in a panic.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -147,6 +151,8 @@ pub struct Images {
     /// Too large, or not to be read: shown as labels.
     refused: HashSet<ImageKey>,
     placements: HashMap<(ImageKey, [u32; 4], u16, u16), u32>,
+    /// The parts the last frame shows.
+    shown: HashSet<(ImageKey, [u32; 4])>,
     next_id: u32,
     next_placement: u32,
     out: Vec<u8>,
@@ -171,6 +177,7 @@ impl Images {
             encoding: HashSet::new(),
             refused: HashSet::new(),
             placements: HashMap::new(),
+            shown: HashSet::new(),
             next_id: 0,
             next_placement: 0,
             out: Vec::new(),
@@ -186,17 +193,18 @@ impl Images {
         now: Instant,
     ) -> (Vec<ImageCells>, Vec<Part>) {
         let (mut cells, mut encode) = (Vec::new(), Vec::new());
+        self.shown = self.to_show(images);
         for draw in images.iter().filter(|d| d.is_valid()) {
             let label = ImageCells::Label {
                 clip: draw.clip,
                 width: draw.image_width,
                 height: draw.image_height,
             };
-            if self.outer == Outer::Text || self.refused.contains(&draw.key) {
+            let (key, rect) = part_of(draw);
+            if !self.shown.contains(&(key, rect_key(rect))) {
                 cells.push(label);
                 continue;
             }
-            let (key, rect) = part_of(draw);
             let Some(sent) = self.sent.get_mut(&(key, rect_key(rect))) else {
                 if self.encoding.insert((key, rect_key(rect))) {
                     encode.push((key, rect));
@@ -217,7 +225,36 @@ impl Images {
             }
         }
         self.forget(now);
+        self.trim(None);
         (cells, encode)
+    }
+
+    /// The parts of `images` to show: top to bottom, left to right, while
+    /// the terminal keeps them all.
+    fn to_show(&self, images: &[ImageDraw]) -> HashSet<(ImageKey, [u32; 4])> {
+        let mut shown = HashSet::new();
+        if self.outer == Outer::Text {
+            return shown;
+        }
+        let mut order: Vec<&ImageDraw> = images
+            .iter()
+            .filter(|d| d.is_valid() && !self.refused.contains(&d.key))
+            .collect();
+        order.sort_by_key(|d| (d.clip.row, d.clip.col));
+        let mut bytes = 0;
+        for draw in order {
+            let (key, rect) = part_of(draw);
+            let which = (key, rect_key(rect));
+            if shown.contains(&which) {
+                continue;
+            }
+            if shown.len() == SENT_COUNT || bytes > SENT_BYTES {
+                break;
+            }
+            shown.insert(which);
+            bytes += self.sent.get(&which).map_or(0, |s| s.bytes);
+        }
+        shown
     }
 
     /// The placement of `draw`'s size and part, made if new; and its top
@@ -290,17 +327,17 @@ impl Images {
             },
         );
         self.sent_bytes += png.len();
-        self.trim(which);
+        self.trim(Some(which));
     }
 
     /// Lets the least recently drawn go while past [`SENT_BYTES`] or
-    /// [`SENT_COUNT`], sparing `fresh`.
-    fn trim(&mut self, fresh: (ImageKey, [u32; 4])) {
+    /// [`SENT_COUNT`], sparing what is shown and `fresh`.
+    fn trim(&mut self, fresh: Option<(ImageKey, [u32; 4])>) {
         while self.sent_bytes > SENT_BYTES || self.sent.len() > SENT_COUNT {
             let oldest = self
                 .sent
                 .iter()
-                .filter(|(w, _)| **w != fresh)
+                .filter(|(w, _)| Some(**w) != fresh && !self.shown.contains(*w))
                 .min_by_key(|(_, s)| s.seen)
                 .map(|(w, _)| *w);
             let Some(oldest) = oldest else {
@@ -342,6 +379,7 @@ impl Images {
         }
         self.encoding.clear();
         self.refused.clear();
+        self.shown.clear();
     }
 
     /// What to write to the terminal before the next frame.

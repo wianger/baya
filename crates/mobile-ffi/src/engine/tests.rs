@@ -1,9 +1,12 @@
-//! The engine's own bookkeeping of links, without a network: what a dial
-//! loop let go of, or a link gone, says is not taken as of the host now.
+//! The engine's own bookkeeping, without a network: what a dial loop let
+//! go of, or a link gone, says is not taken as of the host now; an image
+//! gone for a while is asked again.
 
 use std::sync::Mutex;
 
+use core_schema::bulk::{BulkBody, BulkDown, BulkUp, ImageRefused};
 use core_schema::control::{KnownPeer, Notice, PeerRole, PeerWelcome};
+use core_schema::ids::{ImageKey, TermId};
 use store_sqlite::{Mirror, PhoneHosts};
 
 use super::*;
@@ -24,38 +27,50 @@ impl Dialer for Nowhere {
 const HOST: DeviceId = DeviceId::from_static("desk");
 const PHONE: DeviceId = DeviceId::from_static("phone");
 
-/// A phone, what it tells, and its store's folder.
+/// A phone, what it tells, what it sends itself, its store's folder, and
+/// what it asked over Bulk of the last link it kept.
 struct Rig {
     phone: Phone,
     told: Arc<Mutex<Vec<Update>>>,
+    msgs: mpsc::UnboundedReceiver<Msg>,
     dir: tempfile::TempDir,
+    bulk: Option<mpsc::UnboundedReceiver<BulkUp>>,
 }
 
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let told = Arc::new(Mutex::new(Vec::new()));
     let tell = told.clone();
+    let (to_self, msgs) = mpsc::unbounded_channel();
     let phone = State::new(
         Arc::new(Nowhere),
         PhoneHosts::open(&dir.path().join("hosts.db")).unwrap(),
         Mirror::open(&dir.path().join("mirror.db")).unwrap(),
         Box::new(move |update| tell.lock().unwrap().push(update)),
-        mpsc::unbounded_channel().0,
+        to_self,
     )
     .unwrap();
-    Rig { phone, told, dir }
+    Rig {
+        phone,
+        told,
+        msgs,
+        dir,
+        bulk: None,
+    }
 }
 
-/// A link's handles that lead nowhere.
-fn handles() -> Linked {
-    Linked {
+/// A link's handles that lead nowhere, but for what it asks over Bulk.
+fn handles() -> (Linked, mpsc::UnboundedReceiver<BulkUp>) {
+    let (bulk, asked) = mpsc::unbounded_channel();
+    let linked = Linked {
         control: mpsc::unbounded_channel().0,
         live: mpsc::unbounded_channel().0,
         term: mpsc::unbounded_channel().0,
-        bulk: mpsc::unbounded_channel().0,
+        bulk,
         close: Box::new(|_| {}),
         pace: Box::new(|_| {}),
-    }
+    };
+    (linked, asked)
 }
 
 /// A host's welcome naming `others`.
@@ -96,15 +111,35 @@ impl Rig {
     /// Loop `lifetime` reached [`HOST`]: the engine's word on it.
     fn reached(&mut self, lifetime: u64) -> Verdict {
         let (decide, verdict) = oneshot::channel();
+        let (linked, asked) = handles();
         self.phone.handle(Msg::Linked {
             target: Target::Seed("desk".to_owned()),
             lifetime,
             address: "desk".to_owned(),
             host: HOST,
-            linked: handles(),
+            linked,
             decide,
         });
-        verdict.blocking_recv_or_now()
+        let verdict = verdict.blocking_recv_or_now();
+        if matches!(verdict, Verdict::Keep(_)) {
+            self.bulk = Some(asked);
+        }
+        verdict
+    }
+
+    /// The image asked of the link kept last: its request.
+    fn asked_image(&mut self) -> Option<u32> {
+        match self.bulk.as_mut()?.try_recv().ok()? {
+            BulkUp::TermImage { id, .. } => Some(id),
+            other => panic!("asked {other:?}"),
+        }
+    }
+
+    /// Whether the phone told the view `key` failed.
+    fn told_failed(&self, key: ImageKey) -> bool {
+        self.told()
+            .iter()
+            .any(|u| matches!(u, Update::Image { key: k, image: None, .. } if *k == key))
     }
 
     fn told(&self) -> Vec<Update> {
@@ -252,7 +287,7 @@ async fn a_host_kept_while_another_is_linked_is_said_so_and_left_as_it_was() {
     rig.phone.hosts.insert(
         lab,
         Host {
-            link: Some(handles()),
+            link: Some(handles().0),
             ..Host::default()
         },
     );
@@ -274,4 +309,77 @@ async fn a_host_kept_while_another_is_linked_is_said_so_and_left_as_it_was() {
         "{told:?}"
     );
     assert!(rig.phone.link(HOST).is_some());
+}
+
+/// An image the host said is gone is said to have failed once, then asked
+/// again once [`images::GONE_FOR`] has passed, and when the link is made
+/// again; drawn by then, it is given.
+#[tokio::test(start_paused = true)]
+async fn an_image_gone_for_a_while_is_asked_again() {
+    let mut rig = rig();
+    rig.follow(1);
+    let Verdict::Keep(conn) = rig.reached(1) else {
+        panic!("the link was not kept");
+    };
+    let (term, key) = (TermId(4), ImageKey([7; 32]));
+    let want = Wanted {
+        key,
+        width: 2,
+        height: 1,
+    };
+    rig.phone.handle(Msg::Images(images::ImageMsg::Want {
+        host: HOST,
+        term,
+        wanted: vec![want],
+        long_side: 100,
+    }));
+    let gone = |rig: &mut Rig, id: u32| {
+        rig.phone.handle(Msg::Down {
+            host: HOST,
+            conn,
+            down: Down::Bulk(BulkDown {
+                id,
+                body: BulkBody::ImageRefused(ImageRefused::Gone),
+            }),
+        });
+    };
+    let first = rig.asked_image().expect("the image was not asked for");
+    gone(&mut rig, first);
+    assert!(rig.told_failed(key));
+    // Not asked again meanwhile, however often the view wants it.
+    rig.phone.handle(Msg::Images(images::ImageMsg::Want {
+        host: HOST,
+        term,
+        wanted: vec![want],
+        long_side: 100,
+    }));
+    assert_eq!(rig.asked_image(), None);
+    assert!(!rig.told_failed(key));
+
+    // Its while over, it is asked again; gone still, it is not said to
+    // have failed twice.
+    tokio::time::advance(images::GONE_FOR).await;
+    let second = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(1), rig.msgs.recv())
+            .await
+            .expect("the image was not asked again")
+            .unwrap();
+        rig.phone.handle(msg);
+        if let Some(id) = rig.asked_image() {
+            break id;
+        }
+    };
+    gone(&mut rig, second);
+    assert!(!rig.told_failed(key));
+
+    // A link made again asks it at once.
+    rig.phone.handle(Msg::Unlinked {
+        host: HOST,
+        conn,
+        why: "gone".to_owned(),
+    });
+    let Verdict::Keep(_) = rig.reached(1) else {
+        panic!("the next link was not kept");
+    };
+    assert!(rig.asked_image().is_some(), "the image was not asked again");
 }

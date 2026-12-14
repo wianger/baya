@@ -129,8 +129,12 @@ impl Loop {
                 News::Resized { term, cols, rows } => match self.engine.as_mut() {
                     Some(engine) => engine.resize(cols, rows),
                     None => {
-                        self.engine =
-                            Some(GhosttyEngine::new(term, cols, rows, term_vt::Config::new()));
+                        self.engine = Some(GhosttyEngine::new(
+                            term,
+                            cols,
+                            rows,
+                            term_vt::Config::new(term_herdr::PROFILE),
+                        ));
                     }
                 },
                 other => {

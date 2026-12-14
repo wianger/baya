@@ -144,8 +144,7 @@ impl HerdrEvents {
             "foreground" => {
                 // The record itself, or null.
                 let told = wire::parse::<Option<wire::WireForeground>>("foreground", event.data)?;
-                info.foreground =
-                    crate::foreground::of(told.and_then(wire::WireForeground::port), info.pid);
+                info.foreground = told.and_then(wire::WireForeground::port);
             }
             "title" => {
                 #[derive(Deserialize)]
@@ -198,7 +197,14 @@ impl HerdrEvents {
 impl TermEvents for HerdrEvents {
     async fn next(&mut self) -> PortResult<Option<TermEvent>> {
         loop {
-            if let Some(event) = self.ready.pop_front() {
+            if let Some(mut event) = self.ready.pop_front() {
+                match &mut event {
+                    TermEvent::Reset(all) => crate::foreground::fill(all).await,
+                    TermEvent::Upsert(info) => {
+                        crate::foreground::fill(std::slice::from_mut(&mut **info)).await;
+                    }
+                    TermEvent::Removed(_) => {}
+                }
                 return Ok(Some(event));
             }
             if self.ended {

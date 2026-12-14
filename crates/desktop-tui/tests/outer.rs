@@ -62,7 +62,7 @@ fn ghostty_shows_only_the_part_the_desktop_draws() {
         height: 4,
     };
     let png = outer::encode(&pixels, right).unwrap();
-    let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new()).snapshot();
+    let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new(testkit::TERM_PROFILE)).snapshot();
     let draw = ImageDraw {
         key: ImageKey([8; 32]),
         image_width: 8,
@@ -88,7 +88,7 @@ fn ghostty_shows_only_the_part_the_desktop_draws() {
     let area = Rect::new(0, 0, 10, 4);
     let mut buffer = Buffer::empty(area);
     outer::paint(&mut buffer, area, &inner, &cells);
-    let mut outside = GhosttyEngine::new(TermId(2), 10, 4, Config::new());
+    let mut outside = GhosttyEngine::new(TermId(2), 10, 4, Config::new(testkit::TERM_PROFILE));
     outside.feed(&images.take_output());
     outside.feed(&sent(&buffer));
     let shown = outside.snapshot();
@@ -116,7 +116,7 @@ fn ghostty_draws_the_desktops_image_over_its_placeholders() {
         pixels: vec![0x80, 0x80, 0x80, 0xff, 0xff, 0xff].into(),
     };
     let png = outer::encode(&pixels, whole(2, 1)).unwrap();
-    let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new()).snapshot();
+    let inner = GhosttyEngine::new(TermId(1), 10, 4, Config::new(testkit::TERM_PROFILE)).snapshot();
     // Four cells across, from the second column of the second row.
     let draw = ImageDraw {
         key: ImageKey([7; 32]),
@@ -153,7 +153,7 @@ fn ghostty_draws_the_desktops_image_over_its_placeholders() {
     let area = Rect::new(0, 0, 10, 4);
     let mut buffer = Buffer::empty(area);
     outer::paint(&mut buffer, area, &inner, &cells);
-    let mut outside = GhosttyEngine::new(TermId(2), 10, 4, Config::new());
+    let mut outside = GhosttyEngine::new(TermId(2), 10, 4, Config::new(testkit::TERM_PROFILE));
     outside.feed(&images.take_output());
     outside.feed(&sent(&buffer));
     let shown = outside.snapshot();

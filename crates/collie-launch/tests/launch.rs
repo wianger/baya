@@ -1,5 +1,6 @@
 //! The launcher as installed: it runs the version `active.json` names,
-//! with the arguments it was given, the version pinned all along.
+//! with the arguments it was given, the version pinned all along, and
+//! names the descriptor holding the pin for the program to let go of.
 
 #![cfg(unix)]
 
@@ -9,8 +10,9 @@ use std::process::Command;
 
 use collie_config::install::{Active, version_dir};
 
-/// A program that says which version it is, its arguments, and whether
-/// its version directory is pinned, then exits with 7.
+/// A program that says which version it is, its arguments, whether its
+/// version directory is pinned, and whether `COLLIE_PIN_FD` names a
+/// descriptor on its pin file, then exits with 7.
 fn program(dir: &Path, version: &str, name: &str) {
     let path = version_dir(dir, version).join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -19,7 +21,9 @@ fn program(dir: &Path, version: &str, name: &str) {
         format!(
             "#!/bin/sh\n\
              if flock -n -x \"$(dirname \"$0\")/.pin\" true; then pin=unpinned; else pin=pinned; fi\n\
-             echo \"{version} $pin $*\"\n\
+             if [ \"$(readlink /proc/$$/fd/$COLLIE_PIN_FD)\" = \"$(readlink -f \"$(dirname \"$0\")/.pin\")\" ]; \
+             then fd=named; else fd=unnamed; fi\n\
+             echo \"{version} $pin $fd $*\"\n\
              exit 7\n"
         ),
     )
@@ -71,11 +75,11 @@ fn each_program_runs_its_version_pinned() {
     // On trial: collied runs the new version, collie the old.
     assert_eq!(
         run("collied"),
-        (Some(7), "0.2.0 pinned doctor a b\n".to_owned())
+        (Some(7), "0.2.0 pinned named doctor a b\n".to_owned())
     );
     assert_eq!(
         run("collie"),
-        (Some(7), "0.1.0 pinned doctor a b\n".to_owned())
+        (Some(7), "0.1.0 pinned named doctor a b\n".to_owned())
     );
 }
 

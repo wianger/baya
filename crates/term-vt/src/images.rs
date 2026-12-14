@@ -18,19 +18,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::ids::ImageKey;
 use core_schema::term::{
-    CellRect, ImageDraw, ImageLayer, ImageRect, MAX_IMAGE_PLACEMENTS, MAX_IMAGE_RUNS,
+    CellPx, CellRect, ImageDraw, ImageLayer, ImageRect, MAX_IMAGE_PLACEMENTS, MAX_IMAGE_RUNS,
 };
 use libghostty_vt::Terminal;
 use libghostty_vt::kitty::graphics::{ImageFormat, PlacementIterator};
 use libghostty_vt::point::Space;
 use libghostty_vt::render::{self, ImageIterator, Snapshot};
 
-use crate::{CELL_PX, GHOSTTY};
+use crate::GHOSTTY;
 
 /// The keys of images seen, by image generation, and the pixels of those
 /// keyed since last taken.
 #[derive(Debug)]
 pub(crate) struct Keys {
+    /// The size of a cell, in the pixels image geometry is in.
+    cell: CellPx,
     by_generation: HashMap<u64, Keyed>,
     /// Whether pixels keyed are kept until taken.
     capture: bool,
@@ -59,13 +61,18 @@ const CAPTURED_COUNT: usize = 256;
 const KEYS_KEPT: usize = 4096;
 
 impl Keys {
-    pub(crate) fn new(capture: bool) -> Self {
+    pub(crate) fn new(capture: bool, cell: CellPx) -> Self {
         Self {
+            cell,
             by_generation: HashMap::new(),
             capture,
             captured: VecDeque::new(),
             captured_bytes: 0,
         }
+    }
+
+    pub(crate) const fn cell(&self) -> CellPx {
+        self.cell
     }
 
     /// The key of image `id` at `generation`, unless its pixels are not
@@ -202,7 +209,8 @@ pub(crate) fn read(
     out: &mut Vec<Ordered>,
 ) {
     let earlier = drawn.clone();
-    let (cw, ch) = CELL_PX;
+    let cell = keys.cell;
+    let (cw, ch) = (u32::from(cell.width), u32::from(cell.height));
     let mut entries = iterator.update(snapshot).expect(GHOSTTY);
     while let Some(entry) = entries.next() {
         if entry.protocol().expect(GHOSTTY) != render::ImageProtocol::Kitty {
@@ -227,7 +235,7 @@ pub(crate) fn read(
         let cols = entry.grid_cols().expect(GHOSTTY);
         let rows = entry.grid_rows().expect(GHOSTTY);
         let Some((x, y, width, height, source)) = (match virtual_run {
-            Some(run) => whole_placement(run, keyed, col, row),
+            Some(run) => whole_placement(run, keyed, (col, row), (cw, ch)),
             None => Some((
                 i64::from(col) * i64::from(cw) + i64::from(entry.cell_offset_x().expect(GHOSTTY)),
                 i64::from(row) * i64::from(ch) + i64::from(entry.cell_offset_y().expect(GHOSTTY)),
@@ -307,10 +315,9 @@ pub(crate) fn read(
 fn whole_placement(
     run: render::VirtualRun,
     keyed: Keyed,
-    col: i32,
-    row: i32,
+    (col, row): (i32, i32),
+    (cw, ch): (u32, u32),
 ) -> Option<(i64, i64, u64, u64, ImageRect)> {
-    let (cw, ch) = CELL_PX;
     let (bw, bh) = (
         u64::from(run.columns) * u64::from(cw),
         u64::from(run.rows) * u64::from(ch),

@@ -5,8 +5,9 @@
 //!
 //! Installed once and never replaced, so what it does is kept to the
 //! least: find its name, resolve, run. Linux runs the program in its place
-//! (systemd sees collied itself), the pin's descriptor passed on; Windows
-//! runs it and waits, its exit code passed back.
+//! (systemd sees collied itself), the pin's descriptor passed on and
+//! named in `COLLIE_PIN_FD`, for the program to close once it holds its
+//! own; Windows runs it and waits, its exit code passed back.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -59,13 +60,18 @@ fn main() -> ExitCode {
 /// Runs `path` in place of this process, still pinned.
 #[cfg(unix)]
 fn run(path: &Path, args: Vec<OsString>, pin: Pin) -> ExitCode {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     // The lock goes with the descriptor: kept open across exec, it pins
-    // the version until the program ends, with no moment unpinned.
+    // the version until the program has pinned it itself, with no moment
+    // unpinned; then the program closes it, and no child of its keeps it.
     if let Err(e) = rustix::io::fcntl_setfd(pin.file(), rustix::io::FdFlags::empty()) {
         return fail(&format!("cannot keep {} pinned: {e}", path.display()));
     }
-    let e = Command::new(path).args(args).exec();
+    let e = Command::new(path)
+        .args(args)
+        .env(install::PIN_FD, pin.file().as_raw_fd().to_string())
+        .exec();
     drop(pin);
     fail(&format!("cannot run {}: {e}", path.display()))
 }

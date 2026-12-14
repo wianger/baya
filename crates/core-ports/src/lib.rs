@@ -350,6 +350,18 @@ pub struct Foreground {
     pub cwd: String,
 }
 
+/// What a terminal runtime's terminals are like, for an engine to read
+/// their output as they do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermProfile {
+    /// The cell size programs are told (CSI 16t), which they size their
+    /// images by.
+    pub cell_px: core_schema::term::CellPx,
+    /// Whether a grapheme cluster is one character (mode 2027) when a
+    /// terminal starts and after a full reset.
+    pub grapheme_clusters: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSpec {
     /// Program and arguments; empty runs the host's shell.
@@ -417,6 +429,8 @@ pub trait TerminalRuntime: Send + Sync {
     type Attachment: TermAttachment;
     type Events: TermEvents;
 
+    /// What its terminals are like.
+    fn profile(&self) -> TermProfile;
     /// Every terminal, live and finished.
     fn list(&self) -> impl Future<Output = PortResult<Vec<TermInfo>>> + Send;
     fn run(&self, spec: RunSpec) -> impl Future<Output = PortResult<TermInfo>> + Send;

@@ -283,3 +283,56 @@ fn each_part_is_its_own_image_and_old_ones_go_past_the_cap() {
     images.clear();
     images.take_output();
 }
+
+/// More parts in view than the terminal keeps: the first, top to bottom
+/// and left to right, are sent once and stay, frame after frame; the rest
+/// are labels.
+#[test]
+fn more_images_in_view_than_kept_show_the_same_ones_every_frame() {
+    let mut images = Images::new(Outer::Kitty);
+    let t0 = Instant::now();
+    let extra = 6;
+    let all: Vec<ImageDraw> = (0..SENT_COUNT + extra)
+        .map(|n| {
+            let n = u16::try_from(n).unwrap();
+            let mut part = draw(5, (n % 10, i32::from(n / 10), 1, 1));
+            part.source.x = u32::from(n);
+            part.source.width = 1;
+            part
+        })
+        // Drawn in no particular order.
+        .rev()
+        .collect();
+    let (_, encode) = images.plan(&all, PX, t0);
+    assert_eq!(encode.len(), SENT_COUNT);
+    // The last row's are left out.
+    let first = |p: &Part| p.1.x;
+    assert!(
+        encode
+            .iter()
+            .all(|p| first(p) < u32::try_from(SENT_COUNT).unwrap())
+    );
+    for part in encode {
+        images.encoded(part, Some(&[1]));
+    }
+    images.take_output();
+    // Placed once, then nothing more is written: nothing deleted, nothing
+    // sent again.
+    for frame in 1..5 {
+        let (cells, encode) = images.plan(&all, PX, t0 + Duration::from_millis(frame));
+        assert_eq!(encode, []);
+        let out = String::from_utf8(images.take_output()).unwrap();
+        if frame == 1 {
+            assert_eq!(out.matches("a=p,").count(), SENT_COUNT, "{out}");
+        } else {
+            assert_eq!(out, "", "frame {frame}");
+        }
+        let labels = cells
+            .iter()
+            .filter(|c| matches!(c, ImageCells::Label { .. }))
+            .count();
+        assert_eq!(labels, extra);
+    }
+    images.clear();
+    images.take_output();
+}

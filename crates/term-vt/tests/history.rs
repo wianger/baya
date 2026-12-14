@@ -9,6 +9,7 @@ use term_vt::{Config, GhosttyEngine};
 use testkit::contract::row_text;
 
 const CONFIG: Config = Config {
+    profile: testkit::TERM_PROFILE,
     scrollback: 1 << 20,
     generation: 100,
     capture: false,

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use core_ports::{
     AttachEvent, PortError, PortResult, RunSpec, TermAttachment, TermEvent, TermEvents, TermExit,
-    TermInfo, TermState, TermWait, TerminalRuntime, VtEngine,
+    TermInfo, TermProfile, TermState, TermWait, TerminalRuntime, VtEngine,
 };
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
@@ -63,6 +63,16 @@ impl State {
         }
     }
 }
+
+/// What the fake's terminals are like: as herdr's (`term_herdr::PROFILE`),
+/// for which they stand in.
+pub const PROFILE: TermProfile = TermProfile {
+    cell_px: CellPx {
+        width: 10,
+        height: 20,
+    },
+    grapheme_clusters: true,
+};
 
 /// Terminals whose programs the test plays: [`FakeTerminalRuntime::emit`]
 /// writes their output, [`FakeTerminalRuntime::exit`] ends them.
@@ -229,6 +239,10 @@ impl TermEvents for FakeTermEvents {
 impl TerminalRuntime for FakeTerminalRuntime {
     type Attachment = FakeAttachment;
     type Events = FakeTermEvents;
+
+    fn profile(&self) -> TermProfile {
+        PROFILE
+    }
 
     async fn list(&self) -> PortResult<Vec<TermInfo>> {
         Ok(self
