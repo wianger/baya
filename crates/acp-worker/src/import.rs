@@ -13,7 +13,7 @@ use core_schema::event::{Event, Persisted, Severity, StateField, ToolStatus};
 use tokio::sync::mpsc;
 
 use crate::core::{Core, Now, Steering};
-use crate::link::{self, Closed, FromAgent, LinkConfig, Open, Shared, ToAgent};
+use crate::link::{self, Closed, FromAgent, LinkConfig, Open, Shared};
 use crate::patch::{Canonical, ToolCallPatch};
 
 /// How long the agent has to close the session once its history is in.
@@ -73,15 +73,8 @@ pub async fn import<B: BlobStore, C: Clock>(
     if let Some(title) = title {
         core.apply(Canonical::State(StateField::Title(title)), now());
     }
-    let (to_agent, commands) = mpsc::unbounded_channel::<ToAgent>();
     let (events, mut from_agent) = mpsc::unbounded_channel();
-    let shared = Arc::new(Shared::new(
-        link,
-        Some(agent_session),
-        commands,
-        events,
-        rng.as_ref(),
-    ));
+    let shared = Arc::new(Shared::new(link, Some(agent_session), events, rng.as_ref()));
     let session = shared.clone();
     let mut agent = tokio::spawn(async move { link::connect(&session).await });
     loop {
@@ -102,7 +95,7 @@ pub async fn import<B: BlobStore, C: Clock>(
                         core.apply(event, now());
                     }
                 }
-                Some(FromAgent::Ready { info, agent_session, steering }) => {
+                Some(FromAgent::Ready { info, agent_session, steering, .. }) => {
                     core.agent_ready(info, agent_session, steering, now());
                     break;
                 }
@@ -124,7 +117,7 @@ pub async fn import<B: BlobStore, C: Clock>(
         }
     }
     // The history is in: the agent closes the session.
-    drop(to_agent);
+    shared.stop();
     if tokio::time::timeout(CLOSING, &mut agent).await.is_err() {
         agent.abort();
     }

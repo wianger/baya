@@ -238,6 +238,8 @@ async fn run(
     shared.emit(setup, Vec::new());
     // What the agent said while the session was set up comes first: Ready
     // goes once it is folded, and no command is taken before.
+    // This connection's commands: they end with it.
+    let (to_me, mut commands) = mpsc::unbounded_channel();
     let mut ready = Some(FromAgent::Ready {
         info: AgentInfo {
             name: initialized.info.name.clone(),
@@ -259,11 +261,12 @@ async fn run(
         },
         agent_session: session_id,
         steering: Steering::Native,
+        commands: to_me,
     });
 
     let mut held: BTreeMap<AgentApproval, Responder<v2::RequestPermissionResponse>> =
         BTreeMap::new();
-    let mut commands = shared.commands.lock().await;
+    let mut stop = shared.stopping.subscribe();
     // An import's history ends with exactly one replay marker: without it
     // the replay may be cut short, and nothing is made of it.
     let mut replays = 0u32;
@@ -282,6 +285,11 @@ async fn run(
             shared.send(ready);
         }
         tokio::select! {
+            () = async { drop(stop.wait_for(|s| *s).await) } => {
+                shared.end(Ended::Shutdown);
+                    let _ = session.close().block_task().await;
+                return Ok(());
+            }
             command = commands.recv(), if ready.is_none() => {
                 let Some(command) = command else {
                     shared.end(Ended::Shutdown);

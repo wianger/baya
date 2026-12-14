@@ -500,6 +500,8 @@ async fn run(
     // What the agent said while the session was opened (an import's whole
     // history) comes first: Ready goes once it is folded, and no command
     // is taken before.
+    // This connection's commands: they end with it.
+    let (to_me, mut commands) = mpsc::unbounded_channel();
     let mut ready = Some(FromAgent::Ready {
         info: AgentInfo {
             name: info.map_or_else(|| "unknown".to_owned(), |i| i.name.clone()),
@@ -517,13 +519,14 @@ async fn run(
         },
         agent_session: session.0.to_string(),
         steering: Steering::Emulated(config.v1_steering),
+        commands: to_me,
     });
 
     let epoch = Instant::now();
     let mut steering: steer::Steering<Vec<OutPrompt>> = steer::Steering::default();
     let mut held: BTreeMap<AgentApproval, Responder<v1::RequestPermissionResponse>> =
         BTreeMap::new();
-    let mut commands = shared.commands.lock().await;
+    let mut stop = shared.stopping.subscribe();
     loop {
         if inbox.is_empty()
             && let Some(ready) = ready.take()
@@ -533,6 +536,10 @@ async fn run(
         let mut actions = Vec::new();
         let deadline = steering.deadline().map(|d| epoch + d);
         tokio::select! {
+            () = async { drop(stop.wait_for(|s| *s).await) } => {
+                shared.end(Ended::Shutdown);
+                return Ok(());
+            }
             command = commands.recv(), if ready.is_none() => {
                 let Some(command) = command else {
                     shared.end(Ended::Shutdown);

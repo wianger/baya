@@ -157,11 +157,13 @@ pub enum ToAgent {
 
 #[derive(Debug)]
 pub enum FromAgent {
-    /// The session is open (again).
+    /// The session is open (again): commands for this connection, and no
+    /// other, go to `commands`, which ends with it.
     Ready {
         info: AgentInfo,
         agent_session: String,
         steering: Steering,
+        commands: mpsc::UnboundedSender<ToAgent>,
     },
     /// What the agent said; store `blobs` before applying `events`.
     Events {
@@ -227,7 +229,9 @@ pub struct Shared {
     pub config: LinkConfig,
     /// The agent's session to resume, once it has one.
     pub agent_session: Mutex<Option<String>>,
-    pub commands: tokio::sync::Mutex<mpsc::UnboundedReceiver<ToAgent>>,
+    /// Set once the worker shuts down: a connection ends, and none is
+    /// made again, whether one is open, being made, or waited for.
+    pub stopping: tokio::sync::watch::Sender<bool>,
     pub events: mpsc::UnboundedSender<FromAgent>,
     /// How the last session ended.
     pub ended: Mutex<Option<Ended>>,
@@ -244,7 +248,6 @@ impl Shared {
     pub fn new(
         config: LinkConfig,
         agent_session: Option<String>,
-        commands: mpsc::UnboundedReceiver<ToAgent>,
         events: mpsc::UnboundedSender<FromAgent>,
         rng: &dyn core_ports::Rng,
     ) -> Self {
@@ -253,7 +256,7 @@ impl Shared {
         Self {
             config,
             agent_session: Mutex::new(agent_session),
-            commands: tokio::sync::Mutex::new(commands),
+            stopping: tokio::sync::watch::channel(false).0,
             events,
             ended: Mutex::new(None),
             next_handle: std::sync::atomic::AtomicU64::new(0),
@@ -268,6 +271,11 @@ impl Shared {
             .mints
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("{n:016x}")
+    }
+
+    /// Ends the agent's session and every later one: the worker stops.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
     }
 
     pub fn send(&self, event: FromAgent) {
@@ -437,7 +445,11 @@ pub(crate) async fn connect(shared: &Arc<Shared>) -> Closed {
 /// and resumes its session.
 pub async fn run(shared: Arc<Shared>) {
     let mut backoff = Duration::from_millis(500);
+    let mut stopping = shared.stopping.subscribe();
     loop {
+        if *stopping.borrow() {
+            return;
+        }
         let started = tokio::time::Instant::now();
         let why = match connect(&shared).await {
             Closed::Shutdown => return,
@@ -459,7 +471,10 @@ pub async fn run(shared: Arc<Shared>) {
         if started.elapsed() > MAX_BACKOFF {
             backoff = Duration::from_millis(500);
         }
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            () = async { drop(stopping.wait_for(|s| *s).await) } => return,
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }

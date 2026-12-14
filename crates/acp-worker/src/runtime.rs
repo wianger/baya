@@ -164,16 +164,14 @@ where
             .chain(config.dirs.iter().cloned())
             .collect::<Vec<_>>(),
     );
-    let (to_agent, commands) = mpsc::unbounded_channel();
     let (events, mut from_agent) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
         config,
         core.agent_session().map(str::to_owned),
-        commands,
         events,
         ports.rng.as_ref(),
     ));
-    let agent = tokio::spawn(link::run(shared));
+    let agent = tokio::spawn(link::run(shared.clone()));
     let mut rt = Runtime {
         ports,
         core,
@@ -184,7 +182,7 @@ where
         asked: BTreeMap::new(),
         next_ask: 0,
         holding: BTreeSet::new(),
-        to_agent: Some(to_agent),
+        to_agent: None,
         roots,
         held: Vec::new(),
     };
@@ -231,8 +229,9 @@ where
     };
     rt.flush().await?;
     rt.stream();
-    // Closing the command channel ends the agent's session.
+    // The agent's session ends, and no other is opened.
     rt.to_agent = None;
+    shared.stop();
     drop(from_agent);
     let ended = agent.await;
     Ok(match stopped {
@@ -518,9 +517,13 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 info,
                 agent_session,
                 steering,
-            } => self
-                .core
-                .agent_ready(info, agent_session, steering, now(&self.ports.clock)),
+                commands,
+            } => {
+                // Commands go to this connection only from now on.
+                self.to_agent = Some(commands);
+                self.core
+                    .agent_ready(info, agent_session, steering, now(&self.ports.clock));
+            }
             FromAgent::Events { events, blobs } => {
                 // Stored before anything refers to them.
                 for blob in blobs {
@@ -536,8 +539,13 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     self.core.apply(event, now);
                 }
             }
-            FromAgent::Restarting { why } => self.core.agent_lost(&why, now(&self.ports.clock)),
+            // That connection is gone: nothing more is sent to it.
+            FromAgent::Restarting { why } => {
+                self.to_agent = None;
+                self.core.agent_lost(&why, now(&self.ports.clock));
+            }
             FromAgent::Unopened(unopened) => {
+                self.to_agent = None;
                 self.core.agent_unopened(unopened, now(&self.ports.clock));
             }
         }
