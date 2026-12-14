@@ -292,20 +292,18 @@ internal class DesktopModel(
         throw MoonlightException("pairing took too long")
     }
 
-    /** Ends this start's stream and, if it got one, its [hold] on the host's screen. */
+    /**
+     * Ends this start's stream and, if it got one, its [hold] on the host's screen. The host ends
+     * what streams, and only while [hold] is the last start's: a stop of this one heard after a
+     * new start (a screen opened again at once) leaves the new stream be. Never Sunshine's own
+     * cancel from here, which knows no starts and would end whichever stream is up.
+     */
     private suspend fun cleanUp(
         prepared: Moonlight.Connection?,
         hold: ULong?,
     ) {
         synchronized(lock) { if (live === prepared) live = null }
-        if (prepared != null) {
-            prepared.stop()
-            try {
-                prepared.quit()
-            } catch (e: MoonlightException) {
-                Log.w(TAG, "the host's desktop did not quit", e)
-            }
-        }
+        prepared?.stop()
         if (hold != null) {
             val stopped = collie.screenStop(host, hold)
             if (stopped is Outcome.Refused) Log.w(TAG, "the host's screen did not go: ${stopped.detail}")
