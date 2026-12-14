@@ -399,7 +399,8 @@ private fun Composer(
 ) {
     val resolver = LocalContext.current.contentResolver
     val haptics = LocalHapticFeedback.current
-    val draft = remember { DraftState { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) } }
+    val draft = model.draft
+    SideEffect { model.swallowed = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove) } }
     val text = draft.editor
     var attach by remember { mutableStateOf(false) }
     val images =
@@ -420,15 +421,6 @@ private fun Composer(
         val back = unsent ?: return@LaunchedEffect
         draft.set(back + draft.draft)
         model.tookUnsent()
-    }
-    // What the viewer mentioned goes after what is typed.
-    LaunchedEffect(model) {
-        model.forComposer.collect { added ->
-            if (added != null) {
-                draft.set(draft.draft + added)
-                model.tookForComposer()
-            }
-        }
     }
 
     // An `@` at the start of a word opens the picker; it follows the query

@@ -138,10 +138,26 @@ class SessionViewModel(
     /** The `@` picker, while a query is typed. */
     val picker: StateFlow<Picker?> = pickerState.asStateFlow()
 
-    /** What the viewer mentioned for the composer to add. */
-    val forComposer = collie.forComposer(host, session)
+    /** Felt when a chip is swallowed whole: set by the composer showing the draft. */
+    var swallowed: () -> Unit = {}
 
-    fun tookForComposer() = collie.tookForComposer(host, session)
+    /**
+     * The composer's draft, its mentions and selection: kept here, so it outlives the composer
+     * while a mention is previewed in the viewer, or the screen turns.
+     */
+    internal val draft = DraftState { swallowed() }
+
+    init {
+        // What the viewer mentioned goes after what is typed, taken once.
+        viewModelScope.launch {
+            collie.forComposer(host, session).collect { added ->
+                if (added != null) {
+                    draft.set(draft.draft + added)
+                    collie.tookForComposer(host, session)
+                }
+            }
+        }
+    }
 
     /** Counts the queries asked: an answer to any but the last is dropped. */
     private var asked = 0L
