@@ -113,3 +113,49 @@ private fun wide(c: Int) =
         c in 0xFFE0..0xFFE6 ||
         c in 0x1F300..0x1FAFF ||
         c in 0x20000..0x3FFFD
+
+/** Characters a line is cut into for drawing it unwrapped: only the pieces in view are laid out. */
+internal const val CHUNK = 256
+
+/**
+ * A line cut into pieces of about [CHUNK] characters (never inside a character), with the cell
+ * each piece starts at: a line of any length is drawn by the few pieces in view.
+ */
+internal class Slices(
+    text: String,
+) {
+    /** Where each piece starts, then the line's end. */
+    val chars: IntArray
+
+    /** The cell each piece starts at, then the line's width in cells. */
+    val cells: IntArray
+
+    init {
+        val starts = ArrayList<Int>()
+        var at = 0
+        while (at < text.length) {
+            starts += at
+            var end = minOf(at + CHUNK, text.length)
+            if (end < text.length && Character.isLowSurrogate(text[end])) end += 1
+            at = end
+        }
+        if (starts.isEmpty()) starts += 0
+        chars = IntArray(starts.size + 1) { if (it < starts.size) starts[it] else text.length }
+        cells = IntArray(chars.size)
+        for (i in 1 until chars.size) cells[i] = cells[i - 1] + cells(text.substring(chars[i - 1], chars[i]))
+    }
+
+    /** How many pieces. */
+    val count: Int get() = chars.size - 1
+
+    /** The piece holding cell [cell]: the last when past the end. */
+    fun at(cell: Float): Int {
+        var lo = 0
+        var hi = count - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (cells[mid] <= cell) lo = mid else hi = mid - 1
+        }
+        return lo
+    }
+}

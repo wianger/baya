@@ -7,7 +7,9 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.rememberScrollableState
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -46,7 +49,9 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -55,6 +60,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -98,6 +104,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
 
@@ -533,7 +540,6 @@ private fun TextFile(
         }
     val gutter = with(density) { (advance * digits).toDp() + 20.dp }
     val wide = remember(lines) { widest(lines) }
-    val sideways = rememberScrollState()
     val mentioned = stringResource(R.string.viewer_mentioned)
 
     LaunchedEffect(target) { target?.let { centre(list, it - first) } }
@@ -551,18 +557,25 @@ private fun TextFile(
             }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val width = maxOf(maxWidth, gutter + with(density) { (advance * wide).toDp() } + 32.dp)
+            // Unwrapped, the list stays the view's width, however long a line: every row is
+            // moved across by one offset, and draws only the pieces of its line in view.
+            val gutterPx = with(density) { gutter.toPx() }
+            val most = maxOf(0f, gutterPx + advance * wide + with(density) { 32.dp.toPx() } - constraints.maxWidth)
+            var across by remember(lines) { mutableFloatStateOf(0f) }
+            val sideways =
+                rememberScrollableState { delta ->
+                    val was = across
+                    across = (across - delta).coerceIn(0f, most)
+                    was - across
+                }
             val body =
                 if (wrap) {
                     Modifier.fillMaxSize()
                 } else {
-                    Modifier.fillMaxSize().horizontalScroll(sideways)
+                    Modifier.fillMaxSize().scrollable(sideways, Orientation.Horizontal)
                 }
             Box(body) {
-                LazyColumn(
-                    state = list,
-                    modifier = if (wrap) Modifier.fillMaxSize() else Modifier.width(width).fillMaxSize(),
-                ) {
+                LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
                     items(lines.count, key = { it }) { i ->
                         val number = first + i
                         val inPick = picked?.let { (a, b) -> number in minOf(a, b)..maxOf(a, b) } == true
@@ -593,6 +606,7 @@ private fun TextFile(
                         Box(
                             Modifier
                                 .fillMaxWidth()
+                                .clipToBounds()
                                 .background(tint)
                                 .combinedClickable(
                                     onClick = { picked = picked?.let { (a, _) -> a to number } },
@@ -602,12 +616,35 @@ private fun TextFile(
                                     },
                                 ),
                         ) {
-                            Text(
-                                shown,
-                                style = CodeStyle,
-                                softWrap = wrap,
-                                modifier = Modifier.padding(start = gutter, end = 16.dp, top = 1.dp, bottom = 1.dp),
-                            )
+                            if (wrap) {
+                                Text(
+                                    shown,
+                                    style = CodeStyle,
+                                    modifier = Modifier.padding(start = gutter, end = 16.dp, top = 1.dp, bottom = 1.dp),
+                                )
+                            } else {
+                                val slices = remember(shown) { Slices(shown.text) }
+                                // The piece at the view's left edge and the two after it: more than a screen.
+                                val piece by remember(slices) { derivedStateOf { slices.at(across / advance) } }
+                                val end = minOf(piece + 3, slices.count)
+                                val part =
+                                    remember(shown, piece) {
+                                        shown.subSequence(slices.chars[piece], slices.chars[end])
+                                    }
+                                Text(
+                                    part,
+                                    style = CodeStyle,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                    modifier =
+                                        Modifier
+                                            .wrapContentWidth(Alignment.Start, unbounded = true)
+                                            .offset {
+                                                val x = gutterPx + slices.cells[piece] * advance - across
+                                                IntOffset(x.roundToInt(), 0)
+                                            }.padding(top = 1.dp, bottom = 1.dp),
+                                )
+                            }
                             Text(
                                 number.toString(),
                                 style = CodeStyle,
@@ -615,7 +652,6 @@ private fun TextFile(
                                 maxLines = 1,
                                 modifier =
                                     Modifier
-                                        .offset { IntOffset(if (wrap) 0 else sideways.value, 0) }
                                         .width(gutter)
                                         .background(
                                             MaterialTheme.colorScheme.surface.copy(
