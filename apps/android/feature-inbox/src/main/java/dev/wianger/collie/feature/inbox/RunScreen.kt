@@ -47,7 +47,10 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import dev.wianger.collie.core.Closed
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Compared
@@ -64,6 +67,8 @@ import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.EmptyState
 import dev.wianger.collie.ui.JetBrainsMono
 import dev.wianger.collie.ui.StatusDot
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
@@ -74,6 +79,9 @@ import dev.wianger.collie.ui.R as Icons
  * the one worth keeping.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+/** How often a running run is compared again while it is shown. */
+private const val COMPARE_EVERY_MS = 4_000L
+
 @Composable
 fun RunScreen(
     collie: Collie,
@@ -93,17 +101,34 @@ fun RunScreen(
     var compared by remember { mutableStateOf(emptyMap<Int, Compared>()) }
     var unread by remember { mutableStateOf<String?>(null) }
     val resources = LocalResources.current
-    // Asked again whenever a member moves: a turn ended, a file changed, it landed.
-    val moved = sessions.values.map { it.updatedAtMs to it.endedTurn }
-    LaunchedEffect(moved, shown?.members?.map { it.stage }) {
-        if (shown == null) return@LaunchedEffect
-        when (val outcome = collie.runSummary(host, run)) {
-            is Outcome.Summary -> {
-                compared = outcome.summary.members
-                unread = null
+    // Compared again when a member moves on (a stage, a turn ended) and, while one runs and this
+    // is shown, every few seconds: one comparison at a time, the next asked for at most once.
+    val refresh = remember { Channel<Unit>(Channel.CONFLATED) }
+    val stages = shown?.members?.map { it.stage }
+    val turns = sessions.values.map { it.endedTurn }
+    LaunchedEffect(stages, turns) { refresh.trySend(Unit) }
+    val running = sessions.values.any { it.runningTurn != null }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(running) {
+        if (!running) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(COMPARE_EVERY_MS)
+                refresh.trySend(Unit)
             }
-            is Outcome.Refused -> unread = outcome.describe(resources)
-            else -> {}
+        }
+    }
+    LaunchedEffect(shown != null) {
+        if (shown == null) return@LaunchedEffect
+        for (asked in refresh) {
+            when (val outcome = collie.runSummary(host, run)) {
+                is Outcome.Summary -> {
+                    compared = outcome.summary.members
+                    unread = null
+                }
+                is Outcome.Refused -> unread = outcome.describe(resources)
+                else -> {}
+            }
         }
     }
     val scope = rememberCoroutineScope()

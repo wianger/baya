@@ -824,10 +824,22 @@ sealed interface Boot {
     ) : Boot
 }
 
-/** Calls whose answers come later, by ticket. An answer may beat its waiter. */
+/**
+ * Calls whose answers come later, by ticket. An answer may beat its waiter (given while the call is
+ * made, on its own thread); one for a waiter that gave up is dropped, never kept.
+ */
 private class Waiters<T> {
     private val waiting = HashMap<ULong, CompletableDeferred<T>>()
     private val early = HashMap<ULong, T>()
+
+    /** Tickets no one waits for any more, the latest few: their answers go nowhere. */
+    private val spent =
+        object : LinkedHashSet<ULong>() {
+            override fun add(element: ULong): Boolean {
+                if (size >= 256) remove(first())
+                return super.add(element)
+            }
+        }
 
     /**
      * What [call]'s ticket comes to. Cancelled meanwhile, [cancel] is told
@@ -847,7 +859,10 @@ private class Waiters<T> {
         try {
             return deferred.await()
         } catch (e: CancellationException) {
-            val unanswered = synchronized(this) { waiting.remove(ticket) != null }
+            val unanswered =
+                synchronized(this) {
+                    (waiting.remove(ticket) != null).also { if (it) spent.add(ticket) }
+                }
             if (unanswered) cancel(ticket)
             throw e
         }
@@ -859,7 +874,12 @@ private class Waiters<T> {
     ) {
         synchronized(this) {
             val waiter = waiting.remove(ticket)
-            if (waiter == null) early[ticket] = value else waiter.complete(value)
+            when {
+                waiter != null -> waiter.complete(value)
+                spent.remove(ticket) -> {}
+                // Only while the call that made it is still being made.
+                else -> if (early.size < 64) early[ticket] = value
+            }
         }
     }
 }
