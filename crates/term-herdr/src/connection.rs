@@ -22,6 +22,10 @@ const FEATURES: [&str; 3] = ["attach", "events", "resize_notifications"];
 /// The reply to `hello` is one line; longer means something else answered.
 const MAX_HELLO: usize = 1 << 20;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// The most bytes of input waiting to be written to hc: past it, typing
+/// waits for hc to read, so a terminal that takes nothing holds back its
+/// typists rather than the host's memory.
+const WRITE_BUDGET: usize = 4 << 20;
 
 /// Where a channel's frames go.
 #[derive(Debug)]
@@ -48,9 +52,14 @@ struct Shared {
     dead: bool,
 }
 
+/// Bytes for hc's stdin, holding their share of [`WRITE_BUDGET`] until
+/// written.
+type Write = (Vec<u8>, Option<tokio::sync::OwnedSemaphorePermit>);
+
 #[derive(Debug)]
 pub(crate) struct Connection {
-    writer: mpsc::UnboundedSender<Vec<u8>>,
+    writer: mpsc::UnboundedSender<Write>,
+    budget: Arc<tokio::sync::Semaphore>,
     shared: Arc<Mutex<Shared>>,
     child: Mutex<Option<Child>>,
 }
@@ -134,9 +143,9 @@ impl Connection {
             .map_err(|e| PortError::Io(format!("hc connect: {e}")))?;
         check_hello(&line)?;
 
-        let (writer, mut outbox) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (writer, mut outbox) = mpsc::unbounded_channel::<Write>();
         tokio::spawn(async move {
-            while let Some(bytes) = outbox.recv().await {
+            while let Some((bytes, _held)) = outbox.recv().await {
                 if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
@@ -146,6 +155,7 @@ impl Connection {
         tokio::spawn(read_loop(stdout, Arc::clone(&shared), writer.clone()));
         Ok(Arc::new(Self {
             writer,
+            budget: Arc::new(tokio::sync::Semaphore::new(WRITE_BUDGET)),
             shared,
             child: Mutex::new(Some(child)),
         }))
@@ -170,7 +180,20 @@ impl Connection {
 
     pub(crate) fn send_frame(&self, channel: u32, kind: u8, payload: &[u8]) -> PortResult<()> {
         self.writer
-            .send(frame::encode(channel, kind, payload))
+            .send((frame::encode(channel, kind, payload), None))
+            .map_err(|_| PortError::Closed)
+    }
+
+    /// Sends input once there is room for it among the bytes not yet
+    /// written.
+    pub(crate) async fn send_input(&self, channel: u32, payload: &[u8]) -> PortResult<()> {
+        let share = u32::try_from(payload.len().min(WRITE_BUDGET)).expect("within the budget");
+        let held = Arc::clone(&self.budget)
+            .acquire_many_owned(share)
+            .await
+            .map_err(|_| PortError::Closed)?;
+        self.writer
+            .send((frame::encode(channel, kind::DATA, payload), Some(held)))
             .map_err(|_| PortError::Closed)
     }
 
@@ -347,7 +370,7 @@ fn fail_all(shared: &Mutex<Shared>) {
 async fn read_loop(
     mut stdout: BufReader<ChildStdout>,
     shared: Arc<Mutex<Shared>>,
-    writer: mpsc::UnboundedSender<Vec<u8>>,
+    writer: mpsc::UnboundedSender<Write>,
 ) {
     while let Ok(Some(frame)) = frame::read(&mut stdout).await {
         if frame.channel == 0 {
@@ -355,7 +378,7 @@ async fn read_loop(
                 match reply(&shared, &frame.payload) {
                     Ok(None) => {}
                     Ok(Some(orphan)) => {
-                        let _ = writer.send(frame::encode(orphan, kind::CLOSE, &[]));
+                        let _ = writer.send((frame::encode(orphan, kind::CLOSE, &[]), None));
                     }
                     // Not JSON-RPC: this is no hc to talk to.
                     Err(_) => break,
@@ -373,11 +396,8 @@ async fn read_loop(
             }
             Some(Sink::Discard) if frame.kind == kind::DATA => {
                 let consumed = u32::try_from(frame.payload.len()).expect("at most 16 MiB");
-                let _ = writer.send(frame::encode(
-                    channel,
-                    kind::CREDIT,
-                    &consumed.to_le_bytes(),
-                ));
+                let credit = frame::encode(channel, kind::CREDIT, &consumed.to_le_bytes());
+                let _ = writer.send((credit, None));
             }
             // Closed from this side, or nothing to do.
             Some(Sink::Discard) | None => {}

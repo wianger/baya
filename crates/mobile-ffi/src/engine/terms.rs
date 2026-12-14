@@ -314,6 +314,16 @@ impl<D: Dialer> State<D> {
                 }
             }
             TermDown::Frame { watch, frame } => self.frame(host, watch, frame),
+            TermDown::Unsent { term, watch } => {
+                if self
+                    .terms
+                    .attached
+                    .get(&(host, term))
+                    .is_some_and(|w| w.watch == watch)
+                {
+                    self.tell(Update::Unsent { host, term });
+                }
+            }
             TermDown::Detached { term, watch, why } => {
                 if self
                     .terms
@@ -335,6 +345,7 @@ impl<D: Dialer> State<D> {
         let term = match &frame {
             TermFrame::Snapshot(s) => s.term_id,
             TermFrame::Diff(d) => d.term_id,
+            TermFrame::Lines(l) => l.term_id,
         };
         let Some(watched) = self
             .terms
@@ -366,6 +377,7 @@ impl<D: Dialer> State<D> {
                 }
                 self.schedule_flush();
             }
+            TermOutcome::Held => {}
             TermOutcome::NeedSnapshot => self.watch_term(host, term),
             TermOutcome::Rejected(why) => {
                 log(&format!(

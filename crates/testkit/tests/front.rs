@@ -465,7 +465,10 @@ impl Drawn {
                 TermDown::Frame { watch, frame } if watch == self.watch => {
                     let screen = std::mem::take(&mut self.screen);
                     let (screen, outcome) = screen.apply(frame);
-                    assert_eq!(outcome, TermOutcome::Applied);
+                    assert!(
+                        matches!(outcome, TermOutcome::Applied | TermOutcome::Held),
+                        "{outcome:?}"
+                    );
                     self.screen = screen;
                 }
                 TermDown::Detached { term, watch, why }

@@ -361,20 +361,21 @@ async fn run(
                     desk.update(update, now())
                 }
                 Happened::Terms(said) => match said {
-                    News::Output(term, bytes) => {
+                    // Dropped once taken in: the terminal is read on.
+                    News::Output(term, output) => {
                         if let Some(w) = watched.as_mut().filter(|w| w.term == term)
                             && let Some(engine) = w.engine.as_mut()
                         {
-                            engine.feed(&bytes);
+                            engine.feed(&output.bytes);
                             w.dirty = true;
                         }
                         Vec::new()
                     }
-                    News::Repaint(term, bytes) => {
+                    News::Repaint(term, output) => {
                         if let Some(w) = watched.as_mut().filter(|w| w.term == term)
                             && let Some(engine) = w.engine.as_mut()
                         {
-                            engine.repaint(&bytes);
+                            engine.repaint(&output.bytes);
                             w.dirty = true;
                         }
                         Vec::new()

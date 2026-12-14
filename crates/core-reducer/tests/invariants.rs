@@ -548,6 +548,7 @@ proptest! {
                     (terminal, _) = terminal.apply(snapshot(i as u64 + 1, &frames[i + 1]));
                 }
                 TermOutcome::Rejected(why) => prop_assert!(false, "rejected: {}", why),
+                TermOutcome::Held => prop_assert!(false, "a diff held"),
             }
             let screen = terminal.screen().unwrap();
             let frame_no = usize::try_from(screen.frame_no).unwrap();

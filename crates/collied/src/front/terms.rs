@@ -27,7 +27,8 @@ use core_schema::bulk::ImageRefused;
 use core_schema::codec;
 use core_schema::ids::{ImageKey, TermId};
 use core_schema::term::{
-    MAX_DIM, MAX_INPUT, RowId, RowsRefused, TermDown, TermEntry, TermFrame, TermRows, TermUp,
+    FRAME_PART, MAX_DIM, MAX_INPUT, RowId, RowsRefused, TermDown, TermEntry, TermFrame, TermRows,
+    TermUp,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -42,6 +43,8 @@ pub const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 /// The first and the longest wait before the runtime is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// What a terminal not reading its input holds before more is refused.
+const CONTROLS: usize = 16;
 /// The lines of hc's history a new engine starts from.
 const SEED_LINES: u32 = 10_000;
 /// What a viewer that has sent nothing yet asks for: a snapshot.
@@ -352,7 +355,8 @@ async fn control(
     let why = match screen {
         Some(screen) => match screen.control(control) {
             Ok(()) => return true,
-            Err(why) => why,
+            Err(Untaken::Busy) => return send(tx, &TermDown::Unsent { term, watch }).await,
+            Err(Untaken::Ended(why)) => why,
         },
         None => "it is not attached".to_owned(),
     };
@@ -482,10 +486,12 @@ async fn view(screen: Arc<Screen>, watch: u64, tx: mpsc::Sender<Vec<u8>>) {
     loop {
         let over = ended.borrow_and_update().clone();
         if let Some(why) = over {
-            if let Some(frame) = screen.engine.frame_since(sent).await
-                && !send(&tx, &TermDown::Frame { watch, frame }).await
-            {
-                return;
+            if let Some((_, messages)) = fitted(&screen, watch, sent).await {
+                for message in messages {
+                    if tx.send(message).await.is_err() {
+                        return;
+                    }
+                }
             }
             let term = screen.term;
             send(&tx, &TermDown::Detached { term, watch, why }).await;
@@ -496,12 +502,18 @@ async fn view(screen: Arc<Screen>, watch: u64, tx: mpsc::Sender<Vec<u8>>) {
             return;
         };
         frames.borrow_and_update();
-        if let Some(frame) = screen.engine.frame_since(sent).await {
-            sent = match &frame {
-                TermFrame::Snapshot(s) => s.frame_no,
-                TermFrame::Diff(d) => d.frame_no,
-            };
-            permit.send(codec::encode(&TermDown::Frame { watch, frame }));
+        if let Some((frame_no, mut messages)) = fitted(&screen, watch, sent).await {
+            sent = frame_no;
+            if messages.len() == 1 {
+                permit.send(messages.remove(0));
+            } else {
+                drop(permit);
+                for message in messages {
+                    if tx.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            }
         }
         tokio::time::sleep(FRAME_EVERY).await;
         tokio::select! {
@@ -509,6 +521,36 @@ async fn view(screen: Arc<Screen>, watch: u64, tx: mpsc::Sender<Vec<u8>>) {
             changed = ended.changed() => if changed.is_err() { return },
         }
     }
+}
+
+/// What brings a client from frame `sent` to the screen now, encoded for
+/// watch `watch`, and the frame it is then at: a diff, or a snapshot in
+/// place of one too large, in parts if it is too large itself.
+async fn fitted(screen: &Screen, watch: u64, sent: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+    let snapshot = match screen.engine.frame_since(sent).await? {
+        TermFrame::Snapshot(snapshot) => snapshot,
+        TermFrame::Diff(diff) => {
+            let frame_no = diff.frame_no;
+            let frame = TermFrame::Diff(diff);
+            let message = codec::encode(&TermDown::Frame { watch, frame });
+            if message.len() <= FRAME_PART {
+                return Some((frame_no, vec![message]));
+            }
+            match screen.engine.frame_since(NOTHING_SENT).await? {
+                TermFrame::Snapshot(snapshot) => snapshot,
+                _ => return None,
+            }
+        }
+        // An engine makes whole snapshots; parts are made here.
+        TermFrame::Lines(_) => return None,
+    };
+    let frame_no = snapshot.frame_no;
+    let messages = snapshot
+        .into_parts(FRAME_PART)
+        .into_iter()
+        .map(|frame| codec::encode(&TermDown::Frame { watch, frame }))
+        .collect();
+    Some((frame_no, messages))
 }
 
 /// One viewer's share in a screen being watched.
@@ -550,12 +592,20 @@ enum Control {
     Resize(u16, u16),
 }
 
+/// Why a control was not taken.
+enum Untaken {
+    /// The terminal has not read what came before.
+    Busy,
+    /// It takes nothing more, and why.
+    Ended(String),
+}
+
 /// A live terminal: its attachment, and its engine.
 struct Screen {
     term: TermId,
     engine: Engine,
     viewers: Mutex<usize>,
-    control: mpsc::UnboundedSender<Control>,
+    control: mpsc::Sender<Control>,
     /// Why the terminal can no longer be watched, once it cannot.
     ended: watch::Receiver<Option<String>>,
     pump: AbortHandle,
@@ -569,7 +619,7 @@ impl Screen {
         engine: Engine,
     ) -> Self {
         let (end, ended) = watch::channel(None);
-        let (control, controls) = mpsc::unbounded_channel();
+        let (control, controls) = mpsc::channel(CONTROLS);
         let pump = tokio::spawn(pump(attachment, feed, controls, end)).abort_handle();
         Self {
             term,
@@ -581,17 +631,21 @@ impl Screen {
         }
     }
 
-    /// Hands `control` to the attachment; why not, once it takes nothing
-    /// more.
-    fn control(&self, control: Control) -> Result<(), String> {
-        if self.ended.borrow().is_none() && self.control.send(control).is_ok() {
-            return Ok(());
+    /// Hands `control` to the attachment, if it has room for it.
+    fn control(&self, control: Control) -> Result<(), Untaken> {
+        if self.ended.borrow().is_none() {
+            match self.control.try_send(control) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(Untaken::Busy),
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
-        Err(self
-            .ended
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| "the terminal ended".to_owned()))
+        Err(Untaken::Ended(
+            self.ended
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "the terminal ended".to_owned()),
+        ))
     }
 }
 
@@ -608,7 +662,7 @@ impl Drop for Screen {
 async fn pump<A: TermAttachment>(
     mut attachment: A,
     feed: Feed,
-    mut controls: mpsc::UnboundedReceiver<Control>,
+    mut controls: mpsc::Receiver<Control>,
     end: watch::Sender<Option<String>>,
 ) {
     let mut viewed = true;
@@ -703,6 +757,7 @@ mod tests {
         match frame {
             TermFrame::Snapshot(s) => s.cursor.col,
             TermFrame::Diff(d) => d.cursor.col,
+            TermFrame::Lines(_) => panic!("a part of a small screen"),
         }
     }
 

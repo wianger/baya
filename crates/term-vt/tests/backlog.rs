@@ -170,6 +170,7 @@ impl Sender {
         match frame {
             TermFrame::Snapshot(s) => s.frame_no,
             TermFrame::Diff(d) => d.frame_no,
+            TermFrame::Lines(l) => l.frame_no,
         }
     }
 
@@ -199,6 +200,7 @@ impl Sender {
                 self.send(vt, receiver);
             }
             TermOutcome::Rejected(why) => panic!("the engine produced a bad frame: {why}"),
+            TermOutcome::Held => panic!("the engine produced a part"),
         }
     }
 }

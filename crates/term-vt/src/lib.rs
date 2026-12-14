@@ -33,8 +33,8 @@ use core_ports::{TermPixels, VtEngine};
 use core_schema::ids::{ImageKey, StyleId, TermId};
 use core_schema::term::{
     Cell, CellPx, CellWidth, ChangedRow, Color, Cursor, CursorShape, History, ImageDraw, Link,
-    MAX_PAGE_ROWS, MAX_URI, PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style, StyleEntry,
-    TermDiff, TermFrame, TermModes, TermRows, TermSnapshot, Underline,
+    MAX_CELL_TEXT, MAX_PAGE_ROWS, MAX_URI, PAGE_ROW_BYTES, Row, RowId, RowsRefused, Run, Style,
+    StyleEntry, TermDiff, TermFrame, TermModes, TermRows, TermSnapshot, Underline,
 };
 use libghostty_vt::kitty::graphics::PlacementIterator;
 use libghostty_vt::mode::Mode;
@@ -242,11 +242,24 @@ fn link_at(terminal: &Terminal<'static>, x: u16, y: u16) -> Option<String> {
     (!uri.is_empty()).then(|| uri.to_owned())
 }
 
+/// Cuts a cell's text to at most [`MAX_CELL_TEXT`] bytes, at a character:
+/// the character and the first of its marks stay.
+fn cut(text: &mut String) {
+    if text.len() > MAX_CELL_TEXT {
+        let end = (0..=MAX_CELL_TEXT)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        text.truncate(end);
+    }
+}
+
 /// What a cell shows and how.
 fn text_and_look(cell: &CellIteration<'static, '_>, raw: GCell) -> (String, Style) {
     let mut grapheme = String::new();
     if raw.has_text().expect(GHOSTTY) {
         cell.graphemes_utf8(&mut grapheme).expect(GHOSTTY);
+        cut(&mut grapheme);
     }
     let mut look = if cell.has_styling().expect(GHOSTTY) {
         style(&cell.style().expect(GHOSTTY))

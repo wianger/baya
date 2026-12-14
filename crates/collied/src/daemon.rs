@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_ports::{
-    EventStore as _, IndexStore as _, PortResult, Transport, WorkerEndpoint, WorkerIpc,
+    CloseReason, EventStore as _, IndexStore as _, PortError, PortResult, Transport,
+    WorkerEndpoint, WorkerIpc,
 };
 use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
@@ -419,7 +420,7 @@ impl Handle {
                 });
             })
             .await;
-            transport.close(core_schema::net::CloseReason::Normal);
+            transport.close(CloseReason::Normal);
             let why = match ended {
                 Ok(()) => "closed".to_owned(),
                 Err(e) => e.to_string(),
@@ -442,26 +443,42 @@ fn client_link<T: Transport + 'static>(
         let transport = transport.clone();
         Box::new(move |reason| transport.close(reason))
     };
+    let pipe = |channel| {
+        let stream = transport.take(channel)?;
+        let transport = transport.clone();
+        let refused = move || transport.close(CloseReason::Protocol);
+        Ok::<_, PortError>(pipe(stream, refused))
+    };
     Ok(crate::front::ClientLink {
         device,
-        live: pipe(transport.take(Channel::Live)?),
-        terminal: pipe(transport.take(Channel::Terminal)?),
-        bulk: pipe(transport.take(Channel::Bulk)?),
+        live: pipe(Channel::Live)?,
+        terminal: pipe(Channel::Terminal)?,
+        bulk: pipe(Channel::Bulk)?,
         close,
     })
 }
 
 /// Carries a stream's frames through a [`Pipe`](crate::front::Pipe) each
-/// way, until either side ends.
-fn pipe<S: core_ports::SplitDuplex + 'static>(stream: S) -> crate::front::Pipe {
+/// way, until either side ends. A frame the link will not carry ends the
+/// whole link (`refused`), rather than this stream alone, unseen: the
+/// client is linked afresh and what waited on the stream fails.
+fn pipe<S: core_ports::SplitDuplex + 'static>(
+    stream: S,
+    refused: impl FnOnce() + Send + 'static,
+) -> crate::front::Pipe {
     use core_ports::{FrameSink as _, FrameSource as _};
     let (mut sink, mut source) = stream.split();
     let (tx, mut outbound) = mpsc::channel::<Vec<u8>>(crate::front::PIPE_DEPTH);
     let (inbound, rx) = mpsc::channel(crate::front::PIPE_DEPTH);
     tokio::spawn(async move {
         while let Some(frame) = outbound.recv().await {
-            if sink.send(frame).await.is_err() {
-                return;
+            match sink.send(frame).await {
+                Ok(()) => {}
+                Err(PortError::Closed) => return,
+                Err(e) => {
+                    log(&format!("a frame the link would not carry: {e}"));
+                    return refused();
+                }
             }
         }
         let _ = sink.finish().await;

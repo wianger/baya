@@ -368,3 +368,22 @@ async fn a_short_page_is_followed_up_without_another_look() {
         [BulkUp::Rows { from: RowId(1), .. }]
     ));
 }
+
+#[tokio::test]
+async fn input_the_host_did_not_take_is_said_so_for_the_current_watch_alone() {
+    let mut l = linked();
+    let old = l.open(1);
+    let watch = l.open(2);
+    l.told();
+    l.phone.term_down(
+        HOST,
+        TermDown::Unsent {
+            term: TERM,
+            watch: old,
+        },
+    );
+    assert_eq!(l.told(), []);
+    l.phone
+        .term_down(HOST, TermDown::Unsent { term: TERM, watch });
+    assert!(matches!(l.told()[..], [Update::Unsent { .. }]));
+}

@@ -194,11 +194,13 @@ fn run(size: (u16, u16), steps: &[Step]) -> String {
                 d.frame_no,
                 d.changed.iter().map(|c| c.index).collect::<Vec<_>>()
             ),
+            TermFrame::Lines(l) => writeln!(out, "part of {}", l.frame_no),
         };
         let _ = writeln!(out, "wire {}", hex(&postcard::to_allocvec(&frame).unwrap()));
         sent = Some(match &frame {
             TermFrame::Snapshot(s) => s.frame_no,
             TermFrame::Diff(d) => d.frame_no,
+            TermFrame::Lines(l) => l.frame_no,
         });
         common::apply(&mut receiver, frame);
         let screen = receiver.screen().unwrap();

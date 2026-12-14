@@ -112,16 +112,16 @@ impl Loop {
                 );
             };
             match news.expect("the shells run") {
-                News::Output(term, bytes) => {
+                News::Output(term, output) => {
                     if let Some(engine) = self.engine.as_mut() {
-                        engine.feed(&bytes);
+                        engine.feed(&output.bytes);
                         let screen = engine.snapshot();
                         self.desk.screen(term, screen);
                     }
                 }
-                News::Repaint(term, bytes) => {
+                News::Repaint(term, output) => {
                     if let Some(engine) = self.engine.as_mut() {
-                        engine.repaint(&bytes);
+                        engine.repaint(&output.bytes);
                         let screen = engine.snapshot();
                         self.desk.screen(term, screen);
                     }

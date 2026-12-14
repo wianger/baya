@@ -248,6 +248,7 @@ fn reading_history_leaves_the_live_frames_alone() {
                 d.cursor,
                 d.history,
             )),
+            Some(TermFrame::Lines(_)) => panic!("an engine made a part"),
             None => None,
         };
         assert_eq!(strip(&a), strip(&b), "after {at} bytes");

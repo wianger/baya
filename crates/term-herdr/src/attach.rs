@@ -144,7 +144,7 @@ impl TermAttachment for HerdrAttachment {
     async fn input(&mut self, bytes: Vec<u8>) -> PortResult<()> {
         let channel = self.typing(self.size).await?;
         for chunk in bytes.chunks(INPUT_CHUNK) {
-            self.conn.send_frame(channel, kind::DATA, chunk)?;
+            self.conn.send_input(channel, chunk).await?;
         }
         Ok(())
     }

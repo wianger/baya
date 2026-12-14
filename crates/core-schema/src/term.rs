@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{ImageKey, StyleId, TermId};
 
+mod parts;
+
 /// The most columns or rows a terminal may have.
 pub const MAX_DIM: u16 = 1000;
 /// The most bytes of one [`TermUp::Input`]: a paste.
@@ -16,6 +18,13 @@ pub const MAX_PAGE_ROWS: u16 = 512;
 pub const PAGE_ROW_BYTES: usize = 256 << 10;
 /// The longest link target a row carries; a longer one is not a link.
 pub const MAX_URI: usize = 2048;
+/// The most bytes of one cell's text in a frame: what a cell holds past it
+/// (marks piled on marks) is cut at a character, so no row grows past what
+/// a frame can carry.
+pub const MAX_CELL_TEXT: usize = 32;
+/// A snapshot larger than this goes in parts ([`TermFrame::Lines`]), and
+/// a diff larger than this as a snapshot.
+pub const FRAME_PART: usize = 1 << 20;
 /// The most placements, other than placeholder cells, drawn in one window;
 /// the topmost are kept.
 pub const MAX_IMAGE_PLACEMENTS: usize = 256;
@@ -112,6 +121,12 @@ pub enum TermDown {
         watch: u64,
         why: String,
     },
+    /// Input or a size for watch `watch` was not taken, and will not be:
+    /// the terminal is not reading what came before.
+    Unsent {
+        term: TermId,
+        watch: u64,
+    },
 }
 
 /// A terminal of the host.
@@ -135,6 +150,20 @@ pub struct TermEntry {
 pub enum TermFrame {
     Snapshot(TermSnapshot),
     Diff(TermDiff),
+    /// The first rows of a snapshot too large for one frame: parts in
+    /// order from the screen's top row, then the snapshot with the rest.
+    Lines(TermLines),
+}
+
+/// Rows of snapshot `frame_no` that come before it, with the styles they
+/// use that no earlier part of it carried. Held until the snapshot comes;
+/// dropped if another comes instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermLines {
+    pub term_id: TermId,
+    pub frame_no: u64,
+    pub styles: Vec<StyleEntry>,
+    pub lines: Vec<Row>,
 }
 
 /// The complete screen. Always safe to apply.
@@ -147,9 +176,10 @@ pub struct TermSnapshot {
     pub cursor: Cursor,
     pub modes: TermModes,
     pub history: History,
-    /// The full style table referenced by `lines`.
+    /// The style table referenced by `lines`, but for the styles its parts
+    /// carried.
     pub styles: Vec<StyleEntry>,
-    /// Exactly `rows` lines.
+    /// Exactly `rows` lines, counting those its parts carried first.
     pub lines: Vec<Row>,
     pub cell_px: CellPx,
     /// The screen's images, at most [`MAX_IMAGE_DRAWS`].

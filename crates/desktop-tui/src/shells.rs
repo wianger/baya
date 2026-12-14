@@ -22,6 +22,11 @@ pub fn hc(root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The most bytes of the attached terminal's output on their way to the
+/// screen: past it, the terminal is read no further until the screen took
+/// some in, and hc holds the rest back.
+const OUTPUT_BUDGET: usize = 4 << 20;
+
 /// The first and the longest wait before the runtime is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -36,9 +41,9 @@ pub enum News {
     /// The runtime cannot be reached; it is tried again.
     Unavailable(String),
     /// The attached terminal's output.
-    Output(TermId, Vec<u8>),
+    Output(TermId, Output),
     /// Output that draws its whole screen again.
-    Repaint(TermId, Vec<u8>),
+    Repaint(TermId, Output),
     /// The attached terminal has this size now.
     Resized {
         term: TermId,
@@ -53,6 +58,14 @@ pub enum News {
     /// A terminal the desktop started.
     Started(TermInfo),
     Failed(String),
+}
+
+/// Output on its way to the screen, holding its share of
+/// [`OUTPUT_BUDGET`] until dropped: once taken in.
+#[derive(Debug)]
+pub struct Output {
+    pub bytes: Vec<u8>,
+    _held: tokio::sync::OwnedSemaphorePermit,
 }
 
 enum Control {
@@ -177,15 +190,29 @@ async fn pump<A: core_ports::TermAttachment>(
     mut controls: mpsc::UnboundedReceiver<Control>,
     news: &mpsc::UnboundedSender<News>,
 ) -> String {
+    let budget = Arc::new(tokio::sync::Semaphore::new(OUTPUT_BUDGET));
+    // Output read and waiting for room; the terminal is read no further
+    // meanwhile, while typing goes on.
+    let mut waiting: Option<(bool, Vec<u8>)> = None;
     loop {
+        let share = waiting
+            .as_ref()
+            .map_or(0, |(_, bytes)| bytes.len().min(OUTPUT_BUDGET));
+        let room = Arc::clone(&budget)
+            .acquire_many_owned(u32::try_from(share).expect("within the budget"));
         tokio::select! {
-            event = attachment.next() => match event {
-                Ok(Some(AttachEvent::Output(bytes))) => {
-                    let _ = news.send(News::Output(term, bytes));
-                }
-                Ok(Some(AttachEvent::Repaint(bytes))) => {
-                    let _ = news.send(News::Repaint(term, bytes));
-                }
+            held = room, if waiting.is_some() => {
+                let (repaint, bytes) = waiting.take().expect("waiting");
+                let output = Output { bytes, _held: held.expect("never closed") };
+                let _ = news.send(if repaint {
+                    News::Repaint(term, output)
+                } else {
+                    News::Output(term, output)
+                });
+            }
+            event = attachment.next(), if waiting.is_none() => match event {
+                Ok(Some(AttachEvent::Output(bytes))) => waiting = Some((false, bytes)),
+                Ok(Some(AttachEvent::Repaint(bytes))) => waiting = Some((true, bytes)),
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
                     let _ = news.send(News::Resized { term, cols, rows });
                 }

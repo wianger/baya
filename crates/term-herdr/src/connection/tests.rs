@@ -6,14 +6,32 @@ use core_ports::TermAttachment as _;
 use super::*;
 use crate::attach::HerdrAttachment;
 
-fn simulated() -> (Arc<Connection>, mpsc::UnboundedReceiver<Vec<u8>>) {
-    let (writer, output) = mpsc::unbounded_channel();
+/// Input goes to hc in frames of this many bytes.
+const INPUT_FRAME: usize = 1 << 20;
+
+/// What the connection wrote to hc, as hc reads it: each write's share
+/// of the budget given back as it is read.
+struct Written(mpsc::UnboundedReceiver<Write>);
+
+impl Written {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.0.recv().await.map(|(bytes, _)| bytes)
+    }
+
+    fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        self.0.try_recv().map(|(bytes, _)| bytes)
+    }
+}
+
+fn simulated() -> (Arc<Connection>, Written) {
+    let (writer, written) = mpsc::unbounded_channel();
     let conn = Connection {
         writer,
+        budget: Arc::new(tokio::sync::Semaphore::new(WRITE_BUDGET)),
         shared: Arc::default(),
         child: Mutex::new(None),
     };
-    (Arc::new(conn), output)
+    (Arc::new(conn), Written(written))
 }
 
 /// hc's reply to the first call: it opened channel 12.
@@ -93,7 +111,7 @@ fn resized(cols: u16, rows: u16) -> Frame {
 }
 
 /// The sizes the typing stream asked for since last looked.
-fn asked(output: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(u16, u16)> {
+fn asked(output: &mut Written) -> Vec<(u16, u16)> {
     std::iter::from_fn(|| output.try_recv().ok())
         .filter(|bytes| bytes[..4] == 12u32.to_le_bytes() && bytes[4] == kind::RESIZE)
         .map(|bytes| frame::parse_size(&bytes[9..]).expect("a size"))
@@ -101,11 +119,7 @@ fn asked(output: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<(u16, u16)> {
 }
 
 /// An attachment of 80×24 whose typing stream is open at that size.
-async fn typing() -> (
-    HerdrAttachment,
-    mpsc::UnboundedSender<Frame>,
-    mpsc::UnboundedReceiver<Vec<u8>>,
-) {
+async fn typing() -> (HerdrAttachment, mpsc::UnboundedSender<Frame>, Written) {
     let (conn, mut output) = simulated();
     let (frames, rx) = mpsc::unbounded_channel();
     let mut attached = HerdrAttachment::new(
@@ -171,4 +185,23 @@ async fn asking_again_for_the_size_asked_sends_nothing() {
     attached.resize(90, 24).await.unwrap();
     attached.resize(90, 24).await.unwrap();
     assert_eq!(asked(&mut output), [(90, 24)]);
+}
+
+#[tokio::test]
+async fn input_waits_for_room_among_the_bytes_not_yet_written() {
+    let (mut attached, _frames, mut output) = typing().await;
+    let chunk = vec![b'x'; WRITE_BUDGET / 2];
+    attached.input(chunk.clone()).await.unwrap();
+    attached.input(chunk.clone()).await.unwrap();
+    // hc reads nothing: a third waits.
+    let third = tokio::time::timeout(Duration::from_millis(100), attached.input(chunk.clone()));
+    assert!(third.await.is_err(), "input past the budget was queued");
+    // hc reads the first (in frames of a megabyte): there is room again.
+    for _ in 0..WRITE_BUDGET / 2 / INPUT_FRAME {
+        output.recv().await.expect("the first");
+    }
+    tokio::time::timeout(Duration::from_secs(5), attached.input(chunk))
+        .await
+        .expect("room again")
+        .unwrap();
 }

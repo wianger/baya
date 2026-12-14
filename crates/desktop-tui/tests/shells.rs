@@ -91,7 +91,9 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
         }
     }
     runtime.emit(term, b"$ ");
-    assert!(matches!(next(&mut news).await, News::Output(t, bytes) if t == term && bytes == b"$ "));
+    assert!(
+        matches!(next(&mut news).await, News::Output(t, output) if t == term && output.bytes == b"$ ")
+    );
 
     for c in "ls".chars() {
         carry_out(desk.key(key(KeyCode::Char(c))), &mut shells);
@@ -325,4 +327,53 @@ fn the_herdr_core_is_collieds() {
     );
     assert_eq!(hc("[repos]\n"), Ok(std::path::PathBuf::from("hc")));
     assert!(hc("[terminal]\nhc = 3\n").is_err());
+}
+
+/// Output the screen has not taken in holds the terminal back past a few
+/// megabytes, while typing goes on.
+#[tokio::test]
+async fn output_not_taken_in_holds_the_terminal_back_not_the_keys() {
+    let runtime = FakeTerminalRuntime::default();
+    let (tx, mut news) = mpsc::unbounded_channel();
+    let mut shells = Shells::start(runtime.clone(), tx);
+    let term = core_ports::TerminalRuntime::run(
+        &runtime,
+        RunSpec {
+            argv: vec!["sh".to_owned()],
+            cwd: "/".to_owned(),
+            env: std::collections::BTreeMap::new(),
+            labels: std::collections::BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    shells.attach(term);
+    let mut held = Vec::new();
+    while !matches!(next(&mut news).await, News::Resized { .. }) {}
+    let chunk = vec![b'x'; 1 << 20];
+    for _ in 0..8 {
+        runtime.emit(term, &chunk);
+    }
+    // Kept, not taken in: four megabytes come, the rest waits.
+    let mut came = 0;
+    while let Ok(Some(said)) = tokio::time::timeout(Duration::from_millis(300), news.recv()).await {
+        if let News::Output(_, output) = said {
+            came += output.bytes.len();
+            held.push(output);
+        }
+    }
+    assert_eq!(came, 4 << 20);
+    shells.input(b"q".to_vec());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(runtime.take_input(term), b"q");
+    // Taken in: the rest comes.
+    held.clear();
+    while came < 8 << 20 {
+        if let News::Output(_, output) = next(&mut news).await {
+            came += output.bytes.len();
+        }
+    }
 }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use core_ports::{
-    Channel, CloseReason, FrameSink as _, FrameSource as _, PathInfo, SplitDuplex, Transport,
+    Channel, CloseReason, FrameSink as _, FrameSource as _, PathInfo, PortError, SplitDuplex,
+    Transport,
 };
 use core_schema::bulk::{BulkDown, BulkUp};
 use core_schema::codec;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Dialer, Msg, Target};
+use super::{Dialer, Msg, Target, log};
 
 /// The first and the longest wait before dialing again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -154,7 +155,7 @@ fn open<T: Transport + 'static>(
     link: &Arc<T>,
     host: DeviceId,
     msgs: &mpsc::UnboundedSender<Msg>,
-) -> Result<(Linked, watch::Sender<bool>), core_ports::PortError> {
+) -> Result<(Linked, watch::Sender<bool>), PortError> {
     let (start, gate) = watch::channel(false);
     let close = {
         let link = link.clone();
@@ -227,10 +228,18 @@ where
 {
     let (mut sink, mut source) = stream.split();
     let (tx, mut outbox) = mpsc::unbounded_channel::<U>();
+    let refused = close.clone();
     tokio::spawn(async move {
         while let Some(frame) = outbox.recv().await {
-            if sink.send(codec::encode(&frame)).await.is_err() {
-                return;
+            match sink.send(codec::encode(&frame)).await {
+                Ok(()) => {}
+                Err(PortError::Closed) => return,
+                // A frame the link will not carry ends the link, not this
+                // stream alone: what waits on it fails as the link goes.
+                Err(e) => {
+                    log(&format!("{host}: a frame the link would not carry: {e}"));
+                    return refused(CloseReason::Protocol);
+                }
             }
         }
         let _ = sink.finish().await;

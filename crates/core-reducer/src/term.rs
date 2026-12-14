@@ -1,13 +1,15 @@
 //! Terminal reducer (design §2, §5). A snapshot always applies; a diff applies
 //! only on top of exactly its base frame. Frames that are internally
-//! inconsistent are rejected outright instead of being drawn half-way.
+//! inconsistent are rejected outright instead of being drawn half-way. The
+//! parts of a snapshot sent in several are held until it comes, and drawn
+//! only with it.
 
 use std::collections::BTreeMap;
 
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
-    CellPx, Cursor, History, ImageDraw, MAX_IMAGE_DRAWS, MAX_URI, Row, Style, StyleEntry, TermDiff,
-    TermFrame, TermModes, TermSnapshot,
+    CellPx, Cursor, History, ImageDraw, MAX_CELL_TEXT, MAX_DIM, MAX_IMAGE_DRAWS, MAX_URI, Row,
+    Style, StyleEntry, TermDiff, TermFrame, TermLines, TermModes, TermSnapshot,
 };
 
 /// The authoritative screen as last received.
@@ -31,11 +33,15 @@ pub struct Screen {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Terminal {
     screen: Option<Screen>,
+    /// The parts of a snapshot come so far.
+    held: Option<TermLines>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TermOutcome {
     Applied,
+    /// Part of a snapshot, held until the rest comes; nothing changed.
+    Held,
     /// The diff does not start at the local frame; it was dropped. Ask for a
     /// snapshot.
     NeedSnapshot,
@@ -51,19 +57,55 @@ impl Terminal {
     }
 
     #[must_use]
-    pub fn apply(self, frame: TermFrame) -> (Self, TermOutcome) {
+    pub fn apply(mut self, frame: TermFrame) -> (Self, TermOutcome) {
         match frame {
-            TermFrame::Snapshot(snapshot) => match validate_snapshot(snapshot) {
-                Ok(screen) => (
-                    Self {
-                        screen: Some(screen),
-                    },
-                    TermOutcome::Applied,
-                ),
-                Err(why) => (self, TermOutcome::Rejected(why)),
-            },
+            TermFrame::Snapshot(mut snapshot) => {
+                // Its parts come first; a part of another is dropped.
+                if let Some(held) = self.held.take()
+                    && (held.term_id, held.frame_no) == (snapshot.term_id, snapshot.frame_no)
+                {
+                    let mut lines = held.lines;
+                    lines.append(&mut snapshot.lines);
+                    snapshot.lines = lines;
+                    let mut styles = held.styles;
+                    styles.append(&mut snapshot.styles);
+                    snapshot.styles = styles;
+                }
+                match validate_snapshot(snapshot) {
+                    Ok(screen) => {
+                        self.screen = Some(screen);
+                        (self, TermOutcome::Applied)
+                    }
+                    Err(why) => (self, TermOutcome::Rejected(why)),
+                }
+            }
+            TermFrame::Lines(part) => self.hold(part),
             TermFrame::Diff(diff) => self.apply_diff(diff),
         }
+    }
+
+    /// Keeps a part of a snapshot with the parts of it before, or in place
+    /// of those of another.
+    fn hold(mut self, mut part: TermLines) -> (Self, TermOutcome) {
+        match &mut self.held {
+            Some(held) if (held.term_id, held.frame_no) == (part.term_id, part.frame_no) => {
+                held.lines.append(&mut part.lines);
+                held.styles.append(&mut part.styles);
+            }
+            _ => self.held = Some(part),
+        }
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.lines.len() > usize::from(MAX_DIM))
+        {
+            self.held = None;
+            return (
+                self,
+                TermOutcome::Rejected("parts of more rows than a screen"),
+            );
+        }
+        (self, TermOutcome::Held)
     }
 
     fn apply_diff(self, diff: TermDiff) -> (Self, TermOutcome) {
@@ -114,7 +156,14 @@ impl Terminal {
             }
             next.images = images;
         }
-        (Self { screen: Some(next) }, TermOutcome::Applied)
+        let held = self.held;
+        (
+            Self {
+                screen: Some(next),
+                held,
+            },
+            TermOutcome::Applied,
+        )
     }
 }
 
@@ -189,6 +238,13 @@ pub(crate) fn check_row(
     }
     if row.runs.iter().any(|run| run.count == 0) {
         return Err("empty run");
+    }
+    if row
+        .runs
+        .iter()
+        .any(|run| run.cell.grapheme.len() > MAX_CELL_TEXT)
+    {
+        return Err("a cell's text too long");
     }
     if row
         .runs
