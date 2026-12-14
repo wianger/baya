@@ -3,13 +3,10 @@ package dev.wianger.collie.feature.session
 import android.content.ClipData
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,7 +47,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -61,12 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -151,6 +143,9 @@ class ViewerViewModel(
                 }
         }
     }
+
+    /** A terminal image as its terminal drew it: shown while the original comes, and kept if it cannot. */
+    val preview: android.graphics.Bitmap? = collie.preview(host, source)
 
     /** The file this copy is of, as it is now. */
     val current: FileSource? get() = (source as? FileSource.Captured)?.let { collie.captured(it)?.current }
@@ -318,6 +313,18 @@ fun ViewerScreen(
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
+            val preview = model.preview
+            if (preview != null) {
+                val read = (state as? Viewing.Shown)?.read?.content as? FileContent.Image
+                ImageView(
+                    preview = preview,
+                    original = read?.bytes,
+                    loading = state is Viewing.Loading,
+                    failed = (state as? Viewing.Failed)?.why,
+                    onRetry = { model.load() },
+                )
+                return@Box
+            }
             when (val s = state) {
                 Viewing.Loading ->
                     CircularProgressIndicator(Modifier.align(Alignment.Center).size(28.dp), strokeWidth = 2.dp)
@@ -350,7 +357,14 @@ fun ViewerScreen(
                                     onMentioned = { message -> scope.launch { snackbar.showSnackbar(message) } },
                                 )
                             }
-                        is FileContent.Image -> ImageFile(content)
+                        is FileContent.Image ->
+                            ImageView(
+                                preview = null,
+                                original = content.bytes,
+                                loading = false,
+                                failed = null,
+                                onRetry = {},
+                            )
                         is FileContent.Binary ->
                             EmptyState(
                                 Icons.drawable.ic_file_text,
@@ -736,62 +750,6 @@ private fun GoToLine(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.viewer_cancel)) } },
     )
-}
-
-/** The most pixels a side of an image is decoded at: past that it is scaled down as it is read. */
-private const val MOST_PIXELS = 4096
-
-/** An image on a neutral canvas: pinched to zoom and dragged, a double tap toggling a closer look. */
-@Composable
-private fun ImageFile(content: FileContent.Image) {
-    val bitmap by produceState<Bitmap?>(null, content) {
-        value = withContext(Dispatchers.Default) { decode(content.bytes) }
-    }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
-                    if (scale > 1f) {
-                        scale = 1f
-                        offset = Offset.Zero
-                    } else {
-                        scale = 2.5f
-                    }
-                })
-            }.pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    scale = (scale * zoom).coerceIn(1f, 8f)
-                    offset = if (scale == 1f) Offset.Zero else offset + pan
-                }
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        val shown = bitmap
-        if (shown == null) {
-            CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-        } else {
-            Image(
-                shown.asImageBitmap(),
-                null,
-                Modifier
-                    .fillMaxSize()
-                    .padding(16.dp)
-                    .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
-            )
-        }
-    }
-}
-
-private fun decode(bytes: ByteArray): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MOST_PIXELS) sample *= 2
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
 private fun size(bytes: Long): String =

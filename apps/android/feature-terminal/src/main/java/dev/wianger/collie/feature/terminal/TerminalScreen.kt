@@ -161,7 +161,10 @@ fun TerminalScreen(
                             live,
                             sticky = { sticky },
                             used = { sticky = Mods.NONE },
-                            onImage = onImage,
+                            onImage = { key ->
+                                live.imagePreview(key)?.let { collie.holdPreview(host, key, it) }
+                                onImage(key)
+                            },
                         ).also {
                             hostView = it
                         }

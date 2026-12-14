@@ -1,5 +1,6 @@
 //! A file as a viewer reads it: a window of a text file's lines, an image
-//! whole, or a description of anything else. Read through a callback a
+//! whole (one whose header says its size: its type is what the header
+//! says), or a description of anything else. Read through a callback a
 //! piece at a time, so a slow reader holds the reading back and one that
 //! went away stops it.
 
@@ -65,6 +66,9 @@ pub fn view<R: Read>(
         if bytes.len() as u64 > limits.image {
             return Ok(Some(Viewed::Binary { mime: Some(mime) }));
         }
+        let Some((mime, ..)) = crate::dims::image_header(&bytes) else {
+            return Ok(Some(Viewed::Binary { mime: Some(mime) }));
+        };
         for piece in bytes.chunks(PIECE) {
             if !each(piece) {
                 return Ok(None);
@@ -362,9 +366,25 @@ mod tests {
             read(b"\xff\xfe", "x.txt", None).0,
             Some(Viewed::Binary { mime: None })
         );
-        let (image, bytes) = read(b"\x89PNG", "a.png", None);
-        assert_eq!(image, Some(Viewed::Image { mime: "image/png" }));
-        assert_eq!(bytes, b"\x89PNG");
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let (image, bytes) = read(gif, "a.gif", None);
+        assert_eq!(image, Some(Viewed::Image { mime: "image/gif" }));
+        assert_eq!(bytes, gif);
+        // Named for one type, it is the type its header says.
+        assert_eq!(
+            read(gif, "a.png", None).0,
+            Some(Viewed::Image { mime: "image/gif" })
+        );
+        // A header that says no size: no image.
+        assert_eq!(
+            read(b"\x89PNG", "a.png", None),
+            (
+                Some(Viewed::Binary {
+                    mime: Some("image/png")
+                }),
+                Vec::new()
+            )
+        );
         let large = vec![0; 17];
         assert_eq!(
             read(&large, "a.png", None),

@@ -88,6 +88,14 @@ pub struct RenderSettings {
     pub disable_gles: bool,
 }
 
+/// An image as a terminal view drew it: premultiplied RGBA, row by row.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ImagePreview {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct GridSize {
     pub cols: u16,
@@ -635,6 +643,19 @@ impl TerminalView {
     /// [`CollieCore::read_term_image`]: crate::core::CollieCore::read_term_image
     pub fn image_at(&self, x: f32, y: f32) -> Option<String> {
         self.renderer.image_at(x, y).map(|key| hex(&key.0))
+    }
+
+    /// The image `key` (as [`TerminalView::image_at`] names it) as this
+    /// view drew it, its largest level: premultiplied RGBA.
+    pub fn image_preview(&self, key: &str) -> Option<ImagePreview> {
+        let key = core_schema::hex::unhex(key).map(ImageKey)?;
+        let bitmap = self.renderer.image_preview(key)?;
+        let top = bitmap.levels.first()?;
+        Some(ImagePreview {
+            width: top.width,
+            height: top.height,
+            pixels: top.pixels.clone(),
+        })
     }
 
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {

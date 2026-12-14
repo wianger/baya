@@ -231,6 +231,8 @@
     <string name="viewer_line_unavailable">Line %d is not in this file</string>
     <string name="viewer_copy_path">Copy path</string>
     <string name="viewer_open_current">Open the file as it is now</string>
+    <string name="viewer_image_unreadable">This image cannot be shown. Save it to open it elsewhere.</string>
+    <string name="viewer_preview_only">Showing the terminal\'s copy: the original could not be read.</string>
     <string name="viewer_retry">Try again</string>
     <string name="viewer_reload">Reload</string>
     <string name="viewer_changed">It changed while it was read: what shows may mix two versions.</string>

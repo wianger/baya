@@ -3,6 +3,7 @@
 //! `file:` URIs that name them. Shared by collied (the phone's picker) and
 //! collie-desktop (its own), so both find the same files the same way.
 
+mod dims;
 mod list;
 mod rank;
 mod read;

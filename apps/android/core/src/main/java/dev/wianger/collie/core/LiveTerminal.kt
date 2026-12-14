@@ -274,6 +274,15 @@ class LiveTerminal internal constructor(
         y: Float,
     ): String? = live(null) { it.imageAt(x, y) }
 
+    /** Image [key] as this view drew it, for the viewer to show while the original comes. */
+    fun imagePreview(key: String): Bitmap? =
+        live(null) { it.imagePreview(key) }?.let { p ->
+            // Premultiplied RGBA, as ARGB_8888 holds it.
+            createBitmap(p.width.toInt(), p.height.toInt()).apply {
+                copyPixelsFromBuffer(ByteBuffer.wrap(p.pixels))
+            }
+        }
+
     /**
      * Starts selecting the word or link at [x], [y]; the picture holds
      * still until [selectNone]. False if there is nothing there.

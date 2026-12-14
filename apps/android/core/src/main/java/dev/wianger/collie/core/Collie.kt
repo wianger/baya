@@ -108,6 +108,27 @@ class Collie private constructor(
 
     /** Copies of files the viewer was opened on, by key: in memory only, as the logs they came from are kept. */
     private val captured = java.util.concurrent.ConcurrentHashMap<String, Captured>()
+
+    /** Terminal images as their terminals drew them, the last few opened: what a viewer shows first. */
+    private val previews =
+        object : LinkedHashMap<String, android.graphics.Bitmap>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, android.graphics.Bitmap>) = size > 4
+        }
+
+    /** Keeps [bitmap], terminal image [key] of [host] as drawn, for the viewer about to open it. */
+    fun holdPreview(
+        host: String,
+        key: String,
+        bitmap: android.graphics.Bitmap,
+    ) = synchronized(previews) { previews["$host/$key"] = bitmap }
+
+    /** What [source] of [host] was drawn as, if it is a terminal image opened lately. */
+    fun preview(
+        host: String,
+        source: FileSource,
+    ): android.graphics.Bitmap? =
+        (source as? FileSource.TermImage)?.let { synchronized(previews) { previews["$host/${it.key}"] } }
+
     private val started = Waiters<Got<Int>>()
 
     private val killed = Waiters<Got<Unit>>()

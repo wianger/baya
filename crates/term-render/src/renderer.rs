@@ -155,8 +155,9 @@ struct Shared {
     /// Across, as last drawn: the grid's left edge, the cell width and the
     /// columns.
     across: (f32, u32, u16),
-    /// The images last drawn, in the view's pixels, bottom first.
-    images: Vec<([f32; 4], ImageKey)>,
+    /// The images last drawn, in the view's pixels, bottom first, with
+    /// the bitmap each was drawn from once it came.
+    images: Vec<([f32; 4], ImageKey, Option<Arc<Bitmap>>)>,
 }
 
 /// A terminal view's renderer.
@@ -413,8 +414,19 @@ impl Renderer {
             .images
             .iter()
             .rev()
-            .find(|([rx, ry, rw, rh], _)| x >= *rx && x < rx + rw && y >= *ry && y < ry + rh)
-            .map(|(_, key)| *key)
+            .find(|([rx, ry, rw, rh], ..)| x >= *rx && x < rx + rw && y >= *ry && y < ry + rh)
+            .map(|(_, key, _)| *key)
+    }
+
+    /// The bitmap image `key` was last drawn from, if it is drawn: what an
+    /// image viewer shows while the original comes.
+    #[must_use]
+    pub fn image_preview(&self, key: ImageKey) -> Option<Arc<Bitmap>> {
+        lock(&self.shared)
+            .images
+            .iter()
+            .find(|(_, k, b)| *k == key && b.is_some())
+            .and_then(|(.., b)| b.clone())
     }
 
     #[must_use]
@@ -1203,7 +1215,11 @@ impl Worker {
                     r[2] * at.scale,
                     r[3] * at.scale,
                 ];
-                (rect, s.placed.key)
+                let bitmap = match &s.look {
+                    crate::image::Look::Bitmap(b) => Some(b.clone()),
+                    crate::image::Look::Block(_) => None,
+                };
+                (rect, s.placed.key, bitmap)
             })
             .collect();
         shown

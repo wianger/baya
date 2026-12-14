@@ -214,6 +214,8 @@
     <string name="viewer_line_unavailable">此文件没有第 %d 行</string>
     <string name="viewer_copy_path">复制路径</string>
     <string name="viewer_open_current">打开文件的当前版本</string>
+    <string name="viewer_image_unreadable">这张图无法显示，可以保存后用其他应用打开。</string>
+    <string name="viewer_preview_only">显示的是终端里的副本：原图读取失败。</string>
     <string name="viewer_retry">重试</string>
     <string name="viewer_reload">重新读取</string>
     <string name="viewer_changed">读取时文件发生了变化：显示的内容可能混有两个版本。</string>
