@@ -21,9 +21,13 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     pub entries: Vec<Entry>,
-    /// False once the walk stopped at its bound; what lies past it is
-    /// still found by naming its directory ([`under`]) or itself ([`exact`]).
+    /// False once the walk stopped at its bound, or could not read the
+    /// root or some directory in it; what lies past its bound is still
+    /// found by naming its directory ([`under`]) or itself ([`exact`]).
     pub complete: bool,
+    /// The walk could not read everything: a directory it could not
+    /// open, the root missing. Such a listing is not kept.
+    pub failed: bool,
 }
 
 /// How far one walk goes.
@@ -55,12 +59,14 @@ pub fn under(root: &Path, dir: &str, bound: Bound) -> Listing {
         return Listing {
             entries: Vec::new(),
             complete: true,
+            failed: false,
         };
     };
     if !start.is_dir() {
         return Listing {
             entries: Vec::new(),
             complete: true,
+            failed: false,
         };
     }
     walk(root, &start, bound)
@@ -77,15 +83,14 @@ pub fn exact(root: &Path, path: &str) -> Option<Entry> {
     })
 }
 
-/// `relative` (`/` or `\\` between its parts) joined to `root`, refusing a
-/// way out (`..`, a drive).
+/// `relative` joined to `root`, refusing a way out (`..`, a drive). Its
+/// parts are apart by `/`, and on Windows by `\\` too: elsewhere a
+/// backslash is part of a name.
 #[must_use]
 pub fn inside(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
     let mut out = root.to_path_buf();
-    for part in relative
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-    {
+    let apart: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    for part in relative.split(apart).filter(|p| !p.is_empty() && *p != ".") {
         // On Windows a colon would name a drive or a stream.
         if part == ".." || (cfg!(windows) && part.contains(':')) {
             return None;
@@ -99,6 +104,14 @@ fn walk(root: &Path, start: &Path, bound: Bound) -> Listing {
     let began = Instant::now();
     let mut entries = Vec::new();
     let mut complete = true;
+    if !start.is_dir() {
+        return Listing {
+            entries,
+            complete: false,
+            failed: true,
+        };
+    }
+    let mut failed = false;
     let walker = WalkBuilder::new(start)
         .hidden(false)
         .parents(true)
@@ -108,10 +121,20 @@ fn walk(root: &Path, start: &Path, bound: Bound) -> Listing {
         .ignore(true)
         // Honoured outside a repository too: a plain folder's .gitignore says the same.
         .require_git(false)
-        .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | ".jj")))
+        // A name that is not UTF-8 can be neither shown as it is nor
+        // written into a prompt: it and what is under it are left out.
+        .filter_entry(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| !matches!(n, ".git" | ".jj"))
+        })
         .build();
     for entry in walker {
-        let Ok(entry) = entry else { continue };
+        let Ok(entry) = entry else {
+            // A directory that could not be read: the listing lacks it.
+            failed = true;
+            continue;
+        };
         if entry.depth() == 0 {
             continue;
         }
@@ -122,17 +145,22 @@ fn walk(root: &Path, start: &Path, bound: Bound) -> Listing {
         let Ok(relative) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let parts: Vec<_> = relative
+        let parts: Option<Vec<&str>> = relative
             .components()
-            .map(|c| c.as_os_str().to_string_lossy())
+            .map(|c| c.as_os_str().to_str())
             .collect();
+        let Some(parts) = parts else { continue };
         entries.push(Entry {
             path: parts.join("/"),
             dir: entry.file_type().is_some_and(|t| t.is_dir()),
         });
     }
     entries.sort();
-    Listing { entries, complete }
+    Listing {
+        entries,
+        complete: complete && !failed,
+        failed,
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +243,22 @@ mod tests {
             []
         );
         assert_eq!(exact(dir.path(), "missing"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_part_of_a_unix_name_and_a_name_not_utf8_is_left_out() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tree(&["a\\b.txt", "kept.txt"]);
+        let odd = std::ffi::OsStr::from_bytes(b"bad\xff");
+        std::fs::create_dir(dir.path().join(odd)).unwrap();
+        std::fs::write(dir.path().join(odd).join("inside.txt"), "x").unwrap();
+        let listing = list(dir.path(), Bound::PICKER);
+        assert_eq!(paths(&listing), ["a\\b.txt", "kept.txt"]);
+        assert!(listing.complete);
+        assert_eq!(
+            exact(dir.path(), "a\\b.txt").map(|e| e.path),
+            Some("a\\b.txt".to_owned())
+        );
     }
 }

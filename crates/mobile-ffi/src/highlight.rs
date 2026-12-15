@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use code_highlight::{Class, Highlighter, find};
+use code_highlight::{Class, Highlighter, Lang, find, for_file};
 
 /// What kind of token a run of code is; the app's theme colours each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -54,14 +54,23 @@ thread_local! {
     static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::default());
 }
 
-/// The classed runs of `code` in the language `hint` names (a fence's info
-/// string or a file name), in order; none when no language is known.
+/// The classed runs of `code` in the language a fence's info string names,
+/// in order; none when no language is known.
 #[uniffi::export]
 #[must_use]
-pub fn highlight_code(code: &str, hint: &str) -> Vec<CodeSpan> {
-    let Some(lang) = find(hint) else {
-        return Vec::new();
-    };
+pub fn highlight_code(code: &str, fence: &str) -> Vec<CodeSpan> {
+    find(fence).map_or_else(Vec::new, |lang| runs(code, lang))
+}
+
+/// The classed runs of the file `name`'s `code`, by the file's own name,
+/// in order; none when no language is known.
+#[uniffi::export]
+#[must_use]
+pub fn highlight_file(code: &str, name: &str) -> Vec<CodeSpan> {
+    for_file(name).map_or_else(Vec::new, |lang| runs(code, lang))
+}
+
+fn runs(code: &str, lang: &'static Lang) -> Vec<CodeSpan> {
     let spans = HIGHLIGHTER.with_borrow_mut(|h| h.once(lang, code));
     // Spans are in order, so one walk through the text maps every offset.
     let mut out = Vec::with_capacity(spans.len());
@@ -119,5 +128,12 @@ mod tests {
     fn an_unknown_language_is_plain() {
         assert_eq!(highlight_code("x", "brainfuck"), []);
         assert_eq!(highlight_code("x", ""), []);
+        assert_eq!(highlight_file("x", "notes"), []);
+    }
+
+    #[test]
+    fn a_file_is_known_by_its_name() {
+        assert_eq!(highlight_file("x", "My notes/rust"), []);
+        assert_ne!(highlight_file("fn a() {}", "My notes/a b.rs"), []);
     }
 }

@@ -260,12 +260,14 @@ pub enum Updated {
     },
 }
 
-/// The installation lock, held while it lasts.
+/// The installation lock, held while it lasts: an update, or anything that
+/// must not see the version change under it.
 #[derive(Debug)]
-struct Lock(#[expect(dead_code, reason = "held for its lock")] File);
+pub(crate) struct Lock(#[expect(dead_code, reason = "held for its lock")] File);
 
 impl Lock {
-    fn take(dir: &Path) -> Result<Self, String> {
+    /// Takes it, or says who has it; never waits.
+    pub(crate) fn take(dir: &Path) -> Result<Self, String> {
         let path = dir.join(install::LOCK);
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -451,23 +453,44 @@ fn stage(
 /// replaced: there is no moment without one.
 fn launchers(dir: &Path, from: &Path, in_place: bool) -> Result<(), String> {
     let launcher = from.join(install::exe(LAUNCHER));
+    // All staged first: a copy that fails replaces nothing.
+    let mut staged = Vec::new();
     for program in LAUNCHED {
         let live = dir.join(install::exe(program));
         if !in_place && live.exists() {
             continue;
         }
-        let staged = dir.join(format!("{}.new", install::exe(program)));
-        std::fs::copy(&launcher, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-        // A running program can be moved, not replaced, on Windows.
-        if live.exists() {
-            let aside = dir.join(format!(
-                "{}.{}.replaced",
-                install::exe(program),
-                std::process::id()
-            ));
-            std::fs::rename(&live, &aside).map_err(|e| format!("{}: {e}", live.display()))?;
-        }
-        std::fs::rename(&staged, &live).map_err(|e| format!("{}: {e}", live.display()))?;
+        let new = dir.join(format!("{}.new", install::exe(program)));
+        std::fs::copy(&launcher, &new).map_err(|e| format!("{}: {e}", new.display()))?;
+        staged.push((new, live));
+    }
+    for (new, live) in staged {
+        replace(&new, &live, dir)?;
+    }
+    Ok(())
+}
+
+/// Puts `new` in `live`'s place in one step, so the command is never
+/// missing. Only a program that runs (on Windows, the `collie` running
+/// this) cannot be replaced so: it is moved aside first, and put back if
+/// the new one cannot take its place.
+fn replace(new: &Path, live: &Path, dir: &Path) -> Result<(), String> {
+    let Err(refused) = std::fs::rename(new, live) else {
+        return Ok(());
+    };
+    if !cfg!(windows) || !live.exists() {
+        return Err(format!("{}: {refused}", live.display()));
+    }
+    let name = live
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let aside = dir.join(format!("{name}.{}.replaced", std::process::id()));
+    std::fs::rename(live, &aside).map_err(|e| format!("{}: {e}", live.display()))?;
+    if let Err(e) = std::fs::rename(new, live) {
+        let back = std::fs::rename(&aside, live)
+            .err()
+            .map_or_else(String::new, |b| format!("; and putting it back: {b}"));
+        return Err(format!("{}: {e}{back}", live.display()));
     }
     Ok(())
 }

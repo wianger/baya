@@ -25,6 +25,52 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 pub mod presence;
 #[cfg(unix)]
 mod unix;
+
+/// Where the worker of `session` listens, its presence kept in `workers`
+/// (`<root>/run/workers`): a socket there on Unix, a named pipe on Windows.
+#[must_use]
+pub fn worker_endpoint(
+    workers: &std::path::Path,
+    session: core_schema::ids::SessionId,
+) -> WorkerEndpoint {
+    let name = core_schema::hex::hex(&session.0);
+    #[cfg(unix)]
+    {
+        WorkerEndpoint(
+            workers
+                .join(format!("{name}.sock"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = workers;
+        WorkerEndpoint(format!(r"\\.\pipe\collie-worker-{name}"))
+    }
+}
+
+/// Whether every worker of a data directory whose presence is kept in
+/// `workers` can listen: a Unix socket's path is at most 107 bytes and
+/// absolute, which a deep data directory leaves no room for. Asked before
+/// any session starts, so none is made that no worker could serve.
+///
+/// # Errors
+/// What is wrong, and what to do.
+pub fn workers_can_listen(workers: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let longest = worker_endpoint(workers, core_schema::ids::SessionId([0xff; 16]));
+        unix::fits(&longest.0).map_err(|e| {
+            format!("{e}: the data directory {} is too deep for its workers' sockets; give a shorter one with --root", workers.parent().and_then(std::path::Path::parent).unwrap_or(workers).display())
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = workers;
+        Ok(())
+    }
+}
 pub mod worker;
 #[cfg(unix)]
 use unix as platform;
@@ -239,4 +285,30 @@ pub async fn hello<D: Duplex>(stream: &mut D, mine: &WorkerHello) -> PortResult<
         )));
     }
     Ok(theirs)
+}
+
+#[cfg(all(test, unix))]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn a_data_directory_too_deep_for_sockets_is_said_so_before_any_session() {
+        assert_eq!(
+            workers_can_listen(std::path::Path::new("/r/run/workers")),
+            Ok(())
+        );
+        let deep = format!("/{}/run/workers", "d".repeat(60));
+        let said = workers_can_listen(std::path::Path::new(&deep)).unwrap_err();
+        assert!(
+            said.contains("too deep") && said.contains("--root"),
+            "{said}"
+        );
+        assert!(workers_can_listen(std::path::Path::new("run/workers")).is_err());
+        // The longest a session's endpoint gets, as checked.
+        let one = worker_endpoint(
+            std::path::Path::new("/r/run/workers"),
+            core_schema::ids::SessionId([0; 16]),
+        );
+        assert_eq!(one.0.len(), "/r/run/workers/".len() + 32 + ".sock".len());
+    }
 }

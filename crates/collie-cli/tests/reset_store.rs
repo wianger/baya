@@ -102,6 +102,38 @@ fn refuses_while_a_worker_runs_a_stale_session() {
     assert_eq!(collie_cli::plan(dir.path()).unwrap().stale.len(), 1);
 }
 
+/// A worker that starts on a stale session between the plan and its
+/// carrying out keeps its store: nothing is deleted.
+#[test]
+fn a_worker_started_after_the_plan_keeps_its_store() {
+    let (dir, root) = data();
+    let plan = collie_cli::plan(dir.path()).unwrap();
+    assert_eq!(plan.stale.len(), 1);
+    let worker = Presence::claim(&dir.path().join("run").join("workers"), OLD).unwrap();
+    let err = plan.carry_out(dir.path()).unwrap_err();
+    assert!(err.contains("a worker started on it since"), "{err}");
+    assert!(root.session_path(OLD).exists());
+    drop(worker);
+    // Shown again and carried out, it goes.
+    let plan = collie_cli::plan(dir.path()).unwrap();
+    assert_eq!(plan.carry_out(dir.path()), Ok(1));
+    assert!(!root.session_path(OLD).exists());
+}
+
+/// A store that went stale after the plan was shown is not deleted unseen.
+#[test]
+fn stores_that_changed_since_they_were_shown_are_left() {
+    let (dir, root) = data();
+    let plan = collie_cli::plan(dir.path()).unwrap();
+    let conn = Connection::open(root.session_path(NEW)).unwrap();
+    conn.execute("UPDATE info SET events_hash = zeroblob(32)", [])
+        .unwrap();
+    drop(conn);
+    let err = plan.carry_out(dir.path()).unwrap_err();
+    assert!(err.contains("changed since they were shown"), "{err}");
+    assert!(root.session_path(OLD).exists() && root.session_path(NEW).exists());
+}
+
 /// The runs another build wrote go; the sessions of this build stay.
 #[test]
 fn deletes_runs_another_build_wrote() {

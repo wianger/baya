@@ -94,6 +94,7 @@ import dev.wianger.collie.core.FileSource
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Mention
 import dev.wianger.collie.ui.CodeRun
+import dev.wianger.collie.ui.CodeSource
 import dev.wianger.collie.ui.CodeStyle
 import dev.wianger.collie.ui.EmptyState
 import dev.wianger.collie.ui.LocalCodeHighlighter
@@ -512,7 +513,9 @@ private fun TextFile(
     // Highlighted once, whole (so a string or comment across lines is right), off the main thread.
     val runs by produceState<Array<List<CodeRun>>?>(null, content.text, highlighter) {
         value =
-            highlighter?.let { h -> withContext(Dispatchers.Default) { runsByLine(lines, h.runs(content.text, name)) } }
+            highlighter?.let { h ->
+                withContext(Dispatchers.Default) { runsByLine(lines, h.runs(content.text, CodeSource.File(name))) }
+            }
     }
     val outside = stringResource(R.string.viewer_line_unavailable)
     val colors = Tokens.colors

@@ -400,7 +400,7 @@ fun CodeBlock(
     val highlighter = LocalCodeHighlighter.current
     val runs by produceState(emptyList<CodeRun>(), code, language, highlighter) {
         if (highlighter != null && language != null) {
-            value = withContext(Dispatchers.Default) { highlighter.runs(code, language) }
+            value = withContext(Dispatchers.Default) { highlighter.runs(code, CodeSource.Fence(language)) }
         }
     }
     val shown = remember(code, runs, colors.code) { highlighted(code, runs, colors.code) }

@@ -404,6 +404,10 @@ fn main() -> ExitCode {
         Err(e) => return stop(&mut log, &format!("cannot find collied itself: {e}")),
     };
     let start = Start::new(&root);
+    // Before any session: one no worker could listen for is never made.
+    if let Err(e) = ipc_local::workers_can_listen(&root.join("run").join("workers")) {
+        return start.fail(&mut log, e);
+    }
     runtime.block_on(async move {
         let (config, host, tailnet) = match prepare(&start, &mut log, &root).await {
             Ok(prepared) => prepared,

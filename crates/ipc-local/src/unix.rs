@@ -16,20 +16,23 @@ fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn check_path(path: &str) -> PortResult<&Path> {
+/// Whether `path` can be a socket's: absolute, a file's, short enough.
+pub(crate) fn fits(path: &str) -> Result<(), String> {
     if path.len() > MAX_PATH_LEN {
-        return Err(PortError::Refused(format!(
+        return Err(format!(
             "socket path {path} is longer than {MAX_PATH_LEN} bytes"
-        )));
+        ));
     }
     let path = Path::new(path);
     if !path.is_absolute() || path.file_name().is_none() {
-        return Err(PortError::Refused(format!(
-            "socket path {} must be absolute",
-            path.display()
-        )));
+        return Err(format!("socket path {} must be absolute", path.display()));
     }
-    Ok(path)
+    Ok(())
+}
+
+fn check_path(path: &str) -> PortResult<&Path> {
+    fits(path).map_err(PortError::Refused)?;
+    Ok(Path::new(path))
 }
 
 /// Creates the socket's directory as `0700` if missing, and insists that it

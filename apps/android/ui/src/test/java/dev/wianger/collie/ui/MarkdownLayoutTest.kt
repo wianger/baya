@@ -75,7 +75,7 @@ class MarkdownLayoutTest {
 
     /** Stands in for the Rust core: a few words, by kind. */
     private val wordHighlighter =
-        CodeHighlighter { code, _ ->
+        CodeHighlighter { code: String, _: CodeSource ->
             listOf(
                 "// the answer" to CodeKind.Comment,
                 "val" to CodeKind.Keyword,

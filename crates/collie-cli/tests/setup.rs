@@ -4,9 +4,16 @@ use std::path::Path;
 
 use collie_cli::setup::{Found, draft, find, found};
 
+/// A program in `dir`: executable, as an installed one is.
 fn touch(dir: &Path, name: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join(name), "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = dir.join(name);
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 #[test]
@@ -86,4 +93,20 @@ fn agents_are_found_as_the_worker_starts_them() {
         names(true),
         ["claude-agent-acp.cmd", "codex-acp", "dsh acp"]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_run_is_no_agent() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    touch(&a, "codex-acp");
+    touch(&b, "codex-acp");
+    std::fs::set_permissions(a.join("codex-acp"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = std::env::join_paths([&a, &b]).unwrap();
+    // Passed over, as the OS passes it over: the next on PATH runs.
+    assert_eq!(find("codex-acp", &path, false), Some(b.join("codex-acp")));
+    let named = a.join("codex-acp");
+    assert_eq!(find(named.to_str().unwrap(), &path, false), None);
 }

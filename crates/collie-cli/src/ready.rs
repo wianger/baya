@@ -119,10 +119,12 @@ pub fn now_millis() -> u64 {
 
 /// Waits for a collied at `version` started at `since` (Unix ms) or
 /// later, other than `before`: until it runs and a while more for it to
-/// leave [`Network::Joining`], or until it says it stopped.
+/// leave [`Network::Joining`], or until it says it stopped. The while
+/// more counts while it is seen joining without a break; in all, the
+/// wait lasts at most [`WAIT`] and [`JOIN_WAIT`].
 ///
 /// # Errors
-/// None came back within [`WAIT`].
+/// None came back within [`WAIT`], or none stayed.
 pub fn wait(
     before: Option<(u32, u64)>,
     version: &str,
@@ -132,33 +134,37 @@ pub fn wait(
     now: impl Fn() -> Instant,
 ) -> Result<Back, String> {
     let start = now();
-    let mut back: Option<Instant> = None;
+    // Since when the new collied has been seen joining, unbroken.
+    let mut joining: Option<((u32, u64), Instant)> = None;
     loop {
         match probe() {
             Seen::Running(status)
                 if Some(which(&status)) != before && status.version == version =>
             {
-                match back {
-                    _ if status.network != Network::Joining => {
-                        return Ok(Back::Running(status.network));
-                    }
-                    None => back = Some(now()),
-                    Some(at) if now() - at >= JOIN_WAIT => {
-                        return Ok(Back::Running(status.network));
-                    }
-                    Some(_) => {}
+                if status.network != Network::Joining {
+                    return Ok(Back::Running(status.network));
+                }
+                let it = which(&status);
+                let since = match joining {
+                    Some((seen, at)) if seen == it => at,
+                    _ => now(),
+                };
+                joining = Some((it, since));
+                if now() - since >= JOIN_WAIT {
+                    return Ok(Back::Running(Network::Joining));
                 }
             }
             Seen::Stopped(stopped) if stopped.version == version && stopped.started_at >= since => {
                 return Ok(Back::Stopped(stopped.why));
             }
-            _ if back.is_none() && now() - start >= WAIT => {
-                return Err(format!(
-                    "collied {version} did not come back within {} s: collie service logs says why",
-                    WAIT.as_secs()
-                ));
-            }
-            _ => {}
+            _ => joining = None,
+        }
+        let waited = now() - start;
+        if waited >= WAIT + JOIN_WAIT || (joining.is_none() && waited >= WAIT) {
+            return Err(format!(
+                "collied {version} did not come back within {} s: collie service logs says why",
+                waited.as_secs()
+            ));
         }
         pause(PAUSE);
     }
@@ -261,6 +267,22 @@ mod tests {
             assert!(got.unwrap_err().contains("did not come back"));
             assert!(took >= WAIT, "{took:?}");
         }
+    }
+
+    #[test]
+    fn a_collied_seen_joining_then_gone_is_waited_for_no_longer_than_any() {
+        let joining = Seen::Running(status(2, "2.0.0", Network::Joining));
+        // Once joining, then gone for good.
+        let (got, took) = waited(None, &[joining.clone(), Seen::Nothing]);
+        assert!(got.unwrap_err().contains("did not come back"));
+        assert!(took >= WAIT && took < WAIT + JOIN_WAIT, "{took:?}");
+        // Joining on and off: the grace starts again, the whole wait does not.
+        let flicker: Vec<Seen> = std::iter::repeat_n([joining, Seen::Nothing], 10_000)
+            .flatten()
+            .collect();
+        let (got, took) = waited(None, &flicker);
+        assert!(got.is_err());
+        assert!(took <= WAIT + JOIN_WAIT + PAUSE, "{took:?}");
     }
 
     #[test]

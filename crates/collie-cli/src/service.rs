@@ -372,7 +372,7 @@ pub fn installed_path() -> Option<OsString> {
 #[cfg(target_os = "linux")]
 pub fn switch(on: bool) -> Result<String, String> {
     let name = format!("{NAME}.service");
-    if !installed() {
+    if !installed()? {
         return Err(format!("{name} is not installed: collie service install"));
     }
     let verb = if on { "start" } else { "stop" };
@@ -463,10 +463,14 @@ pub fn uninstall() -> Result<String, String> {
 }
 
 /// Whether the service is installed.
+///
+/// # Errors
+/// Where its unit would be cannot be looked at.
 #[cfg(target_os = "linux")]
-#[must_use]
-pub fn installed() -> bool {
-    unit_path().is_ok_and(|path| path.exists())
+pub fn installed() -> Result<bool, String> {
+    let path = unit_path()?;
+    path.try_exists()
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Starts collied again, if it is a service; whether it was.
@@ -475,7 +479,7 @@ pub fn installed() -> bool {
 /// The service manager refuses.
 #[cfg(target_os = "linux")]
 pub fn restart() -> Result<bool, String> {
-    if !installed() {
+    if !installed()? {
         return Ok(false);
     }
     let name = format!("{NAME}.service");
@@ -491,8 +495,10 @@ pub fn restart() -> Result<bool, String> {
 #[must_use]
 pub fn status() -> String {
     let name = format!("{NAME}.service");
-    if !installed() {
-        return format!("{name} is not installed.");
+    match installed() {
+        Ok(true) => {}
+        Ok(false) => return format!("{name} is not installed."),
+        Err(e) => return format!("Whether {name} is installed is unknown: {e}"),
     }
     let state = if succeeds("systemctl", &["--user", "is-active", "--quiet", &name]) {
         "running"
@@ -523,7 +529,7 @@ fn user() -> Result<String, String> {
 /// The task does not say.
 #[cfg(windows)]
 pub fn installed_root() -> Result<Option<PathBuf>, String> {
-    if !installed() {
+    if !installed()? {
         return Ok(None);
     }
     task_root().map(Some)
@@ -534,7 +540,7 @@ pub fn installed_root() -> Result<Option<PathBuf>, String> {
 #[cfg(windows)]
 #[must_use]
 pub fn installed_path() -> Option<OsString> {
-    installed().then(login_path)
+    installed().ok()?.then(login_path)
 }
 
 /// The `PATH` a program started at login gets, as Windows keeps it: the
@@ -622,7 +628,7 @@ fn registry_string(
 /// It is not installed, Task Scheduler refuses, or collied does not stop.
 #[cfg(windows)]
 pub fn switch(on: bool) -> Result<String, String> {
-    if !installed() {
+    if !installed()? {
         return Err(format!(
             "The {NAME} scheduled task is not installed: collie service install"
         ));
@@ -777,8 +783,12 @@ fn run_quiet(program: &str, args: &[&str]) -> Result<(), String> {
 /// Task Scheduler refuses.
 #[cfg(windows)]
 pub fn install(service: &Service) -> Result<String, String> {
+    // Where it runs and writes is made before anything running is stopped:
+    // a directory that cannot be made leaves the installed task as it was.
+    let logs = service.root.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
     // Another data directory's collied stops first.
-    if installed() {
+    if installed()? {
         stop(&task_root()?)?;
     }
     let xml = task_xml(service, &system_root(), &user()?);
@@ -814,7 +824,7 @@ pub fn install(service: &Service) -> Result<String, String> {
 /// Task Scheduler refuses.
 #[cfg(windows)]
 pub fn uninstall() -> Result<String, String> {
-    if !installed() {
+    if !installed()? {
         return Ok(format!("The {NAME} scheduled task is not installed."));
     }
     let root = task_root()?;
@@ -826,11 +836,51 @@ pub fn uninstall() -> Result<String, String> {
     ))
 }
 
-/// Whether the service is installed.
+/// Whether the service is installed: Task Scheduler lists this user's
+/// tasks, and the task is among them or not. A failure to ask is not "no":
+/// a scheduler that does not answer says nothing of the task.
+///
+/// # Errors
+/// Task Scheduler does not answer.
 #[cfg(windows)]
-#[must_use]
-pub fn installed() -> bool {
-    succeeds("schtasks.exe", &["/Query", "/TN", NAME])
+pub fn installed() -> Result<bool, String> {
+    let listed = output("schtasks.exe", &["/Query", "/FO", "CSV", "/NH"])?;
+    Ok(listed_task(&listed, NAME))
+}
+
+/// Whether `schtasks /Query /FO CSV /NH` lists the task `name` at the root
+/// of the task folders.
+#[cfg(any(windows, test))]
+fn listed_task(listed: &str, name: &str) -> bool {
+    let wanted = format!("\\{name}");
+    listed.lines().any(|line| {
+        line.split(',')
+            .next()
+            .is_some_and(|field| field.trim().trim_matches('"').eq_ignore_ascii_case(&wanted))
+    })
+}
+
+/// Runs a program to completion; what it wrote, or what it said failing.
+#[cfg(windows)]
+fn output(program: &str, args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(if out.stderr.is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    })
+    .trim()
+    .to_owned();
+    Err(format!("{program} failed: {said}"))
 }
 
 /// Starts collied again, if it is a service; whether it was.
@@ -839,7 +889,7 @@ pub fn installed() -> bool {
 /// Task Scheduler refuses, or collied does not stop.
 #[cfg(windows)]
 pub fn restart() -> Result<bool, String> {
-    if !installed() {
+    if !installed()? {
         return Ok(false);
     }
     let root = task_root()?;
@@ -854,8 +904,10 @@ pub fn restart() -> Result<bool, String> {
 #[cfg(windows)]
 #[must_use]
 pub fn status() -> String {
-    if !installed() {
-        return format!("The {NAME} scheduled task is not installed.");
+    match installed() {
+        Ok(true) => {}
+        Ok(false) => return format!("The {NAME} scheduled task is not installed."),
+        Err(e) => return format!("Whether the {NAME} scheduled task is installed is unknown: {e}"),
     }
     let running = task_root()
         .ok()
@@ -876,3 +928,25 @@ pub fn status() -> String {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("collie runs on Linux and Windows hosts");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_is_listed_by_its_own_name_at_the_root() {
+        let listed =
+            "\"\\collied\",\"N/A\",\"Running\"\r\n\"\\Other\\collied\",\"N/A\",\"Ready\"\r\n";
+        assert!(listed_task(listed, "collied"));
+        assert!(listed_task("\"\\COLLIED\",\"N/A\",\"Ready\"", "collied"));
+        assert!(!listed_task(
+            "\"\\Other\\collied\",\"N/A\",\"Ready\"",
+            "collied"
+        ));
+        assert!(!listed_task(
+            "\"\\collied-old\",\"N/A\",\"Ready\"",
+            "collied"
+        ));
+        assert!(!listed_task("", "collied"));
+    }
+}

@@ -383,7 +383,7 @@ pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static
     let width = usize::from(width.max(20));
     let side_by_side = width >= usize::from(SIDE_BY_SIDE);
     for file in parse(patch) {
-        let lang = highlight::find(&file.path);
+        let lang = highlight::for_file(&file.path);
         let (adds, removes) =
             file.hunks
                 .iter()

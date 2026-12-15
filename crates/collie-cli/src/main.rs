@@ -68,10 +68,26 @@ fn update(check: bool) -> Result<String, String> {
         .and_then(|exe| collie_config::install::installed(&exe))
         .is_none();
     if check {
-        let installed = Active::read(&dir)
-            .ok()
-            .flatten()
-            .and_then(|active| Version::parse(collie_config::install::release(&active.version)));
+        // What is installed: nothing, a version, or one on trial (an update
+        // stopped before it was decided, which collie update finishes).
+        let installed = match Active::read(&dir) {
+            Ok(active) => active,
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e}: collie update cannot tell what is installed",
+                    dir.join(collie_config::install::MANIFEST).display()
+                ));
+            }
+        };
+        let version = |v: &str| Version::parse(collie_config::install::release(v));
+        if let Some(trial) = installed.as_ref().filter(|a| !a.proven) {
+            return Ok(format!(
+                "An update to {} is not finished ({} still runs the commands): collie update finishes it",
+                trial.version,
+                trial.previous.as_deref().unwrap_or("nothing")
+            ));
+        }
+        let installed = installed.and_then(|active| version(&active.version));
         return Ok(match (update::latest(&internet)?, installed) {
             (None, _) => format!("No {}* release is published yet.", update::TAG),
             (Some(release), Some(installed)) if release.version <= installed => {

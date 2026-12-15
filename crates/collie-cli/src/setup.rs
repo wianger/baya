@@ -55,7 +55,7 @@ pub struct Found {
 pub fn find(program: &str, path: &OsStr, windows: bool) -> Option<PathBuf> {
     let given = Path::new(program);
     if given.components().count() > 1 {
-        return given.is_file().then(|| given.to_owned());
+        return runnable(given).then(|| given.to_owned());
     }
     let name = if windows && given.extension().is_none() {
         format!("{program}.exe")
@@ -64,7 +64,22 @@ pub fn find(program: &str, path: &OsStr, windows: bool) -> Option<PathBuf> {
     };
     std::env::split_paths(path)
         .map(|dir| dir.join(&name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| runnable(candidate))
+}
+
+/// Whether `path` is a file that can be run: on Unix, one this user may
+/// is marked executable (as the OS looks it up, one that is not is passed
+/// over).
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// The agents of [`KNOWN`] found in `path`. On Windows, an npm shim
@@ -162,6 +177,30 @@ fn this_node(endpoint: &str) -> Result<net_tailscale::ThisNode, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Writes `bytes` to `file` whole, and only if there is no `file`: written
+/// beside it first, then linked to its name, which fails if a file came
+/// there meanwhile (another init, an editor) and leaves that one as it is.
+fn publish(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let said = |e: std::io::Error| format!("{}: {e}", file.display());
+    let draft = file.with_extension(format!("toml.{}.draft", std::process::id()));
+    let written = (|| {
+        let mut out = std::fs::File::create_new(&draft)?;
+        out.write_all(bytes)?;
+        out.sync_all()
+    })();
+    let linked = written.and_then(|()| std::fs::hard_link(&draft, file));
+    let _ = std::fs::remove_file(&draft);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "{} was written meanwhile: collie doctor checks it",
+            file.display()
+        )),
+        Err(e) => Err(said(e)),
+    }
+}
+
 /// Writes `<root>/collie.toml` for this computer; `user` picks who the
 /// clients are when the Tailnet has more than one person.
 ///
@@ -215,8 +254,7 @@ pub fn init(root: &Path, user: Option<i64>, out: &mut impl std::io::Write) -> Re
     let path = std::env::var_os("PATH").unwrap_or_default();
     let agents = found(&path, cfg!(windows));
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    std::fs::write(&file, draft(&users, &agents))
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    publish(&file, draft(&users, &agents).as_bytes())?;
     let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
     let said = (|| {
         writeln!(out, "Wrote {}.", file.display())?;
@@ -277,6 +315,9 @@ pub fn doctor(root: &Path, out: &mut impl std::io::Write) -> bool {
 
 fn checks(root: &Path) -> Vec<Check> {
     let mut checks = vec![installation(), worker()];
+    if let Err(e) = ipc_local::workers_can_listen(&root.join("run").join("workers")) {
+        checks.push(problem(e));
+    }
     let file = root.join(collie_config::FILE);
     if !file.exists() {
         checks.push(problem(format!(
@@ -515,4 +556,22 @@ fn service(root: &Path) -> Vec<Check> {
         },
     });
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_written_meanwhile_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("collie.toml");
+        publish(&file, b"first").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        let refused = publish(&file, b"second").unwrap_err();
+        assert!(refused.contains("written meanwhile"), "{refused}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        // No draft is left beside it.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

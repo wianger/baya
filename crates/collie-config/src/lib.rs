@@ -89,7 +89,9 @@ fn root_in(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if let Some(root) = given {
-        return Ok(root);
+        // Absolute once, here: a worker started elsewhere finds it the same.
+        return std::path::absolute(&root)
+            .map_err(|e| format!("the data directory {}: {e}", root.display()));
     }
     let (var, under) = if windows {
         ("LOCALAPPDATA", "Collie")
@@ -199,6 +201,16 @@ impl Config {
                     "agents.{name}.command needs a program"
                 )));
             }
+            // A path is run from the session's own directory: only an
+            // absolute one names the same program there.
+            let program = Path::new(&agent.command[0]);
+            if program.components().count() > 1 && !program.is_absolute() {
+                return Err(Parsed::Invalid(format!(
+                    "agents.{name}.command names {}: a program with a directory must be an \
+                     absolute path (or a bare name, looked up on PATH)",
+                    program.display()
+                )));
+            }
         }
         if config.tailnet.as_ref().is_some_and(|t| t.users.is_empty()) {
             return Err(Parsed::Invalid(
@@ -286,6 +298,11 @@ mod tests {
             Ok(PathBuf::from("/srv/collie"))
         );
         assert_eq!(root_in(given, true, env), Ok(PathBuf::from("/srv/collie")));
+        // A relative one is made absolute where it was given.
+        assert_eq!(
+            root_in(Some(PathBuf::from("data")), false, env),
+            Ok(std::env::current_dir().unwrap().join("data"))
+        );
         assert_eq!(
             root_in(None, false, env),
             Ok(PathBuf::from("/home/me").join(".collie"))
@@ -305,6 +322,7 @@ mod tests {
             "[agent.a]\ncommand = [\"x\"]\n",
             "[agents.a]\ncommand = []\n",
             "[agents.a]\nread_only_mode = \"plan\"\n",
+            "[agents.a]\ncommand = [\"bin/agent\"]\n",
             "[repos]\nweb = \"relative\"\n",
             "label = \"box\"\n",
             "[network]\nrelays = []\n",

@@ -43,7 +43,7 @@ use core_schema::codec;
 use core_schema::ids::{Seq, SessionId};
 use core_schema::term::RowId;
 use store_sqlite::{Access, OpenError, SqliteEventStore, StoreRoot};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::terms::Terms;
@@ -458,10 +458,22 @@ enum Kind {
 
 /// Tasks sending files and images for a client, by request. Dropped with
 /// its connection, every one stops.
-#[derive(Default)]
 struct Tasks {
-    tasks: JoinSet<()>,
+    running: JoinSet<()>,
     by_id: BTreeMap<u32, (Kind, AbortHandle)>,
+    /// Files being read: a permit is held by the read itself, off the
+    /// async threads, so a cancelled read holds its place until it stops.
+    reading: Arc<Semaphore>,
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Self {
+            running: JoinSet::new(),
+            by_id: BTreeMap::new(),
+            reading: Arc::new(Semaphore::new(FILES_AT_ONCE)),
+        }
+    }
 }
 
 impl Tasks {
@@ -475,15 +487,15 @@ impl Tasks {
         source: FileSource,
         around: Option<u32>,
     ) -> bool {
-        if self.running(Kind::File) >= FILES_AT_ONCE {
+        let Ok(permit) = Arc::clone(&self.reading).try_acquire_owned() else {
             let why = format!("{FILES_AT_ONCE} files are being read already");
             return refuse(tx, id, why).await;
-        }
+        };
         // Found by the task too: a slow store holds back no request.
         let (root, tx) = (root.clone(), tx.clone());
         self.start(id, Kind::File, async move {
             match opened(&root, source).await {
-                Ok(file) => read_file(tx, id, file, around).await,
+                Ok(file) => read_file(tx, id, file, around, permit).await,
                 Err(why) => {
                     refuse(&tx, id, why).await;
                 }
@@ -517,13 +529,13 @@ impl Tasks {
     }
 
     fn running(&mut self, kind: Kind) -> usize {
-        while self.tasks.try_join_next().is_some() {}
+        while self.running.try_join_next().is_some() {}
         self.by_id.retain(|_, (_, task)| !task.is_finished());
         self.by_id.values().filter(|(k, _)| *k == kind).count()
     }
 
     fn start(&mut self, id: u32, kind: Kind, task: impl Future<Output = ()> + Send + 'static) {
-        let task = self.tasks.spawn(task);
+        let task = self.running.spawn(task);
         self.by_id.insert(id, (kind, task));
     }
 
@@ -593,10 +605,22 @@ async fn opened(root: &StoreRoot, source: FileSource) -> Result<Opened, String> 
 
 /// Reads `file` and sends it as `id`: its pieces as they are read, then
 /// how it went.
-async fn read_file(tx: mpsc::Sender<Vec<u8>>, id: u32, file: Opened, around: Option<u32>) {
+async fn read_file(
+    tx: mpsc::Sender<Vec<u8>>,
+    id: u32,
+    file: Opened,
+    around: Option<u32>,
+    permit: OwnedSemaphorePermit,
+) {
     let (pieces, mut taken) = mpsc::channel::<Vec<u8>>(1);
     let reader = tokio::task::spawn_blocking(move || {
-        let each = |piece: &[u8]| pieces.blocking_send(piece.to_vec()).is_ok();
+        let _permit = permit;
+        // Cancelled, the task drops what takes the pieces: the read stops
+        // at its next read of the file, even far from sending anything.
+        let each = host_files::reader(
+            |piece| pieces.blocking_send(piece.to_vec()).is_ok(),
+            || !pieces.is_closed(),
+        );
         match file {
             Opened::Path(path) => host_files::view_file(&path, LIMITS, around, each)
                 .map(|read| read.map(|r| (r.viewed, Some(r.size), r.changed)))
@@ -647,8 +671,8 @@ async fn read_file(tx: mpsc::Sender<Vec<u8>>, id: u32, file: Opened, around: Opt
                     false,
                 ),
             };
-            // A revision read to its end was all sent.
-            let whole = !cut && !matches!(kind, FileKind::Binary { .. });
+            // A revision read from its start to its end was all sent.
+            let whole = first_line == 1 && !cut && !matches!(kind, FileKind::Binary { .. });
             BulkBody::FileEnd(FileEnd {
                 size: size.or_else(|| whole.then_some(sent)),
                 kind,

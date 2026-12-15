@@ -13,12 +13,13 @@ mod view;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub use list::{Bound, Entry, Listing, exact, inside, list, under};
 pub use rank::{Matched, rank};
 pub use read::{Kind, kind, mime_of, small_text};
 pub use uri::{file_uri, uri_of};
-pub use view::{FileRead, Limits, PIECE, Viewed, view, view_file};
+pub use view::{FileRead, Limits, PIECE, Reader, Viewed, reader, view, view_file};
 
 /// What names each of a session's roots to a person: its folder's name,
 /// with as many parent folders as tell it from the others.
@@ -76,13 +77,23 @@ pub struct Found {
     pub complete: bool,
 }
 
-type Slot = Arc<Mutex<Option<Arc<Listing>>>>;
+/// A root's listing and when it was made.
+type Slot = Arc<Mutex<Option<(Instant, Arc<Listing>)>>>;
+
+/// How long a listing is kept: long enough for a query per keystroke,
+/// short enough that a file made meanwhile (an editor, a build) is soon
+/// found without waiting for a turn to end.
+pub const KEPT: Duration = Duration::from_secs(10);
+
+/// The most roots whose listings are kept; the least recently asked go.
+const ROOTS_KEPT: usize = 8;
 
 /// Listings kept per root, so a query per keystroke does not walk the disk
-/// each time, and callers asking at once share one walk.
+/// each time, and callers asking at once share one walk. A listing lasts
+/// [`KEPT`]; one the walk could not finish reading is not kept.
 #[derive(Default)]
 pub struct Finder {
-    roots: Mutex<HashMap<PathBuf, Slot>>,
+    roots: Mutex<HashMap<PathBuf, (Instant, Slot)>>,
 }
 
 impl std::fmt::Debug for Finder {
@@ -150,32 +161,50 @@ impl Finder {
     }
 
     fn listing(&self, root: &Path) -> Arc<Listing> {
-        let slot = Arc::clone(
-            self.roots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+        let slot = {
+            let mut roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            // What has not been asked for in a while goes: a workspace
+            // since removed with it.
+            roots.retain(|_, (asked, _)| now.duration_since(*asked) < KEPT);
+            if !roots.contains_key(root) && roots.len() >= ROOTS_KEPT {
+                let oldest = roots
+                    .iter()
+                    .min_by_key(|(_, (asked, _))| *asked)
+                    .map(|(r, _)| r.clone());
+                if let Some(oldest) = oldest {
+                    roots.remove(&oldest);
+                }
+            }
+            let (asked, slot) = roots
                 .entry(root.to_path_buf())
-                .or_default(),
-        );
+                .or_insert_with(|| (now, Slot::default()));
+            *asked = now;
+            Arc::clone(slot)
+        };
         // Held while listing: a second caller for this root waits for this walk.
         let mut held = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(listing) = held.as_ref() {
+        if let Some((made, listing)) = held.as_ref()
+            && made.elapsed() < KEPT
+        {
             return Arc::clone(listing);
         }
         let listing = Arc::new(list(root, Bound::PICKER));
-        *held = Some(Arc::clone(&listing));
+        *held = (!listing.failed).then(|| (Instant::now(), Arc::clone(&listing)));
         listing
     }
 }
 
-/// For a root not listed whole: the directory the query names walked on
-/// its own, and the path it names exactly.
+/// The path the query names exactly, as the disk has it now (made since
+/// the listing, or past its bound); and, for a root not listed whole, the
+/// directory the query names walked on its own.
 fn more(root: &Path, query: &str, listing: &Listing) -> Vec<Entry> {
-    if listing.complete || query.is_empty() {
+    if query.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some((dir, _)) = query.rsplit_once('/')
+    if !listing.complete
+        && let Some((dir, _)) = query.rsplit_once('/')
         && !dir.is_empty()
     {
         out.extend(under(root, dir, Bound::PICKER).entries);
@@ -229,5 +258,37 @@ mod tests {
             .map(|h| h.path)
             .collect();
         assert!(top.contains(&"src".to_owned()) && !top.contains(&"src/bulk.rs".to_owned()));
+    }
+
+    #[test]
+    fn a_file_made_after_the_listing_is_found_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().to_owned()];
+        let finder = Finder::new();
+        assert!(finder.find(&roots, "", 10).complete);
+        std::fs::write(roots[0].join("made.rs"), "x").unwrap();
+        let found = finder.find(&roots, "made.rs", 10);
+        assert_eq!(
+            found
+                .hits
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            ["made.rs"]
+        );
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_read_is_not_complete_nor_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("later")];
+        let finder = Finder::new();
+        let found = finder.find(&roots, "", 10);
+        assert!(!found.complete && found.hits.is_empty());
+        std::fs::create_dir(&roots[0]).unwrap();
+        std::fs::write(roots[0].join("a.rs"), "x").unwrap();
+        let found = finder.find(&roots, "a", 10);
+        assert!(found.complete);
+        assert_eq!(found.hits.len(), 1);
     }
 }

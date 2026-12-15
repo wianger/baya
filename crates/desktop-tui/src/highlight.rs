@@ -2,7 +2,7 @@
 //! terminal's own 16 colours, so the user's palette decides how they look.
 
 use code_highlight::{Class, Span as Classed};
-pub use code_highlight::{Lang, find};
+pub use code_highlight::{Lang, find, for_file};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 

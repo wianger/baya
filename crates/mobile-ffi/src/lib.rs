@@ -22,7 +22,7 @@ pub use core::{
 pub use files::{
     FileContent, FileHitView, FileRefArg, FileSourceArg, FileView, FilesView, MentionArg,
 };
-pub use highlight::{CodeClass, CodeSpan, highlight_code};
+pub use highlight::{CodeClass, CodeSpan, highlight_code, highlight_file};
 pub use keys::{KeyView, ModsView};
 pub use runs::{
     ComparedView, DiffView, MemberSummaryView, RunAgentArg, RunMemberRef, RunMemberView,

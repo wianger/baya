@@ -131,8 +131,16 @@ pub fn exe(program: &str) -> String {
 /// Nothing is installed there, the version is missing, or `active.json`
 /// keeps changing.
 pub fn resolve(dir: &Path, program: &str) -> io::Result<(PathBuf, Pin)> {
+    resolve_racing(dir, program, || {})
+}
+
+/// [`resolve`], with `read` called after each first read of the manifest:
+/// where an update may come in between.
+fn resolve_racing(dir: &Path, program: &str, mut read: impl FnMut()) -> io::Result<(PathBuf, Pin)> {
     for _ in 0..8 {
-        let Some(active) = Active::read(dir)? else {
+        let active = Active::read(dir)?;
+        read();
+        let Some(active) = active else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -142,11 +150,17 @@ pub fn resolve(dir: &Path, program: &str) -> io::Result<(PathBuf, Pin)> {
             ));
         };
         let version = version_dir(dir, active.of(program));
-        let pin = Pin::take(&version)?;
+        let pinned = Pin::take(&version);
         // Pinned before it could be removed only if it is still the one:
-        // what is removed is never named.
-        if Active::read(dir)?.as_ref() == Some(&active) {
-            return Ok((version.join(exe(program)), pin));
+        // what is removed is never named. Not pinned, it may have been
+        // removed after the manifest was read: a new manifest is tried.
+        let now = Active::read(dir)?;
+        match pinned {
+            Ok(pin) if now.as_ref() == Some(&active) => {
+                return Ok((version.join(exe(program)), pin));
+            }
+            Err(e) if now.as_ref() == Some(&active) => return Err(e),
+            _ => {}
         }
     }
     Err(io::Error::other(format!(
@@ -317,6 +331,34 @@ mod tests {
             proven: false,
         };
         assert_eq!(first.of("collie"), "0.1.0");
+    }
+
+    #[test]
+    fn a_version_removed_before_it_was_pinned_is_followed_to_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = |version: &str| Active {
+            version: version.to_owned(),
+            previous: None,
+            proven: true,
+        };
+        active("0.1.0").write(tmp.path()).unwrap();
+        for version in ["0.1.0", "0.2.0"] {
+            std::fs::create_dir_all(version_dir(tmp.path(), version)).unwrap();
+        }
+        // An update activates 0.2.0 and removes 0.1.0 right after the
+        // manifest was read.
+        let mut update = Some(());
+        let (program, _pin) = resolve_racing(tmp.path(), "collie", || {
+            if update.take().is_some() {
+                active("0.2.0").write(tmp.path()).unwrap();
+                std::fs::remove_dir_all(version_dir(tmp.path(), "0.1.0")).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            program,
+            version_dir(tmp.path(), "0.2.0").join(exe("collie"))
+        );
     }
 
     #[test]

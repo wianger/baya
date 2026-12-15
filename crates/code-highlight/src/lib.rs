@@ -205,16 +205,40 @@ fn langs() -> &'static [Lang] {
     })
 }
 
-/// The language a code fence's info string or a file name names.
+/// The language a code fence's info string names: its first word, or the
+/// extension of a file name given as that word.
 #[must_use]
-pub fn find(hint: &str) -> Option<&'static Lang> {
-    let hint = hint.trim().to_ascii_lowercase();
-    // A fence's first word, or a path's extension.
-    let word = hint.split([' ', ',', '{']).next().unwrap_or_default();
+pub fn find(fence: &str) -> Option<&'static Lang> {
+    let fence = fence.trim().to_ascii_lowercase();
+    let word = fence.split([' ', ',', '{']).next().unwrap_or_default();
     let word = std::path::Path::new(word)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or(word);
+    named(word)
+}
+
+/// The language of a file, by its name (any directories before it, `/`
+/// or `\` apart, and spaces in it are its own): `Dockerfile` or
+/// `Containerfile`, else its extension.
+#[must_use]
+pub fn for_file(path: &str) -> Option<&'static Lang> {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(name.as_str(), "dockerfile" | "containerfile") {
+        return named("dockerfile");
+    }
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    named(extension)
+}
+
+fn named(word: &str) -> Option<&'static Lang> {
     let name = match word {
         "rust" | "rs" => "rust",
         "python" | "py" | "pyi" => "python",
@@ -329,33 +353,75 @@ impl Highlighter {
 }
 
 /// A diff's lines by their first characters: what it adds and removes,
-/// and its file and hunk headers as quiet as comments.
+/// and its file and hunk headers as quiet as comments. Inside a hunk a
+/// line is the hunk's (`---x` is a removed `--x`): the hunk header's
+/// counts say how many lines it has, and a header is only looked for
+/// once they are used up.
 fn diff_spans(code: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut at = 0;
+    // Lines the current hunk still has: (old, new).
+    let mut left = (0u64, 0u64);
     for line in code.split_inclusive('\n') {
-        let class = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@")
-        {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let class = if left != (0, 0) {
+            match body.as_bytes().first() {
+                Some(b'+') => {
+                    left.1 = left.1.saturating_sub(1);
+                    Some(Class::Inserted)
+                }
+                Some(b'-') => {
+                    left.0 = left.0.saturating_sub(1);
+                    Some(Class::Deleted)
+                }
+                // `\ No newline at end of file` belongs to no side.
+                Some(b'\\') => None,
+                _ => {
+                    left = (left.0.saturating_sub(1), left.1.saturating_sub(1));
+                    None
+                }
+            }
+        } else if let Some(counts) = hunk(body) {
+            left = counts;
             Some(Class::Comment)
-        } else if line.starts_with('+') {
+        } else if body.starts_with("+++") || body.starts_with("---") {
+            Some(Class::Comment)
+        } else if body.starts_with('+') {
             Some(Class::Inserted)
-        } else if line.starts_with('-') {
+        } else if body.starts_with('-') {
             Some(Class::Deleted)
         } else {
             None
         };
-        let text = line.trim_end_matches(['\n', '\r']).len();
         if let Some(class) = class
-            && text > 0
+            && !body.is_empty()
         {
             spans.push(Span {
-                range: at..at + text,
+                range: at..at + body.len(),
                 class,
             });
         }
         at += line.len();
     }
     spans
+}
+
+/// A hunk header's line counts, old and new: `@@ -a[,b] +c[,d] @@`, a count
+/// left out being 1.
+fn hunk(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let count = |range: &str| -> Option<u64> {
+        match range.split_once(',') {
+            Some((start, n)) => {
+                start.parse::<u64>().ok()?;
+                n.parse().ok()
+            }
+            None => range.parse::<u64>().ok().map(|_| 1),
+        }
+    };
+    Some((count(old)?, count(new)?))
 }
 
 fn spans(grammar: &Grammar, tree: &Tree, code: &str) -> Vec<Span> {
@@ -501,6 +567,47 @@ mod tests {
             Highlighter::default().highlight("d", find("diff").unwrap(), code),
             spans
         );
+    }
+
+    #[test]
+    fn a_hunks_lines_are_its_own_whatever_they_begin_with() {
+        let code = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n---count;\n+++count;\n same\n\\ No newline at end of file\n--- a/y\n+++ b/y\n@@ -3 +3,0 @@\n-gone\n";
+        let spans = Highlighter::default().once(find("diff").unwrap(), code);
+        let classes: Vec<(&str, Class)> = spans
+            .iter()
+            .map(|s| (&code[s.range.clone()], s.class))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("--- a/x", Class::Comment),
+                ("+++ b/x", Class::Comment),
+                ("@@ -1,2 +1,2 @@", Class::Comment),
+                ("---count;", Class::Deleted),
+                ("+++count;", Class::Inserted),
+                // The hunk's counts are used up: the next file's headers.
+                ("--- a/y", Class::Comment),
+                ("+++ b/y", Class::Comment),
+                ("@@ -3 +3,0 @@", Class::Comment),
+                ("-gone", Class::Deleted),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_own_name() {
+        let name = |path| for_file(path).map(|l| l.name);
+        assert_eq!(name("My project/src/main.rs"), Some("rust"));
+        assert_eq!(name("ops/Dockerfile"), Some("dockerfile"));
+        assert_eq!(name(r"C:\work\My notes.kt"), Some("kotlin"));
+        assert_eq!(name("build.gradle.kts"), Some("kotlin"));
+        assert_eq!(
+            name("ops/rust"),
+            None,
+            "a bare word is not a file's language"
+        );
+        assert_eq!(name(".rs"), None, "a dotfile has no extension");
+        assert_eq!(name("notes"), None);
     }
 
     #[test]

@@ -31,11 +31,24 @@ data class CodeRun(
     val kind: CodeKind,
 )
 
+/** Where code comes from, which says its language. */
+sealed interface CodeSource {
+    /** A Markdown fence, by its info string. */
+    data class Fence(
+        val info: String,
+    ) : CodeSource
+
+    /** A file, by its name (a path may come before it). */
+    data class File(
+        val name: String,
+    ) : CodeSource
+}
+
 /** Finds the runs of code in a language; slow work, called off the main thread. */
 fun interface CodeHighlighter {
     fun runs(
         code: String,
-        language: String,
+        source: CodeSource,
     ): List<CodeRun>
 }
 

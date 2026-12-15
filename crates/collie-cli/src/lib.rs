@@ -48,6 +48,11 @@ pub fn this_version_runs() -> Result<(), String> {
     };
     let active = Active::read(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     match active {
+        None => Err(format!(
+            "this collie runs from a version in {}, which says of none that it runs: run \
+             collie update first",
+            dir.display()
+        )),
         Some(active) if !active.proven => Err(format!(
             "an update to {} is not finished: run collie update first",
             active.version
@@ -181,6 +186,41 @@ impl Plan {
     /// # Errors
     /// A store or a snapshot cannot be deleted; those before it are gone.
     pub fn carry_out(self, root: &Path) -> Result<usize, String> {
+        // While it deletes, the version cannot change, and is still this
+        // one (a collie not installed by collie update has none to change).
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find collie itself: {e}"))?;
+        let _installing = collie_config::install::installed(&exe)
+            .map(|(dir, _)| update::Lock::take(&dir))
+            .transpose()?;
+        this_version_runs()?;
+        // Each session's worker presence held, as a worker holds it: none
+        // can start on what goes, one that started since is refused.
+        let workers = root.join("run").join("workers");
+        let _held: Vec<presence::Presence> = self
+            .stale
+            .iter()
+            .map(|s| {
+                presence::Presence::claim(&workers, s.session).map_err(|e| {
+                    format!("{e}: a worker started on it since; stop it, then reset again")
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        // And what goes is still what was shown.
+        let store = StoreRoot::new(root);
+        let now = store.stale_stores().map_err(|e| e.to_string())?;
+        let paths = |stale: &[Stale]| -> Vec<PathBuf> {
+            let mut paths: Vec<PathBuf> = stale.iter().map(|s| s.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+        let runs = store.stale_runs().map_err(|e| e.to_string())?;
+        if paths(&now) != paths(&self.stale) || runs.is_some() != self.runs.is_some() {
+            return Err(
+                "the stores changed since they were shown: nothing deleted; run collie \
+                        reset-store again"
+                    .to_owned(),
+            );
+        }
         for stale in &self.stale {
             stale.remove().map_err(|e| e.to_string())?;
         }

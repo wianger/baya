@@ -2,18 +2,21 @@
 //! Windows computer for Collie's remote desktop (design §8). Run once as
 //! administrator, again after Sunshine is reinstalled.
 //!
-//! 1. Sunshine's settings: its ports at `SUNSHINE_PORT`, its web API for
-//!    this computer only, the display layout left alone, the main screen
-//!    captured as it is. Written first: without administrator rights it
-//!    fails before anything else changes.
-//! 2. Sunshine stops; its web account is set to a fresh one that collied
-//!    keeps, beside a copy of Sunshine's certificate, in the data
-//!    directory.
-//! 3. Sunshine's firewall rules let in the Tailnet only.
-//! 4. Sunshine starts, and setup waits until it answers with the account.
+//! 0. What it will write is checked first: Sunshine's settings (only an
+//!    administrator may) and Collie's directory. Nothing has changed yet.
+//! 1. Sunshine stops.
+//! 2. Its settings: its ports at `SUNSHINE_PORT`, its web API for this
+//!    computer only, the display layout left alone, the main screen
+//!    captured as it is.
+//! 3. Its web account is set to a fresh one that collied keeps, beside a
+//!    copy of Sunshine's certificate, in the data directory.
+//! 4. Its firewall rules let in the Tailnet only.
+//! 5. Sunshine starts, and setup waits until it answers with the account.
 //!
-//! A step that fails while Sunshine is stopped starts it again, if it ran
-//! before: setup never leaves the streamer down.
+//! A step that fails while Sunshine is stopped puts its settings back,
+//! says what else it changed and left so (the account and the rules
+//! cannot be put back), and starts it again if it ran before: setup never
+//! leaves the streamer down.
 
 use std::io::Write;
 use std::path::Path;
@@ -25,10 +28,9 @@ const SUNSHINE: &str = r"C:\Program Files\Sunshine";
 /// What setup does, step by step, on `out`.
 ///
 /// # Errors
-/// A step failed, and why; the steps before it stay done.
+/// A step failed, and why: what it changed and could not undo is said.
 #[cfg(windows)]
 pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
-    use screen_sunshine::setup::{configured, settings};
     use screen_sunshine::{Files, SUNSHINE_PORT};
 
     let sunshine = Path::new(SUNSHINE);
@@ -42,34 +44,36 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let conf = sunshine.join("config").join("sunshine.conf");
-
     let old = match std::fs::read_to_string(&conf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", conf.display())),
     };
-    write_conf(&conf, &configured(&old, &settings()))?;
-    step(
-        out,
-        &format!(
-            "Sunshine's ports start at {SUNSHINE_PORT}; its web page is for this computer only; it streams the main screen and leaves the display layout alone"
-        ),
-    );
+    // Everything setup writes can be written before anything changes: its
+    // settings (administrator only) and Collie's directory.
+    may_write(&conf)?;
+    let files = Files::new(root);
+    std::fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
 
     let was_running = stop_service()?;
     step(out, "Sunshine stopped");
-
-    let files = Files::new(root);
-    if let Err(e) = while_stopped(sunshine, &files, out) {
-        if !was_running {
-            return Err(e);
+    let mut kept = Vec::new();
+    if let Err(e) = while_stopped(sunshine, (&conf, &old), &files, out, &mut kept) {
+        let mut said = e;
+        if !kept.is_empty() {
+            said.push_str("; changed, and left so: ");
+            said.push_str(&kept.join(", "));
         }
-        return Err(match start_service() {
-            Ok(()) => format!("{e}; Sunshine runs again as it did"),
-            Err(again) => {
-                format!("{e}; Sunshine stays stopped, as starting it again failed: {again}")
+        if was_running {
+            match start_service() {
+                Ok(()) => said.push_str("; Sunshine runs again"),
+                Err(again) => {
+                    said.push_str("; Sunshine stays stopped, as starting it again failed: ");
+                    said.push_str(&again);
+                }
             }
-        });
+        }
+        return Err(said);
     }
 
     start_service()?;
@@ -91,44 +95,92 @@ pub fn setup(root: &Path, out: &mut impl Write) -> Result<(), String> {
     Ok(())
 }
 
-/// What setup changes while Sunshine is stopped: its web account, and its
-/// firewall rules.
+/// What setup changes while Sunshine is stopped: its settings, its web
+/// account and its firewall rules. A failure puts the settings back; what
+/// cannot be put back (the account, the rules) is added to `kept` once
+/// changed.
 #[cfg(windows)]
 fn while_stopped(
     sunshine: &Path,
+    (conf, old): (&Path, &str),
     files: &screen_sunshine::Files,
     out: &mut impl Write,
+    kept: &mut Vec<&'static str>,
 ) -> Result<(), String> {
-    web_account(sunshine, files)?;
+    use screen_sunshine::SUNSHINE_PORT;
+    use screen_sunshine::setup::{configured, settings};
+
+    write_conf(conf, &configured(old, &settings()))?;
     step(
         out,
         &format!(
-            "Sunshine's web account is Collie's, kept in {}",
-            files.dir().display()
+            "Sunshine's ports start at {SUNSHINE_PORT}; its web page is for this computer only; it streams the main screen and leaves the display layout alone"
         ),
     );
-    tailnet_only()?;
-    step(out, "Sunshine is let in from the Tailnet only");
+    let rest: Result<(), String> = (|| {
+        web_account(sunshine, files, kept)?;
+        step(
+            out,
+            &format!(
+                "Sunshine's web account is Collie's, kept in {}",
+                files.dir().display()
+            ),
+        );
+        tailnet_only()?;
+        kept.push("Sunshine's firewall rules let in the Tailnet only");
+        step(out, "Sunshine is let in from the Tailnet only");
+        Ok(())
+    })();
+    if let Err(e) = rest {
+        return Err(match write_conf(conf, old) {
+            Ok(()) => format!("{e}; Sunshine's settings are as they were"),
+            Err(back) => format!(
+                "{e}; Sunshine's settings stay Collie's, as putting them back failed: {back}"
+            ),
+        });
+    }
     Ok(())
 }
 
 /// Sets Sunshine's web account to a fresh one and leaves it, with a copy
-/// of Sunshine's certificate, in `files`. Sunshine is stopped.
+/// of Sunshine's certificate, in `files`. Sunshine is stopped. The copy
+/// comes first: once Sunshine has the account, only writing it down is
+/// left to fail.
 #[cfg(windows)]
-fn web_account(sunshine: &Path, files: &screen_sunshine::Files) -> Result<(), String> {
+fn web_account(
+    sunshine: &Path,
+    files: &screen_sunshine::Files,
+    kept: &mut Vec<&'static str>,
+) -> Result<(), String> {
     let account = screen_sunshine::Account::generate().map_err(|e| e.to_string())?;
-    run(
-        &sunshine.join("sunshine.exe"),
-        &["--creds", &account.username, &account.password],
-        "setting Sunshine's web account",
-    )?;
-    std::fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
     let cert = sunshine
         .join("config")
         .join("credentials")
         .join("cacert.pem");
     std::fs::copy(&cert, files.cert()).map_err(|e| format!("{}: {e}", cert.display()))?;
-    files.write_account(&account).map_err(|e| e.to_string())
+    run(
+        &sunshine.join("sunshine.exe"),
+        &["--creds", &account.username, &account.password],
+        "setting Sunshine's web account",
+    )?;
+    kept.push("Sunshine's web account is a new one");
+    files
+        .write_account(&account)
+        .map_err(|e| format!("{e}: Collie does not have Sunshine's new account, run setup again"))
+}
+
+/// Whether `conf` can be written, without writing it.
+#[cfg(windows)]
+fn may_write(conf: &Path) -> Result<(), String> {
+    let opened = std::fs::OpenOptions::new().append(true).open(conf);
+    match opened {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err("run this as administrator: Sunshine's settings are Windows' to guard".to_owned())
+        }
+        Err(e) => Err(format!("{}: {e}", conf.display())),
+    }
 }
 
 /// Narrows Sunshine's two firewall rules to the Tailnet's addresses.

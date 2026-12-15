@@ -72,6 +72,7 @@ import dev.wianger.collie.feature.terminal.TerminalsScreen
 import dev.wianger.collie.ui.CodeHighlighter
 import dev.wianger.collie.ui.CodeKind
 import dev.wianger.collie.ui.CodeRun
+import dev.wianger.collie.ui.CodeSource
 import dev.wianger.collie.ui.CollieTheme
 import dev.wianger.collie.ui.LocalCodeHighlighter
 import kotlinx.coroutines.Dispatchers
@@ -447,27 +448,34 @@ private fun Home(
 
 /** Code highlighted by the Rust core, in the design system's kinds. */
 private val RustHighlighter =
-    CodeHighlighter { code, language ->
-        Highlights.of(code, language).map { token ->
-            CodeRun(
-                token.start,
-                token.end,
-                when (token.kind) {
-                    TokenKind.Keyword -> CodeKind.Keyword
-                    TokenKind.String -> CodeKind.String
-                    TokenKind.Key -> CodeKind.Key
-                    TokenKind.Comment -> CodeKind.Comment
-                    TokenKind.Function -> CodeKind.Function
-                    TokenKind.Type -> CodeKind.Type
-                    TokenKind.Constant -> CodeKind.Constant
-                    TokenKind.Property -> CodeKind.Property
-                    TokenKind.Operator -> CodeKind.Operator
-                    TokenKind.Punctuation -> CodeKind.Punctuation
-                    TokenKind.Inserted -> CodeKind.Inserted
-                    TokenKind.Deleted -> CodeKind.Deleted
+    CodeHighlighter { code, source ->
+        Highlights
+            .of(
+                code,
+                when (source) {
+                    is CodeSource.Fence -> Highlights.Source.Fence(source.info)
+                    is CodeSource.File -> Highlights.Source.File(source.name)
                 },
-            )
-        }
+            ).map { token ->
+                CodeRun(
+                    token.start,
+                    token.end,
+                    when (token.kind) {
+                        TokenKind.Keyword -> CodeKind.Keyword
+                        TokenKind.String -> CodeKind.String
+                        TokenKind.Key -> CodeKind.Key
+                        TokenKind.Comment -> CodeKind.Comment
+                        TokenKind.Function -> CodeKind.Function
+                        TokenKind.Type -> CodeKind.Type
+                        TokenKind.Constant -> CodeKind.Constant
+                        TokenKind.Property -> CodeKind.Property
+                        TokenKind.Operator -> CodeKind.Operator
+                        TokenKind.Punctuation -> CodeKind.Punctuation
+                        TokenKind.Inserted -> CodeKind.Inserted
+                        TokenKind.Deleted -> CodeKind.Deleted
+                    },
+                )
+            }
     }
 
 private val SHEET_SHADOW = 12.dp

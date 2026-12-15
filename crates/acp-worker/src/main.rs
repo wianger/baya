@@ -186,24 +186,6 @@ async fn stop_serving(server: tokio::task::JoinHandle<()>, senders: tokio_util::
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), senders.wait()).await;
 }
 
-/// Where a session's worker listens.
-fn endpoint(workers: &std::path::Path, session: SessionId) -> WorkerEndpoint {
-    #[cfg(unix)]
-    {
-        WorkerEndpoint(
-            workers
-                .join(format!("{}.sock", hex(&session.0)))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-    #[cfg(windows)]
-    {
-        let _ = workers;
-        WorkerEndpoint(format!(r"\\.\pipe\collie-worker-{}", hex(&session.0)))
-    }
-}
-
 /// The session's workspace, its place in its collaboration tree, and its
 /// run.
 type Lineage = (
@@ -470,7 +452,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?,
         Err(e) => return Err(e.to_string()),
     };
-    let endpoint = endpoint(&workers, session);
+    let endpoint = ipc_local::worker_endpoint(&workers, session);
     let record = WorkerRecord {
         endpoint: endpoint.0.clone(),
         pid: std::process::id(),
