@@ -77,21 +77,23 @@ async fn companions(hc: &HerdrRuntime, root: &Path, session: SessionId) -> Vec<T
         .collect()
 }
 
-/// Waits until the shell says where it is, and that it is `dir`.
+/// Waits until the shell, asked to leave a mark where it is, leaves it
+/// in `dir`: whatever the shell, however narrow its screen.
 async fn works_in(hc: &HerdrRuntime, term: TermId, dir: &str) {
-    hc.send(term, "pwd".to_owned()).await.unwrap();
+    let mark = Path::new(dir).join("collie-was-here");
+    hc.send(term, "echo here > collie-was-here".to_owned())
+        .await
+        .unwrap();
     let deadline = tokio::time::Instant::now() + support::WAIT;
-    loop {
-        let screen = hc.read(term, 0).await.unwrap();
-        if screen.lines().any(|l| l.trim_end() == dir) {
-            return;
-        }
+    while !mark.exists() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the shell never said {dir}:\n{screen}"
+            "the shell left no mark in {dir}:\n{}",
+            hc.read(term, 0).await.unwrap()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    std::fs::remove_file(&mark).unwrap();
 }
 
 /// Stops `session`'s agent through its worker.

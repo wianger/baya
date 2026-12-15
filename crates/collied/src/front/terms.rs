@@ -196,7 +196,10 @@ where
                             argv,
                             cwd,
                             env: BTreeMap::new(),
-                            labels: labels::by_hand(&self.inner.root),
+                            labels: labels::by_hand(
+                                &self.inner.root,
+                                &labels::fresh_tag(crate::daemon::random()),
+                            ),
                             cols,
                             rows,
                         };

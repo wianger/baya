@@ -43,6 +43,21 @@ pub(crate) async fn start_daemon_with(
     hc: HcCommand,
     screen: Option<testkit::FakeScreenBackend>,
 ) -> (DeviceId, daemon::Handle, Reports) {
+    let (host, peers, seen, run) = held_daemon(root, hc, screen).await;
+    tokio::spawn(run);
+    (host, peers, seen)
+}
+
+/// collied's loop, to run.
+pub(crate) type Run = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// As [`start_daemon_with`], its loop not yet running: what reaches it
+/// meanwhile waits for it.
+pub(crate) async fn held_daemon(
+    root: &std::path::Path,
+    hc: HcCommand,
+    screen: Option<testkit::FakeScreenBackend>,
+) -> (DeviceId, daemon::Handle, Reports, Run) {
     let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
     let daemon = daemon::open(
         LocalIpc,
@@ -81,8 +96,7 @@ pub(crate) async fn start_daemon_with(
         engines,
     );
     let peers = daemon.peers().with_front(front.serve());
-    tokio::spawn(daemon.run());
-    (host, peers, seen)
+    (host, peers, seen, Box::pin(daemon.run()))
 }
 
 /// `collie.toml` under `root` with the fake agent as `echo`.

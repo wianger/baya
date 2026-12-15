@@ -472,7 +472,12 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
     terminal
         .draw(|f| desktop_tui::view::draw(f, desk, painter))
         .unwrap();
-    desk.laid_out(&painter.readings, painter.offered.clone(), &painter.patches);
+    desk.laid_out(
+        &painter.readings,
+        painter.offered.clone(),
+        &painter.patches,
+        painter.panes_area,
+    );
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {
@@ -1276,6 +1281,12 @@ fn term(n: u32) -> core_ports::TermInfo {
     }
 }
 
+/// The keys on the sidebar, its cursor on session 1.
+fn from_sidebar(desk: &mut Desk) {
+    desk.focus = Focus::Sidebar;
+    desk.side = Some(Row::Session(id(1)));
+}
+
 /// One session, caught up with its worker.
 fn one(events: Vec<Event>) -> Desk {
     let mut desk = fresh();
@@ -1296,7 +1307,9 @@ fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
     use core_schema::ids::TermId;
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
-    // In the folder of the session at hand, beside it.
+    // In the folder of the session under the sidebar's cursor, beside it
+    // (on its pane, t is the session's own shell).
+    from_sidebar(&mut desk);
     assert_eq!(
         prefixed(&mut desk, 't'),
         [Effect::RunShell {
@@ -1322,6 +1335,7 @@ fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
 fn keys_reach_a_shell_only_once_its_screen_is_in() {
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
+    from_sidebar(&mut desk);
     prefixed(&mut desk, 't');
     assert_eq!(desk.terms_news(News::Started(term(1))), NONE);
     assert_eq!(desk.focus, Focus::Shell);
@@ -1329,6 +1343,95 @@ fn keys_reach_a_shell_only_once_its_screen_is_in() {
     assert!(!desk.shell_ready());
     assert_eq!(press(&mut desk, KeyCode::Char('x')), NONE);
     assert_eq!(desk.paste("text"), NONE);
+}
+
+/// Terminal `n` with `labels`.
+fn labelled(n: u32, labels: std::collections::BTreeMap<String, String>) -> core_ports::TermInfo {
+    core_ports::TermInfo { labels, ..term(n) }
+}
+
+#[test]
+fn a_sessions_shells_sit_under_it_and_another_roots_never_show() {
+    use core_ports::labels;
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.root = "/data".into();
+    desk.terms_news(News::Listed(vec![
+        labelled(1, labels::companion("/data", id(1), "c")),
+        labelled(2, labels::by_hand("/data", "h")),
+        labelled(3, labels::companion("/elsewhere", id(1), "x")),
+        term(4),
+        // A session not on this desk: shown where it runs.
+        labelled(5, labels::companion("/data", id(9), "z")),
+    ]));
+    assert_eq!(
+        desk.rows(),
+        [
+            Row::Folder("/src/app1".to_owned()),
+            Row::Session(id(1)),
+            Row::Term(TermId(1)),
+            Row::Folder("/work".to_owned()),
+            Row::Term(TermId(2)),
+            Row::Term(TermId(4)),
+            Row::Term(TermId(5)),
+        ]
+    );
+    // Labelled away from this root since: gone from the desk.
+    desk.terms_news(News::Changed(labelled(
+        2,
+        labels::by_hand("/elsewhere", "h"),
+    )));
+    assert!(!desk.rows().contains(&Row::Term(TermId(2))));
+    desk.terms_news(News::Changed(labelled(
+        6,
+        labels::by_hand("/elsewhere", "y"),
+    )));
+    assert!(!desk.rows().contains(&Row::Term(TermId(6))));
+}
+
+#[test]
+fn a_restored_pane_never_shows_another_shell_holding_its_number() {
+    use core_ports::labels;
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.root = "/data".into();
+    desk.terms_news(News::Listed(vec![
+        labelled(1, labels::by_hand("/data", "a")),
+        labelled(2, labels::by_hand("/data", "b")),
+        term(3),
+    ]));
+    for n in 1..=3 {
+        desk.panes.show(Leaf::Terminal(TermId(n)));
+        desk.panes.split(desktop_tui::layout::Split::Columns);
+    }
+    let kept = desk.kept();
+    assert_eq!(
+        kept.layout.as_ref().unwrap().shells,
+        [
+            (TermId(1), Some("a".to_owned())),
+            (TermId(2), Some("b".to_owned())),
+            (TermId(3), None),
+        ]
+    );
+    // The terminals numbered afresh: 1 is the same start, 2 another, 3 one
+    // of Collie's now.
+    let mut again = one(Vec::new());
+    again.root = "/data".into();
+    again.restore(kept);
+    // Kept as it was until checked.
+    assert_eq!(again.kept().layout.unwrap().shells.len(), 3);
+    again.terms_news(News::Listed(vec![
+        labelled(1, labels::by_hand("/data", "a")),
+        labelled(2, labels::by_hand("/data", "other")),
+        labelled(3, labels::by_hand("/data", "c")),
+    ]));
+    let shown: Vec<Leaf> = again.panes.leaves.values().copied().collect();
+    assert!(shown.contains(&Leaf::Terminal(TermId(1))));
+    assert!(!shown.contains(&Leaf::Terminal(TermId(2))));
+    assert!(!shown.contains(&Leaf::Terminal(TermId(3))));
+    assert!(!again.watched().contains_key(&TermId(2)));
 }
 
 #[test]

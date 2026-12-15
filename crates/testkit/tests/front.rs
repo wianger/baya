@@ -915,7 +915,7 @@ async fn phones_see_whose_each_terminal_is_and_never_another_roots() {
         .await
         .unwrap()
         .id;
-    let by_hand = run(labels::by_hand(&ours)).await.unwrap().id;
+    let by_hand = run(labels::by_hand(&ours, "h")).await.unwrap().id;
     let users = run(std::collections::BTreeMap::new()).await.unwrap().id;
     let elsewhere = run(labels::companion("/elsewhere", session, "t2"))
         .await

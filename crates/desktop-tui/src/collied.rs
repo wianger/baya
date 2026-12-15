@@ -35,6 +35,12 @@ pub enum Heard {
     Repos(Vec<String>),
     /// collied answers for every session now.
     Ready,
+    /// What came of the shell collied opened for a session this desk
+    /// created.
+    Companion {
+        session: core_schema::ids::SessionId,
+        outcome: core_schema::control::ShellOutcome,
+    },
     /// collied's answer to the ask numbered `asked`.
     Replied {
         asked: u64,
@@ -181,6 +187,9 @@ async fn serve(
                     Ok(Control::Notice(Notice::Agents(agents))) => said(Heard::Agents(agents)),
                     Ok(Control::Notice(Notice::Repos(repos))) => said(Heard::Repos(repos)),
                     Ok(Control::Notice(Notice::Ready)) => said(Heard::Ready),
+                    Ok(Control::Notice(Notice::Companion { session, outcome })) => {
+                        said(Heard::Companion { session, outcome });
+                    }
                     // Nothing else is said to a local client.
                     Ok(_) => {}
                     Err(e) => break format!("collied said something unreadable: {e}"),

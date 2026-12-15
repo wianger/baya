@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use crate::input::Input;
 use crate::layout::{Split, Toward};
 use crate::model::{Desk, Effect, Focus, Worker};
+use crate::panes::Leaf;
 use crate::view::border;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +168,7 @@ pub const TABLE: &[Entry] = &[
     Entry {
         command: Command::NewShell,
         chords: &[Char('t')],
-        name: "Start a shell in this folder",
+        name: "This session's shell, or a new one in this folder",
         hint: Some("t shell"),
     },
     Entry {
@@ -410,7 +411,16 @@ impl Desk {
             }
             Command::Search => self.open_search(),
             Command::Changes => return self.open_changes(),
-            Command::NewShell => return self.new_shell(),
+            Command::NewShell => {
+                return match self.panes.leaf() {
+                    Leaf::Conversation(s) | Leaf::Changes(s)
+                        if self.focus != Focus::Sidebar && self.sessions.contains_key(&s) =>
+                    {
+                        self.session_shell(s)
+                    }
+                    _ => self.new_shell(),
+                };
+            }
             Command::Waiting => self.go_to_waiting(),
             Command::Troubles => self.open_troubles(),
             Command::Dismiss => {

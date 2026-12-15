@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use core_schema::ids::SessionId;
+use core_schema::ids::{SessionId, TermId};
 use serde::{Deserialize, Serialize};
 
 use crate::input::Draft;
@@ -30,6 +30,10 @@ pub struct Layout {
     pub sidebar: bool,
     /// Folders folded away, by key.
     pub collapsed: Vec<String>,
+    /// The start each terminal pane showed, by its tag (`None`: one
+    /// without), so a number given since to another terminal is never
+    /// taken for it.
+    pub shells: Vec<(TermId, Option<String>)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,15 +51,24 @@ pub fn path(root: &Path) -> PathBuf {
 /// What was kept under `root`: nothing, the first time.
 ///
 /// # Errors
-/// It cannot be read, or is not what this desk writes.
+/// It cannot be read, or is not what this desk writes: then it is moved
+/// aside, beside it, so what the desk keeps next never writes over it.
 pub fn read(root: &Path) -> Result<Kept, String> {
     let path = path(root);
     match std::fs::read(&path) {
         Ok(bytes) => core_schema::codec::decode(&bytes).map_err(|e| {
-            format!(
-                "{}: not what the desk keeps ({e}); left as it is",
-                path.display()
-            )
+            let aside = path.with_extension("unread");
+            match std::fs::rename(&path, &aside) {
+                Ok(()) => format!(
+                    "{}: not what the desk keeps ({e}); moved to {}",
+                    path.display(),
+                    aside.display()
+                ),
+                Err(moved) => format!(
+                    "{}: not what the desk keeps ({e}), and it cannot be moved aside: {moved}",
+                    path.display()
+                ),
+            }
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -109,6 +122,7 @@ mod tests {
                 panes: Panes::default(),
                 sidebar: false,
                 collapsed: vec!["/src/collie".to_owned()],
+                shells: vec![(TermId(3), Some("a1".to_owned())), (TermId(4), None)],
             }),
         };
         write(dir.path(), &kept).unwrap();
@@ -119,5 +133,11 @@ mod tests {
                 .unwrap_err()
                 .contains("not what the desk keeps")
         );
+        // Kept aside, never written over.
+        assert_eq!(
+            std::fs::read(path(dir.path()).with_extension("unread")).unwrap(),
+            b"\xff\xff\xff"
+        );
+        assert_eq!(read(dir.path()), Ok(Kept::default()));
     }
 }

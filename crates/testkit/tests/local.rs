@@ -11,6 +11,8 @@ mod support;
 use core_ports::{Duplex as _, PortError};
 use core_schema::control::{NewSession, Notice, Place, Refused, Reply, Request, ShellOutcome};
 use core_schema::frozen::hello::{BuildVersion, Hello};
+use std::time::Duration;
+
 use support::local::Local;
 use support::phone::{configure_echo, start_daemon};
 use support::{Logs, text};
@@ -152,6 +154,20 @@ async fn next(
         .unwrap()
 }
 
+/// The next of the client's answers; what it says of shells meanwhile
+/// goes in `companions`.
+async fn answer(
+    heard: &mut tokio::sync::mpsc::UnboundedReceiver<desktop_tui::collied::Heard>,
+    companions: &mut Vec<desktop_tui::collied::Heard>,
+) -> desktop_tui::collied::Heard {
+    loop {
+        match next(heard).await {
+            said @ desktop_tui::collied::Heard::Companion { .. } => companions.push(said),
+            said => return said,
+        }
+    }
+}
+
 /// The desktop's own client: greeted, it starts a session the desktop's
 /// feed then reads, and names it; asked while collied is away, it says
 /// nothing was done.
@@ -219,8 +235,10 @@ async fn the_desks_client_starts_and_names_a_session_the_feed_shows() {
             shell: None,
         }),
     );
+    // Its shell is said of whenever it is settled, among the answers.
+    let mut companions = Vec::new();
     assert_eq!(
-        next(&mut heard).await,
+        answer(&mut heard, &mut companions).await,
         Heard::Replied {
             asked: 2,
             reply: Reply::Created { session }
@@ -234,12 +252,27 @@ async fn the_desks_client_starts_and_names_a_session_the_feed_shows() {
         },
     );
     assert_eq!(
-        next(&mut heard).await,
+        answer(&mut heard, &mut companions).await,
         Heard::Replied {
             asked: 3,
             reply: Reply::Done
         }
     );
+    if companions.is_empty() {
+        companions.push(next(&mut heard).await);
+    }
+    // No terminals here: said once, to the desk that created it.
+    let [
+        Heard::Companion {
+            session: of,
+            outcome: ShellOutcome::Failed(why),
+        },
+    ] = &companions[..]
+    else {
+        panic!("{companions:?}");
+    };
+    assert_eq!(*of, session);
+    assert!(why.starts_with("no terminals on this computer"), "{why}");
 
     // The feed reads it, named.
     assert_eq!(
@@ -284,4 +317,29 @@ async fn shown_by_feed(
     })
     .await;
     shown
+}
+
+/// A client that reaches collied before its first look at its workers
+/// hears Ready once it has looked, whichever of the two it takes first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_client_there_before_the_first_scan_hears_ready() {
+    // Each round a coin toss for the old order: eight lose it for sure.
+    for _ in 0..8 {
+        let dir = support::scratch();
+        let root = dir.path().join("data");
+        configure_echo(&root);
+        let hc = term_herdr::HcCommand {
+            program: root.join("no-hc"),
+            ..term_herdr::HcCommand::default()
+        };
+        let (_host, peers, _seen, run) = support::phone::held_daemon(&root, hc, None).await;
+        let listener = collied::local::bind(&root.join("run")).unwrap();
+        tokio::spawn(collied::local::serve(listener, peers));
+        let mut desk = Local::connect(&root).await;
+        // Its arrival waits in collied's inbox, beside the first scan.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::spawn(run);
+        assert!(desk.greeting().await.contains(&Notice::Ready));
+    }
 }

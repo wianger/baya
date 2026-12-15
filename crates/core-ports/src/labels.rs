@@ -7,9 +7,11 @@
 //!   directory is never this one's.
 //! - `collie.session` and `collie.role`: the session it belongs to, as its
 //!   companion shell or as one its agent runs.
-//! - `collie.shell`: a random tag of one start of a companion, since a
-//!   runtime may number its terminals afresh after a restart: what the user
-//!   was shown to stop is the tag, never the number alone.
+//! - `collie.shell`: a random tag of one start of a shell (a companion, or
+//!   one started by hand), kept for as long as it runs, since a runtime may
+//!   number its terminals afresh after a restart: what the user was shown
+//!   to stop is the tag, and a pane kept between runs is checked by it,
+//!   never by the number alone.
 //! - `collie.agent`: the agent a terminal was run for (shown, never read).
 
 use std::collections::BTreeMap;
@@ -60,19 +62,29 @@ pub fn agent(root: &str, session: SessionId, agent: &str) -> BTreeMap<String, St
     ])
 }
 
-/// The labels of a shell started by hand on this data directory.
+/// The labels of a shell started by hand on this data directory, tagged
+/// `shell`.
 #[must_use]
-pub fn by_hand(root: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([(ROOT.to_owned(), root.to_owned())])
+pub fn by_hand(root: &str, shell: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (ROOT.to_owned(), root.to_owned()),
+        (SHELL.to_owned(), shell.to_owned()),
+    ])
+}
+
+/// A new start's tag: random, so no two starts share one.
+#[must_use]
+pub fn fresh_tag(random: [u8; 8]) -> String {
+    hex(&random)
 }
 
 /// What a kept companion's labels become once its session is deleted:
 /// the empty values take the session's away (see
-/// [`TerminalRuntime::label`](crate::TerminalRuntime::label)), the root
-/// stays.
+/// [`TerminalRuntime::label`](crate::TerminalRuntime::label)); the root
+/// and the start's tag stay, as for a shell started by hand.
 #[must_use]
 pub fn released() -> BTreeMap<String, String> {
-    [SESSION, ROLE, SHELL, AGENT]
+    [SESSION, ROLE, AGENT]
         .into_iter()
         .map(|k| (k.to_owned(), String::new()))
         .collect()
@@ -104,7 +116,7 @@ fn association(labels: &BTreeMap<String, String>) -> Option<TermAssociation> {
     })
 }
 
-/// The tag of a companion's start, if it is one.
+/// The tag of a shell's start: a companion's, or one started by hand.
 #[must_use]
 pub fn shell_tag(labels: &BTreeMap<String, String>) -> Option<&str> {
     labels
@@ -146,7 +158,7 @@ mod tests {
                 shell: None
             }))
         );
-        assert_eq!(scope(ROOT_A, &by_hand(ROOT_A)), Scope::Ours(None));
+        assert_eq!(scope(ROOT_A, &by_hand(ROOT_A, "h")), Scope::Ours(None));
         assert_eq!(scope(ROOT_A, &BTreeMap::new()), Scope::Unowned);
     }
 
@@ -180,5 +192,7 @@ mod tests {
             }
         }
         assert_eq!(scope(ROOT_A, &labels), Scope::Ours(None));
+        assert_eq!(shell_tag(&labels), Some("t"), "still known by its start");
+        assert_eq!(labels, by_hand(ROOT_A, "t"), "as if started by hand");
     }
 }

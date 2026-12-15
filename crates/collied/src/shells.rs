@@ -230,6 +230,9 @@ pub async fn stop_all(port: &dyn Shells, shells: Vec<(TermId, String)>) -> Resul
 async fn provide<R: TerminalRuntime>(runtime: &R, root: &str, ask: Provide) -> ShellOutcome {
     let live = match companions(runtime, root, ask.session).await {
         Ok(live) => live,
+        Err(PortError::Absent(what)) => {
+            return ShellOutcome::Failed(format!("no terminals on this computer: {what}"));
+        }
         Err(e) => return ShellOutcome::Failed(format!("the terminals cannot be listed: {e}")),
     };
     match live.as_slice() {
@@ -242,7 +245,7 @@ async fn provide<R: TerminalRuntime>(runtime: &R, root: &str, ask: Provide) -> S
         }
         several => return ShellOutcome::Choose(several.to_vec()),
     }
-    let tag = hex(&crate::daemon::random::<8>());
+    let tag = labels::fresh_tag(crate::daemon::random());
     let size = ask.size.usable();
     let spec = RunSpec {
         argv: Vec::new(),
@@ -373,7 +376,7 @@ mod tests {
         started(&fake, labels::companion("/other", S, "a")).await;
         started(&fake, labels::agent(ROOT, S, "claude")).await;
         started(&fake, labels::companion(ROOT, SessionId([6; 16]), "b")).await;
-        started(&fake, labels::by_hand(ROOT)).await;
+        started(&fake, labels::by_hand(ROOT, "h")).await;
         let ended = started(&fake, labels::companion(ROOT, S, "c")).await;
         fake.exit(
             ended,
@@ -498,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn a_number_another_terminal_holds_now_is_never_stopped() {
         let fake = FakeTerminalRuntime::default();
-        let other = started(&fake, labels::by_hand(ROOT)).await;
+        let other = started(&fake, labels::by_hand(ROOT, "h")).await;
         let shells = shells(&fake);
         let why = shells.stop(other, "gone".to_owned()).await.unwrap_err();
         assert!(why.contains("another terminal"), "{why}");

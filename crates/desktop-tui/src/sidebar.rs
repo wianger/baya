@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use core_ports::{TermInfo, TermState};
+use core_ports::{TermInfo, TermState, labels};
 use core_schema::ids::{SessionId, TermId, UnixMillis};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -39,15 +39,26 @@ pub struct Folder {
     /// Its name, with as many parent folders as tell it apart.
     pub label: String,
     pub sessions: Vec<SessionId>,
+    /// Terminals of no session shown here.
     pub terms: Vec<TermId>,
+    /// Each session's own terminals, shown right under it.
+    pub beneath: BTreeMap<SessionId, Vec<TermId>>,
+}
+
+impl Folder {
+    /// The terminals `term` is shown among: its session's, or the
+    /// folder's own.
+    #[must_use]
+    pub fn among(&self, term: TermId) -> Option<&[TermId]> {
+        std::iter::once(&self.terms)
+            .chain(self.beneath.values())
+            .find(|terms| terms.contains(&term))
+            .map(Vec::as_slice)
+    }
 }
 
 /// How many hex digits of a run's ID name it.
 const RUN_SHOWN: usize = 4;
-
-/// The label a terminal of the hc runtime carries to say which session
-/// it belongs to.
-pub const SESSION_LABEL: &str = "collie.session";
 
 /// `path` without separators at its end, `\` as `/`, so the same folder
 /// written either way is one.
@@ -110,8 +121,13 @@ fn labels(keys: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A folder's sessions, with when each began, and shells, as found.
-type Gathered = (Vec<(UnixMillis, SessionId)>, Vec<TermId>);
+/// A folder's sessions, with when each began, its own shells, and each
+/// session's, as found.
+type Gathered = (
+    Vec<(UnixMillis, SessionId)>,
+    Vec<TermId>,
+    BTreeMap<SessionId, Vec<TermId>>,
+);
 
 impl Desk {
     /// The folders, by name, each with its sessions and shells.
@@ -127,40 +143,38 @@ impl Desk {
         }
         let session_homes: Vec<String> = by_key.keys().cloned().collect();
         for info in &self.terms {
-            let owner = info
-                .labels
-                .get(SESSION_LABEL)
-                .and_then(|s| {
-                    self.sessions
-                        .values()
-                        .find(|c| core_schema::hex::hex(&c.origin.session.0) == *s)
-                })
-                .map(home);
+            if let Some((session, conversation)) = self.owner(info) {
+                let at = by_key.entry(home(conversation)).or_default();
+                at.2.entry(session).or_default().push(info.id);
+                continue;
+            }
             let cwd = key(&info.cwd);
             // The deepest folder a session works in that holds it, else
             // its own.
-            let folder = owner.unwrap_or_else(|| {
-                session_homes
-                    .iter()
-                    .filter(|f| within(&cwd, f))
-                    .max_by_key(|f| f.len())
-                    .cloned()
-                    .unwrap_or(cwd)
-            });
+            let folder = session_homes
+                .iter()
+                .filter(|f| within(&cwd, f))
+                .max_by_key(|f| f.len())
+                .cloned()
+                .unwrap_or(cwd);
             by_key.entry(folder).or_default().1.push(info.id);
         }
         let keys: Vec<String> = by_key.keys().cloned().collect();
         let mut folders: Vec<Folder> = labels(&keys)
             .into_iter()
             .zip(by_key)
-            .map(|(label, (key, (mut sessions, mut terms)))| {
+            .map(|(label, (key, (mut sessions, mut terms, mut beneath)))| {
                 sessions.sort_by(|a, b| b.cmp(a));
                 terms.sort();
+                for terms in beneath.values_mut() {
+                    terms.sort();
+                }
                 Folder {
                     key,
                     label,
                     sessions: sessions.into_iter().map(|(_, id)| id).collect(),
                     terms,
+                    beneath,
                 }
             })
             .collect();
@@ -171,6 +185,19 @@ impl Desk {
                 .then_with(|| a.key.cmp(&b.key))
         });
         folders
+    }
+
+    /// The session shown here that `info` belongs to, if any: by the
+    /// labels Collie wrote on it, on this data directory.
+    #[must_use]
+    pub fn owner(&self, info: &TermInfo) -> Option<(SessionId, &Conversation)> {
+        let labels::Scope::Ours(Some(association)) =
+            labels::scope(&self.root.to_string_lossy(), &info.labels)
+        else {
+            return None;
+        };
+        let session = association.session;
+        Some((session, self.sessions.get(&session)?))
     }
 
     /// Sessions waiting for a decision, the one that runs out first first.
@@ -197,7 +224,11 @@ impl Desk {
             let folded = self.collapsed.contains(&folder.key);
             rows.push(Row::Folder(folder.key));
             if !folded {
-                rows.extend(folder.sessions.into_iter().map(Row::Session));
+                for session in folder.sessions {
+                    rows.push(Row::Session(session));
+                    let own = folder.beneath.get(&session).into_iter().flatten();
+                    rows.extend(own.copied().map(Row::Term));
+                }
                 rows.extend(folder.terms.into_iter().map(Row::Term));
             }
         }
@@ -238,7 +269,7 @@ impl Desk {
             return match self.side.as_ref()? {
                 Row::Folder(key) => Some(key.clone()),
                 Row::Session(id) | Row::Waiting(id) => of_session(id),
-                Row::Term(term) => folder_of(&|f: &Folder| f.terms.contains(term)),
+                Row::Term(term) => folder_of(&|f: &Folder| f.among(*term).is_some()),
             };
         }
         match self.panes.leaf() {
@@ -489,7 +520,11 @@ fn line(desk: &Desk, folders: &[Folder], row: &Row, room: usize) -> Line<'static
             let label = folder.map_or(key.as_str(), |f| f.label.as_str());
             // Folded: how much is in it.
             let (arrow, count) = if desk.collapsed.contains(key) {
-                let count = folder.map_or(0, |f| f.sessions.len() + f.terms.len());
+                let count = folder.map_or(0, |f| {
+                    f.sessions.len()
+                        + f.terms.len()
+                        + f.beneath.values().map(Vec::len).sum::<usize>()
+                });
                 ("▸ ", format!(" {count}"))
             } else {
                 ("▾ ", String::new())
@@ -524,36 +559,51 @@ fn line(desk: &Desk, folders: &[Folder], row: &Row, room: usize) -> Line<'static
                 Span::raw(apart).dim(),
             ])
         }
-        Row::Term(term) => {
-            let info = desk.terms.iter().find(|t| t.id == *term);
-            let color = match info.map(|i| &i.state) {
-                Some(TermState::Live) => Color::Green,
-                _ => Color::DarkGray,
-            };
-            let mut name = info.map_or_else(|| format!("terminal {}", term.0), term_name);
-            // Two that read the same: told apart by their IDs.
-            let folder = folders.iter().find(|f| f.terms.contains(term));
-            let same = folder.map_or(0, |f| {
-                f.terms
-                    .iter()
-                    .filter_map(|t| desk.terms.iter().find(|i| i.id == *t))
-                    .filter(|i| term_name(i) == name)
-                    .count()
-            });
-            if same > 1 {
-                name = format!("{name} #{}", term.0);
-            }
-            if let Some(TermState::Finished(exit)) = info.map(|i| &i.state) {
-                name = format!("{name} · {}", exit.reason);
-            }
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("$ ", Style::new().fg(color)),
-                shown(
-                    Leaf::Terminal(*term),
-                    Span::raw(crate::wrap::head(&name, room.saturating_sub(4))),
-                ),
-            ])
-        }
+        Row::Term(term) => term_line(desk, folders, *term, room),
     }
+}
+
+/// A terminal's row: under its session if it is one's.
+fn term_line(desk: &Desk, folders: &[Folder], term: TermId, room: usize) -> Line<'static> {
+    let info = desk.terms.iter().find(|t| t.id == term);
+    let color = match info.map(|i| &i.state) {
+        Some(TermState::Live) => Color::Green,
+        _ => Color::DarkGray,
+    };
+    let mut name = info.map_or_else(|| format!("terminal {}", term.0), term_name);
+    // Two that read the same: told apart by their IDs.
+    let among = folders.iter().find_map(|f| f.among(term));
+    let same = among.map_or(0, |terms| {
+        terms
+            .iter()
+            .filter_map(|t| desk.terms.iter().find(|i| i.id == *t))
+            .filter(|i| term_name(i) == name)
+            .count()
+    });
+    // A session's own sit under it.
+    let indent = if info.and_then(|i| desk.owner(i)).is_some() {
+        "    "
+    } else {
+        "  "
+    };
+    if same > 1 {
+        name = format!("{name} #{}", term.0);
+    }
+    if let Some(TermState::Finished(exit)) = info.map(|i| &i.state) {
+        name = format!("{name} · {}", exit.reason);
+    }
+    let name = Span::raw(crate::wrap::head(
+        &name,
+        room.saturating_sub(indent.len() + 2),
+    ));
+    let name = if desk.panes.is_visible(Leaf::Terminal(term)) {
+        name.underlined()
+    } else {
+        name
+    };
+    Line::from(vec![
+        Span::raw(indent),
+        Span::styled("$ ", Style::new().fg(color)),
+        name,
+    ])
 }

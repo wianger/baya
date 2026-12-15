@@ -60,6 +60,8 @@ pub struct Painter {
     pub offered: Option<crate::model::Offered>,
     /// How each session's patch lay at the last frame.
     pub patches: std::collections::BTreeMap<core_schema::ids::SessionId, crate::changes::PatchLaid>,
+    /// Where the panes lay at the last frame they were drawn in.
+    pub panes_area: Option<Rect>,
 }
 
 #[derive(Debug)]
@@ -181,6 +183,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
 
 /// The panes of the active tab in `area`, or the sheet over them.
 fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
+    painter.panes_area = Some(area);
     match desk.focus {
         Focus::Search => {
             if let Some(search) = &desk.search {
@@ -204,7 +207,33 @@ fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
         }
         _ => {}
     }
-    let tab = desk.panes.tab();
+    let focused = desk.panes.tab().focused;
+    let arranged = arrange(&desk.panes, area);
+    if let Some((bar_area, alone)) = arranged.bar {
+        tabs_bar(frame, desk, bar_area, alone);
+    }
+    for (pane, rect) in arranged.rects {
+        painter.here = pane == focused;
+        let leaf = desk.panes.leaves.get(&pane).copied().unwrap_or(Leaf::Empty);
+        self::leaf(frame, desk, pane, leaf, rect, painter);
+    }
+    painter.here = false;
+}
+
+/// Where the active tab's panes lie in `area`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arranged {
+    /// The tabs' bar, if it shows; `true`: the focused pane shows alone,
+    /// the others too small.
+    pub bar: Option<(Rect, bool)>,
+    pub rects: Vec<(PaneId, Rect)>,
+}
+
+/// How the active tab of `panes` lies in `area`: what is drawn, and what a
+/// layout not yet made would give each pane.
+#[must_use]
+pub fn arrange(panes: &crate::panes::Panes, area: Rect) -> Arranged {
+    let tab = panes.tab();
     let focused = tab.focused;
     let laid = |area: Rect| {
         if tab.zoomed {
@@ -220,28 +249,18 @@ fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
                 .iter()
                 .any(|(_, r)| r.width < PANE_LEAST.0 || r.height < PANE_LEAST.1)
     };
-    let mut rects = laid(area);
-    let bar = desk.panes.tabs.len() > 1 || tab.zoomed || crowded(&rects);
-    let area = if bar {
-        let [bar_area, rest] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-        rects = laid(rest);
-        let alone = crowded(&rects);
-        tabs_bar(frame, desk, bar_area, alone);
-        if alone {
-            rects = vec![(focused, rest)];
-        }
-        rest
-    } else {
-        area
-    };
-    let _ = area;
-    for (pane, rect) in rects {
-        painter.here = pane == focused;
-        let leaf = desk.panes.leaves.get(&pane).copied().unwrap_or(Leaf::Empty);
-        self::leaf(frame, desk, pane, leaf, rect, painter);
+    let rects = laid(area);
+    if panes.tabs.len() <= 1 && !tab.zoomed && !crowded(&rects) {
+        return Arranged { bar: None, rects };
     }
-    painter.here = false;
+    let [bar_area, rest] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    let rects = laid(rest);
+    let alone = crowded(&rects);
+    Arranged {
+        bar: Some((bar_area, alone)),
+        rects: if alone { vec![(focused, rest)] } else { rects },
+    }
 }
 
 /// What a tab is called: what its focused pane shows.

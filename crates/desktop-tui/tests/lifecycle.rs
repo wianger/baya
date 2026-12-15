@@ -517,3 +517,185 @@ fn screen(desk: &Desk) -> String {
     }
     text
 }
+
+/// Live terminal `n` with Collie's `labels`.
+fn shell(n: u32, labels: std::collections::BTreeMap<String, String>) -> core_ports::TermInfo {
+    core_ports::TermInfo {
+        id: core_schema::ids::TermId(n),
+        name: None,
+        argv: Vec::new(),
+        cwd: "/w/one".into(),
+        title: format!("sh{n}"),
+        labels,
+        cols: 80,
+        rows: 24,
+        status: None,
+        state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
+    }
+}
+
+#[test]
+fn a_new_sessions_shell_shows_beside_it_unless_the_desk_moved_meanwhile() {
+    use core_schema::control::ShellOutcome;
+    use core_schema::ids::TermId;
+    use core_schema::term::TermSize;
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    desk.panes_area = Some(ratatui::layout::Rect::new(0, 0, 120, 40));
+    let create = |desk: &mut Desk| {
+        let effects = prefixed(desk, 'a');
+        looked(desk, &effects);
+        created(&asked(&desk.key(key(KeyCode::Enter))).1).clone()
+    };
+    let new = create(&mut desk);
+    // Sized for the pane it will show in: 40% of the width, inside its
+    // border.
+    assert_eq!(new.shell, Some(TermSize { cols: 46, rows: 38 }));
+    let focus = desk.focus;
+    desk.heard(Heard::Companion {
+        session: new.session,
+        outcome: ShellOutcome::Opened {
+            term: TermId(7),
+            created: true,
+        },
+    });
+    assert!(desk.panes.is_visible(Leaf::Terminal(TermId(7))));
+    // The keys stay with the conversation.
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(new.session));
+    assert_eq!(desk.focus, focus);
+
+    // The user moved on before it came: it waits in the sidebar.
+    let other = create(&mut desk);
+    desk.focus = Focus::Sidebar;
+    let before = desk.panes.clone();
+    desk.heard(Heard::Companion {
+        session: other.session,
+        outcome: ShellOutcome::Opened {
+            term: TermId(8),
+            created: true,
+        },
+    });
+    assert_eq!(desk.panes, before);
+
+    // Too late: the same.
+    desk.focus = Focus::Input;
+    let late = create(&mut desk);
+    desk.tick(UnixMillis(desk.now.0 + 60_000));
+    let before = desk.panes.clone();
+    desk.heard(Heard::Companion {
+        session: late.session,
+        outcome: ShellOutcome::Opened {
+            term: TermId(9),
+            created: true,
+        },
+    });
+    assert_eq!(desk.panes, before);
+
+    // None could be opened: said.
+    let failed = create(&mut desk);
+    desk.heard(Heard::Companion {
+        session: failed.session,
+        outcome: ShellOutcome::Failed("no hc".to_owned()),
+    });
+    assert!(desk.troubles.last().unwrap().text.contains("no hc"));
+}
+
+#[test]
+fn prefix_t_on_a_session_shows_its_shell_offers_a_choice_or_asks_for_one() {
+    use core_ports::labels;
+    use core_schema::control::ShellOutcome;
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = ready(&["echo"], "/");
+    desk.root = "/data".into();
+    desk.update(session_in(1, "/w/one", Vec::new()), UnixMillis(1));
+    let one = SessionId([1; 16]);
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(one));
+
+    // None yet: collied is asked.
+    let (asked_shell, request) = asked(&prefixed(&mut desk, 't'));
+    assert_eq!(
+        request,
+        Request::OpenShell {
+            session: one,
+            size: None
+        }
+    );
+    desk.heard(Heard::Replied {
+        asked: asked_shell,
+        reply: Reply::Shell(ShellOutcome::Choose(vec![TermId(3), TermId(4)])),
+    });
+    assert!(matches!(desk.lifecycle.sheet, Some(Sheet::Shells { .. })));
+    desk.key(key(KeyCode::Down));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(desk.panes.is_visible(Leaf::Terminal(TermId(4))));
+    assert!(desk.panes.is_visible(Leaf::Conversation(one)));
+    assert_eq!(desk.focus, Focus::Shell);
+
+    // One live: shown where it is, nothing asked.
+    desk.terms_news(News::Listed(vec![
+        shell(5, labels::companion("/data", one, "c")),
+        shell(6, labels::by_hand("/data", "h")),
+    ]));
+    desk.panes.show(Leaf::Conversation(one));
+    desk.focus = Focus::Input;
+    assert_eq!(prefixed(&mut desk, 't'), NONE);
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(5)));
+    assert_eq!(desk.focus, Focus::Shell);
+}
+
+#[test]
+fn deleting_a_session_with_shells_keeps_or_stops_those_shown() {
+    use core_ports::labels;
+    use core_schema::control::ShellCleanup;
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = ready(&["echo"], "/");
+    desk.root = "/data".into();
+    desk.update(session_in(1, "/w/one", Vec::new()), UnixMillis(1));
+    let one = SessionId([1; 16]);
+    desk.terms_news(News::Listed(vec![shell(
+        5,
+        labels::companion("/data", one, "c"),
+    )]));
+    let stop = |desk: &mut Desk, key_: char| {
+        prefixed(desk, 'D');
+        let rows = screen(desk);
+        assert!(rows.contains("Its shells run: sh5 #5 in /w/one"), "{rows}");
+        asked(&desk.key(key(KeyCode::Char(key_))))
+    };
+    let (_, request) = stop(&mut desk, 'y');
+    assert_eq!(
+        request,
+        Request::Delete {
+            session: one,
+            stop_shells: Vec::new()
+        }
+    );
+    let (asked_delete, request) = stop(&mut desk, 's');
+    assert_eq!(
+        request,
+        Request::Delete {
+            session: one,
+            stop_shells: vec!["c".to_owned()]
+        }
+    );
+    desk.heard(Heard::Replied {
+        asked: asked_delete,
+        reply: Reply::Deleted(ShellCleanup {
+            stopped: vec![TermId(5)],
+            kept: Vec::new(),
+            failed: Vec::new(),
+        }),
+    });
+    assert!(
+        desk.note
+            .as_deref()
+            .unwrap()
+            .contains("Stopped its shell 5"),
+        "{:?}",
+        desk.note
+    );
+}

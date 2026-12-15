@@ -529,7 +529,12 @@ async fn run(
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
-        desk.laid_out(&painter.readings, painter.offered.clone(), &painter.patches);
+        desk.laid_out(
+            &painter.readings,
+            painter.offered.clone(),
+            &painter.patches,
+            painter.panes_area,
+        );
         let drawn = tokio::time::Instant::now();
         // Each terminal follows its pane, when the pane changes.
         if let Some(shells) = shells.as_ref() {
@@ -687,11 +692,19 @@ async fn run(
                                 |d| d.to_string_lossy().into_owned(),
                             )
                         });
+                        let mut tag = [0; 8];
+                        if let Err(e) = getrandom::fill(&mut tag) {
+                            desk.terms_news(News::Failed(format!("cannot start a shell: {e}")));
+                            continue;
+                        }
                         shells.run(RunSpec {
                             argv: Vec::new(),
                             cwd,
                             env: std::collections::BTreeMap::new(),
-                            labels: std::collections::BTreeMap::new(),
+                            labels: core_ports::labels::by_hand(
+                                &desk.root.to_string_lossy(),
+                                &core_ports::labels::fresh_tag(tag),
+                            ),
                             cols: 80,
                             rows: 24,
                         });

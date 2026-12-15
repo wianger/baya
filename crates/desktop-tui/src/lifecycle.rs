@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use core_schema::control::{Importable, NewSession, Place, Reply, Request};
 use core_schema::event::user_title;
-use core_schema::ids::{SessionId, UnixMillis};
+use core_schema::ids::{SessionId, TermId, UnixMillis};
 use core_schema::prompt::Part;
+use core_schema::term::TermSize;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::collied::Heard;
@@ -150,8 +151,18 @@ pub enum Sheet {
         title: Input,
         error: Option<String>,
     },
-    /// Asks before deleting.
-    Delete(SessionId),
+    /// Asks before deleting, and what of its live shells, by number and
+    /// tag.
+    Delete {
+        session: SessionId,
+        shells: Vec<(TermId, String)>,
+    },
+    /// Which of a session's shells to show.
+    Shells {
+        session: SessionId,
+        terms: Vec<TermId>,
+        cursor: usize,
+    },
     /// Asks before stopping an agent at work.
     Stop(SessionId),
 }
@@ -165,6 +176,7 @@ enum Asked {
     Rename(SessionId),
     Resume(SessionId),
     Delete(SessionId),
+    OpenShell(SessionId),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -263,6 +275,7 @@ impl Desk {
             Heard::Repos(repos) => life.host.repos = repos,
             Heard::Ready => life.host.link = Link::Up { ready: true },
             Heard::Replied { asked, reply } => return self.replied(asked, reply),
+            Heard::Companion { session, outcome } => self.companion_heard(session, outcome),
             Heard::NotSent { asked, why } => {
                 self.unanswered(asked, &format!("nothing was done: {why}"));
             }
@@ -387,7 +400,26 @@ impl Desk {
     }
 
     pub(crate) fn open_delete(&mut self, session: SessionId) {
-        self.lifecycle.sheet = Some(Sheet::Delete(session));
+        let shells = self.companions_of(session);
+        self.lifecycle.sheet = Some(Sheet::Delete { session, shells });
+        self.open_sheet(Focus::Lifecycle);
+    }
+
+    /// Asks collied for `session`'s shell, sized `size` if known.
+    pub(crate) fn open_shell(&mut self, session: SessionId, size: Option<TermSize>) -> Vec<Effect> {
+        vec![self.ask(
+            Asked::OpenShell(session),
+            Request::OpenShell { session, size },
+        )]
+    }
+
+    /// Offers the choice among `session`'s shells `terms`.
+    pub(crate) fn choose_shell(&mut self, session: SessionId, terms: Vec<TermId>) {
+        self.lifecycle.sheet = Some(Sheet::Shells {
+            session,
+            terms,
+            cursor: 0,
+        });
         self.open_sheet(Focus::Lifecycle);
     }
 
@@ -440,7 +472,7 @@ impl Desk {
                 import.cursor = 0;
             }
             Some(Sheet::Rename { title, .. }) => title.insert_str(&line),
-            Some(Sheet::Delete(_) | Sheet::Stop(_)) | None => {}
+            Some(Sheet::Delete { .. } | Sheet::Stop(_) | Sheet::Shells { .. }) | None => {}
         }
         Vec::new()
     }
@@ -501,21 +533,13 @@ impl Desk {
                     }
                 }
             }
-            // Only y does it: Enter, typed on, never deletes or stops.
-            Sheet::Delete(session) | Sheet::Stop(session) => match key.code {
+            // Only y (or s) does it: Enter, typed on, never deletes or
+            // stops.
+            Sheet::Delete { session, shells } => self.delete_key(session, shells, key),
+            Sheet::Stop(session) => match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.close_lifecycle();
-                    if let Sheet::Stop(_) = sheet {
-                        self.stop_now(session)
-                    } else {
-                        vec![self.ask(
-                            Asked::Delete(session),
-                            Request::Delete {
-                                session,
-                                stop_shells: Vec::new(),
-                            },
-                        )]
-                    }
+                    self.stop_now(session)
                 }
                 KeyCode::Char('n' | 'N') => {
                     self.close_lifecycle();
@@ -526,7 +550,76 @@ impl Desk {
                     Vec::new()
                 }
             },
+            Sheet::Shells {
+                session,
+                terms,
+                cursor,
+            } => self.shells_key(session, terms, cursor, key),
         }
+    }
+
+    /// The Delete sheet: y deletes, keeping its shells; s stops those shown.
+    fn delete_key(
+        &mut self,
+        session: SessionId,
+        shells: Vec<(TermId, String)>,
+        key: KeyEvent,
+    ) -> Vec<Effect> {
+        let stop = match key.code {
+            KeyCode::Char('y' | 'Y') => false,
+            KeyCode::Char('s' | 'S') if !shells.is_empty() => true,
+            KeyCode::Char('n' | 'N') => {
+                self.close_lifecycle();
+                return Vec::new();
+            }
+            _ => {
+                self.lifecycle.sheet = Some(Sheet::Delete { session, shells });
+                return Vec::new();
+            }
+        };
+        self.close_lifecycle();
+        // The shells shown, by their starts: one started since is
+        // kept, never stopped unseen.
+        let stop_shells = if stop {
+            shells.into_iter().map(|(_, tag)| tag).collect()
+        } else {
+            Vec::new()
+        };
+        vec![self.ask(
+            Asked::Delete(session),
+            Request::Delete {
+                session,
+                stop_shells,
+            },
+        )]
+    }
+
+    /// The choice among a session's shells.
+    fn shells_key(
+        &mut self,
+        session: SessionId,
+        terms: Vec<TermId>,
+        mut cursor: usize,
+        key: KeyEvent,
+    ) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Enter => {
+                self.close_lifecycle();
+                if let Some(term) = terms.get(cursor) {
+                    self.reveal(*term);
+                }
+                return Vec::new();
+            }
+            KeyCode::Up => cursor = cursor.saturating_sub(1),
+            KeyCode::Down => cursor = (cursor + 1).min(terms.len().saturating_sub(1)),
+            _ => {}
+        }
+        self.lifecycle.sheet = Some(Sheet::Shells {
+            session,
+            terms,
+            cursor,
+        });
+        Vec::new()
     }
 
     fn new_key(&mut self, mut form: NewForm, key: KeyEvent) -> Vec<Effect> {
@@ -652,14 +745,7 @@ impl Desk {
         let session = form.session;
         let label = format!("{} in {folder}", form.agent);
         self.lifecycle.last_agent = Some(form.agent.clone());
-        let request = Request::Create(NewSession {
-            session,
-            agent: form.agent.clone(),
-            place,
-            mode: None,
-            prompt,
-            shell: None,
-        });
+        let agent = form.agent.clone();
         self.lifecycle.kept = Some(form);
         self.lifecycle.coming.insert(
             session,
@@ -671,6 +757,16 @@ impl Desk {
         );
         self.close_lifecycle();
         self.show_coming(session);
+        // Its shell, sized for beside where it shows.
+        let shell = self.expect_companion(session);
+        let request = Request::Create(NewSession {
+            session,
+            agent,
+            place,
+            mode: None,
+            prompt,
+            shell,
+        });
         vec![self.ask(Asked::Create(session), request)]
     }
 
@@ -842,6 +938,7 @@ impl Desk {
                     ));
                 }
             }
+            Asked::OpenShell(session) => self.shell_answered(session, reply),
             Asked::Delete(session) => match (reply, refused) {
                 (_, Some(why)) => self.trouble(format!(
                     "could not delete {}: {why}",
@@ -890,13 +987,20 @@ impl Desk {
             Asked::Delete(session) => {
                 self.trouble(format!("deleting {}: {why}", self.lifecycle_name(session)));
             }
+            Asked::OpenShell(session) => {
+                self.note = None;
+                self.trouble(format!(
+                    "a shell for {}: {why}",
+                    self.lifecycle_name(session)
+                ));
+            }
         }
     }
 
     /// `session` is deleted: said, with what came of its shells.
     fn deleted(&mut self, session: SessionId, cleanup: &core_schema::control::ShellCleanup) {
         let name = self.lifecycle_name(session);
-        let shells = |terms: &[core_schema::ids::TermId]| {
+        let shells = |terms: &[TermId]| {
             terms
                 .iter()
                 .map(|t| t.0.to_string())
@@ -975,12 +1079,45 @@ mod draw {
                 }
                 frame.render_widget(Paragraph::new(lines), inner);
             }
-            Sheet::Delete(session) => confirm(
+            Sheet::Delete { session, shells } if shells.is_empty() => confirm(
                 frame,
                 area,
                 " Delete · y deletes · Esc keeps it ",
-                deleting(desk, *session),
+                deleting(desk, *session, shells),
             ),
+            Sheet::Delete { session, shells } => confirm(
+                frame,
+                area,
+                " Delete · y keeps its shells · s stops them · Esc keeps it ",
+                deleting(desk, *session, shells),
+            ),
+            Sheet::Shells {
+                session,
+                terms,
+                cursor,
+            } => {
+                let lines: Vec<Line> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, term)| {
+                        let name = desk.terms.iter().find(|t| t.id == *term).map_or_else(
+                            || format!("terminal {}", term.0),
+                            crate::sidebar::term_name,
+                        );
+                        let line = Line::raw(format!("{name} #{}", term.0));
+                        if at == *cursor { line.reversed() } else { line }
+                    })
+                    .collect();
+                let title = format!(
+                    " {}'s shells · Enter shows it · Esc closes ",
+                    desk.lifecycle_name(*session)
+                );
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .block(Block::bordered().title(title).border_style(border(true))),
+                    area,
+                );
+            }
             Sheet::Stop(session) => confirm(
                 frame,
                 area,
@@ -994,7 +1131,11 @@ mod draw {
         }
     }
 
-    fn deleting(desk: &Desk, session: core_schema::ids::SessionId) -> String {
+    fn deleting(
+        desk: &Desk,
+        session: core_schema::ids::SessionId,
+        shells: &[(core_schema::ids::TermId, String)],
+    ) -> String {
         let name = desk.lifecycle_name(session);
         let place = desk.sessions.get(&session).map(|c| &c.origin.workspace);
         let stays = match place.map(|w| w.mode) {
@@ -1008,7 +1149,24 @@ mod draw {
             ),
             _ => " Its folder stays.".to_owned(),
         };
-        format!("Delete {name}? Its history goes for good.{stays}")
+        let mut text = format!("Delete {name}? Its history goes for good.{stays}");
+        if !shells.is_empty() {
+            let named: Vec<String> = shells
+                .iter()
+                .map(|(term, _)| {
+                    desk.terms.iter().find(|t| t.id == *term).map_or_else(
+                        || format!("terminal {}", term.0),
+                        |t| format!("{} #{} in {}", crate::sidebar::term_name(t), term.0, t.cwd),
+                    )
+                })
+                .collect();
+            text = format!(
+                "{text} Its shells run: {}. Kept, they are yours, belonging to no session; \
+                 stopped, what runs in them ends.",
+                named.join(", ")
+            );
+        }
+        text
     }
 
     fn confirm(frame: &mut Frame, area: Rect, title: &'static str, text: String) {
@@ -1268,6 +1426,12 @@ pub(crate) fn hints(desk: &Desk) -> Vec<(String, String)> {
             ("Esc", "close"),
         ],
         Some(Sheet::Rename { .. }) => &[("Enter", "rename"), ("Esc", "close")],
+        Some(Sheet::Shells { .. }) => &[("↑↓", "choose"), ("Enter", "show"), ("Esc", "close")],
+        Some(Sheet::Delete { shells, .. }) if !shells.is_empty() => &[
+            ("y", "delete, keep shells"),
+            ("s", "delete, stop shells"),
+            ("n/Esc", "no"),
+        ],
         _ => &[("y", "yes"), ("n/Esc", "no")],
     };
     pairs

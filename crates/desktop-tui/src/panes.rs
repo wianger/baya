@@ -137,6 +137,21 @@ impl Panes {
         new
     }
 
+    /// Shows `leaf` beside `at`, to its right, with `share` thousandths
+    /// left to `at`; the focus stays. The new pane, or `None` when `at` is
+    /// not in the active tab.
+    pub fn beside(&mut self, at: PaneId, leaf: Leaf, share: u16) -> Option<PaneId> {
+        let new = PaneId(self.next);
+        let tab = &mut self.tabs[self.active];
+        if !tab.tree.split(at, Split::Columns, new, share) {
+            return None;
+        }
+        self.next += 1;
+        tab.zoomed = false;
+        self.leaves.insert(new, leaf);
+        Some(new)
+    }
+
     /// Closes the focused pane; what it showed goes on running. The last
     /// pane of a tab closes the tab, and the last tab's last pane is
     /// emptied instead.

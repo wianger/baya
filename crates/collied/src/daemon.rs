@@ -888,6 +888,9 @@ where
                     self.handle(msg).await;
                 }
             }
+            // Whatever made it so (the first scan, a barrier lifted or
+            // run out, a message): a client that came first hears it too.
+            self.tell_ready();
         }
     }
 
@@ -1274,7 +1277,6 @@ where
                 outcome,
             } => self.shell_settled(session, generation, outcome).await,
         }
-        self.tell_ready();
     }
 
     /// A request's probes came back, finding `cycle` if it is in one.

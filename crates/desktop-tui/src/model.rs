@@ -563,6 +563,14 @@ pub struct Desk {
     deciding: BTreeSet<core_schema::ids::RequestId>,
     /// Text kept when the desk last closed, for sessions not yet read.
     restoring: BTreeMap<SessionId, crate::kept::Typed>,
+    /// The starts the restored terminal panes showed, by tag, until the
+    /// terminals are first listed and each is checked.
+    sealed: Option<BTreeMap<TermId, Option<String>>>,
+    /// Where the panes lay when last drawn: what a shell to come is sized
+    /// for.
+    pub panes_area: Option<ratatui::layout::Rect>,
+    /// Companion shells to come, and where each will show.
+    pub companions: crate::companions::Companions,
     /// Every session has been read once.
     pub scanned: bool,
     /// Something was chosen by hand: the desk picks nothing itself.
@@ -621,6 +629,9 @@ impl Desk {
             now: UnixMillis(0),
             deciding: BTreeSet::new(),
             restoring: BTreeMap::new(),
+            sealed: None,
+            panes_area: None,
+            companions: crate::companions::Companions::default(),
             scanned: false,
             chosen: false,
             leaving: false,
@@ -1485,7 +1496,11 @@ impl Desk {
         readings: &BTreeMap<SessionId, crate::reading::Reading>,
         offered: Option<Offered>,
         patches: &BTreeMap<SessionId, crate::changes::PatchLaid>,
+        panes_area: Option<ratatui::layout::Rect>,
     ) {
+        if panes_area.is_some() {
+            self.panes_area = panes_area;
+        }
         for (session, reading) in readings {
             if let Some(tab) = self.sessions.get_mut(session) {
                 tab.reading = reading.clone();
@@ -1703,7 +1718,69 @@ impl Desk {
                 panes: self.panes.clone(),
                 sidebar: self.sidebar,
                 collapsed: self.collapsed.iter().cloned().collect(),
+                shells: self.seals(),
             }),
+        }
+    }
+
+    /// The start each terminal pane shows, by its tag: as listed, else as
+    /// kept and not yet checked.
+    fn seals(&self) -> Vec<(TermId, Option<String>)> {
+        let shown: BTreeSet<TermId> = self
+            .panes
+            .leaves
+            .values()
+            .filter_map(|leaf| match leaf {
+                Leaf::Terminal(term) => Some(*term),
+                _ => None,
+            })
+            .collect();
+        shown
+            .into_iter()
+            .filter_map(|term| {
+                let listed = self.terms.iter().find(|t| t.id == term);
+                let seal = match listed {
+                    Some(info) => core_ports::labels::shell_tag(&info.labels).map(str::to_owned),
+                    None => self.sealed.as_ref()?.get(&term)?.clone(),
+                };
+                Some((term, seal))
+            })
+            .collect()
+    }
+
+    /// The terminals are listed for the first time since the layout was
+    /// restored: a pane whose number another start holds now is emptied,
+    /// never attached to it.
+    fn check_seals(&mut self) {
+        let Some(sealed) = self.sealed.take() else {
+            return;
+        };
+        let moved: Vec<(PaneId, TermId)> = self
+            .panes
+            .leaves
+            .iter()
+            .filter_map(|(pane, leaf)| match leaf {
+                Leaf::Terminal(term) => Some((*pane, *term)),
+                _ => None,
+            })
+            .filter(|(_, term)| {
+                let Some(kept) = sealed.get(term) else {
+                    return false;
+                };
+                self.terms
+                    .iter()
+                    .find(|t| t.id == *term)
+                    .is_some_and(|info| {
+                        core_ports::labels::shell_tag(&info.labels) != kept.as_deref()
+                    })
+            })
+            .collect();
+        for (pane, term) in moved {
+            self.panes.leaves.insert(pane, Leaf::Empty);
+            self.trouble(format!(
+                "terminal {} is another shell since the desktop closed: its pane is empty",
+                term.0
+            ));
         }
     }
 
@@ -1717,6 +1794,7 @@ impl Desk {
             }
             self.sidebar = layout.sidebar;
             self.collapsed = layout.collapsed.into_iter().collect();
+            self.sealed = Some(layout.shells.into_iter().collect());
             self.keys_to_pane();
             if self.panes.leaf() == Leaf::Empty {
                 self.focus = Focus::Sidebar;
@@ -1876,18 +1954,31 @@ impl Desk {
                 .is_some_and(|s| s.ended.is_none() && s.screen.is_some())
     }
 
+    /// Whether `info` is shown: another data directory's terminals never
+    /// are, here or anywhere.
+    fn shown_here(&self, info: &TermInfo) -> bool {
+        core_ports::labels::scope(&self.root.to_string_lossy(), &info.labels)
+            != core_ports::labels::Scope::Other
+    }
+
     pub fn terms_news(&mut self, news: News) -> Vec<Effect> {
         match news {
             News::Listed(mut all) => {
+                all.retain(|t| self.shown_here(t));
                 all.sort_by_key(|t| t.id);
                 self.terms = all;
                 self.terms_listed = true;
+                self.check_seals();
                 self.terms_unavailable = None;
                 self.recovered(crate::troubles::Scope::Terminals);
             }
             News::Changed(info) => match self.terms.binary_search_by_key(&info.id, |t| t.id) {
-                Ok(at) => self.terms[at] = info,
-                Err(at) => self.terms.insert(at, info),
+                Ok(at) if self.shown_here(&info) => self.terms[at] = info,
+                Ok(at) => {
+                    self.terms.remove(at);
+                }
+                Err(at) if self.shown_here(&info) => self.terms.insert(at, info),
+                Err(_) => {}
             },
             News::Removed(id) => self.terms.retain(|t| t.id != id),
             News::Unavailable(why) => self.terms_unavailable = Some(why),
