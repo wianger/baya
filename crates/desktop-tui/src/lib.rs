@@ -20,6 +20,7 @@ pub mod markdown;
 pub mod model;
 pub mod outer;
 pub mod panes;
+pub mod reading;
 pub mod shells;
 pub mod sidebar;
 pub mod terminal;

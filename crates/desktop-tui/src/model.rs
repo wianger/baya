@@ -252,11 +252,9 @@ pub struct Conversation {
     /// When anything last happened in it, as far as the desktop knows.
     pub touched: UnixMillis,
     pub input: Input,
-    /// The timeline item under the cursor; `None` follows the newest.
-    pub cursor: Option<usize>,
-    /// Lines scrolled inside the cursor's item, from its top, when it is
-    /// taller than the pane; the view keeps it within the item.
-    pub within: usize,
+    /// Where it is read from: the item under the cursor and the first row
+    /// shown, by name.
+    pub reading: crate::reading::Reading,
     /// Tool calls, terminals and thoughts shown in full.
     pub unfolded: BTreeSet<Fold>,
     /// Deleted elsewhere while its editor held text: kept, read-only, so
@@ -296,8 +294,7 @@ impl Conversation {
             follow: None,
             touched,
             input: Input::default(),
-            cursor: None,
-            within: 0,
+            reading: crate::reading::Reading::default(),
             unfolded: BTreeSet::new(),
             gone: false,
             in_flight: std::collections::VecDeque::new(),
@@ -306,39 +303,56 @@ impl Conversation {
         }
     }
 
-    /// Scrolls `step` lines on inside the cursor's item, or on to the next
-    /// item when its end shows; past the last, follows the newest.
-    fn page_down(&mut self, at: usize, last: usize, shown: Option<Shown>, step: usize) {
-        if self.cursor.is_none() {
-            return;
-        }
-        let reach = shown.map_or(0, |s| s.reach());
-        self.within = self.within.min(reach);
-        if self.within < reach {
-            self.within = (self.within + step.max(1)).min(reach);
-        } else {
-            self.cursor = (at < last).then_some(at + 1);
-            self.within = 0;
+    /// The items that show: those a cursor can be on.
+    fn shown(&self) -> impl DoubleEndedIterator<Item = &TimelineItem> {
+        self.view.timeline.iter().filter(|i| crate::text::shows(i))
+    }
+
+    /// The item under the cursor: the one named, else the newest shown.
+    #[must_use]
+    pub fn current(&self) -> Option<&TimelineItem> {
+        match &self.reading.cursor {
+            Some(key) => self
+                .view
+                .timeline
+                .iter()
+                .rev()
+                .find(|i| crate::text::is(i, key))
+                .or_else(|| self.shown().next_back()),
+            None => self.shown().next_back(),
         }
     }
 
-    /// Scrolls `step` lines back inside the cursor's item, or into the
-    /// previous item from its bottom when its top shows. Following, it
-    /// starts from the newest item's bottom.
-    fn page_up(&mut self, at: usize, last: usize, shown: Option<Shown>, step: usize) {
-        let reach = shown.map_or(0, |s| s.reach());
-        if self.cursor.is_none() {
-            self.cursor = Some(last);
-            self.within = reach;
+    /// The cursor `by` items on (back when negative), among those shown;
+    /// past the newest, it follows.
+    fn step(&mut self, by: isize) {
+        let shown: Vec<core_schema::event::EventKey> =
+            self.shown().map(TimelineItem::key).collect();
+        let Some(last) = shown.len().checked_sub(1) else {
+            return;
+        };
+        let at = self
+            .reading
+            .cursor
+            .as_ref()
+            .and_then(|key| shown.iter().position(|k| k == key))
+            .unwrap_or(last);
+        let to = at.checked_add_signed(by).unwrap_or(0);
+        if to > last {
+            self.reading.follow();
+            return;
         }
-        self.within = self.within.min(reach);
-        if self.within > 0 {
-            self.within = self.within.saturating_sub(step.max(1));
-        } else if at > 0 {
-            self.cursor = Some(at - 1);
-            // Its bottom; the view clamps it to the item.
-            self.within = usize::MAX;
+        self.reading.cursor = Some(shown[to].clone());
+        self.reading.reveal = true;
+    }
+
+    /// The top `rows` on (back when negative); following, down is as far
+    /// as it goes.
+    fn scroll(&mut self, rows: isize) {
+        if rows > 0 && self.reading.following() {
+            return;
         }
+        self.reading.moved += rows;
     }
 
     /// How many of what was sent are not yet answered.
@@ -435,15 +449,10 @@ impl Conversation {
         let changes = self.reduced.changes_since(self.rev);
         self.rev = changes.rev;
         self.view.apply(changes);
-        if let Some(cursor) = self.cursor
-            && cursor >= self.view.timeline.len()
-        {
-            self.cursor = self.view.timeline.len().checked_sub(1);
-        }
     }
 
-    fn fold_at(&self, index: usize) -> Option<Fold> {
-        match self.view.timeline.get(index)? {
+    fn fold_here(&self) -> Option<Fold> {
+        match self.current()? {
             TimelineItem::Event(Event::ToolCallUpsert(call)) => Some(Fold::Tool(call.id.clone())),
             TimelineItem::Event(Event::TerminalUpsert(term)) => {
                 Some(Fold::Terminal(term.id.clone()))
@@ -520,7 +529,6 @@ pub struct Desk {
     /// The trouble under the cursor of their sheet, from the newest.
     pub troubles_at: usize,
     /// How the timeline's cursor item lay at the last frame.
-    pub shown: Option<Shown>,
     /// The decision shown at the last frame.
     pub offered: Option<Offered>,
     /// The time, as of the last thing that happened.
@@ -537,25 +545,6 @@ pub struct Desk {
     /// the desk closes anyway.
     leaving: bool,
     pub quit: bool,
-}
-
-/// How the timeline's cursor item lay when last drawn: the view knows
-/// heights, the model asks it through this.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shown {
-    pub item: usize,
-    /// The item's lines.
-    pub lines: usize,
-    /// The pane's rows.
-    pub height: usize,
-}
-
-impl Shown {
-    /// How far inside the item can scroll: none when it fits.
-    #[must_use]
-    pub fn reach(&self) -> usize {
-        self.lines.saturating_sub(self.height)
-    }
 }
 
 impl Default for Desk {
@@ -593,7 +582,6 @@ impl Desk {
             asked: 0,
             troubles: Vec::new(),
             troubles_at: 0,
-            shown: None,
             offered: None,
             now: UnixMillis(0),
             deciding: BTreeSet::new(),
@@ -1351,65 +1339,64 @@ impl Desk {
     }
 
     fn timeline_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let laid = self.shown;
         let Some(tab) = self.conversation_mut() else {
             return Vec::new();
         };
-        let last = tab.view.timeline.len().checked_sub(1);
-        let Some(last) = last else {
-            return Vec::new();
-        };
-        let at = tab.cursor.unwrap_or(last);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // The cursor's item as last drawn, if it is the one drawn.
-        let shown = laid.filter(|s| s.item == at);
-        let height = shown.map_or(1, |s| s.height);
-        let before = tab.cursor;
+        let page = tab.reading.page();
+        let half = (page / 2).max(1);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => tab.cursor = Some(at.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => {
-                tab.cursor = (at < last).then_some(at + 1);
+            KeyCode::Up | KeyCode::Char('k') => tab.step(-1),
+            KeyCode::Down | KeyCode::Char('j') => tab.step(1),
+            // A page with two rows kept, or half a page as in less.
+            KeyCode::PageDown => tab.scroll(page),
+            KeyCode::Char('d') if ctrl => tab.scroll(half),
+            KeyCode::PageUp => tab.scroll(-page),
+            KeyCode::Char('u') if ctrl => tab.scroll(-half),
+            KeyCode::Home | KeyCode::Char('g') => {
+                let first = tab.shown().next().map(TimelineItem::key);
+                if let Some(first) = first {
+                    tab.reading.top = Some(crate::reading::Top {
+                        key: first.clone(),
+                        index: 0,
+                        row: 0,
+                    });
+                    tab.reading.cursor = Some(first);
+                    tab.reading.moved = 0;
+                }
             }
-            // A page with two lines kept, or half a page as in less.
-            KeyCode::PageDown => tab.page_down(at, last, shown, height.saturating_sub(2)),
-            KeyCode::Char('d') if ctrl => tab.page_down(at, last, shown, height / 2),
-            KeyCode::PageUp => tab.page_up(at, last, shown, height.saturating_sub(2)),
-            KeyCode::Char('u') if ctrl => tab.page_up(at, last, shown, height / 2),
-            KeyCode::Home | KeyCode::Char('g') => tab.cursor = Some(0),
-            KeyCode::End | KeyCode::Char('G') | KeyCode::Esc => tab.cursor = None,
+            KeyCode::End | KeyCode::Char('G') | KeyCode::Esc => tab.reading.follow(),
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(fold) = tab.fold_at(at)
+                if let Some(fold) = tab.fold_here()
                     && !tab.unfolded.remove(&fold)
                 {
                     tab.unfolded.insert(fold);
                 }
-                tab.within = 0;
             }
             KeyCode::Char('y') => {
-                if let Some(item) = tab.view.timeline.get(at) {
+                if let Some(item) = tab.current() {
                     return vec![Effect::Copy(crate::text::copy(item))];
                 }
             }
             _ => {}
         }
-        // Another item: its top, unless paging up brought it in from below.
-        let paged = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
-            || (ctrl && matches!(key.code, KeyCode::Char('d' | 'u')));
-        if tab.cursor != before && !paged {
-            tab.within = 0;
-        }
         Vec::new()
     }
 
-    /// What the view laid out last: the timeline's cursor item, the
-    /// decision it showed whole, and each patch shown.
+    /// What the view laid out last: where each conversation shown is
+    /// read from, the moves of the keys settled; the decision it showed
+    /// whole; and each patch shown.
     pub fn laid_out(
         &mut self,
-        shown: Option<Shown>,
+        readings: &BTreeMap<SessionId, crate::reading::Reading>,
         offered: Option<Offered>,
         patches: &BTreeMap<SessionId, crate::changes::PatchLaid>,
     ) {
-        self.shown = shown;
+        for (session, reading) in readings {
+            if let Some(tab) = self.sessions.get_mut(session) {
+                tab.reading = reading.clone();
+            }
+        }
         self.offered = offered;
         for (session, changes) in &mut self.changes {
             if let Some(patch) = changes.patch.as_mut() {
@@ -1463,7 +1450,7 @@ impl Desk {
                     }
                     _ => {}
                 }
-                tab.cursor = None;
+                tab.reading.follow();
                 return vec![effect];
             }
             _ => tab.input.key(key),
@@ -1528,13 +1515,17 @@ impl Desk {
             }
             return;
         };
-        let at = tab
+        let found = tab
             .view
             .timeline
             .iter()
-            .position(|item| matches!(item, TimelineItem::Message(m) if m.id == hit.message));
-        match at {
-            Some(at) => tab.cursor = Some(at),
+            .find(|item| matches!(item, TimelineItem::Message(m) if m.id == hit.message))
+            .map(TimelineItem::key);
+        match found {
+            Some(key) => {
+                tab.reading.cursor = Some(key);
+                tab.reading.reveal = true;
+            }
             None => self.trouble_in(
                 crate::troubles::Scope::Session(hit.session),
                 "The message found is no longer in this session.".to_owned(),

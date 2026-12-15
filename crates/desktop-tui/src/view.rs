@@ -2,8 +2,8 @@
 
 use core_reducer::{PendingApproval, TimelineItem};
 use core_schema::event::{
-    ApprovalKind, BlockContent, Event, PlanBody, PlanStatus, Role, Severity, StateField, StateKey,
-    ToolContent, ToolStatus,
+    ApprovalKind, BlockContent, Event, EventKey, PlanBody, PlanStatus, Role, Severity, StateField,
+    StateKey, StopReason, ToolContent, ToolStatus,
 };
 use core_schema::ids::UnixMillis;
 use ratatui::Frame;
@@ -53,8 +53,9 @@ pub struct Painter {
     here: bool,
     /// The conversation being drawn is too short for borders.
     compact: bool,
-    /// How the timeline's cursor item lay at the last frame.
-    pub shown: Option<crate::model::Shown>,
+    /// Where each conversation shown is read from, as this frame settled
+    /// it.
+    pub readings: std::collections::BTreeMap<core_schema::ids::SessionId, crate::reading::Reading>,
     /// The decision drawn whole at the last frame.
     pub offered: Option<crate::model::Offered>,
     /// How each session's patch lay at the last frame.
@@ -123,7 +124,7 @@ fn fold_of(item: &TimelineItem) -> Option<Fold> {
 
 pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.shell_sizes.clear();
-    painter.shown = None;
+    painter.readings.clear();
     painter.offered = None;
     painter.patches.clear();
     let area = frame.area();
@@ -857,6 +858,68 @@ fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
     Asked { lines, options }
 }
 
+/// A conversation's pieces as the view lays them out: its items that
+/// show, then the prompts queued.
+struct Pieces<'a> {
+    painter: &'a mut Painter,
+    tab: &'a Conversation,
+    width: u16,
+    /// The timeline's index of each item that shows.
+    items: Vec<usize>,
+    queued: Vec<Line<'static>>,
+}
+
+impl Pieces<'_> {
+    fn gap(&self, i: usize) -> usize {
+        usize::from(i + 1 < crate::reading::Pieces::count(self))
+    }
+
+    /// Piece `i`'s lines, never none, the gap after it left out.
+    fn lines(&mut self, i: usize) -> Vec<Line<'static>> {
+        match self.items.get(i) {
+            Some(&at) => {
+                let item = &self.tab.view.timeline[at];
+                let lines = self.painter.item(self.tab, item, self.width);
+                if lines.is_empty() {
+                    vec![Line::from("·").dim()]
+                } else {
+                    lines.to_vec()
+                }
+            }
+            None => self.queued.clone(),
+        }
+    }
+}
+
+impl crate::reading::Pieces for Pieces<'_> {
+    fn count(&self) -> usize {
+        self.items.len() + usize::from(!self.queued.is_empty())
+    }
+
+    fn key(&self, i: usize) -> Option<EventKey> {
+        self.items
+            .get(i)
+            .map(|&at| self.tab.view.timeline[at].key())
+    }
+
+    fn is(&self, i: usize, key: &EventKey) -> bool {
+        self.items
+            .get(i)
+            .is_some_and(|&at| text::is(&self.tab.view.timeline[at], key))
+    }
+
+    fn rows(&mut self, i: usize) -> usize {
+        let lines = match self.items.get(i) {
+            Some(&at) => {
+                let item = &self.tab.view.timeline[at];
+                self.painter.item(self.tab, item, self.width).len().max(1)
+            }
+            None => self.queued.len(),
+        };
+        lines + self.gap(i)
+    }
+}
+
 fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, painter: &mut Painter) {
     let focused = desk.focus == Focus::Timeline && painter.here;
     let compact = painter.compact;
@@ -867,34 +930,8 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, pain
     };
     let inner = block.inner(area);
     let width = inner.width.saturating_sub(2).max(1);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut cursor_span = None;
-    let current = tab
-        .cursor
-        .unwrap_or(tab.view.timeline.len().saturating_sub(1));
-    for (i, item) in tab.view.timeline.iter().enumerate() {
-        let rendered = painter.item(tab, item, width);
-        if rendered.is_empty() {
-            continue;
-        }
-        if !lines.is_empty() {
-            lines.push(Line::default());
-        }
-        let start = lines.len();
-        let marked = focused && i == current;
-        lines.extend(rendered.iter().map(|line| {
-            let mut spans = vec![if marked {
-                Span::styled("▌ ", Style::new().fg(Color::Cyan))
-            } else {
-                Span::raw("  ")
-            }];
-            spans.extend(line.spans.iter().cloned());
-            Line::from(spans).style(line.style)
-        }));
-        if i == current {
-            cursor_span = Some((start, lines.len()));
-        }
-    }
+    let height = usize::from(inner.height);
+    let mut queued = Vec::new();
     for prompt in &tab.view.queued_prompts {
         let text: String = prompt
             .content
@@ -902,50 +939,77 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, pain
             .map(|b| text::block(&b.content))
             .collect::<Vec<_>>()
             .join(" ");
-        lines.push(Line::default());
         for line in wrap(vec![Span::raw(format!("queued: {text}"))], width) {
             let mut spans = vec![Span::raw("  ")];
             spans.extend(line.spans);
-            lines.push(Line::from(spans).dim());
+            queued.push(Line::from(spans).dim());
         }
     }
-    let height = usize::from(inner.height);
-    let total = lines.len();
-    let top = match (tab.cursor, cursor_span) {
-        // Following: the newest lines.
-        (None, _) | (_, None) => total.saturating_sub(height),
-        // A tall item, scrolled inside: never past its end.
-        (Some(_), Some((start, end))) if end - start > height => {
-            start + tab.within.min(end - start - height)
-        }
-        // The item under the cursor, bottom-aligned when it fits.
-        (Some(_), Some((start, end))) => end.saturating_sub(height).min(start),
+    let items: Vec<usize> = (0..tab.view.timeline.len())
+        .filter(|&i| text::shows(&tab.view.timeline[i]))
+        .collect();
+    let mut pieces = Pieces {
+        painter,
+        tab,
+        width,
+        items,
+        queued,
     };
-    painter.shown = cursor_span
-        .filter(|_| painter.here)
-        .map(|(start, end)| crate::model::Shown {
-            item: current,
-            lines: end - start,
-            height,
-        });
-    // What of the cursor's item is out of sight, on the border, so no line
-    // is hidden for it.
-    if let Some((start, end)) = cursor_span.filter(|_| !compact) {
-        let above = top.saturating_sub(start).min(end - start);
-        let below = end.saturating_sub(top + height).min(end - start);
-        if above > 0 {
-            block = block.title_top(Line::from(format!(" ↑ {above} ")).right_aligned().dim());
-        }
-        if below > 0 {
-            block = block.title_bottom(
-                Line::from(format!(" ↓ {below} more "))
-                    .right_aligned()
-                    .dim(),
-            );
-        }
+    let mut settled = crate::reading::settle(&tab.reading, &mut pieces, height);
+    if tab.reading.following() && !settled.reading.following() {
+        // Counted from now: items, not what is queued.
+        settled.reading.seen = pieces.items.len();
     }
+    // The cursor's piece: the item named, else the newest.
+    let current = settled
+        .reading
+        .cursor
+        .as_ref()
+        .and_then(|key| {
+            (0..pieces.items.len())
+                .rev()
+                .find(|&i| crate::reading::Pieces::is(&pieces, i, key))
+        })
+        .or_else(|| pieces.items.len().checked_sub(1));
+    // Only the rows shown, from the top settled.
+    let mut shown: Vec<Line> = Vec::with_capacity(height);
+    let (first, skip) = settled.at;
+    let total = crate::reading::Pieces::count(&pieces);
+    for i in first..total {
+        if shown.len() >= height {
+            break;
+        }
+        let marked = focused && Some(i) == current;
+        let mut lines: Vec<Line> = pieces
+            .lines(i)
+            .into_iter()
+            .map(|line| {
+                let mut spans = vec![if marked {
+                    Span::styled("▌ ", Style::new().fg(Color::Cyan))
+                } else {
+                    Span::raw("  ")
+                }];
+                spans.extend(line.spans.iter().cloned());
+                Line::from(spans).style(line.style)
+            })
+            .collect();
+        if pieces.gap(i) == 1 {
+            lines.push(Line::default());
+        }
+        let from = if i == first { skip } else { 0 };
+        shown.extend(lines.into_iter().skip(from).take(height - shown.len()));
+    }
+    let unread = pieces.items.len().saturating_sub(settled.reading.seen);
+    if !settled.reading.following() && !compact {
+        let note = if unread > 0 {
+            format!(" {unread} new · End to follow ")
+        } else {
+            " End to follow ".to_owned()
+        };
+        block = block.title_bottom(Line::from(note).right_aligned().dim());
+    }
+    painter.readings.insert(tab.origin.session, settled.reading);
     frame.render_widget(block, area);
-    let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(shown), inner);
 }
 
@@ -1103,13 +1167,59 @@ fn event(
         Event::BlobRef(blob) => {
             vec![Line::from(format!("▣ {} ({} bytes)", blob.mime, blob.size)).dim()]
         }
+        Event::TurnEnded {
+            stop, elapsed_ms, ..
+        } => turn_ended(stop.as_ref(), *elapsed_ms, width),
         Event::MessageUpsert(_)
         | Event::StateUpdate(_)
         | Event::TurnStarted { .. }
-        | Event::TurnEnded { .. }
         | Event::PromptQueued(_)
         | Event::PromptDropped(_) => Vec::new(),
     }
+}
+
+/// How a turn ended, and how long it took when that is known: nothing
+/// for one that ended as asked with no time to say.
+fn turn_ended(
+    stop: Option<&StopReason>,
+    elapsed_ms: Option<u64>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let took = elapsed_ms.map(|ms| {
+        let s = ms / 1000;
+        if s >= 60 {
+            format!("{}m {}s", s / 60, s % 60)
+        } else {
+            format!("{}.{}s", s, (ms % 1000) / 100)
+        }
+    });
+    let (said, colour) = match stop {
+        None | Some(StopReason::EndTurn) => (None, Color::DarkGray),
+        Some(StopReason::Cancelled) => (Some("stopped".to_owned()), Color::Yellow),
+        Some(StopReason::MaxTokens) => {
+            (Some("cut off at the token limit".to_owned()), Color::Yellow)
+        }
+        Some(StopReason::MaxTurnRequests) => (
+            Some("cut off at the request limit".to_owned()),
+            Color::Yellow,
+        ),
+        Some(StopReason::Refusal) => (Some("refused".to_owned()), Color::Yellow),
+        Some(StopReason::Error(why)) => (
+            Some(
+                why.as_deref()
+                    .map_or_else(|| "failed".to_owned(), |w| format!("failed: {w}")),
+            ),
+            Color::Red,
+        ),
+        Some(StopReason::Other(why)) => (Some(format!("ended: {why}")), Color::Yellow),
+    };
+    let text = match (said, took) {
+        (None, None) => return Vec::new(),
+        (None, Some(took)) => format!("─ done in {took}"),
+        (Some(said), None) => format!("─ {said}"),
+        (Some(said), Some(took)) => format!("─ {said} after {took}"),
+    };
+    wrap(vec![Span::styled(text, Style::new().fg(colour))], width)
 }
 
 fn tool_call(
@@ -1262,6 +1372,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Timeline => vec![
             pair("↑↓", "move"),
             pair("PgUp/PgDn", "scroll"),
+            pair("End", "newest"),
             pair("Enter", "fold"),
             pair("y", "copy"),
             pair("Tab", "editor"),

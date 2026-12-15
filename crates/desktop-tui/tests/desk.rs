@@ -61,6 +61,11 @@ fn log(events: Vec<Event>) -> Vec<Persisted> {
         .collect()
 }
 
+/// The name of message `id`.
+fn named(id: &str) -> core_schema::event::EventKey {
+    core_schema::event::EventKey::Message(MessageId(id.to_owned()))
+}
+
 fn loaded(n: u8, touched: u64, events: Vec<Event>) -> Update {
     Update::Loaded(Box::new(Loaded {
         origin: origin(n),
@@ -471,7 +476,7 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
     terminal
         .draw(|f| desktop_tui::view::draw(f, desk, painter))
         .unwrap();
-    desk.laid_out(painter.shown, painter.offered.clone(), &painter.patches);
+    desk.laid_out(&painter.readings, painter.offered.clone(), &painter.patches);
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {
@@ -507,38 +512,133 @@ fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
     desk.key(key(KeyCode::Up));
     let rows = frame(&mut desk, &mut painter);
     assert!(shows(&rows, "line 1"), "its top: {rows:#?}");
-    assert!(
-        shows(&rows, "more"),
-        "the rest is counted on the border: {rows:#?}"
-    );
-    // Paging reaches the middle, which was out of reach before.
-    desk.key(key(KeyCode::PageDown));
-    let rows = frame(&mut desk, &mut painter);
-    assert!(!shows(&rows, "line 1 "), "{rows:#?}");
-    assert!(shows(&rows, "↑"), "{rows:#?}");
-    // To its end, and only then on to the next item.
-    for _ in 0..20 {
-        desk.key(key(KeyCode::PageDown));
-        frame(&mut desk, &mut painter);
-        if desk.sessions[&id(1)].cursor == Some(2) {
+    assert!(shows(&rows, "End to follow"), "{rows:#?}");
+    // Paging goes through it row by row, the middle included.
+    let mut met = std::collections::BTreeSet::new();
+    let mut rows = rows;
+    for _ in 0..40 {
+        for n in 1..=60 {
+            if rows.iter().any(|r| {
+                r.contains(&format!("line {n} ")) || r.trim_end().ends_with(&format!("line {n}"))
+            }) {
+                met.insert(n);
+            }
+        }
+        if desk.sessions[&id(1)].reading.following() {
             break;
         }
+        desk.key(key(KeyCode::PageDown));
+        rows = frame(&mut desk, &mut painter);
     }
-    assert_eq!(
-        desk.sessions[&id(1)].cursor,
-        Some(2),
-        "moved on past the end"
-    );
-    // Back up: into the long one from its bottom.
+    assert_eq!(met.len(), 60, "every line showed: {met:?}");
+    // Paged to the end, it follows the newest again.
+    assert!(desk.sessions[&id(1)].reading.following());
+    // A page back from the end, two rows kept: the row at the top before
+    // is at the bottom now, and the reader stays there.
+    let end = frame(&mut desk, &mut painter);
+    assert!(shows(&end, "line 57"), "{end:#?}");
     desk.key(key(KeyCode::PageUp));
     let rows = frame(&mut desk, &mut painter);
-    assert_eq!(desk.sessions[&id(1)].cursor, Some(1));
-    assert!(shows(&rows, "line 60"), "its bottom: {rows:#?}");
+    assert!(
+        shows(&rows, "line 54") && shows(&rows, "line 57"),
+        "{rows:#?}"
+    );
+    assert!(!shows(&rows, "line 58"), "{rows:#?}");
+    assert!(!desk.sessions[&id(1)].reading.following());
     // A half page back keeps most of what showed.
     desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let after = frame(&mut desk, &mut painter);
+    assert!(
+        shows(&after, "line 53") && shows(&after, "line 55"),
+        "{after:#?}"
+    );
+    assert!(!shows(&after, "line 57"), "{after:#?}");
+}
+
+/// A turn that ended as asked shows nothing and is never under the
+/// cursor, so nothing empty is copied; one cut short says how.
+#[test]
+fn only_what_shows_is_under_the_cursor() {
+    let ended = |turn: u32, stop: Option<core_schema::event::StopReason>| Event::TurnEnded {
+        turn: TurnId(turn),
+        stop,
+        at: UnixMillis(9),
+        elapsed_ms: None,
+    };
+    let mut desk = one(vec![
+        message("m1", Role::User, "first"),
+        message("m2", Role::Agent, "the answer"),
+        ended(1, Some(core_schema::event::StopReason::EndTurn)),
+    ]);
+    desk.focus = Focus::Timeline;
+    let mut painter = Painter::default();
+    frame(&mut desk, &mut painter);
+    assert_eq!(
+        desk.key(key(KeyCode::Char('y'))),
+        [Effect::Copy("the answer".to_owned())]
+    );
+    desk.key(key(KeyCode::Up));
+    assert_eq!(desk.sessions[&id(1)].reading.cursor, Some(named("m1")));
+
+    let mut desk = one(vec![
+        message("m1", Role::User, "go"),
+        ended(1, Some(core_schema::event::StopReason::Cancelled)),
+    ]);
+    let rows = frame(&mut desk, &mut Painter::default());
+    assert!(shows(&rows, "─ stopped"), "{rows:#?}");
+}
+
+/// Away from the newest, what streams in moves nothing; it is counted,
+/// and End follows again.
+#[test]
+fn a_reader_away_from_the_newest_stays_where_they_read() {
+    let lines = (1..=30)
+        .map(|n| format!("para {n}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut desk = one(vec![
+        message("m1", Role::User, "go"),
+        message("m2", Role::Agent, &lines),
+    ]);
+    desk.focus = Focus::Timeline;
+    let mut painter = Painter::default();
+    frame(&mut desk, &mut painter);
+    desk.key(key(KeyCode::PageUp));
+    desk.key(key(KeyCode::PageUp));
+    let before = frame(&mut desk, &mut painter);
+    let said = |desk: &mut Desk, id: &str, seq: u64| {
+        desk.update(
+            Update::Said {
+                session: crate::id(1),
+                generation: 1,
+                body: Box::new(LiveBody::Event(Persisted {
+                    created_seq: Seq(seq),
+                    updated_seq: Seq(seq),
+                    event: message(id, Role::Agent, "more news"),
+                })),
+            },
+            UnixMillis(20),
+        );
+    };
+    said(&mut desk, "m3", 50);
+    said(&mut desk, "m4", 51);
+    let after = frame(&mut desk, &mut painter);
+    let timeline = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .take(10)
+            .map(|r| r.chars().skip(24).collect())
+            .collect()
+    };
+    assert_eq!(
+        timeline(&after)[1..9],
+        timeline(&before)[1..9],
+        "{after:#?}"
+    );
+    assert!(shows(&after, "2 new · End to follow"), "{after:#?}");
+    desk.key(key(KeyCode::End));
     let rows = frame(&mut desk, &mut painter);
-    assert!(!shows(&rows, "line 60"), "{rows:#?}");
-    assert!(shows(&rows, "line 55"), "{rows:#?}");
+    assert!(shows(&rows, "more news"), "{rows:#?}");
+    assert!(desk.sessions[&id(1)].reading.following());
 }
 
 #[test]
@@ -566,8 +666,8 @@ fn paging_up_while_following_starts_from_the_newest_bottom() {
     desk.key(key(KeyCode::PageUp));
     let rows = frame(&mut desk, &mut painter);
     assert_eq!(
-        desk.sessions[&id(1)].cursor,
-        Some(1),
+        desk.sessions[&id(1)].reading.cursor,
+        Some(named("m2")),
         "still the newest item"
     );
     assert!(
@@ -722,11 +822,7 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
     assert_eq!(desk.focus, Focus::Timeline);
     assert_eq!(desk.selected(), Some(id(1)));
     let tab = desk.conversation().unwrap();
-    let at = tab.cursor.expect("the message is under the cursor");
-    assert!(matches!(
-        &tab.view.timeline[at],
-        core_reducer::TimelineItem::Message(m) if m.id.0 == "a1"
-    ));
+    assert_eq!(tab.reading.cursor, Some(named("a1")));
 }
 
 #[test]
@@ -1946,4 +2042,65 @@ fn every_size_draws_the_focused_pane_and_the_way_to_the_commands() {
     assert!(!shows(&screen(&desk, 160, 40), "too small"));
     let rows = screen(&desk, 19, 5);
     assert!(shows(&rows, "Too small"), "{rows:#?}");
+}
+
+/// What a streamed word costs at 5,000 messages: the update and the
+/// frame after it, each the median of many. A timing, so not run by
+/// default: `cargo test --release -p desktop-tui --test desk -- --ignored
+/// --nocapture a_streamed_word`.
+#[test]
+#[ignore = "a timing: run it in release"]
+#[expect(clippy::print_stdout, reason = "a timing says what it measured")]
+fn a_streamed_word_costs_little_at_five_thousand_messages() {
+    let events: Vec<Event> = (0..5_000)
+        .map(|n| {
+            let role = if n % 2 == 0 { Role::User } else { Role::Agent };
+            message(
+                &format!("h{n}"),
+                role,
+                &format!(
+                    "Message {n} with **some** Markdown, `code` and a [link](https://example.com)."
+                ),
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut desk = one(events);
+    let loading = started.elapsed();
+    desk.focus = Focus::Timeline;
+    let mut painter = Painter::default();
+    sized_frame(&mut desk, &mut painter, 120, 32);
+    let mut offset = 0u32;
+    let (mut updates, mut frames) = (Vec::new(), Vec::new());
+    for n in 0..200 {
+        let word = format!("word{n} ");
+        let delta = Update::Said {
+            session: id(1),
+            generation: 1,
+            body: Box::new(LiveBody::Delta(LiveDelta {
+                message_id: MessageId("streaming".to_owned()),
+                block_id: BlockId(0),
+                kind: LiveBlockKind::Text,
+                byte_offset: offset,
+                text: word.clone(),
+            })),
+        };
+        offset += u32::try_from(word.len()).unwrap();
+        let t = std::time::Instant::now();
+        desk.update(delta, UnixMillis(10));
+        updates.push(t.elapsed());
+        let t = std::time::Instant::now();
+        sized_frame(&mut desk, &mut painter, 120, 32);
+        frames.push(t.elapsed());
+    }
+    let median = |v: &mut Vec<std::time::Duration>| {
+        v.sort();
+        v[v.len() / 2]
+    };
+    let (update, frame) = (median(&mut updates), median(&mut frames));
+    println!(
+        "5,000 messages: loaded in {loading:?}; a streamed word: update {update:?}, frame {frame:?}"
+    );
+    let rows = sized_frame(&mut desk, &mut painter, 120, 32);
+    assert!(shows(&rows, "word199"), "{rows:#?}");
 }

@@ -4,7 +4,7 @@
 
 use core_reducer::TimelineItem;
 use core_schema::event::{
-    BlockContent, Event, PlanBody, PlanStatus, ResourceBody, ToolContent, ToolStatus,
+    BlockContent, Event, PlanBody, PlanStatus, ResourceBody, StopReason, ToolContent, ToolStatus,
 };
 
 /// What copying `item` gives.
@@ -177,4 +177,28 @@ pub fn searched(message: &core_reducer::RenderedMessage) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// `item` shows something: a cursor can be on it. A turn that ended as
+/// asked, with no time to say, shows nothing; one cut short says how.
+#[must_use]
+pub fn shows(item: &TimelineItem) -> bool {
+    match item {
+        TimelineItem::Message(message) => !message.blocks.is_empty(),
+        TimelineItem::Event(Event::PlanUpsert(plan)) => !matches!(plan.body, PlanBody::Removed),
+        TimelineItem::Event(Event::TurnEnded {
+            stop, elapsed_ms, ..
+        }) => elapsed_ms.is_some() || !matches!(stop, None | Some(StopReason::EndTurn)),
+        TimelineItem::Event(_) => true,
+    }
+}
+
+/// `item` is the one named `key`, told without making its name.
+#[must_use]
+pub fn is(item: &TimelineItem, key: &core_schema::event::EventKey) -> bool {
+    match (item, key) {
+        (TimelineItem::Message(m), core_schema::event::EventKey::Message(id)) => m.id == *id,
+        (TimelineItem::Message(_), _) => false,
+        (TimelineItem::Event(e), key) => e.key() == *key,
+    }
 }
