@@ -74,11 +74,10 @@ fn main() -> ExitCode {
         Ok(root) => root,
         Err(e) => return fail(&e),
     };
-    // The same terminals collied uses, from the same configuration.
-    let hc = match desktop_tui::shells::hc(&root) {
-        Ok(hc) => hc,
-        Err(e) => return fail(&e),
-    };
+    // The same terminals collied uses, from the same configuration; a
+    // configuration that does not read leaves the sessions readable, and
+    // says why there are no terminals.
+    let hc = desktop_tui::shells::hc(&root);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -305,9 +304,10 @@ type Links = std::collections::BTreeMap<SessionId, (u64, Link)>;
 /// The fastest the desktop redraws: 60 times a second.
 const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 
-/// The terminal being watched, and its engine once it has a size.
+/// A terminal being watched, and its engine once it has a size.
 struct Watched {
-    term: TermId,
+    /// The attachment it is watched through.
+    attach: u64,
     engine: Option<GhosttyEngine>,
     /// Output arrived since the model last saw the screen.
     dirty: bool,
@@ -322,7 +322,7 @@ struct Watched {
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     root: PathBuf,
-    hc: PathBuf,
+    hc: Result<PathBuf, String>,
     probed: outer::Probed,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Happened>();
@@ -364,14 +364,31 @@ async fn run(
             }
         }
     });
-    let runtime = HerdrRuntime::new(HcCommand {
-        program: hc,
-        ..HcCommand::default()
-    });
-    let profile = runtime.profile();
-    let mut shells = Shells::start(runtime, news_tx);
-    let mut watched: Option<Watched> = None;
-    let mut desk = Desk::default();
+    // Inside another multiplexer its prefix stays its own.
+    let nested = ["TMUX", "ZELLIJ", "STY", "HERDR_ENV"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+    let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
+    let (mut shells, profile) = match hc {
+        Ok(hc) => {
+            let runtime = HerdrRuntime::new(HcCommand {
+                program: hc,
+                ..HcCommand::default()
+            });
+            let profile = runtime.profile();
+            (Some(Shells::start(runtime, news_tx)), profile)
+        }
+        Err(why) => {
+            let why = format!("no terminals: {why}");
+            desk.terms_news(News::Unavailable(why.clone()));
+            desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
+            (None, term_herdr::PROFILE)
+        }
+    };
+    let mut watched: std::collections::BTreeMap<TermId, Watched> =
+        std::collections::BTreeMap::new();
+    // The terminal whose images show: the focused one.
+    let mut showing_images: Option<TermId> = None;
     // What was typed and not sent when the desk last closed.
     let mut saved = match kept::read(&root) {
         Ok(kept) => kept,
@@ -411,22 +428,63 @@ async fn run(
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
     loop {
-        if let Some(w) = watched.as_mut().filter(|w| w.dirty)
-            && let Some(engine) = w.engine.as_mut()
-        {
-            let screen = engine.snapshot();
-            let now = std::time::Instant::now();
-            let (cells, encode) = images.plan(&screen.images, screen.cell_px, now);
-            for part in encode {
-                let (tx, term) = (outside.tx.clone(), w.term);
-                let pixels = engine.image(part.0);
-                tokio::task::spawn_blocking(move || {
-                    let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
-                    let _ = tx.send(Happened::Encoded(term, part, png));
-                });
+        // Terminals watched as the desk shows them.
+        if let Some(shells) = shells.as_mut() {
+            let wanted = desk.watched();
+            let attached = shells.attached();
+            for (term, attach) in &attached {
+                if wanted.get(term) != Some(attach) {
+                    shells.detach(*term);
+                }
             }
-            desk.screen_images(w.term, cells);
-            desk.screen(w.term, screen);
+            watched.retain(|term, w| wanted.get(term) == Some(&w.attach));
+            for (term, attach) in wanted {
+                if attached.get(&term) != Some(&attach) {
+                    shells.attach(term, attach);
+                    watched.insert(
+                        term,
+                        Watched {
+                            attach,
+                            engine: None,
+                            dirty: false,
+                            asked: None,
+                        },
+                    );
+                }
+            }
+        }
+        // Images show in the focused terminal only; another focused, they
+        // all go and its own are sent.
+        let focused = desk.focused_term().filter(|t| watched.contains_key(t));
+        if focused != showing_images {
+            images.clear();
+            showing_images = focused;
+            if let Some(w) = focused.and_then(|t| watched.get_mut(&t)) {
+                w.dirty = true;
+            }
+        }
+        for (term, w) in watched.iter_mut().filter(|(_, w)| w.dirty) {
+            let Some(engine) = w.engine.as_mut() else {
+                continue;
+            };
+            let screen = engine.snapshot();
+            let cells = if Some(*term) == showing_images {
+                let now = std::time::Instant::now();
+                let (cells, encode) = images.plan(&screen.images, screen.cell_px, now);
+                for part in encode {
+                    let (tx, term) = (outside.tx.clone(), *term);
+                    let pixels = engine.image(part.0);
+                    tokio::task::spawn_blocking(move || {
+                        let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
+                        let _ = tx.send(Happened::Encoded(term, part, png));
+                    });
+                }
+                cells
+            } else {
+                outer::labels(&screen.images)
+            };
+            desk.screen_images(*term, cells);
+            desk.screen(*term, screen);
             w.dirty = false;
         }
         let sent = images.take_output();
@@ -441,13 +499,17 @@ async fn run(
             .map_err(|e| e.to_string())?;
         desk.laid_out(painter.shown, painter.offered.clone());
         let drawn = tokio::time::Instant::now();
-        // The terminal follows the pane, when the pane changes.
-        if let (Some(w), Some(size)) = (watched.as_mut(), painter.shell_size)
-            && w.engine.is_some()
-            && w.asked != Some(size)
-        {
-            shells.resize(size.0, size.1);
-            w.asked = Some(size);
+        // Each terminal follows its pane, when the pane changes.
+        if let Some(shells) = shells.as_ref() {
+            for (term, size) in &painter.shell_sizes {
+                if let Some(w) = watched.get_mut(term)
+                    && w.engine.is_some()
+                    && w.asked != Some(*size)
+                {
+                    shells.resize(*term, size.0, size.1);
+                    w.asked = Some(*size);
+                }
+            }
         }
         let Some(first) = rx.recv().await else {
             return Ok(());
@@ -492,8 +554,8 @@ async fn run(
                 }
                 Happened::Terms(said) => match said {
                     // Dropped once taken in: the terminal is read on.
-                    News::Output(term, output) => {
-                        if let Some(w) = watched.as_mut().filter(|w| w.term == term)
+                    News::Output(term, attach, output) => {
+                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach)
                             && let Some(engine) = w.engine.as_mut()
                         {
                             engine.feed(&output.bytes);
@@ -501,8 +563,8 @@ async fn run(
                         }
                         Vec::new()
                     }
-                    News::Repaint(term, output) => {
-                        if let Some(w) = watched.as_mut().filter(|w| w.term == term)
+                    News::Repaint(term, attach, output) => {
+                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach)
                             && let Some(engine) = w.engine.as_mut()
                         {
                             engine.repaint(&output.bytes);
@@ -510,8 +572,13 @@ async fn run(
                         }
                         Vec::new()
                     }
-                    News::Resized { term, cols, rows } => {
-                        if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
+                    News::Resized {
+                        term,
+                        attach,
+                        cols,
+                        rows,
+                    } => {
+                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach) {
                             match w.engine.as_mut() {
                                 Some(engine) => engine.resize(cols, rows),
                                 None => {
@@ -557,7 +624,10 @@ async fn run(
                     Vec::new()
                 }
                 Happened::Encoded(term, part, png) => {
-                    if let Some(w) = watched.as_mut().filter(|w| w.term == term) {
+                    if let Some(w) = watched
+                        .get_mut(&term)
+                        .filter(|_| showing_images == Some(term))
+                    {
                         images.encoded(part, png.as_deref());
                         w.dirty = true;
                     }
@@ -566,30 +636,30 @@ async fn run(
             };
             for effect in effects {
                 match effect {
-                    Effect::Attach(term) => {
-                        shells.attach(term);
-                        images.clear();
-                        watched = Some(Watched {
-                            term,
-                            engine: None,
-                            dirty: false,
-                            asked: None,
+                    Effect::RunShell { cwd } => {
+                        let Some(shells) = shells.as_ref() else {
+                            continue;
+                        };
+                        let cwd = cwd.unwrap_or_else(|| {
+                            std::env::current_dir().map_or_else(
+                                |_| String::new(),
+                                |d| d.to_string_lossy().into_owned(),
+                            )
                         });
-                    }
-                    Effect::RunShell => {
-                        let (cols, rows) = painter.shell_size.unwrap_or((80, 24));
-                        let cwd = std::env::current_dir()
-                            .map_or_else(|_| String::new(), |d| d.to_string_lossy().into_owned());
                         shells.run(RunSpec {
                             argv: Vec::new(),
                             cwd,
                             env: std::collections::BTreeMap::new(),
                             labels: std::collections::BTreeMap::new(),
-                            cols,
-                            rows,
+                            cols: 80,
+                            rows: 24,
                         });
                     }
-                    Effect::ShellInput(bytes) => shells.input(bytes),
+                    Effect::ShellInput { term, bytes } => {
+                        if let Some(shells) = shells.as_ref() {
+                            shells.input(term, bytes);
+                        }
+                    }
                     Effect::Search { asked, query } => {
                         let store = StoreRoot::new(&root);
                         let tx = outside.tx.clone();
@@ -708,9 +778,8 @@ impl Outside {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
             // The loop carries these out itself.
-            Effect::Attach(_)
-            | Effect::RunShell
-            | Effect::ShellInput(_)
+            Effect::RunShell { .. }
+            | Effect::ShellInput { .. }
             | Effect::Search { .. }
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)

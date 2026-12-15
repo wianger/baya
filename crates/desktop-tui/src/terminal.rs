@@ -1,5 +1,4 @@
-//! The terminals pane: the host's terminals, and the one watched, drawn
-//! from its engine's screen.
+//! A terminal's pane, drawn from its engine's screen.
 
 use core_ports::{TermInfo, TermState};
 use core_schema::term::{self, CellWidth, TermSnapshot};
@@ -7,126 +6,62 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::text::Line;
+use ratatui::widgets::Block;
 
-use crate::model::{Desk, Focus};
+use core_schema::ids::TermId;
+
+use crate::model::Desk;
 use crate::view::border;
 
-/// What a terminal is called: what its shell runs now, if anything, then
-/// the title its program set, else its name, else its command line.
-fn name(info: &TermInfo) -> String {
-    let called = called(info);
-    match info.foreground.as_ref().filter(|f| Some(f.pid) != info.pid) {
-        Some(running) if !called.starts_with(&running.name) => {
-            format!("{} · {called}", running.name)
-        }
-        _ => called,
-    }
-}
-
-fn called(info: &TermInfo) -> String {
-    if !info.title.trim().is_empty() {
-        info.title.trim().to_owned()
-    } else if let Some(name) = &info.name {
-        name.clone()
-    } else if info.argv.is_empty() {
-        "shell".to_owned()
-    } else {
-        info.argv.join(" ")
-    }
-}
-
-pub(crate) fn list(frame: &mut Frame, desk: &Desk, area: Rect) {
-    let mut items: Vec<ListItem> = desk
-        .terms
-        .iter()
-        .map(|info| {
-            let name = name(info);
-            let (mark, color) = match &info.state {
-                TermState::Live => ("●", Color::Green),
-                TermState::Finished(_) => ("·", Color::DarkGray),
-            };
-            let watched = desk.shell.as_ref().is_some_and(|s| s.term == info.id);
-            let state = match (&info.state, &info.status) {
-                (TermState::Finished(exit), _) => match exit.code {
-                    Some(code) if code != 0 => format!(" · {} {code}", exit.reason),
-                    _ => format!(" · {}", exit.reason),
-                },
-                (TermState::Live, Some(status)) => format!(" · {status}"),
-                (TermState::Live, None) => String::new(),
-            };
-            // The marker column and the indent come off the width.
-            let room = usize::from(area.width.saturating_sub(2)).saturating_sub(3);
-            let place = crate::wrap::tail(
-                &info.cwd,
-                room.saturating_sub(unicode_width::UnicodeWidthStr::width(state.as_str()))
-                    .max(8),
-            );
-            let detail = format!("  {place}{state}");
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!("{mark} "), Style::new().fg(color)),
-                    if watched {
-                        Span::styled(name, Style::new().bold())
-                    } else {
-                        Span::raw(name)
-                    },
-                ]),
-                Line::from(detail).dim(),
-            ])
-        })
-        .collect();
-    items.push(ListItem::new(Line::from("+ new shell").fg(Color::Cyan)));
-    let title = match &desk.terms_unavailable {
-        Some(_) => " Terminals · unavailable ",
-        None => " Terminals ",
-    };
-    let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(title)
-                .border_style(border(desk.focus == Focus::Terminals)),
-        )
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(Line::from("▌").fg(Color::Cyan));
-    let mut state = ListState::default().with_selected(Some(desk.term_row()));
-    frame.render_stateful_widget(list, area, &mut state);
-}
-
-/// Draws the watched terminal; the cells its screen may take, if any.
-pub(crate) fn pane(frame: &mut Frame, desk: &Desk, area: Rect) -> Option<(u16, u16)> {
-    let focused = desk.focus == Focus::Shell;
-    let Some(shell) = &desk.shell else {
-        let text = match &desk.terms_unavailable {
-            Some(why) => format!("The terminals cannot be reached: {why}"),
-            None => "Choose a terminal, or start a shell.".to_owned(),
-        };
-        frame.render_widget(
-            Paragraph::new(text)
-                .dim()
-                .block(Block::bordered().border_style(border(false))),
-            area,
-        );
-        return None;
-    };
-    let title = desk
-        .terms
-        .iter()
-        .find(|t| t.id == shell.term)
-        .map_or_else(String::new, |t| format!(" {} ", name(t)));
+pub(crate) fn pane(
+    frame: &mut Frame,
+    desk: &Desk,
+    term: TermId,
+    area: Rect,
+    focused: bool,
+) -> Option<(u16, u16)> {
+    let info = desk.terms.iter().find(|t| t.id == term);
+    let title = info.map_or_else(
+        || format!(" terminal {} ", term.0),
+        |t| format!(" {} ", crate::sidebar::term_name(t)),
+    );
     let mut block = Block::bordered().title(title).border_style(border(focused));
-    if let Some(why) = &shell.ended {
+    let shell = desk.screens.get(&term);
+    let ended = match (info, shell) {
+        (None, _) if desk.terms_unavailable.is_some() => {
+            Some("the terminals cannot be reached".to_owned())
+        }
+        (None, _) => Some(if desk.terms_listed {
+            "this terminal is gone".to_owned()
+        } else {
+            "not listed yet".to_owned()
+        }),
+        (
+            Some(TermInfo {
+                state: TermState::Finished(exit),
+                ..
+            }),
+            _,
+        ) => Some(match exit.code {
+            Some(code) if code != 0 => format!("{} {code}", exit.reason),
+            _ => exit.reason.clone(),
+        }),
+        (Some(_), Some(shell)) => shell.ended.clone(),
+        (Some(_), None) => None,
+    };
+    if let Some(why) = &ended {
         block = block.title_bottom(Line::from(format!(" {why} ")).fg(Color::Red));
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if let Some(screen) = &shell.screen {
+    if let Some(screen) = shell.and_then(|s| s.screen.as_ref()) {
+        let shell = shell.expect("its screen");
         paint(frame.buffer_mut(), inner, screen);
         crate::outer::paint(frame.buffer_mut(), inner, screen, &shell.images);
         let cursor = screen.cursor;
         if focused
-            && shell.ended.is_none()
+            && ended.is_none()
             && cursor.visible
             && cursor.col < inner.width
             && cursor.row < inner.height
@@ -136,7 +71,7 @@ pub(crate) fn pane(frame: &mut Frame, desk: &Desk, area: Rect) -> Option<(u16, u
     }
     // A pane squeezed to no cells has no size to give the terminal: it
     // keeps the one it has until the pane is wide and tall enough again.
-    (inner.width > 0 && inner.height > 0).then_some((inner.width, inner.height))
+    (inner.width > 0 && inner.height > 0 && shell.is_some()).then_some((inner.width, inner.height))
 }
 
 fn color(c: term::Color) -> Color {

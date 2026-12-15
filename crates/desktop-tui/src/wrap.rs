@@ -120,6 +120,27 @@ pub fn tail(text: &str, room: usize) -> String {
     format!("…{}", kept.concat())
 }
 
+/// `text` cut to `room` cells from the right, marked with `…` when cut.
+#[must_use]
+pub fn head(text: &str, room: usize) -> String {
+    if text.width() <= room {
+        return text.to_owned();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut kept = String::new();
+    let mut used = 1;
+    for g in text.graphemes(true) {
+        if used + g.width() > room {
+            break;
+        }
+        used += g.width();
+        kept.push_str(g);
+    }
+    format!("{kept}…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -296,18 +296,21 @@ mod tests {
         let passed = Pin::take(dir.path()).unwrap();
         let other = File::open(dir.path()).unwrap();
         let own = Pin::take(dir.path()).unwrap();
-        let open = |fd: i32| Path::new(&format!("/proc/self/fd/{fd}")).exists();
+        // What `fd` is open on: tests running beside this one may open
+        // files of their own under a number this one closed.
+        let on = |fd: i32| std::fs::read_link(format!("/proc/self/fd/{fd}")).ok();
+        let pin = dir.path().join(PIN).canonicalize().unwrap();
         // Not on the pin file: kept.
         own.release_passed(other.as_raw_fd(), dir.path());
-        assert!(open(other.as_raw_fd()));
+        assert!(on(other.as_raw_fd()).is_some());
         // Its own: kept.
         own.release_passed(own.0.as_raw_fd(), dir.path());
-        assert!(open(own.0.as_raw_fd()));
+        assert_eq!(on(own.0.as_raw_fd()), Some(pin.clone()));
         // The launcher's: closed. Forgotten here, as the launcher's is.
         let fd = passed.0.as_raw_fd();
         std::mem::forget(passed);
         own.release_passed(fd, dir.path());
-        assert!(!open(fd));
+        assert_ne!(on(fd), Some(pin));
         // An exclusive hold still fails: the program's own pin holds.
         assert!(Pin::unheld(dir.path()).unwrap().is_none());
     }

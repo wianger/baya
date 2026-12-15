@@ -1,5 +1,5 @@
-//! The terminals pane: the model, the runtime plumbing on a fake runtime,
-//! and a screen painted into cells.
+//! Terminals in the desk's panes: the model, the runtime plumbing on a
+//! fake runtime, and a screen painted into cells.
 
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use core_schema::term::{
     Cell, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, Run, Style, StyleEntry,
     TermModes, TermSnapshot, Underline,
 };
-use desktop_tui::model::{Desk, Effect, Focus, Pane};
+use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::panes::Leaf;
 use desktop_tui::shells::{News, Shells};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -33,23 +34,40 @@ async fn next(news: &mut mpsc::UnboundedReceiver<News>) -> News {
         .expect("the shells run")
 }
 
-/// Carries out effects the way the desktop's loop does.
-fn carry_out(effects: Vec<Effect>, shells: &mut Shells<FakeTerminalRuntime>) {
+/// Carries out effects the way the desktop's loop does, then watches the
+/// terminals the desk shows.
+fn carry_out(desk: &Desk, effects: Vec<Effect>, shells: &mut Shells<FakeTerminalRuntime>) {
     for effect in effects {
         match effect {
-            Effect::Attach(term) => shells.attach(term),
-            Effect::RunShell => shells.run(RunSpec {
+            Effect::RunShell { cwd } => shells.run(RunSpec {
                 argv: Vec::new(),
-                cwd: "/work".to_owned(),
+                cwd: cwd.unwrap_or_else(|| "/work".to_owned()),
                 env: std::collections::BTreeMap::new(),
                 labels: std::collections::BTreeMap::new(),
                 cols: 80,
                 rows: 24,
             }),
-            Effect::ShellInput(bytes) => shells.input(bytes),
+            Effect::ShellInput { term, bytes } => shells.input(term, bytes),
             other => panic!("not the terminals' effect: {other:?}"),
         }
     }
+    let wanted = desk.watched();
+    for (term, attach) in shells.attached() {
+        if wanted.get(&term) != Some(&attach) {
+            shells.detach(term);
+        }
+    }
+    for (term, attach) in wanted {
+        if shells.attached().get(&term) != Some(&attach) {
+            shells.attach(term, attach);
+        }
+    }
+}
+
+/// The prefix, then `c`.
+fn prefixed(desk: &mut Desk, c: char) -> Vec<Effect> {
+    assert_eq!(desk.key(ctrl('b')), []);
+    desk.key(key(KeyCode::Char(c)))
 }
 
 #[tokio::test]
@@ -62,18 +80,20 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
     assert!(matches!(&listed, News::Listed(all) if all.is_empty()));
     desk.terms_news(listed);
 
-    desk.key(ctrl('t'));
-    assert_eq!((desk.pane, desk.focus), (Pane::Terminals, Focus::Terminals));
-    // The only entry is "new shell".
-    carry_out(desk.key(key(KeyCode::Enter)), &mut shells);
+    // A shell for the empty pane.
+    let effects = prefixed(&mut desk, 't');
+    assert_eq!(effects, [Effect::RunShell { cwd: None }]);
+    carry_out(&desk, effects, &mut shells);
     let started = next(&mut news).await;
     let News::Started(info) = &started else {
         panic!("{started:?}");
     };
     let term = info.id;
-    carry_out(desk.terms_news(started), &mut shells);
+    let effects = desk.terms_news(started);
+    carry_out(&desk, effects, &mut shells);
     assert_eq!(desk.focus, Focus::Shell);
-    assert_eq!(shells.attached(), Some(term));
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(term));
+    let attach = shells.attached()[&term];
 
     // The list hears of it too, and the attachment starts with its size.
     let mut sized = false;
@@ -81,41 +101,64 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
         match next(&mut news).await {
             News::Resized {
                 term: t,
+                attach: a,
                 cols,
                 rows,
             } => {
-                assert_eq!((t, cols, rows), (term, 80, 24));
+                assert_eq!((t, a, cols, rows), (term, attach, 80, 24));
                 sized = true;
             }
-            other => carry_out(desk.terms_news(other), &mut shells),
+            other => {
+                let effects = desk.terms_news(other);
+                carry_out(&desk, effects, &mut shells);
+            }
         }
     }
     runtime.emit(term, b"$ ");
-    assert!(
-        matches!(next(&mut news).await, News::Output(t, output) if t == term && output.bytes == b"$ ")
-    );
+    assert!(matches!(
+        next(&mut news).await,
+        News::Output(t, a, output) if t == term && a == attach && output.bytes == b"$ "
+    ));
     // Keys wait for the screen, which the loop's engine makes of it.
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
     desk.screen(term, snapshot(0));
 
     for c in "ls".chars() {
-        carry_out(desk.key(key(KeyCode::Char(c))), &mut shells);
+        let effects = desk.key(key(KeyCode::Char(c)));
+        carry_out(&desk, effects, &mut shells);
     }
-    carry_out(desk.key(key(KeyCode::Enter)), &mut shells);
-    // Ctrl+C is the program's, Tab too: neither leaves.
-    carry_out(desk.key(ctrl('c')), &mut shells);
-    carry_out(desk.key(key(KeyCode::Tab)), &mut shells);
+    for k in [key(KeyCode::Enter), ctrl('c'), key(KeyCode::Tab)] {
+        // Ctrl+C is the program's, Tab too: neither leaves.
+        let effects = desk.key(k);
+        carry_out(&desk, effects, &mut shells);
+    }
+    // The prefix twice: the prefix, to the program.
+    let effects = {
+        assert_eq!(desk.key(ctrl('b')), []);
+        desk.key(ctrl('b'))
+    };
+    carry_out(&desk, effects, &mut shells);
     assert_eq!(desk.focus, Focus::Shell);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(runtime.take_input(term), b"ls\r\x03\t");
+    assert_eq!(runtime.take_input(term), b"ls\r\x03\t\x02");
 
-    // Ctrl+] leaves; keys then go to the list, not the program.
-    carry_out(desk.key(ctrl(']')), &mut shells);
-    assert_eq!(desk.focus, Focus::Terminals);
-    carry_out(desk.key(ctrl('c')), &mut shells);
+    // To the sidebar: keys go there, not to the program, which goes on
+    // being watched while it shows.
+    let effects = prefixed(&mut desk, 's');
+    carry_out(&desk, effects, &mut shells);
+    assert_eq!(desk.focus, Focus::Sidebar);
+    let effects = desk.key(ctrl('c'));
+    carry_out(&desk, effects, &mut shells);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(runtime.take_input(term), b"");
     assert_eq!(desk.terms.len(), 1);
+    assert_eq!(shells.attached().get(&term), Some(&attach));
+    // Its pane closed, it is let go of, and goes on running.
+    desk.key(key(KeyCode::Esc));
+    let effects = prefixed(&mut desk, 'x');
+    carry_out(&desk, effects, &mut shells);
+    assert!(shells.attached().is_empty());
+    assert_eq!(desk.panes.leaf(), Leaf::Empty);
 }
 
 #[tokio::test]
@@ -138,9 +181,12 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     let mut shells = Shells::start(runtime.clone(), tx);
     let mut desk = Desk::default();
     desk.terms_news(next(&mut news).await);
-    desk.key(ctrl('t'));
-    carry_out(desk.key(key(KeyCode::Enter)), &mut shells);
-    assert_eq!(shells.attached(), Some(info.id));
+    // In the sidebar under its folder: opened, it takes the keys.
+    desk.key(key(KeyCode::Down));
+    let effects = desk.key(key(KeyCode::Enter));
+    carry_out(&desk, effects, &mut shells);
+    assert_eq!(desk.focus, Focus::Shell);
+    assert!(shells.attached().contains_key(&info.id));
     // Attached first: it starts with the terminal's size.
     loop {
         match next(&mut news).await {
@@ -160,9 +206,9 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     );
     loop {
         match next(&mut news).await {
-            News::Detached { term, why } => {
+            News::Detached { term, attach, why } => {
                 assert_eq!(term, info.id);
-                desk.terms_news(News::Detached { term, why });
+                desk.terms_news(News::Detached { term, attach, why });
                 break;
             }
             other => {
@@ -170,10 +216,8 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
             }
         }
     }
-    assert_eq!(
-        desk.shell.as_ref().unwrap().ended.as_deref(),
-        Some("the terminal ended")
-    );
+    // Ended, it is watched no more, and keys go nowhere.
+    assert!(!desk.watched().contains_key(&info.id));
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
 }
 
@@ -259,8 +303,7 @@ fn snapshot(modes: u32) -> TermSnapshot {
 #[test]
 fn keys_follow_the_screens_modes() {
     let mut desk = Desk::default();
-    desk.key(ctrl('t'));
-    assert_eq!(desk.key(key(KeyCode::Enter)), [Effect::RunShell]);
+    assert_eq!(prefixed(&mut desk, 't'), [Effect::RunShell { cwd: None }]);
     desk.terms_news(News::Started(core_ports::TermInfo {
         id: TermId(1),
         name: None,
@@ -278,7 +321,10 @@ fn keys_follow_the_screens_modes() {
     desk.screen(TermId(1), snapshot(0));
     assert_eq!(
         desk.key(key(KeyCode::Up)),
-        [Effect::ShellInput(b"\x1b[A".to_vec())]
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[A".to_vec()
+        }]
     );
     desk.screen(
         TermId(1),
@@ -286,15 +332,24 @@ fn keys_follow_the_screens_modes() {
     );
     assert_eq!(
         desk.key(key(KeyCode::Up)),
-        [Effect::ShellInput(b"\x1bOA".to_vec())]
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1bOA".to_vec()
+        }]
     );
     assert_eq!(
         desk.paste("a\nb"),
-        [Effect::ShellInput(b"\x1b[200~a\rb\x1b[201~".to_vec())]
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[200~a\rb\x1b[201~".to_vec()
+        }]
     );
     assert_eq!(
         desk.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
-        [Effect::ShellInput(b"\x1b[Z".to_vec())]
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[Z".to_vec()
+        }]
     );
 }
 
@@ -356,7 +411,7 @@ async fn output_not_taken_in_holds_the_terminal_back_not_the_keys() {
     .await
     .unwrap()
     .id;
-    shells.attach(term);
+    shells.attach(term, 1);
     let mut held = Vec::new();
     while !matches!(next(&mut news).await, News::Resized { .. }) {}
     let chunk = vec![b'x'; 1 << 20];
@@ -366,19 +421,19 @@ async fn output_not_taken_in_holds_the_terminal_back_not_the_keys() {
     // Kept, not taken in: four megabytes come, the rest waits.
     let mut came = 0;
     while let Ok(Some(said)) = tokio::time::timeout(Duration::from_millis(300), news.recv()).await {
-        if let News::Output(_, output) = said {
+        if let News::Output(_, _, output) = said {
             came += output.bytes.len();
             held.push(output);
         }
     }
     assert_eq!(came, 4 << 20);
-    shells.input(b"q".to_vec());
+    shells.input(term, b"q".to_vec());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(runtime.take_input(term), b"q");
     // Taken in: the rest comes.
     held.clear();
     while came < 8 << 20 {
-        if let News::Output(_, output) = next(&mut news).await {
+        if let News::Output(_, _, output) = next(&mut news).await {
             came += output.bytes.len();
         }
     }

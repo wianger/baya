@@ -292,12 +292,11 @@ mod tests {
             "LOCALAPPDATA" => Some(r"C:\Users\me\AppData\Local".into()),
             _ => None,
         };
+        // Absolute as the platform has it: Windows puts the drive first.
         let given = Some(PathBuf::from("/srv/collie"));
-        assert_eq!(
-            root_in(given.clone(), false, env),
-            Ok(PathBuf::from("/srv/collie"))
-        );
-        assert_eq!(root_in(given, true, env), Ok(PathBuf::from("/srv/collie")));
+        let absolute = std::path::absolute("/srv/collie").unwrap();
+        assert_eq!(root_in(given.clone(), false, env), Ok(absolute.clone()));
+        assert_eq!(root_in(given, true, env), Ok(absolute));
         // A relative one is made absolute where it was given.
         assert_eq!(
             root_in(Some(PathBuf::from("data")), false, env),

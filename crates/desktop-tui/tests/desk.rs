@@ -15,6 +15,8 @@ use core_schema::run::RunMember;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
 use desktop_tui::model::{Desk, Effect, Focus, Worker};
+use desktop_tui::panes::Leaf;
+use desktop_tui::sidebar::Row;
 use desktop_tui::view::Painter;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -140,6 +142,19 @@ fn tool() -> Event {
     })
 }
 
+/// A desk that has read the host through, with nothing on it.
+fn fresh() -> Desk {
+    let mut desk = Desk::default();
+    desk.update(Update::Scanned, UnixMillis(0));
+    desk
+}
+
+/// The prefix, then `c`.
+fn prefixed(desk: &mut Desk, c: char) -> Vec<Effect> {
+    assert_eq!(desk.key(ctrl('b')), NONE);
+    desk.key(key(KeyCode::Char(c)))
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -188,7 +203,7 @@ fn shows(rows: &[String], text: &str) -> bool {
 
 #[test]
 fn a_decision_is_one_key_away() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(
             1,
@@ -231,7 +246,7 @@ fn a_decision_is_one_key_away() {
     // While writing, a digit is text and Alt+digit decides.
     desk.focus = Focus::Input;
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
-    assert_eq!(desk.tab().unwrap().input.text(), "1");
+    assert_eq!(desk.conversation().unwrap().input.text(), "1");
     assert!(matches!(
         desk.key(alt(KeyCode::Char('1'))).as_slice(),
         [Effect::Resolve { option, .. }] if option == "allow"
@@ -240,7 +255,7 @@ fn a_decision_is_one_key_away() {
 
 /// A session with a turn running that asks for a decision.
 fn deciding() -> Desk {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(
             1,
@@ -265,7 +280,8 @@ fn a_decision_not_shown_whole_is_not_taken_by_number() {
     // Nothing drawn yet.
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
     let rows = sized_frame(&mut desk, &mut Painter::default(), 35, 6);
-    assert!(!shows(&rows, "Allow"), "{rows:#?}");
+    assert!(!shows(&rows, "Deny"), "{rows:#?}");
+    assert!(shows(&rows, "↑↓ more"), "{rows:#?}");
     assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
 }
 
@@ -280,7 +296,7 @@ fn a_held_number_decides_nothing() {
 
 #[test]
 fn enter_steers_a_running_turn_and_alt_enter_queues() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(
             1,
@@ -304,7 +320,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
             draft: draft("also the docs")
         }]
     );
-    assert!(desk.tab().unwrap().input.is_empty());
+    assert!(desk.conversation().unwrap().input.is_empty());
     typed(&mut desk, "then deploy");
     assert_eq!(
         desk.key(alt(KeyCode::Enter)),
@@ -321,7 +337,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
         NONE
     );
     typed(&mut desk, "b");
-    assert_eq!(desk.tab().unwrap().input.text(), "a\nb");
+    assert_eq!(desk.conversation().unwrap().input.text(), "a\nb");
     // Out of the editor, Ctrl+C stops the turn.
     press(&mut desk, KeyCode::Esc);
     assert_eq!(
@@ -335,7 +351,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
 
 #[test]
 fn an_idle_session_is_prompted() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
     desk.focus = Focus::Input;
     typed(&mut desk, "hello");
@@ -355,8 +371,8 @@ fn an_idle_session_is_prompted() {
 }
 
 #[test]
-fn sessions_asking_come_first_then_running_then_the_newest() {
-    let mut desk = Desk::default();
+fn the_sidebar_keeps_its_order_and_gathers_what_waits() {
+    let mut desk = fresh();
     desk.update(loaded(1, 30, Vec::new()), UnixMillis(0));
     desk.update(
         loaded(
@@ -371,12 +387,35 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
     );
     desk.update(loaded(3, 20, vec![asking()]), UnixMillis(0));
     desk.update(loaded(4, 40, Vec::new()), UnixMillis(0));
-    // Only a worker that runs makes a session asking or running.
-    assert_eq!(desk.order(), [id(4), id(1), id(3), id(2)]);
+    let settled = |desk: &Desk| -> Vec<Row> {
+        desk.rows()
+            .into_iter()
+            .filter(|r| !matches!(r, Row::Waiting(_)))
+            .collect()
+    };
+    let folder = |n: u8| Row::Folder(format!("/src/app{n}"));
+    let before = settled(&desk);
+    assert_eq!(
+        before,
+        [
+            folder(1),
+            Row::Session(id(1)),
+            folder(2),
+            Row::Session(id(2)),
+            folder(3),
+            Row::Session(id(3)),
+            folder(4),
+            Row::Session(id(4)),
+        ]
+    );
+    // Only a worker that runs makes a session asking: it is gathered at
+    // the top, and nothing else moves.
+    assert!(!desk.rows().contains(&Row::Waiting(id(3))));
     followed(&mut desk, 2);
     followed(&mut desk, 3);
-    assert_eq!(desk.order(), [id(3), id(2), id(4), id(1)]);
-    // Something said in an idle session brings it up among the idle.
+    assert_eq!(desk.rows()[0], Row::Waiting(id(3)));
+    assert_eq!(settled(&desk), before);
+    // Something said in an idle session moves nothing either.
     desk.update(
         Update::Said {
             session: id(1),
@@ -389,12 +428,12 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
         },
         UnixMillis(50),
     );
-    assert_eq!(desk.order(), [id(3), id(2), id(1), id(4)]);
+    assert_eq!(settled(&desk), before);
 }
 
 #[test]
 fn a_run_member_says_its_run_and_which_sample_it_is() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let mut member = origin(1);
     member.run = Some(RunMember {
         run: RunId([0xab; 16]),
@@ -410,10 +449,14 @@ fn a_run_member_says_its_run_and_which_sample_it_is() {
     );
     desk.update(loaded(2, 2, Vec::new()), UnixMillis(0));
     let rows = screen(&desk, 100, 12);
-    assert!(shows(&rows, "claude · app1 · run ababab/2"), "{rows:#?}");
+    // Cut, the title gives way to what tells it apart.
+    assert!(shows(&rows, "· (unti… · run abab/2"), "{rows:#?}");
     // A session of no run says nothing of runs.
-    assert!(shows(&rows, "claude · app2"), "{rows:#?}");
-    assert!(!shows(&rows, "app2 · run"), "{rows:#?}");
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("run ")).count(),
+        1,
+        "{rows:#?}"
+    );
 }
 
 /// One frame as the desktop's loop draws it: the view reports how the
@@ -440,7 +483,7 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
 
 #[test]
 fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let long = (1..=60)
         .map(|n| format!("line {n}"))
         .collect::<Vec<_>>()
@@ -476,15 +519,19 @@ fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
     for _ in 0..20 {
         desk.key(key(KeyCode::PageDown));
         frame(&mut desk, &mut painter);
-        if desk.tabs[&id(1)].cursor == Some(2) {
+        if desk.sessions[&id(1)].cursor == Some(2) {
             break;
         }
     }
-    assert_eq!(desk.tabs[&id(1)].cursor, Some(2), "moved on past the end");
+    assert_eq!(
+        desk.sessions[&id(1)].cursor,
+        Some(2),
+        "moved on past the end"
+    );
     // Back up: into the long one from its bottom.
     desk.key(key(KeyCode::PageUp));
     let rows = frame(&mut desk, &mut painter);
-    assert_eq!(desk.tabs[&id(1)].cursor, Some(1));
+    assert_eq!(desk.sessions[&id(1)].cursor, Some(1));
     assert!(shows(&rows, "line 60"), "its bottom: {rows:#?}");
     // A half page back keeps most of what showed.
     desk.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -495,7 +542,7 @@ fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
 
 #[test]
 fn paging_up_while_following_starts_from_the_newest_bottom() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let long = (1..=60)
         .map(|n| format!("row {n}"))
         .collect::<Vec<_>>()
@@ -517,7 +564,11 @@ fn paging_up_while_following_starts_from_the_newest_bottom() {
     assert!(shows(&rows, "row 60"), "following: {rows:#?}");
     desk.key(key(KeyCode::PageUp));
     let rows = frame(&mut desk, &mut painter);
-    assert_eq!(desk.tabs[&id(1)].cursor, Some(1), "still the newest item");
+    assert_eq!(
+        desk.sessions[&id(1)].cursor,
+        Some(1),
+        "still the newest item"
+    );
     assert!(
         !shows(&rows, "row 60") && shows(&rows, "row 55"),
         "{rows:#?}"
@@ -526,7 +577,7 @@ fn paging_up_while_following_starts_from_the_newest_bottom() {
 
 #[test]
 fn tool_calls_unfold_and_copy_as_what_they_are() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(1, 5, vec![message("m1", Role::User, "fix it"), tool()]),
         UnixMillis(5),
@@ -556,7 +607,7 @@ fn tool_calls_unfold_and_copy_as_what_they_are() {
 
 #[test]
 fn live_text_out_of_step_is_followed_afresh() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
     desk.update(live(1, 1), UnixMillis(5));
     let delta = |offset: u32, text: &str| Update::Said {
@@ -582,7 +633,7 @@ fn live_text_out_of_step_is_followed_afresh() {
 
 #[test]
 fn long_wide_text_wraps_inside_the_timeline() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let long = "这是一段很长的中文回答，".repeat(6);
     desk.update(
         loaded(1, 5, vec![message("m1", Role::Agent, &long)]),
@@ -608,7 +659,7 @@ fn hit(session: u8, message: &str, snippet: &str) -> core_ports::SearchHit {
 
 #[test]
 fn a_search_finds_a_message_and_opens_it_in_its_session() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let now = UnixMillis(10);
     desk.update(
         loaded(
@@ -666,8 +717,8 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
     assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
     assert_eq!(desk.search, None);
     assert_eq!(desk.focus, Focus::Timeline);
-    assert_eq!(desk.selected, Some(id(1)));
-    let tab = desk.tab().unwrap();
+    assert_eq!(desk.selected(), Some(id(1)));
+    let tab = desk.conversation().unwrap();
     let at = tab.cursor.expect("the message is under the cursor");
     assert!(matches!(
         &tab.view.timeline[at],
@@ -677,19 +728,19 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
 
 #[test]
 fn a_search_without_an_index_says_why_and_esc_closes_it() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     press(&mut desk, KeyCode::Char('x'));
     desk.found(1, Err("No search index yet: collied builds it.".to_owned()));
     let screen = screen(&desk, 80, 10).join("\n");
     assert!(screen.contains("No search index yet"), "{screen}");
     assert_eq!(press(&mut desk, KeyCode::Esc), NONE);
-    assert_eq!((desk.search.is_none(), desk.focus), (true, Focus::Sessions));
+    assert_eq!((desk.search.is_none(), desk.focus), (true, Focus::Sidebar));
 }
 
 #[test]
 fn a_refused_prompt_goes_back_into_the_input() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
     desk.focus = Focus::Input;
     typed(&mut desk, "first");
@@ -728,13 +779,13 @@ fn changed(path: &str, lines: (u64, u64)) -> FileChange {
 /// files, and the patch of the one under the cursor follows it.
 #[test]
 fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
-    assert_eq!(desk.key(ctrl('g')), NONE);
+    assert_eq!(prefixed(&mut desk, 'g'), NONE);
     assert!(
         desk.troubles
             .last()
-            .is_some_and(|t| t.contains("no repository"))
+            .is_some_and(|t| t.text.contains("no repository"))
     );
 
     let mut worktree = origin(2);
@@ -748,13 +799,13 @@ fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
         })),
         UnixMillis(9),
     );
-    desk.selected = Some(id(2));
+    desk.panes.show(Leaf::Conversation(id(2)));
     let source = ChangesSource {
         dir: "/src/app2".to_owned(),
         base: "1a2b3c4d".to_owned(),
         landed: None,
     };
-    let listing = desk.key(ctrl('g'));
+    let listing = prefixed(&mut desk, 'g');
     let [
         Effect::ListChanges {
             asked,
@@ -793,14 +844,19 @@ fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
     desk.patched(*asked, Ok(("late".to_owned(), false)));
     assert!(!shows(&screen(&desk, 120, 20), "late"));
 
+    // Closed, its pane goes, and the session beside it has the keys.
     assert_eq!(desk.key(key(KeyCode::Esc)), NONE);
     assert_eq!(
-        (desk.focus, desk.changes.is_none()),
-        (Focus::Sessions, true)
+        (
+            desk.focus,
+            desk.changes.is_empty(),
+            desk.panes.visible().len()
+        ),
+        (Focus::Timeline, true, 1)
     );
 }
 
-/// An `@` where a word starts asks for the session's files; Tab picks the
+/// An `@` where a word starts asks for the session's files; Conversation picks the
 /// one under the cursor into the editor, and the prompt sent carries it
 /// in its place.
 #[test]
@@ -811,7 +867,7 @@ fn a_picked_file_goes_with_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     let mut loaded = loaded(1, 5, Vec::new());
     if let Update::Loaded(l) = &mut loaded {
         l.origin.workspace.path = dir.path().to_str().unwrap().to_owned();
@@ -840,7 +896,10 @@ fn a_picked_file_goes_with_the_prompt() {
     assert!(shows(&rows, "lib.rs  src"), "{rows:#?}");
     assert_eq!(desk.key(key(KeyCode::Tab)), NONE);
     assert!(desk.picker.is_none());
-    assert_eq!(desk.tab().unwrap().input.text(), "see a@b @src/lib.rs ");
+    assert_eq!(
+        desk.conversation().unwrap().input.text(),
+        "see a@b @src/lib.rs "
+    );
     typed(&mut desk, "now");
     let sent = desk.key(key(KeyCode::Enter));
     let [Effect::Prompt { draft, .. }] = sent.as_slice() else {
@@ -862,7 +921,7 @@ fn a_picked_file_goes_with_the_prompt() {
 /// Esc closes the picker for the query typed, which goes on as text.
 #[test]
 fn a_closed_picker_stays_closed_for_its_query() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
     desk.focus = Focus::Input;
     typed(&mut desk, "@x");
@@ -875,32 +934,30 @@ fn a_closed_picker_stays_closed_for_its_query() {
     assert!(desk.picker.is_some(), "a new @ opens it again");
 }
 
-/// A window narrower than the list leaves the terminal pane no cells: it
-/// asks for no size, as the terminal cannot have none.
+/// A terminal not drawn asks for no size, as it cannot have none.
 #[test]
 fn a_pane_with_no_cells_asks_for_no_size() {
-    let mut desk = Desk::default();
-    desk.pane = desktop_tui::model::Pane::Terminals;
-    desk.shell = Some(desktop_tui::model::Shell {
-        term: core_schema::ids::TermId(1),
-        screen: None,
-        ended: None,
-        images: Vec::new(),
-    });
+    use desktop_tui::shells::News;
+    let mut desk = fresh();
+    desk.terms_news(News::Listed(vec![term(1)]));
+    desk.panes.show(Leaf::Terminal(core_schema::ids::TermId(1)));
+    desk.settle();
+    assert!(desk.watched().contains_key(&core_schema::ids::TermId(1)));
+    // Too narrow for both, the sidebar has the screen while it has the
+    // keys.
     let mut painter = Painter::default();
     let mut terminal = Terminal::new(TestBackend::new(32, 14)).unwrap();
     terminal
         .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
         .unwrap();
-    assert_eq!(painter.shell_size, None);
+    assert!(painter.shell_sizes.is_empty());
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     terminal
         .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
         .unwrap();
     assert!(
-        painter
-            .shell_size
-            .is_some_and(|(cols, rows)| cols > 0 && rows > 0)
+        painter.shell_sizes[&core_schema::ids::TermId(1)].0 > 0
+            && painter.shell_sizes[&core_schema::ids::TermId(1)].1 > 0
     );
 }
 
@@ -923,7 +980,7 @@ fn term(n: u32) -> core_ports::TermInfo {
 
 /// One session, caught up with its worker.
 fn one(events: Vec<Event>) -> Desk {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 1, events), UnixMillis(1));
     desk.update(live(1, 1), UnixMillis(2));
     desk.update(
@@ -938,17 +995,28 @@ fn one(events: Vec<Event>) -> Desk {
 
 #[test]
 fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
+    use core_schema::ids::TermId;
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
-    desk.key(ctrl('t'));
-    assert_eq!(press(&mut desk, KeyCode::Enter), [Effect::RunShell]);
+    // In the folder of the session at hand, beside it.
+    assert_eq!(
+        prefixed(&mut desk, 't'),
+        [Effect::RunShell {
+            cwd: Some("/src/app1".to_owned())
+        }]
+    );
+    assert_eq!(desk.panes.visible().len(), 2);
+    assert_eq!(desk.focus, Focus::Blank);
     // Asked twice, it starts once.
-    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
-    desk.key(ctrl('t'));
+    assert_eq!(prefixed(&mut desk, 't'), NONE);
+    // Gone to the conversation before it started.
+    prefixed(&mut desk, 'h');
+    assert_eq!(desk.focus, Focus::Timeline);
     assert_eq!(desk.terms_news(News::Started(term(1))), NONE);
-    assert_eq!(desk.focus, Focus::Sessions);
+    assert_eq!(desk.focus, Focus::Timeline);
+    // It shows where it was asked for, and has not the keys.
+    assert!(desk.panes.is_visible(Leaf::Terminal(TermId(1))));
     assert_eq!(press(&mut desk, KeyCode::Char('x')), NONE);
-    // It is listed, to be opened when wanted.
     assert_eq!(desk.terms.len(), 1);
 }
 
@@ -956,13 +1024,10 @@ fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
 fn keys_reach_a_shell_only_once_its_screen_is_in() {
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
-    desk.key(ctrl('t'));
-    press(&mut desk, KeyCode::Enter);
-    assert_eq!(
-        desk.terms_news(News::Started(term(1))),
-        [Effect::Attach(core_schema::ids::TermId(1))]
-    );
+    prefixed(&mut desk, 't');
+    assert_eq!(desk.terms_news(News::Started(term(1))), NONE);
     assert_eq!(desk.focus, Focus::Shell);
+    assert!(desk.watched().contains_key(&core_schema::ids::TermId(1)));
     assert!(!desk.shell_ready());
     assert_eq!(press(&mut desk, KeyCode::Char('x')), NONE);
     assert_eq!(desk.paste("text"), NONE);
@@ -973,65 +1038,82 @@ fn the_terminal_under_the_cursor_stays_under_it() {
     use core_schema::ids::TermId;
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
-    desk.key(ctrl('t'));
+    prefixed(&mut desk, 's');
     desk.terms_news(News::Listed(vec![term(2), term(3)]));
-    press(&mut desk, KeyCode::Down);
+    // The session's folder, then the shells' own.
+    assert_eq!(
+        desk.rows(),
+        [
+            Row::Folder("/src/app1".to_owned()),
+            Row::Session(id(1)),
+            Row::Folder("/work".to_owned()),
+            Row::Term(TermId(2)),
+            Row::Term(TermId(3)),
+        ]
+    );
+    for _ in 0..3 {
+        press(&mut desk, KeyCode::Down);
+    }
     desk.terms_news(News::Changed(term(1)));
-    assert_eq!(
-        press(&mut desk, KeyCode::Enter),
-        [Effect::Attach(TermId(3))]
-    );
-    press(&mut desk, KeyCode::Char('\u{1d}'));
-    // Gone from under the cursor: Enter starts nothing in its place.
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(3)));
+    assert_eq!(desk.focus, Focus::Shell);
+    // Gone from under the cursor: Enter opens nothing in its place.
     let mut desk = one(Vec::new());
-    desk.key(ctrl('t'));
+    prefixed(&mut desk, 's');
     desk.terms_news(News::Listed(vec![term(2), term(3)]));
-    press(&mut desk, KeyCode::Down);
+    for _ in 0..3 {
+        press(&mut desk, KeyCode::Down);
+    }
     desk.terms_news(News::Removed(TermId(3)));
-    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(id(1)));
+    assert_eq!(desk.focus, Focus::Sidebar);
     press(&mut desk, KeyCode::Up);
-    assert_eq!(
-        press(&mut desk, KeyCode::Enter),
-        [Effect::Attach(TermId(2))]
-    );
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(2)));
 }
 
 #[test]
 fn a_paste_goes_only_into_an_editor_that_shows() {
     let mut desk = one(Vec::new());
-    desk.key(ctrl('t'));
-    assert_eq!(desk.paste("for a shell"), NONE);
-    desk.key(ctrl('t'));
-    assert_eq!(desk.tab().unwrap().input.text(), "");
+    // The session chosen first has the keys.
+    assert_eq!(desk.focus, Focus::Timeline);
+    prefixed(&mut desk, 's');
+    assert_eq!(desk.paste("for the sidebar"), NONE);
+    assert_eq!(desk.conversation().unwrap().input.text(), "");
+    desk.focus = Focus::Timeline;
     desk.paste("for the agent");
     assert_eq!(desk.focus, Focus::Input);
-    assert_eq!(desk.tab().unwrap().input.text(), "for the agent");
+    assert_eq!(desk.conversation().unwrap().input.text(), "for the agent");
 }
 
 #[test]
 fn a_session_deleted_elsewhere_keeps_its_text_and_never_passes_it_on() {
     let mut desk = one(Vec::new());
     desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
-    desk.selected = Some(id(1));
-    press(&mut desk, KeyCode::Enter);
+    desk.panes.show(Leaf::Conversation(id(1)));
+    desk.focus = Focus::Input;
     typed(&mut desk, "only for one");
     desk.update(Update::Removed(id(1)), UnixMillis(5));
     typed(&mut desk, ", still");
-    assert_eq!(desk.selected, Some(id(1)));
+    assert_eq!(desk.selected(), Some(id(1)));
     assert_eq!(
         press(&mut desk, KeyCode::Enter),
         [Effect::Copy("only for one, still".to_owned())]
     );
-    assert!(desk.tab().unwrap().gone);
-    // An empty one goes, and the keys go to the list, not to another.
+    assert!(desk.conversation().unwrap().gone);
+    // An empty one goes; its pane says so, and keys go to no other.
     let mut desk = one(Vec::new());
     desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
-    desk.selected = Some(id(1));
-    press(&mut desk, KeyCode::Enter);
+    desk.panes.show(Leaf::Conversation(id(1)));
+    desk.focus = Focus::Input;
     desk.update(Update::Removed(id(1)), UnixMillis(5));
-    assert_eq!(desk.focus, Focus::Sessions);
+    assert_eq!(desk.focus, Focus::Timeline);
+    assert!(desk.conversation().is_none());
     typed(&mut desk, "x");
-    assert_eq!(desk.tab().unwrap().input.text(), "");
+    assert_eq!(desk.sessions[&id(2)].input.text(), "");
+    assert!(shows(&screen(&desk, 100, 20), "no longer on this host"));
 }
 
 #[test]
@@ -1049,7 +1131,7 @@ fn enter_picks_only_an_answer_to_what_is_typed_now() {
     let roots = vec![dir.path().to_owned()];
     std::fs::write(dir.path().join("alpha.rs"), "").unwrap();
     let mut desk = one(Vec::new());
-    press(&mut desk, KeyCode::Enter);
+    desk.focus = Focus::Input;
     typed(&mut desk, "@a");
     let asked = desk.picker.as_ref().unwrap().asked;
     desk.files(
@@ -1060,7 +1142,7 @@ fn enter_picks_only_an_answer_to_what_is_typed_now() {
     typed(&mut desk, "zz");
     // The answer is to "a", not to "azz": nothing picked, nothing sent.
     assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
-    assert_eq!(desk.tab().unwrap().input.mentions(), []);
+    assert_eq!(desk.conversation().unwrap().input.mentions(), []);
     // Escape closes the picker; Enter then sends the text as it is.
     press(&mut desk, KeyCode::Esc);
     assert!(matches!(
@@ -1124,10 +1206,10 @@ fn a_stopped_worker_takes_its_unsaved_text_and_its_busy_look_with_it() {
         UnixMillis(3),
     );
     assert!(shows(&screen(&desk, 90, 20), "stored unsaved"));
-    assert!(desk.tab().unwrap().running().is_some());
+    assert!(desk.conversation().unwrap().running().is_some());
     desk.update(stopped(1, 1, None), UnixMillis(5));
     assert!(!shows(&screen(&desk, 90, 20), "stored unsaved"));
-    let tab = desk.tab().unwrap();
+    let tab = desk.conversation().unwrap();
     assert_eq!((tab.running(), tab.interrupted()), (None, true));
     assert_eq!(desk.key(ctrl('c')), NONE);
 }
@@ -1145,7 +1227,7 @@ fn what_an_older_follow_says_late_is_not_taken() {
         },
         UnixMillis(4),
     );
-    assert_eq!(desk.tab().unwrap().worker, Worker::Joining);
+    assert_eq!(desk.conversation().unwrap().worker, Worker::Joining);
     desk.update(
         Update::Said {
             session: id(1),
@@ -1168,12 +1250,12 @@ fn what_an_older_follow_says_late_is_not_taken() {
         },
         UnixMillis(6),
     );
-    assert_eq!(desk.tab().unwrap().worker, Worker::Live);
+    assert_eq!(desk.conversation().unwrap().worker, Worker::Live);
 }
 
 #[test]
 fn a_worker_that_cannot_be_joined_says_why_and_stops_joining() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(loaded(1, 1, Vec::new()), UnixMillis(1));
     desk.update(live(1, 1), UnixMillis(2));
     desk.update(
@@ -1184,8 +1266,8 @@ fn a_worker_that_cannot_be_joined_says_why_and_stops_joining() {
         ),
         UnixMillis(3),
     );
-    assert_eq!(desk.tab().unwrap().worker, Worker::Stopped);
-    assert!(desk.troubles.iter().any(|t| t.contains("in time")));
+    assert_eq!(desk.conversation().unwrap().worker, Worker::Stopped);
+    assert!(desk.troubles.iter().any(|t| t.text.contains("in time")));
 }
 
 #[test]
@@ -1195,7 +1277,7 @@ fn a_prompt_that_may_have_been_taken_goes_again_under_its_id_only_unchanged() {
     desk.focus = Focus::Input;
     typed(&mut desk, "build it");
     assert_eq!(press(&mut desk, KeyCode::Enter).len(), 1);
-    assert_eq!(desk.tab().unwrap().sending(), 1);
+    assert_eq!(desk.conversation().unwrap().sending(), 1);
     assert!(shows(&screen(&desk, 80, 24), "sending…"));
     desk.unsent(
         id(1),
@@ -1203,7 +1285,7 @@ fn a_prompt_that_may_have_been_taken_goes_again_under_its_id_only_unchanged() {
         "the session's worker is gone",
         Some(PromptId([5; 16])),
     );
-    assert_eq!(desk.tab().unwrap().sending(), 0);
+    assert_eq!(desk.conversation().unwrap().sending(), 0);
     assert!(shows(&screen(&desk, 80, 24), "maybe not sent"));
     assert_eq!(
         press(&mut desk, KeyCode::Enter),
@@ -1225,7 +1307,7 @@ fn a_prompt_that_may_have_been_taken_goes_again_under_its_id_only_unchanged() {
         }]
     );
     desk.delivered(id(1));
-    assert_eq!(desk.tab().unwrap().sending(), 0);
+    assert_eq!(desk.conversation().unwrap().sending(), 0);
 }
 
 /// A decision `n` with `options` options, answered before `expires`.
@@ -1247,7 +1329,7 @@ fn asking_many(n: u8, options: usize, expires: u64) -> Event {
 
 #[test]
 fn every_option_of_every_decision_can_be_reached_and_taken() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(
             1,
@@ -1293,7 +1375,7 @@ fn every_option_of_every_decision_can_be_reached_and_taken() {
 
 #[test]
 fn a_decision_past_its_time_is_not_sent() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     desk.update(
         loaded(
             1,
@@ -1317,7 +1399,7 @@ fn a_decision_past_its_time_is_not_sent() {
 
 #[test]
 fn ctrl_o_goes_to_the_decision_that_runs_out_first() {
-    let mut desk = Desk::default();
+    let mut desk = fresh();
     for (n, expires) in [(1, 9_000), (2, 3_000)] {
         desk.update(
             loaded(
@@ -1336,10 +1418,13 @@ fn ctrl_o_goes_to_the_decision_that_runs_out_first() {
         followed(&mut desk, n);
     }
     desk.update(loaded(3, 50, Vec::new()), UnixMillis(5));
-    desk.selected = Some(id(3));
-    desk.key(ctrl('t'));
+    desk.panes.show(Leaf::Conversation(id(3)));
+    desk.focus = Focus::Sidebar;
     desk.key(ctrl('o'));
-    assert_eq!((desk.selected, desk.focus), (Some(id(2)), Focus::Decision));
+    assert_eq!(
+        (desk.selected(), desk.focus),
+        (Some(id(2)), Focus::Decision)
+    );
     let rows = sized_frame(&mut desk, &mut Painter::default(), 100, 30);
     assert!(shows(&rows, "2 waiting"), "{rows:#?}");
 }
@@ -1362,18 +1447,18 @@ fn what_was_typed_and_sent_is_kept_and_comes_back() {
     assert!(desk.quit);
 
     // The next desk puts it back once the session is read.
-    let mut next = Desk::default();
+    let mut next = fresh();
     next.restore(kept.clone());
     assert_eq!(next.kept(), kept);
     next.update(loaded(1, 1, Vec::new()), UnixMillis(1));
-    assert_eq!(next.tab().unwrap().input.text(), "sent\nhalf");
+    assert_eq!(next.conversation().unwrap().input.text(), "sent\nhalf");
     assert!(
         next.troubles
             .iter()
-            .any(|t| t.contains("may have been sent"))
+            .any(|t| t.text.contains("may have been sent"))
     );
     // Kept text of a session gone meanwhile goes on the clipboard.
-    let mut gone = Desk::default();
+    let mut gone = fresh();
     gone.restore(kept);
     assert_eq!(
         gone.update(Update::Scanned, UnixMillis(1)),
@@ -1395,4 +1480,237 @@ fn ctrl_c_in_an_editor_holding_text_stops_nothing() {
         desk.key(ctrl('c')).as_slice(),
         [Effect::Cancel { .. }]
     ));
+}
+
+#[test]
+fn panes_split_move_zoom_and_close_by_the_prefix_and_tabs_hold_them() {
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
+    desk.terms_news(News::Listed(vec![term(5)]));
+    // A pane to the right, filled from the sidebar.
+    prefixed(&mut desk, '|');
+    assert_eq!((desk.panes.visible().len(), desk.focus), (2, Focus::Blank));
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    assert_eq!(desk.focus, Focus::Sidebar);
+    desk.side = Some(Row::Term(TermId(5)));
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(5)));
+    assert_eq!(desk.focus, Focus::Shell);
+    // Below it, another; then round by direction.
+    prefixed(&mut desk, '-');
+    assert_eq!(desk.panes.visible().len(), 3);
+    prefixed(&mut desk, 'k');
+    assert_eq!(desk.focus, Focus::Shell);
+    prefixed(&mut desk, 'h');
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(id(1)));
+    // Left of the leftmost pane is the sidebar.
+    prefixed(&mut desk, 'h');
+    assert_eq!(desk.focus, Focus::Sidebar);
+    prefixed(&mut desk, 'l');
+    assert_eq!(desk.focus, Focus::Timeline);
+    // Zoomed: the focused pane alone, the terminal let go of meanwhile.
+    prefixed(&mut desk, 'z');
+    assert_eq!(desk.panes.visible().len(), 1);
+    assert!(desk.watched().is_empty());
+    prefixed(&mut desk, 'z');
+    assert_eq!(desk.watched().len(), 1);
+    // A tab of its own, and back.
+    prefixed(&mut desk, 'c');
+    assert_eq!((desk.panes.tabs.len(), desk.focus), (2, Focus::Blank));
+    assert!(desk.watched().is_empty());
+    prefixed(&mut desk, '1');
+    assert_eq!(desk.panes.active, 0);
+    assert_eq!(desk.watched().len(), 1);
+    // Closing a pane stops nothing; the terminal goes on, listed.
+    prefixed(&mut desk, 'l');
+    prefixed(&mut desk, 'x');
+    assert!(desk.watched().is_empty());
+    assert_eq!(desk.terms.len(), 1);
+    // A key the prefix has no command for says so, and does nothing.
+    prefixed(&mut desk, 'Q');
+    assert!(desk.troubles.last().unwrap().text.contains("does nothing"));
+}
+
+#[test]
+fn every_command_is_listed_found_by_name_and_says_why_it_cannot_run() {
+    let mut desk = one(Vec::new());
+    prefixed(&mut desk, '?');
+    assert_eq!(desk.focus, Focus::Commands);
+    let rows = screen(&desk, 120, 40);
+    assert!(
+        shows(&rows, "Ctrl+B | %  Split the pane: a new one to the right"),
+        "{rows:#?}"
+    );
+    assert!(
+        shows(&rows, "Zoom the pane, or unzoom · one pane only"),
+        "{rows:#?}"
+    );
+    typed(&mut desk, "split below");
+    assert_eq!(desk.commands.as_ref().unwrap().matching().len(), 1);
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.panes.visible().len(), 2);
+    assert_eq!(desk.focus, Focus::Blank);
+    // Closed, the sheet goes back where the keys were.
+    prefixed(&mut desk, ':');
+    press(&mut desk, KeyCode::Esc);
+    assert_eq!(desk.focus, Focus::Blank);
+    // Not runnable now: it says why instead.
+    prefixed(&mut desk, 'o');
+    assert!(
+        desk.troubles
+            .last()
+            .unwrap()
+            .text
+            .contains("no decision waits")
+    );
+}
+
+#[test]
+fn troubles_belong_to_what_they_are_about_and_are_kept() {
+    use desktop_tui::shells::News;
+    use desktop_tui::troubles::Scope;
+    let mut desk = one(Vec::new());
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
+    // About a session not in view: kept, not in the strip.
+    desk.trouble_in(Scope::Session(id(2)), "two went wrong".to_owned());
+    assert!(desk.strip().is_none());
+    assert_eq!(desk.unseen(), 1);
+    // About the one in view, twice: one trouble, counted.
+    desk.trouble_in(Scope::Session(id(1)), "one went wrong".to_owned());
+    desk.trouble_in(Scope::Session(id(1)), "one went wrong".to_owned());
+    assert_eq!(
+        desk.strip().map(|t| (t.text.as_str(), t.count)),
+        Some(("one went wrong", 2))
+    );
+    let rows = screen(&desk, 100, 20);
+    assert!(
+        shows(&rows, "one went wrong (×2)  Ctrl+B . dismiss · e all"),
+        "{rows:#?}"
+    );
+    // The footer is still there under it.
+    assert!(
+        rows.last().unwrap().contains("Ctrl+B ? commands"),
+        "{rows:#?}"
+    );
+    prefixed(&mut desk, '.');
+    assert!(desk.strip().is_none());
+    // Terminals unreachable, then reachable: that trouble is over.
+    desk.terms_news(News::Unavailable("hc is not there".to_owned()));
+    desk.trouble_in(Scope::Terminals, "hc is not there".to_owned());
+    desk.terms_news(News::Listed(Vec::new()));
+    assert!(desk.troubles.last().unwrap().over);
+    // All of them, newest first; Enter copies one whole.
+    prefixed(&mut desk, 'e');
+    let rows = screen(&desk, 100, 20);
+    assert!(shows(&rows, "two went wrong"), "{rows:#?}");
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Copy("hc is not there".to_owned())]
+    );
+    press(&mut desk, KeyCode::Esc);
+    assert_eq!((desk.focus, desk.unseen()), (Focus::Timeline, 0));
+}
+
+#[test]
+fn folders_of_the_same_name_are_told_apart_by_their_parents() {
+    let mut desk = fresh();
+    for (n, path) in [
+        (1, "/home/a/collie"),
+        (2, "/srv/b/collie/"),
+        (3, "/home/a/notes"),
+    ] {
+        let mut o = origin(n);
+        o.workspace.path = path.to_owned();
+        desk.update(
+            Update::Loaded(Box::new(Loaded {
+                origin: o,
+                events: Vec::new(),
+                touched: UnixMillis(1),
+            })),
+            UnixMillis(1),
+        );
+    }
+    let labels: Vec<String> = desk.folders().into_iter().map(|f| f.label).collect();
+    assert_eq!(labels, ["a/collie", "b/collie", "notes"]);
+    // A worktree belongs to the repository it came from.
+    let mut o = origin(4);
+    o.workspace.path = "/tmp/wt/4".to_owned();
+    o.workspace.source = Some(core_schema::collab::WorkspaceSource {
+        repo: "/home/a/notes".to_owned(),
+        branch: None,
+    });
+    desk.update(
+        Update::Loaded(Box::new(Loaded {
+            origin: o,
+            events: Vec::new(),
+            touched: UnixMillis(1),
+        })),
+        UnixMillis(1),
+    );
+    let notes = desk
+        .folders()
+        .into_iter()
+        .find(|f| f.label == "notes")
+        .unwrap();
+    assert_eq!(notes.sessions.len(), 2);
+}
+
+#[test]
+fn a_layout_comes_back_as_it_was_and_starts_nothing() {
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.terms_news(News::Listed(vec![term(5)]));
+    prefixed(&mut desk, '|');
+    desk.panes.show(Leaf::Terminal(TermId(5)));
+    prefixed(&mut desk, 'c');
+    prefixed(&mut desk, 'b');
+    let kept = desk.kept();
+
+    let mut next = Desk::default();
+    next.restore(kept.clone());
+    assert_eq!(next.panes, desk.panes);
+    assert!(!next.sidebar);
+    // Nothing is watched before it is listed, and nothing is started.
+    assert!(next.watched().is_empty());
+    assert_eq!(next.update(Update::Scanned, UnixMillis(1)), NONE);
+    // What was chosen is not chosen again for it.
+    next.update(loaded(1, 1, Vec::new()), UnixMillis(1));
+    assert_eq!(next.panes, desk.panes);
+    next.terms_news(News::Listed(Vec::new()));
+    prefixed(&mut next, '1');
+    assert!(next.watched().is_empty());
+    let rows = screen(&next, 120, 20);
+    assert!(shows(&rows, "this terminal is gone"), "{rows:#?}");
+    // Listed again, it is watched where it shows.
+    next.terms_news(News::Listed(vec![term(5)]));
+    assert_eq!(next.watched().len(), 1);
+}
+
+/// Every size from the smallest to a large one draws whole: the focused
+/// pane and the footer's way to every command always show.
+#[test]
+fn every_size_draws_the_focused_pane_and_the_way_to_the_commands() {
+    let mut desk = one(vec![message("m1", Role::Agent, "a reply")]);
+    prefixed(&mut desk, '|');
+    prefixed(&mut desk, 'h');
+    for (width, height) in [(20, 5), (32, 9), (48, 12), (80, 24), (120, 40), (200, 60)] {
+        let rows = screen(&desk, width, height);
+        assert!(shows(&rows, "a reply"), "{width}×{height}: {rows:#?}");
+        assert!(
+            rows.last().unwrap().contains("? commands"),
+            "{width}×{height}: {rows:#?}"
+        );
+    }
+    // Two panes beside each other need room; without it the focused one
+    // shows alone and says so.
+    assert!(shows(
+        &screen(&desk, 40, 12),
+        "pane 1 of 2 · too small for all"
+    ));
+    assert!(!shows(&screen(&desk, 160, 40), "too small"));
+    let rows = screen(&desk, 19, 5);
+    assert!(shows(&rows, "Too small"), "{rows:#?}");
 }

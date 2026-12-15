@@ -1,7 +1,8 @@
-//! The host's terminals for the shell pane (design §10): herdr's list,
-//! followed, and one terminal attached at a time. The desktop runs the
+//! The host's terminals for the desk's panes (design §10): herdr's list,
+//! followed, and each terminal a pane shows attached. The desktop runs the
 //! terminal's VT engine in its own process, so collied plays no part.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,19 +41,21 @@ pub enum News {
     Removed(TermId),
     /// The runtime cannot be reached; it is tried again.
     Unavailable(String),
-    /// The attached terminal's output.
-    Output(TermId, Output),
+    /// An attached terminal's output, through its attachment `.1`.
+    Output(TermId, u64, Output),
     /// Output that draws its whole screen again.
-    Repaint(TermId, Output),
-    /// The attached terminal has this size now.
+    Repaint(TermId, u64, Output),
+    /// An attached terminal has this size now.
     Resized {
         term: TermId,
+        attach: u64,
         cols: u16,
         rows: u16,
     },
-    /// The attached terminal can no longer be watched.
+    /// An attached terminal can no longer be watched through `attach`.
     Detached {
         term: TermId,
+        attach: u64,
         why: String,
     },
     /// A terminal the desktop started.
@@ -74,7 +77,7 @@ enum Control {
 }
 
 struct Attached {
-    term: TermId,
+    attach: u64,
     control: mpsc::UnboundedSender<Control>,
     pump: AbortHandle,
 }
@@ -84,13 +87,13 @@ pub struct Shells<R> {
     runtime: Arc<R>,
     news: mpsc::UnboundedSender<News>,
     follow: AbortHandle,
-    attached: Option<Attached>,
+    attached: BTreeMap<TermId, Attached>,
 }
 
 impl<R> std::fmt::Debug for Shells<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Shells")
-            .field("attached", &self.attached.as_ref().map(|a| a.term))
+            .field("attached", &self.attached.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -98,7 +101,7 @@ impl<R> std::fmt::Debug for Shells<R> {
 impl<R> Drop for Shells<R> {
     fn drop(&mut self) {
         self.follow.abort();
-        if let Some(attached) = self.attached.take() {
+        for attached in self.attached.values() {
             attached.pump.abort();
         }
     }
@@ -119,53 +122,57 @@ where
             runtime,
             news,
             follow,
-            attached: None,
+            attached: BTreeMap::new(),
         }
     }
 
-    /// The terminal attached, if any.
+    /// The terminals attached, each with its attachment.
     #[must_use]
-    pub fn attached(&self) -> Option<TermId> {
-        self.attached.as_ref().map(|a| a.term)
+    pub fn attached(&self) -> BTreeMap<TermId, u64> {
+        self.attached.iter().map(|(t, a)| (*t, a.attach)).collect()
     }
 
-    /// Watches `term`, letting go of the one watched before.
-    pub fn attach(&mut self, term: TermId) {
-        self.detach();
+    /// Watches `term` through attachment `attach`, letting go of the
+    /// attachment it had.
+    pub fn attach(&mut self, term: TermId, attach: u64) {
+        self.detach(term);
         let (control, controls) = mpsc::unbounded_channel();
         let runtime = self.runtime.clone();
         let news = self.news.clone();
         let pump = tokio::spawn(async move {
             let why = match runtime.attach(term, 0).await {
-                Ok(attachment) => pump(term, attachment, controls, &news).await,
+                Ok(attachment) => pump(term, attach, attachment, controls, &news).await,
                 Err(e) => format!("cannot attach: {e}"),
             };
-            let _ = news.send(News::Detached { term, why });
+            let _ = news.send(News::Detached { term, attach, why });
         })
         .abort_handle();
-        self.attached = Some(Attached {
+        self.attached.insert(
             term,
-            control,
-            pump,
-        });
+            Attached {
+                attach,
+                control,
+                pump,
+            },
+        );
     }
 
-    pub fn detach(&mut self) {
-        if let Some(attached) = self.attached.take() {
+    pub fn detach(&mut self, term: TermId) {
+        if let Some(attached) = self.attached.remove(&term) {
             attached.pump.abort();
         }
     }
 
-    /// Types `bytes` into the attached terminal.
-    pub fn input(&self, bytes: Vec<u8>) {
-        if let Some(attached) = &self.attached {
+    /// Types `bytes` into `term`, if attached.
+    pub fn input(&self, term: TermId, bytes: Vec<u8>) {
+        if let Some(attached) = self.attached.get(&term) {
             let _ = attached.control.send(Control::Input(bytes));
         }
     }
 
-    /// Gives the attached terminal this size.
-    pub fn resize(&self, cols: u16, rows: u16) {
-        if let Some(attached) = &self.attached {
+    /// Gives `term` this size, if attached.
+    pub fn resize(&self, term: TermId, cols: u16, rows: u16) {
+        if let Some(attached) = self.attached.get(&term) {
             let _ = attached.control.send(Control::Resize(cols, rows));
         }
     }
@@ -186,6 +193,7 @@ where
 /// Carries one attachment until it ends; why it ended.
 async fn pump<A: core_ports::TermAttachment>(
     term: TermId,
+    attach: u64,
     mut attachment: A,
     mut controls: mpsc::UnboundedReceiver<Control>,
     news: &mpsc::UnboundedSender<News>,
@@ -205,16 +213,16 @@ async fn pump<A: core_ports::TermAttachment>(
                 let (repaint, bytes) = waiting.take().expect("waiting");
                 let output = Output { bytes, _held: held.expect("never closed") };
                 let _ = news.send(if repaint {
-                    News::Repaint(term, output)
+                    News::Repaint(term, attach, output)
                 } else {
-                    News::Output(term, output)
+                    News::Output(term, attach, output)
                 });
             }
             event = attachment.next(), if waiting.is_none() => match event {
                 Ok(Some(AttachEvent::Output(bytes))) => waiting = Some((false, bytes)),
                 Ok(Some(AttachEvent::Repaint(bytes))) => waiting = Some((true, bytes)),
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
-                    let _ = news.send(News::Resized { term, cols, rows });
+                    let _ = news.send(News::Resized { term, attach, cols, rows });
                 }
                 Ok(None) => return "the terminal ended".to_owned(),
                 Err(e) => return format!("the terminal failed: {e}"),

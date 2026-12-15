@@ -16,24 +16,43 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::feed::Update;
 use crate::input::{Draft, Input};
+use crate::layout::PaneId;
+use crate::panes::{Leaf, Panes};
 use crate::shells::News;
+use crate::sidebar::Row;
+use serde::{Deserialize, Serialize};
 
-/// Where keys go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where keys go: the sidebar, a part of the focused pane, or a sheet
+/// over the panes. A pane's parts follow what it shows: a conversation's
+/// timeline, decision and editor, a terminal, changes, or nothing yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Focus {
-    Sessions,
+    Sidebar,
     Timeline,
     Input,
-    /// The list of terminals.
-    Terminals,
-    /// The attached terminal: every key but Ctrl+] goes to it.
+    /// The decision shown in the focused conversation.
+    Decision,
+    /// The focused terminal: every key but the prefix goes to it.
     Shell,
+    /// The focused pane's changes.
+    Changes,
+    /// The focused pane, empty.
+    Blank,
     /// The search box and its hits.
     Search,
-    /// A session's changes.
-    Changes,
-    /// The decision shown in the selected session.
-    Decision,
+    /// The command list.
+    Commands,
+    /// What went wrong, newest first.
+    Troubles,
+}
+
+impl Focus {
+    /// Whether it is a sheet over the panes, which goes back where it
+    /// came from when closed.
+    #[must_use]
+    pub fn is_sheet(self) -> bool {
+        matches!(self, Self::Search | Self::Commands | Self::Troubles)
+    }
 }
 
 /// The most hits a search shows.
@@ -93,24 +112,6 @@ pub fn roots(origin: &SessionOrigin) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// What the desktop shows beside its list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pane {
-    Agents,
-    Terminals,
-}
-
-/// What the terminal list's cursor is on: a terminal, by its ID, so it
-/// stays on it as others come and go, or the row that starts a shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TermPick {
-    Existing(TermId),
-    New,
-    /// The terminal it was on went, at this row: Enter does nothing until
-    /// the cursor moves, so it never lands on another by itself.
-    Gone(usize),
-}
-
 /// The decision the view showed at the last frame: only it is decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offered {
@@ -131,10 +132,12 @@ pub struct Choosing {
     pub option: usize,
 }
 
-/// The terminal being watched.
+/// A terminal being watched, as a pane shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
     pub term: TermId,
+    /// Which attachment this is: one ended is not taken for the next.
+    pub attach: u64,
     /// Its screen, once its engine has one.
     pub screen: Option<TermSnapshot>,
     /// Why it can no longer be watched, once it cannot.
@@ -192,12 +195,17 @@ pub enum Effect {
     Resync(SessionId),
     /// Puts `text` on the clipboard.
     Copy(String),
-    /// Watches `term` in the shell pane.
-    Attach(TermId),
-    /// Starts a shell and watches it.
-    RunShell,
-    /// Types into the watched terminal.
-    ShellInput(Vec<u8>),
+    /// Starts a shell in `cwd`, or where the desk was started; it comes
+    /// back as [`News::Started`]. Terminals are watched as the desk's
+    /// [`Desk::watched`] says, never by an effect.
+    RunShell {
+        cwd: Option<String>,
+    },
+    /// Types into `term`.
+    ShellInput {
+        term: TermId,
+        bytes: Vec<u8>,
+    },
     /// Searches the index; the answer comes to [`Desk::found`].
     Search {
         asked: u64,
@@ -221,7 +229,7 @@ pub enum Effect {
 
 /// One session as the desktop holds it.
 #[derive(Debug)]
-pub struct Tab {
+pub struct Conversation {
     pub origin: SessionOrigin,
     reduced: Session,
     /// The reduced view, rebuilt whenever the session changes.
@@ -262,7 +270,7 @@ pub enum Fold {
     Terminal(core_schema::ids::AgentTermId),
 }
 
-impl Tab {
+impl Conversation {
     fn new(origin: SessionOrigin, reduced: Session, touched: UnixMillis) -> Self {
         let view = reduced.view();
         Self {
@@ -440,26 +448,47 @@ impl Tab {
 
 /// The whole desktop.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each a fact of its own about the desk, none a state of another"
+)]
 pub struct Desk {
-    pub tabs: BTreeMap<SessionId, Tab>,
-    pub selected: Option<SessionId>,
+    pub sessions: BTreeMap<SessionId, Conversation>,
     pub focus: Focus,
-    pub pane: Pane,
+    /// Where a sheet closes back to.
+    pub back: Focus,
+    /// The tabs and their panes.
+    pub panes: Panes,
+    /// Whether the sidebar shows beside the panes when there is room.
+    pub sidebar: bool,
+    /// The sidebar's cursor, by what it is on, and the row it was at.
+    pub side: Option<Row>,
+    pub(crate) side_at: usize,
+    /// Folders whose rows are folded away, by key.
+    pub collapsed: BTreeSet<String>,
+    /// The letter that with Ctrl is the prefix.
+    pub prefix: char,
+    /// The prefix was pressed: the next key is a command.
+    pub prefixed: bool,
     /// The host's terminals, by ID.
     pub terms: Vec<TermInfo>,
+    /// The terminals have been listed at least once.
+    pub terms_listed: bool,
     /// Why the terminals cannot be listed, while they cannot.
     pub terms_unavailable: Option<String>,
-    /// The terminal list's cursor.
-    pub term_pick: TermPick,
-    /// A shell asked for from the list's "new shell" row and not yet
-    /// started: it is watched when it starts only if the list is still
-    /// where it was asked from.
-    starting: bool,
-    pub shell: Option<Shell>,
+    /// The pane a shell asked for and not yet started goes to: it is
+    /// shown there only if the pane still waits for it.
+    pub starting: Option<PaneId>,
+    /// The terminals shown, each watched while it shows.
+    pub screens: BTreeMap<TermId, Shell>,
+    /// Attachments so far: each new one is told apart from the last.
+    attaches: u64,
     /// The search, while it is open.
     pub search: Option<Search>,
-    /// A session's changes, while they are shown.
-    pub changes: Option<crate::changes::Changes>,
+    /// The command list, while it is open.
+    pub commands: Option<crate::commands::Commands>,
+    /// Sessions' changes, while a pane shows them.
+    pub changes: BTreeMap<SessionId, crate::changes::Changes>,
     /// The `@` picker, while a query is typed in the editor.
     pub picker: Option<Picker>,
     /// Where the `@` of a query the picker was closed on is: it stays
@@ -467,8 +496,10 @@ pub struct Desk {
     dismissed: Option<(SessionId, usize)>,
     /// The last thing asked outside: answers to older ones are dropped.
     pub(crate) asked: u64,
-    /// What went wrong lately, newest last.
-    pub troubles: Vec<String>,
+    /// What went wrong, oldest first.
+    pub troubles: Vec<crate::troubles::Trouble>,
+    /// The trouble under the cursor of their sheet, from the newest.
+    pub troubles_at: usize,
     /// How the timeline's cursor item lay at the last frame.
     pub shown: Option<Shown>,
     /// The decision shown at the last frame.
@@ -479,6 +510,10 @@ pub struct Desk {
     deciding: BTreeSet<core_schema::ids::RequestId>,
     /// Text kept when the desk last closed, for sessions not yet read.
     restoring: BTreeMap<SessionId, crate::kept::Typed>,
+    /// Every session has been read once.
+    pub scanned: bool,
+    /// Something was chosen by hand: the desk picks nothing itself.
+    pub(crate) chosen: bool,
     /// Ctrl+Q was pressed while something was being sent: pressed again,
     /// the desk closes anyway.
     leaving: bool,
@@ -504,83 +539,92 @@ impl Shown {
     }
 }
 
-/// How many troubles are kept.
-const TROUBLES: usize = 3;
-
 impl Default for Desk {
     fn default() -> Self {
+        Self::with_prefix('b')
+    }
+}
+
+impl Desk {
+    /// A desk whose prefix is Ctrl with `prefix`.
+    #[must_use]
+    pub fn with_prefix(prefix: char) -> Self {
         Self {
-            tabs: BTreeMap::new(),
-            selected: None,
-            focus: Focus::Sessions,
-            pane: Pane::Agents,
+            sessions: BTreeMap::new(),
+            focus: Focus::Sidebar,
+            back: Focus::Sidebar,
+            panes: Panes::default(),
+            sidebar: true,
+            side: None,
+            side_at: 0,
+            collapsed: BTreeSet::new(),
+            prefix,
+            prefixed: false,
             terms: Vec::new(),
+            terms_listed: false,
             terms_unavailable: None,
-            term_pick: TermPick::New,
-            starting: false,
-            shell: None,
+            starting: None,
+            screens: BTreeMap::new(),
+            attaches: 0,
             search: None,
-            changes: None,
+            commands: None,
+            changes: BTreeMap::new(),
             picker: None,
             dismissed: None,
             asked: 0,
             troubles: Vec::new(),
+            troubles_at: 0,
             shown: None,
             offered: None,
             now: UnixMillis(0),
             deciding: BTreeSet::new(),
             restoring: BTreeMap::new(),
+            scanned: false,
+            chosen: false,
             leaving: false,
             quit: false,
         }
     }
-}
 
-impl Desk {
-    /// The sessions as listed: those asking for a decision first, then
-    /// running ones, then the rest; most recently touched first in each.
+    /// The session the focused pane shows, as a conversation or its
+    /// changes.
     #[must_use]
-    pub fn order(&self) -> Vec<SessionId> {
-        let mut ids: Vec<(u8, std::cmp::Reverse<UnixMillis>, SessionId)> = self
-            .tabs
-            .iter()
-            .map(|(id, tab)| {
-                let rank = if tab.gone {
-                    3
-                } else if tab.asking().is_some() {
-                    0
-                } else if tab.running().is_some() {
-                    1
-                } else {
-                    2
-                };
-                (rank, std::cmp::Reverse(tab.touched), *id)
-            })
-            .collect();
-        ids.sort();
-        ids.into_iter().map(|(_, _, id)| id).collect()
+    pub fn selected(&self) -> Option<SessionId> {
+        match self.panes.leaf() {
+            Leaf::Conversation(id) | Leaf::Changes(id) => Some(id),
+            Leaf::Terminal(_) | Leaf::Empty => None,
+        }
     }
 
+    /// The conversation the focused pane shows.
     #[must_use]
-    pub fn tab(&self) -> Option<&Tab> {
-        self.selected.and_then(|id| self.tabs.get(&id))
+    pub fn conversation(&self) -> Option<&Conversation> {
+        match self.panes.leaf() {
+            Leaf::Conversation(id) => self.sessions.get(&id),
+            _ => None,
+        }
     }
 
-    fn tab_mut(&mut self) -> Option<&mut Tab> {
-        self.selected.and_then(|id| self.tabs.get_mut(&id))
+    fn conversation_mut(&mut self) -> Option<&mut Conversation> {
+        match self.panes.leaf() {
+            Leaf::Conversation(id) => self.sessions.get_mut(&id),
+            _ => None,
+        }
+    }
+
+    /// The terminal the focused pane shows.
+    #[must_use]
+    pub fn focused_term(&self) -> Option<TermId> {
+        match self.panes.leaf() {
+            Leaf::Terminal(term) => Some(term),
+            _ => None,
+        }
     }
 
     /// A call to a worker failed: a decision sent may be made again.
     pub fn call_failed(&mut self, why: String) {
         self.deciding.clear();
         self.trouble(why);
-    }
-
-    pub fn trouble(&mut self, what: String) {
-        if self.troubles.len() == TROUBLES {
-            self.troubles.remove(0);
-        }
-        self.troubles.push(what);
     }
 
     /// What the feed said of a session's worker.
@@ -591,7 +635,7 @@ impl Desk {
                 generation,
                 ..
             } => {
-                if let Some(tab) = self.tabs.get_mut(&session) {
+                if let Some(tab) = self.sessions.get_mut(&session) {
                     tab.worker = Worker::Joining;
                     tab.follow = Some(generation);
                 }
@@ -601,7 +645,7 @@ impl Desk {
                 generation,
             } => {
                 if let Some(tab) = self
-                    .tabs
+                    .sessions
                     .get_mut(&session)
                     .filter(|t| t.follow == Some(generation))
                 {
@@ -614,7 +658,7 @@ impl Desk {
                 why,
             } => {
                 let Some(tab) = self
-                    .tabs
+                    .sessions
                     .get_mut(&session)
                     .filter(|t| t.follow.is_none_or(|f| f == generation))
                 else {
@@ -636,6 +680,12 @@ impl Desk {
 
     /// Takes in what the feed said at `now`.
     pub fn update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
+        let effects = self.take_update(update, now);
+        self.settle();
+        effects
+    }
+
+    fn take_update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
         match update {
             Update::Loaded(loaded) => {
                 let session = loaded.origin.session;
@@ -644,34 +694,36 @@ impl Desk {
                     .into_iter()
                     .fold(Session::default(), Session::reduce);
                 let touched = loaded.touched;
-                self.tabs
-                    .insert(session, Tab::new(loaded.origin, reduced, touched));
+                self.sessions
+                    .insert(session, Conversation::new(loaded.origin, reduced, touched));
                 self.restore_into(session);
-                if self.selected.is_none() {
-                    self.selected = self.order().first().copied();
+                // A session new to a host read through fills a desk that
+                // shows nothing and where nothing was chosen.
+                if self.scanned {
+                    self.choose_first();
                 }
             }
             Update::Removed(session) => {
-                let Some(tab) = self.tabs.get_mut(&session) else {
+                let Some(tab) = self.sessions.get_mut(&session) else {
                     return Vec::new();
                 };
+                if self.picker.as_ref().is_some_and(|p| p.session == session) {
+                    self.picker = None;
+                }
+                // A pane that showed it says it is gone, and keys meant for
+                // it never go to another.
                 if tab.input.is_empty() {
-                    self.tabs.remove(&session);
-                    if self.selected == Some(session) {
-                        self.selected = self.order().first().copied();
-                        // Keys meant for it never go to another.
-                        if self.focus == Focus::Input {
-                            self.focus = Focus::Sessions;
-                        }
-                        self.picker = None;
-                    }
+                    self.sessions.remove(&session);
                 } else {
                     tab.gone = true;
                     tab.worker = Worker::Stopped;
                     let title = tab.title();
-                    self.trouble(format!(
-                        "“{title}” was deleted elsewhere; what you typed for it is kept there"
-                    ));
+                    self.trouble_in(
+                        crate::troubles::Scope::Session(session),
+                        format!(
+                            "“{title}” was deleted elsewhere; what you typed for it is kept there"
+                        ),
+                    );
                 }
             }
             update @ (Update::Live { .. } | Update::CaughtUp { .. } | Update::Stopped { .. }) => {
@@ -682,7 +734,7 @@ impl Desk {
                 generation,
                 body,
             } => {
-                let Some(tab) = self.tabs.get_mut(&session) else {
+                let Some(tab) = self.sessions.get_mut(&session) else {
                     return Vec::new();
                 };
                 // Live text of an older follow is not this one's; events
@@ -713,7 +765,7 @@ impl Desk {
                 tab.touched = now;
                 tab.refresh();
                 self.deciding.retain(|request| {
-                    self.tabs.values().any(|t| {
+                    self.sessions.values().any(|t| {
                         t.view
                             .pending_approvals
                             .iter()
@@ -723,30 +775,171 @@ impl Desk {
                 return effects;
             }
             Update::Trouble(what) => self.trouble(what),
-            Update::Scanned => return self.restored(),
+            Update::Scanned => {
+                self.scanned = true;
+                self.choose_first();
+                return self.restored();
+            }
         }
         Vec::new()
     }
 
-    /// Takes in a key.
+    /// Takes in a key: after the prefix, a command; else it goes where
+    /// the focus is.
     pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        let effects = self.route(key);
-        // The picker belongs to the editor it was opened in.
+        let effects = if std::mem::take(&mut self.prefixed) {
+            self.prefixed_key(key)
+        } else if self.is_prefix(key) {
+            self.prefixed = true;
+            Vec::new()
+        } else {
+            self.route(key)
+        };
+        self.settle();
+        effects
+    }
+
+    /// After anything: the focus on a part of what the focused pane shows,
+    /// terminals watched as they show, the picker only with its editor,
+    /// changes only while a pane shows them.
+    pub fn settle(&mut self) {
+        if !self.focus.is_sheet() && self.focus != Focus::Sidebar {
+            self.focus = self.fitting(self.focus);
+        }
+        if self.focus.is_sheet() && self.back != Focus::Sidebar {
+            self.back = self.fitting(self.back);
+        }
         if self.focus != Focus::Input {
             self.picker = None;
             self.dismissed = None;
         }
+        let panes = &self.panes;
+        self.changes
+            .retain(|session, _| panes.find(Leaf::Changes(*session)).is_some());
         self.prune_gone();
-        effects
+        self.watch();
+    }
+
+    /// `focus`, if it is a part of what the focused pane shows; else the
+    /// part it starts on.
+    fn fitting(&self, focus: Focus) -> Focus {
+        match self.panes.leaf() {
+            // Gone from the host: nothing of it takes keys.
+            Leaf::Conversation(id) if !self.sessions.contains_key(&id) => Focus::Timeline,
+            Leaf::Conversation(id) => match focus {
+                Focus::Timeline | Focus::Input => focus,
+                Focus::Decision
+                    if self
+                        .sessions
+                        .get(&id)
+                        .and_then(Conversation::asking)
+                        .is_some() =>
+                {
+                    focus
+                }
+                _ => Focus::Timeline,
+            },
+            Leaf::Terminal(_) => Focus::Shell,
+            Leaf::Changes(_) => Focus::Changes,
+            Leaf::Empty => Focus::Blank,
+        }
+    }
+
+    /// The keys go to the focused pane.
+    pub(crate) fn keys_to_pane(&mut self) {
+        self.focus = self.fitting(Focus::Timeline);
+    }
+
+    /// Opens the sheet `sheet` over the panes; closed, it goes back to
+    /// where the keys were.
+    pub(crate) fn open_sheet(&mut self, sheet: Focus) {
+        if !self.focus.is_sheet() {
+            self.back = self.focus;
+        }
+        if sheet != Focus::Search {
+            self.search = None;
+        }
+        if sheet != Focus::Commands {
+            self.commands = None;
+        }
+        self.focus = sheet;
+    }
+
+    pub(crate) fn close_sheet(&mut self) {
+        self.focus = self.back;
+    }
+
+    pub(crate) fn open_search(&mut self) {
+        self.search.get_or_insert_with(|| Search {
+            // Answers to a search closed before never match.
+            asked: self.asked,
+            answered: self.asked,
+            ..Search::default()
+        });
+        self.open_sheet(Focus::Search);
+    }
+
+    /// Starts a shell in the folder at hand, for the focused pane when it
+    /// is empty, else for a new one beside it.
+    pub(crate) fn new_shell(&mut self) -> Vec<Effect> {
+        let cwd = self.folder_here();
+        if self.panes.leaf() != Leaf::Empty {
+            self.panes.split(crate::layout::Split::Columns);
+        }
+        self.starting = Some(self.panes.focused());
+        self.keys_to_pane();
+        vec![Effect::RunShell { cwd }]
+    }
+
+    /// The terminals shown and running are watched; one no longer shown is
+    /// let go of, and watched afresh when it shows again.
+    fn watch(&mut self) {
+        let terms = &self.terms;
+        let wanted: BTreeSet<TermId> = self
+            .panes
+            .visible()
+            .into_iter()
+            .filter_map(|(_, leaf)| match leaf {
+                Leaf::Terminal(term) => Some(term),
+                _ => None,
+            })
+            .filter(|term| terms.iter().any(|t| t.id == *term && Self::is_live(t)))
+            .collect();
+        self.screens.retain(|term, _| wanted.contains(term));
+        for term in wanted {
+            if !self.screens.contains_key(&term) {
+                self.attaches += 1;
+                self.screens.insert(
+                    term,
+                    Shell {
+                        term,
+                        attach: self.attaches,
+                        screen: None,
+                        ended: None,
+                        images: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The terminals to watch now, each with its attachment.
+    #[must_use]
+    pub fn watched(&self) -> BTreeMap<TermId, u64> {
+        self.screens
+            .values()
+            .filter(|s| s.ended.is_none())
+            .map(|s| (s.term, s.attach))
+            .collect()
     }
 
     /// Closes the desk; while something is being sent, only when asked
     /// twice (what was being sent is kept either way).
     pub(crate) fn leave(&mut self) {
-        let sending: usize = self.tabs.values().map(Tab::sending).sum();
+        let sending: usize = self.sessions.values().map(Conversation::sending).sum();
         if sending == 0 || self.leaving {
             self.quit = true;
             return;
@@ -758,78 +951,58 @@ impl Desk {
         ));
     }
 
-    /// Deleted sessions whose kept text is gone, and that are not shown.
     fn prune_gone(&mut self) {
-        let selected = self.selected;
-        self.tabs
-            .retain(|id, tab| !tab.gone || !tab.input.is_empty() || Some(*id) == selected);
+        let panes = &self.panes;
+        self.sessions.retain(|id, tab| {
+            !tab.gone || !tab.input.is_empty() || panes.is_visible(Leaf::Conversation(*id))
+        });
     }
 
-    /// Where a key goes: to the one thing shown that has the keys.
     fn route(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if self.focus == Focus::Shell {
-            return self.shell_key(key);
-        }
-        if self.focus == Focus::Search {
-            return self.search_key(key);
-        }
-        if self.focus == Focus::Changes {
-            return self.changes_key(key);
-        }
-        if self.focus == Focus::Decision && self.pane == Pane::Agents {
-            if self.tab().and_then(Tab::asking).is_none() {
-                self.focus = Focus::Timeline;
-            } else if let Some(effects) = self.decision_key(key) {
-                return effects;
+        match self.focus {
+            Focus::Shell => return self.shell_key(key),
+            Focus::Search => return self.search_key(key),
+            Focus::Commands => return self.commands_key(key),
+            Focus::Troubles => return self.troubles_key(key),
+            Focus::Changes => return self.changes_key(key),
+            Focus::Decision => {
+                if let Some(effects) = self.decision_key(key) {
+                    return effects;
+                }
             }
-        }
-        if self.focus == Focus::Input
-            && self.picker.is_some()
-            && let Some(effects) = self.picker_key(key)
-        {
-            return effects;
+            Focus::Input if self.picker.is_some() => {
+                if let Some(effects) = self.picker_key(key) {
+                    return effects;
+                }
+            }
+            _ => {}
         }
         if let Some(effects) = self.desk_key(key) {
             return effects;
         }
         match self.focus {
-            Focus::Sessions => self.sessions_key(key),
+            Focus::Sidebar => self.sidebar_key(key),
             Focus::Timeline => self.timeline_key(key),
             Focus::Input => {
                 let mut effects = self.input_key(key);
                 effects.extend(self.follow_query());
                 effects
             }
-            Focus::Terminals => self.terminals_key(key),
-            Focus::Shell => self.shell_key(key),
-            Focus::Search => self.search_key(key),
-            Focus::Changes => self.changes_key(key),
-            Focus::Decision => Vec::new(),
+            Focus::Blank if key.code == KeyCode::Enter => {
+                self.sidebar = true;
+                self.focus = Focus::Sidebar;
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
     }
 
-    /// The desk's own keys, whatever has the rest: `None` for one it does
-    /// not take.
     fn desk_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let effects = match key.code {
-            KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
-                self.search.get_or_insert_with(|| Search {
-                    // Answers to a search closed before never match.
-                    asked: self.asked,
-                    answered: self.asked,
-                    ..Search::default()
-                });
-                self.focus = Focus::Search;
-                Vec::new()
-            }
-            KeyCode::Char('g') if ctrl && self.pane == Pane::Agents => self.open_changes(),
-            KeyCode::Char('t') if ctrl => {
-                (self.pane, self.focus) = match self.pane {
-                    Pane::Agents => (Pane::Terminals, Focus::Terminals),
-                    Pane::Terminals => (Pane::Agents, Focus::Sessions),
-                };
+            KeyCode::Char('f') if ctrl => {
+                self.open_search();
                 Vec::new()
             }
             KeyCode::Char('q') if ctrl => {
@@ -844,25 +1017,25 @@ impl Desk {
             // In an editor holding text, Ctrl+C stops nothing.
             KeyCode::Char('c')
                 if ctrl
-                    && self.pane == Pane::Agents
+                    && matches!(self.focus, Focus::Timeline | Focus::Input | Focus::Decision)
                     && !(self.focus == Focus::Input
-                        && self.tab().is_some_and(|t| !t.input.is_empty())) =>
+                        && self.conversation().is_some_and(|t| !t.input.is_empty())) =>
             {
                 self.cancel()
             }
-            KeyCode::Tab | KeyCode::BackTab if self.pane == Pane::Terminals => {
-                if self.shell.as_ref().is_some_and(|s| s.ended.is_none()) {
-                    self.focus = Focus::Shell;
-                }
-                Vec::new()
-            }
+            // Round the sidebar and the focused pane's parts.
             KeyCode::Tab | KeyCode::BackTab => {
-                let asking = self.tab().and_then(Tab::asking).is_some();
-                let mut ring = vec![Focus::Sessions, Focus::Timeline];
-                if asking {
-                    ring.push(Focus::Decision);
+                let mut ring = vec![Focus::Sidebar];
+                match self.panes.leaf() {
+                    Leaf::Conversation(_) => {
+                        ring.push(Focus::Timeline);
+                        if self.conversation().and_then(Conversation::asking).is_some() {
+                            ring.push(Focus::Decision);
+                        }
+                        ring.push(Focus::Input);
+                    }
+                    _ => ring.push(self.fitting(Focus::Timeline)),
                 }
-                ring.push(Focus::Input);
                 let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
                 let step = if key.code == KeyCode::Tab {
                     1
@@ -870,10 +1043,14 @@ impl Desk {
                     ring.len() - 1
                 };
                 self.focus = ring[(at + step) % ring.len()];
+                if self.focus == Focus::Sidebar {
+                    self.sidebar = true;
+                }
                 Vec::new()
             }
             KeyCode::Char(digit @ '1'..='9')
-                if self.pane == Pane::Agents && (alt || self.focus != Focus::Input) =>
+                if matches!(self.focus, Focus::Timeline | Focus::Decision)
+                    || (alt && self.focus == Focus::Input) =>
             {
                 // A held key decides nothing more.
                 if key.kind == KeyEventKind::Repeat {
@@ -887,38 +1064,27 @@ impl Desk {
         Some(effects)
     }
 
-    /// Shows the session whose decision runs out first, its decision under
-    /// the keys; nothing moves when none waits.
-    fn go_to_waiting(&mut self) {
-        let oldest = self
-            .tabs
-            .iter()
-            .filter_map(|(id, tab)| {
-                let asking = tab.asking()?;
-                Some((asking.context.expires_at, *id))
-            })
-            .min();
-        let Some((_, session)) = oldest else {
+    pub(crate) fn go_to_waiting(&mut self) {
+        let Some(session) = self.waiting_sessions().first().copied() else {
             self.trouble("no decision is waiting".to_owned());
             return;
         };
-        self.pane = Pane::Agents;
         self.search = None;
-        self.changes = None;
-        self.selected = Some(session);
+        self.commands = None;
+        self.chosen = true;
+        self.panes.show(Leaf::Conversation(session));
         self.focus = Focus::Decision;
     }
 
-    /// How many sessions wait for a decision.
     #[must_use]
     pub fn waiting(&self) -> usize {
-        self.tabs.values().filter(|t| t.asking().is_some()).count()
+        self.waiting_sessions().len()
     }
 
     /// A key while a decision has the keys: moving through its options and
     /// its fellow decisions, or deciding; `None` for one it does not take.
     fn decision_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
-        let tab = self.tab_mut()?;
+        let tab = self.conversation_mut()?;
         let options = tab.asking()?.context.options.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -943,42 +1109,54 @@ impl Desk {
         Some(Vec::new())
     }
 
-    /// Text pasted into the terminal: it goes where keys go, and only to
-    /// something shown that takes text.
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
-        if self.focus == Focus::Shell {
-            if !self.shell_ready() {
-                return Vec::new();
-            }
-            let modes = self.modes();
-            return vec![Effect::ShellInput(keys::paste(text, modes))];
-        }
-        // The terminal list and Changes have no editor.
-        if self.pane != Pane::Agents || matches!(self.focus, Focus::Changes | Focus::Terminals) {
-            return Vec::new();
-        }
-        if self.focus == Focus::Search
-            && let Some(search) = &mut self.search
-        {
+        let effects = match self.focus {
+            Focus::Shell => match self.focused_term().filter(|_| self.shell_ready()) {
+                Some(term) => vec![Effect::ShellInput {
+                    term,
+                    bytes: keys::paste(text, self.modes()),
+                }],
+                None => Vec::new(),
+            },
             // A query is one line.
-            search
-                .query
-                .insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
-            self.asked += 1;
-            return search.ask(self.asked);
-        }
-        if let Some(tab) = self.tab_mut().filter(|t| !t.gone) {
-            tab.input.insert_str(text);
-            self.focus = Focus::Input;
-        }
-        self.follow_query()
+            Focus::Search => match &mut self.search {
+                Some(search) => {
+                    search
+                        .query
+                        .insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    self.asked += 1;
+                    search.ask(self.asked)
+                }
+                None => Vec::new(),
+            },
+            Focus::Commands => {
+                if let Some(commands) = &mut self.commands {
+                    commands
+                        .query
+                        .insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    commands.cursor = 0;
+                }
+                Vec::new()
+            }
+            // Into the editor of the conversation in view.
+            Focus::Timeline | Focus::Input => {
+                if let Some(conversation) = self.conversation_mut().filter(|t| !t.gone) {
+                    conversation.input.insert_str(text);
+                    self.focus = Focus::Input;
+                }
+                self.follow_query()
+            }
+            _ => Vec::new(),
+        };
+        self.settle();
+        effects
     }
 
     /// Opens, follows or closes the picker as the editor's `@` query is
     /// typed, asking for the files of each new query.
     fn follow_query(&mut self) -> Vec<Effect> {
         let query = (self.focus == Focus::Input)
-            .then(|| self.tab())
+            .then(|| self.conversation())
             .flatten()
             .and_then(|tab| Some((tab.origin.session, tab.input.query()?, roots(&tab.origin))));
         let Some((session, query, roots)) = query else {
@@ -1041,7 +1219,7 @@ impl Desk {
                 let session = picker.session;
                 self.picker = None;
                 let at = self
-                    .tab()
+                    .conversation()
                     .and_then(|t| t.input.query())
                     .map(|q| q.range.start);
                 self.dismissed = at.map(|at| (session, at));
@@ -1065,7 +1243,7 @@ impl Desk {
                     root: u8::try_from(hit.root).ok()?,
                     path: hit.path,
                 };
-                let tab = self.tab_mut()?;
+                let tab = self.conversation_mut()?;
                 let query = tab.input.query()?;
                 tab.input.pick(&query, file, &shown);
                 self.picker = None;
@@ -1088,7 +1266,7 @@ impl Desk {
     }
 
     fn cancel(&mut self) -> Vec<Effect> {
-        let Some(tab) = self.tab() else {
+        let Some(tab) = self.conversation() else {
             return Vec::new();
         };
         match tab.running() {
@@ -1103,7 +1281,7 @@ impl Desk {
     /// Picks option `digit` of the decision shown.
     fn decide(&mut self, digit: char) -> Option<Vec<Effect>> {
         let index = usize::try_from(digit.to_digit(10)?).ok()?.checked_sub(1)?;
-        self.tab()?.asking()?;
+        self.conversation()?.asking()?;
         Some(self.decide_option(index, true))
     }
 
@@ -1112,7 +1290,7 @@ impl Desk {
     /// not sent already.
     fn decide_option(&mut self, index: usize, by_number: bool) -> Vec<Effect> {
         let now = self.now;
-        let Some(tab) = self.tab() else {
+        let Some(tab) = self.conversation() else {
             return Vec::new();
         };
         let Some(approval) = tab.asking() else {
@@ -1148,31 +1326,9 @@ impl Desk {
         self.now = now;
     }
 
-    fn sessions_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let order = self.order();
-        let at = self
-            .selected
-            .and_then(|id| order.iter().position(|o| *o == id));
-        let pick = |at: Option<usize>| at.and_then(|i| order.get(i).copied());
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = pick(at.map(|i| i.saturating_sub(1)).or(Some(0))).or(self.selected);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let next = at.map_or(0, |i| (i + 1).min(order.len().saturating_sub(1)));
-                self.selected = pick(Some(next)).or(self.selected);
-            }
-            KeyCode::Home | KeyCode::Char('g') => self.selected = order.first().copied(),
-            KeyCode::End | KeyCode::Char('G') => self.selected = order.last().copied(),
-            KeyCode::Enter if self.selected.is_some() => self.focus = Focus::Input,
-            _ => {}
-        }
-        Vec::new()
-    }
-
     fn timeline_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let laid = self.shown;
-        let Some(tab) = self.tab_mut() else {
+        let Some(tab) = self.conversation_mut() else {
             return Vec::new();
         };
         let last = tab.view.timeline.len().checked_sub(1);
@@ -1230,7 +1386,10 @@ impl Desk {
 
     fn input_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let focus = &mut self.focus;
-        let Some(tab) = self.selected.and_then(|id| self.tabs.get_mut(&id)) else {
+        let Leaf::Conversation(id) = self.panes.leaf() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.sessions.get_mut(&id) else {
             return Vec::new();
         };
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1281,14 +1440,14 @@ impl Desk {
     fn search_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(search) = &mut self.search else {
-            self.focus = Focus::Sessions;
+            self.close_sheet();
             return Vec::new();
         };
         match key.code {
             KeyCode::Char('q') if ctrl => self.leave(),
             KeyCode::Esc => {
                 self.search = None;
-                self.focus = Focus::Sessions;
+                self.close_sheet();
             }
             KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
             KeyCode::Down => {
@@ -1320,17 +1479,19 @@ impl Desk {
 
     /// Shows the message `hit` found, in its session's timeline.
     fn open_hit(&mut self, hit: &SearchHit) {
-        let Some(tab) = self.tabs.get_mut(&hit.session) else {
-            return self.trouble("that session is no longer on this host".to_owned());
+        let Some(tab) = self.sessions.get_mut(&hit.session) else {
+            self.trouble("that session is no longer on this host".to_owned());
+            return;
         };
         tab.cursor = tab
             .view
             .timeline
             .iter()
             .position(|item| matches!(item, TimelineItem::Message(m) if m.id == hit.message));
-        self.selected = Some(hit.session);
-        self.focus = Focus::Timeline;
+        self.chosen = true;
         self.search = None;
+        self.panes.show(Leaf::Conversation(hit.session));
+        self.focus = Focus::Timeline;
     }
 
     /// What was typed for `session` and sent was not taken (`why`): it
@@ -1347,7 +1508,7 @@ impl Desk {
         why: &str,
         unknown: Option<PromptId>,
     ) -> Vec<Effect> {
-        if let Some(tab) = self.tabs.get_mut(&session) {
+        if let Some(tab) = self.sessions.get_mut(&session) {
             tab.in_flight.pop_front();
             let said = if let Some(id) = unknown {
                 tab.unknown = Some((id, draft.clone()));
@@ -1370,7 +1531,7 @@ impl Desk {
 
     /// What was sent for `session` was taken.
     pub fn delivered(&mut self, session: SessionId) {
-        if let Some(tab) = self.tabs.get_mut(&session) {
+        if let Some(tab) = self.sessions.get_mut(&session) {
             tab.in_flight.pop_front();
         }
     }
@@ -1380,7 +1541,7 @@ impl Desk {
     #[must_use]
     pub fn kept(&self) -> crate::kept::Kept {
         let mut sessions: Vec<(SessionId, crate::kept::Typed)> = self
-            .tabs
+            .sessions
             .iter()
             .map(|(id, tab)| {
                 (
@@ -1399,13 +1560,57 @@ impl Desk {
             .filter(|(_, typed)| !typed.draft.text.is_empty() || !typed.sending.is_empty())
             .collect();
         sessions.sort_by_key(|(id, _)| *id);
-        crate::kept::Kept { sessions }
+        crate::kept::Kept {
+            sessions,
+            layout: Some(crate::kept::Layout {
+                panes: self.panes.clone(),
+                sidebar: self.sidebar,
+                collapsed: self.collapsed.iter().cloned().collect(),
+            }),
+        }
     }
 
     /// Takes back what the desk kept when it last closed: each session's
     /// text goes into its editor once its log is read.
     pub fn restore(&mut self, kept: crate::kept::Kept) {
         self.restoring.extend(kept.sessions);
+        if let Some(layout) = kept.layout {
+            if let Some(panes) = layout.panes.mended() {
+                self.panes = panes;
+            }
+            self.sidebar = layout.sidebar;
+            self.collapsed = layout.collapsed.into_iter().collect();
+            self.keys_to_pane();
+            if self.panes.leaf() == Leaf::Empty {
+                self.focus = Focus::Sidebar;
+            }
+        }
+    }
+
+    /// The host read through, with nothing chosen and nothing shown: the
+    /// session waiting longest for a decision shows, else the one touched
+    /// last. Nothing moves once chosen by hand.
+    fn choose_first(&mut self) {
+        if self.chosen || self.panes.leaves.values().any(|l| *l != Leaf::Empty) {
+            return;
+        }
+        let first = self.waiting_sessions().first().copied().or_else(|| {
+            self.sessions
+                .iter()
+                .filter(|(_, c)| !c.gone)
+                .max_by_key(|(id, c)| (c.touched, **id))
+                .map(|(id, _)| *id)
+        });
+        if let Some(session) = first {
+            self.panes.show(Leaf::Conversation(session));
+            self.side = Some(Row::Session(session));
+            // The keys go to it, to its decision if one waits, unless they
+            // are on something else.
+            if self.focus == Focus::Sidebar {
+                self.focus = Focus::Decision;
+                self.focus = self.fitting(Focus::Decision);
+            }
+        }
     }
 
     /// Puts what was kept for `session` into its editor.
@@ -1413,7 +1618,7 @@ impl Desk {
         let Some(typed) = self.restoring.remove(&session) else {
             return;
         };
-        let Some(tab) = self.tabs.get_mut(&session) else {
+        let Some(tab) = self.sessions.get_mut(&session) else {
             return;
         };
         tab.input.put_back(typed.draft);
@@ -1423,10 +1628,13 @@ impl Desk {
         }
         if sent {
             let title = tab.title();
-            self.trouble(format!(
-                "“{title}”: what was being sent when the desktop closed is back in the \
-                 input; it may have been sent"
-            ));
+            self.trouble_in(
+                crate::troubles::Scope::Session(session),
+                format!(
+                    "“{title}”: what was being sent when the desktop closed is back in the \
+                     input; it may have been sent"
+                ),
+            );
         }
     }
 
@@ -1468,121 +1676,49 @@ impl Desk {
         search.cursor = search.cursor.min(search.hits.len().saturating_sub(1));
     }
 
-    /// The modes of the watched terminal's screen.
     fn modes(&self) -> core_schema::term::TermModes {
-        self.shell.as_ref().and_then(|s| s.screen.as_ref()).map_or(
-            core_schema::term::TermModes {
-                bits: 0,
-                kitty_keyboard: 0,
-            },
-            |screen| screen.modes,
-        )
+        self.focused_term()
+            .and_then(|term| self.screens.get(&term))
+            .and_then(|s| s.screen.as_ref())
+            .map_or(
+                core_schema::term::TermModes {
+                    bits: 0,
+                    kitty_keyboard: 0,
+                },
+                |screen| screen.modes,
+            )
     }
 
-    /// Where the terminal list's cursor is, counting "new shell" last.
-    #[must_use]
-    pub fn term_row(&self) -> usize {
-        match self.term_pick {
-            TermPick::Existing(id) => self
-                .terms
-                .iter()
-                .position(|t| t.id == id)
-                .unwrap_or(self.terms.len()),
-            TermPick::New => self.terms.len(),
-            TermPick::Gone(row) => row.min(self.terms.len()),
-        }
-    }
-
-    fn pick_row(&mut self, row: usize) {
-        self.term_pick = self
-            .terms
-            .get(row)
-            .map_or(TermPick::New, |t| TermPick::Existing(t.id));
-    }
-
-    fn terminals_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let last = self.terms.len();
-        let row = self.term_row();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.pick_row(row.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => self.pick_row((row + 1).min(last)),
-            KeyCode::Home | KeyCode::Char('g') => self.pick_row(0),
-            KeyCode::End | KeyCode::Char('G') => self.pick_row(last),
-            KeyCode::Enter if matches!(self.term_pick, TermPick::Gone(_)) => {}
-            KeyCode::Enter => {
-                let TermPick::Existing(picked) = self.term_pick else {
-                    // One shell asked for at a time.
-                    if self.starting {
-                        return Vec::new();
-                    }
-                    self.starting = true;
-                    return vec![Effect::RunShell];
-                };
-                let Some(info) = self.terms.iter().find(|t| t.id == picked) else {
-                    return Vec::new();
-                };
-                // A finished terminal has nothing to watch; the list says
-                // how it ended.
-                if !Self::is_live(info) {
-                    return Vec::new();
-                }
-                let term = info.id;
-                self.focus = Focus::Shell;
-                if self
-                    .shell
-                    .as_ref()
-                    .is_some_and(|s| s.term == term && s.ended.is_none())
-                {
-                    return Vec::new();
-                }
-                self.shell = Some(Shell {
-                    term,
-                    screen: None,
-                    ended: None,
-                    images: Vec::new(),
-                });
-                return vec![Effect::Attach(term)];
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
-    fn shell_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char(']' | '5')) {
-            self.focus = Focus::Terminals;
+    pub(crate) fn shell_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(term) = self.focused_term().filter(|_| self.shell_ready()) else {
             return Vec::new();
-        }
-        if !self.shell_ready() {
-            return Vec::new();
-        }
+        };
         match terminal_key(key) {
-            Some((key, mods)) => vec![Effect::ShellInput(keys::encode(key, mods, self.modes()))],
+            Some((key, mods)) => vec![Effect::ShellInput {
+                term,
+                bytes: keys::encode(key, mods, self.modes()),
+            }],
             None => Vec::new(),
         }
     }
 
-    /// Whether keys can go to the watched terminal: it is shown, still
-    /// watched, and its screen is in (so its modes are known).
     #[must_use]
     pub fn shell_ready(&self) -> bool {
-        self.pane == Pane::Terminals
+        self.focus == Focus::Shell
             && self
-                .shell
-                .as_ref()
+                .focused_term()
+                .and_then(|term| self.screens.get(&term))
                 .is_some_and(|s| s.ended.is_none() && s.screen.is_some())
     }
 
-    /// Takes in what the terminals said.
     pub fn terms_news(&mut self, news: News) -> Vec<Effect> {
-        let before = self.term_row();
-        let was_empty = self.terms.is_empty();
         match news {
             News::Listed(mut all) => {
                 all.sort_by_key(|t| t.id);
                 self.terms = all;
+                self.terms_listed = true;
                 self.terms_unavailable = None;
+                self.recovered(crate::troubles::Scope::Terminals);
             }
             News::Changed(info) => match self.terms.binary_search_by_key(&info.id, |t| t.id) {
                 Ok(at) => self.terms[at] = info,
@@ -1595,62 +1731,42 @@ impl Desk {
                 if let Err(at) = self.terms.binary_search_by_key(&term, |t| t.id) {
                     self.terms.insert(at, info);
                 }
-                let asked_here = std::mem::take(&mut self.starting)
-                    && self.pane == Pane::Terminals
-                    && self.focus == Focus::Terminals
-                    && self.term_pick == TermPick::New;
-                // Started while the user went elsewhere: it is listed, and
-                // never takes the keys of what they look at now.
-                if !asked_here {
-                    return Vec::new();
+                // It goes to the pane it was asked for, if that still waits
+                // for it; it takes the keys only if they are on that pane,
+                // so it never takes the keys of what is looked at now.
+                if let Some(pane) = self.starting.take()
+                    && self.panes.leaves.get(&pane) == Some(&Leaf::Empty)
+                {
+                    self.panes.leaves.insert(pane, Leaf::Terminal(term));
+                    if self.panes.focused() == pane && self.focus == Focus::Blank {
+                        self.focus = Focus::Shell;
+                    }
                 }
-                self.term_pick = TermPick::Existing(term);
-                self.focus = Focus::Shell;
-                self.shell = Some(Shell {
-                    term,
-                    screen: None,
-                    ended: None,
-                    images: Vec::new(),
-                });
-                return vec![Effect::Attach(term)];
             }
             News::Failed(why) => {
-                self.starting = false;
-                self.trouble(why);
+                self.starting = None;
+                self.trouble_in(crate::troubles::Scope::Terminals, why);
             }
-            News::Detached { term, why } => {
-                if let Some(shell) = self.shell.as_mut().filter(|s| s.term == term) {
+            News::Detached { term, attach, why } => {
+                if let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) {
                     shell.ended = Some(why);
-                    if self.focus == Focus::Shell {
-                        self.focus = Focus::Terminals;
-                    }
                 }
             }
             // The engine's business: the screen comes as `screen`.
             News::Output(..) | News::Repaint(..) | News::Resized { .. } => {}
         }
-        if let TermPick::Existing(id) = self.term_pick
-            && !self.terms.iter().any(|t| t.id == id)
-        {
-            self.term_pick = TermPick::Gone(before);
-        }
-        // The first terminals listed: the cursor starts on the first.
-        if was_empty && self.term_pick == TermPick::New && !self.starting {
-            self.pick_row(0);
-        }
+        self.settle();
         Vec::new()
     }
 
-    /// The watched terminal's screen now.
     pub fn screen(&mut self, term: TermId, screen: TermSnapshot) {
-        if let Some(shell) = self.shell.as_mut().filter(|s| s.term == term) {
+        if let Some(shell) = self.screens.get_mut(&term) {
             shell.screen = Some(screen);
         }
     }
 
-    /// Where the images of `term`'s screen go.
     pub fn screen_images(&mut self, term: TermId, images: Vec<crate::outer::ImageCells>) {
-        if let Some(shell) = self.shell.as_mut().filter(|s| s.term == term) {
+        if let Some(shell) = self.screens.get_mut(&term) {
             shell.images = images;
         }
     }

@@ -16,7 +16,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::highlight::Highlighter;
+use crate::layout::Split;
 use crate::model::{Desk, Effect, Focus};
+use crate::panes::Leaf;
+use crate::troubles::Scope;
 use crate::view::border;
 
 /// How far a patch scrolls with one page key.
@@ -58,9 +61,10 @@ pub struct Shown {
 }
 
 impl Desk {
-    /// Shows the selected session's changes, if it has any to read.
+    /// Shows the focused session's changes in a pane beside it, or where
+    /// they already show, if it has any to read.
     pub(crate) fn open_changes(&mut self) -> Vec<Effect> {
-        let Some(tab) = self.tab() else {
+        let Some(tab) = self.selected().and_then(|id| self.sessions.get(&id)) else {
             return Vec::new();
         };
         let closed = match tab.view.state.get(&StateKey::Closed) {
@@ -70,25 +74,40 @@ impl Desk {
         let session = tab.origin.session;
         match tab.origin.workspace.changes_source(closed) {
             Ok(source) => {
-                self.changes = Some(Changes {
-                    session,
-                    source,
-                    asked: 0,
-                    listing: Listing::Asking,
-                    cursor: 0,
-                    patch: None,
-                });
+                let leaf = Leaf::Changes(session);
+                let shown = self.panes.find(leaf).is_some();
+                if !shown {
+                    self.panes.split(Split::Columns);
+                    self.changes.insert(
+                        session,
+                        Changes {
+                            session,
+                            source,
+                            asked: 0,
+                            listing: Listing::Asking,
+                            cursor: 0,
+                            patch: None,
+                        },
+                    );
+                }
+                self.panes.show(leaf);
                 self.focus = Focus::Changes;
-                self.list_changes()
+                if shown {
+                    Vec::new()
+                } else {
+                    self.list_changes(session)
+                }
             }
             Err(NoChanges::NotARepository) => {
-                self.trouble(
+                self.trouble_in(
+                    Scope::Session(session),
                     "This session works in no repository: it has no changes to show.".to_owned(),
                 );
                 Vec::new()
             }
             Err(NoChanges::Discarded) => {
-                self.trouble(
+                self.trouble_in(
+                    Scope::Session(session),
                     "This session's worktree was discarded, and its changes with it.".to_owned(),
                 );
                 Vec::new()
@@ -97,10 +116,10 @@ impl Desk {
     }
 
     /// Lists the changes as they are now.
-    fn list_changes(&mut self) -> Vec<Effect> {
+    fn list_changes(&mut self, session: SessionId) -> Vec<Effect> {
         self.asked += 1;
         let asked = self.asked;
-        let Some(changes) = &mut self.changes else {
+        let Some(changes) = self.changes.get_mut(&session) else {
             return Vec::new();
         };
         changes.asked = asked;
@@ -119,9 +138,10 @@ impl Desk {
         asked: u64,
         listed: Result<(String, Vec<FileChange>), String>,
     ) -> Vec<Effect> {
-        let Some(changes) = self.changes.as_mut().filter(|c| c.asked == asked) else {
+        let Some(changes) = self.changes.values_mut().find(|c| c.asked == asked) else {
             return Vec::new();
         };
+        let session = changes.session;
         // The cursor stays on the file it was on, if it is still there.
         let on = changes.file().map(|f| f.path.clone());
         changes.listing = match listed {
@@ -134,14 +154,14 @@ impl Desk {
             Err(why) => Listing::Failed(why),
         };
         changes.patch = None;
-        self.read_patch()
+        self.read_patch(session)
     }
 
     /// Reads the patch of the file under the cursor.
-    fn read_patch(&mut self) -> Vec<Effect> {
+    fn read_patch(&mut self, session: SessionId) -> Vec<Effect> {
         self.asked += 1;
         let asked = self.asked;
-        let Some(changes) = &mut self.changes else {
+        let Some(changes) = self.changes.get_mut(&session) else {
             return Vec::new();
         };
         let Listing::Listed { at, files } = &changes.listing else {
@@ -170,9 +190,9 @@ impl Desk {
     pub fn patched(&mut self, asked: u64, patch: Result<(String, bool), String>) {
         if let Some(shown) = self
             .changes
-            .as_mut()
-            .and_then(|c| c.patch.as_mut())
-            .filter(|p| p.asked == asked)
+            .values_mut()
+            .filter_map(|c| c.patch.as_mut())
+            .find(|p| p.asked == asked)
         {
             shown.text = Some(patch);
         }
@@ -180,8 +200,10 @@ impl Desk {
 
     pub(crate) fn changes_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let Some(changes) = &mut self.changes else {
-            self.focus = Focus::Sessions;
+        let Some(session) = self.selected() else {
+            return Vec::new();
+        };
+        let Some(changes) = self.changes.get_mut(&session) else {
             return Vec::new();
         };
         let files = match &changes.listing {
@@ -207,23 +229,24 @@ impl Desk {
         };
         match key.code {
             KeyCode::Char('q') if ctrl => self.leave(),
+            // The pane closes; its session stays where it shows.
             KeyCode::Esc => {
-                self.changes = None;
-                self.focus = Focus::Sessions;
+                self.panes.close();
+                self.keys_to_pane();
             }
             KeyCode::Up | KeyCode::Char('k') if changes.cursor > 0 => {
                 changes.cursor -= 1;
-                return self.read_patch();
+                return self.read_patch(session);
             }
             KeyCode::Down | KeyCode::Char('j') if changes.cursor + 1 < files => {
                 changes.cursor += 1;
-                return self.read_patch();
+                return self.read_patch(session);
             }
             KeyCode::PageDown | KeyCode::Char(' ') => scroll(changes, true),
             KeyCode::Char('d') if ctrl => scroll(changes, true),
             KeyCode::PageUp => scroll(changes, false),
             KeyCode::Char('u') if ctrl => scroll(changes, false),
-            KeyCode::Char('r') => return self.list_changes(),
+            KeyCode::Char('r') => return self.list_changes(session),
             _ => {}
         }
         Vec::new()
@@ -246,8 +269,9 @@ pub(crate) fn draw(
     changes: &Changes,
     area: Rect,
     highlighter: &mut Highlighter,
+    focused: bool,
 ) {
-    let block = Block::bordered().border_style(border(true));
+    let block = Block::bordered().border_style(border(focused));
     let files = match &changes.listing {
         Listing::Asking => {
             frame.render_widget(

@@ -9,16 +9,21 @@
 //! - [`kept`]: what the desk keeps between runs.
 
 pub mod changes;
+pub mod commands;
 pub mod diff;
 pub mod feed;
 pub mod highlight;
 pub mod input;
 pub mod kept;
+pub mod layout;
 pub mod markdown;
 pub mod model;
 pub mod outer;
+pub mod panes;
 pub mod shells;
+pub mod sidebar;
 pub mod terminal;
 pub mod text;
+pub mod troubles;
 pub mod view;
 pub mod wrap;

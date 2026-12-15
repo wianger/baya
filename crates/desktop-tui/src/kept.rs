@@ -1,6 +1,6 @@
 //! What the desk keeps between runs, beside the host's data: the text typed
-//! for each session and not yet sent, and what was being sent when it
-//! closed. Written whole each time it changes, by replacing the file, so a
+//! for each session and not yet sent, what was being sent when it closed,
+//! and how its tabs and panes were laid out. Written whole each time it changes, by replacing the file, so a
 //! crash leaves the last whole copy; nothing in it decides anything on the
 //! host.
 
@@ -11,6 +11,7 @@ use core_schema::ids::SessionId;
 use serde::{Deserialize, Serialize};
 
 use crate::input::Draft;
+use crate::panes::Panes;
 
 /// One session's kept text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,15 +22,26 @@ pub struct Typed {
     pub sending: Vec<Draft>,
 }
 
+/// How the desk was laid out: restored, it only arranges; a pane whose
+/// session or terminal is gone says so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layout {
+    pub panes: Panes,
+    pub sidebar: bool,
+    /// Folders folded away, by key.
+    pub collapsed: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub sessions: Vec<(SessionId, Typed)>,
+    pub layout: Option<Layout>,
 }
 
 /// Where the desk keeps it under the host's data directory `root`.
 #[must_use]
 pub fn path(root: &Path) -> PathBuf {
-    root.join("desktop").join("drafts")
+    root.join("desktop").join("kept")
 }
 
 /// What was kept under `root`: nothing, the first time.
@@ -39,8 +51,12 @@ pub fn path(root: &Path) -> PathBuf {
 pub fn read(root: &Path) -> Result<Kept, String> {
     let path = path(root);
     match std::fs::read(&path) {
-        Ok(bytes) => core_schema::codec::decode(&bytes)
-            .map_err(|e| format!("{}: not kept text ({e}); left as it is", path.display())),
+        Ok(bytes) => core_schema::codec::decode(&bytes).map_err(|e| {
+            format!(
+                "{}: not what the desk keeps ({e}); left as it is",
+                path.display()
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -55,7 +71,7 @@ pub fn write(root: &Path, kept: &Kept) -> Result<(), String> {
     let dir = path.parent().unwrap_or(root);
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::create_dir_all(dir).map_err(failed)?;
-    let draft = dir.join(format!("drafts.{}.new", std::process::id()));
+    let draft = dir.join(format!("kept.{}.new", std::process::id()));
     let written = std::fs::File::create(&draft).and_then(|mut file| {
         file.write_all(&core_schema::codec::encode(kept))?;
         file.sync_all()
@@ -89,10 +105,19 @@ mod tests {
                     }],
                 },
             )],
+            layout: Some(Layout {
+                panes: Panes::default(),
+                sidebar: false,
+                collapsed: vec!["/src/collie".to_owned()],
+            }),
         };
         write(dir.path(), &kept).unwrap();
         assert_eq!(read(dir.path()), Ok(kept));
         std::fs::write(path(dir.path()), b"\xff\xff\xff").unwrap();
-        assert!(read(dir.path()).unwrap_err().contains("not kept text"));
+        assert!(
+            read(dir.path())
+                .unwrap_err()
+                .contains("not what the desk keeps")
+        );
     }
 }

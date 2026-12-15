@@ -14,11 +14,25 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::highlight::Highlighter;
-use crate::model::{Desk, Focus, Fold, Pane, Picker, Search, Tab, Worker};
+use crate::layout::PaneId;
+use crate::model::{Conversation, Desk, Focus, Fold, Picker, Search, Worker};
+use crate::panes::Leaf;
 use crate::{diff, markdown, text};
 
-/// The session list's width, borders included.
-const SESSIONS_WIDTH: u16 = 34;
+/// The narrowest and widest the sidebar is beside the panes.
+const SIDEBAR_LEAST: u16 = 24;
+const SIDEBAR_MOST: u16 = 34;
+/// The narrowest screen the sidebar shows beside the panes on; on a
+/// narrower one it shows alone while it has the keys.
+const SIDEBAR_ROOM: u16 = 72;
+/// The smallest pane worth drawing beside others: smaller, only the
+/// focused one shows.
+const PANE_LEAST: (u16, u16) = (24, 6);
+/// The smallest screen drawn at all.
+const SCREEN_LEAST: (u16, u16) = (20, 5);
+/// A conversation pane shorter than this drops its borders and header,
+/// and its editor is one row.
+const COMPACT_BELOW: u16 = 10;
 /// The most rows the prompt editor grows to.
 const INPUT_ROWS: usize = 8;
 /// Lines of a folded terminal's output that still show.
@@ -33,8 +47,12 @@ pub struct Painter {
     items: std::collections::HashMap<String, Laid>,
     /// The items drawn this frame; the rest are forgotten after it.
     drawn: std::collections::HashSet<String>,
-    /// The cells the shell pane had for its terminal at the last frame.
-    pub shell_size: Option<(u16, u16)>,
+    /// The cells each terminal's pane had at the last frame.
+    pub shell_sizes: std::collections::BTreeMap<core_schema::ids::TermId, (u16, u16)>,
+    /// The pane being drawn is the focused one.
+    here: bool,
+    /// The conversation being drawn is too short for borders.
+    compact: bool,
     /// How the timeline's cursor item lay at the last frame.
     pub shown: Option<crate::model::Shown>,
     /// The decision drawn whole at the last frame.
@@ -59,7 +77,7 @@ fn item_key(session: core_schema::ids::SessionId, item: &TimelineItem) -> String
 }
 
 impl Painter {
-    fn item(&mut self, tab: &Tab, item: &TimelineItem, width: u16) -> &[Line<'static>] {
+    fn item(&mut self, tab: &Conversation, item: &TimelineItem, width: u16) -> &[Line<'static>] {
         let key = item_key(tab.origin.session, item);
         let unfolded = fold_of(item).is_some_and(|f| tab.is_unfolded(&f));
         let fresh = self
@@ -102,44 +120,228 @@ fn fold_of(item: &TimelineItem) -> Option<Fold> {
 }
 
 pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
-    let [main, footer] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    let [list, session] =
-        Layout::horizontal([Constraint::Length(SESSIONS_WIDTH), Constraint::Fill(1)]).areas(main);
-    painter.shell_size = None;
+    painter.shell_sizes.clear();
     painter.shown = None;
     painter.offered = None;
-    if desk.pane == Pane::Terminals {
-        crate::terminal::list(frame, desk, list);
-        painter.shell_size = crate::terminal::pane(frame, desk, session);
-        self::footer(frame, desk, footer);
+    let area = frame.area();
+    if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Too small to show anything. {} q quits.",
+                desk.prefix_label()
+            ))
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+            area,
+        );
         painter.sweep();
         return;
     }
-    sessions(frame, desk, list);
-    if let Some(changes) = &desk.changes {
-        crate::changes::draw(frame, changes, session, &mut painter.highlighter);
-        self::footer(frame, desk, footer);
-        painter.sweep();
-        return;
+    let strip = desk.strip();
+    let [body, strip_area, footer] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(strip.is_some())),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let beside = (desk.sidebar && body.width >= SIDEBAR_ROOM)
+        .then(|| (body.width / 4).clamp(SIDEBAR_LEAST, SIDEBAR_MOST));
+    match beside {
+        Some(width) => {
+            let [side, panes] =
+                Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(body);
+            crate::sidebar::draw(frame, desk, side);
+            self::panes(frame, desk, panes, painter);
+        }
+        // No room for both: the sidebar alone while it has the keys.
+        None if desk.focus == Focus::Sidebar => crate::sidebar::draw(frame, desk, body),
+        None => panes(frame, desk, body, painter),
     }
-    if let Some(search) = &desk.search {
-        self::search(frame, desk, search, session);
-        self::footer(frame, desk, footer);
-        painter.sweep();
-        return;
-    }
-    match desk.tab() {
-        Some(tab) => self::session(frame, desk, tab, session, painter),
-        None => frame.render_widget(
-            Paragraph::new("No sessions on this host yet.")
-                .dim()
-                .block(Block::bordered()),
-            session,
-        ),
+    if let Some(trouble) = strip {
+        let mut text = trouble.text.clone();
+        if trouble.count > 1 {
+            text = format!("{text} (×{})", trouble.count);
+        }
+        let tail = format!("  {} . dismiss · e all", desk.prefix_label());
+        let room = usize::from(strip_area.width).saturating_sub(tail.chars().count());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(crate::wrap::head(&text, room)).fg(Color::Red),
+                Span::raw(tail).dim(),
+            ])),
+            strip_area,
+        );
     }
     self::footer(frame, desk, footer);
     painter.sweep();
+}
+
+/// The panes of the active tab in `area`, or the sheet over them.
+fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
+    match desk.focus {
+        Focus::Search => {
+            if let Some(search) = &desk.search {
+                self::search(frame, desk, search, area);
+                return;
+            }
+        }
+        Focus::Commands => {
+            if let Some(commands) = &desk.commands {
+                crate::commands::draw(frame, desk, commands, area);
+                return;
+            }
+        }
+        Focus::Troubles => {
+            crate::troubles::draw(frame, desk, area);
+            return;
+        }
+        _ => {}
+    }
+    let tab = desk.panes.tab();
+    let focused = tab.focused;
+    let laid = |area: Rect| {
+        if tab.zoomed {
+            vec![(focused, area)]
+        } else {
+            tab.tree.rects(area)
+        }
+    };
+    // Several panes, one too small: only the focused one shows.
+    let crowded = |rects: &[(PaneId, Rect)]| {
+        rects.len() > 1
+            && rects
+                .iter()
+                .any(|(_, r)| r.width < PANE_LEAST.0 || r.height < PANE_LEAST.1)
+    };
+    let mut rects = laid(area);
+    let bar = desk.panes.tabs.len() > 1 || tab.zoomed || crowded(&rects);
+    let area = if bar {
+        let [bar_area, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        rects = laid(rest);
+        let alone = crowded(&rects);
+        tabs_bar(frame, desk, bar_area, alone);
+        if alone {
+            rects = vec![(focused, rest)];
+        }
+        rest
+    } else {
+        area
+    };
+    let _ = area;
+    for (pane, rect) in rects {
+        painter.here = pane == focused;
+        let leaf = desk.panes.leaves.get(&pane).copied().unwrap_or(Leaf::Empty);
+        self::leaf(frame, desk, pane, leaf, rect, painter);
+    }
+    painter.here = false;
+}
+
+/// What a tab is called: what its focused pane shows.
+fn tab_name(desk: &Desk, tab: &crate::panes::Tab) -> String {
+    match desk.panes.leaves.get(&tab.focused) {
+        Some(Leaf::Conversation(id)) => desk
+            .sessions
+            .get(id)
+            .map_or_else(|| "gone".to_owned(), Conversation::title),
+        Some(Leaf::Terminal(term)) => desk
+            .terms
+            .iter()
+            .find(|t| t.id == *term)
+            .map_or_else(|| "terminal".to_owned(), crate::sidebar::term_name),
+        Some(Leaf::Changes(_)) => "changes".to_owned(),
+        Some(Leaf::Empty) | None => "empty".to_owned(),
+    }
+}
+
+/// The tabs, and how the active one shows: zoomed, or one pane at a time
+/// because the screen is too small for its panes.
+fn tabs_bar(frame: &mut Frame, desk: &Desk, area: Rect, alone: bool) {
+    let room = usize::from(area.width) / desk.panes.tabs.len().max(1);
+    let mut spans = Vec::new();
+    for (at, tab) in desk.panes.tabs.iter().enumerate() {
+        let name = crate::wrap::head(&tab_name(desk, tab), room.saturating_sub(5).max(1));
+        let label = format!(" {} {name} ", at + 1);
+        spans.push(if at == desk.panes.active {
+            Span::raw(label).reversed()
+        } else {
+            Span::raw(label).dim()
+        });
+    }
+    let tab = desk.panes.tab();
+    let count = tab.tree.panes().len();
+    if count > 1 && (tab.zoomed || alone) {
+        let at = tab
+            .tree
+            .panes()
+            .iter()
+            .position(|p| *p == tab.focused)
+            .map_or(1, |i| i + 1);
+        let why = if tab.zoomed {
+            "zoomed"
+        } else {
+            "too small for all"
+        };
+        spans.push(Span::raw(format!(" pane {at} of {count} · {why} ")).fg(Color::Yellow));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// One pane, showing `leaf`.
+fn leaf(
+    frame: &mut Frame,
+    desk: &Desk,
+    pane: PaneId,
+    leaf: Leaf,
+    area: Rect,
+    painter: &mut Painter,
+) {
+    let keys_here = painter.here && !desk.focus.is_sheet() && desk.focus != Focus::Sidebar;
+    let note = |frame: &mut Frame, text: String| {
+        frame.render_widget(
+            Paragraph::new(text)
+                .dim()
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .block(Block::bordered().border_style(border(keys_here))),
+            area,
+        );
+    };
+    match leaf {
+        Leaf::Conversation(id) => match desk.sessions.get(&id) {
+            Some(conversation) => session(frame, desk, conversation, area, painter),
+            None => note(
+                frame,
+                format!(
+                    "This session is no longer on this host. {} x closes the pane.",
+                    desk.prefix_label()
+                ),
+            ),
+        },
+        Leaf::Terminal(term) => {
+            if let Some(size) = crate::terminal::pane(frame, desk, term, area, keys_here) {
+                painter.shell_sizes.insert(term, size);
+            }
+        }
+        Leaf::Changes(id) => match desk.changes.get(&id) {
+            Some(changes) => {
+                crate::changes::draw(frame, changes, area, &mut painter.highlighter, keys_here);
+            }
+            None => note(frame, "These changes are no longer read.".to_owned()),
+        },
+        Leaf::Empty => {
+            let text = if desk.starting == Some(pane) {
+                "Starting a shell…".to_owned()
+            } else if !desk.scanned {
+                "Reading sessions…".to_owned()
+            } else {
+                format!(
+                    "Nothing here yet. Choose a session or shell in the sidebar ({p} s), \
+                     or start a shell here ({p} t). {p} ? lists every command.",
+                    p = desk.prefix_label()
+                )
+            };
+            note(frame, text);
+        }
+    }
 }
 
 pub(crate) fn border(focused: bool) -> Style {
@@ -148,81 +350,6 @@ pub(crate) fn border(focused: bool) -> Style {
     } else {
         Style::new().fg(Color::DarkGray)
     }
-}
-
-/// How many hex digits of a run's ID name it in the list.
-const RUN_SHOWN: usize = 6;
-
-fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
-    let order = desk.order();
-    let items: Vec<ListItem> = order
-        .iter()
-        .map(|id| {
-            let tab = &desk.tabs[id];
-            let (mark, color) = if tab.asking().is_some() {
-                ("!", Color::Yellow)
-            } else if tab.running().is_some() {
-                ("●", Color::Green)
-            } else if tab.interrupted() {
-                ("×", Color::Red)
-            } else if tab.worker == Worker::Stopped {
-                ("·", Color::DarkGray)
-            } else {
-                ("○", Color::Gray)
-            };
-            let title = tab.title();
-            let title = if title.is_empty() {
-                "(untitled)".to_owned()
-            } else {
-                title
-            };
-            let place = std::path::Path::new(&tab.origin.workspace.path)
-                .file_name()
-                .map_or_else(
-                    || tab.origin.workspace.path.clone(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!("{mark} "), Style::new().fg(color).bold()),
-                    Span::raw(title),
-                ]),
-                Line::from(match &tab.origin.run {
-                    // A member of a parallel run: its run, shortly, and which sample it is.
-                    Some(member) => {
-                        let text = member.text();
-                        format!(
-                            "  {} · {place} · run {}/{}",
-                            tab.origin.agent,
-                            &text[..RUN_SHOWN],
-                            u16::from(member.ordinal) + 1
-                        )
-                    }
-                    None => format!("  {} · {place}", tab.origin.agent),
-                })
-                .dim(),
-            ])
-        })
-        .collect();
-    let selected = desk
-        .selected
-        .and_then(|id| order.iter().position(|o| *o == id));
-    let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(match desk.waiting() {
-                    0 => Line::from(" Sessions "),
-                    n => Line::from(vec![
-                        Span::raw(" Sessions · "),
-                        Span::raw(format!("{n} waiting ")).fg(Color::Yellow),
-                    ]),
-                })
-                .border_style(border(desk.focus == Focus::Sessions)),
-        )
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(Line::from("▌").fg(Color::Cyan));
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
@@ -265,7 +392,7 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
         .hits
         .iter()
         .map(|hit| {
-            let title = desk.tabs.get(&hit.session).map_or_else(
+            let title = desk.sessions.get(&hit.session).map_or_else(
                 || "(no longer on this host)".to_owned(),
                 |tab| {
                     let title = tab.title();
@@ -312,10 +439,17 @@ fn marked(text: &str, wanted: &str) -> Vec<Span<'static>> {
     spans
 }
 
-fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
+fn session(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, painter: &mut Painter) {
+    let compact = area.height < COMPACT_BELOW;
+    painter.compact = compact;
+    // The editor's own cells: inside its borders, or after its marker.
     let inner_width = area.width.saturating_sub(2).max(1);
     let input = tab.input.layout(usize::from(inner_width));
-    let input_rows = input.rows.len().clamp(1, INPUT_ROWS);
+    let input_rows = if compact {
+        1
+    } else {
+        input.rows.len().clamp(1, INPUT_ROWS)
+    };
     let asking = tab.asking().map(|a| approval(a, desk.now, inner_width));
     // The decision takes what it needs, up to three fifths of the pane;
     // past that it scrolls.
@@ -323,13 +457,19 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
     let asking_rows = asking
         .as_ref()
         .map_or(0, |a| (a.lines.len() + 2).min(most.max(3)));
+    let edges = if compact { 0 } else { 2 };
     let [header, timeline, asking_area, input_area] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(u16::from(!compact)),
         Constraint::Fill(1),
         Constraint::Length(u16::try_from(asking_rows).unwrap_or(u16::MAX)),
-        Constraint::Length(u16::try_from(input_rows + 2).unwrap_or(u16::MAX)),
+        Constraint::Length(u16::try_from(input_rows + edges).unwrap_or(u16::MAX)),
     ])
     .areas(area);
+    // A cell kept at its end, so a pane's header never runs into the next.
+    let header = Rect {
+        width: header.width.saturating_sub(1),
+        ..header
+    };
     frame.render_widget(Paragraph::new(self::header(tab, header.width)), header);
     self::timeline(frame, desk, tab, timeline, painter);
     if let Some(asked) = asking {
@@ -359,16 +499,28 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
         1 => format!("{hint}· sending… "),
         n => format!("{hint}· sending {n}… "),
     };
-    let focused = desk.focus == Focus::Input;
-    frame.render_widget(
-        Paragraph::new(rows).block(Block::bordered().title(hint).border_style(border(focused))),
-        input_area,
-    );
+    let focused = desk.focus == Focus::Input && painter.here;
+    if compact {
+        // One row after a marker, in the editor's colour when it has the
+        // keys.
+        let mut row = vec![Span::styled("› ", border(focused))];
+        if let Some(first) = rows.into_iter().next() {
+            row.extend(first.spans);
+        }
+        frame.render_widget(Paragraph::new(Line::from(row)), input_area);
+    } else {
+        frame.render_widget(
+            Paragraph::new(rows).block(Block::bordered().title(hint).border_style(border(focused))),
+            input_area,
+        );
+    }
     if focused {
         // At the end of a full row the cursor sits on its last cell.
         let column = input.cursor.1.min(usize::from(inner_width) - 1);
-        let x = input_area.x + 1 + u16::try_from(column).unwrap_or(0);
-        let y = input_area.y + 1 + u16::try_from(input.cursor.0 - first).unwrap_or(0);
+        // Past the border, or past the marker.
+        let x = input_area.x + if compact { 2 } else { 1 } + u16::try_from(column).unwrap_or(0);
+        let y =
+            input_area.y + u16::from(!compact) + u16::try_from(input.cursor.0 - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x, y));
         if let Some(picker) = desk
             .picker
@@ -458,7 +610,7 @@ fn picker(frame: &mut Frame, picker: &Picker, cursor: Position, bounds: Rect) {
         Paragraph::new(lines).block(
             Block::bordered()
                 .title(title)
-                .title_bottom(" ↑↓ · Tab picks · Esc ")
+                .title_bottom(" ↑↓ · Conversation picks · Esc ")
                 .border_style(Style::new().fg(Color::Cyan)),
         ),
         area,
@@ -504,7 +656,7 @@ fn file_line(hit: &host_files::Hit, picker: &Picker, marked: bool) -> Line<'stat
     Line::from(spans)
 }
 
-fn header(tab: &Tab, width: u16) -> Line<'static> {
+fn header(tab: &Conversation, width: u16) -> Line<'static> {
     let title = tab.title();
     let mut spans = vec![Span::styled(
         if title.is_empty() {
@@ -548,7 +700,7 @@ fn header(tab: &Tab, width: u16) -> Line<'static> {
 fn decision(
     frame: &mut Frame,
     desk: &Desk,
-    tab: &Tab,
+    tab: &Conversation,
     asked: Asked,
     area: Rect,
     painter: &mut Painter,
@@ -566,14 +718,14 @@ fn decision(
         (cursor + 1).saturating_sub(rows)
     };
     if rows > 0 {
-        painter.offered = Some(crate::model::Offered {
+        painter.offered = painter.here.then_some(crate::model::Offered {
             session: tab.origin.session,
             request: approval.request_id,
             fence: approval.fence_epoch,
             whole,
         });
     }
-    let focused = desk.focus == Focus::Decision;
+    let focused = desk.focus == Focus::Decision && painter.here;
     let title = match tab.asking_place() {
         Some((at, count)) if count > 1 => format!(" Decision {at} of {count} · ←→ "),
         _ => " Decision needed ".to_owned(),
@@ -619,7 +771,7 @@ fn kind(kind: &ApprovalKind) -> String {
 }
 
 /// How long until `until`, as of `now`, in words.
-fn left(now: UnixMillis, until: UnixMillis) -> Option<String> {
+pub(crate) fn left(now: UnixMillis, until: UnixMillis) -> Option<String> {
     let ms = until.0.checked_sub(now.0)?;
     Some(match ms / 1000 {
         s if s < 60 => format!("{s} s"),
@@ -674,9 +826,14 @@ fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
     Asked { lines, options }
 }
 
-fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
-    let focused = desk.focus == Focus::Timeline;
-    let mut block = Block::bordered().border_style(border(focused));
+fn timeline(frame: &mut Frame, desk: &Desk, tab: &Conversation, area: Rect, painter: &mut Painter) {
+    let focused = desk.focus == Focus::Timeline && painter.here;
+    let compact = painter.compact;
+    let mut block = if compact {
+        Block::new()
+    } else {
+        Block::bordered().border_style(border(focused))
+    };
     let inner = block.inner(area);
     let width = inner.width.saturating_sub(2).max(1);
     let mut lines: Vec<Line> = Vec::new();
@@ -733,14 +890,16 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut
         // The item under the cursor, bottom-aligned when it fits.
         (Some(_), Some((start, end))) => end.saturating_sub(height).min(start),
     };
-    painter.shown = cursor_span.map(|(start, end)| crate::model::Shown {
-        item: current,
-        lines: end - start,
-        height,
-    });
+    painter.shown = cursor_span
+        .filter(|_| painter.here)
+        .map(|(start, end)| crate::model::Shown {
+            item: current,
+            lines: end - start,
+            height,
+        });
     // What of the cursor's item is out of sight, on the border, so no line
     // is hidden for it.
-    if let Some((start, end)) = cursor_span {
+    if let Some((start, end)) = cursor_span.filter(|_| !compact) {
         let above = top.saturating_sub(start).min(end - start);
         let below = end.saturating_sub(top + height).min(end - start);
         if above > 0 {
@@ -761,7 +920,7 @@ fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut
 
 fn item(
     item: &TimelineItem,
-    tab: &Tab,
+    tab: &Conversation,
     width: u16,
     highlighter: &mut Highlighter,
     key: &str,
@@ -841,7 +1000,7 @@ fn status_color(status: &ToolStatus) -> Color {
 
 fn event(
     event: &Event,
-    tab: &Tab,
+    tab: &Conversation,
     width: u16,
     highlighter: &mut Highlighter,
 ) -> Vec<Line<'static>> {
@@ -924,7 +1083,7 @@ fn event(
 
 fn tool_call(
     call: &core_schema::event::ToolCallUpsert,
-    tab: &Tab,
+    tab: &Conversation,
     width: u16,
     highlighter: &mut Highlighter,
 ) -> Vec<Line<'static>> {
@@ -982,7 +1141,7 @@ fn tool_call(
 
 fn terminal(
     term: &core_schema::event::TerminalUpsert,
-    tab: &Tab,
+    tab: &Conversation,
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut lines = wrap(
@@ -1021,7 +1180,7 @@ fn terminal(
 }
 
 /// The label of the option a decision chose, as the request offered it.
-fn option_label(tab: &Tab, request: core_schema::ids::RequestId, option: &str) -> String {
+fn option_label(tab: &Conversation, request: core_schema::ids::RequestId, option: &str) -> String {
     tab.view
         .timeline
         .iter()
@@ -1052,44 +1211,111 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 }
 
 fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
-    if let Some(trouble) = desk.troubles.last() {
-        frame.render_widget(
-            Paragraph::new(Line::from(trouble.clone()).fg(Color::Red)),
-            area,
-        );
+    let prefix = desk.prefix_label();
+    // After the prefix: what the next key does.
+    if desk.prefixed {
+        let mut hints: Vec<(String, String)> = desk.prefix_hints();
+        hints.insert(0, (prefix.clone(), "then".to_owned()));
+        fit(frame, area, &hints, Style::new().fg(Color::Cyan));
         return;
     }
-    let hints = match desk.focus {
-        Focus::Sessions => "↑↓ choose · Enter write · Tab timeline",
-        Focus::Timeline => "↑↓ move · PgUp/PgDn ^u/^d scroll · Enter fold · y copy · Esc newest",
-        Focus::Input => "Enter send · Shift+Enter or Ctrl+J new line · Esc timeline",
-        Focus::Terminals => "↑↓ choose · Enter watch or start · Tab terminal · Ctrl+T agents",
-        Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",
-        Focus::Search => "Type to search every session · ↑↓ choose · Enter open · Esc close",
-        Focus::Changes => "↑↓ file · PgUp/PgDn ^u/^d scroll · r list again · Esc close",
-        Focus::Decision => "↑↓ option · Enter decide · ←→ other decisions · Esc timeline",
+    let pair = |keys: &str, what: &str| (keys.to_owned(), what.to_owned());
+    let mut hints: Vec<(String, String)> = match desk.focus {
+        Focus::Sidebar => vec![
+            pair("↑↓", "choose"),
+            pair("Enter", "open"),
+            pair("→", "show"),
+            pair("←", "fold"),
+            pair("Esc", "pane"),
+        ],
+        Focus::Timeline => vec![
+            pair("↑↓", "move"),
+            pair("PgUp/PgDn", "scroll"),
+            pair("Enter", "fold"),
+            pair("y", "copy"),
+            pair("Tab", "editor"),
+        ],
+        Focus::Input => vec![
+            pair("Enter", "send"),
+            pair("Ctrl+J", "new line"),
+            pair("Esc", "timeline"),
+        ],
+        Focus::Decision => vec![
+            pair("↑↓", "option"),
+            pair("Enter", "decide"),
+            pair("←→", "other decisions"),
+            pair("Esc", "timeline"),
+        ],
+        Focus::Shell => vec![pair("keys", "go to the terminal")],
+        Focus::Changes => vec![
+            pair("↑↓", "file"),
+            pair("PgUp/PgDn", "scroll"),
+            pair("r", "list again"),
+            pair("Esc", "close"),
+        ],
+        Focus::Blank => vec![
+            pair("Enter", "sidebar"),
+            pair(&format!("{prefix} t"), "shell"),
+        ],
+        Focus::Search => vec![
+            pair("type", "search every session"),
+            pair("Enter", "open"),
+            pair("Esc", "close"),
+        ],
+        Focus::Commands => vec![
+            pair("type", "find"),
+            pair("Enter", "run"),
+            pair("Esc", "close"),
+        ],
+        Focus::Troubles => vec![pair("Enter", "copy"), pair("Esc", "close")],
     };
-    if desk.focus == Focus::Shell {
-        frame.render_widget(Paragraph::new(Line::from(hints).dim()), area);
+    let in_pane = matches!(desk.focus, Focus::Timeline | Focus::Input | Focus::Decision);
+    if in_pane
+        && desk
+            .conversation()
+            .and_then(Conversation::running)
+            .is_some()
+    {
+        hints.push(pair("Ctrl+C", "stop"));
+    }
+    if desk.waiting() > 0 && desk.focus != Focus::Decision && !desk.focus.is_sheet() {
+        hints.push(pair("Ctrl+O", &format!("{} waiting", desk.waiting())));
+    }
+    let unseen = desk.unseen();
+    if unseen > 0 && desk.strip().is_none() {
+        hints.push(pair(&format!("{prefix} e"), &format!("{unseen} troubles")));
+    }
+    // Always last, always shown: where every command is.
+    hints.push(pair(&format!("{prefix} ?"), "commands"));
+    fit(frame, area, &hints, Style::new());
+}
+
+/// `hints` as `keys what · keys what`, as many as fit in `area`; the last
+/// is always kept.
+fn fit(frame: &mut Frame, area: Rect, hints: &[(String, String)], keys: Style) {
+    let width = |h: &(String, String)| h.0.chars().count() + h.1.chars().count() + 4;
+    let Some((last, rest)) = hints.split_last() else {
         return;
+    };
+    let mut room = usize::from(area.width).saturating_sub(width(last));
+    let mut shown: Vec<&(String, String)> = Vec::new();
+    for hint in rest {
+        if width(hint) > room {
+            break;
+        }
+        room -= width(hint);
+        shown.push(hint);
     }
-    let mut spans = vec![Span::raw(hints)];
-    if desk.tab().and_then(Tab::asking).is_some() && desk.focus != Focus::Decision {
-        spans.push(Span::raw(" · Alt+1–9 decide").fg(Color::Yellow));
+    shown.push(last);
+    let mut spans = Vec::new();
+    for (at, (k, what)) in shown.into_iter().enumerate() {
+        if at > 0 {
+            spans.push(Span::raw(" · ").dim());
+        }
+        spans.push(Span::styled(k.clone(), keys.add_modifier(Modifier::BOLD)));
+        spans.push(Span::raw(format!(" {what}")).dim());
     }
-    if desk.waiting() > 0 {
-        spans.push(Span::raw(" · Ctrl+O waiting").fg(Color::Yellow));
-    }
-    if desk.tab().and_then(Tab::running).is_some() {
-        spans.push(Span::raw(" · Ctrl+C stop"));
-    }
-    if desk.pane == Pane::Agents {
-        spans.push(Span::raw(
-            " · Ctrl+F search · Ctrl+G changes · Ctrl+T terminals",
-        ));
-    }
-    spans.push(Span::raw(" · Ctrl+Q quit"));
-    frame.render_widget(Paragraph::new(Line::from(spans).dim()), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Word-wraps styled `spans` to `width` cells.

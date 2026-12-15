@@ -78,10 +78,10 @@ impl Desk {
                 self.sessions.remove(&id);
                 self.links.remove(&id);
             }
-            Update::Live { session, link } => {
+            Update::Live { session, link, .. } => {
                 self.links.insert(session, link);
             }
-            Update::Said { session, body } => {
+            Update::Said { session, body, .. } => {
                 let reduced = self.sessions.remove(&session).unwrap_or_default();
                 let reduced = match *body {
                     LiveBody::Event(event) => reduced.reduce(event),
@@ -95,8 +95,8 @@ impl Desk {
                 };
                 self.sessions.insert(session, reduced);
             }
-            Update::CaughtUp(_) => {}
-            Update::Stopped(session) => {
+            Update::CaughtUp { .. } | Update::Scanned => {}
+            Update::Stopped { session, .. } => {
                 self.links.remove(&session);
             }
             Update::Trouble(what) => panic!("the feed is in trouble: {what}"),

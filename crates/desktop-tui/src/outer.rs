@@ -189,6 +189,21 @@ pub enum ImageCells {
 /// The IDs of the images in the terminal now, for the end.
 static SENT: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
+/// `images` as labels only, for a screen whose images are not sent: each
+/// says what is there.
+#[must_use]
+pub fn labels(images: &[ImageDraw]) -> Vec<ImageCells> {
+    images
+        .iter()
+        .filter(|d| d.is_valid())
+        .map(|draw| ImageCells::Label {
+            clip: draw.clip,
+            width: draw.image_width,
+            height: draw.image_height,
+        })
+        .collect()
+}
+
 /// What deletes every image sent: for the end, panics included (it never
 /// waits on a lock a panic may hold).
 #[must_use]

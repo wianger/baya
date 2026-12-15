@@ -1,5 +1,5 @@
-//! The desktop's shell pane on a real hc: a shell started from the list,
-//! typed into through the desktop's own key handling, and its screen read
+//! A shell in a desk's pane on a real hc: started by the prefix's command,
+//! typed into through the desk's own key handling, and its screen read
 //! from the desktop's engine, as the desktop's loop does it.
 
 #[path = "../../term-herdr/tests/common/isolated.rs"]
@@ -29,7 +29,8 @@ struct Loop {
     desk: Desk,
     shells: Shells<HerdrRuntime>,
     news: mpsc::UnboundedReceiver<News>,
-    engine: Option<GhosttyEngine>,
+    /// The engine of the terminal watched, and its attachment.
+    engine: Option<(u64, GhosttyEngine)>,
     cwd: String,
     /// hc itself, to read the screen when the desktop's differs.
     hc: HerdrRuntime,
@@ -39,22 +40,38 @@ impl Loop {
     fn carry_out(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Attach(term) => {
-                    self.shells.attach(term);
-                    self.engine = None;
-                }
-                Effect::RunShell => self.shells.run(RunSpec {
+                Effect::RunShell { cwd } => self.shells.run(RunSpec {
                     argv: Vec::new(),
-                    cwd: self.cwd.clone(),
+                    cwd: cwd.unwrap_or_else(|| self.cwd.clone()),
                     env: BTreeMap::new(),
                     labels: BTreeMap::new(),
                     cols: 60,
                     rows: 12,
                 }),
-                Effect::ShellInput(bytes) => self.shells.input(bytes),
+                Effect::ShellInput { term, bytes } => self.shells.input(term, bytes),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
+        // Watched as the desk shows them; each attachment a new engine.
+        let wanted = self.desk.watched();
+        for (term, attach) in self.shells.attached() {
+            if wanted.get(&term) != Some(&attach) {
+                self.shells.detach(term);
+                self.engine = None;
+            }
+        }
+        for (term, attach) in wanted {
+            if self.shells.attached().get(&term) != Some(&attach) {
+                self.shells.attach(term, attach);
+                self.engine = None;
+            }
+        }
+    }
+
+    /// The prefix, then `c`.
+    fn prefixed(&mut self, c: char) {
+        self.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        self.key(key(KeyCode::Char(c)));
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -72,7 +89,12 @@ impl Loop {
     /// The watched screen's lines as text, a line the terminal wrapped
     /// joined up again as hc reads it.
     fn lines(&self) -> Vec<String> {
-        let Some(screen) = self.desk.shell.as_ref().and_then(|s| s.screen.as_ref()) else {
+        let Some(screen) = self
+            .desk
+            .focused_term()
+            .and_then(|t| self.desk.screens.get(&t))
+            .and_then(|s| s.screen.as_ref())
+        else {
             return Vec::new();
         };
         let mut lines = Vec::new();
@@ -97,10 +119,10 @@ impl Loop {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while !done(&self.lines()) {
             let Ok(news) = tokio::time::timeout_at(deadline, self.news.recv()).await else {
-                let read = match self.desk.shell.as_ref() {
-                    Some(shell) => self
+                let read = match self.desk.focused_term() {
+                    Some(term) => self
                         .hc
-                        .read(shell.term, 0)
+                        .read(term, 0)
                         .await
                         .unwrap_or_else(|e| e.to_string()),
                     None => String::new(),
@@ -112,28 +134,36 @@ impl Loop {
                 );
             };
             match news.expect("the shells run") {
-                News::Output(term, output) => {
-                    if let Some(engine) = self.engine.as_mut() {
+                News::Output(term, attach, output) => {
+                    if let Some((_, engine)) = self.engine.as_mut().filter(|(a, _)| *a == attach) {
                         engine.feed(&output.bytes);
                         let screen = engine.snapshot();
                         self.desk.screen(term, screen);
                     }
                 }
-                News::Repaint(term, output) => {
-                    if let Some(engine) = self.engine.as_mut() {
+                News::Repaint(term, attach, output) => {
+                    if let Some((_, engine)) = self.engine.as_mut().filter(|(a, _)| *a == attach) {
                         engine.repaint(&output.bytes);
                         let screen = engine.snapshot();
                         self.desk.screen(term, screen);
                     }
                 }
-                News::Resized { term, cols, rows } => match self.engine.as_mut() {
-                    Some(engine) => engine.resize(cols, rows),
+                News::Resized {
+                    term,
+                    attach,
+                    cols,
+                    rows,
+                } => match self.engine.as_mut().filter(|(a, _)| *a == attach) {
+                    Some((_, engine)) => engine.resize(cols, rows),
                     None => {
-                        self.engine = Some(GhosttyEngine::new(
-                            term,
-                            cols,
-                            rows,
-                            term_vt::Config::new(term_herdr::PROFILE),
+                        self.engine = Some((
+                            attach,
+                            GhosttyEngine::new(
+                                term,
+                                cols,
+                                rows,
+                                term_vt::Config::new(term_herdr::PROFILE),
+                            ),
                         ));
                     }
                 },
@@ -166,10 +196,8 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
         cwd: core.root().to_string_lossy().into_owned(),
         hc: HerdrRuntime::new(core.command.clone()),
     };
-    run.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-    // "New shell" is the last entry, and the only one.
-    run.key(key(KeyCode::End));
-    run.key(key(KeyCode::Enter));
+    // A shell for the desk's empty pane.
+    run.prefixed('t');
     // Typed once the shell shows something: its prompt.
     run.until("a prompt", |lines| {
         lines.iter().any(|l| !l.trim().is_empty())
@@ -180,16 +208,11 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     run.typed("echo desk-42");
     run.until_shown("desk-42", 2).await;
 
-    // Left and attached again: the screen comes back whole.
-    run.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
-    let term = run.desk.shell.as_ref().expect("watched").term;
-    run.desk.shell = None;
-    run.desk.term_cursor = run
-        .desk
-        .terms
-        .iter()
-        .position(|t| t.id == term)
-        .expect("listed");
-    run.key(key(KeyCode::Enter));
+    // Out of sight in another tab, it is let go of; back, it is watched
+    // afresh and its screen comes back whole.
+    run.prefixed('c');
+    assert!(run.desk.watched().is_empty());
+    assert_eq!(run.lines(), Vec::<String>::new());
+    run.prefixed('1');
     run.until_shown("desk-42", 2).await;
 }
