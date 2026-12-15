@@ -75,6 +75,8 @@ pub struct Copying {
     tickets: u64,
     /// What a search ended with, to say once.
     pub told: Option<String>,
+    /// Opened by the wheel: scrolled back down to the end, it closes.
+    pub by_wheel: bool,
 }
 
 /// Rows searched at once on the engine's thread.
@@ -225,6 +227,7 @@ impl Copying {
             search: None,
             tickets: 0,
             told: None,
+            by_wheel: false,
             frozen: screen,
         }
     }
@@ -815,6 +818,18 @@ impl Copying {
             .1
             .saturating_add_signed(i16::try_from(by).unwrap_or_default())
             .min(last);
+    }
+
+    /// Moves the view and the cursor `by` rows, as the wheel does; true
+    /// when copy mode the wheel opened comes back down to the end.
+    pub fn scroll_by(&mut self, by: i64) -> bool {
+        let last_top = self.highest() + 1 - u64::from(self.height());
+        if self.by_wheel && by > 0 && self.top >= last_top {
+            return true;
+        }
+        self.scroll(by);
+        self.settle();
+        false
     }
 
     /// Moves the view and the cursor `by` rows.

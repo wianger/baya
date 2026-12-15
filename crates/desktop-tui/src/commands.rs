@@ -30,6 +30,7 @@ pub enum Command {
     Search,
     Changes,
     NewShell,
+    Mouse,
     Copy,
     Export,
     NewSession,
@@ -172,6 +173,12 @@ pub const TABLE: &[Entry] = &[
         chords: &[Char('t')],
         name: "This session's shell, or a new one in this folder",
         hint: Some("t shell"),
+    },
+    Entry {
+        command: Command::Mouse,
+        chords: &[Char('m')],
+        name: "Mouse on or off (off, the terminal selects on its own)",
+        hint: None,
     },
     Entry {
         command: Command::Export,
@@ -454,6 +461,7 @@ impl Desk {
             }
             Command::Quit => self.leave(),
             Command::Copy => return self.enter_copy(false),
+            Command::Mouse => self.toggle_mouse(),
             Command::Export => return self.export_focused(),
         }
         Vec::new()

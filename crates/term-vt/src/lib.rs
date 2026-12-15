@@ -757,6 +757,8 @@ impl GhosttyEngine {
             (Mode::BUTTON_MOUSE, TermModes::MOUSE_BUTTON),
             (Mode::ANY_MOUSE, TermModes::MOUSE_ANY),
             (Mode::SGR_MOUSE, TermModes::MOUSE_SGR),
+            (Mode::UTF8_MOUSE, TermModes::MOUSE_UTF8),
+            (Mode::URXVT_MOUSE, TermModes::MOUSE_URXVT),
             (Mode::ALT_SCROLL, TermModes::ALT_SCROLL),
         ] {
             if self.terminal.mode(mode).expect(GHOSTTY) {

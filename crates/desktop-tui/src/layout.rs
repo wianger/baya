@@ -127,6 +127,55 @@ impl Tree {
             .map(|(p, _)| *p)
     }
 
+    /// The divider under cell `x`, `y` of `area`: the border cells on
+    /// either side of it, as a way down the tree to its split (`false`
+    /// the first side, `true` the second).
+    #[must_use]
+    pub fn divider_at(&self, area: Rect, x: u16, y: u16) -> Option<Vec<bool>> {
+        let mut way = Vec::new();
+        self.root.divider_at(area, x, y, &mut way).then_some(way)
+    }
+
+    /// Moves the divider `way` leads to so that it falls at cell `x`, `y`
+    /// of `area`, as far as each side keeps its least share. False when
+    /// no divider is there.
+    pub fn drag(&mut self, way: &[bool], area: Rect, x: u16, y: u16) -> bool {
+        let mut node = &mut self.root;
+        let mut area = area;
+        for &second in way {
+            let Node::Split {
+                split,
+                share,
+                first,
+                second: other,
+            } = node
+            else {
+                return false;
+            };
+            let (a, b) = divide(area, *split, *share);
+            (node, area) = if second {
+                (&mut **other, b)
+            } else {
+                (&mut **first, a)
+            };
+        }
+        let Node::Split { split, share, .. } = node else {
+            return false;
+        };
+        let (from, whole, at) = match split {
+            Split::Columns => (area.x, area.width, x),
+            Split::Rows => (area.y, area.height, y),
+        };
+        if whole == 0 {
+            return false;
+        }
+        // The divider falls before the cell at the pointer.
+        let first = u32::from(at.saturating_sub(from).min(whole));
+        let wanted = u16::try_from(first * 1000 / u32::from(whole)).unwrap_or(1000);
+        *share = wanted.clamp(LEAST, 1000 - LEAST);
+        true
+    }
+
     /// Moves the divider nearest `pane` on the `toward` side by `step`
     /// thousandths that way. False when no divider is there.
     pub fn resize(&mut self, pane: PaneId, toward: Toward, step: u16) -> bool {
@@ -185,6 +234,42 @@ impl Node {
             return true;
         }
         first.close(pane) || second.close(pane)
+    }
+
+    fn divider_at(&self, area: Rect, x: u16, y: u16, way: &mut Vec<bool>) -> bool {
+        let Self::Split {
+            split,
+            share,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let (a, b) = divide(area, *split, *share);
+        let (inside, on) = match split {
+            Split::Columns => (
+                (area.y..area.bottom()).contains(&y),
+                b.x > area.x && (x == b.x || x + 1 == b.x),
+            ),
+            Split::Rows => (
+                (area.x..area.right()).contains(&x),
+                b.y > area.y && (y == b.y || y + 1 == b.y),
+            ),
+        };
+        if inside && on {
+            return true;
+        }
+        for (side, rect, node) in [(false, a, first), (true, b, second)] {
+            if rect.contains(ratatui::layout::Position { x, y }) {
+                way.push(side);
+                if node.divider_at(rect, x, y, way) {
+                    return true;
+                }
+                way.pop();
+            }
+        }
+        false
     }
 
     fn lay(&self, area: Rect, rects: &mut Vec<(PaneId, Rect)>) {

@@ -117,7 +117,7 @@ impl Panes {
     }
 
     /// Focuses `pane` of the active tab; a zoomed tab zooms on to it.
-    fn focus(&mut self, pane: PaneId) {
+    pub fn focus(&mut self, pane: PaneId) {
         let tab = self.tab_mut();
         if tab.tree.contains(pane) {
             tab.focused = pane;

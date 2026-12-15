@@ -1,0 +1,278 @@
+//! The mouse on the desk: each event goes to the first that takes it.
+
+use core_schema::ids::{StyleId, TermId};
+use core_schema::term::{
+    Cell, CellPx, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, Run, Style,
+    StyleEntry, TermModes, TermSnapshot, Underline,
+};
+use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::panes::Leaf;
+use desktop_tui::pointer::Reporting;
+use desktop_tui::shells::News;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn prefixed(desk: &mut Desk, c: char) -> Vec<Effect> {
+    desk.key(ctrl('b'));
+    desk.key(key(KeyCode::Char(c)))
+}
+
+fn at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn row(text: &str) -> Row {
+    Row {
+        runs: text
+            .chars()
+            .map(|c| Run {
+                cell: Cell {
+                    grapheme: c.to_string(),
+                    width: CellWidth::Narrow,
+                    style: StyleId(0),
+                },
+                count: 1,
+            })
+            .collect(),
+        wrapped: false,
+        links: Vec::new(),
+    }
+}
+
+/// A screen 38 by 22 (a pane 40 by 24 inside its border), with `modes`,
+/// its history 100 rows.
+fn screen(modes: u32) -> TermSnapshot {
+    TermSnapshot {
+        term_id: TermId(1),
+        frame_no: 1,
+        cols: 38,
+        rows: 22,
+        cursor: Cursor {
+            col: 0,
+            row: 0,
+            visible: true,
+            blinking: false,
+            shape: CursorShape::Block,
+        },
+        modes: TermModes {
+            bits: modes,
+            kitty_keyboard: 0,
+        },
+        history: History {
+            generation: 1,
+            first: RowId(0),
+            top: RowId(100),
+            image_rev: 0,
+        },
+        styles: vec![StyleEntry {
+            id: StyleId(0),
+            style: Style {
+                fg: Color::Default,
+                bg: Color::Default,
+                underline_color: Color::Default,
+                underline: Underline::None,
+                attrs: 0,
+            },
+        }],
+        lines: (0..22).map(|i| row(&format!("line {i}"))).collect(),
+        cell_px: CellPx {
+            width: 10,
+            height: 20,
+        },
+        images: Vec::new(),
+    }
+}
+
+fn info(id: u32) -> core_ports::TermInfo {
+    core_ports::TermInfo {
+        id: TermId(id),
+        created_ms: 1_700_000_000_000 + u64::from(id),
+        name: None,
+        argv: Vec::new(),
+        cwd: "/".to_owned(),
+        title: String::new(),
+        labels: std::collections::BTreeMap::new(),
+        cols: 38,
+        rows: 22,
+        status: None,
+        state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
+    }
+}
+
+/// A terminal on the left, 40 by 24 at 0,0, showing a screen with
+/// `modes`; an empty pane on the right, focused.
+fn desk(modes: u32) -> Desk {
+    let mut desk = Desk::default();
+    prefixed(&mut desk, 't');
+    desk.terms_news(News::Started(info(1)));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    assert!(desk.screen(TermId(1), attach, screen(modes)));
+    prefixed(&mut desk, '|');
+    desk.panes_area = Some(Rect::new(0, 0, 80, 24));
+    assert_eq!(desk.panes.leaf(), Leaf::Empty);
+    desk
+}
+
+const TRACKING: u32 = TermModes::MOUSE_NORMAL | TermModes::MOUSE_SGR;
+
+#[test]
+fn a_click_that_focuses_goes_nowhere_else() {
+    let mut desk = desk(TRACKING);
+    let press = at(MouseEventKind::Down(MouseButton::Left), 10, 5);
+    assert_eq!(desk.mouse(press), []);
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(1)));
+    assert_eq!(desk.focus, Focus::Shell);
+    // Its release went with it.
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 5)),
+        []
+    );
+    // Focused, a click is the program's, at its own cell.
+    assert_eq!(
+        desk.mouse(press),
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[<0;10;5M".to_vec()
+        }]
+    );
+    // Captured until its release, even off the pane: at its nearest cell.
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 70, 30)),
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[<0;38;22m".to_vec()
+        }]
+    );
+    // Shift keeps the mouse for the desk.
+    let mut shifted = press;
+    shifted.modifiers = KeyModifiers::SHIFT;
+    assert_eq!(desk.mouse(shifted), []);
+    // On the border, nothing.
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 0, 5)),
+        []
+    );
+}
+
+#[test]
+fn a_divider_dragged_moves_with_the_pointer() {
+    let mut desk = desk(0);
+    let rects = |desk: &Desk| desk.panes.tab().tree.rects(Rect::new(0, 0, 80, 24));
+    assert_eq!(rects(&desk)[0].1.width, 40);
+    // Either border cell takes the divider.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 39, 10));
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 50, 10));
+    assert_eq!(rects(&desk)[0].1.width, 50);
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 50, 10));
+    // Never past each side's least.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 50, 3));
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 79, 3));
+    assert_eq!(rects(&desk)[0].1.width, 72);
+    // The focus stays where it was.
+    assert_eq!(desk.panes.leaf(), Leaf::Empty);
+}
+
+#[test]
+fn the_wheel_reads_history_and_back_down_leaves_it() {
+    let mut desk = desk(0);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 5));
+    let asked = desk.mouse(at(MouseEventKind::ScrollUp, 10, 5));
+    assert_eq!(desk.focus, Focus::Copy);
+    assert!(matches!(&asked[..], [Effect::TermRows { .. }]));
+    let copying = desk.copying.as_ref().unwrap();
+    assert_eq!(copying.top, 97);
+    assert!(copying.by_wheel);
+    desk.mouse(at(MouseEventKind::ScrollDown, 10, 5));
+    assert_eq!(desk.copying.as_ref().unwrap().top, 100);
+    // At the end, down again: back to the program.
+    desk.mouse(at(MouseEventKind::ScrollDown, 10, 5));
+    assert!(desk.copying.is_none());
+    assert_eq!(desk.focus, Focus::Shell);
+    // Copy mode opened by keys stays until q.
+    prefixed(&mut desk, '[');
+    desk.mouse(at(MouseEventKind::ScrollDown, 10, 5));
+    assert_eq!(desk.focus, Focus::Copy);
+}
+
+#[test]
+fn a_full_screen_program_hears_the_wheel_as_it_asked() {
+    let mut desk = desk(TermModes::ALT_SCREEN | TermModes::ALT_SCROLL);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 5));
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::ScrollUp, 10, 5)),
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[A".to_vec()
+        }]
+    );
+    assert!(desk.copying.is_none());
+    // Without 1007, nothing: it has no history here.
+    let mut desk = self::desk(TermModes::ALT_SCREEN);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    assert_eq!(desk.mouse(at(MouseEventKind::ScrollUp, 10, 5)), []);
+}
+
+#[test]
+fn the_outer_terminal_reports_what_the_desk_needs() {
+    let mut desk = desk(TermModes::MOUSE_ANY | TermModes::MOUSE_SGR);
+    assert_eq!(desk.reporting(), Reporting::Drags);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    // Its release lost: the next move ends the press.
+    // Its program wants every move.
+    assert_eq!(desk.reporting(), Reporting::Moves);
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Moved, 12, 6)),
+        [Effect::ShellInput {
+            term: TermId(1),
+            bytes: b"\x1b[<35;12;6M".to_vec()
+        }]
+    );
+    // Off: the outer terminal selects; said in the footer, kept.
+    prefixed(&mut desk, 'm');
+    assert_eq!(desk.reporting(), Reporting::Off);
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5)),
+        []
+    );
+    assert!(!desk.kept().layout.unwrap().mouse);
+    assert_eq!(
+        Reporting::Off.change(Reporting::Drags),
+        "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+    );
+    assert_eq!(Reporting::Moves.change(Reporting::Drags), "\x1b[?1003l");
+}
+
+#[test]
+fn a_tab_is_chosen_from_the_bar_and_lists_scroll_by_the_wheel() {
+    let mut desk = desk(0);
+    prefixed(&mut desk, 'c');
+    assert_eq!(desk.panes.active, 1);
+    // The bar's first label, " 1 terminal ", from column 0.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 2, 0));
+    assert_eq!(desk.panes.active, 0);
+    // A sheet takes the wheel as its arrows.
+    prefixed(&mut desk, '?');
+    assert_eq!(desk.focus, Focus::Commands);
+    let before = desk.commands.as_ref().map(|c| c.cursor);
+    desk.mouse(at(MouseEventKind::ScrollDown, 10, 10));
+    assert_ne!(desk.commands.as_ref().map(|c| c.cursor), before);
+}

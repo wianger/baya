@@ -123,6 +123,8 @@ struct Modes;
 
 static MODES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KITTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The outer terminal reports the mouse: turned off on leaving.
+static MOUSE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Modes {
     /// `kitty_keys`: the terminal reported Kitty keyboard flags.
@@ -157,6 +159,12 @@ impl Modes {
         let _ = out.flush();
         if KITTY_ON.swap(false, Ordering::SeqCst) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        if MOUSE_ON.swap(false, Ordering::SeqCst) {
+            let off =
+                desktop_tui::pointer::Reporting::Drags.change(desktop_tui::pointer::Reporting::Off);
+            let _ = out.write_all(off.as_bytes());
+            let _ = out.flush();
         }
         let _ = execute!(out, DisableBracketedPaste);
     }
@@ -493,6 +501,8 @@ async fn run(
     };
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
+    // What the outer terminal reports of the mouse.
+    let mut reporting = desktop_tui::pointer::Reporting::Off;
     // Read-backs asked for, each once.
     let mut read_asked: std::collections::BTreeSet<(TermId, u64)> =
         std::collections::BTreeSet::new();
@@ -537,6 +547,19 @@ async fn run(
             if let Some(term) = focused {
                 show_images(&mut desk, &mut images, &vt, term);
             }
+        }
+        // The outer terminal reports the mouse as the desk wants it now.
+        let wanted = desk.reporting();
+        if wanted != reporting {
+            let out = terminal.backend_mut();
+            out.write_all(reporting.change(wanted).as_bytes())
+                .map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            MOUSE_ON.store(
+                wanted != desktop_tui::pointer::Reporting::Off,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            reporting = wanted;
         }
         let sent = images.take_output();
         if !sent.is_empty() {
@@ -589,6 +612,7 @@ async fn run(
             let effects = match happened {
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
+                Happened::Terminal(Event::Mouse(mouse)) => desk.mouse(mouse),
                 // What is due is done as the next frame is made.
                 Happened::Terminal(_) | Happened::Due => Vec::new(),
                 Happened::InputEnded(why) => {

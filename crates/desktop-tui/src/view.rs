@@ -282,12 +282,40 @@ fn tab_name(desk: &Desk, tab: &crate::panes::Tab) -> String {
 
 /// The tabs, and how the active one shows: zoomed, or one pane at a time
 /// because the screen is too small for its panes.
+/// Each tab's label in the bar, `width` wide, in order.
+fn tab_labels(desk: &Desk, width: u16) -> Vec<String> {
+    let room = usize::from(width) / desk.panes.tabs.len().max(1);
+    desk.panes
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(at, tab)| {
+            let name = crate::wrap::head(&tab_name(desk, tab), room.saturating_sub(5).max(1));
+            format!(" {} {name} ", at + 1)
+        })
+        .collect()
+}
+
+/// The tab whose label in the bar at `bar` covers column `x`.
+#[must_use]
+pub fn tab_at(desk: &Desk, bar: Rect, x: u16) -> Option<usize> {
+    let mut from = bar.x;
+    for (at, label) in tab_labels(desk, bar.width).iter().enumerate() {
+        let to = from.saturating_add(
+            u16::try_from(unicode_width::UnicodeWidthStr::width(label.as_str()))
+                .unwrap_or(u16::MAX),
+        );
+        if (from..to).contains(&x) {
+            return Some(at);
+        }
+        from = to;
+    }
+    None
+}
+
 fn tabs_bar(frame: &mut Frame, desk: &Desk, area: Rect, alone: bool) {
-    let room = usize::from(area.width) / desk.panes.tabs.len().max(1);
     let mut spans = Vec::new();
-    for (at, tab) in desk.panes.tabs.iter().enumerate() {
-        let name = crate::wrap::head(&tab_name(desk, tab), room.saturating_sub(5).max(1));
-        let label = format!(" {} {name} ", at + 1);
+    for (at, label) in tab_labels(desk, area.width).into_iter().enumerate() {
         spans.push(if at == desk.panes.active {
             Span::raw(label).reversed()
         } else {
@@ -1489,6 +1517,15 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Troubles => vec![pair("Enter", "copy"), pair("Esc", "close")],
         Focus::Lifecycle => crate::lifecycle::hints(desk),
     };
+    more_hints(desk, &prefix, &mut hints);
+    fit(frame, area, &hints, Style::new());
+}
+
+/// What the footer says of the desk whatever has the keys: a running
+/// agent, decisions waiting, troubles unseen, the mouse off, and last,
+/// always, where every command is.
+fn more_hints(desk: &Desk, prefix: &str, hints: &mut Vec<(String, String)>) {
+    let pair = |keys: &str, what: &str| (keys.to_owned(), what.to_owned());
     let in_pane = matches!(desk.focus, Focus::Timeline | Focus::Input | Focus::Decision);
     if in_pane
         && desk
@@ -1505,9 +1542,12 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
     if unseen > 0 && desk.strip().is_none() {
         hints.push(pair(&format!("{prefix} e"), &format!("{unseen} troubles")));
     }
+    // Said first while it lasts: the desk takes no mouse.
+    if !desk.mouse {
+        hints.insert(0, pair(&format!("{prefix} m"), "mouse off"));
+    }
     // Always last, always shown: where every command is.
     hints.push(pair(&format!("{prefix} ?"), "commands"));
-    fit(frame, area, &hints, Style::new());
 }
 
 /// `hints` as `keys what · keys what`, as many as fit in `area`; the last

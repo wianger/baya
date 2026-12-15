@@ -469,6 +469,10 @@ impl TermModes {
     pub const MOUSE_SGR: u32 = 1 << 9;
     /// On the alternate screen, scrolling is sent as cursor keys (1007).
     pub const ALT_SCROLL: u32 = 1 << 10;
+    /// Mouse reports in UTF-8 (1005).
+    pub const MOUSE_UTF8: u32 = 1 << 11;
+    /// Mouse reports as urxvt's decimal (1015).
+    pub const MOUSE_URXVT: u32 = 1 << 12;
 }
 
 /// The size of a cell in the host's pixels, which image geometry is in.

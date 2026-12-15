@@ -220,10 +220,10 @@ pub fn typed(text: &str) -> Vec<u8> {
 
 /// One notch of the wheel over cell `col`, `row` (from 0), `up` toward
 /// what came before: what a program on the alternate screen hears of it. A
-/// program that reports the mouse gets a wheel button (SGR when it asked,
-/// else the legacy bytes, which stop at column and row 223); with
-/// alternate scroll (1007), cursor keys; otherwise nothing: there is no
-/// history on the alternate screen to show.
+/// program that reports the mouse gets a wheel button, encoded as it
+/// asked ([`crate::mouse::encode`]); with alternate scroll (1007), cursor
+/// keys; otherwise nothing: there is no history on the alternate screen
+/// to show.
 #[must_use]
 pub fn wheel(up: bool, col: u16, row: u16, screen: TermModes) -> Vec<u8> {
     let bits = screen.bits;
@@ -234,13 +234,18 @@ pub fn wheel(up: bool, col: u16, row: u16, screen: TermModes) -> Vec<u8> {
         | TermModes::MOUSE_NORMAL
         | TermModes::MOUSE_BUTTON
         | TermModes::MOUSE_ANY;
-    let button: u8 = if up { 64 } else { 65 };
     if bits & reports != 0 {
-        if bits & TermModes::MOUSE_SGR != 0 {
-            return format!("\x1b[<{button};{};{}M", col + 1, row + 1).into_bytes();
-        }
-        let at = |n: u16| u8::try_from(n.saturating_add(33).min(255)).unwrap_or(255);
-        return vec![0x1b, b'[', b'M', 32 + button, at(col), at(row)];
+        use crate::mouse::{Act, Mouse, Wheel};
+        let act = Act::Wheel(if up { Wheel::Up } else { Wheel::Down });
+        return crate::mouse::encode(
+            Mouse {
+                act,
+                mods: Mods::default(),
+                col,
+                row,
+            },
+            screen,
+        );
     }
     if bits & TermModes::ALT_SCROLL != 0 {
         return encode(

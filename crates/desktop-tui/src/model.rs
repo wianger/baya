@@ -605,6 +605,10 @@ pub struct Desk {
     pub copying: Option<crate::copying::Copying>,
     /// The user's editor, which opens what a terminal's text is saved to.
     pub editor: Option<Vec<String>>,
+    /// The desk takes the mouse (else the outer terminal selects).
+    pub mouse: bool,
+    /// What a mouse press went to, until its release.
+    pub(crate) pressed: Option<crate::pointer::Pressed>,
     /// Attachments so far: each new one is told apart from the last.
     attaches: u64,
     /// The search, while it is open.
@@ -688,6 +692,8 @@ impl Desk {
             screens: BTreeMap::new(),
             copying: None,
             editor: None,
+            mouse: true,
+            pressed: None,
             attaches: 0,
             search: None,
             commands: None,
@@ -1961,6 +1967,7 @@ impl Desk {
                 sidebar: self.sidebar,
                 collapsed: self.collapsed.iter().cloned().collect(),
                 shells: self.shown_starts(),
+                mouse: self.mouse,
             }),
         }
     }
@@ -1976,6 +1983,7 @@ impl Desk {
             self.sidebar = layout.sidebar;
             self.collapsed = layout.collapsed.into_iter().collect();
             self.starts = layout.shells.into_iter().collect();
+            self.mouse = layout.mouse;
             self.keys_to_pane();
             if self.panes.leaf() == Leaf::Empty {
                 self.focus = Focus::Sidebar;
@@ -2414,7 +2422,7 @@ impl Desk {
     }
 
     /// The history copy mode needs next, if any.
-    fn copy_rows(&mut self) -> Vec<Effect> {
+    pub(crate) fn copy_rows(&mut self) -> Vec<Effect> {
         let Some(copying) = self.copying.as_mut() else {
             return Vec::new();
         };

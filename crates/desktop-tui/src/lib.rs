@@ -28,6 +28,7 @@ pub mod model;
 pub mod opener;
 pub mod outer;
 pub mod panes;
+pub mod pointer;
 pub mod reading;
 pub mod shells;
 pub mod sidebar;

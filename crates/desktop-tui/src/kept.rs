@@ -33,6 +33,8 @@ pub struct Layout {
     /// The start each terminal pane showed (when it was made), so a
     /// number given since to another terminal is never taken for it.
     pub shells: Vec<(TermId, u64)>,
+    /// The desk takes the mouse.
+    pub mouse: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +127,7 @@ mod tests {
                     (TermId(3), 1_700_000_000_003),
                     (TermId(4), 1_700_000_000_004),
                 ],
+                mouse: false,
             }),
         };
         write(dir.path(), &kept).unwrap();

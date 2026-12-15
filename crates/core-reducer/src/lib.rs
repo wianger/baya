@@ -4,6 +4,7 @@
 pub mod backlog;
 pub mod keys;
 pub mod links;
+pub mod mouse;
 pub mod selection;
 mod session;
 mod term;
