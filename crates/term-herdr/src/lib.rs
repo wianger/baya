@@ -268,15 +268,15 @@ impl TerminalRuntime for HerdrRuntime {
             let info = reply.terminal.info()?.ok_or_else(|| {
                 PortError::Corrupt("hc attached another machine's terminal".to_owned())
             })?;
-            Ok((info.cols, info.rows))
+            Ok(((info.cols, info.rows), info.created_ms))
         })();
-        let size = size.inspect_err(|_| conn.close_channel(channel))?;
+        let (size, created_ms) = size.inspect_err(|_| conn.close_channel(channel))?;
         Ok(HerdrAttachment::new(
             conn,
             wire::address(id)?,
-            channel,
-            rx,
+            (channel, rx),
             size,
+            created_ms,
             ANSWER,
         ))
     }

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_ports::{AttachEvent, RunSpec, TermEvent, TermEvents as _, TermInfo, TerminalRuntime};
+use core_ports::{
+    AttachEnd, AttachEvent, PortError, RunSpec, TermAttachment as _, TermEvent, TermEvents as _,
+    TermExit, TermInfo, TerminalRuntime,
+};
 use core_schema::ids::TermId;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -28,6 +31,10 @@ pub fn hc(root: &Path) -> Result<PathBuf, String> {
 /// some in, and hc holds the rest back.
 const OUTPUT_BUDGET: usize = 4 << 20;
 
+/// The most bytes typed into one terminal and not yet taken by it: past
+/// it, more is refused, said, never queued without end.
+pub const INPUT_BUDGET: usize = 4 << 20;
+
 /// The first and the longest wait before the runtime is tried again.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -41,27 +48,77 @@ pub enum News {
     Removed(TermId),
     /// The runtime cannot be reached; it is tried again.
     Unavailable(String),
-    /// An attached terminal's output, through its attachment `.1`.
-    Output(TermId, u64, Output),
+    /// An attachment ended, every output it had given.
+    Ended {
+        term: TermId,
+        attach: u64,
+        end: Ended,
+    },
+    /// A terminal the desktop started.
+    Started(TermInfo),
+    Failed(String),
+}
+
+/// Why an attachment ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The terminal's process ended.
+    Exited(TermExit),
+    /// The way to it went; it may run on, and another attachment may
+    /// find it.
+    Lost(String),
+    /// It cannot be watched: not tried again.
+    Failed(String),
+}
+
+impl Ended {
+    /// Of a port error: lost when the way to the runtime failed.
+    fn of(e: &PortError) -> Self {
+        match e {
+            PortError::Closed | PortError::Timeout | PortError::Io(_) => Self::Lost(e.to_string()),
+            _ => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+/// What an attachment shows of its terminal, for its engine: in order,
+/// on a way of its own (the engines' thread), never behind the desk.
+#[derive(Debug)]
+pub enum Seen {
+    Output {
+        term: TermId,
+        attach: u64,
+        output: Output,
+    },
     /// Output that draws its whole screen again.
-    Repaint(TermId, u64, Output),
-    /// An attached terminal has this size now.
+    Repaint {
+        term: TermId,
+        attach: u64,
+        output: Output,
+    },
+    /// The terminal has this size now.
     Resized {
         term: TermId,
         attach: u64,
         cols: u16,
         rows: u16,
     },
-    /// An attached terminal can no longer be watched through `attach`.
-    Detached {
-        term: TermId,
-        attach: u64,
-        why: String,
-    },
-    /// A terminal the desktop started.
-    Started(TermInfo),
-    Failed(String),
 }
+
+impl Seen {
+    /// Whose it is: the terminal and its attachment.
+    #[must_use]
+    pub const fn of(&self) -> (TermId, u64) {
+        match self {
+            Self::Output { term, attach, .. }
+            | Self::Repaint { term, attach, .. }
+            | Self::Resized { term, attach, .. } => (*term, *attach),
+        }
+    }
+}
+
+/// Where what attachments show goes.
+pub type SeenBy = Arc<dyn Fn(Seen) + Send + Sync>;
 
 /// Output on its way to the screen, holding its share of
 /// [`OUTPUT_BUDGET`] until dropped: once taken in.
@@ -71,14 +128,13 @@ pub struct Output {
     _held: tokio::sync::OwnedSemaphorePermit,
 }
 
-enum Control {
-    Input(Vec<u8>),
-    Resize(u16, u16),
-}
-
 struct Attached {
     attach: u64,
-    control: mpsc::UnboundedSender<Control>,
+    /// What is typed, in order; `typed` counts its bytes not yet taken.
+    input: mpsc::UnboundedSender<Vec<u8>>,
+    typed: Arc<std::sync::atomic::AtomicUsize>,
+    /// The size last asked for: only the latest goes.
+    size: tokio::sync::watch::Sender<Option<(u16, u16)>>,
     pump: AbortHandle,
 }
 
@@ -86,6 +142,7 @@ struct Attached {
 pub struct Shells<R> {
     runtime: Arc<R>,
     news: mpsc::UnboundedSender<News>,
+    seen: SeenBy,
     follow: AbortHandle,
     attached: BTreeMap<TermId, Attached>,
 }
@@ -113,14 +170,16 @@ where
     R::Attachment: 'static,
     R::Events: 'static,
 {
-    /// Starts following `runtime`'s terminals; news goes to `news`.
+    /// Starts following `runtime`'s terminals; news goes to `news`, and
+    /// what attached terminals show to `seen`.
     #[must_use]
-    pub fn start(runtime: R, news: mpsc::UnboundedSender<News>) -> Self {
+    pub fn start(runtime: R, news: mpsc::UnboundedSender<News>, seen: SeenBy) -> Self {
         let runtime = Arc::new(runtime);
         let follow = tokio::spawn(follow(runtime.clone(), news.clone())).abort_handle();
         Self {
             runtime,
             news,
+            seen,
             follow,
             attached: BTreeMap::new(),
         }
@@ -132,26 +191,39 @@ where
         self.attached.iter().map(|(t, a)| (*t, a.attach)).collect()
     }
 
-    /// Watches `term` through attachment `attach`, letting go of the
-    /// attachment it had.
-    pub fn attach(&mut self, term: TermId, attach: u64) {
+    /// Watches `term`, the one made at `created_ms`, through attachment
+    /// `attach`, letting go of the attachment it had. Another terminal
+    /// under its number is never watched.
+    pub fn attach(&mut self, term: TermId, attach: u64, created_ms: u64) {
         self.detach(term);
-        let (control, controls) = mpsc::unbounded_channel();
+        let (input, inputs) = mpsc::unbounded_channel();
+        let typed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (size, sizes) = tokio::sync::watch::channel(None);
+        let controls = Controls {
+            input: inputs,
+            typed: Arc::clone(&typed),
+            size: sizes,
+        };
         let runtime = self.runtime.clone();
-        let news = self.news.clone();
+        let (news, seen) = (self.news.clone(), self.seen.clone());
         let pump = tokio::spawn(async move {
-            let why = match runtime.attach(term, 0).await {
-                Ok(attachment) => pump(term, attach, attachment, controls, &news).await,
-                Err(e) => format!("cannot attach: {e}"),
+            let end = match runtime.attach(term, 0).await {
+                Ok(attachment) if attachment.created_ms() != created_ms => {
+                    Ended::Failed(format!("terminal {} is another terminal now", term.0))
+                }
+                Ok(attachment) => pump(term, attach, attachment, controls, &*seen).await,
+                Err(e) => Ended::of(&e),
             };
-            let _ = news.send(News::Detached { term, attach, why });
+            let _ = news.send(News::Ended { term, attach, end });
         })
         .abort_handle();
         self.attached.insert(
             term,
             Attached {
                 attach,
-                control,
+                input,
+                typed,
+                size,
                 pump,
             },
         );
@@ -163,17 +235,41 @@ where
         }
     }
 
-    /// Types `bytes` into `term`, if attached.
-    pub fn input(&self, term: TermId, bytes: Vec<u8>) {
-        if let Some(attached) = self.attached.get(&term) {
-            let _ = attached.control.send(Control::Input(bytes));
+    /// Types `bytes` into `term`.
+    ///
+    /// # Errors
+    /// It is not attached, or more than [`INPUT_BUDGET`] would wait to be
+    /// taken: nothing of `bytes` is sent.
+    pub fn input(&self, term: TermId, bytes: Vec<u8>) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let Some(attached) = self.attached.get(&term) else {
+            return Err(format!(
+                "terminal {} is not being watched: nothing was typed",
+                term.0
+            ));
+        };
+        let waiting = attached.typed.load(Ordering::Acquire);
+        if waiting + bytes.len() > INPUT_BUDGET {
+            return Err(format!(
+                "terminal {} is not taking input this fast ({} KiB wait, {} KiB more \
+                 asked): none of it was sent",
+                term.0,
+                waiting / 1024,
+                bytes.len().div_ceil(1024)
+            ));
         }
+        attached.typed.fetch_add(bytes.len(), Ordering::AcqRel);
+        attached
+            .input
+            .send(bytes)
+            .map_err(|_| format!("terminal {} can no longer be typed into", term.0))
     }
 
-    /// Gives `term` this size, if attached.
+    /// Gives `term` this size, if attached; one asked for before it was
+    /// given is replaced.
     pub fn resize(&self, term: TermId, cols: u16, rows: u16) {
         if let Some(attached) = self.attached.get(&term) {
-            let _ = attached.control.send(Control::Resize(cols, rows));
+            attached.size.send_replace(Some((cols, rows)));
         }
     }
 
@@ -190,14 +286,21 @@ where
     }
 }
 
+/// What the desk asks of one attachment.
+struct Controls {
+    input: mpsc::UnboundedReceiver<Vec<u8>>,
+    typed: Arc<std::sync::atomic::AtomicUsize>,
+    size: tokio::sync::watch::Receiver<Option<(u16, u16)>>,
+}
+
 /// Carries one attachment until it ends; why it ended.
 async fn pump<A: core_ports::TermAttachment>(
     term: TermId,
     attach: u64,
     mut attachment: A,
-    mut controls: mpsc::UnboundedReceiver<Control>,
-    news: &mpsc::UnboundedSender<News>,
-) -> String {
+    mut controls: Controls,
+    seen: &(dyn Fn(Seen) + Send + Sync),
+) -> Ended {
     let budget = Arc::new(tokio::sync::Semaphore::new(OUTPUT_BUDGET));
     // Output read and waiting for room; the terminal is read no further
     // meanwhile, while typing goes on.
@@ -212,29 +315,40 @@ async fn pump<A: core_ports::TermAttachment>(
             held = room, if waiting.is_some() => {
                 let (repaint, bytes) = waiting.take().expect("waiting");
                 let output = Output { bytes, _held: held.expect("never closed") };
-                let _ = news.send(if repaint {
-                    News::Repaint(term, attach, output)
+                seen(if repaint {
+                    Seen::Repaint { term, attach, output }
                 } else {
-                    News::Output(term, attach, output)
+                    Seen::Output { term, attach, output }
                 });
             }
             event = attachment.next(), if waiting.is_none() => match event {
                 Ok(Some(AttachEvent::Output(bytes))) => waiting = Some((false, bytes)),
                 Ok(Some(AttachEvent::Repaint(bytes))) => waiting = Some((true, bytes)),
                 Ok(Some(AttachEvent::Resized { cols, rows })) => {
-                    let _ = news.send(News::Resized { term, attach, cols, rows });
+                    seen(Seen::Resized { term, attach, cols, rows });
                 }
-                Ok(None) => return "the terminal ended".to_owned(),
-                Err(e) => return format!("the terminal failed: {e}"),
+                Ok(Some(AttachEvent::Ended(AttachEnd::Exited(exit)))) => return Ended::Exited(exit),
+                Ok(Some(AttachEvent::Ended(AttachEnd::Lost(why)))) => return Ended::Lost(why),
+                Ok(None) => return Ended::Lost("the terminal's stream ended".to_owned()),
+                Err(e) => return Ended::of(&e),
             },
-            control = controls.recv() => {
-                let done = match control {
-                    Some(Control::Input(bytes)) => attachment.input(bytes).await,
-                    Some(Control::Resize(cols, rows)) => attachment.resize(cols, rows).await,
-                    None => return "detached".to_owned(),
+            typed = controls.input.recv() => {
+                let Some(bytes) = typed else {
+                    return Ended::Lost("detached".to_owned());
                 };
+                let len = bytes.len();
+                let done = attachment.input(bytes).await;
+                controls.typed.fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
                 if let Err(e) = done {
-                    return format!("the terminal failed: {e}");
+                    return Ended::of(&e);
+                }
+            }
+            Ok(()) = controls.size.changed() => {
+                let asked = *controls.size.borrow_and_update();
+                if let Some((cols, rows)) = asked
+                    && let Err(e) = attachment.resize(cols, rows).await
+                {
+                    return Ended::of(&e);
                 }
             }
         }

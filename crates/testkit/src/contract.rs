@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use core_ports::{
-    AttachEvent, BlobStore, Channel, CloseReason, Duplex, EventStore, FrameSink as _,
+    AttachEnd, AttachEvent, BlobStore, Channel, CloseReason, Duplex, EventStore, FrameSink as _,
     FrameSource as _, IndexStore, LinkEnd, LogPage, PortError, RunSpec, SessionEntry, SessionMeta,
     SessionOrigin, SplitDuplex as _, TermAttachment, TermEvent, TermEvents, TermState, TermWait,
     TerminalRuntime, Transport, VtEngine, WorkerEndpoint, WorkerIpc, WorkerListener,
@@ -753,6 +753,11 @@ pub async fn terminal_runtime<R: TerminalRuntime>(runtime: &R, long_running: &[S
     assert!(matches!(
         runtime.wait(id).await.unwrap(),
         TermWait::Exited(_)
+    ));
+    // Its viewers hear how, after the last of its output, then nothing.
+    assert!(matches!(
+        next_change(&mut attached).await,
+        Some(AttachEvent::Ended(AttachEnd::Exited(_)))
     ));
     assert_eq!(next_change(&mut attached).await, None);
     assert!(matches!(

@@ -11,7 +11,7 @@ use core_schema::term::{
 };
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::panes::Leaf;
-use desktop_tui::shells::{News, Shells};
+use desktop_tui::shells::{Ended, News, Seen, Shells};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -34,6 +34,42 @@ async fn next(news: &mut mpsc::UnboundedReceiver<News>) -> News {
         .expect("the shells run")
 }
 
+/// What attachments show, as the engines' thread gets it.
+type SeenRx = std::sync::mpsc::Receiver<Seen>;
+
+/// Shells on `runtime`, their news and what they show.
+fn start(
+    runtime: &FakeTerminalRuntime,
+) -> (
+    Shells<FakeTerminalRuntime>,
+    mpsc::UnboundedReceiver<News>,
+    SeenRx,
+) {
+    let (tx, news) = mpsc::unbounded_channel();
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let seen_tx = std::sync::Mutex::new(seen_tx);
+    let shells = Shells::start(
+        runtime.clone(),
+        tx,
+        std::sync::Arc::new(move |s| {
+            let _ = seen_tx.lock().unwrap().send(s);
+        }),
+    );
+    (shells, news, seen)
+}
+
+/// What an attachment shows next, waiting without holding the runtime.
+async fn next_seen(seen: &SeenRx) -> Seen {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(said) = seen.try_recv() {
+            return said;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "shown in time");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Carries out effects the way the desktop's loop does, then watches the
 /// terminals the desk shows.
 fn carry_out(desk: &Desk, effects: Vec<Effect>, shells: &mut Shells<FakeTerminalRuntime>) {
@@ -47,19 +83,19 @@ fn carry_out(desk: &Desk, effects: Vec<Effect>, shells: &mut Shells<FakeTerminal
                 cols: 80,
                 rows: 24,
             }),
-            Effect::ShellInput { term, bytes } => shells.input(term, bytes),
+            Effect::ShellInput { term, bytes } => shells.input(term, bytes).unwrap(),
             other => panic!("not the terminals' effect: {other:?}"),
         }
     }
     let wanted = desk.watched();
     for (term, attach) in shells.attached() {
-        if wanted.get(&term) != Some(&attach) {
+        if wanted.get(&term).map(|(a, _)| *a) != Some(attach) {
             shells.detach(term);
         }
     }
-    for (term, attach) in wanted {
+    for (term, (attach, created_ms)) in wanted {
         if shells.attached().get(&term) != Some(&attach) {
-            shells.attach(term, attach);
+            shells.attach(term, attach, created_ms);
         }
     }
 }
@@ -73,8 +109,7 @@ fn prefixed(desk: &mut Desk, c: char) -> Vec<Effect> {
 #[tokio::test]
 async fn a_new_shell_is_watched_typed_into_and_left() {
     let runtime = FakeTerminalRuntime::default();
-    let (tx, mut news) = mpsc::unbounded_channel();
-    let mut shells = Shells::start(runtime.clone(), tx);
+    let (mut shells, mut news, seen) = start(&runtime);
     let mut desk = Desk::default();
     let listed = next(&mut news).await;
     assert!(matches!(&listed, News::Listed(all) if all.is_empty()));
@@ -95,33 +130,22 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
     assert_eq!(desk.panes.leaf(), Leaf::Terminal(term));
     let attach = shells.attached()[&term];
 
-    // The list hears of it too, and the attachment starts with its size.
-    let mut sized = false;
-    while !sized {
-        match next(&mut news).await {
-            News::Resized {
-                term: t,
-                attach: a,
-                cols,
-                rows,
-            } => {
-                assert_eq!((t, a, cols, rows), (term, attach, 80, 24));
-                sized = true;
-            }
-            other => {
-                let effects = desk.terms_news(other);
-                carry_out(&desk, effects, &mut shells);
-            }
-        }
-    }
+    // The attachment starts with its size, on the engines' way.
+    assert!(matches!(
+        next_seen(&seen).await,
+        Seen::Resized { term: t, attach: a, cols: 80, rows: 24 } if t == term && a == attach
+    ));
     runtime.emit(term, b"$ ");
     assert!(matches!(
-        next(&mut news).await,
-        News::Output(t, a, output) if t == term && a == attach && output.bytes == b"$ "
+        next_seen(&seen).await,
+        Seen::Output { term: t, attach: a, output } if t == term && a == attach && output.bytes == b"$ "
     ));
-    // Keys wait for the screen, which the loop's engine makes of it.
+    // Keys wait for the screen drawn, which the engines' thread makes of it;
+    // what is typed meanwhile is not kept, and that is said.
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
-    desk.screen(term, snapshot(0));
+    assert!(desk.note.as_deref().unwrap().starts_with("Attaching"));
+    assert_eq!(desk.paste("y"), []);
+    assert!(desk.screen(term, attach, snapshot(0)));
 
     for c in "ls".chars() {
         let effects = desk.key(key(KeyCode::Char(c)));
@@ -177,8 +201,7 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     )
     .await
     .unwrap();
-    let (tx, mut news) = mpsc::unbounded_channel();
-    let mut shells = Shells::start(runtime.clone(), tx);
+    let (mut shells, mut news, seen) = start(&runtime);
     let mut desk = Desk::default();
     desk.terms_news(next(&mut news).await);
     // In the sidebar under its folder: opened, it takes the keys.
@@ -187,15 +210,12 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     carry_out(&desk, effects, &mut shells);
     assert_eq!(desk.focus, Focus::Shell);
     assert!(shells.attached().contains_key(&info.id));
-    // Attached first: it starts with the terminal's size.
-    loop {
-        match next(&mut news).await {
-            News::Resized { .. } => break,
-            other => {
-                desk.terms_news(other);
-            }
-        }
-    }
+    // Attached first: it starts with the terminal's size; drawn, it takes
+    // keys.
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    let attach = shells.attached()[&info.id];
+    assert!(desk.screen(info.id, attach, snapshot(0)));
+    assert_ne!(desk.key(key(KeyCode::Char('x'))), []);
     runtime.exit(
         info.id,
         TermExit {
@@ -206,9 +226,10 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     );
     loop {
         match next(&mut news).await {
-            News::Detached { term, attach, why } => {
+            News::Ended { term, attach, end } => {
                 assert_eq!(term, info.id);
-                desk.terms_news(News::Detached { term, attach, why });
+                assert!(matches!(&end, Ended::Exited(exit) if exit.code == Some(2)));
+                desk.terms_news(News::Ended { term, attach, end });
                 break;
             }
             other => {
@@ -216,8 +237,12 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
             }
         }
     }
-    // Ended, it is watched no more, and keys go nowhere.
+    // Ended, it is watched no more, and keys go nowhere; its engine stays,
+    // and its last screen with it, while its pane shows it.
     assert!(!desk.watched().contains_key(&info.id));
+    assert_eq!(desk.engines().get(&info.id), Some(&attach));
+    assert_eq!(desk.screens[&info.id].ended.as_deref(), Some("exited (2)"));
+    assert!(desk.screen(info.id, attach, snapshot(1)));
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
 }
 
@@ -306,6 +331,7 @@ fn keys_follow_the_screens_modes() {
     assert_eq!(prefixed(&mut desk, 't'), [Effect::RunShell { cwd: None }]);
     desk.terms_news(News::Started(core_ports::TermInfo {
         id: TermId(1),
+        created_ms: 1_700_000_000_001,
         name: None,
         argv: Vec::new(),
         cwd: "/".to_owned(),
@@ -318,7 +344,8 @@ fn keys_follow_the_screens_modes() {
         pid: None,
         foreground: None,
     }));
-    desk.screen(TermId(1), snapshot(0));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    desk.screen(TermId(1), attach, snapshot(0));
     assert_eq!(
         desk.key(key(KeyCode::Up)),
         [Effect::ShellInput {
@@ -328,6 +355,7 @@ fn keys_follow_the_screens_modes() {
     );
     desk.screen(
         TermId(1),
+        attach,
         snapshot(TermModes::APP_CURSOR_KEYS | TermModes::BRACKETED_PASTE),
     );
     assert_eq!(
@@ -395,9 +423,8 @@ fn the_herdr_core_is_collieds() {
 #[tokio::test]
 async fn output_not_taken_in_holds_the_terminal_back_not_the_keys() {
     let runtime = FakeTerminalRuntime::default();
-    let (tx, mut news) = mpsc::unbounded_channel();
-    let mut shells = Shells::start(runtime.clone(), tx);
-    let term = core_ports::TerminalRuntime::run(
+    let (mut shells, _news, seen) = start(&runtime);
+    let info = core_ports::TerminalRuntime::run(
         &runtime,
         RunSpec {
             argv: vec!["sh".to_owned()],
@@ -409,32 +436,168 @@ async fn output_not_taken_in_holds_the_terminal_back_not_the_keys() {
         },
     )
     .await
-    .unwrap()
-    .id;
-    shells.attach(term, 1);
+    .unwrap();
+    let term = info.id;
+    shells.attach(term, 1, info.created_ms);
     let mut held = Vec::new();
-    while !matches!(next(&mut news).await, News::Resized { .. }) {}
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
     let chunk = vec![b'x'; 1 << 20];
     for _ in 0..8 {
         runtime.emit(term, &chunk);
     }
     // Kept, not taken in: four megabytes come, the rest waits.
     let mut came = 0;
-    while let Ok(Some(said)) = tokio::time::timeout(Duration::from_millis(300), news.recv()).await {
-        if let News::Output(_, _, output) = said {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(said) = seen.try_recv() {
+        if let Seen::Output { output, .. } = said {
             came += output.bytes.len();
             held.push(output);
         }
     }
     assert_eq!(came, 4 << 20);
-    shells.input(term, b"q".to_vec());
+    shells.input(term, b"q".to_vec()).unwrap();
+    // More than may wait at once is refused whole, and said.
+    let why = shells
+        .input(term, vec![b'p'; desktop_tui::shells::INPUT_BUDGET + 1])
+        .unwrap_err();
+    assert!(why.contains("none of it was sent"), "{why}");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(runtime.take_input(term), b"q");
     // Taken in: the rest comes.
     held.clear();
     while came < 8 << 20 {
-        if let News::Output(_, _, output) = next(&mut news).await {
+        if let Seen::Output { output, .. } = next_seen(&seen).await {
             came += output.bytes.len();
         }
     }
+}
+
+/// A terminal run on `runtime` for these tests.
+async fn running(runtime: &FakeTerminalRuntime) -> core_ports::TermInfo {
+    core_ports::TerminalRuntime::run(
+        runtime,
+        RunSpec {
+            argv: vec!["sh".to_owned()],
+            cwd: "/".to_owned(),
+            env: std::collections::BTreeMap::new(),
+            labels: std::collections::BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Asked to watch a terminal made at another time than the one under its
+/// number, the shells never attach: nothing it shows comes, and the end
+/// says why.
+#[tokio::test]
+async fn another_terminal_under_the_number_is_never_watched() {
+    let runtime = FakeTerminalRuntime::default();
+    let (mut shells, mut news, seen) = start(&runtime);
+    let info = running(&runtime).await;
+    shells.attach(info.id, 1, info.created_ms - 1);
+    loop {
+        if let News::Ended { term, attach, end } = next(&mut news).await {
+            assert_eq!((term, attach), (info.id, 1));
+            assert!(matches!(end, Ended::Failed(why) if why.contains("another terminal")));
+            break;
+        }
+    }
+    assert!(seen.try_recv().is_err());
+}
+
+/// Lost, a terminal still running is watched again once its wait is
+/// over, through a new attachment; meanwhile its last screen shows and
+/// nothing is typed into it.
+#[tokio::test]
+async fn a_terminal_lost_is_watched_again_after_a_while() {
+    let runtime = FakeTerminalRuntime::default();
+    let info = running(&runtime).await;
+    let (mut shells, mut news, seen) = start(&runtime);
+    let mut desk = Desk::default();
+    desk.terms_news(next(&mut news).await);
+    desk.key(key(KeyCode::Down));
+    let effects = desk.key(key(KeyCode::Enter));
+    carry_out(&desk, effects, &mut shells);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { .. }));
+    let first = shells.attached()[&info.id];
+    assert!(desk.screen(info.id, first, snapshot(0)));
+
+    runtime.detach(info.id);
+    loop {
+        match next(&mut news).await {
+            News::Ended { term, attach, end } => {
+                assert!(matches!(&end, Ended::Lost(_)));
+                desk.terms_news(News::Ended { term, attach, end });
+                break;
+            }
+            other => {
+                desk.terms_news(other);
+            }
+        }
+    }
+    let due = desk.due().expect("watched again in a while");
+    assert!(desk.screens[&info.id].screen.is_some());
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
+    assert!(!desk.watched().contains_key(&info.id));
+    // Not yet; then, through a new attachment, drawn before it takes keys.
+    desk.tick(core_schema::ids::UnixMillis(due.0 - 1));
+    assert!(!desk.watched().contains_key(&info.id));
+    desk.tick(due);
+    let (again, _) = desk.watched()[&info.id];
+    assert!(again > first);
+    carry_out(&desk, Vec::new(), &mut shells);
+    assert!(matches!(next_seen(&seen).await, Seen::Resized { attach, .. } if attach == again));
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
+    // An earlier attachment's screen is never taken for this one's.
+    assert!(!desk.screen(info.id, first, snapshot(0)));
+    assert!(desk.screen(info.id, again, snapshot(0)));
+    assert_ne!(desk.key(key(KeyCode::Char('x'))), []);
+}
+
+/// The waits grow from a quarter of a second to five, apart for each
+/// terminal.
+#[test]
+fn the_waits_to_watch_again_grow_and_spread() {
+    use desktop_tui::model::Shell;
+    let waits: Vec<u64> = (0..8).map(|n| Shell::again_after(TermId(3), n)).collect();
+    assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+    assert!((225..=275).contains(&waits[0]), "{waits:?}");
+    assert!((4_500..=5_500).contains(&waits[7]), "{waits:?}");
+    assert_ne!(
+        Shell::again_after(TermId(3), 2),
+        Shell::again_after(TermId(4), 2)
+    );
+}
+
+/// A number given to another terminal (hc started again) empties the
+/// pane that showed the one gone, and says so.
+#[test]
+fn a_pane_whose_terminal_is_another_now_is_emptied() {
+    let mut desk = Desk::default();
+    let info = |created_ms| core_ports::TermInfo {
+        id: TermId(1),
+        created_ms,
+        name: None,
+        argv: Vec::new(),
+        cwd: "/".to_owned(),
+        title: String::new(),
+        labels: std::collections::BTreeMap::new(),
+        cols: 6,
+        rows: 1,
+        status: None,
+        state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
+    };
+    assert_eq!(prefixed(&mut desk, 't'), [Effect::RunShell { cwd: None }]);
+    desk.terms_news(News::Started(info(10)));
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(1)));
+    desk.terms_news(News::Listed(vec![info(10)]));
+    assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(1)));
+    desk.terms_news(News::Listed(vec![info(20)]));
+    assert_eq!(desk.panes.leaf(), Leaf::Empty);
+    assert!(desk.watched().is_empty());
 }

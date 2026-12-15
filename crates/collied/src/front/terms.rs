@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use core_ports::{
-    AttachEvent, RunSpec, TermAttachment, TermEvent, TermEvents as _, TermInfo, TermState,
-    TerminalRuntime, labels,
+    AttachEnd, AttachEvent, RunSpec, TermAttachment, TermEvent, TermEvents as _, TermInfo,
+    TermState, TerminalRuntime, labels,
 };
 use core_schema::bulk::ImageRefused;
 use core_schema::codec;
@@ -803,6 +803,12 @@ async fn pump<A: TermAttachment>(
                     Ok(Some(AttachEvent::Output(bytes))) => Input::Feed(bytes),
                     Ok(Some(AttachEvent::Repaint(bytes))) => Input::Repaint(bytes),
                     Ok(Some(AttachEvent::Resized { cols, rows })) => Input::Resize(cols, rows),
+                    Ok(Some(AttachEvent::Ended(AttachEnd::Exited(exit)))) => {
+                        break format!("the terminal ended: {}", exit.describe());
+                    }
+                    Ok(Some(AttachEvent::Ended(AttachEnd::Lost(why)))) => {
+                        break format!("the terminal can no longer be watched: {why}");
+                    }
                     Ok(None) => break "the terminal ended".to_owned(),
                     Err(e) => break format!("the terminal failed: {e}"),
                 };

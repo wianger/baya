@@ -337,6 +337,10 @@ pub enum TermState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermInfo {
     pub id: TermId,
+    /// When the runtime made it: with its number, which terminal it is.
+    /// A number names one terminal for as long as the runtime runs; a
+    /// runtime started again may give it to another, made later.
+    pub created_ms: u64,
     /// Unique among live terminals when set.
     pub name: Option<String>,
     pub argv: Vec<String>,
@@ -414,13 +418,27 @@ pub enum AttachEvent {
     /// The terminal has this size now; the output that follows paints the
     /// screen at it.
     Resized { cols: u16, rows: u16 },
+    /// The last event: every output before it was given.
+    Ended(AttachEnd),
+}
+
+/// Why an attachment ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachEnd {
+    /// The terminal's process ended, for good.
+    Exited(TermExit),
+    /// It can no longer be watched this way, though the terminal may run
+    /// on (the way to the runtime went, or the runtime stopped keeping it
+    /// to start it again): a new attachment may find it.
+    Lost(String),
 }
 
 /// One viewer of a live terminal. Dropping it detaches.
 pub trait TermAttachment: Send {
-    /// The first event is [`AttachEvent::Resized`] with the current size.
-    /// `None` once the stream ended: the terminal finished or the runtime
-    /// went away.
+    /// When the terminal watched was made ([`TermInfo::created_ms`]).
+    fn created_ms(&self) -> u64;
+    /// The first event is [`AttachEvent::Resized`] with the current size;
+    /// the last [`AttachEvent::Ended`], after which there is `None`.
     fn next(&mut self) -> impl Future<Output = PortResult<Option<AttachEvent>>> + Send;
     /// Types into the program. Never changes the terminal's size.
     fn input(&mut self, bytes: Vec<u8>) -> impl Future<Output = PortResult<()>> + Send;

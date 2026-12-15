@@ -31,4 +31,5 @@ pub mod terminal;
 pub mod text;
 pub mod troubles;
 pub mod view;
+pub mod vt;
 pub mod wrap;

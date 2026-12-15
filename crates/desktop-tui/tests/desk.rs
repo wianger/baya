@@ -1267,6 +1267,7 @@ fn a_pane_with_no_cells_asks_for_no_size() {
 fn term(n: u32) -> core_ports::TermInfo {
     core_ports::TermInfo {
         id: core_schema::ids::TermId(n),
+        created_ms: 1_700_000_000_000 + u64::from(n),
         name: None,
         argv: Vec::new(),
         cwd: "/work".into(),
@@ -1391,18 +1392,12 @@ fn a_sessions_shells_sit_under_it_and_another_roots_never_show() {
 }
 
 #[test]
-fn a_restored_pane_never_shows_another_shell_holding_its_number() {
-    use core_ports::labels;
+fn a_restored_pane_never_shows_another_terminal_holding_its_number() {
     use core_schema::ids::TermId;
     use desktop_tui::shells::News;
     let mut desk = one(Vec::new());
-    desk.root = "/data".into();
-    desk.terms_news(News::Listed(vec![
-        labelled(1, labels::by_hand("/data", "a")),
-        labelled(2, labels::by_hand("/data", "b")),
-        term(3),
-    ]));
-    for n in 1..=3 {
+    desk.terms_news(News::Listed(vec![term(1), term(2)]));
+    for n in 1..=2 {
         desk.panes.show(Leaf::Terminal(TermId(n)));
         desk.panes.split(desktop_tui::layout::Split::Columns);
     }
@@ -1410,27 +1405,24 @@ fn a_restored_pane_never_shows_another_shell_holding_its_number() {
     assert_eq!(
         kept.layout.as_ref().unwrap().shells,
         [
-            (TermId(1), Some("a".to_owned())),
-            (TermId(2), Some("b".to_owned())),
-            (TermId(3), None),
+            (TermId(1), term(1).created_ms),
+            (TermId(2), term(2).created_ms),
         ]
     );
-    // The terminals numbered afresh: 1 is the same start, 2 another, 3 one
-    // of Collie's now.
+    // hc started again: 1 is the same terminal, 2 another one made since.
     let mut again = one(Vec::new());
-    again.root = "/data".into();
     again.restore(kept);
-    // Kept as it was until checked.
-    assert_eq!(again.kept().layout.unwrap().shells.len(), 3);
+    assert_eq!(again.kept().layout.unwrap().shells.len(), 2);
     again.terms_news(News::Listed(vec![
-        labelled(1, labels::by_hand("/data", "a")),
-        labelled(2, labels::by_hand("/data", "other")),
-        labelled(3, labels::by_hand("/data", "c")),
+        term(1),
+        core_ports::TermInfo {
+            created_ms: term(2).created_ms + 1,
+            ..term(2)
+        },
     ]));
     let shown: Vec<Leaf> = again.panes.leaves.values().copied().collect();
     assert!(shown.contains(&Leaf::Terminal(TermId(1))));
     assert!(!shown.contains(&Leaf::Terminal(TermId(2))));
-    assert!(!shown.contains(&Leaf::Terminal(TermId(3))));
     assert!(!again.watched().contains_key(&TermId(2)));
 }
 

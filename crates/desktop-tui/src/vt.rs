@@ -1,0 +1,282 @@
+//! The attached terminals' VT engines, on a thread of their own (M7a):
+//! their output is taken in off the desk's loop, which is told each
+//! screen as it changes, at most once a frame, and none before the screen
+//! is drawn.
+//!
+//! Drawn: hc marks no end to the screen and history it sends on
+//! attaching, so a screen counts as drawn once output has come and none
+//! followed for [`QUIET`], or [`SETTLE_MAX`] after the first under output
+//! that never pauses. Until then the desk has no screen for it, so
+//! nothing is typed, pasted or resized into it.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use core_ports::{TermPixels, TermProfile, VtEngine as _};
+use core_schema::ids::TermId;
+use core_schema::term::TermSnapshot;
+use term_vt::{Config, GhosttyEngine};
+
+use crate::outer::Part;
+use crate::shells::Seen;
+
+/// No output for this long after some came: the screen is drawn.
+pub const QUIET: Duration = Duration::from_millis(20);
+/// The longest a screen waits to count as drawn, from its first output
+/// (or from its size, when no output comes at all).
+pub const SETTLE_MAX: Duration = Duration::from_millis(150);
+/// The most often one terminal's screen is told: 60 times a second.
+pub const FRAME: Duration = Duration::from_micros(16_667);
+/// The longest the thread takes output in before it looks at what is
+/// due: a terminal that never pauses still gets its frames.
+const TAKE_IN_MAX: Duration = Duration::from_millis(8);
+
+/// What the engines have to tell the desk.
+#[derive(Debug)]
+pub enum Shown {
+    /// `term`'s screen through attachment `attach`, drawn.
+    Screen {
+        term: TermId,
+        attach: u64,
+        screen: Box<TermSnapshot>,
+    },
+    /// The pixels of an image part asked for, `None` once gone.
+    Pixels {
+        term: TermId,
+        attach: u64,
+        part: Part,
+        pixels: Option<TermPixels>,
+    },
+}
+
+enum In {
+    Seen(Seen),
+    /// The engines to keep, each for its attachment; others go.
+    Keep(BTreeMap<TermId, u64>),
+    Pixels {
+        term: TermId,
+        attach: u64,
+        part: Part,
+    },
+}
+
+/// The engines' thread; it ends once every handle is dropped.
+#[derive(Clone, Debug)]
+pub struct Vt(Sender<In>);
+
+impl Vt {
+    /// Starts the thread; what it shows goes to `shown`.
+    ///
+    /// # Errors
+    /// The thread cannot be started.
+    pub fn start(
+        profile: TermProfile,
+        shown: impl Fn(Shown) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("collie-vt".to_owned())
+            .spawn(move || run(&rx, profile, &shown))?;
+        Ok(Self(tx))
+    }
+
+    /// Output, or a size, of an attached terminal.
+    pub fn seen(&self, seen: Seen) {
+        let _ = self.0.send(In::Seen(seen));
+    }
+
+    /// Keeps the engines of `which`, each for its attachment; an engine
+    /// of another attachment, or of a terminal not named, goes. Told
+    /// before attaching, so that no output comes for an engine unknown.
+    pub fn keep(&self, which: BTreeMap<TermId, u64>) {
+        let _ = self.0.send(In::Keep(which));
+    }
+
+    /// Asks for the pixels of `part` of `term`'s screen.
+    pub fn pixels(&self, term: TermId, attach: u64, part: Part) {
+        let _ = self.0.send(In::Pixels { term, attach, part });
+    }
+}
+
+/// One terminal's engine and how far its screen is.
+struct Slot {
+    attach: u64,
+    /// Once the terminal said its size.
+    engine: Option<GhosttyEngine>,
+    /// When it said its size.
+    sized: Option<Instant>,
+    /// When its first and its latest output came.
+    first: Option<Instant>,
+    latest: Option<Instant>,
+    drawn: bool,
+    /// Changed since its screen was last told.
+    dirty: bool,
+    told: Option<Instant>,
+}
+
+impl Slot {
+    const fn new(attach: u64) -> Self {
+        Self {
+            attach,
+            engine: None,
+            sized: None,
+            first: None,
+            latest: None,
+            drawn: false,
+            dirty: false,
+            told: None,
+        }
+    }
+
+    /// When the slot has something to do next, if anything.
+    fn due(&self) -> Option<Instant> {
+        self.engine.as_ref()?;
+        if !self.drawn {
+            return match (self.first, self.latest) {
+                (Some(first), Some(latest)) => Some((latest + QUIET).min(first + SETTLE_MAX)),
+                _ => self.sized.map(|sized| sized + SETTLE_MAX),
+            };
+        }
+        self.dirty
+            .then(|| self.told.map_or_else(Instant::now, |told| told + FRAME))
+    }
+
+    /// Whether the screen counts as drawn at `now`.
+    fn settled(&self, now: Instant) -> bool {
+        match (self.first, self.latest) {
+            (Some(first), Some(latest)) => now >= latest + QUIET || now >= first + SETTLE_MAX,
+            _ => self.sized.is_some_and(|sized| now >= sized + SETTLE_MAX),
+        }
+    }
+}
+
+struct Engines<'a> {
+    profile: TermProfile,
+    slots: BTreeMap<TermId, Slot>,
+    shown: &'a dyn Fn(Shown),
+}
+
+fn run(rx: &Receiver<In>, profile: TermProfile, shown: &dyn Fn(Shown)) {
+    let mut engines = Engines {
+        profile,
+        slots: BTreeMap::new(),
+        shown,
+    };
+    loop {
+        let due = engines.slots.values().filter_map(Slot::due).min();
+        let first = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        match first {
+            Ok(msg) => engines.take(msg),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let started = Instant::now();
+        while started.elapsed() < TAKE_IN_MAX {
+            match rx.try_recv() {
+                Ok(msg) => engines.take(msg),
+                Err(_) => break,
+            }
+        }
+        engines.tell(Instant::now());
+    }
+}
+
+impl Engines<'_> {
+    fn take(&mut self, msg: In) {
+        match msg {
+            In::Keep(which) => {
+                self.slots
+                    .retain(|term, slot| which.get(term) == Some(&slot.attach));
+                for (term, attach) in which {
+                    self.slots.entry(term).or_insert_with(|| Slot::new(attach));
+                }
+            }
+            In::Seen(seen) => self.seen(seen),
+            In::Pixels { term, attach, part } => {
+                if let Some(engine) = self
+                    .slots
+                    .get_mut(&term)
+                    .filter(|s| s.attach == attach)
+                    .and_then(|s| s.engine.as_mut())
+                {
+                    let pixels = engine.image(part.0);
+                    (self.shown)(Shown::Pixels {
+                        term,
+                        attach,
+                        part,
+                        pixels,
+                    });
+                }
+            }
+        }
+    }
+
+    fn seen(&mut self, seen: Seen) {
+        let (term, attach) = seen.of();
+        let Some(slot) = self.slots.get_mut(&term).filter(|s| s.attach == attach) else {
+            return;
+        };
+        let now = Instant::now();
+        match seen {
+            Seen::Resized { cols, rows, .. } => {
+                if let Some(engine) = slot.engine.as_mut() {
+                    engine.resize(cols, rows);
+                } else {
+                    let config = Config {
+                        // Rows of an earlier attachment are never taken
+                        // for this one's.
+                        generation: attach << 32,
+                        ..Config::new(self.profile)
+                    };
+                    slot.engine = Some(GhosttyEngine::new(term, cols, rows, config));
+                    slot.sized = Some(now);
+                }
+            }
+            Seen::Output { output, .. } | Seen::Repaint { output, .. } if slot.engine.is_none() => {
+                // Output before a size is not hc's way; it has nothing
+                // to be drawn at.
+                drop(output);
+                return;
+            }
+            Seen::Output { output, .. } => {
+                slot.engine.as_mut().expect("sized").feed(&output.bytes);
+                slot.first.get_or_insert(now);
+                slot.latest = Some(now);
+            }
+            Seen::Repaint { output, .. } => {
+                slot.engine.as_mut().expect("sized").repaint(&output.bytes);
+                slot.first.get_or_insert(now);
+                slot.latest = Some(now);
+            }
+        }
+        slot.dirty = true;
+    }
+
+    /// Tells every screen drawn and changed whose frame is due.
+    fn tell(&mut self, now: Instant) {
+        for (term, slot) in &mut self.slots {
+            if slot.engine.is_none() {
+                continue;
+            }
+            if !slot.drawn && slot.settled(now) {
+                slot.drawn = true;
+                slot.dirty = true;
+            }
+            if !slot.drawn || !slot.dirty || slot.told.is_some_and(|told| now < told + FRAME) {
+                continue;
+            }
+            let engine = slot.engine.as_mut().expect("sized");
+            (self.shown)(Shown::Screen {
+                term: *term,
+                attach: slot.attach,
+                screen: Box::new(engine.snapshot()),
+            });
+            slot.dirty = false;
+            slot.told = Some(now);
+        }
+    }
+}

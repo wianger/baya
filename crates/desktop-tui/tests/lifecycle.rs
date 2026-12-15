@@ -522,6 +522,7 @@ fn screen(desk: &Desk) -> String {
 fn shell(n: u32, labels: std::collections::BTreeMap<String, String>) -> core_ports::TermInfo {
     core_ports::TermInfo {
         id: core_schema::ids::TermId(n),
+        created_ms: 1_700_000_000_000 + u64::from(n),
         name: None,
         argv: Vec::new(),
         cwd: "/w/one".into(),

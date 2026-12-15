@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use core_ports::{
-    AttachEvent, PortError, PortResult, RunSpec, TermAttachment, TermEvent, TermEvents, TermExit,
-    TermInfo, TermProfile, TermState, TermWait, TerminalRuntime, VtEngine,
+    AttachEnd, AttachEvent, PortError, PortResult, RunSpec, TermAttachment, TermEvent, TermEvents,
+    TermExit, TermInfo, TermProfile, TermState, TermWait, TerminalRuntime, VtEngine,
 };
 use core_schema::ids::{StyleId, TermId};
 use core_schema::term::{
@@ -52,6 +52,8 @@ impl FakeTerminalRuntime {
         state.next_id += 1;
         let info = TermInfo {
             id: TermId(state.next_id),
+            // Made in order, never at the same time.
+            created_ms: 1_700_000_000_000 + u64::from(state.next_id),
             name: None,
             argv: spec.argv,
             cwd: spec.cwd,
@@ -168,11 +170,17 @@ impl FakeTerminalRuntime {
     /// # Panics
     /// If the terminal does not exist.
     pub fn detach(&self, id: TermId) {
-        self.state()
+        for a in self
+            .state()
             .term(id)
             .expect("the terminal exists")
             .attachments
-            .clear();
+            .drain(..)
+        {
+            let _ = a.unbounded_send(AttachEvent::Ended(AttachEnd::Lost(
+                "the connection ended".to_owned(),
+            )));
+        }
     }
 
     /// Holds every attach of `id` until what this returns is sent to or
@@ -249,7 +257,9 @@ impl FakeTerminalRuntime {
     pub fn exit(&self, id: TermId, exit: TermExit) {
         let mut state = self.state();
         let term = state.terms.get_mut(&id).expect("unknown terminal");
-        term.attachments.clear();
+        for a in term.attachments.drain(..) {
+            let _ = a.unbounded_send(AttachEvent::Ended(AttachEnd::Exited(exit.clone())));
+        }
         for waiter in term.waiters.drain(..) {
             let _ = waiter.send(TermWait::Exited(exit.clone()));
         }
@@ -276,10 +286,15 @@ impl FakeTerminalRuntime {
 pub struct FakeAttachment {
     runtime: FakeTerminalRuntime,
     id: TermId,
+    created_ms: u64,
     events: UnboundedReceiver<AttachEvent>,
 }
 
 impl TermAttachment for FakeAttachment {
+    fn created_ms(&self) -> u64 {
+        self.created_ms
+    }
+
     async fn next(&mut self) -> PortResult<Option<AttachEvent>> {
         Ok(self.events.next().await)
     }
@@ -381,9 +396,11 @@ impl TerminalRuntime for FakeTerminalRuntime {
         })
         .expect("receiver alive");
         term.attachments.push(tx);
+        let created_ms = term.info.created_ms;
         Ok(FakeAttachment {
             runtime: self.clone(),
             id,
+            created_ms,
             events: rx,
         })
     }

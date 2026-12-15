@@ -20,7 +20,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_ports::{AttachEvent, PortError, PortResult, TermAttachment};
+use core_ports::{AttachEnd, AttachEvent, PortError, PortResult, TermAttachment};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -42,6 +43,9 @@ pub struct HerdrAttachment {
     address: String,
     observer: u32,
     frames: mpsc::UnboundedReceiver<Frame>,
+    /// When the terminal watched was made: the typing stream must find
+    /// the same one.
+    created_ms: u64,
     typing: Option<u32>,
     /// The terminal's size as last announced.
     size: (u16, u16),
@@ -57,9 +61,9 @@ impl HerdrAttachment {
     pub(crate) fn new(
         conn: Arc<Connection>,
         address: String,
-        observer: u32,
-        frames: mpsc::UnboundedReceiver<Frame>,
+        (observer, frames): (u32, mpsc::UnboundedReceiver<Frame>),
         size: (u16, u16),
+        created_ms: u64,
         limit: Duration,
     ) -> Self {
         Self {
@@ -67,6 +71,7 @@ impl HerdrAttachment {
             address,
             observer,
             frames,
+            created_ms,
             typing: None,
             size,
             asked: size,
@@ -78,13 +83,21 @@ impl HerdrAttachment {
 
     /// The typing stream, opened at `size`.
     async fn typing(&mut self, size: (u16, u16)) -> PortResult<u32> {
+        #[derive(Deserialize)]
+        struct Reply {
+            terminal: Made,
+        }
+        #[derive(Deserialize)]
+        struct Made {
+            created_ms: u64,
+        }
         if let Some(channel) = self.typing {
             return Ok(channel);
         }
         if self.ended {
             return Err(PortError::Closed);
         }
-        let (channel, _) = self
+        let (channel, reply) = self
             .conn
             .open_channel(
                 "terminal.attach",
@@ -93,6 +106,20 @@ impl HerdrAttachment {
                 self.limit,
             )
             .await?;
+        // hc numbers a terminal once for as long as it runs; started
+        // again, it may give the number to another: typing never goes to
+        // a terminal not watched.
+        let made = crate::wire::parse::<Reply>("attach", reply).map(|r| r.terminal.created_ms);
+        if made.as_ref().ok() != Some(&self.created_ms) {
+            self.conn.close_channel(channel);
+            self.ended = true;
+            return Err(made.err().unwrap_or_else(|| {
+                PortError::Refused(format!(
+                    "{} is another terminal now: nothing typed went to it",
+                    self.address
+                ))
+            }));
+        }
         self.typing = Some(channel);
         self.asked = size;
         if size != self.size {
@@ -103,12 +130,18 @@ impl HerdrAttachment {
 }
 
 impl TermAttachment for HerdrAttachment {
+    fn created_ms(&self) -> u64 {
+        self.created_ms
+    }
+
     async fn next(&mut self) -> PortResult<Option<AttachEvent>> {
         while !self.ended {
             let Some(frame) = self.frames.recv().await else {
-                // The connection to hc ended.
+                // The connection to hc ended without closing this.
                 self.ended = true;
-                break;
+                return Ok(Some(AttachEvent::Ended(AttachEnd::Lost(
+                    "the connection to hc ended".to_owned(),
+                ))));
             };
             match frame.kind {
                 kind::DATA => {
@@ -132,7 +165,12 @@ impl TermAttachment for HerdrAttachment {
                     self.follow()?;
                     return Ok(Some(AttachEvent::Resized { cols, rows }));
                 }
-                kind::CLOSE => self.ended = true,
+                kind::CLOSE => {
+                    self.ended = true;
+                    let closed: crate::wire::Closed = serde_json::from_slice(&frame.payload)
+                        .map_err(|e| PortError::Corrupt(format!("hc's CLOSE: {e}")))?;
+                    return Ok(Some(AttachEvent::Ended(closed.end())));
+                }
                 // Nothing else is sent to viewers today; newer kinds are
                 // for newer clients.
                 _ => {}

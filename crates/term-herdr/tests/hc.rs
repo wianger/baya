@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use common::isolated::Isolated;
 use core_ports::{
-    AttachEvent, PortError, RunSpec, TermAttachment as _, TermEvent, TermEvents as _, TermInfo,
-    TerminalRuntime as _,
+    AttachEnd, AttachEvent, PortError, RunSpec, TermAttachment as _, TermEvent, TermEvents as _,
+    TermInfo, TerminalRuntime as _,
 };
 use term_herdr::HerdrRuntime;
 
@@ -93,6 +93,7 @@ async fn output_flows_past_the_first_window() {
                     tail.drain(..keep);
                 }
                 Some(AttachEvent::Resized { .. }) => {}
+                Some(AttachEvent::Ended(end)) => panic!("the stream ended early: {end:?}"),
                 None => panic!("the stream ended early"),
             }
         }
@@ -269,6 +270,7 @@ async fn next_bytes(attached: &mut term_herdr::HerdrAttachment) -> (bool, Vec<u8
             Some(AttachEvent::Repaint(bytes)) => return (true, bytes),
             Some(AttachEvent::Output(bytes)) => return (false, bytes),
             Some(AttachEvent::Resized { .. }) => {}
+            Some(AttachEvent::Ended(end)) => panic!("the stream ended: {end:?}"),
             None => panic!("the stream ended"),
         }
     }
@@ -355,4 +357,43 @@ async fn quick_takeovers_settle_on_the_last() {
     assert_eq!(runtime.get(id).await.unwrap().cols, 100);
     drop(attached);
     runtime.kill(id).await.unwrap();
+}
+
+/// A terminal whose program exits ends its viewers' streams after the
+/// last of its output, saying how it exited; then there is nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exit_ends_the_stream_after_the_last_output() {
+    let core = Isolated::start("exit");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let argv = shell(
+        "read x; printf 'LAST'; exit 13",
+        "$null = [Console]::ReadLine(); [Console]::Out.Write('LAST'); exit 13",
+    );
+    let id = runtime.run(spec(argv, &core)).await.unwrap().id;
+    let mut attached = runtime.attach(id, 0).await.unwrap();
+    assert_eq!(
+        attached.created_ms(),
+        runtime.get(id).await.unwrap().created_ms
+    );
+    attached.input(b"go\r".to_vec()).await.unwrap();
+    let mut tail = Vec::new();
+    let end = patiently("the end", async {
+        loop {
+            match attached.next().await.unwrap() {
+                Some(AttachEvent::Output(bytes) | AttachEvent::Repaint(bytes)) => {
+                    tail.extend_from_slice(&bytes);
+                }
+                Some(AttachEvent::Resized { .. }) => {}
+                Some(AttachEvent::Ended(end)) => return end,
+                None => panic!("ended without saying how"),
+            }
+        }
+    })
+    .await;
+    assert!(tail.windows(4).any(|w| w == b"LAST"));
+    assert!(
+        matches!(&end, AttachEnd::Exited(exit) if exit.code == Some(13)),
+        "{end:?}"
+    );
+    assert_eq!(attached.next().await.unwrap(), None);
 }

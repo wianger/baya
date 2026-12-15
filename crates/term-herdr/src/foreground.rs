@@ -147,6 +147,7 @@ mod tests {
     fn info(pid: Option<u32>, foreground: Option<Foreground>) -> TermInfo {
         TermInfo {
             id: core_schema::ids::TermId(1),
+            created_ms: 1_700_000_000_001,
             name: None,
             argv: Vec::new(),
             cwd: String::new(),

@@ -40,6 +40,7 @@ impl Viewer {
                     self.vt.repaint(&bytes);
                 }
                 Some(AttachEvent::Resized { cols, rows }) => self.vt.resize(cols, rows),
+                Some(AttachEvent::Ended(end)) => panic!("the stream ended: {end:?}"),
                 None => panic!("the stream ended"),
             }
         }

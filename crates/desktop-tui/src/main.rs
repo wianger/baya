@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use core_ports::{RunSpec, TerminalRuntime as _, VtEngine as _};
+use core_ports::{RunSpec, TerminalRuntime as _};
 use core_schema::bulk::MAX_PATCH;
 use core_schema::collab::{ChangesSource, FileChange};
 use core_schema::event::Decision;
@@ -19,6 +19,7 @@ use desktop_tui::model::{Desk, Effect};
 use desktop_tui::outer::{self, Images, Outer};
 use desktop_tui::shells::{News, Shells};
 use desktop_tui::view;
+use desktop_tui::vt::{Shown, Vt};
 use ipc_local::LocalIpc;
 use ipc_local::worker::Link;
 use ratatui::crossterm::event::{
@@ -29,7 +30,6 @@ use ratatui::crossterm::execute;
 use std::time::Duration;
 use store_sqlite::StoreRoot;
 use term_herdr::{HcCommand, HerdrRuntime};
-use term_vt::{Config, GhosttyEngine};
 use tokio::sync::mpsc;
 
 /// The first line of [`HELP`], and where the rest is.
@@ -268,6 +268,10 @@ enum Happened {
     Looked(u64, desktop_tui::lifecycle::Looked),
     /// An image of a terminal encoded to send, or `None` when it will not be.
     Encoded(TermId, outer::Part, Option<Vec<u8>>),
+    /// What the terminals' engines show.
+    Shown(Shown),
+    /// Something the desk has to do of itself is due.
+    Due,
 }
 
 /// What was typed for a session, to send through `link`.
@@ -314,6 +318,19 @@ async fn send_in_order(
     }
 }
 
+/// Plans the images of `term`'s screen as the desk has it: those ready
+/// show, the pixels of those still to encode are asked of its engine.
+fn show_images(desk: &mut Desk, images: &mut Images, vt: &Vt, term: TermId) {
+    let Some((attach, screen)) = desk.screen_of(term) else {
+        return;
+    };
+    let (cells, encode) = images.plan(&screen.images, screen.cell_px, std::time::Instant::now());
+    for part in encode {
+        vt.pixels(term, attach, part);
+    }
+    desk.screen_images(term, cells);
+}
+
 /// Each followed worker's link, and which follow it came from.
 type Links = std::collections::BTreeMap<SessionId, (u64, Link)>;
 
@@ -322,17 +339,6 @@ const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 
 /// Blocking jobs that run at once; more wait their turn.
 const BLOCKING_AT_ONCE: usize = 8;
-
-/// A terminal being watched, and its engine once it has a size.
-struct Watched {
-    /// The attachment it is watched through.
-    attach: u64,
-    engine: Option<GhosttyEngine>,
-    /// Output arrived since the model last saw the screen.
-    dirty: bool,
-    /// The pane size last asked of the terminal.
-    asked: Option<(u16, u16)>,
-}
 
 #[expect(
     clippy::too_many_lines,
@@ -391,23 +397,42 @@ async fn run(
         .iter()
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
-    let (mut shells, profile) = match hc {
-        Ok(hc) => {
-            let runtime = HerdrRuntime::new(HcCommand {
-                program: hc,
-                ..HcCommand::default()
-            });
-            let profile = runtime.profile();
-            (Some(Shells::start(runtime, news_tx)), profile)
+    let runtime = hc.map(|hc| {
+        HerdrRuntime::new(HcCommand {
+            program: hc,
+            ..HcCommand::default()
+        })
+    });
+    let profile = runtime
+        .as_ref()
+        .map_or(term_herdr::PROFILE, HerdrRuntime::profile);
+    let vt = {
+        let tx = tx.clone();
+        Vt::start(profile, move |shown| {
+            let _ = tx.send(Happened::Shown(shown));
+        })
+        .map_err(|e| format!("cannot start the terminals' engines: {e}"))?
+    };
+    let mut shells = match runtime {
+        Ok(runtime) => {
+            let vt = vt.clone();
+            Some(Shells::start(
+                runtime,
+                news_tx,
+                std::sync::Arc::new(move |seen| vt.seen(seen)),
+            ))
         }
         Err(why) => {
             let why = format!("no terminals: {why}");
             desk.terms_news(News::Unavailable(why.clone()));
             desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
-            (None, term_herdr::PROFILE)
+            None
         }
     };
-    let mut watched: std::collections::BTreeMap<TermId, Watched> =
+    // The engines kept, as last told; the size last asked of each
+    // terminal, for its attachment.
+    let mut kept_engines = std::collections::BTreeMap::new();
+    let mut asked: std::collections::BTreeMap<TermId, (u64, (u16, u16))> =
         std::collections::BTreeMap::new();
     // The terminal whose images show: the focused one.
     let mut showing_images: Option<TermId> = None;
@@ -460,64 +485,37 @@ async fn run(
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
     loop {
-        // Terminals watched as the desk shows them.
+        // Terminals watched as the desk shows them: their engines kept
+        // first, so that no output comes for an engine unknown.
+        let engines = desk.engines();
+        if engines != kept_engines {
+            vt.keep(engines.clone());
+            asked.retain(|term, (attach, _)| engines.get(term) == Some(attach));
+            kept_engines = engines;
+        }
         if let Some(shells) = shells.as_mut() {
             let wanted = desk.watched();
             let attached = shells.attached();
             for (term, attach) in &attached {
-                if wanted.get(term) != Some(attach) {
+                if wanted.get(term).map(|(a, _)| a) != Some(attach) {
                     shells.detach(*term);
                 }
             }
-            watched.retain(|term, w| wanted.get(term) == Some(&w.attach));
-            for (term, attach) in wanted {
+            for (term, (attach, created_ms)) in wanted {
                 if attached.get(&term) != Some(&attach) {
-                    shells.attach(term, attach);
-                    watched.insert(
-                        term,
-                        Watched {
-                            attach,
-                            engine: None,
-                            dirty: false,
-                            asked: None,
-                        },
-                    );
+                    shells.attach(term, attach, created_ms);
                 }
             }
         }
         // Images show in the focused terminal only; another focused, they
         // all go and its own are sent.
-        let focused = desk.focused_term().filter(|t| watched.contains_key(t));
+        let focused = desk.focused_term().filter(|t| kept_engines.contains_key(t));
         if focused != showing_images {
             images.clear();
             showing_images = focused;
-            if let Some(w) = focused.and_then(|t| watched.get_mut(&t)) {
-                w.dirty = true;
+            if let Some(term) = focused {
+                show_images(&mut desk, &mut images, &vt, term);
             }
-        }
-        for (term, w) in watched.iter_mut().filter(|(_, w)| w.dirty) {
-            let Some(engine) = w.engine.as_mut() else {
-                continue;
-            };
-            let screen = engine.snapshot();
-            let cells = if Some(*term) == showing_images {
-                let now = std::time::Instant::now();
-                let (cells, encode) = images.plan(&screen.images, screen.cell_px, now);
-                for part in encode {
-                    let (tx, term) = (outside.tx.clone(), *term);
-                    let pixels = engine.image(part.0);
-                    tokio::task::spawn_blocking(move || {
-                        let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
-                        let _ = tx.send(Happened::Encoded(term, part, png));
-                    });
-                }
-                cells
-            } else {
-                outer::labels(&screen.images)
-            };
-            desk.screen_images(*term, cells);
-            desk.screen(*term, screen);
-            w.dirty = false;
         }
         let sent = images.take_output();
         if !sent.is_empty() {
@@ -536,19 +534,31 @@ async fn run(
             painter.panes_area,
         );
         let drawn = tokio::time::Instant::now();
-        // Each terminal follows its pane, when the pane changes.
+        // Each terminal follows its pane, when the pane changes, once
+        // its screen is drawn.
         if let Some(shells) = shells.as_ref() {
             for (term, size) in &painter.shell_sizes {
-                if let Some(w) = watched.get_mut(term)
-                    && w.engine.is_some()
-                    && w.asked != Some(*size)
+                if let Some(attach) = desk.drawn(*term)
+                    && asked.get(term) != Some(&(attach, *size))
                 {
                     shells.resize(*term, size.0, size.1);
-                    w.asked = Some(*size);
+                    asked.insert(*term, (attach, *size));
                 }
             }
         }
-        let Some(first) = rx.next().await else {
+        // Woken by what happens, or when the desk has something due of
+        // itself (a terminal lost, to watch again).
+        let first = match desk.due() {
+            Some(due) => {
+                let wait = Duration::from_millis(due.0.saturating_sub(now().0));
+                tokio::select! {
+                    happened = rx.next() => happened,
+                    () = tokio::time::sleep(wait) => Some(Happened::Due),
+                }
+            }
+            None => rx.next().await,
+        };
+        let Some(first) = first else {
             return Ok(());
         };
         // Everything that arrives until the next frame is due, then one
@@ -558,7 +568,8 @@ async fn run(
             let effects = match happened {
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
-                Happened::Terminal(_) => Vec::new(),
+                // What is due is done as the next frame is made.
+                Happened::Terminal(_) | Happened::Due => Vec::new(),
                 Happened::InputEnded(why) => {
                     let _ = kept::write(&root, &desk.kept());
                     return Err(format!("the terminal's keys stopped coming: {why}"));
@@ -589,50 +600,7 @@ async fn run(
                     }
                     desk.update(update, now())
                 }
-                Happened::Terms(said) => match said {
-                    // Dropped once taken in: the terminal is read on.
-                    News::Output(term, attach, output) => {
-                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach)
-                            && let Some(engine) = w.engine.as_mut()
-                        {
-                            engine.feed(&output.bytes);
-                            w.dirty = true;
-                        }
-                        Vec::new()
-                    }
-                    News::Repaint(term, attach, output) => {
-                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach)
-                            && let Some(engine) = w.engine.as_mut()
-                        {
-                            engine.repaint(&output.bytes);
-                            w.dirty = true;
-                        }
-                        Vec::new()
-                    }
-                    News::Resized {
-                        term,
-                        attach,
-                        cols,
-                        rows,
-                    } => {
-                        if let Some(w) = watched.get_mut(&term).filter(|w| w.attach == attach) {
-                            match w.engine.as_mut() {
-                                Some(engine) => engine.resize(cols, rows),
-                                None => {
-                                    w.engine = Some(GhosttyEngine::new(
-                                        term,
-                                        cols,
-                                        rows,
-                                        Config::new(profile),
-                                    ));
-                                }
-                            }
-                            w.dirty = true;
-                        }
-                        Vec::new()
-                    }
-                    said => desk.terms_news(said),
-                },
+                Happened::Terms(said) => desk.terms_news(said),
                 Happened::Found(asked, hits) => {
                     desk.found(asked, hits);
                     Vec::new()
@@ -670,13 +638,37 @@ async fn run(
                     Vec::new()
                 }
                 Happened::Encoded(term, part, png) => {
-                    if let Some(w) = watched
-                        .get_mut(&term)
-                        .filter(|_| showing_images == Some(term))
-                    {
+                    if showing_images == Some(term) {
                         images.encoded(part, png.as_deref());
-                        w.dirty = true;
+                        show_images(&mut desk, &mut images, &vt, term);
                     }
+                    Vec::new()
+                }
+                Happened::Shown(Shown::Screen {
+                    term,
+                    attach,
+                    screen,
+                }) => {
+                    if desk.screen(term, attach, *screen) {
+                        if showing_images == Some(term) {
+                            show_images(&mut desk, &mut images, &vt, term);
+                        } else {
+                            desk.label_images(term);
+                        }
+                    }
+                    Vec::new()
+                }
+                Happened::Shown(Shown::Pixels {
+                    term,
+                    attach: _,
+                    part,
+                    pixels,
+                }) => {
+                    let tx = outside.tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
+                        let _ = tx.send(Happened::Encoded(term, part, png));
+                    });
                     Vec::new()
                 }
             };
@@ -710,8 +702,8 @@ async fn run(
                         });
                     }
                     Effect::ShellInput { term, bytes } => {
-                        if let Some(shells) = shells.as_ref() {
-                            shells.input(term, bytes);
+                        if let Some(Err(why)) = shells.as_ref().map(|s| s.input(term, bytes)) {
+                            desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
                         }
                     }
                     Effect::Save(text) => {

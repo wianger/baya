@@ -36,6 +36,12 @@ fn simulated() -> (Arc<Connection>, Written) {
 
 /// hc's reply to the first call: it opened channel 12.
 const OPENED: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"channel":12}}"#;
+/// A typing stream opened on the terminal made at 5.
+const TYPING: &[u8] =
+    br#"{"jsonrpc":"2.0","id":1,"result":{"channel":12,"terminal":{"created_ms":5}}}"#;
+/// A typing stream opened on another terminal under the same number.
+const ANOTHER: &[u8] =
+    br#"{"jsonrpc":"2.0","id":1,"result":{"channel":12,"terminal":{"created_ms":6}}}"#;
 
 fn opening(conn: &Arc<Connection>) -> tokio::task::JoinHandle<PortResult<(u32, Value)>> {
     let conn = Arc::clone(conn);
@@ -125,18 +131,43 @@ async fn typing() -> (HerdrAttachment, mpsc::UnboundedSender<Frame>, Written) {
     let mut attached = HerdrAttachment::new(
         Arc::clone(&conn),
         "t1".to_owned(),
-        11,
-        rx,
+        (11, rx),
         (80, 24),
+        5,
         Duration::from_secs(10),
     );
     let (typed, ()) = tokio::join!(attached.input(b"x".to_vec()), async {
         output.recv().await.expect("the attach call");
-        assert_eq!(reply(&conn.shared, OPENED).unwrap(), None);
+        assert_eq!(reply(&conn.shared, TYPING).unwrap(), None);
     });
     typed.unwrap();
     output.try_recv().expect("the key");
     (attached, frames, output)
+}
+
+/// The typing stream finds another terminal under the number (hc started
+/// again since): nothing is typed into it, and the attachment is done.
+#[tokio::test]
+async fn nothing_is_typed_into_another_terminal_under_the_number() {
+    let (conn, mut output) = simulated();
+    let (_frames, rx) = mpsc::unbounded_channel();
+    let mut attached = HerdrAttachment::new(
+        Arc::clone(&conn),
+        "t1".to_owned(),
+        (11, rx),
+        (80, 24),
+        5,
+        Duration::from_secs(10),
+    );
+    let (typed, ()) = tokio::join!(attached.input(b"x".to_vec()), async {
+        output.recv().await.expect("the attach call");
+        assert_eq!(reply(&conn.shared, ANOTHER).unwrap(), None);
+    });
+    assert!(matches!(typed, Err(PortError::Refused(why)) if why.contains("another terminal")));
+    // The stream it opened is closed, and no key went.
+    let sent: Vec<Vec<u8>> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    assert!(sent.iter().all(|bytes| bytes[4] == kind::CLOSE), "{sent:?}");
+    assert!(attached.input(b"y".to_vec()).await.is_err());
 }
 
 #[tokio::test]

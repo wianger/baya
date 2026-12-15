@@ -1,6 +1,6 @@
 //! A shell in a desk's pane on a real hc: started by the prefix's command,
 //! typed into through the desk's own key handling, and its screen read
-//! from the desktop's engine, as the desktop's loop does it.
+//! from the desktop's engines' thread, as the desktop's loop does it.
 
 #[path = "../../term-herdr/tests/common/isolated.rs"]
 mod isolated;
@@ -8,13 +8,13 @@ mod isolated;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use core_ports::{RunSpec, TerminalRuntime as _, VtEngine as _};
+use core_ports::{RunSpec, TerminalRuntime as _};
 use desktop_tui::model::{Desk, Effect, Focus};
 use desktop_tui::shells::{News, Shells};
+use desktop_tui::vt::{Shown, Vt};
 use isolated::Isolated;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use term_herdr::HerdrRuntime;
-use term_vt::GhosttyEngine;
 use testkit::contract::row_text;
 use tokio::sync::mpsc;
 
@@ -29,8 +29,8 @@ struct Loop {
     desk: Desk,
     shells: Shells<HerdrRuntime>,
     news: mpsc::UnboundedReceiver<News>,
-    /// The engine of the terminal watched, and its attachment.
-    engine: Option<(u64, GhosttyEngine)>,
+    vt: Vt,
+    shown: mpsc::UnboundedReceiver<Shown>,
     cwd: String,
     /// hc itself, to read the screen when the desktop's differs.
     hc: HerdrRuntime,
@@ -48,22 +48,21 @@ impl Loop {
                     cols: 60,
                     rows: 12,
                 }),
-                Effect::ShellInput { term, bytes } => self.shells.input(term, bytes),
+                Effect::ShellInput { term, bytes } => self.shells.input(term, bytes).unwrap(),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
-        // Watched as the desk shows them; each attachment a new engine.
+        // Watched as the desk shows them, their engines kept first.
+        self.vt.keep(self.desk.engines());
         let wanted = self.desk.watched();
         for (term, attach) in self.shells.attached() {
-            if wanted.get(&term) != Some(&attach) {
+            if wanted.get(&term).map(|(a, _)| *a) != Some(attach) {
                 self.shells.detach(term);
-                self.engine = None;
             }
         }
-        for (term, attach) in wanted {
+        for (term, (attach, created_ms)) in wanted {
             if self.shells.attached().get(&term) != Some(&attach) {
-                self.shells.attach(term, attach);
-                self.engine = None;
+                self.shells.attach(term, attach, created_ms);
             }
         }
     }
@@ -118,7 +117,13 @@ impl Loop {
     async fn until(&mut self, what: &str, done: impl Fn(&[String]) -> bool) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while !done(&self.lines()) {
-            let Ok(news) = tokio::time::timeout_at(deadline, self.news.recv()).await else {
+            let heard = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    news = self.news.recv() => Ok(news.expect("the shells run")),
+                    shown = self.shown.recv() => Err(shown.expect("the engines run")),
+                }
+            });
+            let Ok(heard) = heard.await else {
                 let read = match self.desk.focused_term() {
                     Some(term) => self
                         .hc
@@ -133,42 +138,17 @@ impl Loop {
                     read.trim_end()
                 );
             };
-            match news.expect("the shells run") {
-                News::Output(term, attach, output) => {
-                    if let Some((_, engine)) = self.engine.as_mut().filter(|(a, _)| *a == attach) {
-                        engine.feed(&output.bytes);
-                        let screen = engine.snapshot();
-                        self.desk.screen(term, screen);
-                    }
-                }
-                News::Repaint(term, attach, output) => {
-                    if let Some((_, engine)) = self.engine.as_mut().filter(|(a, _)| *a == attach) {
-                        engine.repaint(&output.bytes);
-                        let screen = engine.snapshot();
-                        self.desk.screen(term, screen);
-                    }
-                }
-                News::Resized {
+            match heard {
+                Err(Shown::Screen {
                     term,
                     attach,
-                    cols,
-                    rows,
-                } => match self.engine.as_mut().filter(|(a, _)| *a == attach) {
-                    Some((_, engine)) => engine.resize(cols, rows),
-                    None => {
-                        self.engine = Some((
-                            attach,
-                            GhosttyEngine::new(
-                                term,
-                                cols,
-                                rows,
-                                term_vt::Config::new(term_herdr::PROFILE),
-                            ),
-                        ));
-                    }
-                },
-                other => {
-                    let effects = self.desk.terms_news(other);
+                    screen,
+                }) => {
+                    self.desk.screen(term, attach, *screen);
+                }
+                Err(Shown::Pixels { .. }) => {}
+                Ok(news) => {
+                    let effects = self.desk.terms_news(news);
                     self.carry_out(effects);
                 }
             }
@@ -188,11 +168,22 @@ impl Loop {
 async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     let core = Isolated::start("desk");
     let (tx, news) = mpsc::unbounded_channel();
+    let (shown_tx, shown) = mpsc::unbounded_channel();
+    let vt = Vt::start(term_herdr::PROFILE, move |s| {
+        let _ = shown_tx.send(s);
+    })
+    .unwrap();
+    let seen = vt.clone();
     let mut run = Loop {
         desk: Desk::default(),
-        shells: Shells::start(HerdrRuntime::new(core.command.clone()), tx),
+        shells: Shells::start(
+            HerdrRuntime::new(core.command.clone()),
+            tx,
+            std::sync::Arc::new(move |s| seen.seen(s)),
+        ),
         news,
-        engine: None,
+        vt,
+        shown,
         cwd: core.root().to_string_lossy().into_owned(),
         hc: HerdrRuntime::new(core.command.clone()),
     };

@@ -67,6 +67,34 @@ pub(crate) struct Ending {
     pub(crate) signal: Option<i32>,
 }
 
+/// What hc closes an observer with: how the terminal ended, `finished_ms`
+/// unset while hc keeps it to start again.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Closed {
+    #[serde(flatten)]
+    ending: Ending,
+    #[serde(default)]
+    finished_ms: Option<u64>,
+}
+
+impl Closed {
+    /// Exited for good, or lost: hc stopped (`server_stop`), or it keeps
+    /// the terminal to start it again.
+    pub(crate) fn end(self) -> core_ports::AttachEnd {
+        let reason = self.ending.reason.as_deref().unwrap_or_default();
+        if reason == "server_stop" {
+            return core_ports::AttachEnd::Lost("hc stopped".to_owned());
+        }
+        if self.finished_ms.is_none() {
+            return core_ports::AttachEnd::Lost(format!(
+                "its process ended ({}); hc starts it again",
+                self.ending.exit().describe()
+            ));
+        }
+        core_ports::AttachEnd::Exited(self.ending.exit())
+    }
+}
+
 impl Ending {
     pub(crate) fn exit(self) -> TermExit {
         TermExit {
@@ -81,6 +109,7 @@ impl Ending {
 #[derive(Debug, Deserialize)]
 pub(crate) struct Terminal {
     address: String,
+    created_ms: u64,
     #[serde(default)]
     name: Option<String>,
     argv: Vec<String>,
@@ -146,6 +175,7 @@ impl Terminal {
             .filter(|_| live);
         Ok(Some(TermInfo {
             id,
+            created_ms: self.created_ms,
             name: self.name,
             argv: self.argv,
             cwd: self.cwd,
@@ -268,14 +298,57 @@ mod tests {
             })
         );
         let remote = json!([{
-            "address": "rohan/t1", "argv": [], "cwd": "/", "labels": {},
+            "address": "rohan/t1", "created_ms": 8, "argv": [], "cwd": "/", "labels": {},
             "cols": 1, "rows": 1, "state": "live",
         }]);
         assert_eq!(locals(remote).unwrap(), []);
         let odd = json!({
-            "address": "t1", "argv": [], "cwd": "/", "labels": {},
+            "address": "t1", "created_ms": 9, "argv": [], "cwd": "/", "labels": {},
             "cols": 1, "rows": 1, "state": "zombie",
         });
         assert!(matches!(local(odd), Err(PortError::Corrupt(_))));
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::Closed;
+    use core_ports::{AttachEnd, TermExit};
+
+    fn end(payload: &str) -> AttachEnd {
+        serde_json::from_str::<Closed>(payload).unwrap().end()
+    }
+
+    /// As hc 0.1.23 closes its observers (measured): an exit or a kill is
+    /// for good; hc stopping, or keeping the terminal to start it again
+    /// (no `finished_ms`), is a loss.
+    #[test]
+    fn a_close_says_how_the_terminal_ended() {
+        assert_eq!(
+            end(r#"{"exit_code":13,"finished_ms":1797370287611,"reason":"exited","signal":null}"#),
+            AttachEnd::Exited(TermExit {
+                code: Some(13),
+                signal: None,
+                reason: "exited".to_owned()
+            })
+        );
+        assert_eq!(
+            end(r#"{"exit_code":null,"finished_ms":1797370288411,"reason":"killed","signal":1}"#),
+            AttachEnd::Exited(TermExit {
+                code: None,
+                signal: Some(1),
+                reason: "killed".to_owned()
+            })
+        );
+        assert!(matches!(
+            end(r#"{"exit_code":null,"finished_ms":null,"reason":"signaled","signal":15}"#),
+            AttachEnd::Lost(why) if why.contains("starts it again")
+        ));
+        for stopped in [
+            r#"{"exit_code":null,"finished_ms":1797370292214,"reason":"server_stop","signal":1}"#,
+            r#"{"exit_code":null,"finished_ms":null,"reason":"server_stop","signal":1}"#,
+        ] {
+            assert_eq!(end(stopped), AttachEnd::Lost("hc stopped".to_owned()));
+        }
     }
 }

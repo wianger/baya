@@ -153,14 +153,43 @@ pub struct Choosing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shell {
     pub term: TermId,
+    /// When the terminal watched was made: only that one is.
+    pub created_ms: u64,
     /// Which attachment this is: one ended is not taken for the next.
     pub attach: u64,
-    /// Its screen, once its engine has one.
+    /// Its screen: the attachment's once drawn, until then an earlier
+    /// one's (shown, never typed into).
     pub screen: Option<TermSnapshot>,
+    /// Whether `screen` is this attachment's, drawn.
+    pub drawn: bool,
     /// Why it can no longer be watched, once it cannot.
     pub ended: Option<String>,
+    /// Lost, the terminal running on: when it is watched again.
+    pub again: Option<UnixMillis>,
+    /// Times it was lost since a screen was last drawn.
+    pub losses: u32,
     /// Where its screen's images go.
     pub images: Vec<crate::outer::ImageCells>,
+}
+
+/// The first wait before a terminal lost is watched again, and the
+/// longest.
+pub const AGAIN_FIRST_MS: u64 = 250;
+pub const AGAIN_MAX_MS: u64 = 5_000;
+
+impl Shell {
+    /// The wait before watching again after `tries` losses: doubling from
+    /// [`AGAIN_FIRST_MS`] to [`AGAIN_MAX_MS`], a fifth of it varied by
+    /// terminal and try, so that terminals lost together come back apart.
+    #[must_use]
+    pub fn again_after(term: TermId, tries: u32) -> u64 {
+        let wait = AGAIN_FIRST_MS
+            .saturating_mul(1 << tries.min(5))
+            .min(AGAIN_MAX_MS);
+        let spread = (u64::from(term.0).wrapping_mul(0x9e37_79b9) ^ (u64::from(tries) * 0x85eb))
+            % (wait / 5 + 1);
+        wait - wait / 10 + spread
+    }
 }
 
 /// Whether a session's worker can be reached.
@@ -563,9 +592,9 @@ pub struct Desk {
     deciding: BTreeSet<core_schema::ids::RequestId>,
     /// Text kept when the desk last closed, for sessions not yet read.
     restoring: BTreeMap<SessionId, crate::kept::Typed>,
-    /// The starts the restored terminal panes showed, by tag, until the
-    /// terminals are first listed and each is checked.
-    sealed: Option<BTreeMap<TermId, Option<String>>>,
+    /// The start each terminal pane is bound to ([`TermInfo::created_ms`]):
+    /// a number given since to another terminal never shows in it.
+    starts: BTreeMap<TermId, u64>,
     /// Where the panes lay when last drawn: what a shell to come is sized
     /// for.
     pub panes_area: Option<ratatui::layout::Rect>,
@@ -629,7 +658,7 @@ impl Desk {
             now: UnixMillis(0),
             deciding: BTreeSet::new(),
             restoring: BTreeMap::new(),
-            sealed: None,
+            starts: BTreeMap::new(),
             panes_area: None,
             companions: crate::companions::Companions::default(),
             scanned: false,
@@ -999,10 +1028,11 @@ impl Desk {
     }
 
     /// The terminals shown and running are watched; one no longer shown is
-    /// let go of, and watched afresh when it shows again.
+    /// let go of, and watched afresh when it shows again. One that ended
+    /// while shown keeps its last screen while it shows.
     fn watch(&mut self) {
-        let terms = &self.terms;
-        let wanted: BTreeSet<TermId> = self
+        self.bind_starts();
+        let visible: BTreeSet<TermId> = self
             .panes
             .visible()
             .into_iter()
@@ -1010,19 +1040,29 @@ impl Desk {
                 Leaf::Terminal(term) => Some(term),
                 _ => None,
             })
-            .filter(|term| terms.iter().any(|t| t.id == *term && Self::is_live(t)))
             .collect();
-        self.screens.retain(|term, _| wanted.contains(term));
-        for term in wanted {
-            if !self.screens.contains_key(&term) {
+        self.screens.retain(|term, _| visible.contains(term));
+        for term in visible {
+            let Some(&created_ms) = self.starts.get(&term) else {
+                continue;
+            };
+            let live = self
+                .terms
+                .iter()
+                .any(|t| t.id == term && t.created_ms == created_ms && Self::is_live(t));
+            if live && !self.screens.contains_key(&term) {
                 self.attaches += 1;
                 self.screens.insert(
                     term,
                     Shell {
                         term,
+                        created_ms,
                         attach: self.attaches,
                         screen: None,
+                        drawn: false,
                         ended: None,
+                        again: None,
+                        losses: 0,
                         images: Vec::new(),
                     },
                 );
@@ -1030,14 +1070,112 @@ impl Desk {
         }
     }
 
+    /// The start each terminal pane shows: bound, else listed under its
+    /// number.
+    fn shown_starts(&self) -> Vec<(TermId, u64)> {
+        let held: BTreeSet<TermId> = self
+            .panes
+            .leaves
+            .values()
+            .filter_map(|leaf| match leaf {
+                Leaf::Terminal(term) => Some(*term),
+                _ => None,
+            })
+            .collect();
+        held.into_iter()
+            .filter_map(|term| {
+                let created = self.starts.get(&term).copied().or_else(|| {
+                    self.terms
+                        .iter()
+                        .find(|t| t.id == term)
+                        .map(|t| t.created_ms)
+                })?;
+                Some((term, created))
+            })
+            .collect()
+    }
+
+    /// Binds each terminal pane to the start listed under its number, once;
+    /// forgets the starts of terminals no pane holds.
+    fn bind_starts(&mut self) {
+        let held: BTreeSet<TermId> = self
+            .panes
+            .leaves
+            .values()
+            .filter_map(|leaf| match leaf {
+                Leaf::Terminal(term) => Some(*term),
+                _ => None,
+            })
+            .collect();
+        self.starts.retain(|term, _| held.contains(term));
+        for term in held {
+            if let Some(info) = self.terms.iter().find(|t| t.id == term) {
+                self.starts.entry(term).or_insert(info.created_ms);
+            }
+        }
+    }
+
+    /// Empties every pane whose terminal's number another terminal holds
+    /// now: it is never shown, typed into or taken for the one gone.
+    fn check_starts(&mut self) {
+        let moved: Vec<TermId> = self
+            .starts
+            .iter()
+            .filter(|(term, created)| {
+                self.terms
+                    .iter()
+                    .any(|t| t.id == **term && t.created_ms != **created)
+            })
+            .map(|(term, _)| *term)
+            .collect();
+        for term in moved {
+            self.starts.remove(&term);
+            self.screens.remove(&term);
+            for leaf in self.panes.leaves.values_mut() {
+                if *leaf == Leaf::Terminal(term) {
+                    *leaf = Leaf::Empty;
+                }
+            }
+            self.trouble(format!(
+                "terminal {} is another terminal now: the one shown is gone, its pane is empty",
+                term.0
+            ));
+        }
+    }
+
     /// The terminals to watch now, each with its attachment.
     #[must_use]
-    pub fn watched(&self) -> BTreeMap<TermId, u64> {
+    pub fn watched(&self) -> BTreeMap<TermId, (u64, u64)> {
         self.screens
             .values()
-            .filter(|s| s.ended.is_none())
-            .map(|s| (s.term, s.attach))
+            .filter(|s| s.ended.is_none() && s.again.is_none())
+            .map(|s| (s.term, (s.attach, s.created_ms)))
             .collect()
+    }
+
+    /// The terminals whose engines are kept, each for its attachment:
+    /// those watched, and those that ended while shown, whose last screen
+    /// and history stay readable.
+    #[must_use]
+    pub fn engines(&self) -> BTreeMap<TermId, u64> {
+        self.screens.values().map(|s| (s.term, s.attach)).collect()
+    }
+
+    /// The attachment `term`'s screen is drawn through, once it is and
+    /// while it runs.
+    #[must_use]
+    pub fn drawn(&self, term: TermId) -> Option<u64> {
+        self.screens
+            .get(&term)
+            .filter(|s| s.drawn && s.ended.is_none() && s.again.is_none())
+            .map(|s| s.attach)
+    }
+
+    /// `term`'s screen as shown, and the attachment it came through.
+    #[must_use]
+    pub fn screen_of(&self, term: TermId) -> Option<(u64, &TermSnapshot)> {
+        let shell = self.screens.get(&term)?;
+        Some((shell.attach, shell.screen.as_ref()?))
     }
 
     /// Closes the desk; while something is being sent, only when asked
@@ -1216,13 +1354,17 @@ impl Desk {
 
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
         let effects = match self.focus {
-            Focus::Shell => match self.focused_term().filter(|_| self.shell_ready()) {
-                Some(term) => vec![Effect::ShellInput {
-                    term,
-                    bytes: keys::paste(text, self.modes()),
-                }],
-                None => Vec::new(),
-            },
+            Focus::Shell => {
+                if let Some(term) = self.focused_term().filter(|_| self.shell_ready()) {
+                    vec![Effect::ShellInput {
+                        term,
+                        bytes: keys::paste(text, self.modes()),
+                    }]
+                } else {
+                    self.note = Some(self.not_ready());
+                    Vec::new()
+                }
+            }
             // A query is one line.
             Focus::Search => match &mut self.search {
                 Some(search) => {
@@ -1430,6 +1572,23 @@ impl Desk {
     /// The time is `now`.
     pub fn tick(&mut self, now: UnixMillis) {
         self.now = now;
+        // Terminals lost and still running are watched again once due,
+        // through a new attachment; the last screen shows meanwhile.
+        for shell in self.screens.values_mut() {
+            if shell.again.is_some_and(|at| now >= at) {
+                self.attaches += 1;
+                shell.attach = self.attaches;
+                shell.drawn = false;
+                shell.ended = None;
+                shell.again = None;
+            }
+        }
+    }
+
+    /// When the desk next has something to do of itself, if anything.
+    #[must_use]
+    pub fn due(&self) -> Option<UnixMillis> {
+        self.screens.values().filter_map(|s| s.again).min()
     }
 
     fn timeline_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -1718,69 +1877,8 @@ impl Desk {
                 panes: self.panes.clone(),
                 sidebar: self.sidebar,
                 collapsed: self.collapsed.iter().cloned().collect(),
-                shells: self.seals(),
+                shells: self.shown_starts(),
             }),
-        }
-    }
-
-    /// The start each terminal pane shows, by its tag: as listed, else as
-    /// kept and not yet checked.
-    fn seals(&self) -> Vec<(TermId, Option<String>)> {
-        let shown: BTreeSet<TermId> = self
-            .panes
-            .leaves
-            .values()
-            .filter_map(|leaf| match leaf {
-                Leaf::Terminal(term) => Some(*term),
-                _ => None,
-            })
-            .collect();
-        shown
-            .into_iter()
-            .filter_map(|term| {
-                let listed = self.terms.iter().find(|t| t.id == term);
-                let seal = match listed {
-                    Some(info) => core_ports::labels::shell_tag(&info.labels).map(str::to_owned),
-                    None => self.sealed.as_ref()?.get(&term)?.clone(),
-                };
-                Some((term, seal))
-            })
-            .collect()
-    }
-
-    /// The terminals are listed for the first time since the layout was
-    /// restored: a pane whose number another start holds now is emptied,
-    /// never attached to it.
-    fn check_seals(&mut self) {
-        let Some(sealed) = self.sealed.take() else {
-            return;
-        };
-        let moved: Vec<(PaneId, TermId)> = self
-            .panes
-            .leaves
-            .iter()
-            .filter_map(|(pane, leaf)| match leaf {
-                Leaf::Terminal(term) => Some((*pane, *term)),
-                _ => None,
-            })
-            .filter(|(_, term)| {
-                let Some(kept) = sealed.get(term) else {
-                    return false;
-                };
-                self.terms
-                    .iter()
-                    .find(|t| t.id == *term)
-                    .is_some_and(|info| {
-                        core_ports::labels::shell_tag(&info.labels) != kept.as_deref()
-                    })
-            })
-            .collect();
-        for (pane, term) in moved {
-            self.panes.leaves.insert(pane, Leaf::Empty);
-            self.trouble(format!(
-                "terminal {} is another shell since the desktop closed: its pane is empty",
-                term.0
-            ));
         }
     }
 
@@ -1794,7 +1892,7 @@ impl Desk {
             }
             self.sidebar = layout.sidebar;
             self.collapsed = layout.collapsed.into_iter().collect();
-            self.sealed = Some(layout.shells.into_iter().collect());
+            self.starts = layout.shells.into_iter().collect();
             self.keys_to_pane();
             if self.panes.leaf() == Leaf::Empty {
                 self.focus = Focus::Sidebar;
@@ -1934,6 +2032,7 @@ impl Desk {
 
     pub(crate) fn shell_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(term) = self.focused_term().filter(|_| self.shell_ready()) else {
+            self.note = Some(self.not_ready());
             return Vec::new();
         };
         match terminal_key(key) {
@@ -1945,13 +2044,25 @@ impl Desk {
         }
     }
 
+    /// Why the focused terminal takes no keys now: nothing typed is kept
+    /// for later, so it is said.
+    fn not_ready(&self) -> String {
+        let shell = self.focused_term().and_then(|t| self.screens.get(&t));
+        match shell {
+            Some(s) if s.again.is_some() => "Watching it again: nothing typed was sent.",
+            Some(s) if s.ended.is_some() => "It has ended: nothing typed was sent.",
+            _ => "Attaching: nothing typed was sent until its screen shows.",
+        }
+        .to_owned()
+    }
+
     #[must_use]
     pub fn shell_ready(&self) -> bool {
         self.focus == Focus::Shell
             && self
                 .focused_term()
                 .and_then(|term| self.screens.get(&term))
-                .is_some_and(|s| s.ended.is_none() && s.screen.is_some())
+                .is_some_and(|s| s.drawn && s.ended.is_none() && s.again.is_none())
     }
 
     /// Whether `info` is shown: another data directory's terminals never
@@ -1968,18 +2079,21 @@ impl Desk {
                 all.sort_by_key(|t| t.id);
                 self.terms = all;
                 self.terms_listed = true;
-                self.check_seals();
+                self.check_starts();
                 self.terms_unavailable = None;
                 self.recovered(crate::troubles::Scope::Terminals);
             }
-            News::Changed(info) => match self.terms.binary_search_by_key(&info.id, |t| t.id) {
-                Ok(at) if self.shown_here(&info) => self.terms[at] = info,
-                Ok(at) => {
-                    self.terms.remove(at);
+            News::Changed(info) => {
+                match self.terms.binary_search_by_key(&info.id, |t| t.id) {
+                    Ok(at) if self.shown_here(&info) => self.terms[at] = info,
+                    Ok(at) => {
+                        self.terms.remove(at);
+                    }
+                    Err(at) if self.shown_here(&info) => self.terms.insert(at, info),
+                    Err(_) => {}
                 }
-                Err(at) if self.shown_here(&info) => self.terms.insert(at, info),
-                Err(_) => {}
-            },
+                self.check_starts();
+            }
             News::Removed(id) => self.terms.retain(|t| t.id != id),
             News::Unavailable(why) => self.terms_unavailable = Some(why),
             News::Started(info) => {
@@ -2003,21 +2117,53 @@ impl Desk {
                 self.starting = None;
                 self.trouble_in(crate::troubles::Scope::Terminals, why);
             }
-            News::Detached { term, attach, why } => {
-                if let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) {
-                    shell.ended = Some(why);
-                }
-            }
-            // The engine's business: the screen comes as `screen`.
-            News::Output(..) | News::Repaint(..) | News::Resized { .. } => {}
+            News::Ended { term, attach, end } => self.ended(term, attach, end),
         }
         self.settle();
         Vec::new()
     }
 
-    pub fn screen(&mut self, term: TermId, screen: TermSnapshot) {
+    /// An attachment ended: an exit or a failure is said, the last screen
+    /// kept; lost, a terminal listed as running is watched again.
+    fn ended(&mut self, term: TermId, attach: u64, end: crate::shells::Ended) {
+        use crate::shells::Ended;
+        let running = self.terms.iter().any(|t| t.id == term && Self::is_live(t));
+        let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) else {
+            return;
+        };
+        match end {
+            Ended::Exited(exit) => shell.ended = Some(exit.describe()),
+            Ended::Lost(why) if running => {
+                // A screen drawn since the last loss starts the count again.
+                shell.losses = if shell.drawn { 0 } else { shell.losses + 1 };
+                shell.ended = Some(format!("{why}: watching it again…"));
+                shell.again = Some(UnixMillis(
+                    self.now.0 + Shell::again_after(term, shell.losses),
+                ));
+            }
+            // Gone from the list, or not to be watched: said, not tried.
+            Ended::Lost(why) | Ended::Failed(why) => shell.ended = Some(why),
+        }
+    }
+
+    /// Takes `term`'s screen as drawn through `attach`; whether it is
+    /// this attachment's, and so taken.
+    pub fn screen(&mut self, term: TermId, attach: u64, screen: TermSnapshot) -> bool {
+        let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) else {
+            return false;
+        };
+        shell.screen = Some(screen);
+        shell.drawn = true;
+        true
+    }
+
+    /// Its images said by name: they show in the focused terminal only.
+    pub fn label_images(&mut self, term: TermId) {
         if let Some(shell) = self.screens.get_mut(&term) {
-            shell.screen = Some(screen);
+            shell.images = shell
+                .screen
+                .as_ref()
+                .map_or_else(Vec::new, |s| crate::outer::labels(&s.images));
         }
     }
 

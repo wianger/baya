@@ -30,10 +30,9 @@ pub struct Layout {
     pub sidebar: bool,
     /// Folders folded away, by key.
     pub collapsed: Vec<String>,
-    /// The start each terminal pane showed, by its tag (`None`: one
-    /// without), so a number given since to another terminal is never
-    /// taken for it.
-    pub shells: Vec<(TermId, Option<String>)>,
+    /// The start each terminal pane showed (when it was made), so a
+    /// number given since to another terminal is never taken for it.
+    pub shells: Vec<(TermId, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +121,10 @@ mod tests {
                 panes: Panes::default(),
                 sidebar: false,
                 collapsed: vec!["/src/collie".to_owned()],
-                shells: vec![(TermId(3), Some("a1".to_owned())), (TermId(4), None)],
+                shells: vec![
+                    (TermId(3), 1_700_000_000_003),
+                    (TermId(4), 1_700_000_000_004),
+                ],
             }),
         };
         write(dir.path(), &kept).unwrap();
