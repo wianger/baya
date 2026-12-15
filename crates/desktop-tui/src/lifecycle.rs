@@ -207,6 +207,8 @@ pub fn look(typed: &str) -> Looked {
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
         )
     };
+    // Named as the system names it, whatever separators were typed.
+    let dir: PathBuf = dir.components().collect();
     let mut dirs: Vec<String> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()

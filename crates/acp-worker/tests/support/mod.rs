@@ -68,6 +68,9 @@ pub(crate) struct Harness {
     pub(crate) logs: Arc<Mutex<Vec<Log>>>,
     inputs: mpsc::UnboundedSender<Input>,
     frames: mpsc::UnboundedReceiver<FromWorker>,
+    /// Frames read while waiting for another: a turn may start before its
+    /// prompt is answered, and the next wait still sees it.
+    passed: std::collections::VecDeque<FromWorker>,
     worker: JoinHandle<PortResult<Stopped>>,
     agents: Agents,
     next_id: u32,
@@ -131,6 +134,7 @@ impl Harness {
             logs,
             inputs,
             frames,
+            passed: std::collections::VecDeque::new(),
             worker,
             agents,
             next_id: 0,
@@ -170,16 +174,33 @@ impl Harness {
 
     /// Waits for the next frame that `pick` accepts.
     pub(crate) async fn until<T>(&mut self, mut pick: impl FnMut(&FromWorker) -> Option<T>) -> T {
+        // The earliest frame passed over that `pick` accepts, taken.
+        if let Some((at, found)) = self
+            .passed
+            .iter()
+            .enumerate()
+            .find_map(|(at, frame)| pick(frame).map(|found| (at, found)))
+        {
+            self.passed.remove(at);
+            return found;
+        }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let frame = self.frames.recv().await.expect("the worker went away");
                 if let Some(found) = pick(&frame) {
                     return found;
                 }
+                self.passed.push_back(frame);
             }
         })
         .await
         .expect("timed out")
+    }
+
+    /// Forgets the frames passed over: the next wait sees only what comes
+    /// after now.
+    pub(crate) fn only_later(&mut self) {
+        self.passed.clear();
     }
 
     /// Sends a request and waits for its answer.

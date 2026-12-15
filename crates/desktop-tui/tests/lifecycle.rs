@@ -251,25 +251,20 @@ fn a_folder_completes_and_a_worktree_needs_a_repository() {
     std::fs::create_dir_all(top.path().join("repo/src")).unwrap();
     std::fs::create_dir(top.path().join("plain")).unwrap();
     std::fs::create_dir(top.path().join(".hidden")).unwrap();
-    let base = top.path().to_str().unwrap();
+    // Paths as this system writes them.
+    let at = |rel: &str| top.path().join(rel).to_string_lossy().into_owned();
+    let open = |rel: &str| format!("{}{}", at(rel), std::path::MAIN_SEPARATOR);
 
-    let found = look(&format!("{base}/re"));
-    assert_eq!(found.dirs, [format!("{base}/repo")]);
+    let found = look(&at("re"));
+    assert_eq!(found.dirs, [at("repo")]);
     assert!(!found.exists);
-    let all = look(&format!("{base}/"));
-    assert_eq!(all.dirs, [format!("{base}/plain"), format!("{base}/repo")]);
-    assert_eq!(
-        look(&format!("{base}/.h")).dirs,
-        [format!("{base}/.hidden")]
-    );
-    assert_eq!(
-        look(&format!("{base}/repo/src")).repo,
-        Some(format!("{base}/repo"))
-    );
-    assert_eq!(look(&format!("{base}/plain")).repo, None);
+    assert_eq!(look(&open("")).dirs, [at("plain"), at("repo")]);
+    assert_eq!(look(&at(".h")).dirs, [at(".hidden")]);
+    assert_eq!(look(&at("repo/src")).repo, Some(at("repo")));
+    assert_eq!(look(&at("plain")).repo, None);
 
     // Typed and completed in the form; a worktree of its repository.
-    let mut desk = ready(&["echo"], &format!("{base}/plain"));
+    let mut desk = ready(&["echo"], &at("plain"));
     let effects = prefixed(&mut desk, 'a');
     looked(&mut desk, &effects);
     desk.key(key(KeyCode::Up)); // Works
@@ -298,15 +293,15 @@ fn a_folder_completes_and_a_worktree_needs_a_repository() {
     let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
         panic!("no form");
     };
-    assert_eq!(form.folder.text(), format!("{base}/repo/"));
-    assert_eq!(form.look.repo, Some(format!("{base}/repo")));
+    assert_eq!(form.folder.text(), open("repo"));
+    assert_eq!(form.look.repo, Some(at("repo")));
     desk.key(key(KeyCode::Down)); // Works
     desk.key(key(KeyCode::Right));
     let (_, request) = asked(&desk.key(key(KeyCode::Enter)));
     assert_eq!(
         created(&request).place,
         Place::Worktree {
-            repo: format!("{base}/repo"),
+            repo: at("repo"),
             base: None
         }
     );

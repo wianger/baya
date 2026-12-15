@@ -415,6 +415,7 @@ async fn a_v1_agent_asking_twice_waits_until_both_are_answered() {
     };
 
     // One answered: the agent still waits on the other.
+    h.only_later();
     assert_eq!(h.ask(resolve(first)).await, Ok(WorkerReply::Resolved));
     let early = tokio::time::timeout(Duration::from_millis(500), h.event(is_running)).await;
     assert!(early.is_err(), "running while the second question waits");
