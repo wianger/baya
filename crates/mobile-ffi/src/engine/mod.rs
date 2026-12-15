@@ -1348,8 +1348,9 @@ impl<D: Dialer> State<D> {
             notice @ (Notice::Runs(_) | Notice::Run(_) | Notice::RunGone(_)) => {
                 self.runs_notice(host, notice);
             }
-            // Between hosts only.
-            Notice::Withdraw { .. } | Notice::CancelWait { .. } => {}
+            // Between hosts only; Ready is for a client on the host's own
+            // computer.
+            Notice::Withdraw { .. } | Notice::CancelWait { .. } | Notice::Ready => {}
         }
     }
 

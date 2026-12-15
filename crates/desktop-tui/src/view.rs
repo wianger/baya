@@ -198,6 +198,10 @@ fn panes(frame: &mut Frame, desk: &Desk, area: Rect, painter: &mut Painter) {
             crate::troubles::draw(frame, desk, area);
             return;
         }
+        Focus::Lifecycle => {
+            crate::lifecycle::draw(frame, desk, area);
+            return;
+        }
         _ => {}
     }
     let tab = desk.panes.tab();
@@ -312,13 +316,26 @@ fn leaf(
     match leaf {
         Leaf::Conversation(id) => match desk.sessions.get(&id) {
             Some(conversation) => session(frame, desk, conversation, area, painter),
-            None => note(
-                frame,
-                format!(
-                    "This session is no longer on this host. {} x closes the pane.",
-                    desk.prefix_label()
+            None => match desk.lifecycle.coming.get(&id) {
+                Some(coming) => note(
+                    frame,
+                    coming.failed.clone().unwrap_or_else(|| {
+                        let doing = if coming.importing {
+                            "Importing"
+                        } else {
+                            "Starting"
+                        };
+                        format!("{doing} {}…", coming.label)
+                    }),
                 ),
-            ),
+                None => note(
+                    frame,
+                    format!(
+                        "This session is no longer on this host. {} x closes the pane.",
+                        desk.prefix_label()
+                    ),
+                ),
+            },
         },
         Leaf::Terminal(term) => {
             if let Some(size) = crate::terminal::pane(frame, desk, term, area, keys_here) {
@@ -340,6 +357,16 @@ fn leaf(
                 "Starting a shell…".to_owned()
             } else if !desk.scanned {
                 "Reading sessions…".to_owned()
+            } else if desk.sessions.is_empty() {
+                let p = desk.prefix_label();
+                let host = match desk.cannot_start() {
+                    Some(why) => format!(" Sessions cannot be started now: {why}."),
+                    None => String::new(),
+                };
+                format!(
+                    "No sessions yet. {p} a starts one: an agent in a folder. {p} i imports one \
+                     an agent keeps itself. {p} t starts a shell here.{host}"
+                )
             } else {
                 format!(
                     "Nothing here yet. Choose a session or shell in the sidebar ({p} s), \
@@ -1431,6 +1458,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
             pair("Esc", "close"),
         ],
         Focus::Troubles => vec![pair("Enter", "copy"), pair("Esc", "close")],
+        Focus::Lifecycle => crate::lifecycle::hints(desk),
     };
     let in_pane = matches!(desk.focus, Focus::Timeline | Focus::Input | Focus::Decision);
     if in_pane

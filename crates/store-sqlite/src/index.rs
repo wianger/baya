@@ -12,13 +12,14 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 7;
+pub const INDEX_DB_VERSION: i32 = 8;
 
 fn sessions_schema() -> String {
     format!(
         "CREATE TABLE sessions (
             id BLOB PRIMARY KEY,
-            title TEXT NOT NULL,
+            title TEXT,
+            user_title TEXT,
             agent TEXT NOT NULL,
             agent_session TEXT,
             max_updated_seq INTEGER NOT NULL,
@@ -172,7 +173,7 @@ pub fn search_index(root: &StoreRoot, query: &str, limit: u32) -> PortResult<Vec
 /// A query for session entries, as [`raw_entry`] reads them.
 fn select_entries(rest: &str) -> String {
     format!(
-        "SELECT id, title, agent, agent_session, max_updated_seq, updated_at, {} \
+        "SELECT id, title, user_title, agent, agent_session, max_updated_seq, updated_at, {} \
          FROM sessions {rest}",
         lineage::NAMES
     )
@@ -180,7 +181,7 @@ fn select_entries(rest: &str) -> String {
 
 type RawEntry = (
     Vec<u8>,
-    String,
+    (Option<String>, Option<String>),
     String,
     Option<String>,
     i64,
@@ -191,17 +192,17 @@ type RawEntry = (
 fn raw_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntry> {
     Ok((
         r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
+        (r.get(1)?, r.get(2)?),
         r.get(3)?,
         r.get(4)?,
         r.get(5)?,
-        lineage::raw(r, 6)?,
+        r.get(6)?,
+        lineage::raw(r, 7)?,
     ))
 }
 
 fn entry(
-    (id, title, agent, agent_session, max, updated, raw): RawEntry,
+    (id, (agent_title, user_title), agent, agent_session, max, updated, raw): RawEntry,
 ) -> PortResult<SessionEntry> {
     let lineage::Lineage {
         workspace,
@@ -211,7 +212,10 @@ fn entry(
     } = lineage::decode(raw)?;
     Ok(SessionEntry {
         id: session_id(id)?,
-        title,
+        titles: core_schema::event::Titles {
+            agent: agent_title,
+            user: user_title,
+        },
         agent,
         workspace,
         parent,
@@ -337,7 +341,8 @@ impl IndexStore for SqliteIndexStore {
         self.db.call(move |conn| {
             let mut values = vec![
                 Value::Blob(entry.id.0.to_vec()),
-                Value::Text(entry.title),
+                entry.titles.agent.map_or(Value::Null, Value::Text),
+                entry.titles.user.map_or(Value::Null, Value::Text),
                 Value::Text(entry.agent),
                 entry.agent_session.map_or(Value::Null, Value::Text),
                 Value::Integer(to_sql(entry.max_updated_seq.0, "max_updated_seq")?),
@@ -351,6 +356,7 @@ impl IndexStore for SqliteIndexStore {
             }));
             let updates = [
                 "title",
+                "user_title",
                 "agent",
                 "agent_session",
                 "max_updated_seq",
@@ -364,7 +370,7 @@ impl IndexStore for SqliteIndexStore {
             conn.execute(
                 &format!(
                     "INSERT INTO sessions
-                     (id, title, agent, agent_session, max_updated_seq, updated_at, {})
+                     (id, title, user_title, agent, agent_session, max_updated_seq, updated_at, {})
                      VALUES ({}) ON CONFLICT (id) DO UPDATE SET {updates}",
                     lineage::NAMES,
                     lineage::placeholders(values.len())

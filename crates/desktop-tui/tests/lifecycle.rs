@@ -1,0 +1,518 @@
+//! Sessions' lifecycle from the desk (round M, M5), fed by hand: what is
+//! asked of collied, what shows meanwhile, and what each answer does.
+
+use core_ports::SessionOrigin;
+use core_schema::collab::{Workspace, WorkspaceMode};
+use core_schema::control::{
+    AgentSession, Importable, NewSession, Place, Refusal, Refused, Reply, Request,
+};
+use core_schema::event::{BlockContent, Event, Persisted};
+use core_schema::ids::{Seq, SessionId, TurnId, UnixMillis};
+use core_schema::prompt::Part;
+use desktop_tui::collied::Heard;
+use desktop_tui::feed::{Loaded, Update};
+use desktop_tui::lifecycle::{Sheet, look};
+use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::panes::Leaf;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// No effect at all.
+const NONE: [Effect; 0] = [];
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn prefixed(desk: &mut Desk, c: char) -> Vec<Effect> {
+    desk.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    desk.key(key(KeyCode::Char(c)))
+}
+
+fn typed(desk: &mut Desk, text: &str) -> Vec<Effect> {
+    text.chars()
+        .flat_map(|c| desk.key(key(KeyCode::Char(c))))
+        .collect()
+}
+
+/// A desk that has read the host through and reached a ready collied
+/// with `agents`, started in `here`.
+fn ready(agents: &[&str], here: &str) -> Desk {
+    let mut desk = Desk::default();
+    here.clone_into(&mut desk.here);
+    desk.update(Update::Scanned, UnixMillis(0));
+    desk.heard(Heard::Up);
+    desk.heard(Heard::Agents(
+        agents.iter().map(|a| (*a).to_owned()).collect(),
+    ));
+    desk.heard(Heard::Repos(Vec::new()));
+    desk.heard(Heard::Ready);
+    desk
+}
+
+/// The one ask among `effects`.
+fn asked(effects: &[Effect]) -> (u64, Request) {
+    let asks: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Ask { asked, request } => Some((*asked, request.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), 1, "{effects:?}");
+    asks.into_iter().next().unwrap()
+}
+
+/// Looks at the folder as the loop would.
+fn looked(desk: &mut Desk, effects: &[Effect]) {
+    for effect in effects {
+        if let Effect::Look { asked, typed } = effect {
+            desk.looked(*asked, look(typed));
+        }
+    }
+}
+
+fn created(request: &Request) -> &NewSession {
+    match request {
+        Request::Create(new) => new,
+        other => panic!("not a create: {other:?}"),
+    }
+}
+
+fn session_in(n: u8, dir: &str, events: Vec<Event>) -> Update {
+    let origin = SessionOrigin {
+        session: SessionId([n; 16]),
+        agent: "echo".to_owned(),
+        workspace: Workspace {
+            mode: WorkspaceMode::Worktree,
+            path: dir.to_owned(),
+            base: None,
+            dirs: Vec::new(),
+            source: None,
+        },
+        parent: None,
+        budget: None,
+        run: None,
+        created_at: UnixMillis(1),
+    };
+    let log = events
+        .into_iter()
+        .zip(1..)
+        .map(|(event, seq)| Persisted {
+            created_seq: Seq(seq),
+            updated_seq: Seq(seq),
+            event,
+        })
+        .collect();
+    Update::Loaded(Box::new(Loaded::new(origin, log, UnixMillis(1))))
+}
+
+#[test]
+fn the_lifecycle_waits_for_collied_and_says_why() {
+    use desktop_tui::commands::Command;
+    let mut desk = Desk::default();
+    desk.update(Update::Scanned, UnixMillis(0));
+    assert_eq!(
+        desk.unavailable(Command::NewSession).as_deref(),
+        Some("collied is being reached")
+    );
+    desk.heard(Heard::Down(
+        "collied is not running on this computer".to_owned(),
+    ));
+    assert_eq!(
+        desk.unavailable(Command::Import).as_deref(),
+        Some("collied is not running on this computer")
+    );
+    // Asked anyway: said, nothing asked.
+    assert_eq!(prefixed(&mut desk, 'a'), NONE);
+    assert!(desk.troubles.last().unwrap().text.contains("not running"));
+    desk.heard(Heard::Up);
+    assert_eq!(
+        desk.unavailable(Command::NewSession).as_deref(),
+        Some("collied is still finding its workers")
+    );
+    desk.heard(Heard::Agents(Vec::new()));
+    desk.heard(Heard::Ready);
+    let why = desk.unavailable(Command::NewSession).unwrap();
+    assert!(why.starts_with("no agent is configured"), "{why}");
+    desk.heard(Heard::Agents(vec!["echo".to_owned()]));
+    assert_eq!(desk.unavailable(Command::NewSession), None);
+    // Session commands need a session in the pane.
+    assert_eq!(
+        desk.unavailable(Command::Rename).as_deref(),
+        Some("no session in this pane")
+    );
+}
+
+#[test]
+fn a_new_session_is_asked_once_and_shows_until_its_log_is_read() {
+    let here = tempfile::tempdir().unwrap();
+    let here_path = here.path().to_str().unwrap().to_owned();
+    let mut desk = ready(&["echo", "claude"], &here_path);
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    assert_eq!(desk.focus, Focus::Lifecycle);
+    typed(&mut desk, "fix the build");
+    let effects = desk.key(key(KeyCode::Enter));
+    let (created_ask, request) = asked(&effects);
+    let new = created(&request).clone();
+    assert_eq!(new.agent, "echo");
+    assert_eq!(
+        new.place,
+        Place::Directory {
+            path: here_path.clone()
+        }
+    );
+    assert_eq!(
+        new.prompt,
+        vec![Part::Block(BlockContent::Text("fix the build".to_owned()))]
+    );
+    // It shows at once in the pane, as starting.
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(new.session));
+    assert!(desk.lifecycle.coming.contains_key(&new.session));
+    desk.heard(Heard::Replied {
+        asked: created_ask,
+        reply: Reply::Created {
+            session: new.session,
+        },
+    });
+    // The next form is a new session.
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_ne!(form.session, new.session);
+}
+
+#[test]
+fn an_unanswered_create_asks_again_for_the_same_session() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    let (first_ask, first) = asked(&desk.key(key(KeyCode::Enter)));
+    let session = created(&first).session;
+    desk.heard(Heard::Unknown {
+        asked: first_ask,
+        why: "collied stopped".to_owned(),
+    });
+    let failed = desk.lifecycle.coming[&session].failed.clone().unwrap();
+    assert!(
+        failed.contains("asks again, for this same session"),
+        "{failed}"
+    );
+    // A late answer to it is not taken.
+    desk.heard(Heard::Replied {
+        asked: first_ask,
+        reply: Reply::Created { session },
+    });
+    assert!(desk.lifecycle.coming[&session].failed.is_some());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    let (_, again) = asked(&desk.key(key(KeyCode::Enter)));
+    assert_eq!(created(&again).session, session);
+}
+
+#[test]
+fn a_refused_create_comes_back_to_its_form_with_why() {
+    let here = tempfile::tempdir().unwrap();
+    let mut desk = ready(&["echo"], here.path().to_str().unwrap());
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    typed(&mut desk, "kept");
+    let (refused_ask, request) = asked(&desk.key(key(KeyCode::Enter)));
+    desk.heard(Heard::Replied {
+        asked: refused_ask,
+        reply: Reply::Refused(Refusal::new(
+            Refused::LaunchFailed,
+            "the agent would not start",
+        )),
+    });
+    let session = created(&request).session;
+    assert!(
+        desk.lifecycle.coming[&session]
+            .failed
+            .as_deref()
+            .unwrap()
+            .contains("the agent would not start")
+    );
+    prefixed(&mut desk, 'a');
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_eq!(form.prompt.text(), "kept");
+    assert_eq!(form.error.as_deref(), Some("the agent would not start"));
+}
+
+#[test]
+fn a_folder_completes_and_a_worktree_needs_a_repository() {
+    let top = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(top.path().join("repo/.git")).unwrap();
+    std::fs::create_dir_all(top.path().join("repo/src")).unwrap();
+    std::fs::create_dir(top.path().join("plain")).unwrap();
+    std::fs::create_dir(top.path().join(".hidden")).unwrap();
+    let base = top.path().to_str().unwrap();
+
+    let found = look(&format!("{base}/re"));
+    assert_eq!(found.dirs, [format!("{base}/repo")]);
+    assert!(!found.exists);
+    let all = look(&format!("{base}/"));
+    assert_eq!(all.dirs, [format!("{base}/plain"), format!("{base}/repo")]);
+    assert_eq!(
+        look(&format!("{base}/.h")).dirs,
+        [format!("{base}/.hidden")]
+    );
+    assert_eq!(
+        look(&format!("{base}/repo/src")).repo,
+        Some(format!("{base}/repo"))
+    );
+    assert_eq!(look(&format!("{base}/plain")).repo, None);
+
+    // Typed and completed in the form; a worktree of its repository.
+    let mut desk = ready(&["echo"], &format!("{base}/plain"));
+    let effects = prefixed(&mut desk, 'a');
+    looked(&mut desk, &effects);
+    desk.key(key(KeyCode::Up)); // Works
+    desk.key(key(KeyCode::Right));
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert!(form.worktree, "toggled");
+    // Not in a repository: refused on the form.
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_eq!(
+        form.error.as_deref(),
+        Some("a worktree needs a folder in a repository")
+    );
+    desk.key(key(KeyCode::Up)); // Folder
+    for _ in 0.."plain".len() {
+        desk.key(key(KeyCode::Backspace));
+    }
+    let effects = typed(&mut desk, "re");
+    looked(&mut desk, &effects);
+    let effects = desk.key(key(KeyCode::Tab));
+    looked(&mut desk, &effects);
+    let Some(Sheet::New(form)) = &desk.lifecycle.sheet else {
+        panic!("no form");
+    };
+    assert_eq!(form.folder.text(), format!("{base}/repo/"));
+    assert_eq!(form.look.repo, Some(format!("{base}/repo")));
+    desk.key(key(KeyCode::Down)); // Works
+    desk.key(key(KeyCode::Right));
+    let (_, request) = asked(&desk.key(key(KeyCode::Enter)));
+    assert_eq!(
+        created(&request).place,
+        Place::Worktree {
+            repo: format!("{base}/repo"),
+            base: None
+        }
+    );
+}
+
+#[test]
+fn a_session_is_renamed_stopped_resumed_and_deleted_from_the_desk() {
+    use desktop_tui::commands::Command;
+    let mut desk = ready(&["echo"], "/");
+    desk.update(
+        session_in(
+            1,
+            "/w/one",
+            vec![Event::StateUpdate(core_schema::event::StateField::Title(
+                "agent's".to_owned(),
+            ))],
+        ),
+        UnixMillis(1),
+    );
+    let one = SessionId([1; 16]);
+    // The first session read fills the empty desk.
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(one));
+
+    // Renamed: one line, or nothing to take the name back.
+    prefixed(&mut desk, 'r');
+    let Some(Sheet::Rename { title, .. }) = &desk.lifecycle.sheet else {
+        panic!("no rename sheet");
+    };
+    assert_eq!(title.text(), "agent's");
+    for _ in 0.."agent's".len() {
+        desk.key(key(KeyCode::Backspace));
+    }
+    typed(&mut desk, &"x".repeat(201));
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    let Some(Sheet::Rename { error, title, .. }) = &mut desk.lifecycle.sheet else {
+        panic!("closed on a bad title");
+    };
+    assert!(error.as_deref().unwrap().contains("201"));
+    title.clear();
+    let (asked_rename, request) = asked(&desk.key(key(KeyCode::Enter)));
+    assert_eq!(
+        request,
+        Request::Rename {
+            session: one,
+            title: None
+        }
+    );
+    desk.heard(Heard::Replied {
+        asked: asked_rename,
+        reply: Reply::Done,
+    });
+    assert_eq!(desk.note.as_deref(), Some("Renamed “agent's”."));
+
+    // Stopped agents only resume and are deleted; a stopped one says so.
+    assert_eq!(
+        desk.unavailable(Command::Stop).as_deref(),
+        Some("its agent is not running")
+    );
+    let (asked_resume, request) = asked(&prefixed(&mut desk, 'R'));
+    assert_eq!(request, Request::Resume { session: one });
+    assert_eq!(
+        desk.unavailable(Command::Resume).as_deref(),
+        Some("it is resuming")
+    );
+    desk.heard(Heard::NotSent {
+        asked: asked_resume,
+        why: "collied stopped".to_owned(),
+    });
+    assert!(
+        desk.troubles
+            .last()
+            .unwrap()
+            .text
+            .contains("nothing was done")
+    );
+
+    // Deleted after asking, naming what stays.
+    prefixed(&mut desk, 'D');
+    let rows = screen(&desk);
+    assert!(rows.contains("Delete “agent's”?"), "{rows}");
+    assert!(rows.contains("Its worktree /w/one stays"), "{rows}");
+    let (_, request) = asked(&desk.key(key(KeyCode::Char('y'))));
+    assert_eq!(request, Request::Delete { session: one });
+}
+
+#[test]
+fn a_busy_agent_is_stopped_only_after_asking() {
+    let mut desk = ready(&["echo"], "/");
+    desk.update(
+        session_in(
+            1,
+            "/w/one",
+            vec![Event::TurnStarted {
+                turn: TurnId(1),
+                at: UnixMillis(1),
+            }],
+        ),
+        UnixMillis(1),
+    );
+    let one = SessionId([1; 16]);
+    desk.update(
+        Update::Live {
+            session: one,
+            generation: 1,
+            link: ipc_local::worker::Link::closed(),
+        },
+        UnixMillis(0),
+    );
+    desk.update(
+        Update::CaughtUp {
+            session: one,
+            generation: 1,
+        },
+        UnixMillis(0),
+    );
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(one));
+    assert_eq!(prefixed(&mut desk, 'S'), NONE);
+    assert!(matches!(desk.lifecycle.sheet, Some(Sheet::Stop(_))));
+    // Enter does nothing; n closes; asked again, y stops it.
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert!(matches!(desk.lifecycle.sheet, Some(Sheet::Stop(_))));
+    assert_eq!(desk.key(key(KeyCode::Char('n'))), NONE);
+    assert_eq!(desk.lifecycle.sheet, None);
+    assert_ne!(desk.focus, Focus::Lifecycle);
+    assert_eq!(prefixed(&mut desk, 'S'), NONE);
+    assert_eq!(desk.key(key(KeyCode::Char('y'))), vec![Effect::Stop(one)]);
+    assert!(desk.lifecycle.stopping.contains(&one));
+}
+
+#[test]
+fn an_agents_own_sessions_are_listed_and_imported() {
+    let mut desk = ready(&["echo"], "/w");
+    let (listing, request) = asked(&prefixed(&mut desk, 'i'));
+    assert_eq!(
+        request,
+        Request::Importable {
+            agent: "echo".to_owned(),
+            only: Some("/w".to_owned())
+        }
+    );
+    let kept = |id: &str, title: &str, imported: Option<SessionId>| Importable {
+        session: AgentSession {
+            id: id.to_owned(),
+            cwd: "/w".to_owned(),
+            title: Some(title.to_owned()),
+            updated: Some(UnixMillis(5)),
+            dirs: Vec::new(),
+        },
+        imported,
+    };
+    desk.heard(Heard::Replied {
+        asked: listing,
+        reply: Reply::Importable {
+            sessions: vec![
+                kept("a", "port the parser", None),
+                kept("b", "here already", Some(SessionId([9; 16]))),
+            ],
+            complete: true,
+        },
+    });
+    typed(&mut desk, "parser");
+    let (asked_import, request) = asked(&desk.key(key(KeyCode::Enter)));
+    assert_eq!(
+        request,
+        Request::Import {
+            agent: "echo".to_owned(),
+            agent_session: "a".to_owned(),
+            only: Some("/w".to_owned())
+        }
+    );
+    let made = SessionId([3; 16]);
+    desk.heard(Heard::Replied {
+        asked: asked_import,
+        reply: Reply::Created { session: made },
+    });
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(made));
+    assert!(desk.lifecycle.coming[&made].importing);
+
+    // One already here opens instead.
+    let (listing, _) = asked(&prefixed(&mut desk, 'i'));
+    desk.heard(Heard::Replied {
+        asked: listing,
+        reply: Reply::Importable {
+            sessions: vec![kept("b", "here already", Some(SessionId([9; 16])))],
+            complete: true,
+        },
+    });
+    assert_eq!(desk.key(key(KeyCode::Enter)), NONE);
+    assert_eq!(desk.panes.leaf(), Leaf::Conversation(SessionId([9; 16])));
+}
+
+/// What the desk draws on an 80 × 24 terminal, as one text.
+fn screen(desk: &Desk) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            desktop_tui::view::draw(frame, desk, &mut desktop_tui::view::Painter::default());
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut text = String::new();
+    for y in 0..24 {
+        for x in 0..100 {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}

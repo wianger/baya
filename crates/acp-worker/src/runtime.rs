@@ -657,6 +657,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 | WorkerRequest::Cancel { .. }
                 | WorkerRequest::Abort
                 | WorkerRequest::Resolve { .. }
+                | WorkerRequest::Retitle { .. }
         );
         let outcome = match request {
             WorkerRequest::Subscribe {
@@ -693,6 +694,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 self.set_config(conn, id, option, value);
                 return Ok(false);
             }
+            WorkerRequest::Retitle { title } => Ok(self.retitle(title)),
             WorkerRequest::Coordinate(request) => {
                 self.coordinate(conn, id, request);
                 return Ok(false);
@@ -752,6 +754,15 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             outcome => self.reply(conn, id, outcome),
         }
         Ok(false)
+    }
+
+    /// Takes the user's title; the same title again writes nothing, and is
+    /// said done all the same.
+    fn retitle(&mut self, title: Option<String>) -> WorkerReply {
+        let state = core_schema::event::StateField::UserTitle(title);
+        self.core
+            .apply(Canonical::State(state), now(&self.ports.clock));
+        WorkerReply::Done
     }
 
     /// Settled and written before it is said: the log never shows a turn

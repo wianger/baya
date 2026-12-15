@@ -1739,6 +1739,7 @@ dependencies = [
 name = "ipc-local"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "core-ports",
  "core-schema",
  "rustix",

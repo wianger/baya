@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::input::Input;
 use crate::layout::{Split, Toward};
-use crate::model::{Desk, Effect, Focus};
+use crate::model::{Desk, Effect, Focus, Worker};
 use crate::view::border;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +29,12 @@ pub enum Command {
     Search,
     Changes,
     NewShell,
+    NewSession,
+    Import,
+    Rename,
+    Resume,
+    Stop,
+    Delete,
     Waiting,
     Troubles,
     Dismiss,
@@ -165,6 +171,42 @@ pub const TABLE: &[Entry] = &[
         hint: Some("t shell"),
     },
     Entry {
+        command: Command::NewSession,
+        chords: &[Char('a')],
+        name: "Start a session: an agent in a folder",
+        hint: Some("a new"),
+    },
+    Entry {
+        command: Command::Import,
+        chords: &[Char('i')],
+        name: "Import a session an agent keeps itself",
+        hint: None,
+    },
+    Entry {
+        command: Command::Rename,
+        chords: &[Char('r')],
+        name: "Rename the session",
+        hint: None,
+    },
+    Entry {
+        command: Command::Resume,
+        chords: &[Char('R')],
+        name: "Resume the session's agent",
+        hint: None,
+    },
+    Entry {
+        command: Command::Stop,
+        chords: &[Char('S')],
+        name: "Stop the session's agent (the session stays)",
+        hint: None,
+    },
+    Entry {
+        command: Command::Delete,
+        chords: &[Char('D')],
+        name: "Delete the session",
+        hint: None,
+    },
+    Entry {
         command: Command::Search,
         chords: &[Char('f')],
         name: "Search every session",
@@ -265,20 +307,50 @@ impl Desk {
 
     /// Why `command` cannot run now, if it cannot.
     #[must_use]
-    pub fn unavailable(&self, command: Command) -> Option<&'static str> {
+    pub fn unavailable(&self, command: Command) -> Option<String> {
         let panes = self.panes.tab().tree.panes().len();
-        match command {
+        let session = self.selected();
+        let worker = session
+            .and_then(|s| self.sessions.get(&s))
+            .map(|c| c.worker);
+        let fixed = match command {
             Command::Grow(_) | Command::Zoom if panes < 2 => Some("one pane only"),
             Command::NextTab | Command::PreviousTab if self.panes.tabs.len() < 2 => {
                 Some("one tab only")
             }
-            Command::Changes if self.selected().is_none() => Some("no session in this pane"),
+            Command::Changes
+            | Command::Rename
+            | Command::Resume
+            | Command::Stop
+            | Command::Delete
+                if worker.is_none() =>
+            {
+                Some("no session in this pane")
+            }
             Command::Waiting if self.waiting_sessions().is_empty() => Some("no decision waits"),
             Command::NewShell if self.starting.is_some() => Some("a shell is starting"),
             Command::NewShell if self.terms_unavailable.is_some() => {
                 Some("the terminals cannot be reached")
             }
             Command::Dismiss if self.strip().is_none() => Some("nothing to dismiss"),
+            Command::Stop if worker != Some(Worker::Live) => Some("its agent is not running"),
+            Command::Stop if session.is_some_and(|s| self.lifecycle.stopping.contains(&s)) => {
+                Some("its agent is stopping")
+            }
+            Command::Resume | Command::Delete if worker != Some(Worker::Stopped) => {
+                Some("its agent runs: stop it first")
+            }
+            Command::Resume if session.is_some_and(|s| self.lifecycle.resuming.contains(&s)) => {
+                Some("it is resuming")
+            }
+            _ => None,
+        };
+        if let Some(why) = fixed {
+            return Some(why.to_owned());
+        }
+        match command {
+            Command::NewSession | Command::Import => self.cannot_start(),
+            Command::Rename | Command::Resume | Command::Delete => self.host_unavailable(),
             _ => None,
         }
     }
@@ -289,7 +361,22 @@ impl Desk {
             self.trouble(format!("cannot do that now: {why}"));
             return Vec::new();
         }
+        let session = self.selected();
         match command {
+            Command::NewSession => return self.open_new(),
+            Command::Import => return self.open_import(),
+            // Available only with a session in the pane.
+            Command::Rename | Command::Resume | Command::Stop | Command::Delete => {
+                let Some(session) = session else {
+                    return Vec::new();
+                };
+                match command {
+                    Command::Rename => self.open_rename(session),
+                    Command::Resume => return self.resume(session),
+                    Command::Stop => return self.stop(session),
+                    _ => self.open_delete(session),
+                }
+            }
             Command::Go(toward) => self.go(toward),
             Command::Grow(toward) => {
                 self.panes.resize(toward);

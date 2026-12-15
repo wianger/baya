@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use core_ports::{SearchHit, SessionOrigin, TermInfo, TermState};
 use core_reducer::keys::{self, Key, Mods};
 use core_reducer::{LiveOutcome, PendingApproval, Session, SessionView, TimelineItem, TurnStatus};
-use core_schema::event::{Event, StateField, StateKey};
+use core_schema::event::{Event, Titles};
 use core_schema::ids::TermId;
 use core_schema::ids::{PromptId, SessionId, ToolCallId, TurnId, UnixMillis};
 use core_schema::live::LiveBody;
@@ -44,6 +44,8 @@ pub enum Focus {
     Commands,
     /// What went wrong, newest first.
     Troubles,
+    /// A session's lifecycle: new, import, rename, delete, stop.
+    Lifecycle,
 }
 
 impl Focus {
@@ -51,7 +53,10 @@ impl Focus {
     /// came from when closed.
     #[must_use]
     pub fn is_sheet(self) -> bool {
-        matches!(self, Self::Search | Self::Commands | Self::Troubles)
+        matches!(
+            self,
+            Self::Search | Self::Commands | Self::Troubles | Self::Lifecycle
+        )
     }
 }
 
@@ -232,6 +237,21 @@ pub enum Effect {
         asked: u64,
         source: core_schema::collab::ChangesSource,
     },
+    /// Asks collied (numbered `asked`); the answer comes to
+    /// [`Desk::heard`].
+    Ask {
+        asked: u64,
+        request: core_schema::control::Request,
+    },
+    /// Reads the folder typed in the new session's form; the answer comes
+    /// to [`Desk::looked`].
+    Look {
+        asked: u64,
+        typed: String,
+    },
+    /// Stops the session's agent and worker, through the worker, after
+    /// what the desk sent it before.
+    Stop(SessionId),
     /// Reads one file's patch of a listing as of `at`; the answer comes to
     /// [`Desk::patched`].
     ReadPatch {
@@ -372,10 +392,8 @@ impl Conversation {
     /// The session's title, or what it was first asked.
     #[must_use]
     pub fn title(&self) -> String {
-        if let Some(StateField::Title(title)) = self.view.state.get(&StateKey::Title)
-            && !title.trim().is_empty()
-        {
-            return title.trim().to_owned();
+        if let Some(title) = Titles::of(&self.view.state).shown() {
+            return title.to_owned();
         }
         self.view
             .timeline
@@ -555,6 +573,13 @@ pub struct Desk {
     pub quit: bool,
     /// What the last key did that is worth saying, until the next key.
     pub note: Option<String>,
+    /// Sessions' lifecycle, asked of collied.
+    pub lifecycle: crate::lifecycle::Lifecycle,
+    /// The data directory.
+    pub root: std::path::PathBuf,
+    /// Where the desk was started: a new session's folder when no session
+    /// is at hand.
+    pub here: String,
 }
 
 impl Default for Desk {
@@ -601,6 +626,9 @@ impl Desk {
             leaving: false,
             quit: false,
             note: None,
+            lifecycle: crate::lifecycle::Lifecycle::default(),
+            root: std::path::PathBuf::new(),
+            here: String::new(),
         }
     }
 
@@ -699,6 +727,7 @@ impl Desk {
     /// Takes in what the feed said at `now`.
     pub fn update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
         let mut effects = self.take_update(update, now);
+        self.lifecycle_settle();
         effects.extend(self.follow_changes());
         self.settle();
         effects
@@ -922,6 +951,9 @@ impl Desk {
         if sheet != Focus::Commands {
             self.commands = None;
         }
+        if sheet != Focus::Lifecycle {
+            self.lifecycle_aside();
+        }
         self.focus = sheet;
     }
 
@@ -1025,6 +1057,7 @@ impl Desk {
             Focus::Search => return self.search_key(key),
             Focus::Commands => return self.commands_key(key),
             Focus::Troubles => return self.troubles_key(key),
+            Focus::Lifecycle => return self.lifecycle_key(key),
             Focus::Changes => return self.changes_key(key),
             Focus::Decision => {
                 if let Some(effects) = self.decision_key(key) {
@@ -1190,6 +1223,7 @@ impl Desk {
                 }
                 None => Vec::new(),
             },
+            Focus::Lifecycle => self.lifecycle_paste(text),
             Focus::Commands => {
                 if let Some(commands) = &mut self.commands {
                     commands

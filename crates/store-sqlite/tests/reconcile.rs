@@ -73,7 +73,7 @@ fn reconcile_rebuilds_drift_and_drops_orphans() {
         assert_eq!(report.rebuilt, vec![a, b]);
         let sessions = index.sessions().await.unwrap();
         assert_eq!(sessions[0].id, a, "most recently updated first");
-        assert_eq!(sessions[0].title, "迁移存储层");
+        assert_eq!(sessions[0].titles.shown(), Some("迁移存储层"));
         assert_eq!(sessions[0].max_updated_seq, Seq(2));
         assert_eq!(sessions[0].updated_at, UnixMillis(30));
         assert_eq!(sessions[1].agent, "claude");
@@ -224,10 +224,10 @@ fn a_deleted_index_comes_back_with_the_lineage() {
     });
 }
 
-/// An index's entries (id, title, how far, when) and texts (session,
+/// An index's entries (id, titles, how far, when) and texts (session,
 /// message, text).
 type Held = (
-    Vec<(Vec<u8>, String, i64, i64)>,
+    Vec<(Vec<u8>, (Option<String>, Option<String>), i64, i64)>,
     Vec<(Vec<u8>, String, String)>,
 );
 
@@ -235,9 +235,13 @@ type Held = (
 fn held(root: &StoreRoot) -> Held {
     let db = Connection::open(root.index_path()).unwrap();
     let entries = db
-        .prepare("SELECT id, title, max_updated_seq, updated_at FROM sessions ORDER BY id")
+        .prepare(
+            "SELECT id, title, user_title, max_updated_seq, updated_at FROM sessions ORDER BY id",
+        )
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map([], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?))
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
@@ -318,7 +322,7 @@ fn an_update_indexes_what_a_rebuild_does() {
         // An entry ahead of its log is indexed from the whole log.
         let mut ahead = index.session(id).await.unwrap().unwrap();
         ahead.max_updated_seq = Seq(99);
-        ahead.title = "wrong".to_owned();
+        ahead.titles.agent = Some("wrong".to_owned());
         index.upsert_session(ahead).await.unwrap();
         update_session(&log, &index).await.unwrap();
         assert_eq!(held(&root), held(&fresh));

@@ -179,7 +179,10 @@ fn an_index_from_another_build_is_recreated_empty() {
         index
             .upsert_session(core_ports::SessionEntry {
                 id: ID,
-                title: "t".to_owned(),
+                titles: core_schema::event::Titles {
+                    agent: Some("t".to_owned()),
+                    user: None,
+                },
                 agent: "a".to_owned(),
                 workspace: core_schema::collab::Workspace {
                     mode: core_schema::collab::WorkspaceMode::Direct,
@@ -220,7 +223,10 @@ fn a_reader_searches_the_index_beside_collied() {
         index
             .upsert_session(core_ports::SessionEntry {
                 id: ID,
-                title: "t".to_owned(),
+                titles: core_schema::event::Titles {
+                    agent: Some("t".to_owned()),
+                    user: None,
+                },
                 agent: "a".to_owned(),
                 workspace: core_schema::collab::Workspace {
                     mode: core_schema::collab::WorkspaceMode::Direct,

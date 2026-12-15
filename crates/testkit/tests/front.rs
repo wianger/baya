@@ -45,6 +45,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
     let mut phone = Phone::connect(1, host, &peers).await;
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Directory {
                 path: cwd.path().to_str().unwrap().to_owned(),
@@ -797,6 +798,7 @@ async fn a_picker_finds_a_sessions_files() {
     let mut phone = Phone::connect(1, host, &peers).await;
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Directory {
                 path: cwd.path().to_str().unwrap().to_owned(),

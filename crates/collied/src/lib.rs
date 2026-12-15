@@ -13,5 +13,6 @@ pub mod daemon;
 pub mod front;
 pub mod launch;
 pub mod link;
+pub mod local;
 pub mod network;
 pub mod screen;

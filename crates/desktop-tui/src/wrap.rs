@@ -141,6 +141,28 @@ pub fn head(text: &str, room: usize) -> String {
     format!("{kept}…")
 }
 
+/// The cells of `text` from `skip` on, at most `room` of them, cut
+/// between graphemes (a wide one cut by `skip` is left out).
+#[must_use]
+pub fn window(text: &str, skip: usize, room: usize) -> String {
+    let mut at = 0;
+    let mut kept = String::new();
+    let mut used = 0;
+    for g in text.graphemes(true) {
+        let w = g.width();
+        if at < skip {
+            at += w;
+            continue;
+        }
+        if used + w > room {
+            break;
+        }
+        used += w;
+        kept.push_str(g);
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

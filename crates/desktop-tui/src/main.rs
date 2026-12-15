@@ -262,6 +262,10 @@ enum Happened {
     },
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
+    /// What collied's link said.
+    Collied(desktop_tui::collied::Heard),
+    /// What a folder typed in the new session's form holds.
+    Looked(u64, desktop_tui::lifecycle::Looked),
     /// An image of a terminal encoded to send, or `None` when it will not be.
     Encoded(TermId, outer::Part, Option<Vec<u8>>),
 }
@@ -270,7 +274,8 @@ enum Happened {
 struct Typed {
     link: Link,
     request: WorkerRequest,
-    draft: desktop_tui::input::Draft,
+    /// What was typed for it: none for stopping the agent.
+    draft: Option<desktop_tui::input::Draft>,
 }
 
 /// Sends `session`'s typed requests one after another, each answered
@@ -291,9 +296,12 @@ async fn send_in_order(
             WorkerRequest::Prompt { id, .. } => Some(*id),
             _ => None,
         };
-        let happened = match link.call(request).await {
-            Ok(_) => Happened::Delivered(session),
-            Err(e) => Happened::Unsent {
+        let happened = match (link.call(request).await, draft) {
+            (Ok(_), Some(_)) => Happened::Delivered(session),
+            // A worker gone while stopping has stopped.
+            (Ok(_) | Err(ipc_local::worker::CallError::Gone), None) => continue,
+            (Err(e), None) => Happened::Failed(format!("stopping it: {}", feed::describe(&e))),
+            (Err(e), Some(draft)) => Happened::Unsent {
                 session,
                 draft,
                 why: feed::describe(&e),
@@ -433,8 +441,18 @@ async fn run(
     });
     let mut painter = view::Painter::default();
     let mut links = Links::new();
+    let collied = {
+        let tx = tx.clone();
+        desktop_tui::collied::Collied::spawn(root.join("run"), move |heard| {
+            let _ = tx.send(Happened::Collied(heard));
+        })
+    };
+    desk.root.clone_from(&root);
+    desk.here = std::env::current_dir()
+        .map_or_else(|_| String::new(), |d| d.to_string_lossy().into_owned());
     let mut outside = Outside {
         feed,
+        collied,
         store: StoreRoot::new(&root),
         tx,
         queues: std::collections::BTreeMap::new(),
@@ -635,6 +653,11 @@ async fn run(
                 } => desk.unsent(session, draft, &why, unknown),
                 Happened::Delivered(session) => {
                     desk.delivered(session);
+                    Vec::new()
+                }
+                Happened::Collied(heard) => desk.heard(heard),
+                Happened::Looked(asked, looked) => {
+                    desk.looked(asked, looked);
                     Vec::new()
                 }
                 Happened::Files(asked, roots, found) => {
@@ -846,6 +869,8 @@ fn save(dir: &Path, text: &str) -> Result<String, String> {
 
 struct Outside {
     feed: Feed,
+    /// The lifecycle of sessions, asked of collied.
+    collied: desktop_tui::collied::Collied,
     /// The host's data, whose identity signs each decision: read when
     /// deciding, so one made after collied first ran is signed.
     store: StoreRoot,
@@ -865,6 +890,18 @@ impl Outside {
     fn carry_out(&mut self, effect: Effect, links: &Links, desk: &mut Desk) {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
+            Effect::Stop(session) => return self.stop(session, links, desk),
+            Effect::Ask { asked, request } => return self.collied.ask(asked, request),
+            Effect::Look { asked, typed } => {
+                let tx = self.tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(Happened::Looked(
+                        asked,
+                        desktop_tui::lifecycle::look(&typed),
+                    ));
+                });
+                return;
+            }
             // The loop carries these out itself.
             Effect::RunShell { .. }
             | Effect::ShellInput { .. }
@@ -955,6 +992,24 @@ impl Outside {
         });
     }
 
+    /// Stops `session`'s agent after whatever was typed for it before.
+    fn stop(&mut self, session: SessionId, links: &Links, desk: &mut Desk) {
+        let Some((_, link)) = links.get(&session).cloned() else {
+            return desk.trouble("no worker runs this session".to_owned());
+        };
+        let tx = self.tx.clone();
+        let queue = self.queues.entry(session).or_insert_with(|| {
+            let (queue, jobs) = mpsc::unbounded_channel();
+            tokio::spawn(send_in_order(session, jobs, tx));
+            queue
+        });
+        let _ = queue.send(Typed {
+            link,
+            request: WorkerRequest::Shutdown,
+            draft: None,
+        });
+    }
+
     /// Sends what was typed for `session`, after whatever was typed for it
     /// before: refused, it goes back to the input.
     fn send_typed(
@@ -978,7 +1033,7 @@ impl Outside {
         let _ = queue.send(Typed {
             link,
             request,
-            draft: typed,
+            draft: Some(typed),
         });
     }
 }

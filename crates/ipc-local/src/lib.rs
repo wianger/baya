@@ -71,6 +71,102 @@ pub fn workers_can_listen(workers: &std::path::Path) -> Result<(), String> {
         Ok(())
     }
 }
+/// Where collied listens for clients on its own computer, its data's run
+/// directory being `run` (`<root>/run`): a socket there on Unix; on
+/// Windows a pipe named from the data directory as given (made absolute
+/// once by whoever reads the configuration), so two data directories
+/// never share one.
+#[must_use]
+pub fn collied_endpoint(run: &std::path::Path) -> String {
+    #[cfg(unix)]
+    {
+        run.join("collied")
+            .join("collied.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(windows)]
+    {
+        let named = blake3::hash(run.as_os_str().as_encoded_bytes());
+        format!(
+            r"\\.\pipe\collie-collied-{}",
+            core_schema::hex::hex(&named.as_bytes()[..16])
+        )
+    }
+}
+
+/// Whether collied can listen for its own computer's clients with `run`
+/// as its data's run directory: as [`workers_can_listen`].
+///
+/// # Errors
+/// What is wrong, and what to do.
+pub fn collied_can_listen(run: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        unix::fits(&collied_endpoint(run)).map_err(|e| {
+            format!("{e}: the data directory {} is too deep for collied's socket; give a shorter one with --root", run.parent().unwrap_or(run).display())
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = run;
+        Ok(())
+    }
+}
+
+/// Listens at a local `endpoint` (a socket path or a pipe name) for
+/// peers of this user.
+///
+/// # Errors
+/// Another process listens there, or it cannot be made.
+pub fn listen(endpoint: &str) -> PortResult<LocalListener> {
+    platform::Listener::bind(endpoint).map(LocalListener)
+}
+
+/// Connects to a local `endpoint` served by this user.
+///
+/// # Errors
+/// Nothing listens there, or it runs as another user.
+pub async fn connect(endpoint: &str) -> PortResult<LocalStream> {
+    platform::connect(endpoint).await
+}
+
+/// Exchanges the network's frozen Hello over a local stream (collied and
+/// its clients on the same computer): both send theirs, then read the
+/// other's; each checks the wire hash itself and says the other's build.
+///
+/// # Errors
+/// [`PortError::Refused`] when the other speaks another protocol;
+/// [`PortError::Corrupt`] when its frame is not a Hello.
+pub async fn control_hello<D: Duplex>(stream: &mut D, build: &str) -> PortResult<()> {
+    use core_schema::frozen::hello::{BuildVersion, Hello, Partial};
+    let mine = Hello {
+        wire_hash: core_schema::WIRE_HASH,
+        build_version: BuildVersion::new(build)
+            .map_err(|e| PortError::Corrupt(format!("this build's version: {e}")))?,
+    };
+    stream.send(mine.encode()).await?;
+    let frame = stream.recv().await?.ok_or(PortError::Closed)?;
+    let theirs = match Hello::decode_partial(&frame) {
+        Ok(Partial::Complete(hello, used)) if used == frame.len() => hello,
+        Ok(_) => {
+            return Err(PortError::Corrupt(
+                "a hello cut short or followed by more".to_owned(),
+            ));
+        }
+        Err(e) => return Err(PortError::Corrupt(format!("hello: {e}"))),
+    };
+    if theirs.wire_hash != core_schema::WIRE_HASH {
+        let _ = stream.finish().await;
+        return Err(PortError::Refused(format!(
+            "the other side runs build {}, which speaks another protocol than {build}; \
+             update both to the same build",
+            theirs.build_version.as_str()
+        )));
+    }
+    Ok(())
+}
+
 pub mod worker;
 #[cfg(unix)]
 use unix as platform;
@@ -248,11 +344,11 @@ impl WorkerIpc for LocalIpc {
         &self,
         endpoint: &WorkerEndpoint,
     ) -> impl Future<Output = PortResult<LocalListener>> + Send {
-        std::future::ready(platform::Listener::bind(&endpoint.0).map(LocalListener))
+        std::future::ready(listen(&endpoint.0))
     }
 
     async fn connect(&self, endpoint: &WorkerEndpoint) -> PortResult<LocalStream> {
-        platform::connect(&endpoint.0).await
+        connect(&endpoint.0).await
     }
 }
 

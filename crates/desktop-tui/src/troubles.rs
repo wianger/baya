@@ -157,7 +157,7 @@ impl Desk {
 }
 
 /// When `at` was, as minutes or hours before `now`.
-fn ago(now: UnixMillis, at: UnixMillis) -> String {
+pub(crate) fn ago(now: UnixMillis, at: UnixMillis) -> String {
     let seconds = now.0.saturating_sub(at.0) / 1000;
     match seconds {
         0..60 => "now".to_owned(),

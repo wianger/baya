@@ -24,6 +24,8 @@ mod deadlocks;
 mod files;
 mod front;
 mod hosts;
+mod locals;
+use locals::Reserved;
 mod runs;
 mod sessions;
 
@@ -348,6 +350,16 @@ enum Msg {
         session: SessionId,
         wrote: Vec<Persisted>,
     },
+    /// A client on this computer connected, said something or went.
+    Local {
+        id: u64,
+        event: locals::LocalEvent,
+    },
+    /// Renaming a session ended, having written these in its log.
+    Renamed {
+        session: SessionId,
+        wrote: Vec<Persisted>,
+    },
     /// Where a session stands, as its worker answered.
     Status {
         session: SessionId,
@@ -389,6 +401,36 @@ impl Handle {
     pub fn with_front(mut self, front: crate::front::Serve) -> Self {
         self.front = Some(front);
         self
+    }
+
+    /// Serves a client on this computer, its Hello exchanged, until it
+    /// ends: lifecycle requests only, on its one stream.
+    pub fn serve_local<S: core_ports::SplitDuplex + 'static>(&self, stream: S) {
+        let id = self.next_peer.fetch_add(1, Ordering::Relaxed);
+        let (tx, outbox) = mpsc::unbounded_channel();
+        let msgs = self.msgs.clone();
+        let _ = msgs.send(Msg::Local {
+            id,
+            event: locals::LocalEvent::Connected(tx),
+        });
+        tokio::spawn(async move {
+            let frames = msgs.clone();
+            let ended = front::pump_stream(stream, outbox, move |frame| {
+                let _ = frames.send(Msg::Local {
+                    id,
+                    event: locals::LocalEvent::Frame(Box::new(frame)),
+                });
+            })
+            .await;
+            let why = match ended {
+                Ok(()) => "closed".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            let _ = msgs.send(Msg::Local {
+                id,
+                event: locals::LocalEvent::Gone(why),
+            });
+        });
     }
 
     /// Serves a verified peer's link until it ends: Ch0 here, a client's
@@ -578,9 +620,11 @@ pub struct Daemon<I> {
     /// session: found even when indexing one failed (the index is rebuilt
     /// from the logs at the next start).
     imported: BTreeMap<(String, String), SessionId>,
-    /// The sessions being landed or discarded: nothing else of them runs
-    /// meanwhile.
-    closing: BTreeSet<SessionId>,
+    /// The sessions being landed, discarded or renamed by a one-shot
+    /// worker: nothing else of them runs meanwhile.
+    reserved: BTreeMap<SessionId, Reserved>,
+    /// Clients on this computer.
+    locals: locals::Locals,
     /// A flush of the Inbox is on its way.
     flushing: bool,
     /// A blob collection is running.
@@ -618,6 +662,21 @@ pub(crate) fn log(message: &str) {
         Some(sink) => sink(message),
         None => eprintln!("collied: {message}"),
     }
+}
+
+/// The arbiter, holding what the index says the workers held.
+async fn recovered_arbiter(host: DeviceId, index: &SqliteIndexStore) -> Result<Arbiter, String> {
+    let mut arbiter = Arbiter::new(host);
+    let mut recorded: BTreeMap<SessionId, Vec<String>> = BTreeMap::new();
+    for (resource, session) in index.claims().await.map_err(|e| e.to_string())? {
+        recorded.entry(session).or_default().push(resource);
+    }
+    for (session, resources) in recorded {
+        arbiter.holding(session, resources);
+    }
+    // Already in the index.
+    arbiter.take_changes();
+    Ok(arbiter)
 }
 
 /// Opens the host's stores and configuration and reconciles the index.
@@ -663,16 +722,7 @@ pub async fn open<I>(
         .collect();
     let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
     let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
-    let mut arbiter = Arbiter::new(host);
-    let mut recorded: BTreeMap<SessionId, Vec<String>> = BTreeMap::new();
-    for (resource, session) in index.claims().await.map_err(|e| e.to_string())? {
-        recorded.entry(session).or_default().push(resource);
-    }
-    for (session, resources) in recorded {
-        arbiter.holding(session, resources);
-    }
-    // Already in the index.
-    arbiter.take_changes();
+    let arbiter = recovered_arbiter(host, &index).await?;
     clean_snapshots(&root);
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
@@ -721,7 +771,8 @@ pub async fn open<I>(
         indexing: BTreeMap::new(),
         importing: BTreeSet::new(),
         imported: BTreeMap::new(),
-        closing: BTreeSet::new(),
+        reserved: BTreeMap::new(),
+        locals: locals::Locals::default(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -1215,7 +1266,10 @@ where
             Msg::Recheck(to) => self.check(to),
             Msg::FlushInbox => self.flush_inbox(),
             Msg::Status { session, status } => self.status_heard(session, &status),
+            Msg::Local { id, event } => self.local_event(id, event).await,
+            Msg::Renamed { session, wrote } => self.renamed(session, &wrote),
         }
+        self.tell_ready();
     }
 
     async fn heard(&mut self, session: SessionId, heard: Heard) {

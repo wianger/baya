@@ -202,6 +202,7 @@ async fn at_risk(phone: &mut Phone, session: SessionId) -> AtRisk {
 async fn worktree_session(phone: &mut Phone, repo: &Path) -> SessionId {
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Worktree {
                 repo: repo.to_str().unwrap().to_owned(),

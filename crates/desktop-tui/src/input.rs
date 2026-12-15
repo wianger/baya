@@ -338,6 +338,13 @@ impl Input {
         self.cursor = at;
     }
 
+    /// Whether the cursor is on the first line typed: Up from it leaves
+    /// the editor.
+    #[must_use]
+    pub fn on_first_line(&self) -> bool {
+        !self.text[..self.cursor].contains('\n')
+    }
+
     /// Edits as `key` says; keys it has no use for are ignored.
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);

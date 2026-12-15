@@ -60,6 +60,13 @@ pub enum Request {
     /// A client starts the worker of a dead session again; answered with
     /// [`Reply::Done`] once it is live.
     Resume { session: SessionId },
+    /// A client names a session (`None` takes its name back, and the
+    /// agent's shows): its worker writes it if it runs, a one-shot one if
+    /// not. Answered with [`Reply::Done`] once it is in the session's log.
+    Rename {
+        session: SessionId,
+        title: Option<String>,
+    },
     /// A client deletes a session that is not live: its log, its blobs'
     /// references and, for a snapshot, its directory. A worktree is the
     /// user's and stays.
@@ -441,8 +448,13 @@ pub enum Refused {
     NotAWorktree,
     /// Its work landed or its worktree was discarded: it is closed.
     SessionClosed,
-    /// Landing, discarding, resuming or deleting it is under way.
+    /// Landing, discarding, renaming, resuming or deleting it is under
+    /// way.
     SessionBusy,
+    /// A title is one trimmed line of at most
+    /// [`TITLE_MOST`](crate::event::TITLE_MOST) characters, never empty
+    /// (`None` takes it back).
+    BadTitle,
     /// Another live session works in the same workspace.
     WorkspaceShared,
     /// The workspace is no longer what was reviewed: list its changes, or
@@ -495,6 +507,10 @@ pub enum SessionCommand {
 /// A session a client starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct NewSession {
+    /// The session to make, named by the client (a v7 ID of its clock):
+    /// asking again with it answers the session already made, never a
+    /// second one, so a client that lost the answer can ask again.
+    pub session: SessionId,
     /// One of the agents in the host's [`Notice::Agents`].
     pub agent: String,
     pub place: Place,
@@ -610,6 +626,10 @@ pub enum Notice {
     /// The agents the host can start, to a client after its first
     /// [`Notice::Welcome`]. [`Notice::Repos`] follows it too.
     Agents(Vec<String>),
+    /// To a local client (one on the host's own computer), after
+    /// [`Notice::Agents`] and [`Notice::Repos`]: the host has found its
+    /// workers, so it answers for every session. Sent once.
+    Ready,
     /// From a host: its session `caller` gives way in `cycle`, a deadlock
     /// found after its waits were made, and no longer waits for `target`, a
     /// session of the receiver. The waits it forwarded there as `asked`

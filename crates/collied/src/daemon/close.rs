@@ -117,7 +117,7 @@ where
     /// log: it may be resumed or deleted again, and its clients and index
     /// hear what its log says now.
     pub(super) fn closing_ended(&mut self, session: SessionId, wrote: &[Persisted]) {
-        self.closing.remove(&session);
+        self.reserved.remove(&session);
         for persisted in wrote {
             self.inbox_event(session, persisted);
         }
@@ -148,11 +148,8 @@ where
                 "only a session in a worktree of its own lands or is discarded",
             ));
         }
-        if self.closing.contains(&session) {
-            return Err(Refusal::new(
-                Refused::SessionBusy,
-                "it is being landed or discarded already",
-            ));
+        if let Some(reserved) = self.reserved.get(&session) {
+            return Err(reserved.refusal());
         }
         if self.running(session) {
             return Err(Refusal::new(
@@ -175,7 +172,7 @@ where
             session,
             workspace: member.workspace.clone(),
         };
-        self.closing.insert(session);
+        self.reserved.insert(session, super::Reserved::Closing);
         Ok(job)
     }
 

@@ -608,8 +608,11 @@ sealed interface Why {
     /** Its work landed or its worktree was discarded. */
     data object SessionClosed : Why
 
-    /** Landing, discarding, resuming or deleting it is under way. */
+    /** Landing, discarding, renaming, resuming or deleting it is under way. */
     data object SessionBusy : Why
+
+    /** A title is one line of at most 200 characters. */
+    data object BadTitle : Why
 
     /** Another live session works in the same workspace. */
     data object WorkspaceShared : Why

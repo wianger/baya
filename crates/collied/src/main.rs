@@ -424,6 +424,12 @@ fn main() -> ExitCode {
             Ok(daemon) => daemon,
             Err(e) => return start.fail(&mut log, e),
         };
+        // Bound before collied says it runs: a desktop that finds it
+        // running can reach it.
+        let local = match collied::local::bind(&start.run) {
+            Ok(local) => local,
+            Err(e) => return start.fail(&mut log, e),
+        };
         // It runs: an earlier start's reason to stop is over.
         if let Err(e) = Stopped::clear(&start.run) {
             let _ = log.line(&format!("warning cannot remove {}: {e}", status::STOPPED));
@@ -456,6 +462,7 @@ fn main() -> ExitCode {
             engines,
         );
         let peers = daemon.peers().with_front(front.serve());
+        tokio::spawn(collied::local::serve(local, peers.clone()));
         tokio::spawn(daemon.run());
         let warnings = reports.clone();
         tokio::spawn(async move {

@@ -2,7 +2,7 @@ use core_ports::{EventStore, IndexStore, PortError, PortResult, SessionEntry};
 use core_reducer::{Session, SessionView, TimelineItem};
 use std::collections::BTreeMap;
 
-use core_schema::event::{Block, Event, StateField, StateKey};
+use core_schema::event::{Block, Event, Titles};
 use core_schema::ids::{MessageId, Seq, SessionId};
 
 use crate::events::{Access, SqliteEventStore, read_after, read_all};
@@ -37,13 +37,9 @@ pub fn index_entry(
     max_updated_seq: Seq,
     updated_at: core_schema::ids::UnixMillis,
 ) -> SessionEntry {
-    let title = match view.state.get(&StateKey::Title) {
-        Some(StateField::Title(title)) => title.clone(),
-        _ => String::new(),
-    };
     SessionEntry {
         id: store_origin.session,
-        title,
+        titles: Titles::of(&view.state),
         agent: store_origin.agent.clone(),
         workspace: store_origin.workspace.clone(),
         parent: store_origin.parent,
@@ -156,7 +152,9 @@ pub async fn update_session<S: EventStore, I: IndexStore>(store: &S, index: &I) 
     for persisted in events {
         match persisted.event {
             Event::MessageUpsert(m) => texts.push((m.id, searchable(&m.blocks))),
-            Event::StateUpdate(StateField::Title(title)) => entry.title = title,
+            Event::StateUpdate(field) => {
+                entry.titles.take(&field);
+            }
             _ => {}
         }
     }

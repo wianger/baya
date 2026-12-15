@@ -262,7 +262,10 @@ fn entry(id: u8, updated_at: u64) -> SessionEntry {
     };
     SessionEntry {
         id: SessionId([id; 16]),
-        title: format!("session {id}"),
+        titles: core_schema::event::Titles {
+            agent: Some(format!("session {id}")),
+            user: None,
+        },
         agent: "codex".to_owned(),
         workspace: Workspace {
             mode: if child {
@@ -328,7 +331,7 @@ pub async fn index_store<S: IndexStore>(store: &S) {
         store.upsert_session(e).await.unwrap();
     }
     let mut renamed = entry(1, 40);
-    "renamed".clone_into(&mut renamed.title);
+    renamed.titles.user = Some("renamed".to_owned());
     store.upsert_session(renamed.clone()).await.unwrap();
     assert_eq!(
         store.sessions().await.unwrap(),

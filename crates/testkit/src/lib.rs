@@ -29,3 +29,16 @@ pub use screen::{FAKE_SCREEN_PORT, FAKE_SCREEN_SIZE, FakeScreenBackend, ScreenCa
 pub use store::{MemBlobStore, MemEventStore, MemIndexStore};
 pub use term::{FakeTerminalRuntime, FakeVtEngine, PROFILE as TERM_PROFILE};
 pub use transport::{MemLinkSink, MemLinkSource, MemLinkStream, MemTransport};
+
+/// A session ID no other made in this process has, as a client names the
+/// session it creates.
+#[must_use]
+pub fn new_session() -> core_schema::ids::SessionId {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut random = [0; 10];
+    random[2..].copy_from_slice(&n.to_be_bytes());
+    random[0] = 0xc0;
+    core_schema::ids::SessionId::from_v7(1_800_000_000_000, random)
+}

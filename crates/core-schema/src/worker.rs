@@ -128,6 +128,12 @@ pub enum WorkerRequest {
     Status,
     /// Ends the agent and the worker.
     Shutdown,
+    /// Writes the user's title for the session (`None` takes it back);
+    /// answered with [`WorkerReply::Done`] once it is persisted, at once
+    /// if it is that already.
+    Retitle {
+        title: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

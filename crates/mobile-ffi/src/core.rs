@@ -338,6 +338,7 @@ pub enum RefusedView {
     NotAWorktree,
     SessionClosed,
     SessionBusy,
+    BadTitle,
     WorkspaceShared,
     WorkspaceChanged,
     NoSuchBase {
@@ -383,6 +384,7 @@ impl From<Refused> for RefusedView {
             Refused::NotAWorktree => Self::NotAWorktree,
             Refused::SessionClosed => Self::SessionClosed,
             Refused::SessionBusy => Self::SessionBusy,
+            Refused::BadTitle => Self::BadTitle,
             Refused::WorkspaceShared => Self::WorkspaceShared,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
             Refused::NoSuchBase { base } => Self::NoSuchBase { base },
@@ -942,6 +944,7 @@ impl CollieCore {
         self.ask(
             host,
             Ask::Create(NewSession {
+                session: new_session_id(),
                 agent,
                 place,
                 mode,
@@ -1542,6 +1545,16 @@ mod tests {
         reset_hosts(dir.path().to_string_lossy().into_owned()).unwrap();
         open_hosts(dir.path()).unwrap();
     }
+}
+
+/// A new session's ID, named by this client: a v7 ID of its clock.
+fn new_session_id() -> SessionId {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut random = [0; 10];
+    getrandom::fill(&mut random).expect("the OS provides randomness");
+    SessionId::from_v7(ms, random)
 }
 
 /// A new prompt's ID, for [`CollieCore::prompt`]: kept with a prompt not

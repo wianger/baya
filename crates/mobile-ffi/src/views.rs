@@ -929,10 +929,9 @@ pub(crate) fn patch(told: &mut Told, open: &OpenSession) -> SessionPatch {
             Phase::Gone => PhaseView::Gone,
             Phase::Failed(why) => PhaseView::Failed { why: why.clone() },
         },
-        title: match view.state.get(&StateKey::Title) {
-            Some(StateField::Title(title)) => Some(title.clone()),
-            _ => None,
-        },
+        title: core_schema::event::Titles::of(&view.state)
+            .shown()
+            .map(str::to_owned),
         activity: match view.state.get(&StateKey::Activity) {
             Some(StateField::Activity(a)) => Some(activity(a)),
             _ => None,

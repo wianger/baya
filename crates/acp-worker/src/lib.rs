@@ -15,6 +15,7 @@ pub mod list;
 pub mod mcp;
 pub mod mention;
 pub mod patch;
+pub mod retitle;
 pub mod runtime;
 pub mod serve;
 pub mod steer;

@@ -945,3 +945,72 @@ async fn a_mention_is_the_files_text_in_place_or_a_link_to_it() {
         assert_eq!(linked[1]["size"], 10);
     }
 }
+
+/// A user's title: written by the live worker once asked and persisted;
+/// written by `retitle` for a stopped one without touching anything else
+/// of it (its fence, its turn, what waits), and taken back as asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_is_written_live_or_stopped_and_nothing_else_moves() {
+    let worktree = tempfile::tempdir().unwrap();
+    let mut h = Harness::start(
+        Protocol::V2,
+        script(vec![vec![Step::AwaitCancel]]),
+        worktree.path(),
+        None,
+    );
+    subscribe(&mut h).await;
+    let user = |title: &str| Event::StateUpdate(StateField::UserTitle(Some(title.to_owned())));
+    assert_eq!(
+        h.ask(WorkerRequest::Retitle {
+            title: Some("live".to_owned())
+        })
+        .await,
+        Ok(WorkerReply::Done)
+    );
+    assert!(log(&h.store).await.contains(&user("live")));
+    prompt(&mut h, 1, "go").await;
+    running(&mut h, TurnId(1)).await;
+    prompt(&mut h, 2, "then this").await;
+    let store = h.crash().await;
+    let meta = store.meta().await.unwrap().unwrap();
+    let before = log(&store).await;
+
+    let now = core_schema::ids::UnixMillis(9_000_000_000_000);
+    assert!(
+        acp_worker::retitle::retitle(&store, Some("stopped".to_owned()), now)
+            .await
+            .unwrap()
+    );
+    let after = log(&store).await;
+    let mut expected: Vec<Event> = before.into_iter().filter(|e| e != &user("live")).collect();
+    expected.push(user("stopped"));
+    assert_eq!(after, expected, "only the title changed");
+    let kept = store.meta().await.unwrap().unwrap();
+    assert_eq!(
+        (kept.fence_epoch, kept.turn, kept.updated_at),
+        (meta.fence_epoch, meta.turn, now)
+    );
+    assert_eq!(kept.next_seq, Seq(meta.next_seq.0 + 1));
+
+    // The same title again, and a title taken back twice: written once.
+    assert!(
+        !acp_worker::retitle::retitle(&store, Some("stopped".to_owned()), now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        acp_worker::retitle::retitle(&store, None, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !acp_worker::retitle::retitle(&store, None, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        log(&store)
+            .await
+            .contains(&Event::StateUpdate(StateField::UserTitle(None)))
+    );
+}

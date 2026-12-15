@@ -55,7 +55,8 @@
     <string name="refused_not_a_repository">该会话不在仓库中工作，没有可显示的改动</string>
     <string name="refused_not_a_worktree">只有在自己的工作树中工作的会话才能合入或丢弃</string>
     <string name="refused_session_closed">该会话的工作已合入，或其工作树已丢弃</string>
-    <string name="refused_session_busy">该会话正在合入或丢弃，请稍后再试</string>
+    <string name="refused_session_busy">该会话正在合入、丢弃或改名，请稍后再试</string>
+    <string name="refused_bad_title">标题只能是一行，最多 200 个字符</string>
     <string name="refused_workspace_shared">另一个运行中的会话也在这个工作树中工作，请先关闭它</string>
     <string name="refused_workspace_changed">工作树在审阅之后有了变化，请重新审阅改动</string>
     <string name="refused_no_such_base">主机上的这个仓库里没有 %1$s 这个提交</string>

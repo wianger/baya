@@ -233,6 +233,7 @@ async fn run(
         host,
         1,
         Ask::Create(NewSession {
+            session: testkit::new_session(),
             agent: agent.to_owned(),
             place: Place::Directory {
                 path: cwd.path().to_str().unwrap().to_owned(),

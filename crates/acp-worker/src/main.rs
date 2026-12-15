@@ -57,6 +57,7 @@ usage:
 -- <agent program> [args...]
   acp-worker close --root <data dir> --session <id> \
 (--ended landed --commit <commit> --into <branch> | --ended discarded [--kept <change>])
+  acp-worker retitle --root <data dir> --session <id> [--title <title>]
   acp-worker mcp <endpoint>";
 
 #[expect(clippy::print_stderr, reason = "the worker's log is its stderr")]
@@ -142,6 +143,7 @@ fn main() -> ExitCode {
         "list" => list(args),
         "import" => import(args),
         "close" => close(args),
+        "retitle" => retitle(args),
         "mcp" => mcp(args),
         _ => Err(USAGE.to_owned()),
     };
@@ -149,6 +151,37 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => fail(message),
     }
+}
+
+/// Takes `session` as a worker would, for a one-shot writer of its log:
+/// refused while a worker runs it, and no worker starts on it while held.
+fn claim(root: &StoreRoot, session: SessionId) -> Result<Presence, String> {
+    let workers = root.path().join("run").join("workers");
+    Presence::claim(&workers, session).map_err(|e| e.to_string())
+}
+
+fn retitle(args: &[String]) -> Result<(), String> {
+    let args = Args::parse(args, &["root", "session", "title"], &[])?;
+    let root = StoreRoot::new(PathBuf::from(args.need("root")?));
+    let session = unhex::<16>(args.need("session")?)
+        .map(SessionId)
+        .ok_or("--session must be 32 lowercase hex digits")?;
+    let title = match args.get("title") {
+        Some(typed) => Some(
+            core_schema::event::user_title(typed)?
+                .filter(|kept| kept == typed)
+                .ok_or("--title must be trimmed and not empty; leave it out to take it back")?,
+        ),
+        None => None,
+    };
+    let _held = claim(&root, session)?;
+    let store =
+        SqliteEventStore::open(&root, session, Access::Writer).map_err(|e| e.to_string())?;
+    let now = SystemClock::default().now();
+    runtime()?
+        .block_on(acp_worker::retitle::retitle(&store, title, now))
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// One thread: a worker serves one session, and a thread per core only
@@ -295,8 +328,7 @@ fn close(args: &[String]) -> Result<(), String> {
         },
         other => return Err(format!("--ended {other}: expected landed or discarded")),
     };
-    // Its one writer for now: collied runs this only while no worker runs
-    // the session, and nothing else of it is under way.
+    let _held = claim(&root, session)?;
     let store =
         SqliteEventStore::open(&root, session, Access::Writer).map_err(|e| e.to_string())?;
     let clock = SystemClock::default();

@@ -342,6 +342,35 @@ pub async fn close(
         .map(drop)
 }
 
+/// Writes the title its user gave `session` (`None` takes it back), as
+/// `acp-worker retitle` does; writing the title it has changes nothing.
+/// Only while no worker runs it: the child claims it, and refuses if one
+/// does.
+///
+/// # Errors
+/// The worker could not run, or could not write the log.
+pub async fn retitle(
+    worker: &Path,
+    root: &Path,
+    session: SessionId,
+    title: Option<&str>,
+) -> Result<(), String> {
+    let session = hex(&session.0);
+    let mut args: Vec<&OsStr> = vec![
+        "retitle".as_ref(),
+        "--root".as_ref(),
+        root.as_os_str(),
+        "--session".as_ref(),
+        session.as_ref(),
+    ];
+    if let Some(title) = title {
+        args.extend([OsStr::new("--title"), OsStr::new(title)]);
+    }
+    one_shot(worker, root, &args, None, CLOSING, "renaming")
+        .await
+        .map(drop)
+}
+
 /// Makes `session` of the agent's own session `listed`, with its history,
 /// as `acp-worker import` does: its log is in the store once this
 /// returns, and nowhere if it fails.

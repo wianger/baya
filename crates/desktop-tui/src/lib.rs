@@ -3,12 +3,14 @@
 //! session logs and the workers.
 //!
 //! - [`feed`]: reads the host and follows its workers.
+//! - [`collied`]: asks collied for the lifecycle of sessions.
 //! - [`model`]: the desktop's state; keys and the feed change it, and it
 //!   says what should happen outside as effects.
 //! - [`view`]: draws the model.
 //! - [`kept`]: what the desk keeps between runs.
 
 pub mod changes;
+pub mod collied;
 pub mod commands;
 pub mod diff;
 pub mod feed;
@@ -16,6 +18,7 @@ pub mod highlight;
 pub mod input;
 pub mod kept;
 pub mod layout;
+pub mod lifecycle;
 pub mod markdown;
 pub mod model;
 pub mod outer;

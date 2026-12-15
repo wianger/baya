@@ -21,7 +21,7 @@ use core_schema::control::{
     AgentSession, Control, HostSession, Importable, NewSession, Notice, Place, Refusal, Refused,
     Reply, SearchHit, SessionCommand,
 };
-use core_schema::event::{Event, Persisted, StateField};
+use core_schema::event::{Event, Persisted, StateField, Titles};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, Seq, SessionId, TurnId, UnixMillis};
 use core_schema::worker::{Listing, SessionStatus, WorkerError, WorkerReply, WorkerRequest};
@@ -40,7 +40,7 @@ pub(super) const INBOX_SETTLE: Duration = Duration::from_millis(250);
 /// What the Inbox shows of a session beyond its origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Row {
-    title: String,
+    titles: Titles,
     max_seq: Seq,
     updated_at: UnixMillis,
     running: Option<TurnId>,
@@ -51,7 +51,7 @@ pub(super) struct Row {
 impl Row {
     pub(super) fn from_entry(entry: &SessionEntry) -> Self {
         Self {
-            title: entry.title.clone(),
+            titles: entry.titles.clone(),
             max_seq: entry.max_updated_seq,
             updated_at: entry.updated_at,
             running: None,
@@ -62,7 +62,7 @@ impl Row {
 
     pub(super) fn new(created_at: UnixMillis) -> Self {
         Self {
-            title: String::new(),
+            titles: Titles::default(),
             max_seq: Seq(0),
             updated_at: created_at,
             running: None,
@@ -97,7 +97,7 @@ where
         let approvals = self.approvals.waiting(session);
         Some(HostSession {
             id: session,
-            title: row.title.clone(),
+            title: row.titles.shown().unwrap_or_default().to_owned(),
             agent: member.agent.clone(),
             workspace: member.workspace.clone(),
             parent: member.parent,
@@ -179,7 +179,8 @@ where
         row.max_seq = row.max_seq.max(persisted.updated_seq);
         row.updated_at = UnixMillis(now_ms());
         match &persisted.event {
-            Event::StateUpdate(StateField::Title(title)) => row.title.clone_from(title),
+            // Indexed now: a restarted host shows the name its clients saw.
+            Event::StateUpdate(field) if row.titles.take(field) => self.index_session(session),
             // The worker has the agent's session open, and its log says
             // which: indexed now, so no import makes a second session of
             // it, rather than once a turn has ended.
@@ -467,6 +468,18 @@ where
         (peer, id): (u64, u32),
         new: NewSession,
     ) -> Result<(), Refusal> {
+        let session = new.session;
+        if self.spawning.contains_key(&session) {
+            return Err(Refusal::new(
+                Refused::SessionStarting,
+                "it is starting already: it shows once it runs",
+            ));
+        }
+        if self.members.contains_key(&session) || self.root.session_path(session).exists() {
+            // Asked again by a client that lost the answer: made once.
+            self.replied(peer, id, Reply::Created { session });
+            return Ok(());
+        }
         let command = self.agent_command(&new.agent)?;
         let (mode, source, base) = match new.place {
             Place::Directory { path } => {
@@ -486,7 +499,6 @@ where
                 (WorkspaceMode::Worktree, source, base)
             }
         };
-        let session = SessionId::from_v7(now_ms(), random());
         let launch = Launch {
             root: self.root.path().to_owned(),
             worker: self.settings.worker.clone(),
@@ -544,11 +556,8 @@ where
             .members
             .get(&session)
             .ok_or_else(|| Refusal::new(Refused::NoSuchSession, "no such session"))?;
-        if self.closing.contains(&session) {
-            return Err(Refusal::new(
-                Refused::SessionBusy,
-                "it is being landed or discarded",
-            ));
+        if let Some(reserved) = self.reserved.get(&session) {
+            return Err(reserved.refusal());
         }
         if self.spawning.contains_key(&session) {
             return Err(Refusal::new(
@@ -607,11 +616,8 @@ where
         let Some(member) = self.members.get(&session) else {
             return Reply::Refused(Refusal::new(Refused::NoSuchSession, "no such session"));
         };
-        if self.closing.contains(&session) {
-            return Reply::Refused(Refusal::new(
-                Refused::SessionBusy,
-                "it is being landed or discarded",
-            ));
+        if let Some(reserved) = self.reserved.get(&session) {
+            return Reply::Refused(reserved.refusal());
         }
         // Until the workers alive have been found, any session may have one.
         if !self.ready() {

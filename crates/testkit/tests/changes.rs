@@ -56,6 +56,7 @@ async fn a_phone_lists_a_sessions_changes_and_reads_a_files_patch() {
     let mut phone = Phone::connect(1, host, &peers).await;
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Worktree {
                 repo: repo.to_str().unwrap().to_owned(),
@@ -170,6 +171,7 @@ async fn refusals(phone: &mut Phone) {
         session: plain_session,
     } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Directory {
                 path: plain.path().to_str().unwrap().to_owned(),
@@ -248,6 +250,7 @@ async fn a_viewer_reads_files_as_they_are_and_as_reviewed() {
     let mut phone = Phone::connect(1, host, &peers).await;
     let Reply::Created { session } = phone
         .ask(Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Worktree {
                 repo: repo.to_str().unwrap().to_owned(),

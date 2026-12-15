@@ -482,7 +482,11 @@ pub enum CompactionStatus {
 /// field).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum StateField {
+    /// The title the agent gave the session.
     Title(String),
+    /// The title its user gave it, which [`Titles`] shows over the agent's;
+    /// `None` once taken back.
+    UserTitle(Option<String>),
     /// What the agent is doing in the foreground.
     Activity(Activity),
     /// Token counts the agent reported for its last turn.
@@ -529,6 +533,7 @@ pub struct Unopened {
 )]
 pub enum StateKey {
     Title,
+    UserTitle,
     Activity,
     Usage,
     Context,
@@ -545,6 +550,7 @@ impl StateField {
     pub fn key(&self) -> StateKey {
         match self {
             Self::Title(_) => StateKey::Title,
+            Self::UserTitle(_) => StateKey::UserTitle,
             Self::Activity(_) => StateKey::Activity,
             Self::Usage(_) => StateKey::Usage,
             Self::Context(_) => StateKey::Context,
@@ -556,6 +562,75 @@ impl StateField {
             Self::Closed(_) => StateKey::Closed,
         }
     }
+}
+
+/// Most characters a title its user gives a session may have.
+pub const TITLE_MOST: usize = 200;
+
+/// A session's two titles: the agent's and its user's. Every client and
+/// the host show [`Titles::shown`], so they never disagree on a name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Titles {
+    pub agent: Option<String>,
+    pub user: Option<String>,
+}
+
+impl Titles {
+    /// Both titles as a session's state holds them.
+    #[must_use]
+    pub fn of(state: &std::collections::BTreeMap<StateKey, StateField>) -> Self {
+        let mut titles = Self::default();
+        for key in [StateKey::Title, StateKey::UserTitle] {
+            if let Some(field) = state.get(&key) {
+                titles.take(field);
+            }
+        }
+        titles
+    }
+
+    /// Takes `field` if it is a title; whether it was.
+    pub fn take(&mut self, field: &StateField) -> bool {
+        match field {
+            StateField::Title(title) => self.agent = Some(title.clone()),
+            StateField::UserTitle(title) => self.user.clone_from(title),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The user's title if they gave one, else the agent's; trimmed, and
+    /// `None` when neither says anything.
+    #[must_use]
+    pub fn shown(&self) -> Option<&str> {
+        [&self.user, &self.agent]
+            .into_iter()
+            .flatten()
+            .map(|t| t.trim())
+            .find(|t| !t.is_empty())
+    }
+}
+
+/// What a user typed as a session's title, as it is kept: trimmed, `None`
+/// to take it back (nothing typed).
+///
+/// # Errors
+/// It spans lines, holds control characters, or is longer than
+/// [`TITLE_MOST`] characters: said as such.
+pub fn user_title(typed: &str) -> Result<Option<String>, String> {
+    let title = typed.trim();
+    if title.is_empty() {
+        return Ok(None);
+    }
+    if title.chars().any(char::is_control) {
+        return Err("a title is one line, without control characters".to_owned());
+    }
+    let count = title.chars().count();
+    if count > TITLE_MOST {
+        return Err(format!(
+            "a title has at most {TITLE_MOST} characters; this has {count}"
+        ));
+    }
+    Ok(Some(title.to_owned()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -812,6 +887,44 @@ pub struct BlobRef {
     pub size: u64,
     pub mime: String,
     pub preview: Option<String>,
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn the_users_title_wins_and_taking_it_back_shows_the_agents() {
+        let mut titles = Titles::default();
+        assert_eq!(titles.shown(), None);
+        assert!(titles.take(&StateField::Title("  agent's  ".into())));
+        assert_eq!(titles.shown(), Some("agent's"));
+        titles.take(&StateField::UserTitle(Some("mine".into())));
+        assert_eq!(titles.shown(), Some("mine"));
+        titles.take(&StateField::Title("renamed by the agent".into()));
+        assert_eq!(titles.shown(), Some("mine"));
+        titles.take(&StateField::UserTitle(None));
+        assert_eq!(titles.shown(), Some("renamed by the agent"));
+        assert!(!titles.take(&StateField::FenceEpoch(FenceEpoch(1))));
+        let state = [
+            StateField::Title("a".into()),
+            StateField::UserTitle(Some("b".into())),
+        ]
+        .into_iter()
+        .map(|f| (f.key(), f))
+        .collect();
+        assert_eq!(Titles::of(&state).shown(), Some("b"));
+    }
+
+    #[test]
+    fn a_typed_title_is_one_trimmed_line_or_nothing() {
+        assert_eq!(user_title("  x  "), Ok(Some("x".into())));
+        assert_eq!(user_title(" \t "), Ok(None));
+        assert!(user_title("a\nb").is_err());
+        assert!(user_title(&"字".repeat(TITLE_MOST)).is_ok());
+        let long = user_title(&"字".repeat(TITLE_MOST + 1)).unwrap_err();
+        assert!(long.contains("201"), "{long}");
+    }
 }
 
 #[cfg(test)]

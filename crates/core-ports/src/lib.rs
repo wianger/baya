@@ -214,7 +214,9 @@ pub struct LogPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionEntry {
     pub id: SessionId,
-    pub title: String,
+    /// The agent's title and its user's; what shows is
+    /// [`Titles::shown`](core_schema::event::Titles::shown).
+    pub titles: core_schema::event::Titles,
     pub agent: String,
     pub workspace: Workspace,
     pub parent: Option<SessionRef>,

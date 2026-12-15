@@ -50,6 +50,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     // An agent the host does not have, a directory it does not have.
     let new = |agent: &str, path: &std::path::Path| {
         Request::Create(NewSession {
+            session: testkit::new_session(),
             agent: agent.to_owned(),
             place: Place::Directory {
                 path: path.to_str().unwrap().to_owned(),
@@ -184,9 +185,32 @@ async fn shut_resume_delete(
     let resumed = until(phone, session, |s| s.liveness == Liveness::Live).await;
     assert_eq!(resumed.max_seq, before.max_seq);
 
-    // Deleted once it is dead again: gone from every phone and the disk.
-    phone.ask(shutdown).await;
+    // Named while it runs, by its worker; the user's name shows over the
+    // agent's.
+    let agents = resumed.title.clone();
+    let rename = |title: Option<&str>| Request::Rename {
+        session,
+        title: title.map(str::to_owned),
+    };
+    assert_eq!(phone.ask(rename(Some("live name"))).await, Reply::Done);
+    until(phone, session, |s| s.title == "live name").await;
+
+    // Named once stopped, by a one-shot worker; taken back, the agent's
+    // shows again.
+    phone.ask(shutdown.clone()).await;
     until(phone, session, |s| s.liveness == Liveness::Dead).await;
+    assert_eq!(phone.ask(rename(Some("stopped name"))).await, Reply::Done);
+    until(phone, session, |s| s.title == "stopped name").await;
+    assert_eq!(phone.ask(rename(None)).await, Reply::Done);
+    until(phone, session, |s| s.title == agents).await;
+    // Taking back what is not there is done at once.
+    assert_eq!(phone.ask(rename(None)).await, Reply::Done);
+    assert!(matches!(
+        phone.ask(rename(Some("two\nlines"))).await,
+        Reply::Refused(r) if r.why == Refused::BadTitle
+    ));
+
+    // Deleted once it is dead: gone from every phone and the disk.
     // A worker starting on it holds its lock: not deleted from under it.
     let workers = root.join("run").join("workers");
     let starting = ipc_local::presence::Presence::claim(&workers, session).unwrap();

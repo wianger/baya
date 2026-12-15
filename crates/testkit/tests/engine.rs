@@ -215,6 +215,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
         host,
         1,
         Ask::Create(NewSession {
+            session: testkit::new_session(),
             agent: "echo".to_owned(),
             place: Place::Directory {
                 path: cwd.path().to_str().unwrap().to_owned(),
@@ -813,6 +814,7 @@ async fn an_open_session_hears_it_was_closed() {
     engine.add_host("desk".to_owned(), 0);
     linked(&mut updates, host).await;
     let new = NewSession {
+        session: testkit::new_session(),
         agent: "echo".to_owned(),
         place: Place::Worktree {
             repo: repo.to_str().unwrap().to_owned(),

@@ -9,7 +9,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_ports::{
-    Channel, FrameSink as _, PortError, PortResult, SplitDuplex as _, Transport, WorkerIpc,
+    Channel, FrameSink as _, PortError, PortResult, SplitDuplex, Transport, WorkerIpc,
 };
 use core_schema::codec;
 use core_schema::control::{
@@ -62,17 +62,33 @@ impl PeerConn {
 /// frame.
 pub(crate) async fn pump<T: Transport>(
     transport: &T,
+    outbox: mpsc::UnboundedReceiver<Control>,
+    heard: impl Fn(Control) + Send,
+) -> PortResult<()> {
+    pump_stream(transport.take(Channel::Control)?, outbox, heard).await
+}
+
+/// Carries control frames on `stream`, as [`pump`] does on a link's Ch0:
+/// also a local client's one stream.
+///
+/// # Errors
+/// The stream failed, or the peer sent something that is not a control
+/// frame.
+pub(crate) async fn pump_stream<S: SplitDuplex>(
+    stream: S,
     mut outbox: mpsc::UnboundedReceiver<Control>,
     heard: impl Fn(Control) + Send,
 ) -> PortResult<()> {
-    let stream = transport.take(Channel::Control)?;
     let (mut sink, source) = stream.split();
     let mut frames = crate::link::Frames::read(source);
     loop {
         tokio::select! {
             frame = outbox.recv() => {
                 // The daemon let go of this peer.
-                let Some(frame) = frame else { return Ok(()) };
+                let Some(frame) = frame else {
+                    let _ = sink.finish().await;
+                    return Ok(());
+                };
                 sink.send(codec::encode(&frame)).await?;
             }
             frame = frames.recv() => {
@@ -147,6 +163,9 @@ where
     pub(super) fn reply(&self, peer: u64, id: u32, body: Reply) {
         if let Some(conn) = self.peers.get(&peer) {
             conn.send(Control::Reply { id, body });
+        } else if let Some(local) = self.locals.conns.get(&peer) {
+            // A closed channel: the client is going; its Gone follows.
+            let _ = local.send(Control::Reply { id, body });
         }
     }
 
@@ -229,7 +248,11 @@ where
 
     /// A client's request about the host's sessions, their creation, their
     /// finding and their end: `Some(request)` when it is another.
-    async fn lifecycle(&mut self, (peer, id): (u64, u32), body: Request) -> Option<Request> {
+    pub(super) async fn lifecycle(
+        &mut self,
+        (peer, id): (u64, u32),
+        body: Request,
+    ) -> Option<Request> {
         match body {
             Request::Create(new) => {
                 if let Err(why) = self.create((peer, id), new) {
@@ -244,6 +267,11 @@ where
             Request::Delete { session } => {
                 let reply = self.delete(session).await;
                 self.reply(peer, id, reply);
+            }
+            Request::Rename { session, title } => {
+                if let Err(why) = self.rename((peer, id), session, title) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
             }
             Request::Search { query, limit } => {
                 self.search((peer, id), query, limit);
@@ -341,6 +369,7 @@ where
             | Notice::Approvals(_)
             | Notice::Approval(_)
             | Notice::Cancel { .. }
+            | Notice::Ready
             | Notice::Sessions(_)
             | Notice::Session(_)
             | Notice::SessionGone(_)
