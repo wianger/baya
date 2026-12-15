@@ -677,17 +677,18 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
     desk.update(loaded(2, 6, vec![asking()]), now);
     desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     assert_eq!(desk.focus, Focus::Search);
+    let base = desk.search.as_ref().unwrap().asked;
     // Every change asks again; digits are the query's, not a decision.
     assert_eq!(
         press(&mut desk, KeyCode::Char('1')),
         [Effect::Search {
-            asked: 1,
+            asked: base + 1,
             query: "1".to_owned()
         }]
     );
     press(&mut desk, KeyCode::Backspace);
-    assert_eq!(desk.search.as_ref().unwrap().asked, 2);
-    let mut asked = 2;
+    assert_eq!(desk.search.as_ref().unwrap().asked, base + 2);
+    let mut asked = base + 2;
     for c in "parse".chars() {
         asked += 1;
         assert_eq!(
@@ -696,7 +697,7 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
                 asked,
                 query: "parse"
                     .chars()
-                    .take(usize::try_from(asked - 2).unwrap())
+                    .take(usize::try_from(asked - base - 2).unwrap())
                     .collect()
             }]
         );
@@ -732,7 +733,11 @@ fn a_search_without_an_index_says_why_and_esc_closes_it() {
     let mut desk = fresh();
     desk.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     press(&mut desk, KeyCode::Char('x'));
-    desk.found(1, Err("No search index yet: collied builds it.".to_owned()));
+    let asked = desk.search.as_ref().unwrap().asked;
+    desk.found(
+        asked,
+        Err("No search index yet: collied builds it.".to_owned()),
+    );
     let screen = screen(&desk, 80, 10).join("\n");
     assert!(screen.contains("No search index yet"), "{screen}");
     assert_eq!(press(&mut desk, KeyCode::Esc), NONE);
@@ -1314,6 +1319,43 @@ fn a_search_answers_only_the_query_typed_now() {
     typed(&mut desk, "c");
     press(&mut desk, KeyCode::Enter);
     assert_eq!(desk.focus, Focus::Search);
+}
+
+/// Closed and opened again at once, a search takes no answer asked
+/// before; one asked and not yet answered shows as searching; a long
+/// snippet shows its match; a hit whose message went says so.
+#[test]
+fn a_search_reopened_takes_nothing_asked_before() {
+    let mut desk = one(vec![message("m", Role::Agent, "original")]);
+    desk.key(ctrl('f'));
+    typed(&mut desk, "a");
+    let first = desk.search.as_ref().unwrap().asked;
+    press(&mut desk, KeyCode::Esc);
+    desk.key(ctrl('f'));
+    desk.found(first, Ok(vec![hit(1, "m", "original")]));
+    assert_eq!(
+        desk.search.as_ref().unwrap().hits,
+        [] as [core_ports::SearchHit; 0]
+    );
+
+    typed(&mut desk, "needle");
+    let rows = screen(&desk, 60, 12).join("\n");
+    assert!(rows.contains("Searching…"), "{rows}");
+    let asked = desk.search.as_ref().unwrap().asked;
+    let long = format!("{} the NEEDLE here {}", "a".repeat(200), "z".repeat(200));
+    desk.found(asked, Ok(vec![hit(1, "gone", &long)]));
+    let rows = screen(&desk, 60, 12).join("\n");
+    assert!(rows.contains("NEEDLE here"), "{rows}");
+    assert!(rows.contains("1 found"), "{rows}");
+    // The message is no longer in the session: it opens where the reader
+    // was, and says so.
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.focus, Focus::Timeline);
+    assert!(
+        desk.troubles
+            .iter()
+            .any(|t| t.text.contains("no longer in this session"))
+    );
 }
 
 fn stopped(n: u8, generation: u64, why: Option<&str>) -> Update {

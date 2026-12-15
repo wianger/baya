@@ -70,6 +70,8 @@ pub struct Search {
     pub cursor: usize,
     /// Why there are no hits to show, when it is not that none matched.
     pub unavailable: Option<String>,
+    /// Why the hit chosen did not open.
+    pub note: Option<String>,
 }
 
 /// The most files a picker shows.
@@ -874,12 +876,16 @@ impl Desk {
     }
 
     pub(crate) fn open_search(&mut self) {
-        self.search.get_or_insert_with(|| Search {
-            // Answers to a search closed before never match.
-            asked: self.asked,
-            answered: self.asked,
-            ..Search::default()
-        });
+        if self.search.is_none() {
+            // A number of its own: answers to a search closed before,
+            // even one just asked, never match.
+            self.asked += 1;
+            self.search = Some(Search {
+                asked: self.asked,
+                answered: self.asked,
+                ..Search::default()
+            });
+        }
         self.open_sheet(Focus::Search);
     }
 
@@ -1460,8 +1466,12 @@ impl Desk {
                 self.search = None;
                 self.close_sheet();
             }
-            KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
+            KeyCode::Up => {
+                search.cursor = search.cursor.saturating_sub(1);
+                search.note = None;
+            }
             KeyCode::Down => {
+                search.note = None;
                 search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
             }
             KeyCode::Enter => {
@@ -1488,17 +1498,28 @@ impl Desk {
         Vec::new()
     }
 
-    /// Shows the message `hit` found, in its session's timeline.
+    /// Shows the message `hit` found, in its session's timeline; one no
+    /// longer there is said to be gone, and the reader stays where they
+    /// were in it.
     fn open_hit(&mut self, hit: &SearchHit) {
         let Some(tab) = self.sessions.get_mut(&hit.session) else {
-            self.trouble("that session is no longer on this host".to_owned());
+            if let Some(search) = &mut self.search {
+                search.note = Some("That session is no longer on this host.".to_owned());
+            }
             return;
         };
-        tab.cursor = tab
+        let at = tab
             .view
             .timeline
             .iter()
             .position(|item| matches!(item, TimelineItem::Message(m) if m.id == hit.message));
+        match at {
+            Some(at) => tab.cursor = Some(at),
+            None => self.trouble_in(
+                crate::troubles::Scope::Session(hit.session),
+                "The message found is no longer in this session.".to_owned(),
+            ),
+        }
         self.chosen = true;
         self.search = None;
         self.panes.show(Leaf::Conversation(hit.session));
@@ -1831,6 +1852,7 @@ impl Search {
     fn ask(&mut self, asked: u64) -> Vec<Effect> {
         self.asked = asked;
         self.cursor = 0;
+        self.note = None;
         let query = self.query.text().trim().to_owned();
         if query.is_empty() {
             self.hits.clear();

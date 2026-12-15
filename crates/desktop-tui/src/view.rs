@@ -380,7 +380,17 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
         frame.set_cursor_position(Position::new(x, query_area.y + 1));
     }
     let wanted = search.query.text().trim();
+    // Hits of a query no longer typed show dimmed until the answer comes.
+    let waiting = search.answered != search.asked;
     let block = Block::bordered().border_style(border(false));
+    let block = match &search.note {
+        Some(note) => block.title_bottom(Line::from(format!(" {note} ")).fg(Color::Yellow)),
+        None => block,
+    };
+    if waiting && search.hits.is_empty() {
+        frame.render_widget(Paragraph::new("Searching…").dim().block(block), hits_area);
+        return;
+    }
     if let Some(why) = &search.unavailable {
         frame.render_widget(Paragraph::new(why.as_str()).dim().block(block), hits_area);
         return;
@@ -411,36 +421,75 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
                 },
             );
             let snippet: String = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            ListItem::new(vec![
+            let item = ListItem::new(vec![
                 Line::from(crate::wrap::tail(&title, room)).bold(),
-                Line::from(marked(&crate::wrap::tail(&snippet, room), wanted)),
-            ])
+                Line::from(marked(&around(&snippet, wanted, room), wanted)),
+            ]);
+            if waiting { item.dim() } else { item }
         })
         .collect();
+    let title = if waiting {
+        " Searching… ".to_owned()
+    } else {
+        format!(" {} found ", search.hits.len())
+    };
     let list = List::new(items)
-        .block(block.title(format!(" {} found ", search.hits.len())))
+        .block(block.title(title))
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
         .highlight_symbol(Line::from("▌").fg(Color::Cyan));
     let mut state = ListState::default().with_selected(Some(search.cursor));
     frame.render_stateful_widget(list, hits_area, &mut state);
 }
 
-/// `text` with each match of `wanted` (ASCII case folded, as the index
-/// matches) picked out.
+/// Where `wanted` first matches in `text`, case folded: its byte range.
+fn find_folded(text: &str, wanted: &str, from: usize) -> Option<(usize, usize)> {
+    let wanted: Vec<char> = wanted.chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    text[from..].char_indices().find_map(|(i, _)| {
+        let start = from + i;
+        let mut folded = text[start..]
+            .char_indices()
+            .flat_map(|(j, c)| c.to_lowercase().map(move |l| (j, c, l)));
+        let mut end = start;
+        for want in &wanted {
+            let (j, c, l) = folded.next()?;
+            if l != *want {
+                return None;
+            }
+            end = start + j + c.len_utf8();
+        }
+        Some((start, end))
+    })
+}
+
+/// `text` in `room` cells, around its first match of `wanted`, so the
+/// match shows; from its start when there is none.
+fn around(text: &str, wanted: &str, room: usize) -> String {
+    use unicode_width::UnicodeWidthStr as _;
+    if text.width() <= room {
+        return text.to_owned();
+    }
+    let Some((start, _)) = find_folded(text, wanted, 0) else {
+        return crate::wrap::head(text, room);
+    };
+    // A third of the room before the match, the rest after.
+    let before = &text[..start];
+    let lead = crate::wrap::tail(before, room / 3);
+    let shown = format!("{lead}{}", &text[start..]);
+    crate::wrap::head(&shown, room)
+}
+
+/// `text` with each match of `wanted` (case folded) picked out.
 fn marked(text: &str, wanted: &str) -> Vec<Span<'static>> {
     let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
-    let folded = text.to_ascii_lowercase();
-    let needle = wanted.to_ascii_lowercase();
     let mut spans = Vec::new();
     let mut at = 0;
-    if !needle.is_empty() {
-        while let Some(found) = folded[at..].find(&needle) {
-            let start = at + found;
-            let end = start + needle.len();
-            spans.push(Span::raw(text[at..start].to_owned()));
-            spans.push(Span::styled(text[start..end].to_owned(), mark));
-            at = end;
-        }
+    while let Some((start, end)) = find_folded(text, wanted, at) {
+        spans.push(Span::raw(text[at..start].to_owned()));
+        spans.push(Span::styled(text[start..end].to_owned(), mark));
+        at = end;
     }
     spans.push(Span::raw(text[at..].to_owned()));
     spans
