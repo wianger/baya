@@ -614,6 +614,9 @@ sealed interface Why {
     /** A title is one line of at most 200 characters. */
     data object BadTitle : Why
 
+    /** A snapshot is the run's copy: no shell is opened in it. */
+    data object NoShellHere : Why
+
     /** Another live session works in the same workspace. */
     data object WorkspaceShared : Why
 

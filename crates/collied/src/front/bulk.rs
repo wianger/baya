@@ -869,7 +869,7 @@ mod tests {
         let blobs = Arc::new(Held { blobs, open: held });
         let engines: super::super::vt::Engines =
             Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
-        let terms = Terms::start(FakeTerminalRuntime::default(), engines);
+        let terms = Terms::start(FakeTerminalRuntime::default(), engines, "/r".to_owned());
         let (up, rx) = mpsc::channel(64);
         let (tx, down) = mpsc::channel(64);
         tokio::spawn(async move { serve(&root, &blobs, &terms, Pipe { tx, rx }).await });

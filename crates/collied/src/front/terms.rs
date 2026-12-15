@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use core_ports::{
     AttachEvent, RunSpec, TermAttachment, TermEvent, TermEvents as _, TermInfo, TermState,
-    TerminalRuntime,
+    TerminalRuntime, labels,
 };
 use core_schema::bulk::ImageRefused;
 use core_schema::codec;
@@ -83,6 +83,9 @@ impl<R: TerminalRuntime> Clone for Terms<R> {
 
 struct Inner<R: TerminalRuntime> {
     runtime: R,
+    /// The data directory: terminals another one's labels claim are never
+    /// listed or watched here.
+    root: String,
     pool: Pool,
     images: Arc<Images>,
     /// The live terminals' screens, and those being opened. Never held
@@ -109,11 +112,13 @@ where
     R::Events: 'static,
 {
     /// Serves `runtime`'s terminals, each rendered by an engine `engines`
-    /// makes.
-    pub fn start(runtime: R, engines: Engines) -> Self {
+    /// makes, but for those the labels of another data directory than
+    /// `root` claim.
+    pub fn start(runtime: R, engines: Engines, root: String) -> Self {
         let images = Arc::new(Images::default());
         let inner = Arc::new(Inner {
             runtime,
+            root,
             pool: Pool::new(engines, images.clone()),
             images,
             screens: Mutex::new(BTreeMap::new()),
@@ -191,7 +196,7 @@ where
                             argv,
                             cwd,
                             env: BTreeMap::new(),
-                            labels: BTreeMap::new(),
+                            labels: labels::by_hand(&self.inner.root),
                             cols,
                             rows,
                         };
@@ -472,7 +477,7 @@ fn size(cols: u16, rows: u16) -> Result<(), String> {
     }
 }
 
-fn entry(info: &TermInfo) -> TermEntry {
+fn entry(info: &TermInfo, root: &str) -> TermEntry {
     TermEntry {
         id: info.id,
         name: info.name.clone(),
@@ -484,11 +489,11 @@ fn entry(info: &TermInfo) -> TermEntry {
         status: info.status.clone(),
         ended: match &info.state {
             TermState::Live => None,
-            TermState::Finished(exit) => Some(match (exit.code, exit.signal) {
-                (Some(code), _) => format!("{} ({code})", exit.reason),
-                (None, Some(signal)) => format!("{} (signal {signal})", exit.reason),
-                (None, None) => exit.reason.clone(),
-            }),
+            TermState::Finished(exit) => Some(exit.describe()),
+        },
+        association: match labels::scope(root, &info.labels) {
+            labels::Scope::Ours(association) => association,
+            labels::Scope::Other | labels::Scope::Unowned => None,
         },
     }
 }
@@ -507,6 +512,7 @@ where
             return;
         };
         let listed = terms.listed.clone();
+        let root = terms.root.clone();
         let events = terms.runtime.events().await;
         drop(terms);
         let why = match events {
@@ -527,9 +533,14 @@ where
                         Ok(None) => break "the terminal runtime went away".to_owned(),
                         Err(e) => break e.to_string(),
                     }
-                    listed.send_replace(Listing::Known(known.values().map(entry).collect()));
-                    let live = known
-                        .values()
+                    // Another data directory's are not this host's to show.
+                    let ours = || {
+                        known
+                            .values()
+                            .filter(|t| labels::scope(&root, &t.labels) != labels::Scope::Other)
+                    };
+                    listed.send_replace(Listing::Known(ours().map(|t| entry(t, &root)).collect()));
+                    let live = ours()
                         .filter(|t| matches!(t.state, TermState::Live))
                         .map(|t| t.id)
                         .collect();
@@ -828,7 +839,7 @@ mod tests {
             .id;
         let engines: Engines =
             Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
-        let terms = Terms::start(runtime.clone(), engines);
+        let terms = Terms::start(runtime.clone(), engines, "/r".to_owned());
         let first = terms.inner.screen(term).await.unwrap();
 
         // Its attachment ends while the terminal runs on.
@@ -866,7 +877,7 @@ mod tests {
         let slow = runtime.run(spec()).await.unwrap().id;
         let quick = runtime.run(spec()).await.unwrap().id;
         let go = runtime.hold_attach(slow);
-        let terms = Terms::start(runtime.clone(), engines());
+        let terms = Terms::start(runtime.clone(), engines(), "/r".to_owned());
 
         let waiting = |terms: &Terms<FakeTerminalRuntime>| {
             let inner = terms.inner.clone();
@@ -893,7 +904,7 @@ mod tests {
         let runtime = FakeTerminalRuntime::default();
         let term = runtime.run(spec()).await.unwrap().id;
         runtime.refuse_attach(term, 2);
-        let terms = Terms::start(runtime.clone(), engines());
+        let terms = Terms::start(runtime.clone(), engines(), "/r".to_owned());
         let started = tokio::time::Instant::now();
         while terms.inner.ready(term).is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -942,7 +953,7 @@ mod tests {
             .id;
         let engines: Engines =
             Arc::new(|term, cols, rows| Box::new(FakeVtEngine::new(term, cols, rows)));
-        let terms = Terms::start(runtime.clone(), engines);
+        let terms = Terms::start(runtime.clone(), engines, "/r".to_owned());
         let screen = terms.inner.screen(term).await.unwrap();
         let (tx, mut rx) = mpsc::channel(8);
         runtime.emit(term, b"begin");

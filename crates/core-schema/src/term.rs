@@ -129,6 +129,47 @@ pub enum TermDown {
     },
 }
 
+/// A terminal's size in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl TermSize {
+    /// What a terminal starts at when no one said: resized when first
+    /// watched by someone who knows better.
+    pub const DEFAULT: Self = Self { cols: 80, rows: 24 };
+
+    /// Itself if every side is at least 1 and at most [`MAX_DIM`], else
+    /// [`TermSize::DEFAULT`]: a size hint never fails what it came with.
+    #[must_use]
+    pub fn usable(self) -> Self {
+        let fits = |n: u16| (1..=MAX_DIM).contains(&n);
+        if fits(self.cols) && fits(self.rows) {
+            self
+        } else {
+            Self::DEFAULT
+        }
+    }
+}
+
+/// What a terminal is to a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum TermRole {
+    /// The shell made for the session, in its folder, for its user.
+    Companion,
+    /// One its agent runs.
+    Agent,
+}
+
+/// The session a terminal belongs to, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct TermAssociation {
+    pub session: crate::ids::SessionId,
+    pub role: TermRole,
+}
+
 /// A terminal of the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct TermEntry {
@@ -144,6 +185,8 @@ pub struct TermEntry {
     pub status: Option<String>,
     /// How it ended; `None` while it runs.
     pub ended: Option<String>,
+    /// The session it belongs to; `None` for the user's own.
+    pub association: Option<TermAssociation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]

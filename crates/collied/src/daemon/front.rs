@@ -253,7 +253,20 @@ where
         (peer, id): (u64, u32),
         body: Request,
     ) -> Option<Request> {
+        // Deleting, landing or discarding waits for its shell to settle.
+        if let Request::Delete { session }
+        | Request::Land { session, .. }
+        | Request::Discard { session, .. } = &body
+            && self.held_for_shell((peer, id), *session, &body)
+        {
+            return None;
+        }
         match body {
+            Request::OpenShell { session, size } => {
+                if let Err(why) = self.open_shell((peer, id), session, size) {
+                    self.reply(peer, id, Reply::Refused(why));
+                }
+            }
             Request::Create(new) => {
                 if let Err(why) = self.create((peer, id), new) {
                     self.reply(peer, id, Reply::Refused(why));
@@ -370,6 +383,7 @@ where
             | Notice::Approval(_)
             | Notice::Cancel { .. }
             | Notice::Ready
+            | Notice::Companion { .. }
             | Notice::Sessions(_)
             | Notice::Session(_)
             | Notice::SessionGone(_)

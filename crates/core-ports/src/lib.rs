@@ -5,6 +5,8 @@
 //! implementation in `testkit`. Ports exchange core-schema types or raw
 //! frames. Nothing here knows about SQLite, the network, herdr or ghostty.
 
+pub mod labels;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
@@ -308,6 +310,18 @@ pub struct TermExit {
     pub signal: Option<i32>,
     /// The runtime's word for why: `exited`, `killed`, `holder_lost` …
     pub reason: String,
+}
+
+impl TermExit {
+    /// How it ended, as the clients say it: `exited (1)`, `killed (signal 9)`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match (self.code, self.signal) {
+            (Some(code), _) => format!("{} ({code})", self.reason),
+            (None, Some(signal)) => format!("{} (signal {signal})", self.reason),
+            (None, None) => self.reason.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

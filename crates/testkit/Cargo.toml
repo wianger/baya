@@ -20,6 +20,7 @@ base64 = { workspace = true }
 collie-config = { path = "../collie-config" }
 collied = { path = "../collied" }
 desktop-tui = { path = "../desktop-tui" }
+dunce = { workspace = true }
 core-reducer = { path = "../core-reducer" }
 ipc-local = { path = "../ipc-local" }
 mobile-ffi = { path = "../mobile-ffi" }

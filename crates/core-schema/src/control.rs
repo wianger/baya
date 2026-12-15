@@ -20,10 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::collab::{FileChange, Liveness, SessionRef, SessionRequest, SpawnBudget, Workspace};
 use crate::event::{ApprovalContext, Decision};
 use crate::ids::{
-    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, RunId, Seq, SessionId, TurnId, UnixMillis,
+    DeviceId, FenceEpoch, MessageId, PromptId, RequestId, RunId, Seq, SessionId, TermId, TurnId,
+    UnixMillis,
 };
 use crate::prompt::Part;
 use crate::run::{NewRun, Run, RunMember, RunSummary};
+use crate::term::TermSize;
 use crate::worker::{ConfigValue, CoordOutcome};
 
 /// Most hops a probe travels before it is taken for "no cycle", the first
@@ -66,6 +68,13 @@ pub enum Request {
     Rename {
         session: SessionId,
         title: Option<String>,
+    },
+    /// A client asks for a session's companion shell: the one it has, or a
+    /// new one in its folder at `size` (resized when first watched if
+    /// `None`). Answered with [`Reply::Shell`].
+    OpenShell {
+        session: SessionId,
+        size: Option<TermSize>,
     },
     /// A client deletes a session that is not live: its log, its blobs'
     /// references and, for a snapshot, its directory. A worktree is the
@@ -216,6 +225,8 @@ pub enum Reply {
     Run(Run),
     RunSummary(RunSummary),
     Files(FilesFound),
+    /// What a [`Request::OpenShell`] came to.
+    Shell(ShellOutcome),
     /// The request cannot be carried out here, and why.
     Refused(Refusal),
 }
@@ -448,13 +459,15 @@ pub enum Refused {
     NotAWorktree,
     /// Its work landed or its worktree was discarded: it is closed.
     SessionClosed,
-    /// Landing, discarding, renaming, resuming or deleting it is under
-    /// way.
+    /// Landing, discarding, renaming, resuming or deleting it, or opening
+    /// its shell, is under way.
     SessionBusy,
     /// A title is one trimmed line of at most
     /// [`TITLE_MOST`](crate::event::TITLE_MOST) characters, never empty
     /// (`None` takes it back).
     BadTitle,
+    /// A snapshot's workspace is the run's copy: no shell is made in it.
+    NoShellHere,
     /// Another live session works in the same workspace.
     WorkspaceShared,
     /// The workspace is no longer what was reviewed: list its changes, or
@@ -519,6 +532,23 @@ pub struct NewSession {
     pub mode: Option<String>,
     /// The first prompt; empty starts the session idle.
     pub prompt: Vec<Part>,
+    /// The size its companion shell starts at, if the client knows where it
+    /// will show it.
+    pub shell: Option<TermSize>,
+}
+
+/// How asking for a session's companion shell came out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub enum ShellOutcome {
+    /// It runs as `term`, made now if `created`, else found as it was.
+    Opened { term: TermId, created: bool },
+    /// It has several: none was made, and none is chosen for the client.
+    Choose(Vec<TermId>),
+    /// Starting it was not answered in time: it may still start, and it
+    /// shows in the host's terminals if it does. Nothing is tried again.
+    Unknown,
+    /// It could not be started, and why.
+    Failed(String),
 }
 
 /// A session an agent keeps itself, and the Collie session it already
@@ -630,6 +660,12 @@ pub enum Notice {
     /// [`Notice::Agents`] and [`Notice::Repos`]: the host has found its
     /// workers, so it answers for every session. Sent once.
     Ready,
+    /// To the client that created `session`: how starting its companion
+    /// shell came out.
+    Companion {
+        session: SessionId,
+        outcome: ShellOutcome,
+    },
     /// From a host: its session `caller` gives way in `cycle`, a deadlock
     /// found after its waits were made, and no longer waits for `target`, a
     /// session of the receiver. The waits it forwarded there as `asked`

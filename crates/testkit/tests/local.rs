@@ -9,70 +9,11 @@
 mod support;
 
 use core_ports::{Duplex as _, PortError};
-use core_schema::codec;
-use core_schema::control::{Control, NewSession, Notice, Place, Refused, Reply, Request};
+use core_schema::control::{NewSession, Notice, Place, Refused, Reply, Request, ShellOutcome};
 use core_schema::frozen::hello::{BuildVersion, Hello};
-use ipc_local::LocalStream;
+use support::local::Local;
 use support::phone::{configure_echo, start_daemon};
 use support::{Logs, text};
-
-/// A client on the host's computer, its Hello said.
-struct Local {
-    stream: LocalStream,
-    next: u32,
-    /// Notices heard while waiting for replies.
-    heard: Vec<Notice>,
-}
-
-impl Local {
-    async fn connect(root: &std::path::Path) -> Self {
-        let endpoint = ipc_local::collied_endpoint(&root.join("run"));
-        let mut stream = ipc_local::connect(&endpoint).await.unwrap();
-        ipc_local::control_hello(&mut stream, "test").await.unwrap();
-        Self {
-            stream,
-            next: 0,
-            heard: Vec::new(),
-        }
-    }
-
-    async fn frame(&mut self) -> Control {
-        let frame = tokio::time::timeout(support::WAIT, self.stream.recv())
-            .await
-            .expect("collied said nothing")
-            .unwrap()
-            .expect("collied closed the stream");
-        codec::decode(&frame).unwrap()
-    }
-
-    async fn ask(&mut self, body: Request) -> Reply {
-        self.next += 1;
-        let id = self.next;
-        self.stream
-            .send(codec::encode(&Control::Request { id, body }))
-            .await
-            .unwrap();
-        loop {
-            match self.frame().await {
-                Control::Reply { id: got, body } if got == id => return body,
-                Control::Notice(notice) => self.heard.push(notice),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-    }
-
-    /// The notices up to and including Ready.
-    async fn greeting(&mut self) -> Vec<Notice> {
-        let mut said = std::mem::take(&mut self.heard);
-        while !said.contains(&Notice::Ready) {
-            match self.frame().await {
-                Control::Notice(notice) => said.push(notice),
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        said
-    }
-}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the binaries: run `cargo xtask e2e`"]
@@ -131,6 +72,7 @@ async fn local_clients_manage_sessions_and_hear_nothing_else() {
         },
         mode: None,
         prompt: text("hello"),
+        shell: None,
     });
     assert_eq!(desk.ask(create.clone()).await, Reply::Created { session });
     assert_eq!(other.ask(create).await, Reply::Created { session });
@@ -155,8 +97,13 @@ async fn local_clients_manage_sessions_and_hear_nothing_else() {
             .await,
         Reply::Done
     );
+    // The creator alone hears how its shell came out (this host has no
+    // terminals); asked again, the create made nothing more.
     assert!(
-        desk.heard.is_empty() && other.heard.is_empty(),
+        matches!(
+            desk.heard.as_slice(),
+            [Notice::Companion { session: s, outcome: ShellOutcome::Failed(_) }] if *s == session
+        ) && other.heard.is_empty(),
         "a local client heard {:?} {:?}",
         desk.heard,
         other.heard
@@ -269,6 +216,7 @@ async fn the_desks_client_starts_and_names_a_session_the_feed_shows() {
             },
             mode: None,
             prompt: Vec::new(),
+            shell: None,
         }),
     );
     assert_eq!(

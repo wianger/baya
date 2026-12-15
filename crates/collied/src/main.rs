@@ -377,6 +377,14 @@ async fn prepare(
     Ok((config, host, Some(tailnet)))
 }
 
+/// A connection of its own to the host's terminals through `program`.
+fn hc(program: &std::path::Path) -> term_herdr::HerdrRuntime {
+    term_herdr::HerdrRuntime::new(term_herdr::HcCommand {
+        program: program.to_owned(),
+        ..term_herdr::HcCommand::default()
+    })
+}
+
 fn main() -> ExitCode {
     // Its programs stay while it runs (design §7, `collie update`).
     let _pinned = collie_config::install::pin_self();
@@ -435,12 +443,16 @@ fn main() -> ExitCode {
             let _ = log.line(&format!("warning cannot remove {}: {e}", status::STOPPED));
         }
         let daemon = with_remote_desktop(daemon);
+        // Companion shells on a connection of their own: the front's is
+        // the only writer of the terminals clients see.
+        let shells = collied::shells::RuntimeShells::new(
+            hc(&daemon.config().terminal.hc),
+            daemon.root().to_string_lossy().into_owned(),
+        );
+        let daemon = daemon.with_shells(Arc::new(shells));
         let mut standing = Standing::new(&start, daemon.config().agents.keys().cloned().collect());
         let host_line = format!("host {host}");
-        let runtime = term_herdr::HerdrRuntime::new(term_herdr::HcCommand {
-            program: daemon.config().terminal.hc.clone(),
-            ..term_herdr::HcCommand::default()
-        });
+        let runtime = hc(&daemon.config().terminal.hc);
         let scrollback = daemon.config().terminal.scrollback_mib as usize * (1 << 20);
         let profile = core_ports::TerminalRuntime::profile(&runtime);
         let engines: collied::front::vt::Engines = Arc::new(move |term, cols, rows| {

@@ -64,6 +64,7 @@ async fn a_phone_lists_a_sessions_changes_and_reads_a_files_patch() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }))
         .await
     else {
@@ -178,6 +179,7 @@ async fn refusals(phone: &mut Phone) {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }))
         .await
     else {
@@ -258,6 +260,7 @@ async fn a_viewer_reads_files_as_they_are_and_as_reviewed() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }))
         .await
     else {

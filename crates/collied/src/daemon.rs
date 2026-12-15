@@ -20,6 +20,7 @@ mod approvals;
 pub(crate) mod changes;
 mod clients;
 mod close;
+mod companions;
 mod deadlocks;
 mod files;
 mod front;
@@ -243,6 +244,8 @@ struct Spawning {
     prompt_id: PromptId,
     root: SessionRef,
     deadline: Instant,
+    /// Whether it gets its companion shell once it runs.
+    shell: companions::ShellPlan,
 }
 
 enum Msg {
@@ -359,6 +362,12 @@ enum Msg {
     Renamed {
         session: SessionId,
         wrote: Vec<Persisted>,
+    },
+    /// A session's shell operation `generation` came out as `outcome`.
+    Shell {
+        session: SessionId,
+        generation: u64,
+        outcome: core_schema::control::ShellOutcome,
     },
     /// Where a session stands, as its worker answered.
     Status {
@@ -625,6 +634,8 @@ pub struct Daemon<I> {
     reserved: BTreeMap<SessionId, Reserved>,
     /// Clients on this computer.
     locals: locals::Locals,
+    /// Companion shells: the runtime's part, and what is under way.
+    companions: companions::Companions,
     /// A flush of the Inbox is on its way.
     flushing: bool,
     /// A blob collection is running.
@@ -773,6 +784,7 @@ pub async fn open<I>(
         imported: BTreeMap::new(),
         reserved: BTreeMap::new(),
         locals: locals::Locals::default(),
+        companions: companions::Companions::default(),
         flushing: false,
         collecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         msgs,
@@ -825,6 +837,14 @@ where
     #[must_use]
     pub fn root(&self) -> &std::path::Path {
         self.root.path()
+    }
+
+    /// Makes companion shells through `shells`; without it, sessions get
+    /// none and asking for one is refused.
+    #[must_use]
+    pub fn with_shells(mut self, shells: Arc<dyn crate::shells::Shells>) -> Self {
+        self.companions = companions::Companions::with(shells);
+        self
     }
 
     /// Serves clients the remote desktop through `screens`.
@@ -1222,27 +1242,7 @@ where
                 }
                 self.answer(to, outcome);
             }
-            // The worker that asked is gone, or was replaced, while the
-            // probes ran: nothing is granted to, or waited for, a request no
-            // one makes any more.
-            Msg::Chased { then, .. } if !self.asks(then.ticket()) => {
-                self.arbiter.settled(then.ticket());
-            }
-            Msg::Chased { then, cycle } => {
-                // Withdrawn while its probes were out: answered already.
-                if !self.arbiter.settled(then.ticket()) {
-                    return;
-                }
-                match (cycle, then) {
-                    (Some(cycle), then) => {
-                        self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
-                    }
-                    (None, Then::Resource(ticket, request)) => {
-                        self.resource(ticket, request, true).await;
-                    }
-                    (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
-                }
-            }
+            Msg::Chased { then, cycle } => self.chased(then, cycle).await,
             Msg::Expired { to } => self.expired(to),
             Msg::Reprobed {
                 ticket,
@@ -1268,8 +1268,37 @@ where
             Msg::Status { session, status } => self.status_heard(session, &status),
             Msg::Local { id, event } => self.local_event(id, event).await,
             Msg::Renamed { session, wrote } => self.renamed(session, &wrote),
+            Msg::Shell {
+                session,
+                generation,
+                outcome,
+            } => self.shell_settled(session, generation, outcome).await,
         }
         self.tell_ready();
+    }
+
+    /// A request's probes came back, finding `cycle` if it is in one.
+    async fn chased(&mut self, then: Then, cycle: Option<Vec<SessionRef>>) {
+        // The worker that asked is gone, or was replaced, while the probes
+        // ran: nothing is granted to, or waited for, a request no one makes
+        // any more.
+        if !self.asks(then.ticket()) {
+            self.arbiter.settled(then.ticket());
+            return;
+        }
+        // Withdrawn while its probes were out: answered already.
+        if !self.arbiter.settled(then.ticket()) {
+            return;
+        }
+        match (cycle, then) {
+            (Some(cycle), then) => {
+                self.answer(To::Worker(then.ticket()), CoordOutcome::Deadlock { cycle });
+            }
+            (None, Then::Resource(ticket, request)) => {
+                self.resource(ticket, request, true).await;
+            }
+            (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
+        }
     }
 
     async fn heard(&mut self, session: SessionId, heard: Heard) {

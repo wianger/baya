@@ -652,6 +652,7 @@ impl Desk {
             place,
             mode: None,
             prompt,
+            shell: None,
         });
         self.lifecycle.kept = Some(form);
         self.lifecycle.coming.insert(

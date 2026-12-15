@@ -27,7 +27,7 @@ pub use ipc::{MemListener, MemWorkerIpc};
 pub use rng::SeqRng;
 pub use screen::{FAKE_SCREEN_PORT, FAKE_SCREEN_SIZE, FakeScreenBackend, ScreenCall};
 pub use store::{MemBlobStore, MemEventStore, MemIndexStore};
-pub use term::{FakeTerminalRuntime, FakeVtEngine, PROFILE as TERM_PROFILE};
+pub use term::{FakeTerminalRuntime, FakeVtEngine, PROFILE as TERM_PROFILE, RunFault};
 pub use transport::{MemLinkSink, MemLinkSource, MemLinkStream, MemTransport};
 
 /// A session ID no other made in this process has, as a client names the

@@ -60,6 +60,11 @@ pub(crate) async fn start_daemon_with(
         Some(backend) => daemon.with_screen(collied::screen::Screens::spawn(backend)),
         None => daemon,
     };
+    // Companion shells in the same hc, as the service makes them.
+    let daemon = daemon.with_shells(Arc::new(collied::shells::RuntimeShells::new(
+        HerdrRuntime::new(hc.clone()),
+        root.to_string_lossy().into_owned(),
+    )));
     let host = daemon.host();
     let engines: Engines = Arc::new(|term, cols, rows| {
         Box::new(GhosttyEngine::new(

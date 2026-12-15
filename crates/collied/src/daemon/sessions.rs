@@ -431,6 +431,8 @@ where
                 prompt_id: PromptId(random()),
                 root,
                 deadline: Instant::now() + LAUNCH_TIMEOUT,
+                // An agent's own: its run's, not a person's.
+                shell: super::companions::ShellPlan::Skip,
             },
         );
         self.launch(launch, super::Where::Plan(plan));
@@ -499,6 +501,12 @@ where
         let Some(link) = self.link(session).cloned() else {
             return;
         };
+        // Its shell, whatever its first prompt comes to.
+        let creator = match spawning.to {
+            To::Client { peer, .. } => Some(peer),
+            _ => None,
+        };
+        self.provide_shell(session, spawning.shell, creator);
         let me = self.me(session);
         if let To::Run { run, ordinal } = spawning.to {
             return self.member_started((run, ordinal), spawning);

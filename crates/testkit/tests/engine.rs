@@ -222,6 +222,7 @@ async fn the_engine_drives_mirrors_and_remembers_a_session() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }),
     );
     let id = until(&mut updates, |u| match u {
@@ -822,6 +823,7 @@ async fn an_open_session_hears_it_was_closed() {
         },
         mode: None,
         prompt: text("hello"),
+        shell: None,
     };
     let id = match answer(&engine, &mut updates, host, 1, Ask::Create(new)).await {
         Reply::Created { session } => session,

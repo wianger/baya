@@ -27,6 +27,7 @@ const E2E: &[&str] = &[
     "hosts",
     "inbox",
     "local",
+    "companions",
     "front",
     "engine",
     "screen",

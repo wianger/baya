@@ -3,6 +3,7 @@
 
 #![allow(dead_code, reason = "each test uses part of the support")]
 
+pub(crate) mod local;
 pub(crate) mod phone;
 
 use std::ffi::OsString;

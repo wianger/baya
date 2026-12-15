@@ -240,6 +240,7 @@ async fn run(
             },
             mode: None,
             prompt: text("go"),
+            shell: None,
         }),
     );
     let session = loop {

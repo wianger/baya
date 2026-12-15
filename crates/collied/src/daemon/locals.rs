@@ -107,7 +107,8 @@ where
             | Request::Delete { .. }
             | Request::Importable { .. }
             | Request::Import { .. }
-            | Request::Rename { .. } => {
+            | Request::Rename { .. }
+            | Request::OpenShell { .. } => {
                 // Every one of these is the lifecycle's.
                 if let Some(other) = self.lifecycle((peer, id), body).await {
                     debug_assert!(false, "{other:?} is not the lifecycle's");

@@ -1349,8 +1349,12 @@ impl<D: Dialer> State<D> {
                 self.runs_notice(host, notice);
             }
             // Between hosts only; Ready is for a client on the host's own
-            // computer.
-            Notice::Withdraw { .. } | Notice::CancelWait { .. } | Notice::Ready => {}
+            // computer. A new session's shell shows in the host's
+            // terminals, which the phone follows itself.
+            Notice::Withdraw { .. }
+            | Notice::CancelWait { .. }
+            | Notice::Ready
+            | Notice::Companion { .. } => {}
         }
     }
 

@@ -52,6 +52,7 @@ async fn a_phone_tails_pages_and_moves_blobs() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }))
         .await
     else {
@@ -805,6 +806,7 @@ async fn a_picker_finds_a_sessions_files() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         }))
         .await
     else {
@@ -880,4 +882,64 @@ async fn a_picker_finds_a_sessions_files() {
     else {
         panic!("an unknown session's files");
     };
+}
+
+/// A phone sees this data directory's terminals and the user's own, each
+/// companion with its session; another data directory's never.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn phones_see_whose_each_terminal_is_and_never_another_roots() {
+    use core_ports::{RunSpec, TerminalRuntime as _, labels};
+    use core_schema::term::{TermAssociation, TermRole};
+
+    let core = Isolated::start("scope");
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let _logs = Logs(root.clone());
+    let (host, peers, _seen) = start_daemon_with(&root, core.command.clone(), None).await;
+    let hc = term_herdr::HerdrRuntime::new(core.command.clone());
+    let ours = root.to_string_lossy().into_owned();
+    let session = SessionId([4; 16]);
+    let run = |labels| {
+        hc.run(RunSpec {
+            argv: Vec::new(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: std::collections::BTreeMap::new(),
+            labels,
+            cols: 80,
+            rows: 24,
+        })
+    };
+    let companion = run(labels::companion(&ours, session, "t1"))
+        .await
+        .unwrap()
+        .id;
+    let by_hand = run(labels::by_hand(&ours)).await.unwrap().id;
+    let users = run(std::collections::BTreeMap::new()).await.unwrap().id;
+    let elsewhere = run(labels::companion("/elsewhere", session, "t2"))
+        .await
+        .unwrap()
+        .id;
+
+    let phone = Phone::connect(1, host, &peers).await;
+    let mut ch2 = Ch2::of(&phone);
+    ch2.send(&TermUp::List).await;
+    let listed = ch2.listed(|terms| terms.len() >= 3).await;
+    let whose: Vec<_> = listed.iter().map(|t| (t.id, t.association)).collect();
+    assert_eq!(
+        whose,
+        [
+            (
+                companion,
+                Some(TermAssociation {
+                    session,
+                    role: TermRole::Companion
+                })
+            ),
+            (by_hand, None),
+            (users, None),
+        ]
+    );
+    assert!(!listed.iter().any(|t| t.id == elsewhere));
 }

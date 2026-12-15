@@ -36,6 +36,60 @@ struct State {
     held: BTreeMap<TermId, Shared<oneshot::Receiver<()>>>,
     /// Attaches still to be refused.
     refusals: BTreeMap<TermId, usize>,
+    /// Listings still to fail.
+    list_failures: usize,
+    /// What the next runs do, in order, before running as asked.
+    run_faults: std::collections::VecDeque<RunFault>,
+    /// Every run asked for, in order.
+    runs: Vec<RunSpec>,
+}
+
+impl FakeTerminalRuntime {
+    /// Starts a terminal as `spec` says.
+    fn started(&self, spec: RunSpec) -> TermInfo {
+        let mut state = self.state();
+
+        state.next_id += 1;
+        let info = TermInfo {
+            id: TermId(state.next_id),
+            name: None,
+            argv: spec.argv,
+            cwd: spec.cwd,
+            title: String::new(),
+            labels: spec.labels,
+            cols: spec.cols,
+            rows: spec.rows,
+            status: None,
+            state: TermState::Live,
+            pid: None,
+            foreground: None,
+        };
+        state.terms.insert(
+            info.id,
+            FakeTerm {
+                info: info.clone(),
+                attachments: Vec::new(),
+                input: Vec::new(),
+                sent: Vec::new(),
+                keys: Vec::new(),
+                screen: String::new(),
+                waiters: Vec::new(),
+            },
+        );
+        state.changed(info.id);
+        info
+    }
+}
+
+/// What a run of the fake does instead of answering at once.
+#[derive(Debug)]
+pub enum RunFault {
+    /// Refused with this error, nothing started.
+    Fail(PortError),
+    /// Started, but the answer is lost: [`PortError::Timeout`].
+    LoseReply,
+    /// Not answered until the test lets it go on.
+    Hold(Shared<oneshot::Receiver<()>>),
 }
 
 impl State {
@@ -82,6 +136,30 @@ pub struct FakeTerminalRuntime(Arc<Mutex<State>>);
 impl FakeTerminalRuntime {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("fake runtime lock")
+    }
+
+    /// The next `times` listings fail.
+    pub fn fail_lists(&self, times: usize) {
+        self.state().list_failures = times;
+    }
+
+    /// The next run does as `fault` says.
+    pub fn fault_run(&self, fault: RunFault) {
+        self.state().run_faults.push_back(fault);
+    }
+
+    /// The next run waits until the returned sender is used or dropped.
+    #[must_use]
+    pub fn hold_run(&self) -> oneshot::Sender<()> {
+        let (go, wait) = oneshot::channel();
+        self.fault_run(RunFault::Hold(wait.shared()));
+        go
+    }
+
+    /// Every run asked for so far.
+    #[must_use]
+    pub fn runs(&self) -> Vec<RunSpec> {
+        self.state().runs.clone()
     }
 
     /// Ends every attachment to `id`, the terminal running on (as when
@@ -245,47 +323,36 @@ impl TerminalRuntime for FakeTerminalRuntime {
     }
 
     async fn list(&self) -> PortResult<Vec<TermInfo>> {
-        Ok(self
-            .state()
-            .terms
-            .values()
-            .map(|t| t.info.clone())
-            .collect())
+        let mut state = self.state();
+        if state.list_failures > 0 {
+            state.list_failures -= 1;
+            return Err(PortError::Io("the listing failed".to_owned()));
+        }
+        Ok(state.terms.values().map(|t| t.info.clone()).collect())
     }
 
     async fn run(&self, spec: RunSpec) -> PortResult<TermInfo> {
         if spec.cols == 0 || spec.rows == 0 {
             return Err(PortError::Refused("empty size".to_owned()));
         }
-        let mut state = self.state();
-        state.next_id += 1;
-        let info = TermInfo {
-            id: TermId(state.next_id),
-            name: None,
-            argv: spec.argv,
-            cwd: spec.cwd,
-            title: String::new(),
-            labels: spec.labels,
-            cols: spec.cols,
-            rows: spec.rows,
-            status: None,
-            state: TermState::Live,
-            pid: None,
-            foreground: None,
+        let fault = {
+            let mut state = self.state();
+            state.runs.push(spec.clone());
+            state.run_faults.pop_front()
         };
-        state.terms.insert(
-            info.id,
-            FakeTerm {
-                info: info.clone(),
-                attachments: Vec::new(),
-                input: Vec::new(),
-                sent: Vec::new(),
-                keys: Vec::new(),
-                screen: String::new(),
-                waiters: Vec::new(),
-            },
-        );
-        state.changed(info.id);
+        let lose = match fault {
+            None => false,
+            Some(RunFault::Fail(e)) => return Err(e),
+            Some(RunFault::LoseReply) => true,
+            Some(RunFault::Hold(wait)) => {
+                let _ = wait.await;
+                false
+            }
+        };
+        let info = self.started(spec);
+        if lose {
+            return Err(PortError::Timeout);
+        }
         Ok(info)
     }
 

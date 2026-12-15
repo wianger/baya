@@ -19,7 +19,6 @@
 //! core. `mcp` is the
 //! Coordination MCP server `run` gives the agent.
 
-use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,7 +32,7 @@ use acp_worker::terminal::AgentTerminals;
 use core_ports::{Clock as _, EventStore as _, SessionOrigin, WorkerEndpoint, WorkerIpc as _};
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode, WorkspaceSource};
 use core_schema::event::Closed;
-use core_schema::hex::{hex, unhex};
+use core_schema::hex::unhex;
 use core_schema::ids::SessionId;
 use core_schema::run::RunMember;
 use core_schema::worker::{Listing, WorkerRecord};
@@ -426,17 +425,23 @@ const RUN_ARGS: &[&str] = &[
 ];
 
 /// The host's terminals through herdr core `hc`, each labelled with the
-/// session it runs for.
-fn terminals(hc: &str, session: SessionId, agent: &str) -> Arc<AgentTerminals> {
+/// data directory and the session it runs for.
+fn terminals(hc: &str, root: &StoreRoot, session: SessionId, agent: &str) -> Arc<AgentTerminals> {
     let runtime = HerdrRuntime::new(HcCommand {
         program: PathBuf::from(hc),
         ..HcCommand::default()
     });
-    let labels = BTreeMap::from([
-        ("collie.session".to_owned(), hex(&session.0)),
-        ("collie.agent".to_owned(), agent.to_owned()),
-    ]);
+    let labels = core_ports::labels::agent(&root.path().to_string_lossy(), session, agent);
     Arc::new(AgentTerminals::new(Arc::new(runtime), labels))
+}
+
+/// How a v1 agent is steered: `--v1-steering`, merging by default.
+fn steering(args: &Args) -> Result<SteerPolicy, String> {
+    match args.get("v1-steering").unwrap_or("merge") {
+        "queue" => Ok(SteerPolicy::Queue),
+        "merge" => Ok(SteerPolicy::CancelAndMerge),
+        other => Err(format!("--v1-steering {other}: expected queue or merge")),
+    }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -451,11 +456,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let cwd = dunce::canonicalize(args.need("cwd")?)
         .map_err(|e| format!("--cwd {}: {e}", args.need("cwd").unwrap_or_default()))?;
     let (workspace, parent, budget, run) = lineage(&args, &cwd)?;
-    let v1_steering = match args.get("v1-steering").unwrap_or("merge") {
-        "queue" => SteerPolicy::Queue,
-        "merge" => SteerPolicy::CancelAndMerge,
-        other => return Err(format!("--v1-steering {other}: expected queue or merge")),
-    };
+    let v1_steering = steering(&args)?;
     let (program, agent_args) = args
         .rest
         .split_first()
@@ -512,7 +513,9 @@ fn run(args: &[String]) -> Result<(), String> {
             args: vec!["mcp".to_owned(), endpoint.0.clone()],
         }],
         v1_steering,
-        terminals: args.get("hc").map(|hc| terminals(hc, session, &agent)),
+        terminals: args
+            .get("hc")
+            .map(|hc| terminals(hc, &root, session, &agent)),
         client_name: "collie".to_owned(),
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
     };

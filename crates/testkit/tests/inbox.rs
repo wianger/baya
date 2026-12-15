@@ -57,6 +57,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
             },
             mode: None,
             prompt: text("hello"),
+            shell: None,
         })
     };
     let Reply::Refused(why) = phone.ask(new("nobody", cwd.path())).await else {

@@ -95,11 +95,13 @@ where
     /// terminals of `runtime`, each rendered by an engine of `engines`.
     pub fn new(ipc: I, root: StoreRoot, runtime: R, engines: vt::Engines) -> Arc<Self> {
         let blobs = Arc::new(FileBlobStore::new(root.blobs_dir()));
+        let terms =
+            terms::Terms::start(runtime, engines, root.path().to_string_lossy().into_owned());
         Arc::new(Self {
             ipc,
             root,
             blobs,
-            terms: terms::Terms::start(runtime, engines),
+            terms,
         })
     }
 

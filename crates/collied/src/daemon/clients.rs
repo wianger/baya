@@ -453,6 +453,7 @@ where
                 prompt_id: PromptId(random()),
                 root: me,
                 deadline: Instant::now() + LAUNCH_TIMEOUT,
+                shell: super::companions::ShellPlan::Skip,
             },
         );
         self.launch(launch, Where::Ready(origin.workspace));
@@ -525,6 +526,7 @@ where
                 prompt_id: PromptId(random()),
                 root: me,
                 deadline: Instant::now() + LAUNCH_TIMEOUT,
+                shell: super::companions::ShellPlan::Provide(new.shell),
             },
         );
         self.launch(
@@ -603,6 +605,7 @@ where
                 prompt_id: PromptId(random()),
                 root,
                 deadline: Instant::now() + LAUNCH_TIMEOUT,
+                shell: super::companions::ShellPlan::Skip,
             },
         );
         self.launch(launch, Where::Ready(workspace));

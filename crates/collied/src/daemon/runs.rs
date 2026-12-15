@@ -448,6 +448,8 @@ where
             session,
             Spawning {
                 to: To::Run { run, ordinal },
+                // Each member works in its own worktree.
+                shell: super::companions::ShellPlan::Provide(None),
                 caller: me,
                 prompt,
                 mode: member.mode.map(collab::Mode::Required),

@@ -339,6 +339,7 @@ pub enum RefusedView {
     SessionClosed,
     SessionBusy,
     BadTitle,
+    NoShellHere,
     WorkspaceShared,
     WorkspaceChanged,
     NoSuchBase {
@@ -385,6 +386,7 @@ impl From<Refused> for RefusedView {
             Refused::SessionClosed => Self::SessionClosed,
             Refused::SessionBusy => Self::SessionBusy,
             Refused::BadTitle => Self::BadTitle,
+            Refused::NoShellHere => Self::NoShellHere,
             Refused::WorkspaceShared => Self::WorkspaceShared,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
             Refused::NoSuchBase { base } => Self::NoSuchBase { base },
@@ -949,6 +951,8 @@ impl CollieCore {
                 place,
                 mode,
                 prompt,
+                // The phone measures its terminal view only once shown.
+                shell: None,
             }),
         )
     }
