@@ -1,0 +1,14 @@
+# Windows paths in Markdown: <source> TAB <what must show>, one case a line.
+# In a source, ⏎ is a line break. Both renderers (desktop-tui, Android ui) read this.
+Saved to C:\Users\x\.pi\config.	C:\Users\x\.pi\config.
+UNC \\srv\share\.git here	\\srv\share\.git
+Spaces: C:\Program Files\.app\run.exe works	C:\Program Files\.app\run.exe
+Ends in a separator: C:\dir\ then text	C:\dir\ then text
+Doubled C:\a\\b stays doubled	C:\a\\b
+**C:\bold\.x** in bold	C:\bold\.x
+Underscores D:\x\_y_ stay	D:\x\_y_
+Code `C:\a\.b` is code	C:\a\.b
+```⏎C:\fence\.b⏎```	C:\fence\.b
+An escape \*elsewhere\* holds	*elsewhere*
+Not a path ab\.cd	ab.cd
+[the link](C:\a\.b) text	the link

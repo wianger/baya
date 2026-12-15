@@ -42,6 +42,97 @@ struct Writer<'h> {
     gap: bool,
 }
 
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
+/// `text` with each mark of the Windows paths in its prose escaped, so
+/// Markdown shows them as written: `C:\Users\x\.pi` would lose the
+/// backslash before `.` as an escape, and `\_a_` would be emphasis. A
+/// path is a drive (`C:\`) or a share (`\\host\`) and runs to whitespace,
+/// or past a space into a word that has a backslash too.
+/// Only paths that start in prose: code, link destinations and escapes
+/// elsewhere are left as written.
+#[must_use]
+pub fn literal_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    let starts = path_starts(text);
+    if starts.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Where prose is: text outside code blocks.
+    let mut prose = Vec::new();
+    let mut in_code = 0usize;
+    for (event, range) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code += 1,
+            Event::End(TagEnd::CodeBlock) => in_code = in_code.saturating_sub(1),
+            Event::Text(_) if in_code == 0 => prose.push(range),
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut at = 0;
+    for start in starts {
+        // A share's leading `\\` is one escape, told from its second byte.
+        let in_prose = prose
+            .iter()
+            .any(|r| r.contains(&start) || r.contains(&(start + 1)));
+        if start < at || !in_prose {
+            continue;
+        }
+        let end = path_end(text, start);
+        out.push_str(&text[at..start]);
+        // Each mark escaped: the path shows as written, none of it read as
+        // Markdown.
+        for c in text[start..end].chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Where paths may start in `text`: a drive letter before `:\`, or `\\`
+/// before a host name, neither inside a word.
+fn path_starts(text: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    let word = |i: usize| i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'\\');
+    (0..b.len())
+        .filter(|&i| {
+            let drive = b[i].is_ascii_alphabetic()
+                && b.get(i + 1) == Some(&b':')
+                && b.get(i + 2) == Some(&b'\\');
+            let share = b[i] == b'\\'
+                && b.get(i + 1) == Some(&b'\\')
+                && b.get(i + 2).is_some_and(u8::is_ascii_alphanumeric);
+            (drive || share) && !word(i)
+        })
+        .collect()
+}
+
+/// Where the path starting at `start` ends.
+fn path_end(text: &str, start: usize) -> usize {
+    let stop = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|' | '*' | '?' | '`');
+    let mut end = start;
+    loop {
+        end += text[end..].find(stop).unwrap_or(text.len() - end);
+        // A space, then a word with a backslash: still the path.
+        let rest = &text[end..];
+        let Some(next) = rest.strip_prefix(' ') else {
+            return end;
+        };
+        let word = next.find(stop).map_or(next, |n| &next[..n]);
+        if word.is_empty() || !word.contains('\\') {
+            return end;
+        }
+        end += 1;
+    }
+}
+
 /// Lays `text` out in `width` cells. `key` names the text across calls,
 /// so its code blocks are highlighted incrementally as it grows.
 #[must_use]
@@ -67,9 +158,8 @@ pub fn render(
         table: None,
         gap: false,
     };
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(text, options) {
+    let text = literal_paths(text);
+    for event in Parser::new_ext(&text, OPTIONS) {
         writer.event(event);
     }
     writer.flush();
@@ -550,5 +640,37 @@ mod tests {
             ["a │ long header", "──┼────────────", "1 │ 2          "]
         );
         assert_eq!(shown(table, 10), ["a │ long", "header", "1 │ 2"]);
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    /// Every case of the shared fixture shows what it must.
+    #[test]
+    fn windows_paths_show_as_written() {
+        let cases = include_str!("../../../contracts/markdown-paths.txt");
+        let mut highlighter = crate::highlight::Highlighter::default();
+        for case in cases
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let (source, shows) = case.split_once('\t').expect("source TAB shows");
+            let source = source.replace('⏎', "\n");
+            let lines = super::render(&source, 200, &mut highlighter, "case");
+            let text: String = lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains(shows),
+                "{source:?} shows {text:?}, not {shows:?}"
+            );
+        }
     }
 }

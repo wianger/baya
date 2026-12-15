@@ -28,4 +28,8 @@ dependencies {
 // -Pcollie.shots=<dir> saves what the layout tests drew, to look at.
 tasks.withType<Test>().configureEach {
     providers.gradleProperty("collie.shots").orNull?.let { systemProperty("collie.shots", it) }
+    // Shared with the desktop's Markdown tests.
+    val paths = rootProject.layout.projectDirectory.file("../../contracts/markdown-paths.txt")
+    inputs.file(paths)
+    systemProperty("collie.markdownPaths", paths.asFile.path)
 }

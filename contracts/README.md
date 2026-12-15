@@ -26,3 +26,9 @@ these bytes.
 | `reject.bin` | Reject, reason version mismatch |
 
 Layouts are documented on the types in `crates/core-schema/src/frozen/`.
+
+## Markdown paths
+
+`markdown-paths.txt` lists Markdown sources with Windows paths and what must
+show of each. Written by hand, it is read by `desktop-tui`'s and the Android
+`ui` module's Markdown tests, so both keep the same paths literal.

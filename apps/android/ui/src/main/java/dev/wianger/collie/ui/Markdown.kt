@@ -93,6 +93,7 @@ import org.commonmark.ext.gfm.tables.TableRow
 import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.ext.task.list.items.TaskListItemMarker
 import org.commonmark.ext.task.list.items.TaskListItemsExtension
+import org.commonmark.node.AbstractVisitor
 import org.commonmark.node.BlockQuote
 import org.commonmark.node.BulletList
 import org.commonmark.node.Code
@@ -132,7 +133,92 @@ private val parser: Parser =
         ).includeSourceSpans(IncludeSourceSpans.BLOCKS)
         .build()
 
-internal fun parseMarkdown(text: String): Document = parser.parse(text) as Document
+internal fun parseMarkdown(text: String): Document = parser.parse(literalPaths(text)) as Document
+
+/** The same parser, telling where each piece of prose came from. */
+private val spanParser: Parser =
+    Parser
+        .builder()
+        .extensions(
+            listOf(
+                TablesExtension.create(),
+                StrikethroughExtension.create(),
+                AutolinkExtension.create(),
+                TaskListItemsExtension.create(),
+            ),
+        ).includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
+        .build()
+
+/**
+ * [text] with each mark of the Windows paths in its prose escaped, so they
+ * show as written: `C:\Users\x\.pi` would lose the backslash before `.`
+ * as an escape, and `\_a_` would be emphasis. A path is a drive (`C:\`)
+ * or a share (`\\host\`) and runs to whitespace, or past a space into a
+ * word that has a backslash too. Only paths that start in prose: code,
+ * link destinations and escapes elsewhere are left as written. The same
+ * rule as the desktop's, checked against the same cases.
+ */
+internal fun literalPaths(text: String): String {
+    val starts = pathStarts(text)
+    if (starts.isEmpty()) return text
+    val prose = mutableListOf<IntRange>()
+    spanParser.parse(text).accept(
+        object : AbstractVisitor() {
+            override fun visit(text: MdText) {
+                text.sourceSpans.forEach { prose += it.inputIndex until it.inputIndex + it.length }
+            }
+        },
+    )
+    val out = StringBuilder(text.length + 8)
+    var at = 0
+    for (start in starts) {
+        // A share's leading `\\` is one escape, told from its second char.
+        if (start < at || prose.none { start in it || start + 1 in it }) continue
+        val end = pathEnd(text, start)
+        out.append(text, at, start)
+        for (c in text.substring(start, end)) {
+            if (c.code < 128 && c in ASCII_PUNCTUATION) out.append('\\')
+            out.append(c)
+        }
+        at = end
+    }
+    return out.append(text, at, text.length).toString()
+}
+
+private const val ASCII_PUNCTUATION = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+
+private fun Char.isAsciiAlnum() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+
+/** Where paths may start: a drive letter before `:\`, or `\\` before a host, neither inside a word. */
+private fun pathStarts(text: String): List<Int> =
+    text.indices.filter { i ->
+        val drive =
+            (text[i] in 'a'..'z' || text[i] in 'A'..'Z') &&
+                text.getOrNull(i + 1) == ':' &&
+                text.getOrNull(i + 2) == '\\'
+        val share = text[i] == '\\' && text.getOrNull(i + 1) == '\\' && text.getOrNull(i + 2)?.isAsciiAlnum() == true
+        val inWord = i > 0 && (text[i - 1].isAsciiAlnum() || text[i - 1] == '\\')
+        (drive || share) && !inWord
+    }
+
+private fun stops(c: Char) = c.isWhitespace() || c in "<>\"|*?`"
+
+/** Where the path starting at [start] ends. */
+private fun pathEnd(
+    text: String,
+    start: Int,
+): Int {
+    var end = start
+    while (true) {
+        while (end < text.length && !stops(text[end])) end++
+        // A space, then a word with a backslash: still the path.
+        if (text.getOrNull(end) != ' ') return end
+        var word = end + 1
+        while (word < text.length && !stops(text[word])) word++
+        if (word == end + 1 || '\\' !in text.substring(end + 1, word)) return end
+        end++
+    }
+}
 
 /**
  * One top-level block of a document, the same as another when its source

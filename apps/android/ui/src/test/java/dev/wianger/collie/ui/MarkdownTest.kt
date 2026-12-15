@@ -11,9 +11,36 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MarkdownTest {
+    /** Every case the desktop is checked against shows what it must. */
+    @Test
+    fun windowsPathsShowAsWritten() {
+        val cases = java.io.File(System.getProperty("collie.markdownPaths")!!).readLines()
+        for (case in cases.filter { it.isNotEmpty() && !it.startsWith('#') }) {
+            val (source, shows) = case.split('\t', limit = 2)
+            val shown = StringBuilder()
+            parseMarkdown(source.replace('⏎', '\n')).accept(
+                object : org.commonmark.node.AbstractVisitor() {
+                    override fun visit(text: Text) {
+                        shown.append(text.literal)
+                    }
+
+                    override fun visit(code: org.commonmark.node.Code) {
+                        shown.append(code.literal)
+                    }
+
+                    override fun visit(block: org.commonmark.node.FencedCodeBlock) {
+                        shown.append(block.literal)
+                    }
+                },
+            )
+            assertTrue("$source shows $shown, not $shows", shown.contains(shows))
+        }
+    }
+
     private fun Node.children(): List<Node> = generateSequence(firstChild) { it.next }.toList()
 
     @Test
