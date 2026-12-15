@@ -140,3 +140,41 @@ pub fn status(status: &ToolStatus) -> &str {
         ToolStatus::Other(other) => other,
     }
 }
+
+/// Where `wanted` first matches in `text`, case folded: its byte range.
+#[must_use]
+pub fn find_folded(text: &str, wanted: &str, from: usize) -> Option<(usize, usize)> {
+    let wanted: Vec<char> = wanted.chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    text[from..].char_indices().find_map(|(i, _)| {
+        let start = from + i;
+        let mut folded = text[start..]
+            .char_indices()
+            .flat_map(|(j, c)| c.to_lowercase().map(move |l| (j, c, l)));
+        let mut end = start;
+        for want in &wanted {
+            let (j, c, l) = folded.next()?;
+            if l != *want {
+                return None;
+            }
+            end = start + j + c.len_utf8();
+        }
+        Some((start, end))
+    })
+}
+
+/// What of a message is searched: its text, as the index has it.
+#[must_use]
+pub fn searched(message: &core_reducer::RenderedMessage) -> String {
+    message
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.content {
+            BlockContent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}

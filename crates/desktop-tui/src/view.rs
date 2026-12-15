@@ -380,33 +380,32 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
         frame.set_cursor_position(Position::new(x, query_area.y + 1));
     }
     let wanted = search.query.text().trim();
-    // Hits of a query no longer typed show dimmed until the answer comes.
-    let waiting = search.answered != search.asked;
+    let hits = search.hits();
     let block = Block::bordered().border_style(border(false));
-    let block = match &search.note {
-        Some(note) => block.title_bottom(Line::from(format!(" {note} ")).fg(Color::Yellow)),
+    // What was searched, and why the hit chosen did not open.
+    let footnote = match (&search.note, &search.unavailable) {
+        (Some(note), _) => Some((note.clone(), Color::Yellow)),
+        (None, Some(why)) if !wanted.is_empty() => Some((
+            format!("Only what this desk has read: {why}"),
+            Color::DarkGray,
+        )),
+        _ => None,
+    };
+    let block = match footnote {
+        Some((text, colour)) => block.title_bottom(Line::from(format!(" {text} ")).fg(colour)),
         None => block,
     };
-    if waiting && search.hits.is_empty() {
-        frame.render_widget(Paragraph::new("Searching…").dim().block(block), hits_area);
-        return;
-    }
-    if let Some(why) = &search.unavailable {
-        frame.render_widget(Paragraph::new(why.as_str()).dim().block(block), hits_area);
-        return;
-    }
-    if search.hits.is_empty() {
-        let text = if wanted.is_empty() {
-            ""
-        } else {
-            "Nothing found."
+    if hits.is_empty() {
+        let text = match (wanted.is_empty(), search.waiting()) {
+            (true, _) => "",
+            (false, true) => "Searching…",
+            (false, false) => "Nothing found.",
         };
         frame.render_widget(Paragraph::new(text).dim().block(block), hits_area);
         return;
     }
     let room = usize::from(hits_area.width.saturating_sub(5));
-    let items: Vec<ListItem> = search
-        .hits
+    let items: Vec<ListItem> = hits
         .iter()
         .map(|hit| {
             let title = desk.sessions.get(&hit.session).map_or_else(
@@ -421,17 +420,16 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
                 },
             );
             let snippet: String = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            let item = ListItem::new(vec![
+            ListItem::new(vec![
                 Line::from(crate::wrap::tail(&title, room)).bold(),
                 Line::from(marked(&around(&snippet, wanted, room), wanted)),
-            ]);
-            if waiting { item.dim() } else { item }
+            ])
         })
         .collect();
-    let title = if waiting {
-        " Searching… ".to_owned()
+    let title = if search.waiting() {
+        format!(" {} found · searching the index… ", hits.len())
     } else {
-        format!(" {} found ", search.hits.len())
+        format!(" {} found ", hits.len())
     };
     let list = List::new(items)
         .block(block.title(title))
@@ -441,29 +439,6 @@ fn search(frame: &mut Frame, desk: &Desk, search: &Search, area: Rect) {
     frame.render_stateful_widget(list, hits_area, &mut state);
 }
 
-/// Where `wanted` first matches in `text`, case folded: its byte range.
-fn find_folded(text: &str, wanted: &str, from: usize) -> Option<(usize, usize)> {
-    let wanted: Vec<char> = wanted.chars().flat_map(char::to_lowercase).collect();
-    if wanted.is_empty() {
-        return None;
-    }
-    text[from..].char_indices().find_map(|(i, _)| {
-        let start = from + i;
-        let mut folded = text[start..]
-            .char_indices()
-            .flat_map(|(j, c)| c.to_lowercase().map(move |l| (j, c, l)));
-        let mut end = start;
-        for want in &wanted {
-            let (j, c, l) = folded.next()?;
-            if l != *want {
-                return None;
-            }
-            end = start + j + c.len_utf8();
-        }
-        Some((start, end))
-    })
-}
-
 /// `text` in `room` cells, around its first match of `wanted`, so the
 /// match shows; from its start when there is none.
 fn around(text: &str, wanted: &str, room: usize) -> String {
@@ -471,7 +446,7 @@ fn around(text: &str, wanted: &str, room: usize) -> String {
     if text.width() <= room {
         return text.to_owned();
     }
-    let Some((start, _)) = find_folded(text, wanted, 0) else {
+    let Some((start, _)) = text::find_folded(text, wanted, 0) else {
         return crate::wrap::head(text, room);
     };
     // A third of the room before the match, the rest after.
@@ -486,7 +461,7 @@ fn marked(text: &str, wanted: &str) -> Vec<Span<'static>> {
     let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
     let mut spans = Vec::new();
     let mut at = 0;
-    while let Some((start, end)) = find_folded(text, wanted, at) {
+    while let Some((start, end)) = text::find_folded(text, wanted, at) {
         spans.push(Span::raw(text[at..start].to_owned()));
         spans.push(Span::styled(text[start..end].to_owned(), mark));
         at = end;

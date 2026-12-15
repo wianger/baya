@@ -704,7 +704,8 @@ fn a_search_finds_a_message_and_opens_it_in_its_session() {
     }
     // An answer to an older query is dropped.
     desk.found(asked - 1, Ok(vec![hit(2, "x", "stale")]));
-    assert_eq!(desk.search.as_ref().unwrap().hits, []);
+    let hits = desk.search.as_ref().unwrap().hits();
+    assert!(!hits.iter().any(|h| h.snippet == "stale"), "{hits:?}");
     desk.found(
         asked,
         Ok(vec![
@@ -1311,7 +1312,7 @@ fn a_search_answers_only_the_query_typed_now() {
     desk.found(second, Ok(Vec::new()));
     desk.found(first, Ok(vec![hit(1, "m", "original")]));
     assert_eq!(
-        desk.search.as_ref().unwrap().hits,
+        desk.search.as_ref().unwrap().hits(),
         [] as [core_ports::SearchHit; 0]
     );
     // Hits of "b" stay while "bc" is asked; Enter opens none of them.
@@ -1319,6 +1320,54 @@ fn a_search_answers_only_the_query_typed_now() {
     typed(&mut desk, "c");
     press(&mut desk, KeyCode::Enter);
     assert_eq!(desk.focus, Focus::Search);
+}
+
+/// What the desk has read is found at once; the index's answer is
+/// merged in, ranked first, and what only the desk has (newer than the
+/// index) follows. Without an index the desk's own still show, and the
+/// sheet says why only those.
+#[test]
+fn a_search_finds_what_the_desk_has_read_and_merges_the_index() {
+    let mut desk = one(vec![
+        message("old", Role::Agent, "the Café opened"),
+        message("new", Role::User, "and the CAFÉ closed"),
+    ]);
+    desk.key(ctrl('f'));
+    typed(&mut desk, "café");
+    let search = desk.search.as_ref().unwrap();
+    let ids = |hits: Vec<core_ports::SearchHit>| -> Vec<String> {
+        hits.into_iter().map(|h| h.message.0).collect()
+    };
+    // Newest first, with Unicode case folding.
+    assert_eq!(ids(search.hits()), ["new", "old"]);
+    let asked = search.asked;
+    let rows = screen(&desk, 80, 12).join("\n");
+    assert!(rows.contains("searching the index"), "{rows}");
+    // The index knows only the old one, and something the desk has not
+    // read: its ranking first, the desk's newer after.
+    desk.found(
+        asked,
+        Ok(vec![
+            hit(2, "elsewhere", "a café"),
+            hit(1, "old", "the Café opened"),
+        ]),
+    );
+    assert_eq!(
+        ids(desk.search.as_ref().unwrap().hits()),
+        ["elsewhere", "old", "new"]
+    );
+    // No index: the desk's own, and why only those.
+    typed(&mut desk, " ");
+    press(&mut desk, KeyCode::Backspace);
+    let asked = desk.search.as_ref().unwrap().asked;
+    desk.found(
+        asked,
+        Err("No search index yet: collied builds it.".to_owned()),
+    );
+    assert_eq!(ids(desk.search.as_ref().unwrap().hits()), ["new", "old"]);
+    let rows = screen(&desk, 100, 12).join("\n");
+    assert!(rows.contains("Only what this desk has read"), "{rows}");
+    assert!(rows.contains("2 found"), "{rows}");
 }
 
 /// Closed and opened again at once, a search takes no answer asked
@@ -1334,7 +1383,7 @@ fn a_search_reopened_takes_nothing_asked_before() {
     desk.key(ctrl('f'));
     desk.found(first, Ok(vec![hit(1, "m", "original")]));
     assert_eq!(
-        desk.search.as_ref().unwrap().hits,
+        desk.search.as_ref().unwrap().hits(),
         [] as [core_ports::SearchHit; 0]
     );
 

@@ -58,17 +58,23 @@ impl Focus {
 /// The most hits a search shows.
 pub const SEARCH_LIMIT: u32 = 50;
 
-/// A search through every session's text (`index.db`).
+/// A search through every session's text: what this desk has read,
+/// found at once, and the host's index (`index.db`), merged in when it
+/// answers. The index may be missing or behind; the desk's own sessions
+/// are as new as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Search {
     pub query: Input,
     /// The search last asked; answers to older ones are dropped.
     pub asked: u64,
-    /// The search the hits answer.
+    /// The search the index's hits answer.
     pub answered: u64,
-    pub hits: Vec<SearchHit>,
+    /// The index's hits, for `answered`.
+    pub indexed: Vec<SearchHit>,
+    /// What this desk's own sessions hold, for `asked`.
+    pub local: Vec<SearchHit>,
     pub cursor: usize,
-    /// Why there are no hits to show, when it is not that none matched.
+    /// Why the index could not answer: only the desk's own were searched.
     pub unavailable: Option<String>,
     /// Why the hit chosen did not open.
     pub note: Option<String>,
@@ -1472,14 +1478,11 @@ impl Desk {
             }
             KeyCode::Down => {
                 search.note = None;
-                search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
+                search.cursor = (search.cursor + 1).min(search.hits().len().saturating_sub(1));
             }
             KeyCode::Enter => {
-                // Hits of a query no longer typed are not opened.
-                if search.answered != search.asked {
-                    return Vec::new();
-                }
-                let Some(hit) = search.hits.get(search.cursor).cloned() else {
+                // Only hits of the query typed now.
+                let Some(hit) = search.hits().get(search.cursor).cloned() else {
                     return Vec::new();
                 };
                 self.open_hit(&hit);
@@ -1491,7 +1494,13 @@ impl Desk {
                 search.query.key(key);
                 if search.query.text() != before {
                     self.asked += 1;
-                    return search.ask(self.asked);
+                    let effects = search.ask(self.asked);
+                    let query = search.query.text().trim().to_owned();
+                    let local = self.local_hits(&query);
+                    if let Some(search) = &mut self.search {
+                        search.local = local;
+                    }
+                    return effects;
                 }
             }
         }
@@ -1697,15 +1706,43 @@ impl Desk {
         search.answered = asked;
         match hits {
             Ok(hits) => {
-                search.hits = hits;
+                search.indexed = hits;
                 search.unavailable = None;
             }
             Err(why) => {
-                search.hits.clear();
+                search.indexed.clear();
                 search.unavailable = Some(why);
             }
         }
-        search.cursor = search.cursor.min(search.hits.len().saturating_sub(1));
+        search.cursor = search.cursor.min(search.hits().len().saturating_sub(1));
+    }
+
+    /// The messages of this desk's sessions that hold `query`: the most
+    /// recently touched sessions first, each newest first.
+    fn local_hits(&self, query: &str) -> Vec<SearchHit> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut sessions: Vec<&Conversation> = self.sessions.values().collect();
+        sessions.sort_by_key(|tab| std::cmp::Reverse(tab.touched));
+        sessions
+            .into_iter()
+            .flat_map(|tab| {
+                tab.view.timeline.iter().rev().filter_map(move |item| {
+                    let TimelineItem::Message(message) = item else {
+                        return None;
+                    };
+                    let text = crate::text::searched(message);
+                    crate::text::find_folded(&text, query, 0)?;
+                    Some(SearchHit {
+                        session: tab.origin.session,
+                        message: message.id.clone(),
+                        snippet: text,
+                    })
+                })
+            })
+            .take(SEARCH_LIMIT as usize)
+            .collect()
     }
 
     fn modes(&self) -> core_schema::term::TermModes {
@@ -1848,6 +1885,33 @@ fn terminal_key(key: KeyEvent) -> Option<(Key, Mods)> {
 }
 
 impl Search {
+    /// The hits of the query typed now: the index's, ranked, then what
+    /// only this desk has (newer than the index, or with no index at
+    /// all); while the index has not answered, the desk's own.
+    #[must_use]
+    pub fn hits(&self) -> Vec<SearchHit> {
+        if self.answered != self.asked {
+            return self.local.clone();
+        }
+        let mut hits = self.indexed.clone();
+        for hit in &self.local {
+            if !hits
+                .iter()
+                .any(|h| h.session == hit.session && h.message == hit.message)
+            {
+                hits.push(hit.clone());
+            }
+        }
+        hits.truncate(SEARCH_LIMIT as usize);
+        hits
+    }
+
+    /// The index has still to answer the query typed now.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.answered != self.asked
+    }
+
     /// A new search, `asked`, for the query as it is now.
     fn ask(&mut self, asked: u64) -> Vec<Effect> {
         self.asked = asked;
@@ -1855,7 +1919,8 @@ impl Search {
         self.note = None;
         let query = self.query.text().trim().to_owned();
         if query.is_empty() {
-            self.hits.clear();
+            self.indexed.clear();
+            self.local.clear();
             self.unavailable = None;
             self.answered = asked;
             return Vec::new();
