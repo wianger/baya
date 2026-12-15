@@ -164,10 +164,13 @@ pub enum TermRole {
 }
 
 /// The session a terminal belongs to, and how.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct TermAssociation {
     pub session: crate::ids::SessionId,
     pub role: TermRole,
+    /// A companion's tag of its start: what asking to stop it names, as
+    /// terminals may be numbered afresh.
+    pub shell: Option<String>,
 }
 
 /// A terminal of the host.

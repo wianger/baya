@@ -926,7 +926,10 @@ async fn phones_see_whose_each_terminal_is_and_never_another_roots() {
     let mut ch2 = Ch2::of(&phone);
     ch2.send(&TermUp::List).await;
     let listed = ch2.listed(|terms| terms.len() >= 3).await;
-    let whose: Vec<_> = listed.iter().map(|t| (t.id, t.association)).collect();
+    let whose: Vec<_> = listed
+        .iter()
+        .map(|t| (t.id, t.association.clone()))
+        .collect();
     assert_eq!(
         whose,
         [
@@ -934,7 +937,8 @@ async fn phones_see_whose_each_terminal_is_and_never_another_roots() {
                 companion,
                 Some(TermAssociation {
                     session,
-                    role: TermRole::Companion
+                    role: TermRole::Companion,
+                    shell: Some("t1".to_owned())
                 })
             ),
             (by_hand, None),

@@ -17,9 +17,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use core_ports::{PortError, RunSpec, TermState, TerminalRuntime, labels};
-use core_schema::control::ShellOutcome;
+use core_schema::control::{Refusal, Refused, ShellCleanup, ShellOutcome};
 use core_schema::hex::hex;
-use core_schema::ids::SessionId;
+use core_schema::ids::{SessionId, TermId};
 use core_schema::term::TermSize;
 
 /// What the daemon asks for: `session`'s shell in `cwd`.
@@ -30,10 +30,23 @@ pub struct Provide {
     pub size: TermSize,
 }
 
+type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
 /// The shell side of the daemon, injected so it never sees the runtime.
 pub trait Shells: Send + Sync + 'static {
-    fn provide(&self, ask: Provide) -> Pin<Box<dyn Future<Output = ShellOutcome> + Send>>;
+    fn provide(&self, ask: Provide) -> Boxed<ShellOutcome>;
+    /// `session`'s live companions, each with the tag of its start.
+    fn companions(&self, session: SessionId) -> Boxed<Result<Vec<(TermId, String)>, String>>;
+    /// Stops `term` if it is still the start tagged `tag`, and forgets it:
+    /// done once it has exited. One already gone is done.
+    fn stop(&self, term: TermId, tag: String) -> Boxed<Result<(), String>>;
+    /// Makes `term`, if it is still the start tagged `tag`, the user's own:
+    /// it belongs to no session any more, this data directory's still.
+    fn release(&self, term: TermId, tag: String) -> Boxed<Result<(), String>>;
 }
+
+/// The most a shell is waited for to exit once stopped.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// [`Shells`] over a terminal runtime, for the data directory `root`.
 pub struct RuntimeShells<R> {
@@ -59,10 +72,159 @@ impl<R: TerminalRuntime + 'static> RuntimeShells<R> {
 }
 
 impl<R: TerminalRuntime + 'static> Shells for RuntimeShells<R> {
-    fn provide(&self, ask: Provide) -> Pin<Box<dyn Future<Output = ShellOutcome> + Send>> {
+    fn provide(&self, ask: Provide) -> Boxed<ShellOutcome> {
         let (runtime, root) = (self.runtime.clone(), self.root.clone());
         Box::pin(async move { provide(&*runtime, &root, ask).await })
     }
+
+    fn companions(&self, session: SessionId) -> Boxed<Result<Vec<(TermId, String)>, String>> {
+        let (runtime, root) = (self.runtime.clone(), self.root.clone());
+        Box::pin(async move {
+            let listed = match runtime.list().await {
+                Ok(listed) => listed,
+                // No terminals here: no shells either.
+                Err(PortError::Absent(_)) => Vec::new(),
+                Err(e) => return Err(format!("the terminals cannot be listed: {e}")),
+            };
+            Ok(listed
+                .into_iter()
+                .filter(|t| {
+                    t.state == TermState::Live && labels::is_companion(&root, session, &t.labels)
+                })
+                .filter_map(|t| Some((t.id, labels::shell_tag(&t.labels)?.to_owned())))
+                .collect())
+        })
+    }
+
+    fn stop(&self, term: TermId, tag: String) -> Boxed<Result<(), String>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            if !still(&*runtime, term, &tag).await? {
+                return Ok(());
+            }
+            runtime
+                .kill(term)
+                .await
+                .map_err(|e| format!("shell {} would not stop: {e}", term.0))?;
+            match tokio::time::timeout(STOP_WAIT, runtime.wait(term)).await {
+                Ok(Ok(core_ports::TermWait::Exited(_))) => {}
+                Ok(Ok(core_ports::TermWait::Status(_)) | Err(_)) | Err(_) => {
+                    // Gone from the runtime already is stopped too.
+                    if runtime
+                        .get(term)
+                        .await
+                        .is_ok_and(|t| t.state == TermState::Live)
+                    {
+                        return Err(format!("shell {} did not stop", term.0));
+                    }
+                }
+            }
+            match runtime.remove(term).await {
+                Ok(()) | Err(PortError::NotFound) => Ok(()),
+                Err(e) => Err(format!("shell {} stopped, but stays listed: {e}", term.0)),
+            }
+        })
+    }
+
+    fn release(&self, term: TermId, tag: String) -> Boxed<Result<(), String>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            if !still(&*runtime, term, &tag).await? {
+                return Ok(());
+            }
+            runtime
+                .label(term, labels::released())
+                .await
+                .map_err(|e| format!("shell {} keeps its session's name: {e}", term.0))
+        })
+    }
+}
+
+/// Whether `term` is still the live start tagged `tag`: `false` once it
+/// is gone or ended; an error if its number is another terminal's now.
+async fn still<R: TerminalRuntime>(runtime: &R, term: TermId, tag: &str) -> Result<bool, String> {
+    match runtime.get(term).await {
+        Ok(info) if info.state != TermState::Live => Ok(false),
+        Ok(info) if labels::shell_tag(&info.labels) == Some(tag) => Ok(true),
+        Ok(_) => Err(format!("shell {} is another terminal now", term.0)),
+        Err(PortError::NotFound) => Ok(false),
+        Err(e) => Err(format!("shell {} cannot be read: {e}", term.0)),
+    }
+}
+
+/// What deleting `session` does to its companions: those tagged in `stop`
+/// stopped, the others kept as the user's own.
+pub async fn cleanup(shells: &dyn Shells, session: SessionId, stop: &[String]) -> ShellCleanup {
+    let mut cleanup = ShellCleanup::default();
+    let live = match shells.companions(session).await {
+        Ok(live) => live,
+        Err(why) => {
+            // Not seen: nothing was done to any, and each keeps its name.
+            crate::daemon::log(&format!("after deleting {}: {why}", hex(&session.0)));
+            return cleanup;
+        }
+    };
+    for (term, tag) in live {
+        let stopping = stop.contains(&tag);
+        let done = if stopping {
+            shells.stop(term, tag).await
+        } else {
+            shells.release(term, tag).await
+        };
+        match (done, stopping) {
+            (Ok(()), true) => cleanup.stopped.push(term),
+            (Ok(()), false) => cleanup.kept.push(term),
+            (Err(why), _) => cleanup.failed.push((term, why)),
+        }
+    }
+    cleanup
+}
+
+/// Whether closing `session` may remove its worktree: its live
+/// companions, every one's tag in `stop`.
+///
+/// # Errors
+/// [`Refused::ShellsOpen`] naming those not in `stop`, or a refusal if the
+/// shells cannot be seen.
+pub async fn open_in(
+    shells: &dyn Shells,
+    session: SessionId,
+    stop: &[String],
+) -> Result<Vec<(TermId, String)>, Refusal> {
+    let live = shells
+        .companions(session)
+        .await
+        .map_err(|why| Refusal::other(format!("its shells cannot be seen: {why}")))?;
+    let unsaid: Vec<(TermId, String)> = live
+        .iter()
+        .filter(|(_, tag)| !stop.contains(tag))
+        .cloned()
+        .collect();
+    if unsaid.is_empty() {
+        return Ok(live);
+    }
+    let named: Vec<String> = unsaid
+        .iter()
+        .map(|(t, _)| format!("shell {}", t.0))
+        .collect();
+    Err(Refusal::new(
+        Refused::ShellsOpen { shells: unsaid },
+        format!(
+            "{} works in its worktree, which closing removes: stop it, or say to",
+            named.join(", ")
+        ),
+    ))
+}
+
+/// Stops each of `shells`.
+///
+/// # Errors
+/// Why one could not be stopped; those after it are left as they were.
+pub async fn stop_all(port: &dyn Shells, shells: Vec<(TermId, String)>) -> Result<(), String> {
+    for (term, tag) in shells {
+        port.stop(term, tag).await?;
+    }
+    Ok(())
 }
 
 async fn provide<R: TerminalRuntime>(runtime: &R, root: &str, ask: Provide) -> ShellOutcome {
@@ -121,7 +283,7 @@ async fn companions<R: TerminalRuntime>(
     runtime: &R,
     root: &str,
     session: SessionId,
-) -> Result<Vec<core_schema::ids::TermId>, PortError> {
+) -> Result<Vec<TermId>, PortError> {
     Ok(runtime
         .list()
         .await?
@@ -246,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_listing_is_never_none() {
         let fake = FakeTerminalRuntime::default();
-        fake.fail_lists(1);
+        fake.fail_list(PortError::Io("the listing failed".to_owned()));
         let outcome = shells(&fake).provide(ask(TermSize::DEFAULT)).await;
         assert!(matches!(outcome, ShellOutcome::Failed(_)), "{outcome:?}");
         assert_eq!(fake.runs().len(), 0, "nothing started");
@@ -292,5 +454,75 @@ mod tests {
             .await;
         let last = fake.runs().pop().unwrap();
         assert_eq!((last.cols, last.rows), (80, 24));
+    }
+
+    #[tokio::test]
+    async fn deleting_stops_the_shells_said_and_keeps_the_others_as_the_users() {
+        let fake = FakeTerminalRuntime::default();
+        let a = started(&fake, labels::companion(ROOT, S, "a")).await;
+        let b = started(&fake, labels::companion(ROOT, S, "b")).await;
+        let cleanup = super::cleanup(&shells(&fake), S, &["a".to_owned()]).await;
+        assert_eq!(cleanup.stopped, [a]);
+        assert_eq!(cleanup.kept, [b]);
+        assert!(cleanup.failed.is_empty(), "{:?}", cleanup.failed);
+        assert!(fake.get(a).await.is_err(), "stopped and forgotten");
+        let kept = fake.get(b).await.unwrap();
+        assert_eq!(kept.state, core_ports::TermState::Live);
+        assert_eq!(labels::scope(ROOT, &kept.labels), labels::Scope::Ours(None));
+    }
+
+    #[tokio::test]
+    async fn closing_names_the_shells_not_said_and_stops_only_those_said() {
+        let fake = FakeTerminalRuntime::default();
+        let a = started(&fake, labels::companion(ROOT, S, "a")).await;
+        let b = started(&fake, labels::companion(ROOT, S, "b")).await;
+        let shells = shells(&fake);
+        let refused = super::open_in(&shells, S, &["a".to_owned()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.why,
+            core_schema::control::Refused::ShellsOpen {
+                shells: vec![(b, "b".to_owned())]
+            }
+        );
+        let said = super::open_in(&shells, S, &["a".to_owned(), "b".to_owned()])
+            .await
+            .unwrap();
+        super::stop_all(&shells, said).await.unwrap();
+        assert!(fake.get(a).await.is_err() && fake.get(b).await.is_err());
+        // None left: nothing to say.
+        assert_eq!(super::open_in(&shells, S, &[]).await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_number_another_terminal_holds_now_is_never_stopped() {
+        let fake = FakeTerminalRuntime::default();
+        let other = started(&fake, labels::by_hand(ROOT)).await;
+        let shells = shells(&fake);
+        let why = shells.stop(other, "gone".to_owned()).await.unwrap_err();
+        assert!(why.contains("another terminal"), "{why}");
+        assert!(shells.release(other, "gone".to_owned()).await.is_err());
+        assert_eq!(
+            fake.get(other).await.unwrap().state,
+            core_ports::TermState::Live
+        );
+        // One gone already is done.
+        shells.stop(TermId(99), "x".to_owned()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_terminals_here_closes_but_terminals_unseen_hold_it_up() {
+        let fake = FakeTerminalRuntime::default();
+        let shells = shells(&fake);
+        fake.fail_list(PortError::Absent("hc: not found".to_owned()));
+        assert_eq!(super::open_in(&shells, S, &[]).await.unwrap(), []);
+        fake.fail_list(PortError::Io("hc connect: refused".to_owned()));
+        let refused = super::open_in(&shells, S, &[]).await.unwrap_err();
+        assert!(
+            refused.detail.contains("cannot be seen"),
+            "{}",
+            refused.detail
+        );
     }
 }

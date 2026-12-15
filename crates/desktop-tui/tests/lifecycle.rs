@@ -384,7 +384,13 @@ fn a_session_is_renamed_stopped_resumed_and_deleted_from_the_desk() {
     assert!(rows.contains("Delete “agent's”?"), "{rows}");
     assert!(rows.contains("Its worktree /w/one stays"), "{rows}");
     let (_, request) = asked(&desk.key(key(KeyCode::Char('y'))));
-    assert_eq!(request, Request::Delete { session: one });
+    assert_eq!(
+        request,
+        Request::Delete {
+            session: one,
+            stop_shells: Vec::new()
+        }
+    );
 }
 
 #[test]

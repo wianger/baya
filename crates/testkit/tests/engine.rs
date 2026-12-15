@@ -359,7 +359,7 @@ async fn deleted_while_away(
     until(&mut told, |u| match u {
         Update::Answer {
             ticket: 4,
-            reply: Reply::Done,
+            reply: Reply::Deleted(_),
         } => Some(()),
         Update::Answer { ticket: 4, reply } => panic!("{reply:?}"),
         _ => None,

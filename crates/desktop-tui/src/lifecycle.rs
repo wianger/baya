@@ -508,7 +508,13 @@ impl Desk {
                     if let Sheet::Stop(_) = sheet {
                         self.stop_now(session)
                     } else {
-                        vec![self.ask(Asked::Delete(session), Request::Delete { session })]
+                        vec![self.ask(
+                            Asked::Delete(session),
+                            Request::Delete {
+                                session,
+                                stop_shells: Vec::new(),
+                            },
+                        )]
                     }
                 }
                 KeyCode::Char('n' | 'N') => {
@@ -836,12 +842,13 @@ impl Desk {
                     ));
                 }
             }
-            Asked::Delete(session) => match refused {
-                None => self.note = Some(format!("Deleted {}.", self.lifecycle_name(session))),
-                Some(why) => self.trouble(format!(
+            Asked::Delete(session) => match (reply, refused) {
+                (_, Some(why)) => self.trouble(format!(
                     "could not delete {}: {why}",
                     self.lifecycle_name(session)
                 )),
+                (Reply::Deleted(cleanup), None) => self.deleted(session, &cleanup),
+                (other, None) => self.trouble(format!("deleting: collied answered {other:?}")),
             },
         }
         Vec::new()
@@ -883,6 +890,32 @@ impl Desk {
             Asked::Delete(session) => {
                 self.trouble(format!("deleting {}: {why}", self.lifecycle_name(session)));
             }
+        }
+    }
+
+    /// `session` is deleted: said, with what came of its shells.
+    fn deleted(&mut self, session: SessionId, cleanup: &core_schema::control::ShellCleanup) {
+        let name = self.lifecycle_name(session);
+        let shells = |terms: &[core_schema::ids::TermId]| {
+            terms
+                .iter()
+                .map(|t| t.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut note = vec![format!("Deleted {name}.")];
+        if !cleanup.stopped.is_empty() {
+            note.push(format!("Stopped its shell {}.", shells(&cleanup.stopped)));
+        }
+        if !cleanup.kept.is_empty() {
+            note.push(format!(
+                "Its shell {} stays, as yours.",
+                shells(&cleanup.kept)
+            ));
+        }
+        self.note = Some(note.join(" "));
+        for (term, why) in &cleanup.failed {
+            self.trouble(format!("after deleting {name}, shell {}: {why}", term.0));
         }
     }
 

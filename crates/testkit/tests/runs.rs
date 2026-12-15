@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::Command;
 
 use core_schema::collab::Liveness;
-use core_schema::control::{Notice, Refused, Reply, Request, SessionCommand};
+use core_schema::control::{Notice, Refused, Reply, Request, SessionCommand, ShellCleanup};
 use core_schema::event::StopReason;
 use core_schema::ids::RunId;
 use core_schema::run::{Diff, Excerpt, MAX_MEMBERS, NewRun, Run, RunAgent, RunMember, Stage};
@@ -157,9 +157,11 @@ async fn a_phone_runs_one_prompt_in_several_worktrees() {
         let deleted = phone
             .ask(Request::Delete {
                 session: member.session,
+                stop_shells: Vec::new(),
             })
             .await;
-        assert_eq!(deleted, Reply::Done);
+        // This host has no terminals: no shells to clean up.
+        assert_eq!(deleted, Reply::Deleted(ShellCleanup::default()));
     }
     phone
         .notice(|n| matches!(n, Notice::RunGone(r) if *r == asked.run).then_some(()))

@@ -7,17 +7,19 @@
 //! and idempotent.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use core_ports::{EventStore as _, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{AtRisk, Integration, Landed, NAMED_PATHS, Refusal, Refused, Reply};
 use core_schema::event::{Closed, Event, Persisted, StateField};
 use core_schema::hex::hex;
-use core_schema::ids::SessionId;
+use core_schema::ids::{SessionId, TermId};
 use store_sqlite::{Access, SqliteEventStore, StoreRoot};
 
 use super::{Daemon, Msg, log};
 use crate::launch;
+use crate::shells::Shells;
 
 /// What closing a session works with, off the daemon's loop.
 struct Job {
@@ -25,9 +27,33 @@ struct Job {
     worker: PathBuf,
     session: SessionId,
     workspace: Workspace,
+    /// The host's companion shells, if it makes them.
+    shells: Option<Arc<dyn Shells>>,
+    /// The tags of the companions the user said to stop.
+    stop: Vec<String>,
 }
 
 impl Job {
+    /// The companions running in the worktree, every one of them said to
+    /// be stopped; refused, naming the others, if not.
+    async fn shells_said(&self) -> Result<Vec<(TermId, String)>, Refusal> {
+        match &self.shells {
+            Some(shells) => crate::shells::open_in(&**shells, self.session, &self.stop).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Stops the companions said to be, before the worktree goes.
+    async fn stop_shells(&self) -> Result<(), String> {
+        let Some(shells) = &self.shells else {
+            return Ok(());
+        };
+        let said = crate::shells::open_in(&**shells, self.session, &self.stop)
+            .await
+            .map_err(|r| r.detail)?;
+        crate::shells::stop_all(&**shells, said).await
+    }
+
     fn dir(&self) -> PathBuf {
         PathBuf::from(&self.workspace.path)
     }
@@ -77,8 +103,9 @@ where
         (peer, id): (u64, u32),
         session: SessionId,
         (at, message, integrate): (String, String, bool),
+        stop: Vec<String>,
     ) -> Result<(), Refusal> {
-        let job = self.closing(session)?;
+        let job = self.closing(session, stop)?;
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let mut wrote = Vec::new();
@@ -99,8 +126,9 @@ where
         (peer, id): (u64, u32),
         session: SessionId,
         accept: Option<String>,
+        stop: Vec<String>,
     ) -> Result<(), Refusal> {
-        let job = self.closing(session)?;
+        let job = self.closing(session, stop)?;
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let mut wrote = Vec::new();
@@ -131,7 +159,7 @@ where
 
     /// Whether `session` may be landed or discarded now: it is taken for
     /// that until [`Daemon::closing_ended`].
-    fn closing(&mut self, session: SessionId) -> Result<Job, Refusal> {
+    fn closing(&mut self, session: SessionId, stop: Vec<String>) -> Result<Job, Refusal> {
         if !self.scanned {
             return Err(Refusal::new(
                 Refused::HostStarting,
@@ -171,6 +199,8 @@ where
             worker: self.settings.worker.clone(),
             session,
             workspace: member.workspace.clone(),
+            shells: self.shells(),
+            stop,
         };
         self.reserved.insert(session, super::Reserved::Closing);
         Ok(job)
@@ -192,6 +222,8 @@ async fn land(
     if ended(&job.root, job.session).await?.is_some() {
         return Err(closed_already());
     }
+    // A shell not said to be stopped holds it up before anything is done.
+    job.shells_said().await?;
     let into = job.into();
     let landed = {
         let (dir, own, into) = (job.dir(), job.own(), into.clone());
@@ -235,12 +267,16 @@ async fn land(
             ))
         })?);
         let (dir, own, commit) = (job.dir(), job.own(), landed.commit.clone());
-        match blocking(move || vcs::retire(&dir, &own, &commit)).await {
-            // Files it ignores, or written since: kept, for a discard the
-            // user confirms.
-            Ok(Ok(()) | Err(vcs::Error::Changed)) => {}
-            Ok(Err(e)) => log(&format!("retiring {}: {e}", job.workspace.path)),
-            Err(e) => log(&format!("retiring {}: {}", job.workspace.path, e.detail)),
+        match job.stop_shells().await {
+            // Its worktree stays, for a discard later.
+            Err(why) => log(&format!("not retiring {}: {why}", job.workspace.path)),
+            Ok(()) => match blocking(move || vcs::retire(&dir, &own, &commit)).await {
+                // Files it ignores, or written since: kept, for a discard
+                // the user confirms.
+                Ok(Ok(()) | Err(vcs::Error::Changed)) => {}
+                Ok(Err(e)) => log(&format!("retiring {}: {e}", job.workspace.path)),
+                Err(e) => log(&format!("retiring {}: {}", job.workspace.path, e.detail)),
+            },
         }
     }
     Ok(Landed {
@@ -281,6 +317,11 @@ async fn discard(
             "it changed since what discarding loses was shown: look again",
         ));
     }
+    // Its shells stop before anything is closed or removed.
+    job.shells_said().await?;
+    job.stop_shells()
+        .await
+        .map_err(|why| Refusal::other(format!("nothing was discarded: {why}")))?;
     if ended.is_none() {
         let closed = Closed::Discarded {
             kept: risk.kept.clone(),

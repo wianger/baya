@@ -1216,7 +1216,11 @@ impl<D: Dialer> State<D> {
             Ask::Create(new) => Request::Create(new),
             Ask::Command { session, command } => Request::Command { session, command },
             Ask::Resume { session } => Request::Resume { session },
-            Ask::Delete { session } => Request::Delete { session },
+            // The phone's shells are kept: they stay, as the user's own.
+            Ask::Delete { session } => Request::Delete {
+                session,
+                stop_shells: Vec::new(),
+            },
             Ask::Search { query, limit } => Request::Search { query, limit },
             Ask::Importable { agent, only } => Request::Importable { agent, only },
             Ask::Changes { session, more_of } => Request::Changes { session, more_of },
@@ -1230,8 +1234,13 @@ impl<D: Dialer> State<D> {
                 at,
                 message,
                 integrate,
+                stop_shells: Vec::new(),
             },
-            Ask::Discard { session, accept } => Request::Discard { session, accept },
+            Ask::Discard { session, accept } => Request::Discard {
+                session,
+                accept,
+                stop_shells: Vec::new(),
+            },
             Ask::CreateRun(new) => Request::CreateRun(new),
             Ask::CancelRun { run } => Request::CancelRun { run },
             Ask::ForgetRun { run } => Request::ForgetRun { run },

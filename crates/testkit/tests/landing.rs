@@ -23,6 +23,7 @@ use core_ports::EventStore as _;
 use core_schema::collab::Liveness;
 use core_schema::control::{
     AtRisk, ChangesPage, Integration, NewSession, Place, Refused, Reply, Request, SessionCommand,
+    ShellCleanup,
 };
 use core_schema::event::{Closed, Event, StateField};
 use core_schema::hex::hex;
@@ -133,7 +134,15 @@ async fn landed_after(phone: &mut Phone, session: SessionId, commit: &str) {
         refused_for(&resumed, &Refused::SessionClosed),
         "{resumed:?}"
     );
-    assert_eq!(phone.ask(Request::Delete { session }).await, Reply::Done);
+    assert_eq!(
+        phone
+            .ask(Request::Delete {
+                session,
+                stop_shells: Vec::new()
+            })
+            .await,
+        Reply::Deleted(ShellCleanup::default())
+    );
 }
 
 async fn discarding(phone: &mut Phone, root: &Path, repo: &Path) {
@@ -189,7 +198,13 @@ async fn discarding(phone: &mut Phone, root: &Path, repo: &Path) {
 }
 
 async fn discard(phone: &mut Phone, session: SessionId, accept: Option<String>) -> Reply {
-    phone.ask(Request::Discard { session, accept }).await
+    phone
+        .ask(Request::Discard {
+            session,
+            accept,
+            stop_shells: Vec::new(),
+        })
+        .await
 }
 
 async fn at_risk(phone: &mut Phone, session: SessionId) -> AtRisk {
@@ -242,6 +257,7 @@ async fn land(phone: &mut Phone, session: SessionId, at: &str) -> Reply {
             at: at.to_owned(),
             message: "Add b and c".to_owned(),
             integrate: true,
+            stop_shells: Vec::new(),
         })
         .await
 }

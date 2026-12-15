@@ -34,6 +34,10 @@ pub enum PortError {
     Corrupt(String),
     #[error("I/O failure: {0}")]
     Io(String),
+    /// What would serve it is not on this computer: nothing it would hold
+    /// exists, unlike a failure of one that is.
+    #[error("not installed: {0}")]
+    Absent(String),
 }
 
 pub type PortResult<T> = Result<T, PortError>;

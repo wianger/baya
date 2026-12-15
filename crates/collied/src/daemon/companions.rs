@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use core_schema::collab::WorkspaceMode;
-use core_schema::control::{Control, Notice, Refusal, Refused, Reply, Request, ShellOutcome};
+use core_schema::control::{
+    Control, Notice, Refusal, Refused, Reply, Request, ShellCleanup, ShellOutcome,
+};
 use core_schema::hex::hex;
 use core_schema::ids::SessionId;
 use core_schema::term::TermSize;
@@ -227,6 +229,33 @@ where
         };
         op.held.push((peer, id, request.clone()));
         true
+    }
+
+    /// `session` is deleted: its companions tagged in `stop` are stopped,
+    /// the others kept as the user's own; then [`Reply::Deleted`].
+    pub(super) fn delete_shells(
+        &self,
+        (peer, id): (u64, u32),
+        session: SessionId,
+        stop: Vec<String>,
+    ) {
+        let Some(shells) = self.companions.shells.clone() else {
+            return self.reply(peer, id, Reply::Deleted(ShellCleanup::default()));
+        };
+        let msgs = self.msgs.clone();
+        tokio::spawn(async move {
+            let cleanup = crate::shells::cleanup(&*shells, session, &stop).await;
+            let _ = msgs.send(Msg::Replied {
+                peer,
+                id,
+                reply: Reply::Deleted(cleanup),
+            });
+        });
+    }
+
+    /// The shell side, for work done off the actor.
+    pub(super) fn shells(&self) -> Option<Arc<dyn Shells>> {
+        self.companions.shells.clone()
     }
 
     /// Sends `notice` to one client, wherever it is connected.

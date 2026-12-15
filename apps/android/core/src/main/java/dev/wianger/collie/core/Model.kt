@@ -617,6 +617,9 @@ sealed interface Why {
     /** A snapshot is the run's copy: no shell is opened in it. */
     data object NoShellHere : Why
 
+    /** A shell runs in the worktree that closing would remove. */
+    data object ShellsOpen : Why
+
     /** Another live session works in the same workspace. */
     data object WorkspaceShared : Why
 

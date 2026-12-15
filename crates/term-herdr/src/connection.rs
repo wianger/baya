@@ -120,7 +120,14 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| PortError::Io(format!("{}: {e}", command.program.display())))?;
+            .map_err(|e| {
+                let what = format!("{}: {e}", command.program.display());
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    PortError::Absent(what)
+                } else {
+                    PortError::Io(what)
+                }
+            })?;
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
 

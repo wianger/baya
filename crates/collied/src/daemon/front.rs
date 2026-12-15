@@ -254,7 +254,7 @@ where
         body: Request,
     ) -> Option<Request> {
         // Deleting, landing or discarding waits for its shell to settle.
-        if let Request::Delete { session }
+        if let Request::Delete { session, .. }
         | Request::Land { session, .. }
         | Request::Discard { session, .. } = &body
             && self.held_for_shell((peer, id), *session, &body)
@@ -277,10 +277,13 @@ where
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }
-            Request::Delete { session } => {
-                let reply = self.delete(session).await;
-                self.reply(peer, id, reply);
-            }
+            Request::Delete {
+                session,
+                stop_shells,
+            } => match self.delete(session).await {
+                Reply::Done => self.delete_shells((peer, id), session, stop_shells),
+                refused => self.reply(peer, id, refused),
+            },
             Request::Rename { session, title } => {
                 if let Err(why) = self.rename((peer, id), session, title) {
                     self.reply(peer, id, Reply::Refused(why));
@@ -316,13 +319,19 @@ where
                 at,
                 message,
                 integrate,
+                stop_shells,
             } => {
-                if let Err(why) = self.land((peer, id), session, (at, message, integrate)) {
+                let how = (at, message, integrate);
+                if let Err(why) = self.land((peer, id), session, how, stop_shells) {
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }
-            Request::Discard { session, accept } => {
-                if let Err(why) = self.discard((peer, id), session, accept) {
+            Request::Discard {
+                session,
+                accept,
+                stop_shells,
+            } => {
+                if let Err(why) = self.discard((peer, id), session, accept, stop_shells) {
                     self.reply(peer, id, Reply::Refused(why));
                 }
             }

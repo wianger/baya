@@ -11,7 +11,7 @@ use core_schema::collab::{Liveness, WorkspaceMode};
 use core_schema::control::{
     HostSession, NewSession, Notice, Place, Reply, Request, SessionCommand,
 };
-use core_schema::control::{Refusal, Refused};
+use core_schema::control::{Refusal, Refused, ShellCleanup};
 use core_schema::ids::{PromptId, SessionId};
 use support::phone::{Phone, configure_echo, ended, start_daemon, until};
 use support::{Logs, text};
@@ -171,7 +171,7 @@ async fn shut_resume_delete(
         Reply::Refused(r) if r.why == Refused::SessionLive
     ));
     assert!(matches!(
-        phone.ask(Request::Delete { session }).await,
+        phone.ask(Request::Delete { session, stop_shells: Vec::new() }).await,
         Reply::Refused(r) if r.why == Refused::SessionLive
     ));
 
@@ -216,7 +216,7 @@ async fn shut_resume_delete(
     let workers = root.join("run").join("workers");
     let starting = ipc_local::presence::Presence::claim(&workers, session).unwrap();
     assert!(matches!(
-        phone.ask(Request::Delete { session }).await,
+        phone.ask(Request::Delete { session, stop_shells: Vec::new() }).await,
         Reply::Refused(r) if r.why == Refused::SessionLive
     ));
     assert!(
@@ -225,7 +225,15 @@ async fn shut_resume_delete(
             .exists()
     );
     drop(starting);
-    assert_eq!(phone.ask(Request::Delete { session }).await, Reply::Done);
+    assert_eq!(
+        phone
+            .ask(Request::Delete {
+                session,
+                stop_shells: Vec::new()
+            })
+            .await,
+        Reply::Deleted(ShellCleanup::default())
+    );
     for phone in [phone, other] {
         phone
             .notice(|n| matches!(n, Notice::SessionGone(s) if *s == session).then_some(()))

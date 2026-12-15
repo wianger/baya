@@ -78,8 +78,14 @@ pub enum Request {
     },
     /// A client deletes a session that is not live: its log, its blobs'
     /// references and, for a snapshot, its directory. A worktree is the
-    /// user's and stays.
-    Delete { session: SessionId },
+    /// user's and stays. Its companion shells tagged in `stop_shells` (the
+    /// tags the user was shown) are stopped; any other is kept as the
+    /// user's own, belonging to no session. Answered with
+    /// [`Reply::Deleted`].
+    Delete {
+        session: SessionId,
+        stop_shells: Vec<String>,
+    },
     /// A client searches the text of every session of the host.
     Search { query: String, limit: u32 },
     /// A client lists the sessions an agent of the host keeps itself, to
@@ -110,20 +116,26 @@ pub enum Request {
     /// brought into the branch it came from without touching any
     /// checkout. Answered with [`Reply::Landed`]; only work brought in
     /// closes the session.
+    /// A companion shell running in the worktree, which closing removes,
+    /// refuses it with [`Refused::ShellsOpen`] unless its tag is in
+    /// `stop_shells`: those are stopped first.
     Land {
         session: SessionId,
         at: String,
         message: String,
         integrate: bool,
+        stop_shells: Vec<String>,
     },
     /// Throws a stopped worktree session's worktree and branch away and
     /// closes it. Without `accept` nothing is done: answered with
     /// [`Reply::AtRisk`], what it would lose now. With the token that gave,
     /// done while the worktree still holds just that ([`Reply::Discarded`]),
     /// refused with [`Refused::WorkspaceChanged`] once it does not.
+    /// Its shells as for [`Request::Land`].
     Discard {
         session: SessionId,
         accept: Option<String>,
+        stop_shells: Vec<String>,
     },
     /// A client gives one prompt to several agents at once, each in a new
     /// worktree of the same repository from the same commit. Answered with
@@ -216,6 +228,8 @@ pub enum Reply {
     Changes(ChangesPage),
     Landed(Landed),
     AtRisk(AtRisk),
+    /// The session is deleted; what came of its companion shells.
+    Deleted(ShellCleanup),
     /// The worktree is gone and the session closed; in jj, its change
     /// `kept` is kept.
     Discarded {
@@ -468,6 +482,11 @@ pub enum Refused {
     BadTitle,
     /// A snapshot's workspace is the run's copy: no shell is made in it.
     NoShellHere,
+    /// Companion shells run in the worktree that closing would remove, and
+    /// the request did not say to stop them: which, by number and tag.
+    ShellsOpen {
+        shells: Vec<(TermId, String)>,
+    },
     /// Another live session works in the same workspace.
     WorkspaceShared,
     /// The workspace is no longer what was reviewed: list its changes, or
@@ -535,6 +554,16 @@ pub struct NewSession {
     /// The size its companion shell starts at, if the client knows where it
     /// will show it.
     pub shell: Option<TermSize>,
+}
+
+/// What came of a deleted session's companion shells.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Schema)]
+pub struct ShellCleanup {
+    pub stopped: Vec<TermId>,
+    /// Kept running, as the user's own, belonging to no session.
+    pub kept: Vec<TermId>,
+    /// Those that could not be stopped or released, and why.
+    pub failed: Vec<(TermId, String)>,
 }
 
 /// How asking for a session's companion shell came out.

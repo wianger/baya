@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use core_ports::{
@@ -37,9 +37,9 @@ struct State {
     /// Attaches still to be refused.
     refusals: BTreeMap<TermId, usize>,
     /// Listings still to fail.
-    list_failures: usize,
+    list_failures: VecDeque<PortError>,
     /// What the next runs do, in order, before running as asked.
-    run_faults: std::collections::VecDeque<RunFault>,
+    run_faults: VecDeque<RunFault>,
     /// Every run asked for, in order.
     runs: Vec<RunSpec>,
 }
@@ -138,9 +138,9 @@ impl FakeTerminalRuntime {
         self.0.lock().expect("fake runtime lock")
     }
 
-    /// The next `times` listings fail.
-    pub fn fail_lists(&self, times: usize) {
-        self.state().list_failures = times;
+    /// The next listing fails with `error`, after any failures already set.
+    pub fn fail_list(&self, error: PortError) {
+        self.state().list_failures.push_back(error);
     }
 
     /// The next run does as `fault` says.
@@ -324,9 +324,8 @@ impl TerminalRuntime for FakeTerminalRuntime {
 
     async fn list(&self) -> PortResult<Vec<TermInfo>> {
         let mut state = self.state();
-        if state.list_failures > 0 {
-            state.list_failures -= 1;
-            return Err(PortError::Io("the listing failed".to_owned()));
+        if let Some(error) = state.list_failures.pop_front() {
+            return Err(error);
         }
         Ok(state.terms.values().map(|t| t.info.clone()).collect())
     }

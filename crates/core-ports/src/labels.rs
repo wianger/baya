@@ -92,12 +92,16 @@ pub fn scope(root: &str, labels: &BTreeMap<String, String>) -> Scope {
 
 fn association(labels: &BTreeMap<String, String>) -> Option<TermAssociation> {
     let session = SessionId(unhex::<16>(labels.get(SESSION)?)?);
-    let role = match labels.get(ROLE)?.as_str() {
-        COMPANION if labels.get(SHELL).is_some_and(|t| !t.is_empty()) => TermRole::Companion,
-        AGENT_ROLE => TermRole::Agent,
+    let (role, shell) = match labels.get(ROLE)?.as_str() {
+        COMPANION => (TermRole::Companion, Some(shell_tag(labels)?.to_owned())),
+        AGENT_ROLE => (TermRole::Agent, None),
         _ => return None,
     };
-    Some(TermAssociation { session, role })
+    Some(TermAssociation {
+        session,
+        role,
+        shell,
+    })
 }
 
 /// The tag of a companion's start, if it is one.
@@ -112,11 +116,14 @@ pub fn shell_tag(labels: &BTreeMap<String, String>) -> Option<&str> {
 /// Whether a terminal with `labels` is `session`'s companion on `root`.
 #[must_use]
 pub fn is_companion(root: &str, session: SessionId, labels: &BTreeMap<String, String>) -> bool {
-    scope(root, labels)
-        == Scope::Ours(Some(TermAssociation {
-            session,
+    matches!(
+        scope(root, labels),
+        Scope::Ours(Some(TermAssociation {
+            session: s,
             role: TermRole::Companion,
-        }))
+            ..
+        })) if s == session
+    )
 }
 
 #[cfg(test)]
@@ -135,7 +142,8 @@ mod tests {
             scope(ROOT_A, &agent(ROOT_A, s, "claude")),
             Scope::Ours(Some(TermAssociation {
                 session: s,
-                role: TermRole::Agent
+                role: TermRole::Agent,
+                shell: None
             }))
         );
         assert_eq!(scope(ROOT_A, &by_hand(ROOT_A)), Scope::Ours(None));

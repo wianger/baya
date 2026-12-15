@@ -340,6 +340,7 @@ pub enum RefusedView {
     SessionBusy,
     BadTitle,
     NoShellHere,
+    ShellsOpen,
     WorkspaceShared,
     WorkspaceChanged,
     NoSuchBase {
@@ -387,6 +388,7 @@ impl From<Refused> for RefusedView {
             Refused::SessionBusy => Self::SessionBusy,
             Refused::BadTitle => Self::BadTitle,
             Refused::NoShellHere => Self::NoShellHere,
+            Refused::ShellsOpen { .. } => Self::ShellsOpen,
             Refused::WorkspaceShared => Self::WorkspaceShared,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
             Refused::NoSuchBase { base } => Self::NoSuchBase { base },
@@ -409,7 +411,7 @@ fn refused(refusal: Refusal) -> Answer {
 
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
-        Reply::Resolved | Reply::Done => Answer::Done,
+        Reply::Resolved | Reply::Done | Reply::Deleted(_) => Answer::Done,
         Reply::Created { session } => Answer::Created {
             session: hex(&session.0),
         },
