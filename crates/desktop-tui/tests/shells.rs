@@ -94,6 +94,9 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
     assert!(
         matches!(next(&mut news).await, News::Output(t, output) if t == term && output.bytes == b"$ ")
     );
+    // Keys wait for the screen, which the loop's engine makes of it.
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
+    desk.screen(term, snapshot(0));
 
     for c in "ls".chars() {
         carry_out(desk.key(key(KeyCode::Char(c))), &mut shells);
@@ -256,6 +259,8 @@ fn snapshot(modes: u32) -> TermSnapshot {
 #[test]
 fn keys_follow_the_screens_modes() {
     let mut desk = Desk::default();
+    desk.key(ctrl('t'));
+    assert_eq!(desk.key(key(KeyCode::Enter)), [Effect::RunShell]);
     desk.terms_news(News::Started(core_ports::TermInfo {
         id: TermId(1),
         name: None,
@@ -270,6 +275,7 @@ fn keys_follow_the_screens_modes() {
         pid: None,
         foreground: None,
     }));
+    desk.screen(TermId(1), snapshot(0));
     assert_eq!(
         desk.key(key(KeyCode::Up)),
         [Effect::ShellInput(b"\x1b[A".to_vec())]

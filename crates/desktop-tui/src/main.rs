@@ -1,7 +1,7 @@
 //! `collie-desktop --root <data dir>`: the host's sessions in the
 //! terminal, read and driven without collied (design §10).
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,7 +24,7 @@ use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use ratatui::crossterm::{execute, terminal};
+use ratatui::crossterm::execute;
 use std::time::Duration;
 use store_sqlite::StoreRoot;
 use term_herdr::{HcCommand, HerdrRuntime};
@@ -89,10 +89,20 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(e) => return fail(&e.to_string()),
     };
-    let mut terminal = ratatui::init();
-    let modes = Modes::enter();
-    let outer = probe();
-    let result = runtime.block_on(run(&mut terminal, root, host, hc, outer));
+    // A screen to draw on and keys to read, before anything is drawn.
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return fail("needs a terminal to draw in: run it in one");
+    }
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(e) => {
+            ratatui::restore();
+            return fail(&format!("cannot take the terminal: {e}"));
+        }
+    };
+    let probed = probe();
+    let modes = Modes::enter(probed.kitty_keys);
+    let result = runtime.block_on(run(&mut terminal, root, host, hc, probed));
     drop(modes);
     ratatui::restore();
     match result {
@@ -113,11 +123,12 @@ static MODES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static KITTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Modes {
-    fn enter() -> Self {
+    /// `kitty_keys`: the terminal reported Kitty keyboard flags.
+    fn enter(kitty_keys: bool) -> Self {
         use std::sync::atomic::Ordering;
         let mut out = std::io::stdout();
         let _ = execute!(out, EnableBracketedPaste);
-        if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        if kitty_keys {
             let _ = execute!(
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -155,18 +166,25 @@ impl Drop for Modes {
     }
 }
 
-/// How the terminal the desktop runs in shows images: asked before any
-/// key is read, its answers drained (keys typed meanwhile go with them).
+/// What the terminal the desktop runs in can do, asked in one round trip
+/// before any key is read; keys typed meanwhile come back with it.
 #[cfg(unix)]
-fn probe() -> Outer {
+fn probe() -> outer::Probed {
     use std::io::Read as _;
+    let silent = |typed: &[u8]| {
+        outer::probed(typed, true).unwrap_or(outer::Probed {
+            outer: Outer::Text,
+            kitty_keys: false,
+            typed: typed.to_vec(),
+        })
+    };
     let mut out = std::io::stdout();
     if out
         .write_all(outer::PROBE)
         .and_then(|()| out.flush())
         .is_err()
     {
-        return Outer::Text;
+        return silent(&[]);
     }
     let stdin = rustix::stdio::stdin();
     let until = std::time::Instant::now() + outer::PROBE_WAIT;
@@ -174,7 +192,7 @@ fn probe() -> Outer {
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now());
         let Ok(timeout) = rustix::event::Timespec::try_from(left) else {
-            return Outer::Text;
+            return silent(&replies);
         };
         let mut fds = [rustix::event::PollFd::new(
             &stdin,
@@ -182,23 +200,28 @@ fn probe() -> Outer {
         )];
         match rustix::event::poll(&mut fds, Some(&timeout)) {
             Ok(n) if n > 0 => {}
-            _ => return outer::probed(&replies).unwrap_or(Outer::Text),
+            _ => return silent(&replies),
         }
         let mut chunk = [0u8; 256];
         match std::io::stdin().lock().read(&mut chunk) {
-            Ok(0) | Err(_) => return Outer::Text,
+            Ok(0) | Err(_) => return silent(&replies),
             Ok(n) => replies.extend_from_slice(&chunk[..n]),
         }
-        if let Some(found) = outer::probed(&replies) {
+        if let Some(found) = outer::probed(&replies, false) {
             return found;
         }
     }
 }
 
-/// Windows' console has no Kitty graphics placeholders.
+/// Windows' console has no Kitty graphics placeholders, and crossterm
+/// reads its keys as key events, not bytes.
 #[cfg(not(unix))]
-fn probe() -> Outer {
-    Outer::Text
+fn probe() -> outer::Probed {
+    outer::Probed {
+        outer: Outer::Text,
+        kitty_keys: false,
+        typed: Vec::new(),
+    }
 }
 
 fn now() -> UnixMillis {
@@ -211,6 +234,8 @@ fn now() -> UnixMillis {
 /// What happens to the desktop, from all sides.
 enum Happened {
     Terminal(Event),
+    /// The terminal's keys stopped coming, and why.
+    InputEnded(String),
     Fed(Update),
     Terms(News),
     /// The answer to a search.
@@ -255,14 +280,25 @@ async fn run(
     root: PathBuf,
     host: Option<DeviceId>,
     hc: PathBuf,
-    outer: Outer,
+    probed: outer::Probed,
 ) -> Result<(), String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Happened>();
+    // What was typed while the terminal was asked comes first.
+    for key in outer::typed_keys(&probed.typed) {
+        let _ = tx.send(Happened::Terminal(Event::Key(key)));
+    }
+    let outer = probed.outer;
     let keys = tx.clone();
-    // Blocking reads on a thread of their own; it ends with the process.
+    // Blocking reads on a thread of their own; it ends with the process,
+    // or says why the keys stopped coming.
     std::thread::spawn(move || {
-        while let Ok(event) = event::read() {
-            if keys.send(Happened::Terminal(event)).is_err() {
+        loop {
+            let happened = match event::read() {
+                Ok(event) => Happened::Terminal(event),
+                Err(e) => Happened::InputEnded(e.to_string()),
+            };
+            let ended = matches!(happened, Happened::InputEnded(_));
+            if keys.send(happened).is_err() || ended {
                 return;
             }
         }
@@ -326,7 +362,7 @@ async fn run(
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
-        desk.laid_out(painter.shown);
+        desk.laid_out(painter.shown, painter.offered.clone());
         let drawn = tokio::time::Instant::now();
         // The terminal follows the pane, when the pane changes.
         if let (Some(w), Some(size)) = (watched.as_mut(), painter.shell_size)
@@ -347,6 +383,9 @@ async fn run(
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
                 Happened::Terminal(_) => Vec::new(),
+                Happened::InputEnded(why) => {
+                    return Err(format!("the terminal's keys stopped coming: {why}"));
+                }
                 Happened::Fed(update) => {
                     match &update {
                         Update::Live { session, link } => {
@@ -408,17 +447,14 @@ async fn run(
                     Vec::new()
                 }
                 Happened::Failed(why) => {
-                    desk.trouble(why);
+                    desk.call_failed(why);
                     Vec::new()
                 }
                 Happened::Unsent {
                     session,
                     draft,
                     why,
-                } => {
-                    desk.unsent(session, draft, &why);
-                    Vec::new()
-                }
+                } => desk.unsent(session, draft, &why),
                 Happened::Files(asked, roots, found) => {
                     desk.files(asked, roots, found);
                     Vec::new()
@@ -553,6 +589,17 @@ struct Outside {
 }
 
 impl Outside {
+    fn carry_all(
+        &self,
+        effects: Vec<Effect>,
+        links: &std::collections::BTreeMap<SessionId, Link>,
+        desk: &mut Desk,
+    ) {
+        for effect in effects {
+            self.carry_out(effect, links, desk);
+        }
+    }
+
     fn carry_out(
         &self,
         effect: Effect,
@@ -581,7 +628,8 @@ impl Outside {
             Effect::Prompt { session, draft } => {
                 let mut id = [0; 16];
                 if let Err(e) = getrandom::fill(&mut id) {
-                    return desk.unsent(session, draft, &e.to_string());
+                    let effects = desk.unsent(session, draft, &e.to_string());
+                    return self.carry_all(effects, links, desk);
                 }
                 let request = WorkerRequest::Prompt {
                     id: PromptId(id),
@@ -646,7 +694,8 @@ impl Outside {
         desk: &mut Desk,
     ) {
         let Some(link) = links.get(&session).cloned() else {
-            return desk.unsent(session, typed, "no worker runs this session");
+            let effects = desk.unsent(session, typed, "no worker runs this session");
+            return self.carry_all(effects, links, desk);
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {

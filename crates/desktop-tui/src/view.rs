@@ -36,6 +36,8 @@ pub struct Painter {
     pub shell_size: Option<(u16, u16)>,
     /// How the timeline's cursor item lay at the last frame.
     pub shown: Option<crate::model::Shown>,
+    /// The decision drawn whole at the last frame.
+    pub offered: Option<crate::model::Offered>,
 }
 
 #[derive(Debug)]
@@ -105,6 +107,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
         Layout::horizontal([Constraint::Length(SESSIONS_WIDTH), Constraint::Fill(1)]).areas(main);
     painter.shell_size = None;
     painter.shown = None;
+    painter.offered = None;
     if desk.pane == Pane::Terminals {
         crate::terminal::list(frame, desk, list);
         painter.shell_size = crate::terminal::pane(frame, desk, session);
@@ -316,6 +319,17 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
     frame.render_widget(Paragraph::new(self::header(tab, header.width)), header);
     self::timeline(frame, desk, tab, timeline, painter);
     if let Some(lines) = asking {
+        // Its options are decided by number only when all of it shows.
+        if let Some(approval) = tab.asking()
+            && lines.len() + 2 <= usize::from(asking_area.height)
+        {
+            painter.offered = Some(crate::model::Offered {
+                session: tab.origin.session,
+                request: approval.request_id,
+                fence: approval.fence_epoch,
+                options: approval.context.options.len().min(9),
+            });
+        }
         frame.render_widget(
             Paragraph::new(lines).block(
                 Block::bordered()
@@ -346,7 +360,9 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
         input_area,
     );
     if focused {
-        let x = input_area.x + 1 + u16::try_from(input.cursor.1).unwrap_or(0);
+        // At the end of a full row the cursor sits on its last cell.
+        let column = input.cursor.1.min(usize::from(inner_width) - 1);
+        let x = input_area.x + 1 + u16::try_from(column).unwrap_or(0);
         let y = input_area.y + 1 + u16::try_from(input.cursor.0 - first).unwrap_or(0);
         frame.set_cursor_position(Position::new(x, y));
         if let Some(picker) = desk

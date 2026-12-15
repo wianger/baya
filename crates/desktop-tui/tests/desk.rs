@@ -15,6 +15,7 @@ use core_schema::run::RunMember;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
 use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::view::Painter;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -144,7 +145,7 @@ fn screen(desk: &Desk, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| {
-            desktop_tui::view::draw(frame, desk, &mut desktop_tui::view::Painter::default());
+            desktop_tui::view::draw(frame, desk, &mut Painter::default());
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
@@ -181,7 +182,7 @@ fn a_decision_is_one_key_away() {
         ),
         UnixMillis(5),
     );
-    let rows = screen(&desk, 100, 30);
+    let rows = sized_frame(&mut desk, &mut Painter::default(), 100, 30);
     assert!(shows(&rows, "Decision needed"), "{rows:#?}");
     assert!(shows(&rows, "1 Allow"), "{rows:#?}");
     assert!(shows(&rows, "2 Deny"), "{rows:#?}");
@@ -201,6 +202,9 @@ fn a_decision_is_one_key_away() {
     };
     assert_eq!((*session, option.as_str()), (id(1), "deny"));
     assert_eq!(approval.request_id, RequestId([7; 16]));
+    // Sent once: not again, unless sending it failed.
+    assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
+    desk.call_failed("the worker went".to_owned());
 
     // While writing, a digit is text and Alt+digit decides.
     desk.focus = Focus::Input;
@@ -210,6 +214,45 @@ fn a_decision_is_one_key_away() {
         desk.key(alt(KeyCode::Char('1'))).as_slice(),
         [Effect::Resolve { option, .. }] if option == "allow"
     ));
+}
+
+/// A session with a turn running that asks for a decision.
+fn deciding() -> Desk {
+    let mut desk = Desk::default();
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                asking(),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    desk
+}
+
+#[test]
+fn a_decision_not_shown_whole_is_not_taken_by_number() {
+    let mut desk = deciding();
+    // Nothing drawn yet.
+    assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
+    let rows = sized_frame(&mut desk, &mut Painter::default(), 35, 6);
+    assert!(!shows(&rows, "Allow"), "{rows:#?}");
+    assert_eq!(desk.key(key(KeyCode::Char('1'))), NONE);
+}
+
+#[test]
+fn a_held_number_decides_nothing() {
+    let mut desk = deciding();
+    sized_frame(&mut desk, &mut Painter::default(), 100, 30);
+    let mut held = key(KeyCode::Char('1'));
+    held.kind = ratatui::crossterm::event::KeyEventKind::Repeat;
+    assert_eq!(desk.key(held), NONE);
 }
 
 #[test]
@@ -342,16 +385,20 @@ fn a_run_member_says_its_run_and_which_sample_it_is() {
 
 /// One frame as the desktop's loop draws it: the view reports how the
 /// timeline's cursor item lay, for the keys after it.
-fn frame(desk: &mut Desk, painter: &mut desktop_tui::view::Painter) -> Vec<String> {
-    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+fn frame(desk: &mut Desk, painter: &mut Painter) -> Vec<String> {
+    sized_frame(desk, painter, 80, 16)
+}
+
+fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|f| desktop_tui::view::draw(f, desk, painter))
         .unwrap();
-    desk.laid_out(painter.shown);
+    desk.laid_out(painter.shown, painter.offered.clone());
     let buffer = terminal.backend().buffer();
-    (0..16)
+    (0..height)
         .map(|y| {
-            (0..80)
+            (0..width)
                 .map(|x| buffer[(x, y)].symbol().to_owned())
                 .collect()
         })
@@ -377,7 +424,7 @@ fn an_item_taller_than_the_pane_scrolls_inside_by_pages() {
         ),
         UnixMillis(5),
     );
-    let mut painter = desktop_tui::view::Painter::default();
+    let mut painter = Painter::default();
     desk.focus = Focus::Timeline;
     frame(&mut desk, &mut painter);
     desk.key(key(KeyCode::Up));
@@ -431,7 +478,7 @@ fn paging_up_while_following_starts_from_the_newest_bottom() {
         ),
         UnixMillis(5),
     );
-    let mut painter = desktop_tui::view::Painter::default();
+    let mut painter = Painter::default();
     desk.focus = Focus::Timeline;
     let rows = frame(&mut desk, &mut painter);
     assert!(shows(&rows, "row 60"), "following: {rows:#?}");
@@ -804,7 +851,7 @@ fn a_pane_with_no_cells_asks_for_no_size() {
         ended: None,
         images: Vec::new(),
     });
-    let mut painter = desktop_tui::view::Painter::default();
+    let mut painter = Painter::default();
     let mut terminal = Terminal::new(TestBackend::new(32, 14)).unwrap();
     terminal
         .draw(|frame| desktop_tui::view::draw(frame, &desk, &mut painter))
@@ -819,4 +866,185 @@ fn a_pane_with_no_cells_asks_for_no_size() {
             .shell_size
             .is_some_and(|(cols, rows)| cols > 0 && rows > 0)
     );
+}
+
+fn term(n: u32) -> core_ports::TermInfo {
+    core_ports::TermInfo {
+        id: core_schema::ids::TermId(n),
+        name: None,
+        argv: Vec::new(),
+        cwd: "/work".into(),
+        title: format!("sh{n}"),
+        labels: std::collections::BTreeMap::new(),
+        cols: 80,
+        rows: 24,
+        status: None,
+        state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
+    }
+}
+
+/// One session, caught up with its worker.
+fn one(events: Vec<Event>) -> Desk {
+    let mut desk = Desk::default();
+    desk.update(loaded(1, 1, events), UnixMillis(1));
+    desk.update(Update::CaughtUp(id(1)), UnixMillis(2));
+    desk
+}
+
+#[test]
+fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('t'));
+    assert_eq!(press(&mut desk, KeyCode::Enter), [Effect::RunShell]);
+    // Asked twice, it starts once.
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    desk.key(ctrl('t'));
+    assert_eq!(desk.terms_news(News::Started(term(1))), NONE);
+    assert_eq!(desk.focus, Focus::Sessions);
+    assert_eq!(press(&mut desk, KeyCode::Char('x')), NONE);
+    // It is listed, to be opened when wanted.
+    assert_eq!(desk.terms.len(), 1);
+}
+
+#[test]
+fn keys_reach_a_shell_only_once_its_screen_is_in() {
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('t'));
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(
+        desk.terms_news(News::Started(term(1))),
+        [Effect::Attach(core_schema::ids::TermId(1))]
+    );
+    assert_eq!(desk.focus, Focus::Shell);
+    assert!(!desk.shell_ready());
+    assert_eq!(press(&mut desk, KeyCode::Char('x')), NONE);
+    assert_eq!(desk.paste("text"), NONE);
+}
+
+#[test]
+fn the_terminal_under_the_cursor_stays_under_it() {
+    use core_schema::ids::TermId;
+    use desktop_tui::shells::News;
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('t'));
+    desk.terms_news(News::Listed(vec![term(2), term(3)]));
+    press(&mut desk, KeyCode::Down);
+    desk.terms_news(News::Changed(term(1)));
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Attach(TermId(3))]
+    );
+    press(&mut desk, KeyCode::Char('\u{1d}'));
+    // Gone from under the cursor: Enter starts nothing in its place.
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('t'));
+    desk.terms_news(News::Listed(vec![term(2), term(3)]));
+    press(&mut desk, KeyCode::Down);
+    desk.terms_news(News::Removed(TermId(3)));
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    press(&mut desk, KeyCode::Up);
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Attach(TermId(2))]
+    );
+}
+
+#[test]
+fn a_paste_goes_only_into_an_editor_that_shows() {
+    let mut desk = one(Vec::new());
+    desk.key(ctrl('t'));
+    assert_eq!(desk.paste("for a shell"), NONE);
+    desk.key(ctrl('t'));
+    assert_eq!(desk.tab().unwrap().input.text(), "");
+    desk.paste("for the agent");
+    assert_eq!(desk.focus, Focus::Input);
+    assert_eq!(desk.tab().unwrap().input.text(), "for the agent");
+}
+
+#[test]
+fn a_session_deleted_elsewhere_keeps_its_text_and_never_passes_it_on() {
+    let mut desk = one(Vec::new());
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
+    desk.selected = Some(id(1));
+    press(&mut desk, KeyCode::Enter);
+    typed(&mut desk, "only for one");
+    desk.update(Update::Removed(id(1)), UnixMillis(5));
+    typed(&mut desk, ", still");
+    assert_eq!(desk.selected, Some(id(1)));
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Copy("only for one, still".to_owned())]
+    );
+    assert!(desk.tab().unwrap().gone);
+    // An empty one goes, and the keys go to the list, not to another.
+    let mut desk = one(Vec::new());
+    desk.update(loaded(2, 2, Vec::new()), UnixMillis(2));
+    desk.selected = Some(id(1));
+    press(&mut desk, KeyCode::Enter);
+    desk.update(Update::Removed(id(1)), UnixMillis(5));
+    assert_eq!(desk.focus, Focus::Sessions);
+    typed(&mut desk, "x");
+    assert_eq!(desk.tab().unwrap().input.text(), "");
+}
+
+#[test]
+fn text_refused_after_its_session_went_is_put_on_the_clipboard() {
+    let mut desk = one(Vec::new());
+    assert_eq!(
+        desk.unsent(id(9), draft("lost?"), "no worker"),
+        [Effect::Copy("lost?".to_owned())]
+    );
+}
+
+#[test]
+fn enter_picks_only_an_answer_to_what_is_typed_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = vec![dir.path().to_owned()];
+    std::fs::write(dir.path().join("alpha.rs"), "").unwrap();
+    let mut desk = one(Vec::new());
+    press(&mut desk, KeyCode::Enter);
+    typed(&mut desk, "@a");
+    let asked = desk.picker.as_ref().unwrap().asked;
+    desk.files(
+        asked,
+        host_files::labels(&roots),
+        host_files::Finder::new().find(&roots, "a", 10),
+    );
+    typed(&mut desk, "zz");
+    // The answer is to "a", not to "azz": nothing picked, nothing sent.
+    assert_eq!(press(&mut desk, KeyCode::Enter), NONE);
+    assert_eq!(desk.tab().unwrap().input.mentions(), []);
+    // Escape closes the picker; Enter then sends the text as it is.
+    press(&mut desk, KeyCode::Esc);
+    assert!(matches!(
+        press(&mut desk, KeyCode::Enter).as_slice(),
+        [Effect::Prompt { .. }]
+    ));
+}
+
+#[test]
+fn a_search_answers_only_the_query_typed_now() {
+    let mut desk = one(vec![message("m", Role::Agent, "original")]);
+    desk.key(ctrl('f'));
+    typed(&mut desk, "a");
+    let first = desk.search.as_ref().unwrap().asked;
+    press(&mut desk, KeyCode::Esc);
+    desk.key(ctrl('f'));
+    typed(&mut desk, "b");
+    let second = desk.search.as_ref().unwrap().asked;
+    desk.found(second, Ok(Vec::new()));
+    desk.found(first, Ok(vec![hit(1, "m", "original")]));
+    assert_eq!(
+        desk.search.as_ref().unwrap().hits,
+        [] as [core_ports::SearchHit; 0]
+    );
+    // Hits of "b" stay while "bc" is asked; Enter opens none of them.
+    desk.found(second, Ok(vec![hit(1, "m", "b")]));
+    typed(&mut desk, "c");
+    press(&mut desk, KeyCode::Enter);
+    assert_eq!(desk.focus, Focus::Search);
 }

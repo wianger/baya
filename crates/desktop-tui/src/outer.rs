@@ -37,9 +37,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
 /// What the terminal is asked: a Kitty graphics query, its name and
-/// version (XTVERSION), then its attributes (DA1), which every terminal
-/// answers, last.
-pub const PROBE: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>0q\x1b[c";
+/// version (XTVERSION), its Kitty keyboard flags, then its attributes
+/// (DA1), which every terminal answers, last. One round trip for all.
+pub const PROBE: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>0q\x1b[?u\x1b[c";
 
 /// How long the answers are waited for.
 pub const PROBE_WAIT: Duration = Duration::from_millis(200);
@@ -71,31 +71,99 @@ pub enum Outer {
     Text,
 }
 
-/// What `replies` to [`PROBE`] say, once they are all in (`None` before).
+/// What the terminal said to [`PROBE`], and what was typed meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probed {
+    pub outer: Outer,
+    /// It reports Kitty keyboard flags, so it can tell keys apart.
+    pub kitty_keys: bool,
+    /// The bytes that answered nothing: keys typed while it was asked, in
+    /// the order typed.
+    pub typed: Vec<u8>,
+}
+
+/// One piece of what came back: an answer, or bytes typed.
+enum Piece<'a> {
+    Reply(&'a [u8]),
+    Typed(u8),
+    /// An answer begun but not finished.
+    Partial,
+}
+
+/// The piece at the start of `bytes`.
+fn piece(bytes: &[u8]) -> Piece<'_> {
+    match bytes {
+        // APC (graphics) and DCS (XTVERSION), up to ST.
+        [0x1b, b'_' | b'P', rest @ ..] => match rest.windows(2).position(|w| w == b"\x1b\\") {
+            Some(at) => Piece::Reply(&bytes[..at + 4]),
+            None => Piece::Partial,
+        },
+        // `CSI ? params u` (keyboard flags) and `CSI ? params c` (DA1).
+        [0x1b, b'[', b'?', rest @ ..] => {
+            match rest
+                .iter()
+                .position(|b| !(b.is_ascii_digit() || *b == b';'))
+            {
+                Some(at) if matches!(rest[at], b'u' | b'c') => Piece::Reply(&bytes[..at + 4]),
+                Some(_) => Piece::Typed(bytes[0]),
+                None => Piece::Partial,
+            }
+        }
+        [first, ..] if bytes != b"\x1b" && bytes != b"\x1b[" => Piece::Typed(*first),
+        _ => Piece::Partial,
+    }
+}
+
+/// What `bytes`, all that came back so far, say: `None` until DA1's
+/// answer is in, unless `done` (the wait is over), when what is unfinished
+/// counts as typed.
 #[must_use]
-pub fn probed(replies: &[u8]) -> Option<Outer> {
-    let text = String::from_utf8_lossy(replies);
-    // DA1's answer, `CSI ? … c`, comes last.
-    let answered = text.match_indices("\x1b[?").any(|(at, _)| {
-        text[at + 3..]
-            .find(|c: char| !(c.is_ascii_digit() || c == ';'))
-            .is_some_and(|end| text[at + 3 + end..].starts_with('c'))
-    });
-    if !answered {
+pub fn probed(bytes: &[u8], done: bool) -> Option<Probed> {
+    let mut replies: Vec<&[u8]> = Vec::new();
+    let mut typed = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match piece(&bytes[at..]) {
+            Piece::Reply(reply) => {
+                at += reply.len();
+                replies.push(reply);
+            }
+            Piece::Typed(byte) => {
+                typed.push(byte);
+                at += 1;
+            }
+            Piece::Partial if done => {
+                typed.extend_from_slice(&bytes[at..]);
+                break;
+            }
+            Piece::Partial => return None,
+        }
+    }
+    let answered = replies
+        .iter()
+        .any(|r| r.starts_with(b"\x1b[?") && r.ends_with(b"c"));
+    if !answered && !done {
         return None;
     }
-    let graphics = text.contains("\x1b_Gi=31;OK");
-    let name = text
-        .split("\x1bP>|")
-        .nth(1)
-        .and_then(|rest| rest.split('\x1b').next())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let graphics = replies.iter().any(|r| r.starts_with(b"\x1b_Gi=31;OK"));
+    let name = replies
+        .iter()
+        .find_map(|r| r.strip_prefix(b"\x1bP>|"))
+        .map_or_else(String::new, |r| {
+            String::from_utf8_lossy(r).to_ascii_lowercase()
+        });
     let placeholders = name.starts_with("kitty") || name.starts_with("ghostty");
-    Some(if graphics && placeholders {
-        Outer::Kitty
-    } else {
-        Outer::Text
+    let kitty_keys = replies
+        .iter()
+        .any(|r| r.starts_with(b"\x1b[?") && r.ends_with(b"u"));
+    Some(Probed {
+        outer: if graphics && placeholders {
+            Outer::Kitty
+        } else {
+            Outer::Text
+        },
+        kitty_keys,
+        typed,
     })
 }
 
@@ -877,3 +945,49 @@ const DIACRITICS: [char; 297] = [
 
 #[cfg(test)]
 mod tests;
+
+/// The keys `typed` while the terminal was asked, as the desktop takes
+/// keys: text, Enter, Tab, Backspace, Escape, Ctrl with a letter, and the
+/// arrows. Other sequences, rare in those few milliseconds, are dropped.
+#[must_use]
+pub fn typed_keys(typed: &[u8]) -> Vec<ratatui::crossterm::event::KeyEvent> {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut keys = Vec::new();
+    let text = String::from_utf8_lossy(typed);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let key = match c {
+            '\r' | '\n' => KeyEvent::from(KeyCode::Enter),
+            '\t' => KeyEvent::from(KeyCode::Tab),
+            '\u{7f}' | '\u{8}' => KeyEvent::from(KeyCode::Backspace),
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                let mut body = String::new();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if next.is_ascii_alphabetic() || next == '~' {
+                        body.push(next);
+                        break;
+                    }
+                    body.push(next);
+                }
+                match body.as_str() {
+                    "A" => KeyEvent::from(KeyCode::Up),
+                    "B" => KeyEvent::from(KeyCode::Down),
+                    "C" => KeyEvent::from(KeyCode::Right),
+                    "D" => KeyEvent::from(KeyCode::Left),
+                    _ => continue,
+                }
+            }
+            '\u{1b}' => KeyEvent::from(KeyCode::Esc),
+            '\u{1}'..='\u{1a}' => KeyEvent::new(
+                KeyCode::Char(char::from(b'a' + u8::try_from(c).unwrap_or(1) - 1)),
+                KeyModifiers::CONTROL,
+            ),
+            c if c.is_control() => continue,
+            c => KeyEvent::from(KeyCode::Char(c)),
+        };
+        keys.push(key);
+    }
+    keys
+}

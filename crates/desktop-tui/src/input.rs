@@ -27,8 +27,9 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The prompt it makes: the text between mentions as it is, each
-    /// mention in its place; blank space at either end left out.
+    /// The prompt it makes: each mention in its place, and the text between
+    /// them exactly as typed (indentation is meaning in code), but for
+    /// blank text at either end.
     #[must_use]
     pub fn parts(&self) -> Vec<Part> {
         let mut parts = Vec::new();
@@ -47,13 +48,17 @@ impl Draft {
                 self.text[from..].to_owned(),
             )));
         }
-        if let Some(Part::Block(BlockContent::Text(first))) = parts.first_mut() {
-            *first = first.trim_start().to_owned();
+        // Blank text at either end (the space after a picked file, a
+        // trailing newline) says nothing; text that says something goes as
+        // typed.
+        let blank =
+            |p: &Part| matches!(p, Part::Block(BlockContent::Text(t)) if t.trim().is_empty());
+        while parts.last().is_some_and(blank) {
+            parts.pop();
         }
-        if let Some(Part::Block(BlockContent::Text(last))) = parts.last_mut() {
-            *last = last.trim_end().to_owned();
+        while parts.first().is_some_and(blank) {
+            parts.remove(0);
         }
-        parts.retain(|p| !matches!(p, Part::Block(BlockContent::Text(t)) if t.is_empty()));
         parts
     }
 
@@ -239,10 +244,14 @@ impl Input {
     /// The query typed becomes a mention of `file` shown as `shown`, a
     /// space after it unless one follows already.
     pub fn pick(&mut self, query: &Query, file: FileRef, shown: &str) {
-        let spaced = self.text[query.range.end..]
+        // The space after it: the one already there (of whatever width),
+        // or one put in.
+        let space = self.text[query.range.end..]
             .chars()
             .next()
-            .is_some_and(char::is_whitespace);
+            .filter(|c| c.is_whitespace())
+            .map_or(1, char::len_utf8);
+        let spaced = self.text[query.range.end..].starts_with(char::is_whitespace);
         let inserted = if spaced {
             shown.to_owned()
         } else {
@@ -258,7 +267,7 @@ impl Input {
                 file,
             },
         );
-        self.cursor = start + shown.len() + 1;
+        self.cursor = start + shown.len() + space;
     }
 
     fn line_start(&self) -> usize {
@@ -362,22 +371,23 @@ impl Input {
                 marks.push(std::mem::take(marked));
             };
         for (i, g) in self.text.grapheme_indices(true) {
+            let newline = g == "\n";
+            let w = if newline { 0 } else { g.width() };
+            // A grapheme that does not fit starts the next row, and the
+            // cursor before it goes with it.
+            if !newline && used + w > width && used > 0 {
+                next_row(&mut rows, &mut row, &mut marked);
+                used = 0;
+            }
+            // Before a line's end the cursor stays on its row, even a full
+            // one (the view keeps it inside the pane).
             if i == self.cursor {
-                if used >= width {
-                    next_row(&mut rows, &mut row, &mut marked);
-                    used = 0;
-                }
                 cursor = (rows.len(), used);
             }
-            if g == "\n" {
+            if newline {
                 next_row(&mut rows, &mut row, &mut marked);
                 used = 0;
                 continue;
-            }
-            let w = g.width();
-            if used + w > width && used > 0 {
-                next_row(&mut rows, &mut row, &mut marked);
-                used = 0;
             }
             if self.mentions.iter().any(|m| m.range.contains(&i)) {
                 let at = row.len()..row.len() + g.len();
@@ -561,5 +571,40 @@ mod tests {
         let full = typed("abcde");
         assert_eq!(full.layout(5).rows, ["abcde", ""]);
         assert_eq!(full.layout(5).cursor, (1, 0));
+    }
+
+    #[test]
+    fn a_file_picked_before_a_wide_space_leaves_the_cursor_after_it() {
+        let mut i = Input::default();
+        i.insert_str("@x\u{3000}");
+        i.key(KeyEvent::from(KeyCode::Left));
+        let q = i.query().unwrap();
+        i.pick(&q, FileRef::Absolute("x".into()), "@x");
+        i.insert('a');
+        assert_eq!(i.text(), "@x\u{3000}a");
+    }
+
+    #[test]
+    fn the_cursor_goes_with_a_wide_glyph_that_wraps_and_stays_before_a_line_end() {
+        let mut wide = typed("abc中");
+        wide.key(KeyEvent::from(KeyCode::Left));
+        let layout = wide.layout(4);
+        assert_eq!(layout.rows, ["abc", "中"]);
+        assert_eq!(layout.cursor, (1, 0));
+        let mut full = typed("abcd\nY");
+        full.key(KeyEvent::from(KeyCode::Home));
+        full.key(KeyEvent::from(KeyCode::Left));
+        let layout = full.layout(4);
+        assert_eq!(layout.rows, ["abcd", "Y"]);
+        assert_eq!(layout.cursor, (0, 4));
+    }
+
+    #[test]
+    fn a_prompt_is_sent_as_typed_indentation_and_all() {
+        let mut i = typed("    foo\n    bar  ");
+        assert_eq!(
+            i.take().parts(),
+            core_schema::prompt::text("    foo\n    bar  ")
+        );
     }
 }

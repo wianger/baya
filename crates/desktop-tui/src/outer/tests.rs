@@ -97,18 +97,37 @@ fn screen(cols: u16, rows: u16, text: &str) -> TermSnapshot {
     snapshot
 }
 
+fn outer_of(bytes: &[u8]) -> Option<Outer> {
+    probed(bytes, false).map(|p| p.outer)
+}
+
 #[test]
 fn kitty_and_ghostty_draw_placeholders_others_get_labels() {
-    let kitty = b"\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.42.1)\x1b\\\x1b[?62;c";
-    assert_eq!(probed(kitty), Some(Outer::Kitty));
+    let kitty = b"\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.42.1)\x1b\\\x1b[?0u\x1b[?62;c";
+    assert_eq!(outer_of(kitty), Some(Outer::Kitty));
     let ghostty = b"\x1b_Gi=31;OK\x1b\\\x1bP>|ghostty 1.3.0\x1b\\\x1b[?62;22c";
-    assert_eq!(probed(ghostty), Some(Outer::Kitty));
+    assert_eq!(outer_of(ghostty), Some(Outer::Kitty));
     // Graphics, but no placeholders.
     let wezterm = b"\x1b_Gi=31;OK\x1b\\\x1bP>|WezTerm 2025\x1b\\\x1b[?65;4c";
-    assert_eq!(probed(wezterm), Some(Outer::Text));
-    assert_eq!(probed(b"\x1b[?1;2c"), Some(Outer::Text));
+    assert_eq!(outer_of(wezterm), Some(Outer::Text));
+    assert_eq!(outer_of(b"\x1b[?1;2c"), Some(Outer::Text));
     // Not answered whole yet.
-    assert_eq!(probed(&kitty[..kitty.len() - 1]), None);
+    assert_eq!(outer_of(&kitty[..kitty.len() - 1]), None);
+}
+
+#[test]
+fn keyboard_flags_are_heard_and_keys_typed_meanwhile_are_kept_in_order() {
+    let said = probed(b"q\x1b[?1u\x1b_Gi=31;EINVAL\x1b\\\x11\x1b[?62;c", false).unwrap();
+    assert!(said.kitty_keys);
+    assert_eq!(said.outer, Outer::Text);
+    assert_eq!(said.typed, b"q\x11");
+    // A silent terminal: nothing answered, the keys are still the user's.
+    let silent = probed(b"ab\x1b", true).unwrap();
+    assert!(!silent.kitty_keys);
+    assert_eq!(silent.typed, b"ab\x1b");
+    assert_eq!(probed(b"ab\x1b", false), None);
+    // A CSI that answers nothing is typed, as an arrow key is.
+    assert_eq!(probed(b"\x1b[?62c", false).unwrap().typed, b"");
 }
 
 #[test]
@@ -335,4 +354,19 @@ fn more_images_in_view_than_kept_show_the_same_ones_every_frame() {
     }
     images.clear();
     images.take_output();
+}
+
+#[test]
+fn keys_typed_during_the_probe_are_keys() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    assert_eq!(
+        typed_keys("中\x11\r\x1b[A\x1b[200~\x1b".as_bytes()),
+        [
+            KeyEvent::from(KeyCode::Char('中')),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            KeyEvent::from(KeyCode::Enter),
+            KeyEvent::from(KeyCode::Up),
+            KeyEvent::from(KeyCode::Esc),
+        ]
+    );
 }

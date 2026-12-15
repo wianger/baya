@@ -90,7 +90,7 @@ pub(crate) fn list(frame: &mut Frame, desk: &Desk, area: Rect) {
         )
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
         .highlight_symbol(Line::from("▌").fg(Color::Cyan));
-    let mut state = ListState::default().with_selected(Some(desk.term_cursor));
+    let mut state = ListState::default().with_selected(Some(desk.term_row()));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
