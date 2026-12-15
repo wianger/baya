@@ -1454,6 +1454,12 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
             pair("Esc", "timeline"),
         ],
         Focus::Shell => vec![pair("keys", "go to the terminal")],
+        Focus::Copy => vec![
+            pair("hjkl", "move"),
+            pair("^U/^D ^B/^F", "scroll"),
+            pair("g/G", "oldest/newest"),
+            pair("q", "back to live"),
+        ],
         Focus::Changes => vec![
             pair("↑↓", "file"),
             pair("PgUp/PgDn", "scroll"),

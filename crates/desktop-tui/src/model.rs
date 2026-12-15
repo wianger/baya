@@ -34,6 +34,8 @@ pub enum Focus {
     Decision,
     /// The focused terminal: every key but the prefix goes to it.
     Shell,
+    /// The focused terminal in copy mode: keys move over its frozen view.
+    Copy,
     /// The focused pane's changes.
     Changes,
     /// The focused pane, empty.
@@ -255,6 +257,16 @@ pub enum Effect {
     ShellInput {
         term: TermId,
         bytes: Vec<u8>,
+    },
+    /// Reads `count` history rows of `term`'s engine for `attach` from
+    /// `from`, numbered in `generation`; they come to
+    /// [`Desk::rows_read`].
+    TermRows {
+        term: TermId,
+        attach: u64,
+        generation: u64,
+        from: core_schema::term::RowId,
+        count: u16,
     },
     /// Searches the index; the answer comes to [`Desk::found`].
     Search {
@@ -564,6 +576,8 @@ pub struct Desk {
     pub starting: Option<PaneId>,
     /// The terminals shown, each watched while it shows.
     pub screens: BTreeMap<TermId, Shell>,
+    /// Copy mode, on one terminal at a time.
+    pub copying: Option<crate::copying::Copying>,
     /// Attachments so far: each new one is told apart from the last.
     attaches: u64,
     /// The search, while it is open.
@@ -645,6 +659,7 @@ impl Desk {
             terms_unavailable: None,
             starting: None,
             screens: BTreeMap::new(),
+            copying: None,
             attaches: 0,
             search: None,
             commands: None,
@@ -968,6 +983,7 @@ impl Desk {
                 }
                 _ => Focus::Timeline,
             },
+            Leaf::Terminal(t) if self.copying.as_ref().is_some_and(|c| c.term == t) => Focus::Copy,
             Leaf::Terminal(_) => Focus::Shell,
             Leaf::Changes(_) => Focus::Changes,
             Leaf::Empty => Focus::Blank,
@@ -1042,6 +1058,13 @@ impl Desk {
             })
             .collect();
         self.screens.retain(|term, _| visible.contains(term));
+        if self
+            .copying
+            .as_ref()
+            .is_some_and(|c| !self.screens.contains_key(&c.term))
+        {
+            self.copying = None;
+        }
         for term in visible {
             let Some(&created_ms) = self.starts.get(&term) else {
                 continue;
@@ -1203,6 +1226,7 @@ impl Desk {
     fn route(&mut self, key: KeyEvent) -> Vec<Effect> {
         match self.focus {
             Focus::Shell => return self.shell_key(key),
+            Focus::Copy => return self.copy_key(key),
             Focus::Search => return self.search_key(key),
             Focus::Commands => return self.commands_key(key),
             Focus::Troubles => return self.troubles_key(key),
@@ -2152,6 +2176,9 @@ impl Desk {
         let Some(shell) = self.screens.get_mut(&term).filter(|s| s.attach == attach) else {
             return false;
         };
+        if let Some(copying) = self.copying.as_mut().filter(|c| c.term == term) {
+            copying.live(&screen);
+        }
         shell.screen = Some(screen);
         shell.drawn = true;
         true
@@ -2262,5 +2289,82 @@ impl Search {
             asked: self.asked,
             query,
         }]
+    }
+}
+
+impl Desk {
+    /// Copy mode on the focused terminal's screen as it shows now; with
+    /// `page_up`, a page up at once.
+    pub(crate) fn enter_copy(&mut self, page_up: bool) -> Vec<Effect> {
+        let Some(term) = self.focused_term() else {
+            return Vec::new();
+        };
+        let Some((attach, screen)) = self.screen_of(term) else {
+            self.note = Some("Nothing shows in it yet to copy from.".to_owned());
+            return Vec::new();
+        };
+        let mut copying = crate::copying::Copying::new(term, attach, screen.clone());
+        if page_up {
+            copying.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        self.copying = Some(copying);
+        self.focus = Focus::Copy;
+        self.copy_rows()
+    }
+
+    fn copy_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(copying) = self.copying.as_mut() else {
+            self.keys_to_pane();
+            return Vec::new();
+        };
+        match copying.key(key) {
+            crate::copying::Step::Leave => {
+                self.copying = None;
+                self.keys_to_pane();
+                Vec::new()
+            }
+            crate::copying::Step::Unknown => {
+                self.note = Some("In copy mode: q or Escape goes back to the terminal.".to_owned());
+                Vec::new()
+            }
+            crate::copying::Step::Moved => self.copy_rows(),
+        }
+    }
+
+    /// The history copy mode needs next, if any.
+    fn copy_rows(&mut self) -> Vec<Effect> {
+        let Some(copying) = self.copying.as_mut() else {
+            return Vec::new();
+        };
+        let (term, attach) = (copying.term, copying.attach);
+        copying
+            .wants()
+            .map(|(generation, from, count)| Effect::TermRows {
+                term,
+                attach,
+                generation,
+                from,
+                count,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// History rows read for copy mode, or why not.
+    pub fn rows_read(
+        &mut self,
+        term: TermId,
+        attach: u64,
+        read: Result<core_schema::term::TermRows, core_schema::term::RowsRefused>,
+    ) -> Vec<Effect> {
+        let Some(copying) = self
+            .copying
+            .as_mut()
+            .filter(|c| c.term == term && c.attach == attach)
+        else {
+            return Vec::new();
+        };
+        copying.took(read);
+        self.copy_rows()
     }
 }

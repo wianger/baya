@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use core_ports::{TermPixels, TermProfile, VtEngine as _};
 use core_schema::ids::TermId;
-use core_schema::term::TermSnapshot;
+use core_schema::term::{RowId, RowsRefused, TermRows, TermSnapshot};
 use term_vt::{Config, GhosttyEngine};
 
 use crate::outer::Part;
@@ -41,6 +41,12 @@ pub enum Shown {
         attach: u64,
         screen: Box<TermSnapshot>,
     },
+    /// History rows asked for, or why they were not read.
+    Rows {
+        term: TermId,
+        attach: u64,
+        read: Result<TermRows, RowsRefused>,
+    },
     /// The pixels of an image part asked for, `None` once gone.
     Pixels {
         term: TermId,
@@ -59,6 +65,13 @@ enum In {
         attach: u64,
         part: Part,
     },
+    Rows {
+        term: TermId,
+        attach: u64,
+        generation: u64,
+        from: RowId,
+        count: u16,
+    },
 }
 
 /// The engines' thread; it ends once every handle is dropped.
@@ -70,14 +83,20 @@ impl Vt {
     ///
     /// # Errors
     /// The thread cannot be started.
+    /// Each engine keeps `scrollback` bytes of history.
     pub fn start(
         profile: TermProfile,
+        scrollback: usize,
         shown: impl Fn(Shown) + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let config = Config {
+            scrollback,
+            ..Config::new(profile)
+        };
         std::thread::Builder::new()
             .name("collie-vt".to_owned())
-            .spawn(move || run(&rx, profile, &shown))?;
+            .spawn(move || run(&rx, config, &shown))?;
         Ok(Self(tx))
     }
 
@@ -91,6 +110,18 @@ impl Vt {
     /// before attaching, so that no output comes for an engine unknown.
     pub fn keep(&self, which: BTreeMap<TermId, u64>) {
         let _ = self.0.send(In::Keep(which));
+    }
+
+    /// Asks for `count` history rows of `term`'s engine from `from`,
+    /// numbered in `generation`.
+    pub fn rows(&self, term: TermId, attach: u64, generation: u64, from: RowId, count: u16) {
+        let _ = self.0.send(In::Rows {
+            term,
+            attach,
+            generation,
+            from,
+            count,
+        });
     }
 
     /// Asks for the pixels of `part` of `term`'s screen.
@@ -152,14 +183,14 @@ impl Slot {
 }
 
 struct Engines<'a> {
-    profile: TermProfile,
+    config: Config,
     slots: BTreeMap<TermId, Slot>,
     shown: &'a dyn Fn(Shown),
 }
 
-fn run(rx: &Receiver<In>, profile: TermProfile, shown: &dyn Fn(Shown)) {
+fn run(rx: &Receiver<In>, config: Config, shown: &dyn Fn(Shown)) {
     let mut engines = Engines {
-        profile,
+        config,
         slots: BTreeMap::new(),
         shown,
     };
@@ -196,6 +227,26 @@ impl Engines<'_> {
                 }
             }
             In::Seen(seen) => self.seen(seen),
+            In::Rows {
+                term,
+                attach,
+                generation,
+                from,
+                count,
+            } => {
+                let read = match self
+                    .slots
+                    .get_mut(&term)
+                    .filter(|s| s.attach == attach)
+                    .and_then(|s| s.engine.as_mut())
+                {
+                    Some(engine) => engine.rows(generation, from, count),
+                    None => Err(RowsRefused::Unavailable(
+                        "its screen is no longer kept".to_owned(),
+                    )),
+                };
+                (self.shown)(Shown::Rows { term, attach, read });
+            }
             In::Pixels { term, attach, part } => {
                 if let Some(engine) = self
                     .slots
@@ -230,7 +281,7 @@ impl Engines<'_> {
                         // Rows of an earlier attachment are never taken
                         // for this one's.
                         generation: attach << 32,
-                        ..Config::new(self.profile)
+                        ..self.config
                     };
                     slot.engine = Some(GhosttyEngine::new(term, cols, rows, config));
                     slot.sized = Some(now);

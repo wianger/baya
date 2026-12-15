@@ -25,9 +25,13 @@ fn plumbing() -> Plumbing {
     let runtime = FakeTerminalRuntime::default();
     let (tx, heard) = mpsc::unbounded_channel();
     let tx = Mutex::new(tx);
-    let vt = Vt::start(term_herdr::PROFILE, move |shown| {
-        let _ = tx.lock().unwrap().send((Instant::now(), shown));
-    })
+    let vt = Vt::start(
+        term_herdr::PROFILE,
+        term_vt::DEFAULT_SCROLLBACK,
+        move |shown| {
+            let _ = tx.lock().unwrap().send((Instant::now(), shown));
+        },
+    )
     .unwrap();
     let (news_tx, news) = mpsc::unbounded_channel();
     let seen = vt.clone();

@@ -1,0 +1,314 @@
+//! Copy mode: a terminal's screen frozen, its history read in pages, a
+//! cursor over both; from the desk, keys never reach the program.
+
+use core_schema::ids::{StyleId, TermId};
+use core_schema::term::{
+    Cell, CellPx, CellWidth, Color, Cursor, CursorShape, History, Row, RowId, RowsRefused, Run,
+    Style, StyleEntry, TermModes, TermRows, TermSnapshot, Underline,
+};
+use desktop_tui::copying::{Copying, Step};
+use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::shells::News;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use testkit::contract::row_text;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn row(text: &str) -> Row {
+    Row {
+        runs: text
+            .chars()
+            .map(|c| Run {
+                cell: Cell {
+                    grapheme: c.to_string(),
+                    width: CellWidth::Narrow,
+                    style: StyleId(0),
+                },
+                count: 1,
+            })
+            .collect(),
+        wrapped: false,
+        links: Vec::new(),
+    }
+}
+
+fn plain() -> Vec<StyleEntry> {
+    vec![StyleEntry {
+        id: StyleId(0),
+        style: Style {
+            fg: Color::Default,
+            bg: Color::Default,
+            underline_color: Color::Default,
+            underline: Underline::None,
+            attrs: 0,
+        },
+    }]
+}
+
+/// A screen of `rows` rows reading `screen N`, row `top` its first, the
+/// history kept from `first`, numbered in `generation`.
+fn screen(generation: u64, first: u64, top: u64, rows: u16, modes: u32) -> TermSnapshot {
+    TermSnapshot {
+        term_id: TermId(1),
+        frame_no: 1,
+        cols: 20,
+        rows,
+        cursor: Cursor {
+            col: 2,
+            row: rows - 1,
+            visible: true,
+            blinking: false,
+            shape: CursorShape::Block,
+        },
+        modes: TermModes {
+            bits: modes,
+            kitty_keyboard: 0,
+        },
+        history: History {
+            generation,
+            first: RowId(first),
+            top: RowId(top),
+            image_rev: 0,
+        },
+        styles: plain(),
+        lines: (0..u64::from(rows))
+            .map(|i| row(&format!("screen {}", top + i)))
+            .collect(),
+        cell_px: CellPx {
+            width: 10,
+            height: 20,
+        },
+        images: Vec::new(),
+    }
+}
+
+/// History rows `from..from + count` reading `history N`.
+fn page(generation: u64, from: RowId, count: u16) -> TermRows {
+    TermRows {
+        generation,
+        from,
+        rows: (0..u64::from(count))
+            .map(|i| row(&format!("history {}", from.0 + i)))
+            .collect(),
+        styles: plain(),
+        images: Vec::new(),
+        image_rev: 0,
+    }
+}
+
+fn text_at(copying: &Copying, id: u64) -> Option<String> {
+    copying
+        .row(id)
+        .map(|(row, _)| row_text(row).trim_end().to_owned())
+}
+
+/// Reads every page copy mode asks for, as the engine would, history
+/// being rows `first..top`.
+fn serve(copying: &mut Copying, first: u64) {
+    while let Some((generation, from, count)) = copying.wants() {
+        let top = copying.frozen.history.top.0;
+        let from = RowId(from.0.max(first));
+        let count = u16::try_from((top - from.0).min(u64::from(count))).unwrap();
+        copying.took(Ok(page(generation, from, count)));
+    }
+}
+
+#[test]
+fn the_screen_is_frozen_and_history_read_above_it() {
+    let mut copying = Copying::new(TermId(1), 1, screen(7, 0, 1_000, 10, 0));
+    // The cursor where the terminal's was, the view on the screen.
+    assert_eq!(copying.cursor, (1_009, 2));
+    assert_eq!(copying.top, 1_000);
+    // Pages above the view are asked for, at most one at a time.
+    let (generation, from, count) = copying.wants().unwrap();
+    assert_eq!((generation, from), (7, RowId(800)));
+    assert_eq!(count, 200);
+    assert_eq!(copying.wants(), None);
+    copying.took(Ok(page(7, from, count)));
+    assert_eq!(text_at(&copying, 999).as_deref(), Some("history 999"));
+    assert_eq!(text_at(&copying, 1_000).as_deref(), Some("screen 1000"));
+
+    // A page up: the view and the cursor go up together.
+    assert_eq!(copying.key(key(KeyCode::PageUp)), Step::Moved);
+    assert_eq!((copying.top, copying.cursor.0), (992, 1_001));
+    // Live output goes on: counted, never spliced into the view.
+    copying.live(&screen(7, 0, 1_005, 10, 0));
+    assert_eq!(copying.newer, 5);
+    assert_eq!(text_at(&copying, 1_000).as_deref(), Some("screen 1000"));
+
+    // To the oldest row: everything above is read on the way.
+    assert_eq!(copying.key(key(KeyCode::Char('g'))), Step::Moved);
+    serve(&mut copying, 0);
+    assert_eq!((copying.top, copying.cursor.0), (0, 0));
+    assert_eq!(text_at(&copying, 0).as_deref(), Some("history 0"));
+    // Back to the newest, and out.
+    copying.key(key(KeyCode::Char('G')));
+    assert_eq!(copying.cursor.0, 1_009);
+    assert_eq!(copying.key(key(KeyCode::Char('q'))), Step::Leave);
+    assert_eq!(copying.key(key(KeyCode::Char('?'))), Step::Unknown);
+}
+
+#[test]
+fn keys_move_the_cursor_within_the_view_and_the_rows() {
+    let mut copying = Copying::new(TermId(1), 1, screen(1, 0, 100, 10, 0));
+    serve(&mut copying, 0);
+    copying.key(key(KeyCode::Char('H')));
+    assert_eq!(copying.cursor.0, 100);
+    copying.key(key(KeyCode::Char('L')));
+    assert_eq!(copying.cursor.0, 109);
+    copying.key(key(KeyCode::Char('M')));
+    assert_eq!(copying.cursor.0, 105);
+    copying.key(ctrl('u'));
+    assert_eq!((copying.top, copying.cursor.0), (95, 100));
+    copying.key(ctrl('d'));
+    assert_eq!((copying.top, copying.cursor.0), (100, 105));
+    // Below the screen's last row there is nothing.
+    copying.key(key(KeyCode::Char('j')));
+    copying.key(ctrl('f'));
+    assert_eq!((copying.top, copying.cursor.0), (100, 109));
+    // Columns: the line's first and last text, the row's edges.
+    copying.key(key(KeyCode::Char('$')));
+    assert_eq!(copying.cursor.1, 9);
+    copying.key(key(KeyCode::Char('0')));
+    assert_eq!(copying.cursor.1, 0);
+    copying.key(key(KeyCode::Char('h')));
+    assert_eq!(copying.cursor.1, 0);
+    for _ in 0..30 {
+        copying.key(key(KeyCode::Char('l')));
+    }
+    assert_eq!(copying.cursor.1, 19);
+}
+
+#[test]
+fn history_dropped_meanwhile_is_said_and_what_is_held_stays() {
+    let mut copying = Copying::new(TermId(1), 1, screen(3, 0, 500, 10, 0));
+    serve(&mut copying, 0);
+    copying.key(key(KeyCode::Char('g')));
+    serve(&mut copying, 0);
+    assert_eq!(copying.top, 0);
+    // The terminal drops rows below 450: the view goes to the oldest kept.
+    copying.live(&screen(3, 450, 520, 10, 0));
+    assert_eq!(copying.top, 450);
+    assert!(copying.said.as_deref().unwrap().contains("dropped"));
+    assert_eq!(copying.newer, 20);
+
+    // Asked for rows gone: the same, from the engine's answer.
+    let mut copying = Copying::new(TermId(1), 1, screen(3, 0, 500, 10, 0));
+    let (_, _, _) = copying.wants().unwrap();
+    copying.took(Err(RowsRefused::Outside(History {
+        generation: 3,
+        first: RowId(400),
+        top: RowId(505),
+        image_rev: 0,
+    })));
+    copying.key(key(KeyCode::Char('g')));
+    assert!(copying.cursor.0 >= 400);
+}
+
+#[test]
+fn history_numbered_again_is_read_no_further() {
+    let mut copying = Copying::new(TermId(1), 1, screen(3, 0, 500, 10, 0));
+    let (generation, from, count) = copying.wants().unwrap();
+    copying.took(Ok(page(generation, from, count)));
+    // Resized: another generation.
+    copying.live(&screen(4, 0, 480, 12, 0));
+    assert!(copying.said.as_deref().unwrap().contains("resized"));
+    assert_eq!(copying.wants(), None);
+    // What was held can still be read; nothing older.
+    copying.key(key(KeyCode::Char('g')));
+    assert_eq!(copying.cursor.0, 300);
+    assert_eq!(text_at(&copying, 300).as_deref(), Some("history 300"));
+    // A page of another generation is never taken.
+    let mut copying = Copying::new(TermId(1), 1, screen(3, 0, 500, 10, 0));
+    let (_, from, count) = copying.wants().unwrap();
+    copying.took(Ok(page(9, from, count)));
+    assert_eq!(text_at(&copying, 499), None);
+    assert_eq!(copying.wants(), None);
+}
+
+#[test]
+fn a_full_screen_program_has_only_its_screen() {
+    let mut copying = Copying::new(TermId(1), 1, screen(3, 0, 500, 10, TermModes::ALT_SCREEN));
+    assert_eq!(copying.wants(), None);
+    assert!(copying.said.is_some());
+    copying.key(key(KeyCode::Char('g')));
+    assert_eq!(copying.cursor.0, 500);
+    assert_eq!(text_at(&copying, 500).as_deref(), Some("screen 500"));
+}
+
+fn term_info() -> core_ports::TermInfo {
+    core_ports::TermInfo {
+        id: TermId(1),
+        created_ms: 1_700_000_000_001,
+        name: None,
+        argv: Vec::new(),
+        cwd: "/".to_owned(),
+        title: String::new(),
+        labels: std::collections::BTreeMap::new(),
+        cols: 20,
+        rows: 10,
+        status: None,
+        state: core_ports::TermState::Live,
+        pid: None,
+        foreground: None,
+    }
+}
+
+/// From the desk: the prefix and `[` freeze the focused terminal; keys
+/// move over it and none reach the program; the history it needs is
+/// asked of the engine; `q` gives the keys back.
+#[test]
+fn copy_mode_from_the_desk_takes_the_keys_until_left() {
+    let mut desk = Desk::default();
+    assert_eq!(
+        {
+            desk.key(ctrl('b'));
+            desk.key(key(KeyCode::Char('t')))
+        },
+        [Effect::RunShell { cwd: None }]
+    );
+    desk.terms_news(News::Started(term_info()));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    assert!(desk.screen(TermId(1), attach, screen(5, 0, 300, 10, 0)));
+    assert_eq!(desk.focus, Focus::Shell);
+
+    desk.key(ctrl('b'));
+    let asked = desk.key(key(KeyCode::Char('[')));
+    assert_eq!(desk.focus, Focus::Copy);
+    assert_eq!(
+        asked,
+        [Effect::TermRows {
+            term: TermId(1),
+            attach,
+            generation: 5,
+            from: RowId(100),
+            count: 200,
+        }]
+    );
+    // Its keys are copy mode's, never the program's.
+    assert_eq!(desk.key(key(KeyCode::Char('k'))), []);
+    assert_eq!(desk.copying.as_ref().unwrap().cursor.0, 308);
+    // The rows come; the next page is asked for once the view needs it.
+    assert_eq!(
+        desk.rows_read(TermId(1), attach, Ok(page(5, RowId(100), 200))),
+        []
+    );
+    // Live output while copying: the view stays.
+    assert!(desk.screen(TermId(1), attach, screen(5, 0, 303, 10, 0)));
+    assert_eq!(desk.copying.as_ref().unwrap().newer, 3);
+    assert_eq!(desk.key(key(KeyCode::Char('q'))), []);
+    assert_eq!(desk.focus, Focus::Shell);
+    assert!(desk.copying.is_none());
+
+    // Prefix PageUp: copy mode a page up at once.
+    desk.key(ctrl('b'));
+    desk.key(key(KeyCode::PageUp));
+    assert_eq!(desk.focus, Focus::Copy);
+    assert_eq!(desk.copying.as_ref().unwrap().top, 295);
+}

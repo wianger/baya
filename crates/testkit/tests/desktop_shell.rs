@@ -49,6 +49,13 @@ impl Loop {
                     rows: 12,
                 }),
                 Effect::ShellInput { term, bytes } => self.shells.input(term, bytes).unwrap(),
+                Effect::TermRows {
+                    term,
+                    attach,
+                    generation,
+                    from,
+                    count,
+                } => self.vt.rows(term, attach, generation, from, count),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
@@ -86,8 +93,17 @@ impl Loop {
     }
 
     /// The watched screen's lines as text, a line the terminal wrapped
-    /// joined up again as hc reads it.
+    /// joined up again as hc reads it; in copy mode, its view's.
     fn lines(&self) -> Vec<String> {
+        if let Some(copying) = &self.desk.copying {
+            return (copying.top..copying.top + u64::from(copying.height()))
+                .map(|id| {
+                    copying
+                        .row(id)
+                        .map_or_else(String::new, |(row, _)| row_text(row).trim_end().to_owned())
+                })
+                .collect();
+        }
         let Some(screen) = self
             .desk
             .focused_term()
@@ -146,6 +162,10 @@ impl Loop {
                 }) => {
                     self.desk.screen(term, attach, *screen);
                 }
+                Err(Shown::Rows { term, attach, read }) => {
+                    let effects = self.desk.rows_read(term, attach, read);
+                    self.carry_out(effects);
+                }
                 Err(Shown::Pixels { .. }) => {}
                 Ok(news) => {
                     let effects = self.desk.terms_news(news);
@@ -169,7 +189,7 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     let core = Isolated::start("desk");
     let (tx, news) = mpsc::unbounded_channel();
     let (shown_tx, shown) = mpsc::unbounded_channel();
-    let vt = Vt::start(term_herdr::PROFILE, move |s| {
+    let vt = Vt::start(term_herdr::PROFILE, term_vt::DEFAULT_SCROLLBACK, move |s| {
         let _ = shown_tx.send(s);
     })
     .unwrap();
@@ -206,4 +226,25 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     assert_eq!(run.lines(), Vec::<String>::new());
     run.prefixed('1');
     run.until_shown("desk-42", 2).await;
+
+    // Rows printed past the screen are read back in copy mode: the
+    // history hc seeded and the engine kept, paged from its thread.
+    run.typed(if cfg!(windows) {
+        "1..200 | % { \"row-$_\" }"
+    } else {
+        "for i in $(seq 200); do echo row-$i; done"
+    });
+    run.until_shown("row-200", 1).await;
+    run.prefixed('[');
+    assert_eq!(run.desk.focus, Focus::Copy);
+    // Scrolled off: only history has it.
+    assert!(!run.lines().iter().any(|l| l == "row-1"));
+    run.key(key(KeyCode::Char('g')));
+    run.until("row-1 read back from history", |lines| {
+        lines.iter().any(|l| l == "row-1")
+    })
+    .await;
+    // Nothing typed went to the shell meanwhile; q gives it the keys back.
+    run.key(key(KeyCode::Char('q')));
+    assert_eq!(run.desk.focus, Focus::Shell);
 }

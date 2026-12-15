@@ -53,9 +53,19 @@ pub(crate) fn pane(
     if let Some(why) = &ended {
         block = block.title_bottom(Line::from(format!(" {why} ")).fg(Color::Red));
     }
+    let copying = desk.copying.as_ref().filter(|c| c.term == term);
+    if let Some(copying) = copying {
+        let mut said = format!(" copy · {} newer · q: back to live ", copying.newer);
+        if let Some(note) = &copying.said {
+            said = format!(" {note}{said}");
+        }
+        block = block.title_bottom(Line::from(said).fg(Color::Yellow));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if let Some(screen) = shell.and_then(|s| s.screen.as_ref()) {
+    if let Some(copying) = copying {
+        paint_copying(frame.buffer_mut(), inner, copying);
+    } else if let Some(screen) = shell.and_then(|s| s.screen.as_ref()) {
         let shell = shell.expect("its screen");
         paint(frame.buffer_mut(), inner, screen);
         crate::outer::paint(frame.buffer_mut(), inner, screen, &shell.images);
@@ -107,16 +117,46 @@ fn style(s: &term::Style) -> Style {
 /// Paints `screen` into `area`, its top-left corner first; what does not
 /// fit is cut.
 pub fn paint(buffer: &mut Buffer, area: Rect, screen: &TermSnapshot) {
-    let styles: std::collections::HashMap<_, _> = screen
-        .styles
-        .iter()
-        .map(|entry| (entry.id, style(&entry.style)))
-        .collect();
+    let styles = styles_of(&screen.styles);
     for (y, row) in screen.lines.iter().enumerate() {
         let Ok(y) = u16::try_from(y) else { break };
         if y >= area.height {
             break;
         }
+        paint_row(buffer, area, y, row, &styles);
+    }
+}
+
+type Styles = std::collections::HashMap<core_schema::ids::StyleId, Style>;
+
+fn styles_of(entries: &[term::StyleEntry]) -> Styles {
+    entries
+        .iter()
+        .map(|entry| (entry.id, style(&entry.style)))
+        .collect()
+}
+
+/// Paints copy mode's view: its rows from the frozen screen and the
+/// history held, the cursor's cell shown reversed.
+pub fn paint_copying(buffer: &mut Buffer, area: Rect, copying: &crate::copying::Copying) {
+    for y in 0..area.height.min(copying.height()) {
+        let id = copying.top + u64::from(y);
+        if let Some((row, styles)) = copying.row(id) {
+            paint_row(buffer, area, y, row, &styles_of(styles));
+        }
+        if id == copying.cursor.0
+            && let Some(cell) = buffer.cell_mut((area.x + copying.cursor.1, area.y + y))
+            && copying.cursor.1 < area.width
+        {
+            let style = cell.style().add_modifier(Modifier::REVERSED);
+            cell.set_style(style);
+        }
+    }
+}
+
+/// Paints `row` as line `y` of `area`.
+fn paint_row(buffer: &mut Buffer, area: Rect, y: u16, row: &term::Row, styles: &Styles) {
+    {
         let mut x: u16 = 0;
         'row: for run in &row.runs {
             let cell_style = styles.get(&run.cell.style).copied().unwrap_or_default();

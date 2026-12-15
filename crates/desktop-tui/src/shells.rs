@@ -3,7 +3,7 @@
 //! terminal's VT engine in its own process, so collied plays no part.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,14 +15,15 @@ use core_schema::ids::TermId;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-/// The herdr core collied uses: `[terminal] hc` in `<root>/collie.toml`,
-/// else `hc` on `PATH`.
+/// The terminals as collied has them: `[terminal]` in
+/// `<root>/collie.toml` (its herdr core, `hc` on `PATH` unless named, and
+/// the history each keeps).
 ///
 /// # Errors
 /// The file is unreadable or invalid.
-pub fn hc(root: &Path) -> Result<PathBuf, String> {
+pub fn terminal(root: &Path) -> Result<collie_config::Terminal, String> {
     collie_config::Config::load(root)
-        .map(|config| config.terminal.hc)
+        .map(|config| config.terminal)
         .map_err(|e| e.to_string())
 }
 
@@ -30,6 +31,13 @@ pub fn hc(root: &Path) -> Result<PathBuf, String> {
 /// screen: past it, the terminal is read no further until the screen took
 /// some in, and hc holds the rest back.
 const OUTPUT_BUDGET: usize = 4 << 20;
+
+/// History rows (as the terminal shows them, wrapped) each attachment
+/// asks for: as collied's own terminals do.
+pub const SEED_LINES: u32 = 10_000;
+/// Attachments seeding their history at once; the rest wait their turn,
+/// in the order asked (the focused terminal first).
+const SEEDS_AT_ONCE: usize = 2;
 
 /// The most bytes typed into one terminal and not yet taken by it: past
 /// it, more is refused, said, never queued without end.
@@ -143,6 +151,7 @@ pub struct Shells<R> {
     runtime: Arc<R>,
     news: mpsc::UnboundedSender<News>,
     seen: SeenBy,
+    seeds: Arc<tokio::sync::Semaphore>,
     follow: AbortHandle,
     attached: BTreeMap<TermId, Attached>,
 }
@@ -180,6 +189,7 @@ where
             runtime,
             news,
             seen,
+            seeds: Arc::new(tokio::sync::Semaphore::new(SEEDS_AT_ONCE)),
             follow,
             attached: BTreeMap::new(),
         }
@@ -206,12 +216,17 @@ where
         };
         let runtime = self.runtime.clone();
         let (news, seen) = (self.news.clone(), self.seen.clone());
+        let seeds = Arc::clone(&self.seeds);
         let pump = tokio::spawn(async move {
-            let end = match runtime.attach(term, 0).await {
+            // Never closed: a turn always comes.
+            let Ok(turn) = seeds.acquire_owned().await else {
+                return;
+            };
+            let end = match runtime.attach(term, SEED_LINES).await {
                 Ok(attachment) if attachment.created_ms() != created_ms => {
                     Ended::Failed(format!("terminal {} is another terminal now", term.0))
                 }
-                Ok(attachment) => pump(term, attach, attachment, controls, &*seen).await,
+                Ok(attachment) => pump(term, attach, attachment, (controls, turn), &*seen).await,
                 Err(e) => Ended::of(&e),
             };
             let _ = news.send(News::Ended { term, attach, end });
@@ -298,9 +313,13 @@ async fn pump<A: core_ports::TermAttachment>(
     term: TermId,
     attach: u64,
     mut attachment: A,
-    mut controls: Controls,
+    (mut controls, turn): (Controls, tokio::sync::OwnedSemaphorePermit),
     seen: &(dyn Fn(Seen) + Send + Sync),
 ) -> Ended {
+    // Held while the history comes: until its output pauses, or for at
+    // most the longest a screen waits to show.
+    let mut turn = Some(turn);
+    let seeding = tokio::time::Instant::now();
     let budget = Arc::new(tokio::sync::Semaphore::new(OUTPUT_BUDGET));
     // Output read and waiting for room; the terminal is read no further
     // meanwhile, while typing goes on.
@@ -311,7 +330,13 @@ async fn pump<A: core_ports::TermAttachment>(
             .map_or(0, |(_, bytes)| bytes.len().min(OUTPUT_BUDGET));
         let room = Arc::clone(&budget)
             .acquire_many_owned(u32::try_from(share).expect("within the budget"));
+        if seeding.elapsed() >= crate::vt::SETTLE_MAX {
+            turn = None;
+        }
         tokio::select! {
+            () = tokio::time::sleep(crate::vt::QUIET), if turn.is_some() && waiting.is_none() => {
+                turn = None;
+            }
             held = room, if waiting.is_some() => {
                 let (repaint, bytes) = waiting.take().expect("waiting");
                 let output = Output { bytes, _held: held.expect("never closed") };

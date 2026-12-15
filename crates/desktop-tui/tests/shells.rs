@@ -399,23 +399,28 @@ fn a_screen_is_painted_cell_by_cell() {
 }
 
 #[test]
-fn the_herdr_core_is_collieds() {
+fn the_terminals_are_as_collied_has_them() {
     let root = tempfile::tempdir().unwrap();
-    let hc = |text: &str| {
+    let terminal = |text: &str| {
         std::fs::write(root.path().join("collie.toml"), text).unwrap();
-        desktop_tui::shells::hc(root.path())
+        desktop_tui::shells::terminal(root.path()).map(|t| (t.hc, t.scrollback_mib))
     };
     assert_eq!(
-        desktop_tui::shells::hc(root.path()),
-        Ok(std::path::PathBuf::from("hc"))
+        desktop_tui::shells::terminal(root.path()).map(|t| (t.hc, t.scrollback_mib)),
+        Ok((std::path::PathBuf::from("hc"), 8))
     );
     // The rest of the file is collied's to check.
     assert_eq!(
-        hc("[agents.a]\ncommand = [\"a\"]\n[terminal]\nhc = \"/opt/hc\"\n"),
-        Ok(std::path::PathBuf::from("/opt/hc"))
+        terminal(
+            "[agents.a]\ncommand = [\"a\"]\n[terminal]\nhc = \"/opt/hc\"\nscrollback_mib = 32\n"
+        ),
+        Ok((std::path::PathBuf::from("/opt/hc"), 32))
     );
-    assert_eq!(hc("[repos]\n"), Ok(std::path::PathBuf::from("hc")));
-    assert!(hc("[terminal]\nhc = 3\n").is_err());
+    assert_eq!(
+        terminal("[repos]\n"),
+        Ok((std::path::PathBuf::from("hc"), 8))
+    );
+    assert!(terminal("[terminal]\nhc = 3\n").is_err());
 }
 
 /// Output the screen has not taken in holds the terminal back past a few

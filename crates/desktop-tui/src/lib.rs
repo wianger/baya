@@ -13,6 +13,7 @@ pub mod changes;
 pub mod collied;
 pub mod commands;
 pub mod companions;
+pub mod copying;
 pub mod diff;
 pub mod feed;
 pub mod highlight;

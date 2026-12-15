@@ -77,7 +77,7 @@ fn main() -> ExitCode {
     // The same terminals collied uses, from the same configuration; a
     // configuration that does not read leaves the sessions readable, and
     // says why there are no terminals.
-    let hc = desktop_tui::shells::hc(&root);
+    let terms = desktop_tui::shells::terminal(&root);
     // Few blocking jobs at once: lookups, reads and encodes queue rather
     // than crowd the machine the agents work on.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -101,7 +101,7 @@ fn main() -> ExitCode {
     };
     let probed = probe();
     let modes = Modes::enter(probed.kitty_keys);
-    let result = runtime.block_on(run(&mut terminal, root, hc, probed));
+    let result = runtime.block_on(run(&mut terminal, root, terms, probed));
     // Closing waits for no lookup or read still going: their answers have
     // nowhere to go.
     runtime.shutdown_background();
@@ -347,7 +347,7 @@ const BLOCKING_AT_ONCE: usize = 8;
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     root: PathBuf,
-    hc: Result<PathBuf, String>,
+    terms: Result<collie_config::Terminal, String>,
     probed: outer::Probed,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::unbounded_channel::<Happened>();
@@ -397,9 +397,13 @@ async fn run(
         .iter()
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
-    let runtime = hc.map(|hc| {
+    // History each terminal keeps, as collied's own terminals do.
+    let scrollback = terms.as_ref().map_or(term_vt::DEFAULT_SCROLLBACK, |t| {
+        usize::try_from(t.scrollback_mib).map_or(usize::MAX, |mib| mib << 20)
+    });
+    let runtime = terms.map(|t| {
         HerdrRuntime::new(HcCommand {
-            program: hc,
+            program: t.hc,
             ..HcCommand::default()
         })
     });
@@ -408,7 +412,7 @@ async fn run(
         .map_or(term_herdr::PROFILE, HerdrRuntime::profile);
     let vt = {
         let tx = tx.clone();
-        Vt::start(profile, move |shown| {
+        Vt::start(profile, scrollback, move |shown| {
             let _ = tx.send(Happened::Shown(shown));
         })
         .map_err(|e| format!("cannot start the terminals' engines: {e}"))?
@@ -501,6 +505,10 @@ async fn run(
                     shells.detach(*term);
                 }
             }
+            // The focused terminal's history first.
+            let focused = desk.focused_term();
+            let mut wanted: Vec<_> = wanted.into_iter().collect();
+            wanted.sort_by_key(|(term, _)| Some(*term) != focused);
             for (term, (attach, created_ms)) in wanted {
                 if attached.get(&term) != Some(&attach) {
                     shells.attach(term, attach, created_ms);
@@ -658,6 +666,9 @@ async fn run(
                     }
                     Vec::new()
                 }
+                Happened::Shown(Shown::Rows { term, attach, read }) => {
+                    desk.rows_read(term, attach, read)
+                }
                 Happened::Shown(Shown::Pixels {
                     term,
                     attach: _,
@@ -706,6 +717,13 @@ async fn run(
                             desk.trouble_in(desktop_tui::troubles::Scope::Terminals, why);
                         }
                     }
+                    Effect::TermRows {
+                        term,
+                        attach,
+                        generation,
+                        from,
+                        count,
+                    } => vt.rows(term, attach, generation, from, count),
                     Effect::Save(text) => {
                         let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
                         tokio::task::spawn_blocking(move || {
@@ -892,24 +910,27 @@ impl Outside {
         }
     }
 
+    /// Looks at what a folder typed holds, off the loop.
+    fn look(&self, asked: u64, typed: String) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(Happened::Looked(
+                asked,
+                desktop_tui::lifecycle::look(&typed),
+            ));
+        });
+    }
+
     fn carry_out(&mut self, effect: Effect, links: &Links, desk: &mut Desk) {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
             Effect::Stop(session) => return self.stop(session, links, desk),
             Effect::Ask { asked, request } => return self.collied.ask(asked, request),
-            Effect::Look { asked, typed } => {
-                let tx = self.tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _ = tx.send(Happened::Looked(
-                        asked,
-                        desktop_tui::lifecycle::look(&typed),
-                    ));
-                });
-                return;
-            }
+            Effect::Look { asked, typed } => return self.look(asked, typed),
             // The loop carries these out itself.
             Effect::RunShell { .. }
             | Effect::ShellInput { .. }
+            | Effect::TermRows { .. }
             | Effect::Search { .. }
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)

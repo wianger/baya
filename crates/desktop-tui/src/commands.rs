@@ -30,6 +30,7 @@ pub enum Command {
     Search,
     Changes,
     NewShell,
+    Copy,
     NewSession,
     Import,
     Rename,
@@ -170,6 +171,12 @@ pub const TABLE: &[Entry] = &[
         chords: &[Char('t')],
         name: "This session's shell, or a new one in this folder",
         hint: Some("t shell"),
+    },
+    Entry {
+        command: Command::Copy,
+        chords: &[Char('['), Key(KeyCode::PageUp)],
+        name: "Copy mode: read back through the terminal and copy",
+        hint: None,
     },
     Entry {
         command: Command::NewSession,
@@ -330,6 +337,14 @@ impl Desk {
             }
             Command::Waiting if self.waiting_sessions().is_empty() => Some("no decision waits"),
             Command::NewShell if self.starting.is_some() => Some("a shell is starting"),
+            Command::Copy
+                if self
+                    .focused_term()
+                    .and_then(|t| self.screen_of(t))
+                    .is_none() =>
+            {
+                Some("no terminal screen in this pane")
+            }
             Command::NewShell if self.terms_unavailable.is_some() => {
                 Some("the terminals cannot be reached")
             }
@@ -431,6 +446,7 @@ impl Desk {
                 self.commands = Some(Commands::default());
             }
             Command::Quit => self.leave(),
+            Command::Copy => return self.enter_copy(false),
         }
         Vec::new()
     }
@@ -474,6 +490,10 @@ impl Desk {
             return Vec::new();
         }
         if let Some(entry) = entry_of(key) {
+            // Paging up, copy mode starts a page up.
+            if entry.command == Command::Copy && key.code == KeyCode::PageUp {
+                return self.enter_copy(true);
+            }
             return self.run(entry.command);
         }
         let label = match key.code {
