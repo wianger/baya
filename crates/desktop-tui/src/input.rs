@@ -9,18 +9,19 @@ use std::ops::Range;
 use core_schema::event::BlockContent;
 use core_schema::prompt::{FileRef, Part};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 /// The text over `range` (bytes) stands for `file`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
     pub range: Range<usize>,
     pub file: FileRef,
 }
 
 /// What the editor held: text, and the mentions in it in order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     pub text: String,
     pub mentions: Vec<Mention>,
@@ -123,6 +124,15 @@ impl Input {
         };
         self.cursor = 0;
         draft
+    }
+
+    /// What it holds, as a draft, leaving it as it is.
+    #[must_use]
+    pub fn draft(&self) -> Draft {
+        Draft {
+            text: self.text.clone(),
+            mentions: self.mentions.clone(),
+        }
     }
 
     /// Puts `draft` back before what it holds, a line between, the cursor

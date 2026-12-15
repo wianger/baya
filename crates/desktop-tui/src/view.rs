@@ -2,9 +2,10 @@
 
 use core_reducer::{PendingApproval, TimelineItem};
 use core_schema::event::{
-    BlockContent, Event, PlanBody, PlanStatus, Role, Severity, StateField, StateKey, ToolContent,
-    ToolStatus,
+    ApprovalKind, BlockContent, Event, PlanBody, PlanStatus, Role, Severity, StateField, StateKey,
+    ToolContent, ToolStatus,
 };
+use core_schema::ids::UnixMillis;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize as _};
@@ -162,6 +163,8 @@ fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
                 ("!", Color::Yellow)
             } else if tab.running().is_some() {
                 ("●", Color::Green)
+            } else if tab.interrupted() {
+                ("×", Color::Red)
             } else if tab.worker == Worker::Stopped {
                 ("·", Color::DarkGray)
             } else {
@@ -207,7 +210,13 @@ fn sessions(frame: &mut Frame, desk: &Desk, area: Rect) {
     let list = List::new(items)
         .block(
             Block::bordered()
-                .title(" Sessions ")
+                .title(match desk.waiting() {
+                    0 => Line::from(" Sessions "),
+                    n => Line::from(vec![
+                        Span::raw(" Sessions · "),
+                        Span::raw(format!("{n} waiting ")).fg(Color::Yellow),
+                    ]),
+                })
                 .border_style(border(desk.focus == Focus::Sessions)),
         )
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
@@ -307,8 +316,13 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
     let inner_width = area.width.saturating_sub(2).max(1);
     let input = tab.input.layout(usize::from(inner_width));
     let input_rows = input.rows.len().clamp(1, INPUT_ROWS);
-    let asking = tab.asking().map(|a| approval(a, tab, inner_width));
-    let asking_rows = asking.as_ref().map_or(0, |lines| lines.len() + 2);
+    let asking = tab.asking().map(|a| approval(a, desk.now, inner_width));
+    // The decision takes what it needs, up to three fifths of the pane;
+    // past that it scrolls.
+    let most = usize::from(area.height) * 3 / 5;
+    let asking_rows = asking
+        .as_ref()
+        .map_or(0, |a| (a.lines.len() + 2).min(most.max(3)));
     let [header, timeline, asking_area, input_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -318,26 +332,8 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
     .areas(area);
     frame.render_widget(Paragraph::new(self::header(tab, header.width)), header);
     self::timeline(frame, desk, tab, timeline, painter);
-    if let Some(lines) = asking {
-        // Its options are decided by number only when all of it shows.
-        if let Some(approval) = tab.asking()
-            && lines.len() + 2 <= usize::from(asking_area.height)
-        {
-            painter.offered = Some(crate::model::Offered {
-                session: tab.origin.session,
-                request: approval.request_id,
-                fence: approval.fence_epoch,
-                options: approval.context.options.len().min(9),
-            });
-        }
-        frame.render_widget(
-            Paragraph::new(lines).block(
-                Block::bordered()
-                    .title(" Decision needed ")
-                    .border_style(Style::new().fg(Color::Yellow)),
-            ),
-            asking_area,
-        );
+    if let Some(asked) = asking {
+        decision(frame, desk, tab, asked, asking_area, painter);
     }
     // The editor shows the rows around its cursor.
     let first = (input.cursor.0 + 1).saturating_sub(input_rows);
@@ -349,10 +345,19 @@ fn session(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut 
         .take(input_rows)
         .map(|(row, marks)| marked_row(row, marks))
         .collect();
-    let hint = match (tab.worker, tab.running()) {
-        (Worker::Stopped, _) => " No worker runs this session ",
-        (_, Some(_)) => " Steer the running turn · Alt+Enter queues ",
-        (_, None) => " Prompt ",
+    let hint = match (tab.gone, tab.worker, tab.running()) {
+        (true, ..) => " Deleted elsewhere · Enter copies this text ".to_owned(),
+        (false, Worker::Stopped, _) if tab.interrupted() => {
+            " No worker runs this session; its last turn was interrupted ".to_owned()
+        }
+        (false, Worker::Stopped, _) => " No worker runs this session ".to_owned(),
+        (false, _, Some(_)) => " Steer the running turn · Alt+Enter queues ".to_owned(),
+        (false, _, None) => " Prompt ".to_owned(),
+    };
+    let hint = match tab.sending() {
+        0 => hint,
+        1 => format!("{hint}· sending… "),
+        n => format!("{hint}· sending {n}… "),
     };
     let focused = desk.focus == Focus::Input;
     frame.render_widget(
@@ -538,7 +543,92 @@ fn header(tab: &Tab, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-fn approval(approval: &PendingApproval, tab: &Tab, width: u16) -> Vec<Line<'static>> {
+/// The decision shown in `tab`, laid out as `asked`, in `area`: whole when
+/// it fits, else a window that follows the cursor.
+fn decision(
+    frame: &mut Frame,
+    desk: &Desk,
+    tab: &Tab,
+    asked: Asked,
+    area: Rect,
+    painter: &mut Painter,
+) {
+    let Some(approval) = tab.asking() else {
+        return;
+    };
+    let rows = usize::from(area.height.saturating_sub(2));
+    let whole = asked.lines.len() <= rows;
+    // The option under the cursor always shows: the window follows it.
+    let cursor = asked.options.get(tab.choosing.option).copied().unwrap_or(0);
+    let top = if whole {
+        0
+    } else {
+        (cursor + 1).saturating_sub(rows)
+    };
+    if rows > 0 {
+        painter.offered = Some(crate::model::Offered {
+            session: tab.origin.session,
+            request: approval.request_id,
+            fence: approval.fence_epoch,
+            whole,
+        });
+    }
+    let focused = desk.focus == Focus::Decision;
+    let title = match tab.asking_place() {
+        Some((at, count)) if count > 1 => format!(" Decision {at} of {count} · ←→ "),
+        _ => " Decision needed ".to_owned(),
+    };
+    let lines: Vec<Line> = asked
+        .lines
+        .into_iter()
+        .enumerate()
+        .skip(top)
+        .take(rows)
+        .map(|(i, line)| {
+            if focused && i == cursor {
+                line.patch_style(Style::new().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            }
+        })
+        .collect();
+    let mut block = Block::bordered()
+        .title(title)
+        .border_style(Style::new().fg(Color::Yellow));
+    if !whole {
+        block = block.title_bottom(Line::from(" ↑↓ more ").right_aligned());
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// A decision laid out: its lines, and which line each option is on.
+struct Asked {
+    lines: Vec<Line<'static>>,
+    options: Vec<usize>,
+}
+
+/// What an option does, in a few words.
+fn kind(kind: &ApprovalKind) -> String {
+    match kind {
+        ApprovalKind::AllowOnce => "allow, this once".to_owned(),
+        ApprovalKind::AllowAlways => "allow from now on".to_owned(),
+        ApprovalKind::RejectOnce => "refuse, this once".to_owned(),
+        ApprovalKind::RejectAlways => "refuse from now on".to_owned(),
+        ApprovalKind::Other(other) => other.clone(),
+    }
+}
+
+/// How long until `until`, as of `now`, in words.
+fn left(now: UnixMillis, until: UnixMillis) -> Option<String> {
+    let ms = until.0.checked_sub(now.0)?;
+    Some(match ms / 1000 {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    })
+}
+
+fn approval(approval: &PendingApproval, now: UnixMillis, width: u16) -> Asked {
     let context = &approval.context;
     let mut lines = wrap(
         vec![Span::styled(context.title.clone(), Style::new().bold())],
@@ -552,25 +642,36 @@ fn approval(approval: &PendingApproval, tab: &Tab, width: u16) -> Vec<Line<'stat
             )],
             width,
         ));
-        lines.push(Line::from(format!("  in {}", command.cwd)).dim());
+        lines.extend(wrap(
+            vec![Span::raw(format!("in {}", command.cwd)).dim()],
+            width,
+        ));
     }
     if let Some(summary) = &context.summary {
         lines.extend(wrap(vec![Span::raw(summary.clone())], width));
     }
-    let mut options: Vec<Span> = Vec::new();
-    for (i, option) in context.options.iter().enumerate().take(9) {
-        options.push(Span::styled(
-            format!("{}", i + 1),
-            Style::new().fg(Color::Black).bg(Color::Yellow),
-        ));
-        options.push(Span::raw(format!(" {}   ", option.label)));
+    if context.expires_at.0 != u64::MAX {
+        let when = left(now, context.expires_at).map_or_else(
+            || "past its time".to_owned(),
+            |l| format!("answer within {l}"),
+        );
+        lines.push(Line::from(when).dim());
     }
-    let more = tab.view.pending_approvals.len().saturating_sub(1);
-    if more > 0 {
-        options.push(Span::raw(format!("({more} more waiting)")).dim());
+    let mut options = Vec::new();
+    for (i, option) in context.options.iter().enumerate() {
+        options.push(lines.len());
+        let number = if i < 9 {
+            format!(" {} ", i + 1)
+        } else {
+            "   ".to_owned()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(number, Style::new().fg(Color::Black).bg(Color::Yellow)),
+            Span::raw(format!(" {}", option.label)),
+            Span::raw(format!("  {}", kind(&option.kind))).dim(),
+        ]));
     }
-    lines.extend(wrap(options, width));
-    lines
+    Asked { lines, options }
 }
 
 fn timeline(frame: &mut Frame, desk: &Desk, tab: &Tab, area: Rect, painter: &mut Painter) {
@@ -966,14 +1067,18 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Shell => "Keys go to the terminal · Ctrl+] back to the list",
         Focus::Search => "Type to search every session · ↑↓ choose · Enter open · Esc close",
         Focus::Changes => "↑↓ file · PgUp/PgDn ^u/^d scroll · r list again · Esc close",
+        Focus::Decision => "↑↓ option · Enter decide · ←→ other decisions · Esc timeline",
     };
     if desk.focus == Focus::Shell {
         frame.render_widget(Paragraph::new(Line::from(hints).dim()), area);
         return;
     }
     let mut spans = vec![Span::raw(hints)];
-    if desk.tab().and_then(Tab::asking).is_some() {
+    if desk.tab().and_then(Tab::asking).is_some() && desk.focus != Focus::Decision {
         spans.push(Span::raw(" · Alt+1–9 decide").fg(Color::Yellow));
+    }
+    if desk.waiting() > 0 {
+        spans.push(Span::raw(" · Ctrl+O waiting").fg(Color::Yellow));
     }
     if desk.tab().and_then(Tab::running).is_some() {
         spans.push(Span::raw(" · Ctrl+C stop"));

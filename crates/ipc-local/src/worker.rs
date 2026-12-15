@@ -48,6 +48,14 @@ pub struct Link {
 }
 
 impl Link {
+    /// A link whose connection has already ended: every call says the
+    /// worker is gone.
+    #[must_use]
+    pub fn closed() -> Self {
+        let (tx, _) = mpsc::unbounded_channel();
+        Self { tx }
+    }
+
     /// Sends `request` and waits for the worker's answer.
     ///
     /// # Errors

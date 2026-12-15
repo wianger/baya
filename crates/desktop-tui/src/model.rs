@@ -9,7 +9,7 @@ use core_reducer::keys::{self, Key, Mods};
 use core_reducer::{LiveOutcome, PendingApproval, Session, SessionView, TimelineItem, TurnStatus};
 use core_schema::event::{Event, StateField, StateKey};
 use core_schema::ids::TermId;
-use core_schema::ids::{SessionId, ToolCallId, TurnId, UnixMillis};
+use core_schema::ids::{PromptId, SessionId, ToolCallId, TurnId, UnixMillis};
 use core_schema::live::LiveBody;
 use core_schema::term::TermSnapshot;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -32,6 +32,8 @@ pub enum Focus {
     Search,
     /// A session's changes.
     Changes,
+    /// The decision shown in the selected session.
+    Decision,
 }
 
 /// The most hits a search shows.
@@ -109,14 +111,24 @@ pub enum TermPick {
     Gone(usize),
 }
 
-/// The decision the view last showed whole: digits decide it, and only it.
+/// The decision the view showed at the last frame: only it is decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offered {
     pub session: SessionId,
     pub request: core_schema::ids::RequestId,
     pub fence: core_schema::ids::FenceEpoch,
-    /// How many of its options were drawn, numbered from 1.
-    pub options: usize,
+    /// Whether all of it showed, so its numbers did: digits decide only
+    /// then. The option under the cursor always showed.
+    pub whole: bool,
+}
+
+/// Which decision a session shows, and where in it the cursor is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choosing {
+    /// The request shown, while it waits; otherwise the one waiting
+    /// longest.
+    pub request: Option<core_schema::ids::RequestId>,
+    pub option: usize,
 }
 
 /// The terminal being watched.
@@ -144,10 +156,13 @@ pub enum Worker {
 /// Something to be done outside the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Starts a turn, or queues `draft` for the next one.
+    /// Starts a turn, or queues `draft` for the next one. `again`: the ID
+    /// it was sent under before, when that may have reached the worker, so
+    /// the worker takes it at most once.
     Prompt {
         session: SessionId,
         draft: Draft,
+        again: Option<PromptId>,
     },
     /// Adds `draft` to the running `turn`.
     Steer {
@@ -212,6 +227,9 @@ pub struct Tab {
     /// The reduced view, rebuilt whenever the session changes.
     pub view: SessionView,
     pub worker: Worker,
+    /// Which time the desktop follows its worker: what an older follow
+    /// says late is not taken.
+    follow: Option<u64>,
     /// When anything last happened in it, as far as the desktop knows.
     pub touched: UnixMillis,
     pub input: Input,
@@ -225,6 +243,14 @@ pub struct Tab {
     /// Deleted elsewhere while its editor held text: kept, read-only, so
     /// the text is neither lost nor sent to another session.
     pub gone: bool,
+    /// What was sent and not yet answered, oldest first: answers come in
+    /// the order sent.
+    in_flight: std::collections::VecDeque<Draft>,
+    /// The decision shown, and its cursor.
+    pub choosing: Choosing,
+    /// A prompt that may or may not have reached the worker, and the ID it
+    /// went under: sent again unchanged, it goes under that ID.
+    unknown: Option<(PromptId, Draft)>,
 }
 
 /// What can be folded.
@@ -244,12 +270,16 @@ impl Tab {
             reduced,
             view,
             worker: Worker::Stopped,
+            follow: None,
             touched,
             input: Input::default(),
             cursor: None,
             within: 0,
             unfolded: BTreeSet::new(),
             gone: false,
+            in_flight: std::collections::VecDeque::new(),
+            choosing: Choosing::default(),
+            unknown: None,
         }
     }
 
@@ -288,6 +318,12 @@ impl Tab {
         }
     }
 
+    /// How many of what was sent are not yet answered.
+    #[must_use]
+    pub fn sending(&self) -> usize {
+        self.in_flight.len()
+    }
+
     /// The session's title, or what it was first asked.
     #[must_use]
     pub fn title(&self) -> String {
@@ -313,18 +349,61 @@ impl Tab {
             .unwrap_or_default()
     }
 
+    /// The turn its worker runs. A turn the log left open with no worker
+    /// running it was interrupted, and runs no more.
     #[must_use]
     pub fn running(&self) -> Option<TurnId> {
         match self.view.turn {
-            TurnStatus::Running(turn) => Some(turn),
-            TurnStatus::Idle { .. } => None,
+            TurnStatus::Running(turn) if self.worker != Worker::Stopped => Some(turn),
+            _ => None,
         }
     }
 
-    /// The approval waiting longest.
+    /// A turn the log left open with no worker running it.
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.worker == Worker::Stopped && matches!(self.view.turn, TurnStatus::Running(_))
+    }
+
+    /// The decision shown: the one chosen while it waits, else the one
+    /// waiting longest; none unless a worker can take the answer.
     #[must_use]
     pub fn asking(&self) -> Option<&PendingApproval> {
-        self.view.pending_approvals.first()
+        if self.worker == Worker::Stopped {
+            return None;
+        }
+        let pending = &self.view.pending_approvals;
+        self.choosing
+            .request
+            .and_then(|r| pending.iter().find(|a| a.request_id == r))
+            .or_else(|| pending.first())
+    }
+
+    /// Which of its waiting decisions is shown, from 1, and how many wait.
+    #[must_use]
+    pub fn asking_place(&self) -> Option<(usize, usize)> {
+        let shown = self.asking()?;
+        let pending = &self.view.pending_approvals;
+        let at = pending
+            .iter()
+            .position(|a| a.request_id == shown.request_id)?;
+        Some((at + 1, pending.len()))
+    }
+
+    /// Shows the next (`on`) or previous waiting decision.
+    fn turn_decision(&mut self, on: bool) {
+        let Some((at, count)) = self.asking_place() else {
+            return;
+        };
+        let next = if on {
+            at % count
+        } else {
+            (at + count - 2) % count
+        };
+        self.choosing = Choosing {
+            request: Some(self.view.pending_approvals[next].request_id),
+            option: 0,
+        };
     }
 
     fn refresh(&mut self) {
@@ -392,10 +471,17 @@ pub struct Desk {
     pub troubles: Vec<String>,
     /// How the timeline's cursor item lay at the last frame.
     pub shown: Option<Shown>,
-    /// The decision shown whole at the last frame.
+    /// The decision shown at the last frame.
     pub offered: Option<Offered>,
+    /// The time, as of the last thing that happened.
+    pub now: UnixMillis,
     /// Decisions sent and not yet gone from the session: not sent twice.
     deciding: BTreeSet<core_schema::ids::RequestId>,
+    /// Text kept when the desk last closed, for sessions not yet read.
+    restoring: BTreeMap<SessionId, crate::kept::Typed>,
+    /// Ctrl+Q was pressed while something was being sent: pressed again,
+    /// the desk closes anyway.
+    leaving: bool,
     pub quit: bool,
 }
 
@@ -441,7 +527,10 @@ impl Default for Desk {
             troubles: Vec::new(),
             shown: None,
             offered: None,
+            now: UnixMillis(0),
             deciding: BTreeSet::new(),
+            restoring: BTreeMap::new(),
+            leaving: false,
             quit: false,
         }
     }
@@ -494,6 +583,57 @@ impl Desk {
         self.troubles.push(what);
     }
 
+    /// What the feed said of a session's worker.
+    fn worker_update(&mut self, update: Update) {
+        match update {
+            Update::Live {
+                session,
+                generation,
+                ..
+            } => {
+                if let Some(tab) = self.tabs.get_mut(&session) {
+                    tab.worker = Worker::Joining;
+                    tab.follow = Some(generation);
+                }
+            }
+            Update::CaughtUp {
+                session,
+                generation,
+            } => {
+                if let Some(tab) = self
+                    .tabs
+                    .get_mut(&session)
+                    .filter(|t| t.follow == Some(generation))
+                {
+                    tab.worker = Worker::Live;
+                }
+            }
+            Update::Stopped {
+                session,
+                generation,
+                why,
+            } => {
+                let Some(tab) = self
+                    .tabs
+                    .get_mut(&session)
+                    .filter(|t| t.follow.is_none_or(|f| f == generation))
+                else {
+                    return;
+                };
+                tab.worker = Worker::Stopped;
+                tab.follow = None;
+                // What it streamed and never persisted goes with it.
+                tab.reduced = std::mem::take(&mut tab.reduced).without_live();
+                tab.refresh();
+                if let Some(why) = why {
+                    let title = tab.title();
+                    self.trouble(format!("“{title}”: {why}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Takes in what the feed said at `now`.
     pub fn update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
         match update {
@@ -506,6 +646,7 @@ impl Desk {
                 let touched = loaded.touched;
                 self.tabs
                     .insert(session, Tab::new(loaded.origin, reduced, touched));
+                self.restore_into(session);
                 if self.selected.is_none() {
                     self.selected = self.order().first().copied();
                 }
@@ -533,25 +674,22 @@ impl Desk {
                     ));
                 }
             }
-            Update::Live { session, .. } => {
-                if let Some(tab) = self.tabs.get_mut(&session) {
-                    tab.worker = Worker::Joining;
-                }
+            update @ (Update::Live { .. } | Update::CaughtUp { .. } | Update::Stopped { .. }) => {
+                self.worker_update(update);
             }
-            Update::CaughtUp(session) => {
-                if let Some(tab) = self.tabs.get_mut(&session) {
-                    tab.worker = Worker::Live;
-                }
-            }
-            Update::Stopped(session) => {
-                if let Some(tab) = self.tabs.get_mut(&session) {
-                    tab.worker = Worker::Stopped;
-                }
-            }
-            Update::Said { session, body } => {
+            Update::Said {
+                session,
+                generation,
+                body,
+            } => {
                 let Some(tab) = self.tabs.get_mut(&session) else {
                     return Vec::new();
                 };
+                // Live text of an older follow is not this one's; events
+                // persisted are the log's, whoever brings them.
+                if !matches!(*body, LiveBody::Event(_)) && tab.follow != Some(generation) {
+                    return Vec::new();
+                }
                 let reduced = std::mem::take(&mut tab.reduced);
                 let mut effects = Vec::new();
                 tab.reduced = match *body {
@@ -585,6 +723,7 @@ impl Desk {
                 return effects;
             }
             Update::Trouble(what) => self.trouble(what),
+            Update::Scanned => return self.restored(),
         }
         Vec::new()
     }
@@ -604,6 +743,21 @@ impl Desk {
         effects
     }
 
+    /// Closes the desk; while something is being sent, only when asked
+    /// twice (what was being sent is kept either way).
+    pub(crate) fn leave(&mut self) {
+        let sending: usize = self.tabs.values().map(Tab::sending).sum();
+        if sending == 0 || self.leaving {
+            self.quit = true;
+            return;
+        }
+        self.leaving = true;
+        self.trouble(format!(
+            "{sending} sent and not yet answered; Ctrl+Q again closes anyway, and it comes \
+             back into its input next time"
+        ));
+    }
+
     /// Deleted sessions whose kept text is gone, and that are not shown.
     fn prune_gone(&mut self) {
         let selected = self.selected;
@@ -613,8 +767,6 @@ impl Desk {
 
     /// Where a key goes: to the one thing shown that has the keys.
     fn route(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.focus == Focus::Shell {
             return self.shell_key(key);
         }
@@ -624,70 +776,21 @@ impl Desk {
         if self.focus == Focus::Changes {
             return self.changes_key(key);
         }
+        if self.focus == Focus::Decision && self.pane == Pane::Agents {
+            if self.tab().and_then(Tab::asking).is_none() {
+                self.focus = Focus::Timeline;
+            } else if let Some(effects) = self.decision_key(key) {
+                return effects;
+            }
+        }
         if self.focus == Focus::Input
             && self.picker.is_some()
             && let Some(effects) = self.picker_key(key)
         {
             return effects;
         }
-        match key.code {
-            KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
-                self.search.get_or_insert_with(|| Search {
-                    // Answers to a search closed before never match.
-                    asked: self.asked,
-                    answered: self.asked,
-                    ..Search::default()
-                });
-                self.focus = Focus::Search;
-                return Vec::new();
-            }
-            KeyCode::Char('g') if ctrl && self.pane == Pane::Agents => return self.open_changes(),
-            KeyCode::Char('t') if ctrl => {
-                (self.pane, self.focus) = match self.pane {
-                    Pane::Agents => (Pane::Terminals, Focus::Terminals),
-                    Pane::Terminals => (Pane::Agents, Focus::Sessions),
-                };
-                return Vec::new();
-            }
-            KeyCode::Char('q') if ctrl => {
-                self.quit = true;
-                return Vec::new();
-            }
-            KeyCode::Char('c') if ctrl && self.pane == Pane::Agents => return self.cancel(),
-            KeyCode::Tab | KeyCode::BackTab if self.pane == Pane::Terminals => {
-                if self.shell.as_ref().is_some_and(|s| s.ended.is_none()) {
-                    self.focus = Focus::Shell;
-                }
-                return Vec::new();
-            }
-            KeyCode::Tab => {
-                self.focus = match self.focus {
-                    Focus::Sessions => Focus::Timeline,
-                    Focus::Timeline => Focus::Input,
-                    _ => Focus::Sessions,
-                };
-                return Vec::new();
-            }
-            KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Sessions => Focus::Input,
-                    Focus::Timeline => Focus::Sessions,
-                    _ => Focus::Timeline,
-                };
-                return Vec::new();
-            }
-            KeyCode::Char(digit @ '1'..='9')
-                if self.pane == Pane::Agents && (alt || self.focus != Focus::Input) =>
-            {
-                // A held key decides nothing more.
-                if key.kind == KeyEventKind::Repeat {
-                    return Vec::new();
-                }
-                if let Some(effects) = self.decide(digit) {
-                    return effects;
-                }
-            }
-            _ => {}
+        if let Some(effects) = self.desk_key(key) {
+            return effects;
         }
         match self.focus {
             Focus::Sessions => self.sessions_key(key),
@@ -701,7 +804,143 @@ impl Desk {
             Focus::Shell => self.shell_key(key),
             Focus::Search => self.search_key(key),
             Focus::Changes => self.changes_key(key),
+            Focus::Decision => Vec::new(),
         }
+    }
+
+    /// The desk's own keys, whatever has the rest: `None` for one it does
+    /// not take.
+    fn desk_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let effects = match key.code {
+            KeyCode::Char('f') if ctrl && self.pane == Pane::Agents => {
+                self.search.get_or_insert_with(|| Search {
+                    // Answers to a search closed before never match.
+                    asked: self.asked,
+                    answered: self.asked,
+                    ..Search::default()
+                });
+                self.focus = Focus::Search;
+                Vec::new()
+            }
+            KeyCode::Char('g') if ctrl && self.pane == Pane::Agents => self.open_changes(),
+            KeyCode::Char('t') if ctrl => {
+                (self.pane, self.focus) = match self.pane {
+                    Pane::Agents => (Pane::Terminals, Focus::Terminals),
+                    Pane::Terminals => (Pane::Agents, Focus::Sessions),
+                };
+                Vec::new()
+            }
+            KeyCode::Char('q') if ctrl => {
+                self.leave();
+                Vec::new()
+            }
+            // To the decision that runs out first, wherever it is.
+            KeyCode::Char('o') if ctrl => {
+                self.go_to_waiting();
+                Vec::new()
+            }
+            // In an editor holding text, Ctrl+C stops nothing.
+            KeyCode::Char('c')
+                if ctrl
+                    && self.pane == Pane::Agents
+                    && !(self.focus == Focus::Input
+                        && self.tab().is_some_and(|t| !t.input.is_empty())) =>
+            {
+                self.cancel()
+            }
+            KeyCode::Tab | KeyCode::BackTab if self.pane == Pane::Terminals => {
+                if self.shell.as_ref().is_some_and(|s| s.ended.is_none()) {
+                    self.focus = Focus::Shell;
+                }
+                Vec::new()
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let asking = self.tab().and_then(Tab::asking).is_some();
+                let mut ring = vec![Focus::Sessions, Focus::Timeline];
+                if asking {
+                    ring.push(Focus::Decision);
+                }
+                ring.push(Focus::Input);
+                let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+                let step = if key.code == KeyCode::Tab {
+                    1
+                } else {
+                    ring.len() - 1
+                };
+                self.focus = ring[(at + step) % ring.len()];
+                Vec::new()
+            }
+            KeyCode::Char(digit @ '1'..='9')
+                if self.pane == Pane::Agents && (alt || self.focus != Focus::Input) =>
+            {
+                // A held key decides nothing more.
+                if key.kind == KeyEventKind::Repeat {
+                    Vec::new()
+                } else {
+                    self.decide(digit)?
+                }
+            }
+            _ => return None,
+        };
+        Some(effects)
+    }
+
+    /// Shows the session whose decision runs out first, its decision under
+    /// the keys; nothing moves when none waits.
+    fn go_to_waiting(&mut self) {
+        let oldest = self
+            .tabs
+            .iter()
+            .filter_map(|(id, tab)| {
+                let asking = tab.asking()?;
+                Some((asking.context.expires_at, *id))
+            })
+            .min();
+        let Some((_, session)) = oldest else {
+            self.trouble("no decision is waiting".to_owned());
+            return;
+        };
+        self.pane = Pane::Agents;
+        self.search = None;
+        self.changes = None;
+        self.selected = Some(session);
+        self.focus = Focus::Decision;
+    }
+
+    /// How many sessions wait for a decision.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.tabs.values().filter(|t| t.asking().is_some()).count()
+    }
+
+    /// A key while a decision has the keys: moving through its options and
+    /// its fellow decisions, or deciding; `None` for one it does not take.
+    fn decision_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let tab = self.tab_mut()?;
+        let options = tab.asking()?.context.options.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                tab.choosing.option = tab.choosing.option.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                tab.choosing.option = (tab.choosing.option + 1).min(options.saturating_sub(1));
+            }
+            KeyCode::Left | KeyCode::Char('h') => tab.turn_decision(false),
+            KeyCode::Right | KeyCode::Char('l') => tab.turn_decision(true),
+            KeyCode::Esc => self.focus = Focus::Timeline,
+            KeyCode::Enter if key.kind != KeyEventKind::Repeat => {
+                let option = tab.choosing.option;
+                return Some(self.decide_option(option, false));
+            }
+            KeyCode::Char(digit @ '1'..='9') if key.kind != KeyEventKind::Repeat => {
+                let option = usize::try_from(digit.to_digit(10)?).ok()? - 1;
+                return Some(self.decide_option(option, true));
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
     }
 
     /// Text pasted into the terminal: it goes where keys go, and only to
@@ -861,28 +1100,52 @@ impl Desk {
         }
     }
 
-    /// Picks option `digit` of the decision shown: only one drawn whole at
-    /// the last frame, still the one waiting longest, and not sent already.
+    /// Picks option `digit` of the decision shown.
     fn decide(&mut self, digit: char) -> Option<Vec<Effect>> {
-        let tab = self.tab()?;
-        let approval = tab.asking()?;
-        let offered = self.offered.as_ref().filter(|o| {
+        let index = usize::try_from(digit.to_digit(10)?).ok()?.checked_sub(1)?;
+        self.tab()?.asking()?;
+        Some(self.decide_option(index, true))
+    }
+
+    /// Picks option `index` of the decision shown: only one the last frame
+    /// showed (whole, when picked by its number), not past its time, and
+    /// not sent already.
+    fn decide_option(&mut self, index: usize, by_number: bool) -> Vec<Effect> {
+        let now = self.now;
+        let Some(tab) = self.tab() else {
+            return Vec::new();
+        };
+        let Some(approval) = tab.asking() else {
+            return Vec::new();
+        };
+        let shown = self.offered.as_ref().is_some_and(|o| {
             o.session == tab.origin.session
                 && o.request == approval.request_id
                 && o.fence == approval.fence_epoch
-        })?;
-        let index = usize::try_from(digit.to_digit(10)?).ok()?.checked_sub(1)?;
-        if index >= offered.options || self.deciding.contains(&approval.request_id) {
-            return Some(Vec::new());
+                && (o.whole || !by_number)
+        });
+        if !shown || self.deciding.contains(&approval.request_id) {
+            return Vec::new();
         }
-        let option = approval.context.options.get(index)?.id.clone();
-        let (session, approval) = (tab.origin.session, approval.clone());
+        let Some(option) = approval.context.options.get(index) else {
+            return Vec::new();
+        };
+        if now >= approval.context.expires_at {
+            self.trouble("that decision is past its time".to_owned());
+            return Vec::new();
+        }
+        let (session, approval, option) = (tab.origin.session, approval.clone(), option.id.clone());
         self.deciding.insert(approval.request_id);
-        Some(vec![Effect::Resolve {
+        vec![Effect::Resolve {
             session,
             approval,
             option,
-        }])
+        }]
+    }
+
+    /// The time is `now`.
+    pub fn tick(&mut self, now: UnixMillis) {
+        self.now = now;
     }
 
     fn sessions_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -988,14 +1251,25 @@ impl Desk {
                 }
                 let session = tab.origin.session;
                 let draft = tab.input.take();
+                let unknown = tab.unknown.take();
                 let effect = match tab.running() {
                     Some(turn) if !alt => Effect::Steer {
                         session,
                         turn,
                         draft,
                     },
-                    _ => Effect::Prompt { session, draft },
+                    _ => Effect::Prompt {
+                        again: unknown.filter(|(_, d)| *d == draft).map(|(id, _)| id),
+                        session,
+                        draft,
+                    },
                 };
+                match &effect {
+                    Effect::Prompt { draft, .. } | Effect::Steer { draft, .. } => {
+                        tab.in_flight.push_back(draft.clone());
+                    }
+                    _ => {}
+                }
                 tab.cursor = None;
                 return vec![effect];
             }
@@ -1011,7 +1285,7 @@ impl Desk {
             return Vec::new();
         };
         match key.code {
-            KeyCode::Char('q') if ctrl => self.quit = true,
+            KeyCode::Char('q') if ctrl => self.leave(),
             KeyCode::Esc => {
                 self.search = None;
                 self.focus = Focus::Sessions;
@@ -1062,16 +1336,117 @@ impl Desk {
     /// What was typed for `session` and sent was not taken (`why`): it
     /// goes back into that session's input, before anything typed since,
     /// so nothing typed is lost.
-    pub fn unsent(&mut self, session: SessionId, draft: Draft, why: &str) -> Vec<Effect> {
+    ///
+    /// `unknown`: the prompt went under this ID and the worker went before
+    /// answering, so it may have been taken; sent again unchanged, it goes
+    /// under the same ID and the worker takes it at most once.
+    pub fn unsent(
+        &mut self,
+        session: SessionId,
+        draft: Draft,
+        why: &str,
+        unknown: Option<PromptId>,
+    ) -> Vec<Effect> {
         if let Some(tab) = self.tabs.get_mut(&session) {
+            tab.in_flight.pop_front();
+            let said = if let Some(id) = unknown {
+                tab.unknown = Some((id, draft.clone()));
+                format!(
+                    "maybe not sent ({why}); it is back in the input, and sent again \
+                     unchanged it is taken at most once"
+                )
+            } else {
+                format!("not sent, back in the input: {why}")
+            };
             tab.input.put_back(draft);
-            self.trouble(format!("not sent, back in the input: {why}"));
+            self.trouble(said);
             return Vec::new();
         }
         self.trouble(format!(
             "not sent, and its session is gone: the text is on the clipboard ({why})"
         ));
         vec![Effect::Copy(draft.text)]
+    }
+
+    /// What was sent for `session` was taken.
+    pub fn delivered(&mut self, session: SessionId) {
+        if let Some(tab) = self.tabs.get_mut(&session) {
+            tab.in_flight.pop_front();
+        }
+    }
+
+    /// What the desk keeps if it closes now: each session's text, typed
+    /// and being sent, and text kept for sessions not yet read.
+    #[must_use]
+    pub fn kept(&self) -> crate::kept::Kept {
+        let mut sessions: Vec<(SessionId, crate::kept::Typed)> = self
+            .tabs
+            .iter()
+            .map(|(id, tab)| {
+                (
+                    *id,
+                    crate::kept::Typed {
+                        draft: tab.input.draft(),
+                        sending: tab.in_flight.iter().cloned().collect(),
+                    },
+                )
+            })
+            .chain(
+                self.restoring
+                    .iter()
+                    .map(|(id, typed)| (*id, typed.clone())),
+            )
+            .filter(|(_, typed)| !typed.draft.text.is_empty() || !typed.sending.is_empty())
+            .collect();
+        sessions.sort_by_key(|(id, _)| *id);
+        crate::kept::Kept { sessions }
+    }
+
+    /// Takes back what the desk kept when it last closed: each session's
+    /// text goes into its editor once its log is read.
+    pub fn restore(&mut self, kept: crate::kept::Kept) {
+        self.restoring.extend(kept.sessions);
+    }
+
+    /// Puts what was kept for `session` into its editor.
+    fn restore_into(&mut self, session: SessionId) {
+        let Some(typed) = self.restoring.remove(&session) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(&session) else {
+            return;
+        };
+        tab.input.put_back(typed.draft);
+        let sent = !typed.sending.is_empty();
+        for draft in typed.sending.into_iter().rev() {
+            tab.input.put_back(draft);
+        }
+        if sent {
+            let title = tab.title();
+            self.trouble(format!(
+                "“{title}”: what was being sent when the desktop closed is back in the \
+                 input; it may have been sent"
+            ));
+        }
+    }
+
+    /// The host has been read once through: text kept for sessions no
+    /// longer on it goes on the clipboard.
+    fn restored(&mut self) -> Vec<Effect> {
+        let left: Vec<String> = std::mem::take(&mut self.restoring)
+            .into_values()
+            .flat_map(|typed| typed.sending.into_iter().chain([typed.draft]))
+            .map(|draft| draft.text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if left.is_empty() {
+            return Vec::new();
+        }
+        self.trouble(
+            "text kept for sessions deleted since the desktop closed is on the clipboard"
+                .to_owned(),
+        );
+        vec![Effect::Copy(left.join("\n\n"))]
     }
 
     /// The answer to search `asked`.

@@ -11,9 +11,10 @@ use core_schema::bulk::MAX_PATCH;
 use core_schema::collab::{ChangesSource, FileChange};
 use core_schema::event::Decision;
 use core_schema::ids::TermId;
-use core_schema::ids::{DeviceId, PromptId, SessionId, UnixMillis};
+use core_schema::ids::{PromptId, SessionId, UnixMillis};
 use core_schema::worker::WorkerRequest;
 use desktop_tui::feed::{self, Feed, Update};
+use desktop_tui::kept;
 use desktop_tui::model::{Desk, Effect};
 use desktop_tui::outer::{self, Images, Outer};
 use desktop_tui::shells::{News, Shells};
@@ -73,10 +74,6 @@ fn main() -> ExitCode {
         Ok(root) => root,
         Err(e) => return fail(&e),
     };
-    let host = match StoreRoot::new(&root).host() {
-        Ok(host) => host,
-        Err(e) => return fail(&e.to_string()),
-    };
     // The same terminals collied uses, from the same configuration.
     let hc = match desktop_tui::shells::hc(&root) {
         Ok(hc) => hc,
@@ -102,7 +99,7 @@ fn main() -> ExitCode {
     };
     let probed = probe();
     let modes = Modes::enter(probed.kitty_keys);
-    let result = runtime.block_on(run(&mut terminal, root, host, hc, probed));
+    let result = runtime.block_on(run(&mut terminal, root, hc, probed));
     drop(modes);
     ratatui::restore();
     match result {
@@ -246,17 +243,64 @@ enum Happened {
     Patched(u64, Result<(String, bool), String>),
     /// A call to a worker failed.
     Failed(String),
-    /// What was typed for a session was not taken.
+    /// What was typed for a session was taken.
+    Delivered(SessionId),
+    /// What was typed for a session was not taken, or may not have been
+    /// (`unknown`: the prompt's ID, when the worker went before answering).
     Unsent {
         session: SessionId,
         draft: desktop_tui::input::Draft,
         why: String,
+        unknown: Option<PromptId>,
     },
     /// The files found for a picker's query, and what names each root.
     Files(u64, Vec<String>, host_files::Found),
     /// An image of a terminal encoded to send, or `None` when it will not be.
     Encoded(TermId, outer::Part, Option<Vec<u8>>),
 }
+
+/// What was typed for a session, to send through `link`.
+struct Typed {
+    link: Link,
+    request: WorkerRequest,
+    draft: desktop_tui::input::Draft,
+}
+
+/// Sends `session`'s typed requests one after another, each answered
+/// before the next goes, and says how each went.
+async fn send_in_order(
+    session: SessionId,
+    mut jobs: mpsc::UnboundedReceiver<Typed>,
+    said: mpsc::UnboundedSender<Happened>,
+) {
+    while let Some(Typed {
+        link,
+        request,
+        draft,
+    }) = jobs.recv().await
+    {
+        // A prompt the worker may have taken before it went keeps its ID.
+        let prompt = match &request {
+            WorkerRequest::Prompt { id, .. } => Some(*id),
+            _ => None,
+        };
+        let happened = match link.call(request).await {
+            Ok(_) => Happened::Delivered(session),
+            Err(e) => Happened::Unsent {
+                session,
+                draft,
+                why: feed::describe(&e),
+                unknown: prompt.filter(|_| matches!(e, ipc_local::worker::CallError::Gone)),
+            },
+        };
+        if said.send(happened).is_err() {
+            return;
+        }
+    }
+}
+
+/// Each followed worker's link, and which follow it came from.
+type Links = std::collections::BTreeMap<SessionId, (u64, Link)>;
 
 /// The fastest the desktop redraws: 60 times a second.
 const FRAME_EVERY: Duration = Duration::from_micros(16_667);
@@ -278,7 +322,6 @@ struct Watched {
 async fn run(
     terminal: &mut ratatui::DefaultTerminal,
     root: PathBuf,
-    host: Option<DeviceId>,
     hc: PathBuf,
     probed: outer::Probed,
 ) -> Result<(), String> {
@@ -329,9 +372,42 @@ async fn run(
     let mut shells = Shells::start(runtime, news_tx);
     let mut watched: Option<Watched> = None;
     let mut desk = Desk::default();
+    // What was typed and not sent when the desk last closed.
+    let mut saved = match kept::read(&root) {
+        Ok(kept) => kept,
+        Err(why) => {
+            desk.trouble(why);
+            kept::Kept::default()
+        }
+    };
+    desk.restore(saved.clone());
+    // Written off the loop, the newest copy only: typing never waits on a
+    // disk.
+    let (keep, mut to_keep) = tokio::sync::watch::channel(saved.clone());
+    let (kept_root, troubles) = (root.clone(), tx.clone());
+    tokio::spawn(async move {
+        while to_keep.changed().await.is_ok() {
+            let kept = to_keep.borrow_and_update().clone();
+            let root = kept_root.clone();
+            let written = tokio::task::spawn_blocking(move || kept::write(&root, &kept)).await;
+            let why = match written {
+                Ok(Ok(())) => continue,
+                Ok(Err(why)) => why,
+                Err(e) => e.to_string(),
+            };
+            if troubles.send(Happened::Fed(Update::Trouble(why))).is_err() {
+                return;
+            }
+        }
+    });
     let mut painter = view::Painter::default();
-    let mut links: std::collections::BTreeMap<SessionId, Link> = std::collections::BTreeMap::new();
-    let outside = Outside { feed, host, tx };
+    let mut links = Links::new();
+    let mut outside = Outside {
+        feed,
+        store: StoreRoot::new(&root),
+        tx,
+        queues: std::collections::BTreeMap::new(),
+    };
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
     loop {
@@ -359,6 +435,7 @@ async fn run(
             out.write_all(&sent).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
         }
+        desk.tick(now());
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
@@ -384,14 +461,29 @@ async fn run(
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
                 Happened::Terminal(_) => Vec::new(),
                 Happened::InputEnded(why) => {
+                    let _ = kept::write(&root, &desk.kept());
                     return Err(format!("the terminal's keys stopped coming: {why}"));
                 }
                 Happened::Fed(update) => {
                     match &update {
-                        Update::Live { session, link } => {
-                            links.insert(*session, link.clone());
+                        Update::Live {
+                            session,
+                            generation,
+                            link,
+                        } => {
+                            links.insert(*session, (*generation, link.clone()));
                         }
-                        Update::Stopped(session) | Update::Removed(session) => {
+                        // Only the follow that ended loses its link.
+                        Update::Stopped {
+                            session,
+                            generation,
+                            ..
+                        } => {
+                            if links.get(session).is_some_and(|(g, _)| g == generation) {
+                                links.remove(session);
+                            }
+                        }
+                        Update::Removed(session) => {
                             links.remove(session);
                         }
                         _ => {}
@@ -454,7 +546,12 @@ async fn run(
                     session,
                     draft,
                     why,
-                } => desk.unsent(session, draft, &why),
+                    unknown,
+                } => desk.unsent(session, draft, &why, unknown),
+                Happened::Delivered(session) => {
+                    desk.delivered(session);
+                    Vec::new()
+                }
                 Happened::Files(asked, roots, found) => {
                     desk.files(asked, roots, found);
                     Vec::new()
@@ -559,8 +656,15 @@ async fn run(
                     effect => outside.carry_out(effect, &links, &mut desk),
                 }
             }
+            // Kept as it changes, so a close of any kind loses nothing.
+            let kept = desk.kept();
+            if kept != saved {
+                saved = kept;
+                let _ = keep.send(saved.clone());
+            }
             if desk.quit {
-                return Ok(());
+                // The last copy, before the desk is gone.
+                return kept::write(&root, &saved);
             }
             next = before(&mut rx, drawn + FRAME_EVERY).await;
         }
@@ -584,28 +688,23 @@ async fn before<T>(rx: &mut mpsc::UnboundedReceiver<T>, due: tokio::time::Instan
 
 struct Outside {
     feed: Feed,
-    host: Option<DeviceId>,
+    /// The host's data, whose identity signs each decision: read when
+    /// deciding, so one made after collied first ran is signed.
+    store: StoreRoot,
+    /// Each session's queue of what was typed: sent one after another, in
+    /// the order typed.
+    queues: std::collections::BTreeMap<SessionId, mpsc::UnboundedSender<Typed>>,
     tx: mpsc::UnboundedSender<Happened>,
 }
 
 impl Outside {
-    fn carry_all(
-        &self,
-        effects: Vec<Effect>,
-        links: &std::collections::BTreeMap<SessionId, Link>,
-        desk: &mut Desk,
-    ) {
+    fn carry_all(&mut self, effects: Vec<Effect>, links: &Links, desk: &mut Desk) {
         for effect in effects {
             self.carry_out(effect, links, desk);
         }
     }
 
-    fn carry_out(
-        &self,
-        effect: Effect,
-        links: &std::collections::BTreeMap<SessionId, Link>,
-        desk: &mut Desk,
-    ) {
+    fn carry_out(&mut self, effect: Effect, links: &Links, desk: &mut Desk) {
         let (session, request) = match effect {
             Effect::Resync(session) => return self.feed.resync(session),
             // The loop carries these out itself.
@@ -625,14 +724,23 @@ impl Outside {
                 let _ = out.flush();
                 return;
             }
-            Effect::Prompt { session, draft } => {
-                let mut id = [0; 16];
-                if let Err(e) = getrandom::fill(&mut id) {
-                    let effects = desk.unsent(session, draft, &e.to_string());
-                    return self.carry_all(effects, links, desk);
-                }
+            Effect::Prompt {
+                session,
+                draft,
+                again,
+            } => {
+                let id = if let Some(id) = again {
+                    id
+                } else {
+                    let mut id = [0; 16];
+                    if let Err(e) = getrandom::fill(&mut id) {
+                        let effects = desk.unsent(session, draft, &e.to_string(), None);
+                        return self.carry_all(effects, links, desk);
+                    }
+                    PromptId(id)
+                };
                 let request = WorkerRequest::Prompt {
-                    id: PromptId(id),
+                    id,
                     content: draft.parts(),
                 };
                 return self.send_typed(session, draft, request, links, desk);
@@ -654,12 +762,18 @@ impl Outside {
                 approval,
                 option,
             } => {
-                let Some(host) = self.host else {
-                    return desk.trouble(
-                        "this host never joined the Tailnet, so a decision cannot say who \
-                         made it; start collied once"
-                            .to_owned(),
-                    );
+                let host = match self.store.host() {
+                    Ok(Some(host)) => host,
+                    Ok(None) => {
+                        return desk.call_failed(
+                            "this host never joined the Tailnet, so a decision cannot say who \
+                             made it; start collied once, then decide again"
+                                .to_owned(),
+                        );
+                    }
+                    Err(e) => {
+                        return desk.call_failed(format!("cannot read this host's identity: {e}"));
+                    }
                 };
                 (
                     session,
@@ -672,7 +786,7 @@ impl Outside {
                 )
             }
         };
-        let Some(link) = links.get(&session).cloned() else {
+        let Some((_, link)) = links.get(&session).cloned() else {
             return desk.trouble("no worker runs this session".to_owned());
         };
         let failed = self.tx.clone();
@@ -683,29 +797,30 @@ impl Outside {
         });
     }
 
-    /// Sends what was typed for `session`: refused, it goes back to the
-    /// input.
+    /// Sends what was typed for `session`, after whatever was typed for it
+    /// before: refused, it goes back to the input.
     fn send_typed(
-        &self,
+        &mut self,
         session: SessionId,
         typed: desktop_tui::input::Draft,
         request: WorkerRequest,
-        links: &std::collections::BTreeMap<SessionId, Link>,
+        links: &Links,
         desk: &mut Desk,
     ) {
-        let Some(link) = links.get(&session).cloned() else {
-            let effects = desk.unsent(session, typed, "no worker runs this session");
+        let Some((_, link)) = links.get(&session).cloned() else {
+            let effects = desk.unsent(session, typed, "no worker runs this session", None);
             return self.carry_all(effects, links, desk);
         };
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = link.call(request).await {
-                let _ = tx.send(Happened::Unsent {
-                    session,
-                    draft: typed,
-                    why: feed::describe(&e),
-                });
-            }
+        let queue = self.queues.entry(session).or_insert_with(|| {
+            let (queue, jobs) = mpsc::unbounded_channel();
+            tokio::spawn(send_in_order(session, jobs, tx));
+            queue
+        });
+        let _ = queue.send(Typed {
+            link,
+            request,
+            draft: typed,
         });
     }
 }

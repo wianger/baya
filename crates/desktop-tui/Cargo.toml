@@ -24,6 +24,7 @@ getrandom = { version = "0.4", features = ["std"] }
 png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.30"
+serde = { workspace = true }
 similar = { version = "2.7", features = ["unicode"] }
 store-sqlite = { path = "../store-sqlite" }
 term-herdr = { path = "../term-herdr" }

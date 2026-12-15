@@ -1,0 +1,98 @@
+//! What the desk keeps between runs, beside the host's data: the text typed
+//! for each session and not yet sent, and what was being sent when it
+//! closed. Written whole each time it changes, by replacing the file, so a
+//! crash leaves the last whole copy; nothing in it decides anything on the
+//! host.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use core_schema::ids::SessionId;
+use serde::{Deserialize, Serialize};
+
+use crate::input::Draft;
+
+/// One session's kept text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Typed {
+    /// What its editor holds.
+    pub draft: Draft,
+    /// What was sent and not yet answered, oldest first.
+    pub sending: Vec<Draft>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub sessions: Vec<(SessionId, Typed)>,
+}
+
+/// Where the desk keeps it under the host's data directory `root`.
+#[must_use]
+pub fn path(root: &Path) -> PathBuf {
+    root.join("desktop").join("drafts")
+}
+
+/// What was kept under `root`: nothing, the first time.
+///
+/// # Errors
+/// It cannot be read, or is not what this desk writes.
+pub fn read(root: &Path) -> Result<Kept, String> {
+    let path = path(root);
+    match std::fs::read(&path) {
+        Ok(bytes) => core_schema::codec::decode(&bytes)
+            .map_err(|e| format!("{}: not kept text ({e}); left as it is", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Keeps `kept` under `root`, replacing what was kept.
+///
+/// # Errors
+/// It cannot be written.
+pub fn write(root: &Path, kept: &Kept) -> Result<(), String> {
+    let path = path(root);
+    let dir = path.parent().unwrap_or(root);
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let draft = dir.join(format!("drafts.{}.new", std::process::id()));
+    let written = std::fs::File::create(&draft).and_then(|mut file| {
+        file.write_all(&core_schema::codec::encode(kept))?;
+        file.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| std::fs::rename(&draft, &path)) {
+        let _ = std::fs::remove_file(&draft);
+        return Err(failed(e));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_is_read_back_and_a_root_with_none_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read(dir.path()), Ok(Kept::default()));
+        let kept = Kept {
+            sessions: vec![(
+                SessionId([1; 16]),
+                Typed {
+                    draft: Draft {
+                        text: "half a thought".to_owned(),
+                        mentions: Vec::new(),
+                    },
+                    sending: vec![Draft {
+                        text: "sent?".to_owned(),
+                        mentions: Vec::new(),
+                    }],
+                },
+            )],
+        };
+        write(dir.path(), &kept).unwrap();
+        assert_eq!(read(dir.path()), Ok(kept));
+        std::fs::write(path(dir.path()), b"\xff\xff\xff").unwrap();
+        assert!(read(dir.path()).unwrap_err().contains("not kept text"));
+    }
+}

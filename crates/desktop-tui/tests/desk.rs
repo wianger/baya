@@ -14,7 +14,7 @@ use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta};
 use core_schema::run::RunMember;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
-use desktop_tui::model::{Desk, Effect, Focus};
+use desktop_tui::model::{Desk, Effect, Focus, Worker};
 use desktop_tui::view::Painter;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -64,6 +64,27 @@ fn loaded(n: u8, touched: u64, events: Vec<Event>) -> Update {
         events: log(events),
         touched: UnixMillis(touched),
     }))
+}
+
+/// Session `n`'s worker followed and caught up with.
+fn followed(desk: &mut Desk, n: u8) {
+    desk.update(live(n, u64::from(n)), UnixMillis(0));
+    desk.update(
+        Update::CaughtUp {
+            session: id(n),
+            generation: u64::from(n),
+        },
+        UnixMillis(0),
+    );
+}
+
+/// Session `n`'s worker followed, the `generation`th time.
+fn live(n: u8, generation: u64) -> Update {
+    Update::Live {
+        session: id(n),
+        generation,
+        link: ipc_local::worker::Link::closed(),
+    }
 }
 
 fn message(id: &str, role: Role, text: &str) -> Event {
@@ -182,10 +203,11 @@ fn a_decision_is_one_key_away() {
         ),
         UnixMillis(5),
     );
+    followed(&mut desk, 1);
     let rows = sized_frame(&mut desk, &mut Painter::default(), 100, 30);
     assert!(shows(&rows, "Decision needed"), "{rows:#?}");
-    assert!(shows(&rows, "1 Allow"), "{rows:#?}");
-    assert!(shows(&rows, "2 Deny"), "{rows:#?}");
+    assert!(shows(&rows, " 1  Allow  allow, this once"), "{rows:#?}");
+    assert!(shows(&rows, " 2  Deny  refuse, this once"), "{rows:#?}");
 
     // A digit out of range does nothing; one in range decides.
     assert_eq!(desk.key(key(KeyCode::Char('3'))), NONE);
@@ -233,6 +255,7 @@ fn deciding() -> Desk {
         ),
         UnixMillis(5),
     );
+    followed(&mut desk, 1);
     desk
 }
 
@@ -269,6 +292,7 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
         ),
         UnixMillis(5),
     );
+    followed(&mut desk, 1);
     desk.focus = Focus::Input;
     assert_eq!(desk.key(key(KeyCode::Enter)), NONE, "nothing to send");
     typed(&mut desk, "also the docs");
@@ -286,7 +310,8 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
         desk.key(alt(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            draft: draft("then deploy")
+            draft: draft("then deploy"),
+            again: None,
         }]
     );
     // Shift+Enter is a new line, not a send.
@@ -297,6 +322,8 @@ fn enter_steers_a_running_turn_and_alt_enter_queues() {
     );
     typed(&mut desk, "b");
     assert_eq!(desk.tab().unwrap().input.text(), "a\nb");
+    // Out of the editor, Ctrl+C stops the turn.
+    press(&mut desk, KeyCode::Esc);
     assert_eq!(
         desk.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
         [Effect::Cancel {
@@ -316,7 +343,8 @@ fn an_idle_session_is_prompted() {
         desk.key(key(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            draft: draft("hello")
+            draft: draft("hello"),
+            again: None,
         }]
     );
     assert_eq!(
@@ -343,11 +371,16 @@ fn sessions_asking_come_first_then_running_then_the_newest() {
     );
     desk.update(loaded(3, 20, vec![asking()]), UnixMillis(0));
     desk.update(loaded(4, 40, Vec::new()), UnixMillis(0));
+    // Only a worker that runs makes a session asking or running.
+    assert_eq!(desk.order(), [id(4), id(1), id(3), id(2)]);
+    followed(&mut desk, 2);
+    followed(&mut desk, 3);
     assert_eq!(desk.order(), [id(3), id(2), id(4), id(1)]);
     // Something said in an idle session brings it up among the idle.
     desk.update(
         Update::Said {
             session: id(1),
+            generation: 0,
             body: Box::new(LiveBody::Event(Persisted {
                 created_seq: Seq(1),
                 updated_seq: Seq(1),
@@ -525,8 +558,10 @@ fn tool_calls_unfold_and_copy_as_what_they_are() {
 fn live_text_out_of_step_is_followed_afresh() {
     let mut desk = Desk::default();
     desk.update(loaded(1, 5, Vec::new()), UnixMillis(5));
+    desk.update(live(1, 1), UnixMillis(5));
     let delta = |offset: u32, text: &str| Update::Said {
         session: id(1),
+        generation: 1,
         body: Box::new(LiveBody::Delta(LiveDelta {
             message_id: MessageId("m".to_owned()),
             block_id: BlockId(0),
@@ -660,13 +695,14 @@ fn a_refused_prompt_goes_back_into_the_input() {
     typed(&mut desk, "first");
     assert_eq!(desk.key(key(KeyCode::Enter)).len(), 1);
     typed(&mut desk, "second");
-    desk.unsent(id(1), draft("first"), "the worker refused");
+    desk.unsent(id(1), draft("first"), "the worker refused", None);
     // Sent again as it was, with what was typed since after it.
     assert_eq!(
         desk.key(key(KeyCode::Enter)),
         [Effect::Prompt {
             session: id(1),
-            draft: draft("first\nsecond")
+            draft: draft("first\nsecond"),
+            again: None,
         }]
     );
     let rows = screen(&desk, 80, 24);
@@ -889,7 +925,14 @@ fn term(n: u32) -> core_ports::TermInfo {
 fn one(events: Vec<Event>) -> Desk {
     let mut desk = Desk::default();
     desk.update(loaded(1, 1, events), UnixMillis(1));
-    desk.update(Update::CaughtUp(id(1)), UnixMillis(2));
+    desk.update(live(1, 1), UnixMillis(2));
+    desk.update(
+        Update::CaughtUp {
+            session: id(1),
+            generation: 1,
+        },
+        UnixMillis(2),
+    );
     desk
 }
 
@@ -995,7 +1038,7 @@ fn a_session_deleted_elsewhere_keeps_its_text_and_never_passes_it_on() {
 fn text_refused_after_its_session_went_is_put_on_the_clipboard() {
     let mut desk = one(Vec::new());
     assert_eq!(
-        desk.unsent(id(9), draft("lost?"), "no worker"),
+        desk.unsent(id(9), draft("lost?"), "no worker", None),
         [Effect::Copy("lost?".to_owned())]
     );
 }
@@ -1047,4 +1090,309 @@ fn a_search_answers_only_the_query_typed_now() {
     typed(&mut desk, "c");
     press(&mut desk, KeyCode::Enter);
     assert_eq!(desk.focus, Focus::Search);
+}
+
+fn stopped(n: u8, generation: u64, why: Option<&str>) -> Update {
+    Update::Stopped {
+        session: id(n),
+        generation,
+        why: why.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_stopped_worker_takes_its_unsaved_text_and_its_busy_look_with_it() {
+    let mut desk = one(vec![
+        message("m", Role::Agent, "stored"),
+        Event::TurnStarted {
+            turn: TurnId(3),
+            at: UnixMillis(33),
+        },
+    ]);
+    desk.update(
+        Update::Said {
+            session: id(1),
+            generation: 1,
+            body: Box::new(LiveBody::Delta(LiveDelta {
+                message_id: MessageId("m".into()),
+                block_id: BlockId(0),
+                kind: LiveBlockKind::Text,
+                byte_offset: 6,
+                text: " unsaved".into(),
+            })),
+        },
+        UnixMillis(3),
+    );
+    assert!(shows(&screen(&desk, 90, 20), "stored unsaved"));
+    assert!(desk.tab().unwrap().running().is_some());
+    desk.update(stopped(1, 1, None), UnixMillis(5));
+    assert!(!shows(&screen(&desk, 90, 20), "stored unsaved"));
+    let tab = desk.tab().unwrap();
+    assert_eq!((tab.running(), tab.interrupted()), (None, true));
+    assert_eq!(desk.key(ctrl('c')), NONE);
+}
+
+#[test]
+fn what_an_older_follow_says_late_is_not_taken() {
+    let mut desk = one(Vec::new());
+    // Followed again (generation 2) before the first follow's end came.
+    desk.update(live(1, 2), UnixMillis(3));
+    desk.update(stopped(1, 1, None), UnixMillis(4));
+    desk.update(
+        Update::CaughtUp {
+            session: id(1),
+            generation: 1,
+        },
+        UnixMillis(4),
+    );
+    assert_eq!(desk.tab().unwrap().worker, Worker::Joining);
+    desk.update(
+        Update::Said {
+            session: id(1),
+            generation: 1,
+            body: Box::new(LiveBody::Delta(LiveDelta {
+                message_id: MessageId("m".into()),
+                block_id: BlockId(0),
+                kind: LiveBlockKind::Text,
+                byte_offset: 0,
+                text: "stale".into(),
+            })),
+        },
+        UnixMillis(5),
+    );
+    assert!(!shows(&screen(&desk, 90, 20), "stale"));
+    desk.update(
+        Update::CaughtUp {
+            session: id(1),
+            generation: 2,
+        },
+        UnixMillis(6),
+    );
+    assert_eq!(desk.tab().unwrap().worker, Worker::Live);
+}
+
+#[test]
+fn a_worker_that_cannot_be_joined_says_why_and_stops_joining() {
+    let mut desk = Desk::default();
+    desk.update(loaded(1, 1, Vec::new()), UnixMillis(1));
+    desk.update(live(1, 1), UnixMillis(2));
+    desk.update(
+        stopped(
+            1,
+            1,
+            Some("the worker did not answer the subscription in time"),
+        ),
+        UnixMillis(3),
+    );
+    assert_eq!(desk.tab().unwrap().worker, Worker::Stopped);
+    assert!(desk.troubles.iter().any(|t| t.contains("in time")));
+}
+
+#[test]
+fn a_prompt_that_may_have_been_taken_goes_again_under_its_id_only_unchanged() {
+    use core_schema::ids::PromptId;
+    let mut desk = one(Vec::new());
+    desk.focus = Focus::Input;
+    typed(&mut desk, "build it");
+    assert_eq!(press(&mut desk, KeyCode::Enter).len(), 1);
+    assert_eq!(desk.tab().unwrap().sending(), 1);
+    assert!(shows(&screen(&desk, 80, 24), "sending…"));
+    desk.unsent(
+        id(1),
+        draft("build it"),
+        "the session's worker is gone",
+        Some(PromptId([5; 16])),
+    );
+    assert_eq!(desk.tab().unwrap().sending(), 0);
+    assert!(shows(&screen(&desk, 80, 24), "maybe not sent"));
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Prompt {
+            session: id(1),
+            draft: draft("build it"),
+            again: Some(PromptId([5; 16])),
+        }]
+    );
+    // Changed, it is another prompt.
+    desk.unsent(id(1), draft("build it"), "gone", Some(PromptId([5; 16])));
+    typed(&mut desk, " now");
+    assert_eq!(
+        press(&mut desk, KeyCode::Enter),
+        [Effect::Prompt {
+            session: id(1),
+            draft: draft("build it now"),
+            again: None,
+        }]
+    );
+    desk.delivered(id(1));
+    assert_eq!(desk.tab().unwrap().sending(), 0);
+}
+
+/// A decision `n` with `options` options, answered before `expires`.
+fn asking_many(n: u8, options: usize, expires: u64) -> Event {
+    let Event::ApprovalRequested(mut asked) = asking() else {
+        unreachable!()
+    };
+    asked.request_id = RequestId([n; 16]);
+    asked.context.expires_at = UnixMillis(expires);
+    asked.context.options = (1..=options)
+        .map(|i| ApprovalOption {
+            id: format!("o{i}"),
+            label: format!("Option {i}"),
+            kind: ApprovalKind::AllowOnce,
+        })
+        .collect();
+    Event::ApprovalRequested(asked)
+}
+
+#[test]
+fn every_option_of_every_decision_can_be_reached_and_taken() {
+    let mut desk = Desk::default();
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                asking_many(7, 12, 1_000_000),
+                asking_many(8, 2, 2_000_000),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    followed(&mut desk, 1);
+    desk.tick(UnixMillis(1000));
+    let mut painter = Painter::default();
+    let rows = sized_frame(&mut desk, &mut painter, 80, 16);
+    assert!(shows(&rows, "Decision 1 of 2"), "{rows:#?}");
+    // Too tall to show whole: numbers do not decide, the cursor does.
+    assert_eq!(press(&mut desk, KeyCode::Char('1')), NONE);
+    desk.focus = Focus::Decision;
+    for _ in 0..11 {
+        press(&mut desk, KeyCode::Down);
+    }
+    let rows = sized_frame(&mut desk, &mut painter, 80, 16);
+    assert!(shows(&rows, "Option 12"), "{rows:#?}");
+    assert!(matches!(
+        press(&mut desk, KeyCode::Enter).as_slice(),
+        [Effect::Resolve { option, approval, .. }]
+            if option == "o12" && approval.request_id == RequestId([7; 16])
+    ));
+    // The other decision, by ←→.
+    press(&mut desk, KeyCode::Right);
+    let rows = sized_frame(&mut desk, &mut painter, 80, 16);
+    assert!(shows(&rows, "Decision 2 of 2"), "{rows:#?}");
+    assert!(matches!(
+        press(&mut desk, KeyCode::Enter).as_slice(),
+        [Effect::Resolve { approval, .. }] if approval.request_id == RequestId([8; 16])
+    ));
+}
+
+#[test]
+fn a_decision_past_its_time_is_not_sent() {
+    let mut desk = Desk::default();
+    desk.update(
+        loaded(
+            1,
+            5,
+            vec![
+                Event::TurnStarted {
+                    turn: TurnId(1),
+                    at: UnixMillis(0),
+                },
+                asking_many(7, 2, 500),
+            ],
+        ),
+        UnixMillis(5),
+    );
+    followed(&mut desk, 1);
+    desk.tick(UnixMillis(900));
+    let rows = sized_frame(&mut desk, &mut Painter::default(), 100, 30);
+    assert!(shows(&rows, "past its time"), "{rows:#?}");
+    assert_eq!(press(&mut desk, KeyCode::Char('1')), NONE);
+}
+
+#[test]
+fn ctrl_o_goes_to_the_decision_that_runs_out_first() {
+    let mut desk = Desk::default();
+    for (n, expires) in [(1, 9_000), (2, 3_000)] {
+        desk.update(
+            loaded(
+                n,
+                5,
+                vec![
+                    Event::TurnStarted {
+                        turn: TurnId(1),
+                        at: UnixMillis(0),
+                    },
+                    asking_many(n, 2, expires),
+                ],
+            ),
+            UnixMillis(5),
+        );
+        followed(&mut desk, n);
+    }
+    desk.update(loaded(3, 50, Vec::new()), UnixMillis(5));
+    desk.selected = Some(id(3));
+    desk.key(ctrl('t'));
+    desk.key(ctrl('o'));
+    assert_eq!((desk.selected, desk.focus), (Some(id(2)), Focus::Decision));
+    let rows = sized_frame(&mut desk, &mut Painter::default(), 100, 30);
+    assert!(shows(&rows, "2 waiting"), "{rows:#?}");
+}
+
+#[test]
+fn what_was_typed_and_sent_is_kept_and_comes_back() {
+    let mut desk = one(Vec::new());
+    desk.focus = Focus::Input;
+    typed(&mut desk, "sent");
+    press(&mut desk, KeyCode::Enter);
+    typed(&mut desk, "half");
+    let kept = desk.kept();
+    assert_eq!(kept.sessions.len(), 1);
+    assert_eq!(kept.sessions[0].1.draft.text, "half");
+    assert_eq!(kept.sessions[0].1.sending, [draft("sent")]);
+    // Closing while sending asks first.
+    desk.key(ctrl('q'));
+    assert!(!desk.quit);
+    desk.key(ctrl('q'));
+    assert!(desk.quit);
+
+    // The next desk puts it back once the session is read.
+    let mut next = Desk::default();
+    next.restore(kept.clone());
+    assert_eq!(next.kept(), kept);
+    next.update(loaded(1, 1, Vec::new()), UnixMillis(1));
+    assert_eq!(next.tab().unwrap().input.text(), "sent\nhalf");
+    assert!(
+        next.troubles
+            .iter()
+            .any(|t| t.contains("may have been sent"))
+    );
+    // Kept text of a session gone meanwhile goes on the clipboard.
+    let mut gone = Desk::default();
+    gone.restore(kept);
+    assert_eq!(
+        gone.update(Update::Scanned, UnixMillis(1)),
+        [Effect::Copy("sent\n\nhalf".to_owned())]
+    );
+}
+
+#[test]
+fn ctrl_c_in_an_editor_holding_text_stops_nothing() {
+    let mut desk = one(vec![Event::TurnStarted {
+        turn: TurnId(3),
+        at: UnixMillis(0),
+    }]);
+    desk.focus = Focus::Input;
+    typed(&mut desk, "wait");
+    assert_eq!(desk.key(ctrl('c')), NONE);
+    desk.focus = Focus::Timeline;
+    assert!(matches!(
+        desk.key(ctrl('c')).as_slice(),
+        [Effect::Cancel { .. }]
+    ));
 }

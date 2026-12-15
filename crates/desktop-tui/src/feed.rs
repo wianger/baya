@@ -30,6 +30,14 @@ use tokio::task::AbortHandle;
 /// How often the host is looked over for sessions and workers.
 pub const SCAN_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a worker has to take the desktop's connection and answer its
+/// subscription; past it, the worker is said to be unreachable.
+pub const JOIN_WITHIN: Duration = Duration::from_secs(10);
+
+/// How often a log no worker is followed for is read on whatever its
+/// files say: their times and sizes are only a hint.
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(30);
+
 /// Events read at a time when a log is read on.
 const READ_ON_PAGE: u32 = 512;
 /// And at most this many bytes of them, past the first.
@@ -58,19 +66,33 @@ pub enum Update {
     /// The session's log is gone.
     Removed(SessionId),
     /// Its worker runs, and is called through `link`; what it says
-    /// follows, starting with everything persisted since [`Loaded`].
-    Live { session: SessionId, link: Link },
-    /// The worker said this.
+    /// follows, starting with everything persisted since [`Loaded`]. Each
+    /// time the desktop follows a worker is a new `generation`: what an
+    /// older one says late is not taken.
+    Live {
+        session: SessionId,
+        generation: u64,
+        link: Link,
+    },
+    /// The worker said this (`generation`), or the log holds it (0).
     Said {
         session: SessionId,
+        generation: u64,
         body: Box<LiveBody>,
     },
     /// Everything the worker had persisted has been said.
-    CaughtUp(SessionId),
-    /// The worker is gone; the log is all there is until another runs.
-    Stopped(SessionId),
+    CaughtUp { session: SessionId, generation: u64 },
+    /// The worker is gone, or could not be joined (`why`); the log is all
+    /// there is until another runs.
+    Stopped {
+        session: SessionId,
+        generation: u64,
+        why: Option<String>,
+    },
     /// Something could not be read: shown, then tried again later.
     Trouble(String),
+    /// The host has been read through once: every session on it is loaded.
+    Scanned,
 }
 
 #[derive(Debug)]
@@ -116,6 +138,7 @@ impl Feed {
             updates,
             sessions: BTreeMap::new(),
             troubled: BTreeSet::new(),
+            generation: 0,
         };
         tokio::spawn(scanner.run(asked));
         (Self { asks }, received)
@@ -131,14 +154,26 @@ impl Feed {
 struct Known {
     /// The newest persisted event passed on.
     seen: Arc<AtomicU64>,
-    following: Option<AbortHandle>,
+    /// The worker followed, and which time the desktop followed it.
+    following: Option<(u64, AbortHandle)>,
     /// The log's files as of the last read.
     written: Written,
+    /// When the log was last read on; `None` makes the next scan read it
+    /// whatever its files say, as after a worker was followed.
+    read: Option<std::time::Instant>,
+}
+
+impl Known {
+    fn is_following(&self) -> bool {
+        self.following
+            .as_ref()
+            .is_some_and(|(_, follow)| !follow.is_finished())
+    }
 }
 
 impl Drop for Known {
     fn drop(&mut self) {
-        if let Some(follow) = self.following.take() {
+        if let Some((_, follow)) = self.following.take() {
             follow.abort();
         }
     }
@@ -152,6 +187,8 @@ struct Scanner<I> {
     sessions: BTreeMap<SessionId, Known>,
     /// What was reported and not yet resolved, so it is reported once.
     troubled: BTreeSet<String>,
+    /// The last generation given to a follow.
+    generation: u64,
 }
 
 impl<I> Scanner<I>
@@ -162,9 +199,15 @@ where
     async fn run(mut self, mut asked: mpsc::UnboundedReceiver<Ask>) {
         let mut ticks = tokio::time::interval(SCAN_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut first = true;
         loop {
             tokio::select! {
-                _ = ticks.tick() => self.scan().await,
+                _ = ticks.tick() => {
+                    self.scan().await;
+                    if std::mem::take(&mut first) {
+                        let _ = self.updates.send(Update::Scanned);
+                    }
+                }
                 ask = asked.recv() => match ask {
                     Some(Ask::Resync(session)) => self.resync(session).await,
                     None => return,
@@ -259,6 +302,7 @@ where
                 seen: Arc::new(AtomicU64::new(seen)),
                 following: None,
                 written,
+                read: Some(std::time::Instant::now()),
             },
         );
         let _ = self.updates.send(Update::Loaded(Box::new(Loaded {
@@ -268,13 +312,13 @@ where
         })));
     }
 
-    /// Reads on the logs that changed while no worker of theirs was
-    /// followed.
+    /// Reads on the logs no worker of theirs is followed for: those whose
+    /// files changed, those last followed, and every one now and then.
     async fn catch_up(&mut self) {
         let unfollowed: Vec<SessionId> = self
             .sessions
             .iter()
-            .filter(|(_, k)| k.following.as_ref().is_none_or(AbortHandle::is_finished))
+            .filter(|(_, k)| !k.is_following())
             .map(|(id, _)| *id)
             .collect();
         for session in unfollowed {
@@ -282,7 +326,10 @@ where
             let Some(known) = self.sessions.get_mut(&session) else {
                 continue;
             };
-            if now == known.written {
+            let due = known
+                .read
+                .is_none_or(|read| read.elapsed() >= RECONCILE_EVERY);
+            if now == known.written && !due {
                 continue;
             }
             let after = Seq(known.seen.load(Ordering::SeqCst));
@@ -290,12 +337,14 @@ where
                 Ok(events) => {
                     if let Some(known) = self.sessions.get_mut(&session) {
                         known.written = now;
+                        known.read = Some(std::time::Instant::now());
                         for persisted in events {
                             known
                                 .seen
                                 .fetch_max(persisted.updated_seq.0, Ordering::SeqCst);
                             let _ = self.updates.send(Update::Said {
                                 session,
+                                generation: 0,
                                 body: Box::new(LiveBody::Event(persisted)),
                             });
                         }
@@ -342,38 +391,47 @@ where
             // Its log shows up on the next scan; the worker is followed then.
             return;
         };
-        if known
-            .following
-            .as_ref()
-            .is_some_and(|follow| !follow.is_finished())
-        {
+        if known.is_following() {
             return;
         }
+        self.generation += 1;
+        let generation = self.generation;
+        // Whatever it persisted is read from the log once it ends.
+        known.read = None;
         let ipc = self.ipc.clone();
         let seen = known.seen.clone();
         let updates = self.updates.clone();
         let task = tokio::spawn(async move {
-            let why = follow(&ipc, session, &endpoint, &seen, &updates).await;
-            if let Err(e) = why {
-                // A worker that just exited is no trouble; the scan says so.
-                if !matches!(e, PortError::Closed) {
-                    let _ = updates.send(Update::Trouble(format!(
-                        "session {}: {e}",
-                        core_schema::hex::hex(&session.0)
-                    )));
-                }
-            }
-            let _ = updates.send(Update::Stopped(session));
+            let ended = follow(&ipc, (session, generation), &endpoint, &seen, &updates).await;
+            // A worker that just exited stopped; one that could not be
+            // joined says why.
+            let why = match ended {
+                Ok(()) | Err(Ended::Port(PortError::Closed)) => None,
+                Err(Ended::Port(e)) => Some(e.to_string()),
+                Err(Ended::Refused(why)) => Some(why),
+            };
+            let _ = updates.send(Update::Stopped {
+                session,
+                generation,
+                why,
+            });
         });
-        known.following = Some(task.abort_handle());
+        known.following = Some((generation, task.abort_handle()));
     }
 
     async fn resync(&mut self, session: SessionId) {
         let Some(known) = self.sessions.get_mut(&session) else {
             return;
         };
-        if let Some(follow) = known.following.take() {
+        // The follow ended here says so itself, as it cannot once aborted.
+        if let Some((generation, follow)) = known.following.take() {
             follow.abort();
+            known.read = None;
+            let _ = self.updates.send(Update::Stopped {
+                session,
+                generation,
+                why: None,
+            });
         }
         let dir = self.workers_dir.clone();
         if let Ok(Ok(Found::Live { record, .. })) =
@@ -384,35 +442,67 @@ where
     }
 }
 
-/// Follows one worker until it ends.
+/// Why following a worker ended.
+enum Ended {
+    Port(PortError),
+    /// It took the connection but not the subscription.
+    Refused(String),
+}
+
+/// Follows one worker until it ends: joined within [`JOIN_WITHIN`], or
+/// given up on.
 async fn follow<I>(
     ipc: &I,
-    session: SessionId,
+    (session, generation): (SessionId, u64),
     endpoint: &WorkerEndpoint,
     seen: &Arc<AtomicU64>,
     updates: &mpsc::UnboundedSender<Update>,
-) -> Result<(), PortError>
+) -> Result<(), Ended>
 where
     I: WorkerIpc,
     I::Stream: 'static,
 {
-    let (sink, source) = worker::open(ipc, session, endpoint).await?;
+    let (sink, source) = tokio::time::timeout(JOIN_WITHIN, worker::open(ipc, session, endpoint))
+        .await
+        .map_err(|_| Ended::Refused("the worker did not take the connection in time".to_owned()))?
+        .map_err(Ended::Port)?;
     let after = Seq(seen.load(Ordering::SeqCst));
-    worker::serve(sink, Frames::read(source), |heard| match heard {
+    let (refused, mut given_up) = tokio::sync::oneshot::channel::<String>();
+    let mut refused = Some(refused);
+    let served = worker::serve(sink, Frames::read(source), |heard| match heard {
         Heard::Connected(link) => {
             let subscription = link.clone();
             let caught_up = updates.clone();
+            let refused = refused.take();
             tokio::spawn(async move {
                 let subscribe = WorkerRequest::Subscribe {
                     after,
                     arbiter: false,
                     live: true,
                 };
-                if let Ok(WorkerReply::CaughtUp { .. }) = subscription.call(subscribe).await {
-                    let _ = caught_up.send(Update::CaughtUp(session));
+                let why = match tokio::time::timeout(JOIN_WITHIN, subscription.call(subscribe))
+                    .await
+                {
+                    Ok(Ok(WorkerReply::CaughtUp { .. })) => {
+                        let _ = caught_up.send(Update::CaughtUp {
+                            session,
+                            generation,
+                        });
+                        return;
+                    }
+                    Ok(Ok(other)) => format!("the worker answered the subscription with {other:?}"),
+                    Ok(Err(e)) => describe(&e),
+                    Err(_) => "the worker did not answer the subscription in time".to_owned(),
+                };
+                if let Some(refused) = refused {
+                    let _ = refused.send(why);
                 }
             });
-            let _ = updates.send(Update::Live { session, link });
+            let _ = updates.send(Update::Live {
+                session,
+                generation,
+                link,
+            });
         }
         Heard::Said(said) => {
             if let FromWorker::Live(body) = *said {
@@ -421,12 +511,16 @@ where
                 }
                 let _ = updates.send(Update::Said {
                     session,
+                    generation,
                     body: Box::new(body),
                 });
             }
         }
-    })
-    .await
+    });
+    tokio::select! {
+        ended = served => ended.map_err(Ended::Port),
+        Ok(why) = &mut given_up => Err(Ended::Refused(why)),
+    }
 }
 
 /// What a call to a worker came to, in words.

@@ -50,11 +50,14 @@ async fn a_log_written_while_no_worker_was_followed_is_read_on() {
         panic!("the log was not loaded first");
     };
     assert_eq!(loaded.events, [title(1, "first")]);
+    assert!(matches!(next(&mut updates).await, Update::Scanned));
 
     // Written with no worker to follow: the next scans read it, once.
     log.write(vec![title(2, "second")], meta(3)).await.unwrap();
     match next(&mut updates).await {
-        Update::Said { session: s, body } if s == session => {
+        Update::Said {
+            session: s, body, ..
+        } if s == session => {
             assert_eq!(*body, LiveBody::Event(title(2, "second")));
         }
         other => panic!("{other:?}"),

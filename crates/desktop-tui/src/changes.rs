@@ -206,7 +206,7 @@ impl Desk {
             }
         };
         match key.code {
-            KeyCode::Char('q') if ctrl => self.quit = true,
+            KeyCode::Char('q') if ctrl => self.leave(),
             KeyCode::Esc => {
                 self.changes = None;
                 self.focus = Focus::Sessions;
