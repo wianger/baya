@@ -68,11 +68,7 @@ impl Desk {
     fn fold(&mut self, update: Update) {
         match update {
             Update::Loaded(loaded) => {
-                let session = loaded
-                    .events
-                    .into_iter()
-                    .fold(Session::default(), Session::reduce);
-                self.sessions.insert(loaded.origin.session, session);
+                self.sessions.insert(loaded.origin.session, loaded.reduced);
             }
             Update::Removed(id) => {
                 self.sessions.remove(&id);

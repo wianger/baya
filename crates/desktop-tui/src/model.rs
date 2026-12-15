@@ -708,13 +708,13 @@ impl Desk {
         match update {
             Update::Loaded(loaded) => {
                 let session = loaded.origin.session;
-                let reduced = loaded
-                    .events
-                    .into_iter()
-                    .fold(Session::default(), Session::reduce);
-                let touched = loaded.touched;
+                let crate::feed::Loaded {
+                    origin,
+                    reduced,
+                    touched,
+                } = *loaded;
                 self.sessions
-                    .insert(session, Conversation::new(loaded.origin, reduced, touched));
+                    .insert(session, Conversation::new(origin, reduced, touched));
                 self.restore_into(session);
                 // A session new to a host read through fills a desk that
                 // shows nothing and where nothing was chosen.

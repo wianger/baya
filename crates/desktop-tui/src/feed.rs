@@ -38,6 +38,9 @@ pub const JOIN_WITHIN: Duration = Duration::from_secs(10);
 /// files say: their times and sizes are only a hint.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(30);
 
+/// Logs read whole at once: the disk is shared with the agents.
+const LOADS_AT_ONCE: usize = 2;
+
 /// Events read at a time when a log is read on.
 const READ_ON_PAGE: u32 = 512;
 /// And at most this many bytes of them, past the first.
@@ -91,16 +94,82 @@ pub enum Update {
     },
     /// Something could not be read: shown, then tried again later.
     Trouble(String),
-    /// The host has been read through once: every session on it is loaded.
+    /// Every session that could be shown first is loaded: those whose
+    /// workers run (a decision may wait in them) and the one written
+    /// last. The rest follow.
     Scanned,
 }
 
+/// A session's log, read whole and reduced off the desk's thread.
 #[derive(Debug)]
 pub struct Loaded {
     pub origin: SessionOrigin,
-    pub events: Vec<Persisted>,
+    pub reduced: core_reducer::Session,
     /// When the log was last written.
     pub touched: UnixMillis,
+}
+
+impl Loaded {
+    /// `events` of the session `origin`, reduced.
+    #[must_use]
+    pub fn new(origin: SessionOrigin, events: Vec<Persisted>, touched: UnixMillis) -> Self {
+        let reduced = events.into_iter().fold(
+            core_reducer::Session::default(),
+            core_reducer::Session::reduce,
+        );
+        Self {
+            origin,
+            reduced,
+            touched,
+        }
+    }
+}
+
+/// A log read whole, and where reading it on starts.
+struct Read {
+    session: SessionId,
+    written: Written,
+    seen: u64,
+    loaded: Loaded,
+}
+
+/// Reads `session`'s log whole and reduces it, off the runtime's threads;
+/// why not, with whose log it was.
+async fn read_log(store: StoreRoot, session: SessionId) -> Result<Read, (SessionId, String)> {
+    read_whole(store, session).await.map_err(|e| (session, e))
+}
+
+async fn read_whole(store: StoreRoot, session: SessionId) -> Result<Read, String> {
+    // Before reading: a write meanwhile shows as a change next scan.
+    let written = written(&store, session);
+    let path = store.session_path(session);
+    let opened = tokio::task::spawn_blocking(move || {
+        SqliteEventStore::open(&store, session, Access::Reader)
+    })
+    .await;
+    let log = match opened {
+        Ok(Ok(log)) => log,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let events = read_all(&log)
+        .await
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let touched = match log.meta().await {
+        Ok(meta) => meta.map_or(log.origin().created_at, |m| m.updated_at),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let seen = events.iter().map(|e| e.updated_seq.0).max().unwrap_or(0);
+    let origin = log.origin().clone();
+    let loaded = tokio::task::spawn_blocking(move || Loaded::new(origin, events, touched))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Read {
+        session,
+        written,
+        seen,
+        loaded,
+    })
 }
 
 enum Ask {
@@ -139,6 +208,7 @@ impl Feed {
             sessions: BTreeMap::new(),
             troubled: BTreeSet::new(),
             generation: 0,
+            announced: false,
         };
         tokio::spawn(scanner.run(asked));
         (Self { asks }, received)
@@ -189,6 +259,8 @@ struct Scanner<I> {
     troubled: BTreeSet<String>,
     /// The last generation given to a follow.
     generation: u64,
+    /// [`Update::Scanned`] was sent.
+    announced: bool,
 }
 
 impl<I> Scanner<I>
@@ -199,14 +271,12 @@ where
     async fn run(mut self, mut asked: mpsc::UnboundedReceiver<Ask>) {
         let mut ticks = tokio::time::interval(SCAN_EVERY);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut first = true;
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
                     self.scan().await;
-                    if std::mem::take(&mut first) {
-                        let _ = self.updates.send(Update::Scanned);
-                    }
+                    // Read through, even where something could not be.
+                    self.announce();
                 }
                 ask = asked.recv() => match ask {
                     Some(Ask::Resync(session)) => self.resync(session).await,
@@ -216,6 +286,12 @@ where
             if self.updates.is_closed() {
                 return;
             }
+        }
+    }
+
+    fn announce(&mut self) {
+        if !std::mem::replace(&mut self.announced, true) {
+            let _ = self.updates.send(Update::Scanned);
         }
     }
 
@@ -245,71 +321,107 @@ where
             self.sessions.remove(&session);
             let _ = self.updates.send(Update::Removed(session));
         }
-        for &session in &ids {
-            if !self.sessions.contains_key(&session) {
-                self.load(session).await;
-            }
-        }
-        self.catch_up().await;
+        // Workers first: their sessions load first, and are followed as
+        // soon as they are.
         let dir = self.workers_dir.clone();
         let found = match tokio::task::spawn_blocking(move || presence::scan(&dir)).await {
             Ok(Ok(found)) => found,
-            Ok(Err(e)) => return self.trouble(e.to_string()),
-            Err(e) => return self.trouble(e.to_string()),
-        };
-        for found in found {
-            if let Found::Live { session, record } = found {
-                self.follow(session, WorkerEndpoint(record.endpoint));
+            Ok(Err(e)) => {
+                self.trouble(e.to_string());
+                Vec::new()
             }
+            Err(e) => {
+                self.trouble(e.to_string());
+                Vec::new()
+            }
+        };
+        let live: BTreeMap<SessionId, WorkerEndpoint> = found
+            .into_iter()
+            .filter_map(|found| match found {
+                Found::Live { session, record } => Some((session, WorkerEndpoint(record.endpoint))),
+                _ => None,
+            })
+            .collect();
+        self.load(&ids, &live).await;
+        self.catch_up().await;
+        for (session, endpoint) in live {
+            self.follow(session, endpoint);
         }
     }
 
-    async fn load(&mut self, session: SessionId) {
-        // Before reading: a write meanwhile shows as a change next scan.
-        let written = written(&self.store, session);
-        let store = self.store.clone();
-        let opened = tokio::task::spawn_blocking(move || {
-            SqliteEventStore::open(&store, session, Access::Reader)
-        })
-        .await;
-        let log = match opened {
-            Ok(Ok(log)) => log,
-            Ok(Err(e)) => return self.trouble(e.to_string()),
-            Err(e) => return self.trouble(e.to_string()),
-        };
-        let events = match read_all(&log).await {
-            Ok(events) => events,
-            Err(e) => {
-                return self.trouble(format!(
-                    "{}: {e}",
-                    self.store.session_path(session).display()
-                ));
+    /// Reads the logs of `ids` not read yet: those whose workers run
+    /// first, then the newest written; a few at a time. Once those that
+    /// could be shown first are read, the desk is told.
+    async fn load(
+        &mut self,
+        ids: &BTreeSet<SessionId>,
+        live: &BTreeMap<SessionId, WorkerEndpoint>,
+    ) {
+        let mut new: Vec<(bool, Option<SystemTime>, SessionId)> = ids
+            .iter()
+            .filter(|id| !self.sessions.contains_key(id))
+            .map(|&id| {
+                let [log, wal] = written(&self.store, id);
+                let at = [log, wal].into_iter().flatten().map(|(t, _)| t).max();
+                (!live.contains_key(&id), at, id)
+            })
+            .collect();
+        // Live first; then newest first.
+        new.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        // What has to be read before the desk can choose what to show.
+        let mut firsts: BTreeSet<SessionId> = new
+            .iter()
+            .take_while(|(later, ..)| !later)
+            .map(|(.., id)| *id)
+            .collect();
+        if let Some((.., newest)) = new.iter().find(|(later, ..)| *later) {
+            firsts.insert(*newest);
+        }
+        let mut order = new.into_iter().map(|(.., id)| id);
+        let mut reading = tokio::task::JoinSet::new();
+        loop {
+            while reading.len() < LOADS_AT_ONCE {
+                let Some(session) = order.next() else { break };
+                reading.spawn(read_log(self.store.clone(), session));
             }
-        };
-        let touched = match log.meta().await {
-            Ok(meta) => meta.map_or(log.origin().created_at, |m| m.updated_at),
-            Err(e) => {
-                return self.trouble(format!(
-                    "{}: {e}",
-                    self.store.session_path(session).display()
-                ));
+            let Some(joined) = reading.join_next().await else {
+                break;
+            };
+            let session = match joined {
+                Ok(Ok(read)) => {
+                    let session = read.session;
+                    self.sessions.insert(
+                        session,
+                        Known {
+                            seen: Arc::new(AtomicU64::new(read.seen)),
+                            following: None,
+                            written: read.written,
+                            read: Some(std::time::Instant::now()),
+                        },
+                    );
+                    let _ = self.updates.send(Update::Loaded(Box::new(read.loaded)));
+                    // Its worker, from where the log ends.
+                    if let Some(endpoint) = live.get(&session) {
+                        self.follow(session, endpoint.clone());
+                    }
+                    Some(session)
+                }
+                Ok(Err((session, e))) => {
+                    self.trouble(e);
+                    Some(session)
+                }
+                Err(e) => {
+                    self.trouble(e.to_string());
+                    None
+                }
+            };
+            if let Some(session) = session {
+                firsts.remove(&session);
             }
-        };
-        let seen = events.iter().map(|e| e.updated_seq.0).max().unwrap_or(0);
-        self.sessions.insert(
-            session,
-            Known {
-                seen: Arc::new(AtomicU64::new(seen)),
-                following: None,
-                written,
-                read: Some(std::time::Instant::now()),
-            },
-        );
-        let _ = self.updates.send(Update::Loaded(Box::new(Loaded {
-            origin: log.origin().clone(),
-            events,
-            touched,
-        })));
+            if firsts.is_empty() {
+                self.announce();
+            }
+        }
     }
 
     /// Reads on the logs no worker of theirs is followed for: those whose

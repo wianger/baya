@@ -49,7 +49,10 @@ async fn a_log_written_while_no_worker_was_followed_is_read_on() {
     let Update::Loaded(loaded) = next(&mut updates).await else {
         panic!("the log was not loaded first");
     };
-    assert_eq!(loaded.events, [title(1, "first")]);
+    assert_eq!(
+        loaded.reduced,
+        core_reducer::Session::default().reduce(title(1, "first"))
+    );
     assert!(matches!(next(&mut updates).await, Update::Scanned));
 
     // Written with no worker to follow: the next scans read it, once.
@@ -64,4 +67,62 @@ async fn a_log_written_while_no_worker_was_followed_is_read_on() {
     }
     let again = tokio::time::timeout(Duration::from_secs(3), updates.recv()).await;
     assert!(again.is_err(), "read twice: {again:?}");
+}
+
+/// The newest log is read first and the desk is told it can choose
+/// before the rest are read; every log is still read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_log_comes_first_and_the_rest_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StoreRoot::new(dir.path());
+    let ids: Vec<SessionId> = (1..=10).map(|n| SessionId([n; 16])).collect();
+    for (n, &session) in ids.iter().enumerate() {
+        let log = SqliteEventStore::create(&root, &testkit::contract::origin(session)).unwrap();
+        log.write(vec![title(1, &format!("s{n}"))], meta(2))
+            .await
+            .unwrap();
+    }
+    // Written in order, the fifth last: by its files, the newest.
+    let newest = ids[4];
+    let base = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for (n, &session) in ids.iter().enumerate() {
+        let at = if session == newest {
+            std::time::SystemTime::now()
+        } else {
+            base + Duration::from_secs(u64::try_from(n).unwrap())
+        };
+        let log = root.session_path(session);
+        let mut wal = log.clone().into_os_string();
+        wal.push("-wal");
+        for path in [log, std::path::PathBuf::from(wal)] {
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                file.set_modified(at).unwrap();
+            }
+        }
+    }
+
+    let (_feed, mut updates) = Feed::start(dir.path().to_owned(), testkit::MemWorkerIpc::default());
+    let mut before = Vec::new();
+    loop {
+        match next(&mut updates).await {
+            Update::Loaded(loaded) => before.push(loaded.origin.session),
+            Update::Scanned => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(before.contains(&newest), "{before:?}");
+    assert!(
+        before.len() <= 2,
+        "the desk waited for {} logs",
+        before.len()
+    );
+    let mut all = before;
+    while all.len() < ids.len() {
+        match next(&mut updates).await {
+            Update::Loaded(loaded) => all.push(loaded.origin.session),
+            other => panic!("{other:?}"),
+        }
+    }
+    all.sort();
+    assert_eq!(all, ids);
 }

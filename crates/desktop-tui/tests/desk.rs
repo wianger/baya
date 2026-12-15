@@ -67,11 +67,11 @@ fn named(id: &str) -> core_schema::event::EventKey {
 }
 
 fn loaded(n: u8, touched: u64, events: Vec<Event>) -> Update {
-    Update::Loaded(Box::new(Loaded {
-        origin: origin(n),
-        events: log(events),
-        touched: UnixMillis(touched),
-    }))
+    Update::Loaded(Box::new(Loaded::new(
+        origin(n),
+        log(events),
+        UnixMillis(touched),
+    )))
 }
 
 /// Session `n`'s worker followed and caught up with.
@@ -446,11 +446,7 @@ fn a_run_member_says_its_run_and_which_sample_it_is() {
         ordinal: 1,
     });
     desk.update(
-        Update::Loaded(Box::new(Loaded {
-            origin: member,
-            events: Vec::new(),
-            touched: UnixMillis(1),
-        })),
+        Update::Loaded(Box::new(Loaded::new(member, Vec::new(), UnixMillis(1)))),
         UnixMillis(0),
     );
     desk.update(loaded(2, 2, Vec::new()), UnixMillis(0));
@@ -961,11 +957,7 @@ fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
     worktree.workspace.mode = WorkspaceMode::Worktree;
     worktree.workspace.base = Some("1a2b3c4d".to_owned());
     desk.update(
-        Update::Loaded(Box::new(Loaded {
-            origin: worktree,
-            events: Vec::new(),
-            touched: UnixMillis(9),
-        })),
+        Update::Loaded(Box::new(Loaded::new(worktree, Vec::new(), UnixMillis(9)))),
         UnixMillis(9),
     );
     desk.panes.show(Leaf::Conversation(id(2)));
@@ -1034,11 +1026,7 @@ fn every_row_of_a_patch_can_be_reached() {
     worktree.workspace.mode = WorkspaceMode::Worktree;
     worktree.workspace.base = Some("1a2b3c4d".to_owned());
     desk.update(
-        Update::Loaded(Box::new(Loaded {
-            origin: worktree,
-            events: Vec::new(),
-            touched: UnixMillis(9),
-        })),
+        Update::Loaded(Box::new(Loaded::new(worktree, Vec::new(), UnixMillis(9)))),
         UnixMillis(9),
     );
     desk.panes.show(Leaf::Conversation(id(2)));
@@ -1106,14 +1094,14 @@ fn open_changes_follow_their_session() {
         o
     };
     let reloaded = |closed: Option<Closed>| {
-        Update::Loaded(Box::new(Loaded {
-            origin: worktree(),
-            events: log(closed
+        Update::Loaded(Box::new(Loaded::new(
+            worktree(),
+            log(closed
                 .map(|c| Event::StateUpdate(StateField::Closed(c)))
                 .into_iter()
                 .collect()),
-            touched: UnixMillis(9),
-        }))
+            UnixMillis(9),
+        )))
     };
     let mut desk = fresh();
     desk.update(reloaded(None), UnixMillis(9));
@@ -2019,11 +2007,7 @@ fn folders_of_the_same_name_are_told_apart_by_their_parents() {
         let mut o = origin(n);
         o.workspace.path = path.to_owned();
         desk.update(
-            Update::Loaded(Box::new(Loaded {
-                origin: o,
-                events: Vec::new(),
-                touched: UnixMillis(1),
-            })),
+            Update::Loaded(Box::new(Loaded::new(o, Vec::new(), UnixMillis(1)))),
             UnixMillis(1),
         );
     }
@@ -2037,11 +2021,7 @@ fn folders_of_the_same_name_are_told_apart_by_their_parents() {
         branch: None,
     });
     desk.update(
-        Update::Loaded(Box::new(Loaded {
-            origin: o,
-            events: Vec::new(),
-            touched: UnixMillis(1),
-        })),
+        Update::Loaded(Box::new(Loaded::new(o, Vec::new(), UnixMillis(1)))),
         UnixMillis(1),
     );
     let notes = desk
