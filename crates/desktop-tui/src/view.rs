@@ -1238,7 +1238,9 @@ fn tool_call(
         width,
     );
     if !tab.is_unfolded(&Fold::Tool(call.id.clone())) {
-        let more = call.content.len() + usize::from(call.raw_output.is_some());
+        let more = call.content.len()
+            + usize::from(call.raw_output.is_some())
+            + usize::from(call.raw_input.is_some());
         if more > 0 {
             lines.push(Line::from("  ⎿ Enter shows it all").dim());
         }
@@ -1269,7 +1271,12 @@ fn tool_call(
                     lines.extend(wrap(vec![Span::raw(format!("  {line}"))], width));
                 }
             }
-            ToolContent::Terminal(_) | ToolContent::Session(_) => {}
+            ToolContent::Terminal(term) => {
+                lines.push(Line::from(format!("  ⎿ terminal {}", term.0)).dim());
+            }
+            ToolContent::Session(session) => {
+                lines.push(Line::from(format!("  ⎿ subagent {}", session.0)).dim());
+            }
         }
     }
     if let Some(output) = &call.raw_output {
@@ -1353,6 +1360,16 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
     let prefix = desk.prefix_label();
+    // What the last key did, until the next.
+    if let Some(note) = &desk.note
+        && !desk.prefixed
+    {
+        frame.render_widget(
+            Paragraph::new(crate::wrap::head(note, usize::from(area.width))).fg(Color::Cyan),
+            area,
+        );
+        return;
+    }
     // After the prefix: what the next key does.
     if desk.prefixed {
         let mut hints: Vec<(String, String)> = desk.prefix_hints();
@@ -1375,6 +1392,8 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
             pair("End", "newest"),
             pair("Enter", "fold"),
             pair("y", "copy"),
+            pair("Y", "copy all"),
+            pair("w", "save"),
             pair("Tab", "editor"),
         ],
         Focus::Input => vec![

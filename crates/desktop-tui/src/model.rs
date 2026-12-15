@@ -55,6 +55,10 @@ impl Focus {
     }
 }
 
+/// The most bytes asked of the terminal's clipboard: past this, terminals
+/// and multiplexers drop OSC 52 without a word.
+pub const COPY_MOST: usize = 100_000;
+
 /// The most hits a search shows.
 pub const SEARCH_LIMIT: u32 = 50;
 
@@ -201,8 +205,12 @@ pub enum Effect {
     },
     /// The session's live text fell out of step: follow it afresh.
     Resync(SessionId),
-    /// Puts `text` on the clipboard.
+    /// Asks the terminal to put `text` on the clipboard (OSC 52): it
+    /// cannot say whether it did.
     Copy(String),
+    /// Saves `text` in a file of the desk's own; where comes back to
+    /// [`Desk::saved`].
+    Save(String),
     /// Starts a shell in `cwd`, or where the desk was started; it comes
     /// back as [`News::Started`]. Terminals are watched as the desk's
     /// [`Desk::watched`] says, never by an effect.
@@ -545,6 +553,8 @@ pub struct Desk {
     /// the desk closes anyway.
     leaving: bool,
     pub quit: bool,
+    /// What the last key did that is worth saying, until the next key.
+    pub note: Option<String>,
 }
 
 impl Default for Desk {
@@ -590,6 +600,7 @@ impl Desk {
             chosen: false,
             leaving: false,
             quit: false,
+            note: None,
         }
     }
 
@@ -798,6 +809,7 @@ impl Desk {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        self.note = None;
         let effects = if std::mem::take(&mut self.prefixed) {
             self.prefixed_key(key)
         } else if self.is_prefix(key) {
@@ -807,7 +819,44 @@ impl Desk {
             self.route(key)
         };
         self.settle();
+        self.copying(effects)
+    }
+
+    /// Copies said as what they are: asked of the terminal, which cannot
+    /// say whether it did; nothing, or too much for it, not asked at all.
+    fn copying(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Copy(text) if text.is_empty() => {
+                    self.note = Some("Nothing to copy here.".to_owned());
+                    None
+                }
+                Effect::Copy(text) if text.len() > COPY_MOST => {
+                    self.note = Some(format!(
+                        "Too long for the terminal's clipboard ({} characters): w saves it to a file.",
+                        text.chars().count()
+                    ));
+                    None
+                }
+                Effect::Copy(text) => {
+                    self.note = Some(format!(
+                        "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing: w saves it to a file.",
+                        text.chars().count()
+                    ));
+                    Some(Effect::Copy(text))
+                }
+                effect => Some(effect),
+            })
+            .collect()
+    }
+
+    /// Where what was saved went, or why it could not be.
+    pub fn saved(&mut self, saved: Result<String, String>) {
+        match saved {
+            Ok(path) => self.note = Some(format!("Saved to {path}")),
+            Err(why) => self.trouble(format!("could not save: {why}")),
+        }
     }
 
     /// After anything: the focus on a part of what the focused pane shows,
@@ -1376,6 +1425,17 @@ impl Desk {
             KeyCode::Char('y') => {
                 if let Some(item) = tab.current() {
                     return vec![Effect::Copy(crate::text::copy(item))];
+                }
+            }
+            // All of it, every block, as it was given.
+            KeyCode::Char('Y') => {
+                if let Some(item) = tab.current() {
+                    return vec![Effect::Copy(crate::text::source(item))];
+                }
+            }
+            KeyCode::Char('w') => {
+                if let Some(item) = tab.current() {
+                    return vec![Effect::Save(crate::text::source(item))];
                 }
             }
             _ => {}

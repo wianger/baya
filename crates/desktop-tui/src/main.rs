@@ -242,6 +242,8 @@ enum Happened {
     Patched(u64, Result<(String, bool), String>),
     /// A call to a worker failed.
     Failed(String),
+    /// Where what was asked to be saved went.
+    Saved(Result<String, String>),
     /// What was typed for a session was taken.
     Delivered(SessionId),
     /// What was typed for a session was not taken, or may not have been
@@ -600,6 +602,10 @@ async fn run(
                     desk.found(asked, hits);
                     Vec::new()
                 }
+                Happened::Saved(saved) => {
+                    desk.saved(saved);
+                    Vec::new()
+                }
                 Happened::Listed(asked, listed) => desk.listed(asked, listed),
                 Happened::Patched(asked, patch) => {
                     desk.patched(asked, patch);
@@ -659,6 +665,12 @@ async fn run(
                         if let Some(shells) = shells.as_ref() {
                             shells.input(term, bytes);
                         }
+                    }
+                    Effect::Save(text) => {
+                        let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Happened::Saved(save(&dir, &text)));
+                        });
                     }
                     Effect::Search { asked, query } => {
                         let store = StoreRoot::new(&root);
@@ -756,6 +768,37 @@ async fn before<T>(rx: &mut mpsc::UnboundedReceiver<T>, due: tokio::time::Instan
     }
 }
 
+/// Saves `text` in a new file in `dir`, named by when: its path.
+fn save(dir: &Path, text: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    // Never over another: a second in the same millisecond is numbered.
+    for n in 0..100 {
+        let path = dir.join(if n == 0 {
+            format!("{now}.md")
+        } else {
+            format!("{now}-{n}.md")
+        });
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(text.as_bytes())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok(path.display().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("{}: too many saved at once", dir.display()))
+}
+
 struct Outside {
     feed: Feed,
     /// The host's data, whose identity signs each decision: read when
@@ -784,7 +827,8 @@ impl Outside {
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)
             | Effect::ListChanges { .. }
-            | Effect::ReadPatch { .. } => return,
+            | Effect::ReadPatch { .. }
+            | Effect::Save(_) => return,
             Effect::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over SSH too.
                 let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -927,5 +971,16 @@ mod tests {
         let due = tokio::time::Instant::now() + FRAME_EVERY;
         assert_eq!(before(&mut empty, due).await, None);
         assert!(tokio::time::Instant::now() >= due);
+    }
+
+    /// Each save is a new file, never over another, and says where.
+    #[test]
+    fn what_is_saved_is_a_new_file_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = save(&dir.path().join("saved"), "one").unwrap();
+        let second = save(&dir.path().join("saved"), "two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
     }
 }

@@ -588,6 +588,72 @@ fn only_what_shows_is_under_the_cursor() {
     assert!(shows(&rows, "─ stopped"), "{rows:#?}");
 }
 
+/// y copies an item's text and says it only asked the terminal; Y copies
+/// every block; w saves; nothing is copied empty or too long to carry.
+#[test]
+fn copies_say_what_they_did() {
+    use core_schema::event::{Block, BlockContent, ResourceLink};
+    let mut mixed = message("m1", Role::Agent, "see the file");
+    if let Event::MessageUpsert(m) = &mut mixed {
+        m.blocks.push(Block {
+            id: BlockId(1),
+            content: BlockContent::ResourceLink(ResourceLink {
+                uri: "file:///src/lib.rs".to_owned(),
+                name: "lib.rs".to_owned(),
+                title: None,
+                description: None,
+                mime: None,
+                size: None,
+            }),
+        });
+    }
+    let mut desk = one(vec![mixed]);
+    desk.focus = Focus::Timeline;
+    frame(&mut desk, &mut Painter::default());
+    assert_eq!(
+        desk.key(key(KeyCode::Char('y'))),
+        [Effect::Copy("see the file".to_owned())]
+    );
+    assert!(
+        desk.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Asked the terminal to copy 12"))
+    );
+    let rows = frame(&mut desk, &mut Painter::default());
+    assert!(shows(&rows, "Asked the terminal"), "{rows:#?}");
+    assert_eq!(
+        desk.key(key(KeyCode::Char('Y'))),
+        [Effect::Copy(
+            "see the file\n\nfile:///src/lib.rs".to_owned()
+        )]
+    );
+    assert_eq!(
+        desk.key(key(KeyCode::Char('w'))),
+        [Effect::Save(
+            "see the file\n\nfile:///src/lib.rs".to_owned()
+        )]
+    );
+    desk.saved(Ok("/data/desktop/saved/1.md".to_owned()));
+    assert_eq!(
+        desk.note.as_deref(),
+        Some("Saved to /data/desktop/saved/1.md")
+    );
+    // Any other key: the note goes.
+    desk.key(key(KeyCode::Up));
+    assert_eq!(desk.note, None);
+
+    let huge = "x".repeat(desktop_tui::model::COPY_MOST + 1);
+    let mut desk = one(vec![message("m1", Role::Agent, &huge)]);
+    desk.focus = Focus::Timeline;
+    frame(&mut desk, &mut Painter::default());
+    assert_eq!(desk.key(key(KeyCode::Char('y'))), NONE);
+    assert!(
+        desk.note
+            .as_deref()
+            .is_some_and(|n| n.contains("w saves it"))
+    );
+}
+
 /// Away from the newest, what streams in moves nothing; it is counted,
 /// and End follows again.
 #[test]

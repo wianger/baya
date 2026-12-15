@@ -68,7 +68,10 @@ fn event(event: &Event) -> String {
                         Some(patch) => parts.push(patch.text.clone()),
                         None => parts.extend(diff.changes.iter().map(|c| c.path.clone())),
                     },
-                    ToolContent::Terminal(_) | ToolContent::Session(_) => {}
+                    ToolContent::Terminal(term) => parts.push(format!("[terminal {}]", term.0)),
+                    ToolContent::Session(session) => {
+                        parts.push(format!("[subagent {}]", session.0));
+                    }
                 }
             }
             if let Some(output) = &call.raw_output {
@@ -200,5 +203,20 @@ pub fn is(item: &TimelineItem, key: &core_schema::event::EventKey) -> bool {
         (TimelineItem::Message(m), core_schema::event::EventKey::Message(id)) => m.id == *id,
         (TimelineItem::Message(_), _) => false,
         (TimelineItem::Event(e), key) => e.key() == *key,
+    }
+}
+
+/// All of `item`, as it was given: a message's every block (thoughts,
+/// attachments and resources too), in order; anything else as it copies.
+#[must_use]
+pub fn source(item: &TimelineItem) -> String {
+    match item {
+        TimelineItem::Message(message) => message
+            .blocks
+            .iter()
+            .map(|b| block(&b.content))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        TimelineItem::Event(_) => copy(item),
     }
 }
