@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 
 use core_ports::{TermPixels, TermProfile, VtEngine as _};
 use core_schema::ids::TermId;
-use core_schema::term::{RowId, RowsRefused, TermRows, TermSnapshot};
+use core_schema::term::{Row, RowId, RowsRefused, TermRows, TermSnapshot};
+
+use crate::copying::Find;
+use crate::finding::{self, Hit};
 use term_vt::{Config, GhosttyEngine};
 
 use crate::outer::Part;
@@ -40,6 +43,14 @@ pub enum Shown {
         term: TermId,
         attach: u64,
         screen: Box<TermSnapshot>,
+    },
+    /// What a search of a slice of history found, or why it could not
+    /// search it.
+    Found {
+        term: TermId,
+        attach: u64,
+        ticket: u64,
+        found: Result<Option<Hit>, RowsRefused>,
     },
     /// History rows asked for, or why they were not read.
     Rows {
@@ -71,6 +82,11 @@ enum In {
         generation: u64,
         from: RowId,
         count: u16,
+    },
+    Find {
+        term: TermId,
+        attach: u64,
+        find: Find,
     },
 }
 
@@ -122,6 +138,11 @@ impl Vt {
             from,
             count,
         });
+    }
+
+    /// Searches a slice of `term`'s history.
+    pub fn find(&self, term: TermId, attach: u64, find: Find) {
+        let _ = self.0.send(In::Find { term, attach, find });
     }
 
     /// Asks for the pixels of `part` of `term`'s screen.
@@ -247,6 +268,25 @@ impl Engines<'_> {
                 };
                 (self.shown)(Shown::Rows { term, attach, read });
             }
+            In::Find { term, attach, find } => {
+                let found = match self
+                    .slots
+                    .get_mut(&term)
+                    .filter(|s| s.attach == attach)
+                    .and_then(|s| s.engine.as_mut())
+                {
+                    Some(engine) => search(engine, &find),
+                    None => Err(RowsRefused::Unavailable(
+                        "its screen is no longer kept".to_owned(),
+                    )),
+                };
+                (self.shown)(Shown::Found {
+                    term,
+                    attach,
+                    ticket: find.ticket,
+                    found,
+                });
+            }
             In::Pixels { term, attach, part } => {
                 if let Some(engine) = self
                     .slots
@@ -330,4 +370,32 @@ impl Engines<'_> {
             slot.told = Some(now);
         }
     }
+}
+
+/// Searches the slice `find` asks for in `engine`'s history: its rows
+/// read a page at a time, in the generation copy mode froze.
+fn search(engine: &mut GhosttyEngine, find: &Find) -> Result<Option<Hit>, RowsRefused> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut from = find.read.start;
+    while from < find.read.end {
+        let want = u16::try_from(find.read.end - from).unwrap_or(u16::MAX);
+        let page = engine.rows(find.generation, RowId(from), want)?;
+        if page.rows.is_empty() {
+            break;
+        }
+        from += page.rows.len() as u64;
+        rows.extend(page.rows);
+    }
+    let first = find.read.start;
+    Ok(finding::find(
+        |id| {
+            id.checked_sub(first)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| rows.get(i))
+        },
+        find.rows.clone(),
+        &find.query,
+        find.backward,
+        find.bound,
+    ))
 }

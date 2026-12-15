@@ -16,6 +16,7 @@ pub mod companions;
 pub mod copying;
 pub mod diff;
 pub mod feed;
+pub mod finding;
 pub mod highlight;
 pub mod input;
 pub mod kept;

@@ -151,7 +151,7 @@ fn the_screen_is_frozen_and_history_read_above_it() {
     copying.key(key(KeyCode::Char('G')));
     assert_eq!(copying.cursor.0, 1_009);
     assert_eq!(copying.key(key(KeyCode::Char('q'))), Step::Leave);
-    assert_eq!(copying.key(key(KeyCode::Char('?'))), Step::Unknown);
+    assert_eq!(copying.key(key(KeyCode::Char('z'))), Step::Unknown);
 }
 
 #[test]
@@ -490,4 +490,159 @@ fn rows_selected_and_not_yet_read_are_asked_for_first() {
     let text = copied(&mut copying, key(KeyCode::Char('y')));
     assert!(text.starts_with("history 0\nhistory 1\n"));
     assert!(text.ends_with("history 999\nscreen 1000\nscreen 1001\nscreen 1002\nscreen 1003\nscreen 1004\nscreen 1005\nscreen 1006\nscreen 1007\nscreen 1008\nscr"));
+}
+
+fn typed(copying: &mut Copying, text: &str) {
+    for c in text.chars() {
+        copying.key(key(KeyCode::Char(c)));
+    }
+    copying.key(key(KeyCode::Enter));
+}
+
+/// History rows `0..top` read `history N`, searched as the engine's
+/// thread would.
+fn serve_find(copying: &mut Copying, top: u64) -> usize {
+    let history: Vec<Row> = (0..top).map(|i| row(&format!("history {i}"))).collect();
+    let mut slices = 0;
+    while let Some(find) = copying.finding() {
+        assert!(find.rows.end <= top && find.read.start <= find.rows.start);
+        slices += 1;
+        let found = desktop_tui::finding::find(
+            |id| history.get(usize::try_from(id).ok()?),
+            find.rows.clone(),
+            &find.query,
+            find.backward,
+            find.bound,
+        );
+        copying.found(find.ticket, Ok(found));
+    }
+    slices
+}
+
+#[test]
+fn finding_is_literal_smart_cased_and_runs_over_wraps() {
+    use desktop_tui::finding::{Query, find};
+    let rows = [row("Cargo build wrap"), row("ped CARGO end")];
+    let mut wrapped = rows.clone();
+    wrapped[0].wrapped = true;
+    let at = |rows: &[Row], q: &str| {
+        find(
+            |id| rows.get(usize::try_from(id).ok()?),
+            0..2,
+            &Query::new(q).unwrap(),
+            false,
+            None,
+        )
+    };
+    // Lower case ignores case; a capital is matched as typed.
+    assert_eq!(at(&rows, "cargo"), Some(((0, 0), (0, 5))));
+    assert_eq!(at(&rows, "CARGO"), Some(((1, 4), (1, 9))));
+    assert_eq!(at(&rows, "Cargo"), Some(((0, 0), (0, 5))));
+    // Literal: a dot is a dot.
+    assert_eq!(at(&rows, "c.rgo"), None);
+    // Over a soft wrap, not over a line's end.
+    assert_eq!(at(&wrapped, "wrapped"), Some(((0, 12), (1, 3))));
+    assert_eq!(at(&rows, "wrapped"), None);
+    assert_eq!(Query::new(""), None);
+}
+
+#[test]
+fn a_search_goes_through_history_a_slice_at_a_time_and_round() {
+    let mut copying = Copying::new(TermId(1), 1, screen(4, 0, 1_200, 10, 0));
+    // Upward: the screen first, then history slices from the engine.
+    copying.key(key(KeyCode::Char('?')));
+    assert!(copying.typing.is_some());
+    typed(&mut copying, "history 3");
+    assert!(copying.searching());
+    // 1199 down to 700, then 699 to 200: "history 399" is the first.
+    assert_eq!(serve_find(&mut copying, 1_200), 2);
+    assert_eq!(copying.cursor, (399, 0));
+    assert_eq!(copying.hit, Some(((399, 0), (399, 9))));
+    // The view brought round it, its rows read to show the match.
+    assert!(copying.top <= 399 && 399 < copying.top + 10);
+    serve(&mut copying, 0);
+    assert!(
+        copying
+            .matched(399)
+            .iter()
+            .any(|(cols, current)| *cols == (0..9) && *current)
+    );
+    // n again the same way, N the other.
+    copying.key(key(KeyCode::Char('n')));
+    serve_find(&mut copying, 1_200);
+    assert_eq!(copying.cursor, (398, 0));
+    copying.key(key(KeyCode::Char('N')));
+    serve_find(&mut copying, 1_200);
+    assert_eq!(copying.cursor, (399, 0));
+
+    // Downward from near the end: round from the oldest, and said.
+    copying.key(key(KeyCode::Char('G')));
+    copying.key(key(KeyCode::Char('/')));
+    typed(&mut copying, "history 5");
+    serve_find(&mut copying, 1_200);
+    assert_eq!(copying.cursor, (5, 0));
+    assert_eq!(
+        copying.told.as_deref(),
+        Some("Found round from the oldest line.")
+    );
+
+    // Nothing typed finds the last again; what is nowhere is said.
+    copying.key(key(KeyCode::Char('/')));
+    typed(&mut copying, "");
+    serve_find(&mut copying, 1_200);
+    assert_eq!(copying.cursor, (50, 0));
+    copying.key(key(KeyCode::Char('/')));
+    typed(&mut copying, "nowhere");
+    serve_find(&mut copying, 1_200);
+    assert_eq!(copying.told.as_deref(), Some("Not found: nowhere"));
+    assert_eq!(copying.hit, None);
+}
+
+#[test]
+fn the_next_key_cancels_a_search_and_typing_is_edited() {
+    let mut copying = Copying::new(TermId(1), 1, screen(4, 0, 1_200, 10, 0));
+    copying.key(key(KeyCode::Char('?')));
+    for c in "histx".chars() {
+        copying.key(key(KeyCode::Char(c)));
+    }
+    copying.key(key(KeyCode::Backspace));
+    copying.key(key(KeyCode::Char('o')));
+    assert_eq!(copying.typing, Some((true, "histo".to_owned())));
+    copying.key(key(KeyCode::Esc));
+    assert_eq!(copying.typing, None);
+    // Escape leaving the typing did not leave copy mode.
+    assert_eq!(copying.key(key(KeyCode::Char('?'))), Step::Moved);
+    typed(&mut copying, "history 1");
+    let find = copying.finding().unwrap();
+    // Asked once.
+    assert_eq!(copying.finding(), None);
+    copying.key(key(KeyCode::Char('k')));
+    assert!(!copying.searching());
+    assert_eq!(copying.told.as_deref(), Some("Search cancelled."));
+    // Its answer, late, changes nothing.
+    let cursor = copying.cursor;
+    copying.found(find.ticket, Ok(Some(((1, 0), (1, 9)))));
+    assert_eq!(copying.cursor, cursor);
+}
+
+#[test]
+fn history_dropped_during_a_search_is_skipped() {
+    let mut copying = Copying::new(TermId(1), 1, screen(4, 0, 1_200, 10, 0));
+    copying.key(key(KeyCode::Char('?')));
+    typed(&mut copying, "history 1");
+    // The first slice finds "history 1199".
+    let find = copying.finding().unwrap();
+    copying.found(
+        find.ticket,
+        Err(RowsRefused::Outside(History {
+            generation: 4,
+            first: RowId(900),
+            top: RowId(1_300),
+            image_rev: 0,
+        })),
+    );
+    // Searched again over what is kept, from 900.
+    let find = copying.finding().unwrap();
+    assert_eq!(find.rows, 900..1_200);
+    assert_eq!(find.read.start, 900);
 }

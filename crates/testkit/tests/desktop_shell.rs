@@ -56,6 +56,7 @@ impl Loop {
                     from,
                     count,
                 } => self.vt.rows(term, attach, generation, from, count),
+                Effect::TermFind { term, attach, find } => self.vt.find(term, attach, find),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
@@ -166,6 +167,15 @@ impl Loop {
                     let effects = self.desk.rows_read(term, attach, read);
                     self.carry_out(effects);
                 }
+                Err(Shown::Found {
+                    term,
+                    attach,
+                    ticket,
+                    found,
+                }) => {
+                    let effects = self.desk.term_found(term, attach, ticket, found);
+                    self.carry_out(effects);
+                }
                 Err(Shown::Pixels { .. }) => {}
                 Ok(news) => {
                     let effects = self.desk.terms_news(news);
@@ -230,22 +240,32 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     // Rows printed past the screen are read back in copy mode: the
     // history hc seeded and the engine kept, paged from its thread.
     run.typed(if cfg!(windows) {
-        "1..200 | % { \"row-$_\" }"
+        "1..400 | % { \"row-$_.\" }"
     } else {
-        "for i in $(seq 200); do echo row-$i; done"
+        "for i in $(seq 400); do echo row-$i.; done"
     });
-    run.until_shown("row-200", 1).await;
+    run.until_shown("row-400.", 1).await;
     run.prefixed('[');
     assert_eq!(run.desk.focus, Focus::Copy);
     // Scrolled off: only history has it.
-    assert!(!run.lines().iter().any(|l| l == "row-1"));
+    assert!(!run.lines().iter().any(|l| l == "row-17."));
+    // Found upward in the history the engine keeps: the view goes to it.
+    run.key(key(KeyCode::Char('?')));
+    run.typed("row-17.");
+    run.until("row-17. found", |lines| {
+        lines.iter().any(|l| l == "row-17.")
+    })
+    .await;
+    let copying = run.desk.copying.as_ref().unwrap();
+    assert_eq!(copying.cursor.1, 0);
+    assert!(copying.hit.is_some());
     run.key(key(KeyCode::Char('g')));
-    run.until("row-1 read back from history", |lines| {
-        lines.iter().any(|l| l == "row-1")
+    run.until("row-1. read back from history", |lines| {
+        lines.iter().any(|l| l == "row-1.")
     })
     .await;
     // Its lines are copied whole: down to row-3, from where row-1 is.
-    let at = run.lines().iter().position(|l| l == "row-1").unwrap();
+    let at = run.lines().iter().position(|l| l == "row-1.").unwrap();
     let top = run.desk.copying.as_ref().unwrap().top;
     run.key(key(KeyCode::Char('H')));
     for _ in 0..at {
@@ -257,7 +277,7 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     run.key(key(KeyCode::Char('j')));
     assert_eq!(
         run.desk.key(key(KeyCode::Char('y'))),
-        [Effect::Copy("row-1\nrow-2\nrow-3".to_owned())]
+        [Effect::Copy("row-1.\nrow-2.\nrow-3.".to_owned())]
     );
     // Nothing typed went to the shell meanwhile; q gives it the keys back.
     run.key(key(KeyCode::Char('q')));

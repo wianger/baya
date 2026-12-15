@@ -55,7 +55,11 @@ pub(crate) fn pane(
     }
     let copying = desk.copying.as_ref().filter(|c| c.term == term);
     if let Some(copying) = copying {
-        let mut said = format!(" copy · {} newer · q: back to live ", copying.newer);
+        let mut said = match &copying.typing {
+            Some((backward, text)) => format!(" {}{text}▏ ", if *backward { '?' } else { '/' }),
+            None if copying.searching() => " searching… ".to_owned(),
+            None => format!(" copy · {} newer · q: back to live ", copying.newer),
+        };
         if let Some(note) = &copying.said {
             said = format!(" {note}{said}");
         }
@@ -148,6 +152,20 @@ pub fn paint_copying(buffer: &mut Buffer, area: Rect, copying: &crate::copying::
             for x in cols.start..cols.end.min(area.width) {
                 if let Some(cell) = buffer.cell_mut((area.x + x, area.y + y)) {
                     let style = cell.style().add_modifier(Modifier::REVERSED);
+                    cell.set_style(style);
+                }
+            }
+        }
+        for (cols, current) in copying.matched(id) {
+            for x in cols.start..cols.end.min(area.width) {
+                if let Some(cell) = buffer.cell_mut((area.x + x, area.y + y)) {
+                    let style = if current {
+                        Style::default().fg(Color::Black).bg(Color::Yellow)
+                    } else {
+                        cell.style()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+                    };
                     cell.set_style(style);
                 }
             }

@@ -1458,6 +1458,7 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
             pair("hjkl wbe", "move"),
             pair("^U/^D", "scroll"),
             pair("v/V/^V", "select"),
+            pair("/ ? n N", "find"),
             pair("y", "copy"),
             pair("Enter", "copy and leave"),
             pair("q", "back to live"),

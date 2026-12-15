@@ -669,6 +669,12 @@ async fn run(
                 Happened::Shown(Shown::Rows { term, attach, read }) => {
                     desk.rows_read(term, attach, read)
                 }
+                Happened::Shown(Shown::Found {
+                    term,
+                    attach,
+                    ticket,
+                    found,
+                }) => desk.term_found(term, attach, ticket, found),
                 Happened::Shown(Shown::Pixels {
                     term,
                     attach: _,
@@ -724,6 +730,7 @@ async fn run(
                         from,
                         count,
                     } => vt.rows(term, attach, generation, from, count),
+                    Effect::TermFind { term, attach, find } => vt.find(term, attach, find),
                     Effect::Save(text) => {
                         let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
                         tokio::task::spawn_blocking(move || {
@@ -931,6 +938,7 @@ impl Outside {
             Effect::RunShell { .. }
             | Effect::ShellInput { .. }
             | Effect::TermRows { .. }
+            | Effect::TermFind { .. }
             | Effect::Search { .. }
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)

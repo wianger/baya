@@ -268,6 +268,13 @@ pub enum Effect {
         from: core_schema::term::RowId,
         count: u16,
     },
+    /// Searches a slice of `term`'s history in its engine for `attach`;
+    /// what it finds comes to [`Desk::found`].
+    TermFind {
+        term: TermId,
+        attach: u64,
+        find: crate::copying::Find,
+    },
     /// Searches the index; the answer comes to [`Desk::found`].
     Search {
         asked: u64,
@@ -2364,7 +2371,7 @@ impl Desk {
             return Vec::new();
         };
         let (term, attach) = (copying.term, copying.attach);
-        copying
+        let mut effects: Vec<Effect> = copying
             .wants()
             .map(|(generation, from, count)| Effect::TermRows {
                 term,
@@ -2374,7 +2381,33 @@ impl Desk {
                 count,
             })
             .into_iter()
-            .collect()
+            .collect();
+        if let Some(find) = copying.finding() {
+            effects.push(Effect::TermFind { term, attach, find });
+        }
+        if let Some(told) = copying.told.take() {
+            self.note = Some(told);
+        }
+        effects
+    }
+
+    /// What `term`'s engine found for copy mode's search `ticket`.
+    pub fn term_found(
+        &mut self,
+        term: TermId,
+        attach: u64,
+        ticket: u64,
+        found: Result<Option<crate::finding::Hit>, core_schema::term::RowsRefused>,
+    ) -> Vec<Effect> {
+        let Some(copying) = self
+            .copying
+            .as_mut()
+            .filter(|c| c.term == term && c.attach == attach)
+        else {
+            return Vec::new();
+        };
+        copying.found(ticket, found);
+        self.copy_rows()
     }
 
     /// History rows read for copy mode, or why not.

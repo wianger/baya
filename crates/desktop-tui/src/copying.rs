@@ -7,8 +7,14 @@
 //! A selection runs from where it was started to the cursor: by
 //! characters (soft wraps joined, as core-reducer's selection reads text,
 //! shared with the phone), by whole lines, or a block of columns.
+//!
+//! `/` finds down, `?` up, round past either end as vi does; `n` again,
+//! `N` the other way. The rows held are searched here; the history not
+//! held is searched on the engine's thread, a slice at a time, and the
+//! next key cancels a search.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use core_reducer::selection::{self, Point, Span};
 use core_schema::ids::TermId;
@@ -16,6 +22,8 @@ use core_schema::term::{
     CellWidth, Row, RowId, RowsRefused, StyleEntry, TermModes, TermRows, TermSnapshot,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::finding::{self, Hit, Query};
 
 /// History rows asked for at once, and how far beyond the view they are
 /// read ahead.
@@ -55,6 +63,57 @@ pub struct Copying {
     asking: Option<u64>,
     /// A selection: how it runs, and where it was started.
     pub selecting: Option<(Kind, (u64, u16))>,
+    /// What is being typed to find: up or not, and the text.
+    pub typing: Option<(bool, String)>,
+    /// The last thing found, and which way.
+    pub sought: Option<(Query, bool)>,
+    /// The match the cursor went to.
+    pub hit: Option<Hit>,
+    /// A search going on.
+    search: Option<Search>,
+    /// Searches started, each one's slices numbered by it.
+    tickets: u64,
+    /// What a search ended with, to say once.
+    pub told: Option<String>,
+}
+
+/// Rows searched at once on the engine's thread.
+pub const SLICE_ROWS: u64 = 500;
+
+/// A search going on: what is left of it, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Search {
+    ticket: u64,
+    query: Query,
+    backward: bool,
+    /// What is still to search, the next first.
+    left: Vec<Stretch>,
+    /// The slice to ask of the engine, and whether it was asked.
+    asked: Option<(Range<u64>, bool)>,
+}
+
+/// Rows still to search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stretch {
+    rows: Range<u64>,
+    /// What a match must be past.
+    bound: Option<(u64, u16)>,
+    /// Reached round past an end.
+    round: bool,
+}
+
+/// A slice of history to search on the engine's thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Find {
+    pub ticket: u64,
+    pub generation: u64,
+    pub query: Query,
+    /// The rows a match must start on.
+    pub rows: Range<u64>,
+    /// The rows to read: those and some around them, lines running over.
+    pub read: Range<u64>,
+    pub backward: bool,
+    pub bound: Option<(u64, u16)>,
 }
 
 /// How a selection runs from where it was started to the cursor.
@@ -138,6 +197,12 @@ impl Copying {
                 .then(|| "A full-screen program shows: only its screen can be read.".to_owned()),
             asking: None,
             selecting: None,
+            typing: None,
+            sought: None,
+            hit: None,
+            search: None,
+            tickets: 0,
+            told: None,
             frozen: screen,
         }
     }
@@ -184,6 +249,13 @@ impl Copying {
     /// Takes a key; what it did.
     pub fn key(&mut self, key: KeyEvent) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.typing.is_some() {
+            return self.type_key(key, ctrl);
+        }
+        // The next key ends a search going on.
+        if self.search.take().is_some() {
+            self.told = Some("Search cancelled.".to_owned());
+        }
         let height = i64::from(self.height());
         let half = (height / 2).max(1);
         let page = (height - 2).max(1);
@@ -201,6 +273,14 @@ impl Copying {
                     },
                     Err(why) => Step::Said(why),
                 };
+            }
+            KeyCode::Char('/') => self.typing = Some((false, String::new())),
+            KeyCode::Char('?') => self.typing = Some((true, String::new())),
+            KeyCode::Char('n' | 'N') if !ctrl => {
+                let Some((query, backward)) = self.sought.clone() else {
+                    return Step::Said("Nothing sought yet: / or ? finds.");
+                };
+                self.start(query, backward != (key.code == KeyCode::Char('N')));
             }
             KeyCode::Char('w') if !ctrl => self.word(Motion::Next),
             KeyCode::Char('b') if !ctrl => self.word(Motion::Back),
@@ -229,6 +309,266 @@ impl Copying {
         Step::Moved
     }
 
+    /// A key while what to find is typed.
+    fn type_key(&mut self, key: KeyEvent, ctrl: bool) -> Step {
+        let Some((backward, text)) = self.typing.as_mut() else {
+            return Step::Unknown;
+        };
+        match key.code {
+            KeyCode::Esc => self.typing = None,
+            KeyCode::Backspace if text.is_empty() => self.typing = None,
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char('u') if ctrl => text.clear(),
+            KeyCode::Char(c) if !ctrl => text.push(c),
+            KeyCode::Enter => {
+                let backward = *backward;
+                let typed = Query::new(text);
+                self.typing = None;
+                // Nothing typed finds the last again, this way.
+                let Some(query) = typed.or_else(|| self.sought.take().map(|(q, _)| q)) else {
+                    return Step::Said("Nothing sought yet: type what to find.");
+                };
+                self.sought = Some((query.clone(), backward));
+                self.start(query, backward);
+            }
+            _ => return Step::Unknown,
+        }
+        Step::Moved
+    }
+
+    /// Searches from the cursor, round past the end.
+    fn start(&mut self, query: Query, backward: bool) {
+        self.tickets += 1;
+        let (lowest, highest) = (self.lowest(), self.highest());
+        let at = self.cursor;
+        let (before, after) = (lowest..at.0 + 1, at.0..highest + 1);
+        let left = if backward {
+            vec![
+                Stretch {
+                    rows: before,
+                    bound: Some(at),
+                    round: false,
+                },
+                Stretch {
+                    rows: after,
+                    bound: None,
+                    round: true,
+                },
+            ]
+        } else {
+            vec![
+                Stretch {
+                    rows: after,
+                    bound: Some(at),
+                    round: false,
+                },
+                Stretch {
+                    rows: before,
+                    bound: None,
+                    round: true,
+                },
+            ]
+        };
+        self.search = Some(Search {
+            ticket: self.tickets,
+            query,
+            backward,
+            left,
+            asked: None,
+        });
+        self.advance();
+    }
+
+    /// Whether a search goes on.
+    #[must_use]
+    pub fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Searches what is held, up to a slice that is not.
+    fn advance(&mut self) {
+        let lowest = self.lowest();
+        let screen_top = self.screen_top();
+        loop {
+            let Some(search) = self.search.as_ref() else {
+                return;
+            };
+            if search.asked.is_some() {
+                return;
+            }
+            let Some(Stretch {
+                rows,
+                bound,
+                round: wrapped,
+            }) = search.left.first().cloned()
+            else {
+                let text = search.query.text.clone();
+                self.search = None;
+                self.hit = None;
+                self.told = Some(format!("Not found: {text}"));
+                return;
+            };
+            let (query, backward) = (search.query.clone(), search.backward);
+            // Rows dropped meanwhile are not searched.
+            let rows = rows.start.max(lowest)..rows.end;
+            if rows.is_empty() {
+                if let Some(search) = self.search.as_mut() {
+                    search.left.remove(0);
+                }
+                continue;
+            }
+            // The next slice that way, never over the screen's top.
+            let slice = if backward {
+                let mut from = rows.end.saturating_sub(SLICE_ROWS).max(rows.start);
+                if rows.end > screen_top && from < screen_top {
+                    from = screen_top;
+                }
+                from..rows.end
+            } else {
+                let mut to = (rows.start + SLICE_ROWS).min(rows.end);
+                if rows.start < screen_top && to > screen_top {
+                    to = screen_top;
+                }
+                rows.start..to
+            };
+            let held = slice.clone().all(|id| self.row(id).is_some());
+            if !held && !self.closed {
+                if let Some(search) = self.search.as_mut() {
+                    search.asked = Some((slice, false));
+                }
+                return;
+            }
+            let found = finding::find(
+                |id| self.row(id).map(|(r, _)| r),
+                slice.clone(),
+                &query,
+                backward,
+                bound,
+            );
+            self.searched(slice, found, wrapped);
+        }
+    }
+
+    /// A slice searched: what it found, if anything.
+    fn searched(&mut self, slice: Range<u64>, found: Option<Hit>, wrapped: bool) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.asked = None;
+        if let Some(hit) = found {
+            let backward = search.backward;
+            self.search = None;
+            self.go_to_hit(hit);
+            if wrapped {
+                self.told = Some(if backward {
+                    "Found round from the newest line.".to_owned()
+                } else {
+                    "Found round from the oldest line.".to_owned()
+                });
+            }
+            return;
+        }
+        if let Some(first) = search.left.first_mut() {
+            first.rows = if search.backward {
+                first.rows.start..slice.start.max(first.rows.start)
+            } else {
+                slice.end.min(first.rows.end)..first.rows.end
+            };
+        }
+    }
+
+    /// The cursor to `hit`, the view brought round it if it was not there.
+    fn go_to_hit(&mut self, hit: Hit) {
+        self.hit = Some(hit);
+        self.cursor = hit.0;
+        let height = u64::from(self.height());
+        if hit.0.0 < self.top || hit.0.0 >= self.top + height {
+            self.top = self.clamp_top(hit.0.0.saturating_sub(height / 2));
+        }
+        self.settle();
+    }
+
+    /// The slice to search on the engine's thread, once.
+    pub fn finding(&mut self) -> Option<Find> {
+        let lowest = self.lowest();
+        let screen_top = self.screen_top();
+        let generation = self.frozen.history.generation;
+        let search = self.search.as_mut()?;
+        let (rows, sent) = search.asked.as_mut()?;
+        // Asked once; the slice stays until its answer.
+        if *sent {
+            return None;
+        }
+        *sent = true;
+        let rows = rows.clone();
+        let bound = search.left.first()?.bound;
+        let read = rows.start.saturating_sub(selection::LINE_ROWS).max(lowest)
+            ..(rows.end + selection::LINE_ROWS).min(screen_top);
+        let find = Find {
+            ticket: search.ticket,
+            generation,
+            query: search.query.clone(),
+            rows,
+            read,
+            backward: search.backward,
+            bound,
+        };
+        Some(find)
+    }
+
+    /// What the engine's thread found in a slice, or why it could not
+    /// search it.
+    pub fn found(&mut self, ticket: u64, found: Result<Option<Hit>, RowsRefused>) {
+        let Some(search) = self.search.as_ref().filter(|s| s.ticket == ticket) else {
+            return;
+        };
+        let Some((slice, _)) = search.asked.clone() else {
+            return;
+        };
+        let wrapped = search.left.first().is_some_and(|l| l.round);
+        match found {
+            Ok(found) => self.searched(slice, found, wrapped),
+            Err(refused) => {
+                if let Some(search) = self.search.as_mut() {
+                    search.asked = None;
+                }
+                match refused {
+                    RowsRefused::Outside(history)
+                        if history.generation == self.frozen.history.generation =>
+                    {
+                        self.pruned(history.first.0);
+                    }
+                    RowsRefused::Unavailable(why) => {
+                        self.closed = true;
+                        self.said = Some(format!("No more history: {why}."));
+                    }
+                    RowsRefused::Outside(_) | RowsRefused::Stale(_) => self.renumbered(),
+                }
+            }
+        }
+        self.advance();
+    }
+
+    /// The columns of row `id` matches cover, and whether each is the
+    /// match the cursor went to.
+    #[must_use]
+    pub fn matched(&self, id: u64) -> Vec<(Range<u16>, bool)> {
+        let Some((query, _)) = &self.sought else {
+            return Vec::new();
+        };
+        finding::covered(
+            |r| self.row(r).map(|(row, _)| row),
+            id,
+            self.frozen.cols,
+            query,
+        )
+        .into_iter()
+        .map(|(cols, hit)| (cols, Some(hit) == self.hit))
+        .collect()
+    }
+
     /// Starts a selection of `kind` at the cursor; the same kind again
     /// ends it, another changes it.
     fn select(&mut self, kind: Kind) {
@@ -241,7 +581,7 @@ impl Copying {
 
     /// The columns of row `id` the selection covers.
     #[must_use]
-    pub fn selected(&self, id: u64) -> Option<std::ops::Range<u16>> {
+    pub fn selected(&self, id: u64) -> Option<Range<u16>> {
         let (kind, at) = self.selecting?;
         let cols = self.frozen.cols;
         let (top, bottom) = (at.0.min(self.cursor.0), at.0.max(self.cursor.0));
