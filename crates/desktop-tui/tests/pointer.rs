@@ -337,3 +337,54 @@ fn copy_on_select_copies_as_it_is_let_go_and_shift_selects_over_a_program() {
     desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 1, 0));
     assert_eq!(desk.copying.as_ref().unwrap().top, 98);
 }
+
+fn focus_in(term: u32) -> Effect {
+    Effect::ShellInput {
+        term: TermId(term),
+        bytes: b"\x1b[I".to_vec(),
+    }
+}
+
+fn focus_out(term: u32) -> Effect {
+    Effect::ShellInput {
+        term: TermId(term),
+        bytes: b"\x1b[O".to_vec(),
+    }
+}
+
+#[test]
+fn a_program_that_asked_hears_the_focus_come_and_go() {
+    let mut desk = desk(TermModes::FOCUS_EVENTS);
+    // The empty pane has the keys: nothing to tell.
+    assert_eq!(desk.focus_reports(), []);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    assert_eq!(desk.focus_reports(), [focus_in(1)]);
+    // Once only.
+    assert_eq!(desk.focus_reports(), []);
+    // The window loses the focus, and gets it back.
+    desk.window_focused = false;
+    assert_eq!(desk.focus_reports(), [focus_out(1)]);
+    desk.window_focused = true;
+    assert_eq!(desk.focus_reports(), [focus_in(1)]);
+    // Copy mode and the sheets take it from the program.
+    prefixed(&mut desk, '[');
+    assert_eq!(desk.focus_reports(), [focus_out(1)]);
+    desk.key(key(KeyCode::Char('q')));
+    assert_eq!(desk.focus_reports(), [focus_in(1)]);
+    prefixed(&mut desk, '?');
+    assert_eq!(desk.focus_reports(), [focus_out(1)]);
+    desk.key(key(KeyCode::Esc));
+    assert_eq!(desk.focus_reports(), [focus_in(1)]);
+    // Another pane focused.
+    prefixed(&mut desk, 'l');
+    assert_eq!(desk.focus_reports(), [focus_out(1)]);
+}
+
+#[test]
+fn a_program_that_did_not_ask_hears_nothing_of_the_focus() {
+    let mut desk = desk(0);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    assert_eq!(desk.focus_reports(), []);
+    desk.window_focused = false;
+    assert_eq!(desk.focus_reports(), []);
+}

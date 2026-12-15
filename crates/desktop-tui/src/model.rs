@@ -609,6 +609,10 @@ pub struct Desk {
     pub mouse: bool,
     /// A selection made with the mouse is copied as it is let go.
     pub copy_on_select: bool,
+    /// The outer terminal's window has the focus, as it last said.
+    pub window_focused: bool,
+    /// The terminal last told it has the focus, through which attachment.
+    focus_told: Option<(TermId, u64)>,
     /// What a mouse press went to, until its release.
     pub(crate) pressed: Option<crate::pointer::Pressed>,
     /// Attachments so far: each new one is told apart from the last.
@@ -696,6 +700,8 @@ impl Desk {
             editor: None,
             mouse: true,
             copy_on_select: false,
+            window_focused: true,
+            focus_told: None,
             pressed: None,
             attaches: 0,
             search: None,
@@ -2571,5 +2577,48 @@ impl Desk {
         self.note = Some(format!("Saved to {path}; opening it in {}.", argv[0]));
         argv.push(path);
         self.shell_beside(argv)
+    }
+}
+
+impl Desk {
+    /// The terminal that has the focus, through its attachment: the
+    /// window focused, the keys on its pane (no sheet, not copy mode), its
+    /// screen drawn and running.
+    fn focus_holder(&self) -> Option<(TermId, u64)> {
+        if !self.window_focused || self.focus != Focus::Shell {
+            return None;
+        }
+        let term = self.focused_term()?;
+        let shell = self.screens.get(&term)?;
+        (shell.drawn && shell.ended.is_none() && shell.again.is_none())
+            .then_some((term, shell.attach))
+    }
+
+    /// Focus reports (1004) owed: out to the terminal that had the focus,
+    /// in to the one that has it, each only if its program asked.
+    pub fn focus_reports(&mut self) -> Vec<Effect> {
+        let holder = self.focus_holder();
+        if holder == self.focus_told {
+            return Vec::new();
+        }
+        let told = std::mem::replace(&mut self.focus_told, holder);
+        let asked = |desk: &Self, (term, attach): (TermId, u64)| {
+            desk.screen_of(term).is_some_and(|(now, screen)| {
+                now == attach && screen.modes.bits & core_schema::term::TermModes::FOCUS_EVENTS != 0
+            }) && desk
+                .screens
+                .get(&term)
+                .is_some_and(|s| s.drawn && s.ended.is_none() && s.again.is_none())
+        };
+        let mut effects = Vec::new();
+        for (to, bytes) in [(told, b"\x1b[O"), (holder, b"\x1b[I")] {
+            if let Some(to) = to.filter(|t| asked(self, *t)) {
+                effects.push(Effect::ShellInput {
+                    term: to.0,
+                    bytes: bytes.to_vec(),
+                });
+            }
+        }
+        effects
     }
 }

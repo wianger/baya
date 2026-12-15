@@ -23,8 +23,8 @@ use desktop_tui::vt::{Shown, Vt};
 use ipc_local::LocalIpc;
 use ipc_local::worker::Link;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use std::time::Duration;
@@ -131,7 +131,7 @@ impl Modes {
     fn enter(kitty_keys: bool) -> Self {
         use std::sync::atomic::Ordering;
         let mut out = std::io::stdout();
-        let _ = execute!(out, EnableBracketedPaste);
+        let _ = execute!(out, EnableBracketedPaste, EnableFocusChange);
         if kitty_keys {
             let _ = execute!(
                 out,
@@ -166,7 +166,7 @@ impl Modes {
             let _ = out.write_all(off.as_bytes());
             let _ = out.flush();
         }
-        let _ = execute!(out, DisableBracketedPaste);
+        let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
     }
 }
 
@@ -614,6 +614,14 @@ async fn run(
                 Happened::Terminal(Event::Key(key)) => desk.key(key),
                 Happened::Terminal(Event::Paste(text)) => desk.paste(&text),
                 Happened::Terminal(Event::Mouse(mouse)) => desk.mouse(mouse),
+                Happened::Terminal(Event::FocusGained) => {
+                    desk.window_focused = true;
+                    Vec::new()
+                }
+                Happened::Terminal(Event::FocusLost) => {
+                    desk.window_focused = false;
+                    Vec::new()
+                }
                 // What is due is done as the next frame is made.
                 Happened::Terminal(_) | Happened::Due => Vec::new(),
                 Happened::InputEnded(why) => {
@@ -736,6 +744,10 @@ async fn run(
                     Vec::new()
                 }
             };
+            // Whatever happened, the terminal with the focus now is told,
+            // and the one that had it.
+            let mut effects = effects;
+            effects.extend(desk.focus_reports());
             for effect in effects {
                 match effect {
                     Effect::RunShell { cwd, argv } => {
