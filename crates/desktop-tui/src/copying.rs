@@ -820,6 +820,35 @@ impl Copying {
             .min(last);
     }
 
+    /// The row and column under cell `col`, `row` of the view.
+    #[must_use]
+    pub fn under(&self, col: u16, row: u16) -> (u64, u16) {
+        (
+            (self.top + u64::from(row)).min(self.highest()),
+            col.min(self.frozen.cols.saturating_sub(1)),
+        )
+    }
+
+    /// The cursor to `at`, the view following; a pointer's.
+    pub fn point(&mut self, at: (u64, u16)) {
+        self.cursor = at;
+        self.settle();
+    }
+
+    /// Starts selecting by characters at `at`, the cursor there.
+    pub fn select_from(&mut self, at: (u64, u16)) {
+        self.selecting = Some((Kind::Chars, at));
+        self.point(at);
+    }
+
+    /// The selection's text to copy: the same as `y` copies.
+    ///
+    /// # Errors
+    /// Nothing is selected, or part of it is still being read.
+    pub fn selection(&self) -> Result<String, &'static str> {
+        self.selected_text()
+    }
+
     /// Moves the view and the cursor `by` rows, as the wheel does; true
     /// when copy mode the wheel opened comes back down to the end.
     pub fn scroll_by(&mut self, by: i64) -> bool {

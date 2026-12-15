@@ -116,6 +116,10 @@ pub struct Terminal {
     /// The MiB of history each terminal keeps, oldest rows going first.
     #[serde(default = "default_scrollback", deserialize_with = "scrollback")]
     pub scrollback_mib: u32,
+    /// The desktop copies a selection made with the mouse as it is let
+    /// go; else `y` copies it.
+    #[serde(default)]
+    pub copy_on_select: bool,
 }
 
 impl Default for Terminal {
@@ -123,6 +127,7 @@ impl Default for Terminal {
         Self {
             hc: default_hc(),
             scrollback_mib: default_scrollback(),
+            copy_on_select: false,
         }
     }
 }

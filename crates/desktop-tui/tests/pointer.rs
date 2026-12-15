@@ -276,3 +276,64 @@ fn a_tab_is_chosen_from_the_bar_and_lists_scroll_by_the_wheel() {
     desk.mouse(at(MouseEventKind::ScrollDown, 10, 10));
     assert_ne!(desk.commands.as_ref().map(|c| c.cursor), before);
 }
+
+#[test]
+fn a_drag_selects_and_the_selection_stays() {
+    let mut desk = desk(0);
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 5));
+    // A click alone selects nothing, and leaves the program be.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 5, 3));
+    assert!(desk.copying.is_none());
+    // Dragged: copy mode, from the cell pressed to the pointer.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 7, 4));
+    assert_eq!(desk.focus, Focus::Copy);
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 10, 4));
+    assert_eq!(
+        desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 4)),
+        []
+    );
+    let copying = desk.copying.as_ref().unwrap();
+    assert_eq!(copying.selecting.map(|(_, at)| at), Some((102, 4)));
+    assert_eq!(copying.cursor, (103, 9));
+    // It stays: y copies it.
+    assert_eq!(
+        desk.key(key(KeyCode::Char('y'))),
+        [Effect::Copy(" 2\nline 3".to_owned())]
+    );
+    // A click in copy mode moves its cursor and ends the selection.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 3, 8));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 3, 8));
+    let copying = desk.copying.as_ref().unwrap();
+    assert_eq!((copying.selecting, copying.cursor), (None, (107, 2)));
+}
+
+#[test]
+fn copy_on_select_copies_as_it_is_let_go_and_shift_selects_over_a_program() {
+    let mut desk = desk(TRACKING);
+    desk.copy_on_select = true;
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 10, 5));
+    desk.mouse(at(MouseEventKind::Up(MouseButton::Left), 10, 5));
+    let shift = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::SHIFT,
+    };
+    assert_eq!(
+        desk.mouse(shift(MouseEventKind::Down(MouseButton::Left), 1, 1)),
+        []
+    );
+    desk.mouse(shift(MouseEventKind::Drag(MouseButton::Left), 4, 1));
+    assert_eq!(
+        desk.mouse(shift(MouseEventKind::Up(MouseButton::Left), 4, 1)),
+        [Effect::Copy("line".to_owned())]
+    );
+    // Dragged past the pane's top, the view moves up a row a step.
+    desk.mouse(at(MouseEventKind::Down(MouseButton::Left), 1, 1));
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 1, 0));
+    desk.mouse(at(MouseEventKind::Drag(MouseButton::Left), 1, 0));
+    assert_eq!(desk.copying.as_ref().unwrap().top, 98);
+}

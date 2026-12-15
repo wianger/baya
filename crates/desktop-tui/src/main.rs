@@ -410,6 +410,7 @@ async fn run(
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
     desk.editor = desktop_tui::editor::from_env();
+    desk.copy_on_select = terms.as_ref().is_ok_and(|t| t.copy_on_select);
     // History each terminal keeps, as collied's own terminals do.
     let scrollback = terms.as_ref().map_or(term_vt::DEFAULT_SCROLLBACK, |t| {
         usize::try_from(t.scrollback_mib).map_or(usize::MAX, |mib| mib << 20)

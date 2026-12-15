@@ -433,6 +433,13 @@ fn the_terminals_are_as_collied_has_them() {
         Ok((std::path::PathBuf::from("hc"), 8))
     );
     assert!(terminal("[terminal]\nhc = 3\n").is_err());
+    // Copying a mouse selection as it is let go: asked for, else not.
+    let copies = |text: &str| {
+        std::fs::write(root.path().join("collie.toml"), text).unwrap();
+        desktop_tui::shells::terminal(root.path()).map(|t| t.copy_on_select)
+    };
+    assert_eq!(copies("[terminal]\ncopy_on_select = true\n"), Ok(true));
+    assert_eq!(copies("[terminal]\n"), Ok(false));
 }
 
 /// Output the screen has not taken in holds the terminal back past a few

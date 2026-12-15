@@ -607,6 +607,8 @@ pub struct Desk {
     pub editor: Option<Vec<String>>,
     /// The desk takes the mouse (else the outer terminal selects).
     pub mouse: bool,
+    /// A selection made with the mouse is copied as it is let go.
+    pub copy_on_select: bool,
     /// What a mouse press went to, until its release.
     pub(crate) pressed: Option<crate::pointer::Pressed>,
     /// Attachments so far: each new one is told apart from the last.
@@ -693,6 +695,7 @@ impl Desk {
             copying: None,
             editor: None,
             mouse: true,
+            copy_on_select: false,
             pressed: None,
             attaches: 0,
             search: None,
@@ -942,6 +945,11 @@ impl Desk {
 
     /// Copies said as what they are: asked of the terminal, which cannot
     /// say whether it did; nothing, or too much for it, not asked at all.
+    /// `text` to copy, said as any copy is.
+    pub(crate) fn copied(&mut self, text: String) -> Vec<Effect> {
+        self.copying(vec![Effect::Copy(text)])
+    }
+
     fn copying(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
         // In copy mode `w` is a word: `E` saves.
         let save = if self.focus == Focus::Copy { 'E' } else { 'w' };

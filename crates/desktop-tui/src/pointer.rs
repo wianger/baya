@@ -33,6 +33,14 @@ pub enum Pressed {
         attach: u64,
         inner: Rect,
     },
+    /// A terminal's text, selected from the cell pressed once dragged, in
+    /// the cells of `inner`.
+    Select {
+        term: TermId,
+        inner: Rect,
+        from: (u16, u16),
+        dragged: bool,
+    },
 }
 
 /// What the outer terminal is asked to report.
@@ -91,6 +99,15 @@ fn act(kind: MouseEventKind) -> Act {
         MouseEventKind::ScrollLeft => Act::Wheel(Wheel::Left),
         MouseEventKind::ScrollRight => Act::Wheel(Wheel::Right),
     }
+}
+
+/// The cell of `inner` nearest `at`, counted from its corner: off it,
+/// at its edge.
+fn nearest(inner: Rect, at: Position) -> (u16, u16) {
+    (
+        at.x.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x,
+        at.y.clamp(inner.y, inner.bottom().saturating_sub(1)) - inner.y,
+    )
 }
 
 /// A pane's cells inside its border.
@@ -262,11 +279,15 @@ impl Desk {
                 attach,
                 inner,
             } => {
-                // Off its pane, at the nearest cell of it.
-                let col = at.x.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x;
-                let row = at.y.clamp(inner.y, inner.bottom().saturating_sub(1)) - inner.y;
+                let (col, row) = nearest(inner, at);
                 self.program_hears(term, attach, event, col, row)
             }
+            Pressed::Select {
+                term,
+                inner,
+                from,
+                dragged,
+            } => self.select_drag(term, inner, (from, dragged), event, at),
         }
     }
 
@@ -317,15 +338,27 @@ impl Desk {
             MouseEventKind::ScrollDown => Some(false),
             _ => None,
         };
-        if self.copying.as_ref().is_some_and(|c| c.term == term) {
-            return wheel.map_or_else(Vec::new, |up| self.wheel_copy(up));
-        }
+        let copying = self.copying.as_ref().is_some_and(|c| c.term == term);
         let Some((attach, screen)) = self.screen_of(term) else {
             return Vec::new();
         };
         let modes = screen.modes;
         let shift = event.modifiers.contains(KeyModifiers::SHIFT);
-        if mouse::tracking(modes).is_some() && !shift {
+        let program = mouse::tracking(modes).is_some() && !shift && !copying;
+        // A left press the program does not hear selects, once dragged.
+        if !program && event.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.pressed = Some(Pressed::Select {
+                term,
+                inner,
+                from: (col, row),
+                dragged: false,
+            });
+            return Vec::new();
+        }
+        if copying {
+            return wheel.map_or_else(Vec::new, |up| self.wheel_copy(up));
+        }
+        if program {
             if matches!(event.kind, MouseEventKind::Down(_)) {
                 self.pressed = Some(Pressed::Program {
                     term,
@@ -377,5 +410,75 @@ impl Desk {
             return Vec::new();
         }
         self.copy_rows()
+    }
+
+    /// A drag or the release of a press that selects in `term`: dragged,
+    /// copy mode selects from the cell pressed to the pointer, scrolling
+    /// past the pane's edge; released, the selection stays (copied too,
+    /// when the desk copies on select). A click alone, in copy mode,
+    /// moves its cursor there and ends its selection.
+    fn select_drag(
+        &mut self,
+        term: TermId,
+        inner: Rect,
+        (from, dragged): ((u16, u16), bool),
+        event: MouseEvent,
+        at: Position,
+    ) -> Vec<Effect> {
+        let (col, row) = nearest(inner, at);
+        let mut effects = Vec::new();
+        let in_copy = self.copying.as_ref().is_some_and(|c| c.term == term);
+        match event.kind {
+            MouseEventKind::Drag(_) => {
+                if !dragged {
+                    if !in_copy {
+                        effects.extend(self.enter_copy(false));
+                    }
+                    let Some(copying) = self.copying.as_mut().filter(|c| c.term == term) else {
+                        return effects;
+                    };
+                    let start = copying.under(from.0, from.1);
+                    copying.select_from(start);
+                    self.pressed = Some(Pressed::Select {
+                        term,
+                        inner,
+                        from,
+                        dragged: true,
+                    });
+                }
+                let Some(copying) = self.copying.as_mut().filter(|c| c.term == term) else {
+                    return effects;
+                };
+                // Past the edge, the view moves a row a step.
+                if at.y < inner.y {
+                    copying.scroll_by(-1);
+                } else if at.y >= inner.bottom() {
+                    copying.scroll_by(1);
+                }
+                let to = copying.under(col, row);
+                copying.point(to);
+                effects.extend(self.copy_rows());
+            }
+            MouseEventKind::Up(_) if dragged => {
+                if self.copy_on_select
+                    && let Some(text) = self
+                        .copying
+                        .as_ref()
+                        .filter(|c| c.term == term)
+                        .and_then(|c| c.selection().ok())
+                {
+                    effects.extend(self.copied(text));
+                }
+            }
+            MouseEventKind::Up(_) if in_copy => {
+                if let Some(copying) = self.copying.as_mut() {
+                    copying.selecting = None;
+                    let to = copying.under(col, row);
+                    copying.point(to);
+                }
+            }
+            _ => {}
+        }
+        effects
     }
 }
