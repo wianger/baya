@@ -680,7 +680,8 @@ impl Desk {
 
     /// Takes in what the feed said at `now`.
     pub fn update(&mut self, update: Update, now: UnixMillis) -> Vec<Effect> {
-        let effects = self.take_update(update, now);
+        let mut effects = self.take_update(update, now);
+        effects.extend(self.follow_changes());
         self.settle();
         effects
     }

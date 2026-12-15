@@ -47,6 +47,9 @@ pub enum Listing {
         files: Vec<FileChange>,
     },
     Failed(String),
+    /// What it was read from is no more: discarded, or the session
+    /// deleted. Nothing more is read for it.
+    Gone(String),
 }
 
 /// One file's patch, as far as it has come.
@@ -162,6 +165,59 @@ impl Desk {
         }
     }
 
+    /// Open changes follow their sessions: landed elsewhere, they are
+    /// listed again from what landed; discarded or deleted, they say so
+    /// and read nothing more. Answers asked of what was before are
+    /// dropped: they were asked under another number.
+    pub(crate) fn follow_changes(&mut self) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let open: Vec<SessionId> = self.changes.keys().copied().collect();
+        for session in open {
+            let now = match self.sessions.get(&session) {
+                Some(tab) if !tab.gone => {
+                    let closed = match tab.view.state.get(&StateKey::Closed) {
+                        Some(StateField::Closed(closed)) => Some(closed),
+                        _ => None,
+                    };
+                    tab.origin
+                        .workspace
+                        .changes_source(closed)
+                        .map_err(|no| match no {
+                            NoChanges::Discarded => {
+                                "This session's worktree was discarded, and its changes with it."
+                            }
+                            NoChanges::NotARepository => {
+                                "This session works in no repository: it has no changes to show."
+                            }
+                        })
+                }
+                _ => Err("This session was deleted: its changes are no longer read."),
+            };
+            let Some(changes) = self.changes.get_mut(&session) else {
+                continue;
+            };
+            match now {
+                Ok(source) if source != changes.source => {
+                    changes.source = source;
+                    changes.listing = Listing::Asking;
+                    changes.patch = None;
+                    changes.cursor = 0;
+                    effects.extend(self.list_changes(session));
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    if changes.listing != Listing::Gone(why.to_owned()) {
+                        changes.listing = Listing::Gone(why.to_owned());
+                        changes.patch = None;
+                        // No answer is taken any more.
+                        changes.asked = 0;
+                    }
+                }
+            }
+        }
+        effects
+    }
+
     /// Lists the changes as they are now.
     fn list_changes(&mut self, session: SessionId) -> Vec<Effect> {
         self.asked += 1;
@@ -169,6 +225,9 @@ impl Desk {
         let Some(changes) = self.changes.get_mut(&session) else {
             return Vec::new();
         };
+        if let Listing::Gone(_) = changes.listing {
+            return Vec::new();
+        }
         changes.asked = asked;
         if let Listing::Failed(_) = changes.listing {
             changes.listing = Listing::Asking;
@@ -339,6 +398,15 @@ pub(crate) fn draw(
             frame.render_widget(
                 Paragraph::new(why.as_str())
                     .fg(Color::Red)
+                    .block(block.title(" Changes ")),
+                area,
+            );
+            return None;
+        }
+        Listing::Gone(why) => {
+            frame.render_widget(
+                Paragraph::new(why.as_str())
+                    .dim()
                     .block(block.title(" Changes ")),
                 area,
             );

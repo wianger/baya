@@ -12,6 +12,7 @@ use core_schema::ids::{
 };
 use core_schema::live::{LiveBlockKind, LiveBody, LiveDelta};
 use core_schema::run::RunMember;
+use desktop_tui::changes::Listing;
 use desktop_tui::feed::{Loaded, Update};
 use desktop_tui::input::Draft;
 use desktop_tui::model::{Desk, Effect, Focus, Worker};
@@ -917,6 +918,84 @@ fn every_row_of_a_patch_can_be_reached() {
     let wide = sized_frame(&mut desk, &mut painter, 100, 12);
     assert!(shows(&wide, "xxxx"), "{wide:#?}");
     assert!(!shows(&wide, "a.txt  +"), "{wide:#?}");
+}
+
+/// Open changes follow their session: landed elsewhere, they are read
+/// from what landed; discarded, they say so; deleted, they say so, and
+/// nothing asked before is taken.
+#[test]
+fn open_changes_follow_their_session() {
+    use core_schema::collab::WorkspaceSource;
+    use core_schema::event::{Closed, StateField};
+    let worktree = || {
+        let mut o = origin(2);
+        o.workspace.mode = WorkspaceMode::Worktree;
+        o.workspace.base = Some("1a2b3c4d".to_owned());
+        o.workspace.source = Some(WorkspaceSource {
+            repo: "/src/repo".to_owned(),
+            branch: Some("main".to_owned()),
+        });
+        o
+    };
+    let reloaded = |closed: Option<Closed>| {
+        Update::Loaded(Box::new(Loaded {
+            origin: worktree(),
+            events: log(closed
+                .map(|c| Event::StateUpdate(StateField::Closed(c)))
+                .into_iter()
+                .collect()),
+            touched: UnixMillis(9),
+        }))
+    };
+    let mut desk = fresh();
+    desk.update(reloaded(None), UnixMillis(9));
+    desk.panes.show(Leaf::Conversation(id(2)));
+    let listing = prefixed(&mut desk, 'g');
+    let [Effect::ListChanges { asked: first, .. }] = listing.as_slice() else {
+        panic!("{listing:?}");
+    };
+    let first = *first;
+
+    // Landed: listed again, from the repository at what landed.
+    let landed = desk.update(
+        reloaded(Some(Closed::Landed {
+            commit: "c0ffee".to_owned(),
+            into: "main".to_owned(),
+        })),
+        UnixMillis(10),
+    );
+    let [Effect::ListChanges { asked, source }] = landed.as_slice() else {
+        panic!("{landed:?}");
+    };
+    assert_eq!(
+        (source.dir.as_str(), source.landed.as_deref()),
+        ("/src/repo", Some("c0ffee"))
+    );
+    // The answer to the first listing is not taken.
+    assert_eq!(
+        desk.listed(first, Ok(("old".to_owned(), vec![changed("x", (1, 0))]))),
+        NONE
+    );
+    assert!(matches!(desk.changes[&id(2)].listing, Listing::Asking));
+    let asked = *asked;
+
+    // Discarded: it says so and asks nothing, even when listed again.
+    desk.update(
+        reloaded(Some(Closed::Discarded { kept: None })),
+        UnixMillis(11),
+    );
+    assert!(
+        matches!(&desk.changes[&id(2)].listing, Listing::Gone(why) if why.contains("discarded"))
+    );
+    assert_eq!(desk.listed(asked, Ok(("t".to_owned(), Vec::new()))), NONE);
+    assert_eq!(desk.key(key(KeyCode::Char('r'))), NONE);
+    let rows = screen(&desk, 120, 20);
+    assert!(shows(&rows, "discarded"), "{rows:#?}");
+
+    // Deleted while shown: the pane says so.
+    desk.update(reloaded(None), UnixMillis(12));
+    desk.update(Update::Removed(id(2)), UnixMillis(13));
+    assert!(matches!(&desk.changes[&id(2)].listing, Listing::Gone(why) if why.contains("deleted")));
 }
 
 /// An `@` where a word starts asks for the session's files; Conversation picks the
