@@ -139,6 +139,8 @@ pub enum Step {
     },
     /// Nothing done, and why.
     Said(&'static str),
+    /// A link to open, checked.
+    Open(String),
     /// Not a key of copy mode.
     Unknown,
 }
@@ -281,6 +283,21 @@ impl Copying {
                     return Step::Said("Nothing sought yet: / or ? finds.");
                 };
                 self.start(query, backward != (key.code == KeyCode::Char('N')));
+            }
+            KeyCode::Char('o') if !ctrl => {
+                return match self.link() {
+                    None => Step::Said("No link under the cursor."),
+                    Some(uri) => match crate::opener::checked(&uri) {
+                        Ok(_) => Step::Open(uri),
+                        Err(why) => Step::Said(why),
+                    },
+                };
+            }
+            KeyCode::Char('Y') => {
+                return match self.link() {
+                    None => Step::Said("No link under the cursor."),
+                    Some(text) => Step::Copy { text, leave: false },
+                };
             }
             KeyCode::Char('w') if !ctrl => self.word(Motion::Next),
             KeyCode::Char('b') if !ctrl => self.word(Motion::Back),
@@ -567,6 +584,15 @@ impl Copying {
         .into_iter()
         .map(|(cols, hit)| (cols, Some(hit) == self.hit))
         .collect()
+    }
+
+    /// The link under the cursor: one a program marked, else an address
+    /// in the text, over the rows its line wraps on.
+    #[must_use]
+    pub fn link(&self) -> Option<String> {
+        let (rows, _, index) =
+            selection::line(RowId(self.cursor.0), |r| self.row(r.0).map(|(row, _)| row))?;
+        core_reducer::links::link_at(&rows, index, self.cursor.1)
     }
 
     /// Starts a selection of `kind` at the cursor; the same kind again

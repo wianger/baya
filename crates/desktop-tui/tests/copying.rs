@@ -646,3 +646,65 @@ fn history_dropped_during_a_search_is_skipped() {
     assert_eq!(find.rows, 900..1_200);
     assert_eq!(find.read.start, 900);
 }
+
+#[test]
+fn only_plain_web_links_are_opened() {
+    use desktop_tui::opener::checked;
+    assert_eq!(
+        checked("https://example.com/a?b=c"),
+        Ok("https://example.com/a?b=c")
+    );
+    assert_eq!(checked("HTTP://example.com"), Ok("HTTP://example.com"));
+    assert!(checked("file:///etc/passwd").is_err());
+    assert!(checked("javascript:alert(1)").is_err());
+    assert!(checked("https://example.com/a b").is_err());
+    assert!(checked("https://example.com/\u{1b}]8;;").is_err());
+    assert!(checked(&format!("https://{}", "a".repeat(3_000))).is_err());
+}
+
+#[test]
+fn the_link_under_the_cursor_is_opened_or_copied() {
+    // An address wrapped over two rows, and one a program marked.
+    let mut screen = written(&[
+        ("see https://example.", true),
+        ("com/x now", false),
+        ("docs here", false),
+    ]);
+    screen.lines[2].links = vec![core_schema::term::Link {
+        from: 0,
+        to: 4,
+        uri: "https://docs.example/".to_owned(),
+    }];
+    let mut copying = Copying::new(TermId(1), 1, screen);
+    assert_eq!(
+        copying.key(key(KeyCode::Char('o'))),
+        Step::Said("No link under the cursor.")
+    );
+    copying.key(key(KeyCode::Char('j')));
+    copying.key(key(KeyCode::Char('l')));
+    assert_eq!(
+        copying.key(key(KeyCode::Char('o'))),
+        Step::Open("https://example.com/x".to_owned())
+    );
+    copying.key(key(KeyCode::Char('j')));
+    assert_eq!(
+        copying.key(key(KeyCode::Char('Y'))),
+        Step::Copy {
+            text: "https://docs.example/".to_owned(),
+            leave: false
+        }
+    );
+
+    // A marked link that is no web address is copied, never opened.
+    let mut screen = written(&[("run it", false)]);
+    screen.lines[0].links = vec![core_schema::term::Link {
+        from: 0,
+        to: 3,
+        uri: "file:///tmp/x".to_owned(),
+    }];
+    let mut copying = Copying::new(TermId(1), 1, screen);
+    assert_eq!(
+        copying.key(key(KeyCode::Char('o'))),
+        Step::Said("Only http and https links are opened: Y copies it.")
+    );
+}

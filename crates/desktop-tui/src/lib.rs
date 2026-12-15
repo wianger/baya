@@ -24,6 +24,7 @@ pub mod layout;
 pub mod lifecycle;
 pub mod markdown;
 pub mod model;
+pub mod opener;
 pub mod outer;
 pub mod panes;
 pub mod reading;

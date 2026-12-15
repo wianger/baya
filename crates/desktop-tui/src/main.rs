@@ -272,6 +272,8 @@ enum Happened {
     Shown(Shown),
     /// Something the desk has to do of itself is due.
     Due,
+    /// A link could not be opened, and why.
+    NotOpened(String),
 }
 
 /// What was typed for a session, to send through `link`.
@@ -622,6 +624,13 @@ async fn run(
                     desk.patched(asked, patch);
                     Vec::new()
                 }
+                Happened::NotOpened(why) => {
+                    desk.trouble_in(
+                        desktop_tui::troubles::Scope::Terminals,
+                        format!("cannot open the link: {why}"),
+                    );
+                    Vec::new()
+                }
                 Happened::Failed(why) => {
                     desk.call_failed(why);
                     Vec::new()
@@ -917,6 +926,16 @@ impl Outside {
         }
     }
 
+    /// Opens a web link with the system's opener, off the loop.
+    fn open_link(&self, uri: String) {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(why) = desktop_tui::opener::open(&uri) {
+                let _ = tx.send(Happened::NotOpened(why));
+            }
+        });
+    }
+
     /// Looks at what a folder typed holds, off the loop.
     fn look(&self, asked: u64, typed: String) {
         let tx = self.tx.clone();
@@ -945,6 +964,7 @@ impl Outside {
             | Effect::ListChanges { .. }
             | Effect::ReadPatch { .. }
             | Effect::Save(_) => return,
+            Effect::OpenLink(uri) => return self.open_link(uri),
             Effect::Copy(text) => {
                 // OSC 52: the terminal puts it on the clipboard, over SSH too.
                 let encoded = base64::engine::general_purpose::STANDARD.encode(text);

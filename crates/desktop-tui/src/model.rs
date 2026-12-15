@@ -268,6 +268,9 @@ pub enum Effect {
         from: core_schema::term::RowId,
         count: u16,
     },
+    /// Opens a web link with the system's opener; a failure comes to
+    /// [`Desk::trouble`].
+    OpenLink(String),
     /// Searches a slice of `term`'s history in its engine for `attach`;
     /// what it finds comes to [`Desk::found`].
     TermFind {
@@ -2346,6 +2349,10 @@ impl Desk {
             crate::copying::Step::Unknown => {
                 self.note = Some("In copy mode: q or Escape goes back to the terminal.".to_owned());
                 Vec::new()
+            }
+            crate::copying::Step::Open(uri) => {
+                self.note = Some(format!("Opening {uri}"));
+                vec![Effect::OpenLink(uri)]
             }
             crate::copying::Step::Said(why) => {
                 self.note = Some(why.to_owned());
