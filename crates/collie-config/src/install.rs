@@ -202,6 +202,82 @@ pub fn pin_self() -> Option<Pin> {
     Some(pin)
 }
 
+/// Runs `path` with `args` in this program's stead, `pin` held until it
+/// has pinned its version itself. On Unix it runs in place of this
+/// process, the pin's descriptor passed on and named in [`PIN_FD`]; on
+/// Windows as a child this process waits for, letting Ctrl+C go to it
+/// alone, and ends as it did.
+///
+/// # Errors
+/// It cannot be run. On Unix nothing else returns.
+pub fn hand_over(
+    path: &Path,
+    args: Vec<std::ffi::OsString>,
+    pin: Option<Pin>,
+) -> io::Result<std::process::ExitCode> {
+    let mut command = std::process::Command::new(path);
+    command.args(args).env_remove(PIN_FD);
+    run(command, pin)
+}
+
+#[cfg(unix)]
+fn run(mut command: std::process::Command, pin: Option<Pin>) -> io::Result<std::process::ExitCode> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    if let Some(pin) = &pin {
+        // The lock goes with the descriptor: kept open across exec, it pins
+        // the version until the program has pinned it itself, with no
+        // moment unpinned; then the program closes it, and no child of its
+        // keeps it.
+        rustix::io::fcntl_setfd(pin.file(), rustix::io::FdFlags::empty())?;
+        command.env(PIN_FD, pin.file().as_raw_fd().to_string());
+    }
+    let e = command.exec();
+    drop(pin);
+    Err(e)
+}
+
+#[cfg(windows)]
+fn run(mut command: std::process::Command, pin: Option<Pin>) -> io::Result<std::process::ExitCode> {
+    // Ctrl+C reaches every process on the console: the program answers it,
+    // and this one waits for it to end.
+    console::ignore_interrupts();
+    let status = command.status()?;
+    drop(pin);
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .map_or(
+            std::process::ExitCode::FAILURE,
+            std::process::ExitCode::from,
+        ))
+}
+
+#[cfg(windows)]
+mod console {
+    #![expect(
+        unsafe_code,
+        reason = "the console's control handler has no safe wrapper in our dependencies"
+    )]
+
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::core::BOOL;
+
+    /// Handles every console event by doing nothing, so the default
+    /// handler (which ends the process) does not run.
+    unsafe extern "system" fn handled(_event: u32) -> BOOL {
+        1
+    }
+
+    /// Ctrl+C and Ctrl+Break no longer end this process. A handler, not
+    /// the "ignore" flag, which the programs it starts would inherit.
+    pub(super) fn ignore_interrupts() {
+        // SAFETY: `handled` matches PHANDLER_ROUTINE and lives as long as
+        // the process; registering it touches no memory of ours.
+        let _ = unsafe { SetConsoleCtrlHandler(Some(handled), 1) };
+    }
+}
+
 /// A shared hold on a version directory: while any is held, the directory
 /// stays.
 #[derive(Debug)]

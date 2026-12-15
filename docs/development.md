@@ -97,7 +97,8 @@ target/debug/collied --root /tmp/collie-dev
 
 collied finds `acp-worker` beside itself. A data directory without
 `[tailnet]` in its `collie.toml` gives a host that runs sessions locally but
-stays off the network. `collie-desktop --root /tmp/collie-dev` shows them.
+stays off the network. `target/debug/collie --root /tmp/collie-dev` shows them (it runs the
+`collie-desktop` beside it).
 
 ## Android
 

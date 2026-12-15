@@ -48,9 +48,9 @@ them; nothing goes through a server of ours.
 - **The desktop.** On a Windows host, the phone can show the host's main
   screen as it is, streamed by Sunshine and Moonlight over a direct
   Tailscale path. The display layout is left alone.
-- **On the computer**, `collie-desktop` is the same inbox and sessions in
-  a terminal, with the host's shells beside them and a search over every
-  session.
+- **On the computer**, `collie` with no command opens the desk: the same
+  inbox and sessions in a terminal, with the host's shells beside them and
+  a search over every session.
 
 ## Programs
 
@@ -58,8 +58,8 @@ them; nothing goes through a server of ours.
 |---|---|
 | `collied` | The host daemon: the Tailnet, sessions, terminals, approvals and the desktop |
 | `acp-worker` | One per session: runs the agent over ACP and keeps the session's log |
-| `collie` | Installs and updates the host, and sets up the desktop |
-| `collie-desktop` | The terminal client on the host |
+| `collie` | Opens the desk; installs and updates the host, and sets up the desktop |
+| `collie-desktop` | The desk itself, the terminal client on the host, which `collie` runs |
 | Collie for Android | The phone app (`dev.wianger.collie`, Android 13 or later) |
 
 ## Setting up

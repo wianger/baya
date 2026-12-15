@@ -1,14 +1,16 @@
-//! `collie`: sets up, checks and updates a Collie host. `--help` lists
-//! the commands.
+//! `collie`: opens the desk, and sets up, checks and updates a Collie
+//! host. `--help` lists the commands.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const HELP: &str = "usage: collie <command> [--root <data dir>]
+const HELP: &str = "usage: collie [<command>] [--root <data dir>]
 
-Sets up, checks and updates this Collie host.
+Opens the desk: this computer's sessions and terminals. Its commands set
+up, check and update this Collie host.
 
+  (none)              open the desk (collie-desktop, beside this program)
   init [--user <id>]  write the data directory's first collie.toml: the
                       phone's Tailscale user and the ACP agents on PATH
   doctor              check this host, from collie.toml to the Tailnet
@@ -194,8 +196,9 @@ impl Asked {
 }
 
 fn main() -> ExitCode {
-    // Its programs stay while it runs (design §7, `collie update`).
-    let _pinned = collie_config::install::pin_self();
+    // Its programs stay while it runs (design §7, `collie update`), and
+    // while the desk it hands over to does.
+    let pinned = collie_config::install::pin_self();
     let asked = match Asked::parse(std::env::args().skip(1)) {
         Ok(asked) => asked,
         Err(e) => return fail(&e),
@@ -207,6 +210,7 @@ fn main() -> ExitCode {
         return fail(&usage());
     }
     let yes = match (words.as_slice(), flags.as_slice()) {
+        ([], []) => return desk(&asked, pinned),
         (["init"], []) => {
             return match asked
                 .root()
@@ -266,6 +270,35 @@ fn main() -> ExitCode {
         Ok(root) => reset_store(&root, yes),
         Err(e) => fail(&e),
     }
+}
+
+/// Bare `collie`: the desk on the data directory its commands use, run
+/// as the `collie-desktop` beside this program (of its version; never
+/// one found on `PATH`), pinned as this program is.
+fn desk(asked: &Asked, pin: Option<collie_config::install::Pin>) -> ExitCode {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return fail(&format!(
+            "the desk needs a terminal to draw in; {}",
+            usage()
+        ));
+    }
+    let root = match asked.root() {
+        Ok(root) => root,
+        Err(e) => return fail(&e),
+    };
+    let desktop = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name(collie_config::install::exe("collie-desktop")),
+        Err(e) => return fail(&format!("cannot find this program: {e}")),
+    };
+    if !desktop.is_file() {
+        return fail(&format!(
+            "{} is not there: the desk comes with collie (collie update installs both)",
+            desktop.display()
+        ));
+    }
+    let args = vec!["--root".into(), root.into_os_string()];
+    collie_config::install::hand_over(&desktop, args, pin)
+        .unwrap_or_else(|e| fail(&format!("cannot run {}: {e}", desktop.display())))
 }
 
 /// `collie reset-store`: shows what another build wrote, asks unless

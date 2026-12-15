@@ -10,13 +10,9 @@
 //! own; Windows runs it and waits, its exit code passed back.
 
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use collie_config::install::{self, LAUNCHED, Pin};
-
-#[cfg(windows)]
-mod windows;
+use collie_config::install::{self, LAUNCHED};
 
 fn fail(message: &str) -> ExitCode {
     #[expect(clippy::print_stderr, reason = "a command-line program's error")]
@@ -52,43 +48,8 @@ fn main() -> ExitCode {
         ));
     };
     match install::resolve(dir, program) {
-        Ok((path, pin)) => run(&path, args, pin),
+        Ok((path, pin)) => install::hand_over(&path, args, Some(pin))
+            .unwrap_or_else(|e| fail(&format!("cannot run {}: {e}", path.display()))),
         Err(e) => fail(&e.to_string()),
     }
-}
-
-/// Runs `path` in place of this process, still pinned.
-#[cfg(unix)]
-fn run(path: &Path, args: Vec<OsString>, pin: Pin) -> ExitCode {
-    use std::os::fd::AsRawFd as _;
-    use std::os::unix::process::CommandExt as _;
-    // The lock goes with the descriptor: kept open across exec, it pins
-    // the version until the program has pinned it itself, with no moment
-    // unpinned; then the program closes it, and no child of its keeps it.
-    if let Err(e) = rustix::io::fcntl_setfd(pin.file(), rustix::io::FdFlags::empty()) {
-        return fail(&format!("cannot keep {} pinned: {e}", path.display()));
-    }
-    let e = Command::new(path)
-        .args(args)
-        .env(install::PIN_FD, pin.file().as_raw_fd().to_string())
-        .exec();
-    drop(pin);
-    fail(&format!("cannot run {}: {e}", path.display()))
-}
-
-/// Runs `path`, pinned meanwhile, and ends as it did.
-#[cfg(windows)]
-fn run(path: &Path, args: Vec<OsString>, pin: Pin) -> ExitCode {
-    // Ctrl+C reaches every process on the console: the program answers it,
-    // and this one waits for it to end.
-    windows::ignore_interrupts();
-    let status = match Command::new(path).args(args).status() {
-        Ok(status) => status,
-        Err(e) => return fail(&format!("cannot run {}: {e}", path.display())),
-    };
-    drop(pin);
-    status
-        .code()
-        .and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from)
 }

@@ -649,11 +649,13 @@ dependencies = [
 name = "collie-config"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -661,9 +663,7 @@ name = "collie-launch"
 version = "0.1.0"
 dependencies = [
  "collie-config",
- "rustix",
  "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

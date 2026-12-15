@@ -243,7 +243,7 @@ contracts/      # hello.bin, reject.bin, 两套 schema 指纹, 终端快照/diff
 
 ## 10. desktop-tui（后期，与 collied 平级）
 - 历史：直接以 `query_only` 打开 `sessions/<id>.db`，会话列表也由各会话日志归约而来（`index.db` 由 collied 启动时可能删除重建，只用于搜索，每次搜索重新以 `query_only` 打开）；实时：经 `run/workers/*.lock` 发现并直连各 worker IPC（非仲裁订阅，从已读到的最后一条持久事件续订）；Shell 窗格：进程内 term-vt + term-herdr。不经过 collied，collied 重启零中断。
-- 进程 `collie-desktop --root <数据目录>`；分层：`feed`（读主机、跟 worker）→ `model`（纯状态，按键与 feed 产出 Effect）→ `view`（只读 model 绘制）。审批以主机自己的 `DeviceId`（`<root>/host`）署名。
+- 进程 `collie-desktop --root <数据目录>`，通常由不带命令的 `collie` 启动：它运行自己旁边（同一版本目录）的 `collie-desktop`，不在 `PATH` 中查找，数据目录与其他命令相同（给出的，否则服务的，否则默认的），Unix 上以 exec 取代自己并传递版本钉，Windows 上启动并等待、退出码原样返回；没有终端时报错并给出用法。分层：`feed`（读主机、跟 worker）→ `model`（纯状态，按键与 feed 产出 Effect）→ `view`（只读 model 绘制）。审批以主机自己的 `DeviceId`（`<root>/host`）署名。
 - ratatui + crossterm（Kitty keyboard 增强标志）；Agent 窗格消费 core-reducer：Markdown、折叠 Tool Call、tree-sitter 增量高亮、并排/内联 diff、结构化复制；审批走 worker 的 `(request_id, fence_epoch)` 仲裁。
 
 ## 阶段与验收
