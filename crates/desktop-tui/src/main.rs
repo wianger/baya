@@ -78,8 +78,11 @@ fn main() -> ExitCode {
     // configuration that does not read leaves the sessions readable, and
     // says why there are no terminals.
     let hc = desktop_tui::shells::hc(&root);
+    // Few blocking jobs at once: lookups, reads and encodes queue rather
+    // than crowd the machine the agents work on.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(BLOCKING_AT_ONCE)
         .build()
     {
         Ok(runtime) => runtime,
@@ -99,6 +102,9 @@ fn main() -> ExitCode {
     let probed = probe();
     let modes = Modes::enter(probed.kitty_keys);
     let result = runtime.block_on(run(&mut terminal, root, hc, probed));
+    // Closing waits for no lookup or read still going: their answers have
+    // nowhere to go.
+    runtime.shutdown_background();
     drop(modes);
     ratatui::restore();
     match result {
@@ -306,6 +312,9 @@ type Links = std::collections::BTreeMap<SessionId, (u64, Link)>;
 /// The fastest the desktop redraws: 60 times a second.
 const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 
+/// Blocking jobs that run at once; more wait their turn.
+const BLOCKING_AT_ONCE: usize = 8;
+
 /// A terminal being watched, and its engine once it has a size.
 struct Watched {
     /// The attachment it is watched through.
@@ -327,13 +336,16 @@ async fn run(
     hc: Result<PathBuf, String>,
     probed: outer::Probed,
 ) -> Result<(), String> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Happened>();
+    let (tx, rx) = mpsc::unbounded_channel::<Happened>();
+    // The terminal's own events on a way of their own, taken first: a key
+    // never waits behind output or updates.
+    let (keys, typed) = mpsc::unbounded_channel::<Happened>();
+    let mut rx = Inbox { typed, rest: rx };
     // What was typed while the terminal was asked comes first.
     for key in outer::typed_keys(&probed.typed) {
-        let _ = tx.send(Happened::Terminal(Event::Key(key)));
+        let _ = keys.send(Happened::Terminal(Event::Key(key)));
     }
     let outer = probed.outer;
-    let keys = tx.clone();
     // Blocking reads on a thread of their own; it ends with the process,
     // or says why the keys stopped coming.
     std::thread::spawn(move || {
@@ -513,7 +525,7 @@ async fn run(
                 }
             }
         }
-        let Some(first) = rx.recv().await else {
+        let Some(first) = rx.next().await else {
             return Ok(());
         };
         // Everything that arrives until the next frame is due, then one
@@ -748,23 +760,56 @@ async fn run(
                 // The last copy, before the desk is gone.
                 return kept::write(&root, &saved);
             }
-            next = before(&mut rx, drawn + FRAME_EVERY).await;
+            next = rx.before(drawn + FRAME_EVERY).await;
         }
     }
 }
 
-/// The next of what arrives before the frame `due`: none once it is due,
-/// however much more waits, so a steady stream never holds a frame back.
-async fn before<T>(rx: &mut mpsc::UnboundedReceiver<T>, due: tokio::time::Instant) -> Option<T> {
-    if tokio::time::Instant::now() >= due {
-        return None;
+/// What the loop takes in: the terminal's events first, then the rest.
+struct Inbox<T> {
+    typed: mpsc::UnboundedReceiver<T>,
+    rest: mpsc::UnboundedReceiver<T>,
+}
+
+impl<T> Inbox<T> {
+    /// What waits now: a key before anything else.
+    fn ready(&mut self) -> Option<T> {
+        self.typed
+            .try_recv()
+            .ok()
+            .or_else(|| self.rest.try_recv().ok())
     }
-    if let Ok(next) = rx.try_recv() {
-        return Some(next);
+
+    /// The next to arrive, a key first if both have; `None` once both
+    /// are closed.
+    async fn next(&mut self) -> Option<T> {
+        if let Some(next) = self.ready() {
+            return Some(next);
+        }
+        tokio::select! {
+            biased;
+            Some(next) = self.typed.recv() => Some(next),
+            Some(next) = self.rest.recv() => Some(next),
+            else => None,
+        }
     }
-    tokio::select! {
-        next = rx.recv() => next,
-        () = tokio::time::sleep_until(due) => None,
+
+    /// The next of what arrives before the frame `due`: none once it is
+    /// due, however much more waits, so a steady stream never holds a
+    /// frame back.
+    async fn before(&mut self, due: tokio::time::Instant) -> Option<T> {
+        if tokio::time::Instant::now() >= due {
+            return None;
+        }
+        if let Some(next) = self.ready() {
+            return Some(next);
+        }
+        tokio::select! {
+            biased;
+            Some(next) = self.typed.recv() => Some(next),
+            Some(next) = self.rest.recv() => Some(next),
+            () = tokio::time::sleep_until(due) => None,
+        }
     }
 }
 
@@ -955,22 +1000,50 @@ fn list_changes(source: &ChangesSource) -> Result<(String, Vec<FileChange>), Str
 mod tests {
     use super::*;
 
+    fn channels<T>() -> (mpsc::UnboundedSender<T>, mpsc::UnboundedSender<T>, Inbox<T>) {
+        let (keys, typed) = mpsc::unbounded_channel();
+        let (others, rest) = mpsc::unbounded_channel();
+        (keys, others, Inbox { typed, rest })
+    }
+
     /// Past its frame, the batch ends with more still waiting.
     #[tokio::test(start_paused = true)]
     async fn a_steady_stream_never_holds_a_frame_back() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_keys, others, mut inbox) = channels();
         for i in 0..100 {
-            tx.send(i).unwrap();
+            others.send(i).unwrap();
         }
         let due = tokio::time::Instant::now() + FRAME_EVERY;
-        assert_eq!(before(&mut rx, due).await, Some(0));
+        assert_eq!(inbox.before(due).await, Some(0));
         tokio::time::advance(FRAME_EVERY).await;
-        assert_eq!(before(&mut rx, due).await, None, "the frame waited");
+        assert_eq!(inbox.before(due).await, None, "the frame waited");
         // Nothing waiting: the frame comes when due.
-        let (_tx, mut empty) = mpsc::unbounded_channel::<u8>();
+        let (_keys, _others, mut empty) = channels::<u8>();
         let due = tokio::time::Instant::now() + FRAME_EVERY;
-        assert_eq!(before(&mut empty, due).await, None);
+        assert_eq!(empty.before(due).await, None);
         assert!(tokio::time::Instant::now() >= due);
+    }
+
+    /// A key typed behind a flood is taken before any of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_never_waits_behind_output() {
+        let (keys, others, mut inbox) = channels();
+        for i in 0..10_000 {
+            others.send(i).unwrap();
+        }
+        keys.send(-1).unwrap();
+        assert_eq!(inbox.next().await, Some(-1));
+        let due = tokio::time::Instant::now() + FRAME_EVERY;
+        assert_eq!(inbox.before(due).await, Some(0));
+        keys.send(-2).unwrap();
+        assert_eq!(inbox.before(due).await, Some(-2));
+        // Both closed and empty: nothing more.
+        drop((keys, others));
+        let mut left = 0;
+        while inbox.next().await.is_some() {
+            left += 1;
+        }
+        assert_eq!(left, 9_999);
     }
 
     /// Each save is a new file, never over another, and says where.
