@@ -17,7 +17,7 @@ use core_ports::{TermPixels, TermProfile, VtEngine as _};
 use core_schema::ids::TermId;
 use core_schema::term::{Row, RowId, RowsRefused, TermRows, TermSnapshot};
 
-use crate::copying::Find;
+use crate::copying::{Export, Find};
 use crate::finding::{self, Hit};
 use term_vt::{Config, GhosttyEngine};
 
@@ -43,6 +43,13 @@ pub enum Shown {
         term: TermId,
         attach: u64,
         screen: Box<TermSnapshot>,
+    },
+    /// Everything a terminal keeps as text, and whether older lines went
+    /// while it was read; or why it could not be read.
+    Exported {
+        term: TermId,
+        attach: u64,
+        text: Result<(String, bool), String>,
     },
     /// What a search of a slice of history found, or why it could not
     /// search it.
@@ -87,6 +94,11 @@ enum In {
         term: TermId,
         attach: u64,
         find: Find,
+    },
+    Export {
+        term: TermId,
+        attach: u64,
+        export: Export,
     },
 }
 
@@ -137,6 +149,15 @@ impl Vt {
             generation,
             from,
             count,
+        });
+    }
+
+    /// Reads everything `term` keeps as text.
+    pub fn export(&self, term: TermId, attach: u64, export: Export) {
+        let _ = self.0.send(In::Export {
+            term,
+            attach,
+            export,
         });
     }
 
@@ -268,6 +289,22 @@ impl Engines<'_> {
                 };
                 (self.shown)(Shown::Rows { term, attach, read });
             }
+            In::Export {
+                term,
+                attach,
+                export,
+            } => {
+                let text = match self
+                    .slots
+                    .get_mut(&term)
+                    .filter(|s| s.attach == attach)
+                    .and_then(|s| s.engine.as_mut())
+                {
+                    Some(engine) => read_all(engine, export),
+                    None => Err("its screen is no longer kept".to_owned()),
+                };
+                (self.shown)(Shown::Exported { term, attach, text });
+            }
             In::Find { term, attach, find } => {
                 let found = match self
                     .slots
@@ -398,4 +435,35 @@ fn search(engine: &mut GhosttyEngine, find: &Find) -> Result<Option<Hit>, RowsRe
         find.backward,
         find.bound,
     ))
+}
+
+/// Everything `export` asks for as text: the history read a page at a
+/// time (rows dropped meanwhile skipped, and said), then the screen.
+fn read_all(engine: &mut GhosttyEngine, export: Export) -> Result<(String, bool), String> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut from = export.history.start;
+    let mut dropped = false;
+    while from < export.history.end {
+        let want = u16::try_from(export.history.end - from).unwrap_or(u16::MAX);
+        match engine.rows(export.generation, RowId(from), want) {
+            Ok(page) if page.rows.is_empty() => break,
+            Ok(page) => {
+                from += page.rows.len() as u64;
+                rows.extend(page.rows);
+            }
+            Err(RowsRefused::Outside(history))
+                if history.generation == export.generation && history.first.0 > from =>
+            {
+                from = history.first.0;
+                dropped = true;
+            }
+            Err(RowsRefused::Outside(_) | RowsRefused::Stale(_)) => {
+                return Err("the terminal was resized or reset meanwhile".to_owned());
+            }
+            Err(RowsRefused::Unavailable(why)) => return Err(why),
+        }
+    }
+    rows.extend(export.screen);
+    let rows: Vec<&Row> = rows.iter().collect();
+    Ok((crate::copying::all_text(&rows), dropped))
 }

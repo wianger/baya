@@ -1314,7 +1314,8 @@ fn a_shell_that_starts_after_the_user_left_never_takes_their_keys() {
     assert_eq!(
         prefixed(&mut desk, 't'),
         [Effect::RunShell {
-            cwd: Some("/src/app1".to_owned())
+            cwd: Some("/src/app1".to_owned()),
+            argv: Vec::new()
         }]
     );
     assert_eq!(desk.panes.visible().len(), 2);

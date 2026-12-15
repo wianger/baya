@@ -271,7 +271,10 @@ fn copy_mode_from_the_desk_takes_the_keys_until_left() {
             desk.key(ctrl('b'));
             desk.key(key(KeyCode::Char('t')))
         },
-        [Effect::RunShell { cwd: None }]
+        [Effect::RunShell {
+            cwd: None,
+            argv: Vec::new()
+        }]
     );
     desk.terms_news(News::Started(term_info()));
     let (attach, _) = desk.watched()[&TermId(1)];
@@ -707,4 +710,119 @@ fn the_link_under_the_cursor_is_opened_or_copied() {
         copying.key(key(KeyCode::Char('o'))),
         Step::Said("Only http and https links are opened: Y copies it.")
     );
+}
+
+#[test]
+fn the_editor_is_visual_then_editor_split_without_a_shell() {
+    use desktop_tui::editor::{from, split};
+    let env = |visual: Option<&str>, editor: Option<&str>| {
+        let (visual, editor) = (visual.map(str::to_owned), editor.map(str::to_owned));
+        move |name: &str| match name {
+            "VISUAL" => visual.clone(),
+            "EDITOR" => editor.clone(),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        from(env(Some("code -w"), Some("vi"))),
+        Some(vec!["code".into(), "-w".into()])
+    );
+    assert_eq!(from(env(Some("  "), Some("vi"))), Some(vec!["vi".into()]));
+    assert_eq!(from(env(None, None)), None);
+    // Quoted words stay whole; nothing is expanded.
+    assert_eq!(
+        split(r#""/opt/My Editor/bin/ed" --wait $HOME"#),
+        Some(vec![
+            "/opt/My Editor/bin/ed".into(),
+            "--wait".into(),
+            "$HOME".into()
+        ])
+    );
+    assert_eq!(split(r#"ed "open"#), None);
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            split(r"ed it\ here 'a b'"),
+            Some(vec!["ed".into(), "it here".into(), "a b".into()])
+        );
+        assert_eq!(
+            split(r#"ed "a\"b""#),
+            Some(vec!["ed".into(), "a\"b".into()])
+        );
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        split(r"C:\Tools\ed.exe 'x'"),
+        Some(vec![r"C:\Tools\ed.exe".into(), "'x'".into()])
+    );
+}
+
+#[test]
+fn a_selection_or_everything_is_saved_and_opened_in_the_editor() {
+    use desktop_tui::copying::Exporting;
+    let mut copying = Copying::new(TermId(1), 1, screen(6, 0, 500, 10, 0));
+    // Everything: the engine reads its history, then the frozen screen.
+    let Exporting::Read(export) = copying.export() else {
+        panic!("everything is read on the engine's thread");
+    };
+    assert_eq!((export.generation, export.history), (6, 0..500));
+    assert_eq!(export.screen.len(), 10);
+    // A selection: its text, at once.
+    copying.key(key(KeyCode::Char('V')));
+    assert_eq!(copying.export(), Exporting::Text("screen 509".to_owned()));
+    // History renumbered: only what is held.
+    let mut copying = Copying::new(TermId(1), 1, screen(6, 0, 500, 2, TermModes::ALT_SCREEN));
+    assert_eq!(copying.key(key(KeyCode::Char('E'))), Step::Export);
+    assert_eq!(
+        copying.export(),
+        Exporting::Text("screen 500\nscreen 501".to_owned())
+    );
+}
+
+#[test]
+fn what_is_saved_opens_in_the_editor_beside_or_its_path_is_said() {
+    let mut desk = Desk::default();
+    desk.key(ctrl('b'));
+    desk.key(key(KeyCode::Char('t')));
+    desk.terms_news(News::Started(term_info()));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    assert!(desk.screen(TermId(1), attach, screen(5, 0, 300, 10, 0)));
+    // Prefix E: everything, read on the engine's thread.
+    desk.key(ctrl('b'));
+    let asked = desk.key(key(KeyCode::Char('E')));
+    assert!(matches!(
+        &asked[..],
+        [Effect::TermExport {
+            term: TermId(1),
+            ..
+        }]
+    ));
+    assert_eq!(
+        desk.term_exported(Ok(("all of it".to_owned(), true))),
+        [Effect::Export("all of it".to_owned())]
+    );
+    assert!(desk.note.as_deref().unwrap().contains("Older lines went"));
+    // No editor: the path is said.
+    assert_eq!(
+        desk.exported(Ok("/data/desktop/saved/1.txt".to_owned())),
+        []
+    );
+    assert_eq!(
+        desk.note.as_deref(),
+        Some("Saved to /data/desktop/saved/1.txt; set $VISUAL or $EDITOR to open it here.")
+    );
+    // An editor: it opens the file in a new terminal beside.
+    desk.editor = Some(vec!["vi".to_owned()]);
+    let panes = desk.panes.visible().len();
+    assert_eq!(
+        desk.exported(Ok("/data/desktop/saved/2.txt".to_owned())),
+        [Effect::RunShell {
+            // The terminal's own folder.
+            cwd: Some("/".to_owned()),
+            argv: vec!["vi".to_owned(), "/data/desktop/saved/2.txt".to_owned()]
+        }]
+    );
+    assert_eq!(desk.panes.visible().len(), panes + 1);
+    // Not saved: a trouble.
+    assert_eq!(desk.exported(Err("disk full".to_owned())), []);
 }

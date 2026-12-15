@@ -75,8 +75,8 @@ async fn next_seen(seen: &SeenRx) -> Seen {
 fn carry_out(desk: &Desk, effects: Vec<Effect>, shells: &mut Shells<FakeTerminalRuntime>) {
     for effect in effects {
         match effect {
-            Effect::RunShell { cwd } => shells.run(RunSpec {
-                argv: Vec::new(),
+            Effect::RunShell { cwd, argv } => shells.run(RunSpec {
+                argv,
                 cwd: cwd.unwrap_or_else(|| "/work".to_owned()),
                 env: std::collections::BTreeMap::new(),
                 labels: std::collections::BTreeMap::new(),
@@ -117,7 +117,13 @@ async fn a_new_shell_is_watched_typed_into_and_left() {
 
     // A shell for the empty pane.
     let effects = prefixed(&mut desk, 't');
-    assert_eq!(effects, [Effect::RunShell { cwd: None }]);
+    assert_eq!(
+        effects,
+        [Effect::RunShell {
+            cwd: None,
+            argv: Vec::new()
+        }]
+    );
     carry_out(&desk, effects, &mut shells);
     let started = next(&mut news).await;
     let News::Started(info) = &started else {
@@ -328,7 +334,13 @@ fn snapshot(modes: u32) -> TermSnapshot {
 #[test]
 fn keys_follow_the_screens_modes() {
     let mut desk = Desk::default();
-    assert_eq!(prefixed(&mut desk, 't'), [Effect::RunShell { cwd: None }]);
+    assert_eq!(
+        prefixed(&mut desk, 't'),
+        [Effect::RunShell {
+            cwd: None,
+            argv: Vec::new()
+        }]
+    );
     desk.terms_news(News::Started(core_ports::TermInfo {
         id: TermId(1),
         created_ms: 1_700_000_000_001,
@@ -597,7 +609,13 @@ fn a_pane_whose_terminal_is_another_now_is_emptied() {
         pid: None,
         foreground: None,
     };
-    assert_eq!(prefixed(&mut desk, 't'), [Effect::RunShell { cwd: None }]);
+    assert_eq!(
+        prefixed(&mut desk, 't'),
+        [Effect::RunShell {
+            cwd: None,
+            argv: Vec::new()
+        }]
+    );
     desk.terms_news(News::Started(info(10)));
     assert_eq!(desk.panes.leaf(), Leaf::Terminal(TermId(1)));
     desk.terms_news(News::Listed(vec![info(10)]));
@@ -605,4 +623,54 @@ fn a_pane_whose_terminal_is_another_now_is_emptied() {
     desk.terms_news(News::Listed(vec![info(20)]));
     assert_eq!(desk.panes.leaf(), Leaf::Empty);
     assert!(desk.watched().is_empty());
+}
+
+/// A terminal that ended before it was shown is read back into an engine
+/// of its own, at the size it last had, and never watched.
+#[tokio::test]
+async fn a_terminal_ended_before_it_was_shown_is_read_back() {
+    let runtime = FakeTerminalRuntime::default();
+    let info = running(&runtime).await;
+    runtime.set_screen(info.id, "$ make\nbuilt\n");
+    runtime.exit(
+        info.id,
+        TermExit {
+            code: Some(0),
+            signal: None,
+            reason: "exited".to_owned(),
+        },
+    );
+    let (shells, mut news, seen) = start(&runtime);
+    let mut desk = Desk::default();
+    // Listed ended: opened from the sidebar, it is read back.
+    loop {
+        desk.terms_news(next(&mut news).await);
+        if desk
+            .terms
+            .iter()
+            .any(|t| t.id == info.id && !Desk::is_live(t))
+        {
+            break;
+        }
+    }
+    desk.key(key(KeyCode::Down));
+    desk.key(key(KeyCode::Enter));
+    assert!(desk.watched().is_empty());
+    let backs = desk.read_backs();
+    let (attach, cols, rows) = backs[&info.id];
+    assert_eq!((cols, rows), (info.cols, info.rows));
+    assert_eq!(desk.engines().get(&info.id), Some(&attach));
+    shells.read_back(info.id, attach, cols, rows);
+    assert!(matches!(
+        next_seen(&seen).await,
+        Seen::Resized { term, attach: a, .. } if term == info.id && a == attach
+    ));
+    match next_seen(&seen).await {
+        Seen::Output { output, .. } => assert_eq!(output.bytes, b"$ make\r\nbuilt"),
+        other => panic!("not its text: {other:?}"),
+    }
+    // Drawn, it is read no more; keys still go nowhere.
+    assert!(desk.screen(info.id, attach, snapshot(0)));
+    assert!(desk.read_backs().is_empty());
+    assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
 }

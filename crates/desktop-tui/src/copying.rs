@@ -102,6 +102,24 @@ struct Stretch {
     round: bool,
 }
 
+/// What to save: text at hand, or history the engine's thread reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exporting {
+    Text(String),
+    Read(Export),
+    /// Not now, and why.
+    Refused(&'static str),
+}
+
+/// Everything a terminal keeps, read on the engine's thread: its history
+/// in the frozen generation, then the frozen screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Export {
+    pub generation: u64,
+    pub history: Range<u64>,
+    pub screen: Vec<Row>,
+}
+
 /// A slice of history to search on the engine's thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Find {
@@ -141,6 +159,8 @@ pub enum Step {
     Said(&'static str),
     /// A link to open, checked.
     Open(String),
+    /// Save the selection, or everything, to a file and open it.
+    Export,
     /// Not a key of copy mode.
     Unknown,
 }
@@ -299,6 +319,7 @@ impl Copying {
                     Some(text) => Step::Copy { text, leave: false },
                 };
             }
+            KeyCode::Char('E') => return Step::Export,
             KeyCode::Char('w') if !ctrl => self.word(Motion::Next),
             KeyCode::Char('b') if !ctrl => self.word(Motion::Back),
             KeyCode::Char('e') if !ctrl => self.word(Motion::End),
@@ -584,6 +605,29 @@ impl Copying {
         .into_iter()
         .map(|(cols, hit)| (cols, Some(hit) == self.hit))
         .collect()
+    }
+
+    /// What to save: the selection, else everything kept.
+    #[must_use]
+    pub fn export(&self) -> Exporting {
+        if self.selecting.is_some() {
+            return match self.selected_text() {
+                Ok(text) => Exporting::Text(text),
+                Err(why) => Exporting::Refused(why),
+            };
+        }
+        if self.closed {
+            // Only what is held can be read.
+            let rows: Vec<&Row> = (self.lowest()..=self.highest())
+                .filter_map(|id| self.row(id).map(|(row, _)| row))
+                .collect();
+            return Exporting::Text(all_text(&rows));
+        }
+        Exporting::Read(Export {
+            generation: self.frozen.history.generation,
+            history: self.first..self.screen_top(),
+            screen: self.frozen.lines.clone(),
+        })
     }
 
     /// The link under the cursor: one a program marked, else an address
@@ -972,4 +1016,20 @@ fn block(rows: &[&Row], (from, to): (u16, u16)) -> String {
         lines.push(line.trim_end().to_owned());
     }
     lines.join("\n")
+}
+
+/// The text of `rows`, every line whole, wraps joined.
+#[must_use]
+pub fn all_text(rows: &[&Row]) -> String {
+    let span = Span {
+        anchor: Point {
+            row: RowId(0),
+            col: 0,
+        },
+        head: Point {
+            row: RowId(rows.len().saturating_sub(1) as u64),
+            col: u16::MAX,
+        },
+    };
+    selection::text(&span, rows)
 }

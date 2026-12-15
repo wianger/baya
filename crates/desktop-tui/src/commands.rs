@@ -31,6 +31,7 @@ pub enum Command {
     Changes,
     NewShell,
     Copy,
+    Export,
     NewSession,
     Import,
     Rename,
@@ -171,6 +172,12 @@ pub const TABLE: &[Entry] = &[
         chords: &[Char('t')],
         name: "This session's shell, or a new one in this folder",
         hint: Some("t shell"),
+    },
+    Entry {
+        command: Command::Export,
+        chords: &[Char('E')],
+        name: "Save the terminal's text to a file and open it in your editor",
+        hint: None,
     },
     Entry {
         command: Command::Copy,
@@ -337,7 +344,7 @@ impl Desk {
             }
             Command::Waiting if self.waiting_sessions().is_empty() => Some("no decision waits"),
             Command::NewShell if self.starting.is_some() => Some("a shell is starting"),
-            Command::Copy
+            Command::Copy | Command::Export
                 if self
                     .focused_term()
                     .and_then(|t| self.screen_of(t))
@@ -447,6 +454,7 @@ impl Desk {
             }
             Command::Quit => self.leave(),
             Command::Copy => return self.enter_copy(false),
+            Command::Export => return self.export_focused(),
         }
         Vec::new()
     }

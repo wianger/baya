@@ -34,14 +34,18 @@ struct Loop {
     cwd: String,
     /// hc itself, to read the screen when the desktop's differs.
     hc: HerdrRuntime,
+    /// What the desk asked to save.
+    saved: Vec<String>,
+    /// Read-backs asked for, each once.
+    read: std::collections::BTreeSet<(core_schema::ids::TermId, u64)>,
 }
 
 impl Loop {
     fn carry_out(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::RunShell { cwd } => self.shells.run(RunSpec {
-                    argv: Vec::new(),
+                Effect::RunShell { cwd, argv } => self.shells.run(RunSpec {
+                    argv,
                     cwd: cwd.unwrap_or_else(|| self.cwd.clone()),
                     env: BTreeMap::new(),
                     labels: BTreeMap::new(),
@@ -57,6 +61,12 @@ impl Loop {
                     count,
                 } => self.vt.rows(term, attach, generation, from, count),
                 Effect::TermFind { term, attach, find } => self.vt.find(term, attach, find),
+                Effect::TermExport {
+                    term,
+                    attach,
+                    export,
+                } => self.vt.export(term, attach, export),
+                Effect::Export(text) => self.saved.push(text),
                 other => panic!("not the terminals' effect: {other:?}"),
             }
         }
@@ -71,6 +81,11 @@ impl Loop {
         for (term, (attach, created_ms)) in wanted {
             if self.shells.attached().get(&term) != Some(&attach) {
                 self.shells.attach(term, attach, created_ms);
+            }
+        }
+        for (term, (attach, cols, rows)) in self.desk.read_backs() {
+            if self.read.insert((term, attach)) {
+                self.shells.read_back(term, attach, cols, rows);
             }
         }
     }
@@ -134,6 +149,31 @@ impl Loop {
     async fn until(&mut self, what: &str, done: impl Fn(&[String]) -> bool) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while !done(&self.lines()) {
+            self.hear(what, deadline).await;
+        }
+    }
+
+    /// Takes news in until the desk passes `done`.
+    async fn until_desk(&mut self, what: &str, done: impl Fn(&Desk) -> bool) {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while !done(&self.desk) {
+            self.hear(what, deadline).await;
+        }
+    }
+
+    /// Takes news in until the desk asks to save something.
+    async fn until_saved(&mut self) -> String {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while self.saved.is_empty() {
+            self.hear("its text read to save", deadline).await;
+        }
+        self.saved.remove(0)
+    }
+
+    /// Takes in one piece of news, or fails saying it was waiting for
+    /// `what`.
+    async fn hear(&mut self, what: &str, deadline: tokio::time::Instant) {
+        {
             let heard = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     news = self.news.recv() => Ok(news.expect("the shells run")),
@@ -176,6 +216,10 @@ impl Loop {
                     let effects = self.desk.term_found(term, attach, ticket, found);
                     self.carry_out(effects);
                 }
+                Err(Shown::Exported { text, .. }) => {
+                    let effects = self.desk.term_exported(text);
+                    self.carry_out(effects);
+                }
                 Err(Shown::Pixels { .. }) => {}
                 Ok(news) => {
                     let effects = self.desk.terms_news(news);
@@ -216,6 +260,8 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
         shown,
         cwd: core.root().to_string_lossy().into_owned(),
         hc: HerdrRuntime::new(core.command.clone()),
+        saved: Vec::new(),
+        read: std::collections::BTreeSet::new(),
     };
     // A shell for the desk's empty pane.
     run.prefixed('t');
@@ -282,4 +328,30 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     // Nothing typed went to the shell meanwhile; q gives it the keys back.
     run.key(key(KeyCode::Char('q')));
     assert_eq!(run.desk.focus, Focus::Shell);
+
+    // Everything it keeps, saved: the history the engine reads back, then
+    // the screen.
+    run.prefixed('E');
+    let saved = run.until_saved().await;
+    let rows: Vec<&str> = saved.lines().filter(|l| l.starts_with("row-")).collect();
+    let all: Vec<String> = (1..=400).map(|i| format!("row-{i}.")).collect();
+    assert_eq!(rows, all);
+
+    // It ends; out of sight and back, its text is read back from hc into
+    // an engine of its own, never watched.
+    let term = run.desk.focused_term().unwrap();
+    run.typed("exit 3");
+    run.until_desk("its end", |desk| {
+        desk.terms.iter().any(|t| t.id == term && !Desk::is_live(t))
+    })
+    .await;
+    run.prefixed('c');
+    run.prefixed('1');
+    let shell = &run.desk.screens[&term];
+    assert!(shell.read.is_some() && shell.ended.is_some());
+    assert_eq!(run.desk.watched().get(&term), None);
+    run.until_shown("row-400.", 1).await;
+    // Its text, read back, is copy mode's like any other's.
+    run.prefixed('[');
+    assert_eq!(run.desk.focus, Focus::Copy);
 }

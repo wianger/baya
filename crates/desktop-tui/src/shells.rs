@@ -288,6 +288,51 @@ where
         }
     }
 
+    /// Reads back `term`, which ended before it was watched: its screen
+    /// and history, as hc keeps them in text, go to its engine for
+    /// `attach` as output, at `cols` by `rows`. Failing, it is
+    /// [`News::Ended`].
+    pub fn read_back(&self, term: TermId, attach: u64, cols: u16, rows: u16) {
+        let (runtime, seen, news) = (self.runtime.clone(), self.seen.clone(), self.news.clone());
+        tokio::spawn(async move {
+            match runtime.read(term, SEED_LINES).await {
+                Ok(text) => {
+                    let bytes = text
+                        .trim_end_matches('\n')
+                        .replace('\n', "\r\n")
+                        .into_bytes();
+                    let budget = Arc::new(tokio::sync::Semaphore::new(
+                        bytes.len().clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
+                    ));
+                    let share =
+                        u32::try_from(bytes.len().clamp(1, tokio::sync::Semaphore::MAX_PERMITS))
+                            .unwrap_or(u32::MAX);
+                    let Ok(held) = budget.acquire_many_owned(share).await else {
+                        return;
+                    };
+                    seen(Seen::Resized {
+                        term,
+                        attach,
+                        cols,
+                        rows,
+                    });
+                    seen(Seen::Output {
+                        term,
+                        attach,
+                        output: Output { bytes, _held: held },
+                    });
+                }
+                Err(e) => {
+                    let _ = news.send(News::Ended {
+                        term,
+                        attach,
+                        end: Ended::Failed(format!("cannot read it back: {e}")),
+                    });
+                }
+            }
+        });
+    }
+
     /// Starts a terminal; it is reported as [`News::Started`].
     pub fn run(&self, spec: RunSpec) {
         let runtime = self.runtime.clone();

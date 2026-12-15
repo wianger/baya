@@ -15,6 +15,7 @@ pub mod commands;
 pub mod companions;
 pub mod copying;
 pub mod diff;
+pub mod editor;
 pub mod feed;
 pub mod finding;
 pub mod highlight;

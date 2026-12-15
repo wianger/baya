@@ -172,6 +172,9 @@ pub struct Shell {
     pub losses: u32,
     /// Where its screen's images go.
     pub images: Vec<crate::outer::ImageCells>,
+    /// It had ended before it was shown: its text is read back (as hc
+    /// keeps it, without styles) at the size it last had, never watched.
+    pub read: Option<(u16, u16)>,
 }
 
 /// The first wait before a terminal lost is watched again, and the
@@ -247,12 +250,24 @@ pub enum Effect {
     /// Saves `text` in a file of the desk's own; where comes back to
     /// [`Desk::saved`].
     Save(String),
-    /// Starts a shell in `cwd`, or where the desk was started; it comes
-    /// back as [`News::Started`]. Terminals are watched as the desk's
-    /// [`Desk::watched`] says, never by an effect.
+    /// Starts a shell in `cwd`, or where the desk was started (or `argv`,
+    /// when it is not empty); it comes back as [`News::Started`].
+    /// Terminals are watched as the desk's [`Desk::watched`] says, never
+    /// by an effect.
     RunShell {
         cwd: Option<String>,
+        argv: Vec<String>,
     },
+    /// Reads everything `term` keeps as text in its engine for `attach`;
+    /// it comes to [`Desk::term_exported`].
+    TermExport {
+        term: TermId,
+        attach: u64,
+        export: crate::copying::Export,
+    },
+    /// Saves a terminal's text to a file; where it went comes to
+    /// [`Desk::exported`].
+    Export(String),
     /// Types into `term`.
     ShellInput {
         term: TermId,
@@ -588,6 +603,8 @@ pub struct Desk {
     pub screens: BTreeMap<TermId, Shell>,
     /// Copy mode, on one terminal at a time.
     pub copying: Option<crate::copying::Copying>,
+    /// The user's editor, which opens what a terminal's text is saved to.
+    pub editor: Option<Vec<String>>,
     /// Attachments so far: each new one is told apart from the last.
     attaches: u64,
     /// The search, while it is open.
@@ -670,6 +687,7 @@ impl Desk {
             starting: None,
             screens: BTreeMap::new(),
             copying: None,
+            editor: None,
             attaches: 0,
             search: None,
             commands: None,
@@ -919,12 +937,8 @@ impl Desk {
     /// Copies said as what they are: asked of the terminal, which cannot
     /// say whether it did; nothing, or too much for it, not asked at all.
     fn copying(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
-        // Copy mode has no saving yet: `w` is a word there.
-        let instead = if self.focus == Focus::Copy {
-            "select less"
-        } else {
-            "w saves it to a file"
-        };
+        // In copy mode `w` is a word: `E` saves.
+        let save = if self.focus == Focus::Copy { 'E' } else { 'w' };
         effects
             .into_iter()
             .filter_map(|effect| match effect {
@@ -934,23 +948,16 @@ impl Desk {
                 }
                 Effect::Copy(text) if text.len() > COPY_MOST => {
                     self.note = Some(format!(
-                        "Too long for the terminal's clipboard ({} characters): {instead}.",
+                        "Too long for the terminal's clipboard ({} characters): {save} saves it to a file.",
                         text.chars().count()
                     ));
                     None
                 }
                 Effect::Copy(text) => {
-                    self.note = Some(if self.focus == Focus::Copy {
-                        format!(
-                            "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing.",
-                            text.chars().count()
-                        )
-                    } else {
-                        format!(
-                            "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing: w saves it to a file.",
-                            text.chars().count()
-                        )
-                    });
+                    self.note = Some(format!(
+                        "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing: {save} saves it to a file.",
+                        text.chars().count()
+                    ));
                     Some(Effect::Copy(text))
                 }
                 effect => Some(effect),
@@ -1057,13 +1064,18 @@ impl Desk {
     /// Starts a shell in the folder at hand, for the focused pane when it
     /// is empty, else for a new one beside it.
     pub(crate) fn new_shell(&mut self) -> Vec<Effect> {
+        self.shell_beside(Vec::new())
+    }
+
+    /// Starts `argv` (the user's shell, when empty) as `new_shell` does.
+    fn shell_beside(&mut self, argv: Vec<String>) -> Vec<Effect> {
         let cwd = self.folder_here();
         if self.panes.leaf() != Leaf::Empty {
             self.panes.split(crate::layout::Split::Columns);
         }
         self.starting = Some(self.panes.focused());
         self.keys_to_pane();
-        vec![Effect::RunShell { cwd }]
+        vec![Effect::RunShell { cwd, argv }]
     }
 
     /// The terminals shown and running are watched; one no longer shown is
@@ -1092,27 +1104,39 @@ impl Desk {
             let Some(&created_ms) = self.starts.get(&term) else {
                 continue;
             };
-            let live = self
+            let Some(info) = self
                 .terms
                 .iter()
-                .any(|t| t.id == term && t.created_ms == created_ms && Self::is_live(t));
-            if live && !self.screens.contains_key(&term) {
-                self.attaches += 1;
-                self.screens.insert(
-                    term,
-                    Shell {
-                        term,
-                        created_ms,
-                        attach: self.attaches,
-                        screen: None,
-                        drawn: false,
-                        ended: None,
-                        again: None,
-                        losses: 0,
-                        images: Vec::new(),
-                    },
-                );
+                .find(|t| t.id == term && t.created_ms == created_ms)
+            else {
+                continue;
+            };
+            if self.screens.contains_key(&term) {
+                continue;
             }
+            // Ended before it was shown: read back, never watched.
+            let (ended, read) = match &info.state {
+                TermState::Live => (None, None),
+                TermState::Finished(exit) => {
+                    (Some(exit.reason.clone()), Some((info.cols, info.rows)))
+                }
+            };
+            self.attaches += 1;
+            self.screens.insert(
+                term,
+                Shell {
+                    term,
+                    created_ms,
+                    attach: self.attaches,
+                    screen: None,
+                    drawn: false,
+                    ended,
+                    again: None,
+                    losses: 0,
+                    images: Vec::new(),
+                    read,
+                },
+            );
         }
     }
 
@@ -1196,6 +1220,18 @@ impl Desk {
             .values()
             .filter(|s| s.ended.is_none() && s.again.is_none())
             .map(|s| (s.term, (s.attach, s.created_ms)))
+            .collect()
+    }
+
+    /// The terminals that ended before they were shown, to read back:
+    /// each with its attachment and the size it last had, until its
+    /// screen is drawn.
+    #[must_use]
+    pub fn read_backs(&self) -> BTreeMap<TermId, (u64, u16, u16)> {
+        self.screens
+            .values()
+            .filter(|s| !s.drawn)
+            .filter_map(|s| s.read.map(|(cols, rows)| (s.term, (s.attach, cols, rows))))
             .collect()
     }
 
@@ -2354,6 +2390,11 @@ impl Desk {
                 self.note = Some(format!("Opening {uri}"));
                 vec![Effect::OpenLink(uri)]
             }
+            crate::copying::Step::Export => {
+                let (term, attach) = (copying.term, copying.attach);
+                let exporting = copying.export();
+                self.exporting(term, attach, exporting)
+            }
             crate::copying::Step::Said(why) => {
                 self.note = Some(why.to_owned());
                 self.copy_rows()
@@ -2433,5 +2474,86 @@ impl Desk {
         };
         copying.took(read);
         self.copy_rows()
+    }
+}
+
+impl Desk {
+    /// Saves the focused terminal's text (all it keeps) and opens it in
+    /// the user's editor beside it.
+    pub(crate) fn export_focused(&mut self) -> Vec<Effect> {
+        let Some(term) = self.focused_term() else {
+            return Vec::new();
+        };
+        let Some((attach, screen)) = self.screen_of(term) else {
+            self.note = Some("Nothing shows in it yet to save.".to_owned());
+            return Vec::new();
+        };
+        let exporting = crate::copying::Copying::new(term, attach, screen.clone()).export();
+        self.exporting(term, attach, exporting)
+    }
+
+    fn exporting(
+        &mut self,
+        term: TermId,
+        attach: u64,
+        exporting: crate::copying::Exporting,
+    ) -> Vec<Effect> {
+        match exporting {
+            crate::copying::Exporting::Text(text) => vec![Effect::Export(text)],
+            crate::copying::Exporting::Read(export) => {
+                self.note = Some("Reading what the terminal keeps…".to_owned());
+                vec![Effect::TermExport {
+                    term,
+                    attach,
+                    export,
+                }]
+            }
+            crate::copying::Exporting::Refused(why) => {
+                self.note = Some(why.to_owned());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Everything a terminal keeps as text, read to save; or why not.
+    pub fn term_exported(&mut self, text: Result<(String, bool), String>) -> Vec<Effect> {
+        match text {
+            Ok((text, dropped)) => {
+                if dropped {
+                    self.note =
+                        Some("Older lines went while it was read: the rest is saved.".to_owned());
+                }
+                vec![Effect::Export(text)]
+            }
+            Err(why) => {
+                self.trouble(format!("could not read the terminal to save: {why}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Where a terminal's text was saved: opened in the user's editor
+    /// beside, or said.
+    pub fn exported(&mut self, saved: Result<String, String>) -> Vec<Effect> {
+        let path = match saved {
+            Ok(path) => path,
+            Err(why) => {
+                self.trouble(format!("could not save: {why}"));
+                return Vec::new();
+            }
+        };
+        let Some(mut argv) = self.editor.clone() else {
+            self.note = Some(format!(
+                "Saved to {path}; set $VISUAL or $EDITOR to open it here."
+            ));
+            return Vec::new();
+        };
+        if self.starting.is_some() || self.terms_unavailable.is_some() {
+            self.note = Some(format!("Saved to {path}."));
+            return Vec::new();
+        }
+        self.note = Some(format!("Saved to {path}; opening it in {}.", argv[0]));
+        argv.push(path);
+        self.shell_beside(argv)
     }
 }

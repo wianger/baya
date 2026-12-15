@@ -250,6 +250,8 @@ enum Happened {
     Failed(String),
     /// Where what was asked to be saved went.
     Saved(Result<String, String>),
+    /// Where a terminal's text was saved.
+    Exported(Result<String, String>),
     /// What was typed for a session was taken.
     Delivered(SessionId),
     /// What was typed for a session was not taken, or may not have been
@@ -399,6 +401,7 @@ async fn run(
         .iter()
         .any(|v| std::env::var_os(v).is_some());
     let mut desk = Desk::with_prefix(if nested { 'g' } else { 'b' });
+    desk.editor = desktop_tui::editor::from_env();
     // History each terminal keeps, as collied's own terminals do.
     let scrollback = terms.as_ref().map_or(term_vt::DEFAULT_SCROLLBACK, |t| {
         usize::try_from(t.scrollback_mib).map_or(usize::MAX, |mib| mib << 20)
@@ -490,6 +493,9 @@ async fn run(
     };
     let finder = std::sync::Arc::new(host_files::Finder::new());
     let mut images = Images::new(outer);
+    // Read-backs asked for, each once.
+    let mut read_asked: std::collections::BTreeSet<(TermId, u64)> =
+        std::collections::BTreeSet::new();
     loop {
         // Terminals watched as the desk shows them: their engines kept
         // first, so that no output comes for an engine unknown.
@@ -505,6 +511,11 @@ async fn run(
             for (term, attach) in &attached {
                 if wanted.get(term).map(|(a, _)| a) != Some(attach) {
                     shells.detach(*term);
+                }
+            }
+            for (term, (attach, cols, rows)) in desk.read_backs() {
+                if read_asked.insert((term, attach)) {
+                    shells.read_back(term, attach, cols, rows);
                 }
             }
             // The focused terminal's history first.
@@ -619,6 +630,7 @@ async fn run(
                     desk.saved(saved);
                     Vec::new()
                 }
+                Happened::Exported(saved) => desk.exported(saved),
                 Happened::Listed(asked, listed) => desk.listed(asked, listed),
                 Happened::Patched(asked, patch) => {
                     desk.patched(asked, patch);
@@ -678,6 +690,7 @@ async fn run(
                 Happened::Shown(Shown::Rows { term, attach, read }) => {
                     desk.rows_read(term, attach, read)
                 }
+                Happened::Shown(Shown::Exported { text, .. }) => desk.term_exported(text),
                 Happened::Shown(Shown::Found {
                     term,
                     attach,
@@ -700,7 +713,7 @@ async fn run(
             };
             for effect in effects {
                 match effect {
-                    Effect::RunShell { cwd } => {
+                    Effect::RunShell { cwd, argv } => {
                         let Some(shells) = shells.as_ref() else {
                             continue;
                         };
@@ -716,7 +729,7 @@ async fn run(
                             continue;
                         }
                         shells.run(RunSpec {
-                            argv: Vec::new(),
+                            argv,
                             cwd,
                             env: std::collections::BTreeMap::new(),
                             labels: core_ports::labels::by_hand(
@@ -740,10 +753,21 @@ async fn run(
                         count,
                     } => vt.rows(term, attach, generation, from, count),
                     Effect::TermFind { term, attach, find } => vt.find(term, attach, find),
+                    Effect::TermExport {
+                        term,
+                        attach,
+                        export,
+                    } => vt.export(term, attach, export),
+                    Effect::Export(text) => {
+                        let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Happened::Exported(save(&dir, &text, "txt")));
+                        });
+                    }
                     Effect::Save(text) => {
                         let (dir, tx) = (root.join("desktop").join("saved"), outside.tx.clone());
                         tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Happened::Saved(save(&dir, &text)));
+                            let _ = tx.send(Happened::Saved(save(&dir, &text, "md")));
                         });
                     }
                     Effect::Search { asked, query } => {
@@ -876,7 +900,7 @@ impl<T> Inbox<T> {
 }
 
 /// Saves `text` in a new file in `dir`, named by when: its path.
-fn save(dir: &Path, text: &str) -> Result<String, String> {
+fn save(dir: &Path, text: &str, extension: &str) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -884,9 +908,9 @@ fn save(dir: &Path, text: &str) -> Result<String, String> {
     // Never over another: a second in the same millisecond is numbered.
     for n in 0..100 {
         let path = dir.join(if n == 0 {
-            format!("{now}.md")
+            format!("{now}.{extension}")
         } else {
-            format!("{now}-{n}.md")
+            format!("{now}-{n}.{extension}")
         });
         match std::fs::OpenOptions::new()
             .write(true)
@@ -958,6 +982,8 @@ impl Outside {
             | Effect::ShellInput { .. }
             | Effect::TermRows { .. }
             | Effect::TermFind { .. }
+            | Effect::TermExport { .. }
+            | Effect::Export(_)
             | Effect::Search { .. }
             | Effect::FindFiles { .. }
             | Effect::ForgetFiles(_)
@@ -1159,9 +1185,16 @@ mod tests {
     #[test]
     fn what_is_saved_is_a_new_file_each_time() {
         let dir = tempfile::tempdir().unwrap();
-        let first = save(&dir.path().join("saved"), "one").unwrap();
-        let second = save(&dir.path().join("saved"), "two").unwrap();
+        let first = save(&dir.path().join("saved"), "one", "md").unwrap();
+        let second = save(&dir.path().join("saved"), "two", "txt").unwrap();
         assert_ne!(first, second);
+        let extension = |p: &str| {
+            Path::new(p)
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+        };
+        assert_eq!(extension(&first).as_deref(), Some("md"));
+        assert_eq!(extension(&second).as_deref(), Some("txt"));
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
     }
