@@ -3,11 +3,18 @@
 //! terminal's engine, a cursor moved over both. Live output goes on
 //! underneath and is counted, never spliced in; history pruned or
 //! renumbered meanwhile is said, and what is held stays.
+//!
+//! A selection runs from where it was started to the cursor: by
+//! characters (soft wraps joined, as core-reducer's selection reads text,
+//! shared with the phone), by whole lines, or a block of columns.
 
 use std::collections::BTreeMap;
 
+use core_reducer::selection::{self, Point, Span};
 use core_schema::ids::TermId;
-use core_schema::term::{Row, RowId, RowsRefused, StyleEntry, TermModes, TermRows, TermSnapshot};
+use core_schema::term::{
+    CellWidth, Row, RowId, RowsRefused, StyleEntry, TermModes, TermRows, TermSnapshot,
+};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// History rows asked for at once, and how far beyond the view they are
@@ -46,15 +53,65 @@ pub struct Copying {
     pub said: Option<String>,
     /// The first row of the page asked for and not yet given.
     asking: Option<u64>,
+    /// A selection: how it runs, and where it was started.
+    pub selecting: Option<(Kind, (u64, u16))>,
+}
+
+/// How a selection runs from where it was started to the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Character by character, lines read as the terminal wrapped them.
+    Chars,
+    /// Whole lines.
+    Lines,
+    /// The same columns of every row.
+    Block,
 }
 
 /// What a key did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Moved,
     Leave,
+    /// The selection's text to copy, and whether copy mode ends.
+    Copy {
+        text: String,
+        leave: bool,
+    },
+    /// Nothing done, and why.
+    Said(&'static str),
     /// Not a key of copy mode.
     Unknown,
+}
+
+/// Word motions look this many rows either way from the cursor.
+const WORD_ROWS: u64 = 100;
+
+/// A cell's class for word motions: blank, a word's, or a mark's.
+fn class(text: &str) -> u8 {
+    match text.chars().next() {
+        None => 0,
+        Some(c) if c.is_whitespace() => 0,
+        Some(c) if c.is_alphanumeric() || c == '_' => 1,
+        Some(_) => 2,
+    }
+}
+
+/// Each cell of `row` that starts a character: its column, width and
+/// class; a wide character's pad is none.
+fn cells(row: &Row) -> Vec<(u16, u16, u8)> {
+    let mut out = Vec::new();
+    let mut col = 0u16;
+    for run in &row.runs {
+        let width = u16::try_from(run.cell.width.columns()).unwrap_or(1);
+        for _ in 0..run.count {
+            if run.cell.width != CellWidth::WrapPad {
+                out.push((col, width, class(&run.cell.grapheme)));
+            }
+            col = col.saturating_add(width);
+        }
+    }
+    out
 }
 
 impl Copying {
@@ -80,6 +137,7 @@ impl Copying {
             said: alternate
                 .then(|| "A full-screen program shows: only its screen can be read.".to_owned()),
             asking: None,
+            selecting: None,
             frozen: screen,
         }
     }
@@ -130,7 +188,23 @@ impl Copying {
         let half = (height / 2).max(1);
         let page = (height - 2).max(1);
         match key.code {
+            KeyCode::Esc if self.selecting.is_some() => self.selecting = None,
             KeyCode::Char('q') | KeyCode::Esc => return Step::Leave,
+            KeyCode::Char('v') if ctrl => self.select(Kind::Block),
+            KeyCode::Char('v') => self.select(Kind::Chars),
+            KeyCode::Char('V') => self.select(Kind::Lines),
+            KeyCode::Char('y') | KeyCode::Enter => {
+                return match self.selected_text() {
+                    Ok(text) => Step::Copy {
+                        text,
+                        leave: key.code == KeyCode::Enter,
+                    },
+                    Err(why) => Step::Said(why),
+                };
+            }
+            KeyCode::Char('w') if !ctrl => self.word(Motion::Next),
+            KeyCode::Char('b') if !ctrl => self.word(Motion::Back),
+            KeyCode::Char('e') if !ctrl => self.word(Motion::End),
             KeyCode::Char('j') | KeyCode::Down if !ctrl => self.down(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => self.down(-1),
             KeyCode::Char('h') | KeyCode::Left if !ctrl => self.right(-1),
@@ -153,6 +227,170 @@ impl Copying {
         }
         self.settle();
         Step::Moved
+    }
+
+    /// Starts a selection of `kind` at the cursor; the same kind again
+    /// ends it, another changes it.
+    fn select(&mut self, kind: Kind) {
+        self.selecting = match self.selecting {
+            Some((was, _)) if was == kind => None,
+            Some((_, at)) => Some((kind, at)),
+            None => Some((kind, self.cursor)),
+        };
+    }
+
+    /// The columns of row `id` the selection covers.
+    #[must_use]
+    pub fn selected(&self, id: u64) -> Option<std::ops::Range<u16>> {
+        let (kind, at) = self.selecting?;
+        let cols = self.frozen.cols;
+        let (top, bottom) = (at.0.min(self.cursor.0), at.0.max(self.cursor.0));
+        if id < top || id > bottom {
+            return None;
+        }
+        match kind {
+            Kind::Chars => self.span(at).on(RowId(id), cols),
+            Kind::Lines => Some(0..cols),
+            Kind::Block => {
+                let (from, to) = self.columns(at);
+                Some(from..to)
+            }
+        }
+    }
+
+    /// A character selection from `at` to the cursor, both cells in.
+    fn span(&self, at: (u64, u16)) -> Span {
+        let (start, end) = if at <= self.cursor {
+            (at, self.cursor)
+        } else {
+            (self.cursor, at)
+        };
+        let (from, _) = self.cell_at(start);
+        let (to_start, width) = self.cell_at(end);
+        Span {
+            anchor: Point {
+                row: RowId(start.0),
+                col: from,
+            },
+            head: Point {
+                row: RowId(end.0),
+                col: to_start + width,
+            },
+        }
+    }
+
+    /// A block's columns: from its first, to past its last.
+    fn columns(&self, at: (u64, u16)) -> (u16, u16) {
+        let from = at.1.min(self.cursor.1);
+        (from, at.1.max(self.cursor.1).saturating_add(1))
+    }
+
+    /// The cell covering column `at.1` of row `at.0`: where it starts,
+    /// how wide.
+    fn cell_at(&self, at: (u64, u16)) -> (u16, u16) {
+        self.row(at.0)
+            .and_then(|(row, _)| {
+                cells(row)
+                    .into_iter()
+                    .find(|(col, width, _)| (*col..col + width).contains(&at.1))
+            })
+            .map_or((at.1, 1), |(col, width, _)| (col, width))
+    }
+
+    /// The selection's text, or why there is none.
+    fn selected_text(&self) -> Result<String, &'static str> {
+        let Some((kind, at)) = self.selecting else {
+            return Err("Nothing selected: v, V or Ctrl+v starts a selection.");
+        };
+        let (top, bottom) = (at.0.min(self.cursor.0), at.0.max(self.cursor.0));
+        let rows: Option<Vec<&Row>> = (top..=bottom)
+            .map(|id| self.row(id).map(|(row, _)| row))
+            .collect();
+        let Some(rows) = rows else {
+            return Err("Part of the selection is still being read: y again in a moment.");
+        };
+        Ok(match kind {
+            Kind::Chars => selection::text(&self.span(at), &rows),
+            Kind::Lines => {
+                let span = Span {
+                    anchor: Point {
+                        row: RowId(top),
+                        col: 0,
+                    },
+                    head: Point {
+                        row: RowId(bottom),
+                        col: u16::MAX,
+                    },
+                };
+                selection::text(&span, &rows)
+            }
+            Kind::Block => block(&rows, self.columns(at)),
+        })
+    }
+
+    /// Moves the cursor by a word.
+    fn word(&mut self, motion: Motion) {
+        let lowest = self.lowest().max(self.cursor.0.saturating_sub(WORD_ROWS));
+        let highest = self.highest().min(self.cursor.0 + WORD_ROWS);
+        // Every cell from `lowest` to `highest`, a line's end a blank.
+        let mut line: Vec<(Option<(u64, u16)>, u8)> = Vec::new();
+        let mut here = None;
+        for id in lowest..=highest {
+            let Some((row, _)) = self.row(id) else {
+                line.push((None, 0));
+                continue;
+            };
+            for (col, width, class) in cells(row) {
+                if id == self.cursor.0 && (col..col + width).contains(&self.cursor.1) {
+                    here = Some(line.len());
+                }
+                line.push((Some((id, col)), class));
+            }
+            if !row.wrapped {
+                line.push((None, 0));
+            }
+        }
+        let Some(mut i) = here else { return };
+        let class = |i: usize| line[i].1;
+        let last = line.len() - 1;
+        match motion {
+            Motion::Next => {
+                let started = class(i);
+                while started != 0 && i < last && class(i + 1) == started {
+                    i += 1;
+                }
+                i += 1;
+                while i <= last && class(i) == 0 {
+                    i += 1;
+                }
+            }
+            Motion::End => {
+                i += 1;
+                while i <= last && class(i) == 0 {
+                    i += 1;
+                }
+                while i < last && class(i + 1) == class(i) {
+                    i += 1;
+                }
+            }
+            Motion::Back => {
+                if i == 0 {
+                    return;
+                }
+                i -= 1;
+                while i > 0 && class(i) == 0 {
+                    i -= 1;
+                }
+                while i > 0 && class(i - 1) == class(i) && class(i) != 0 {
+                    i -= 1;
+                }
+            }
+        }
+        if let Some(&(Some(at), class)) = line.get(i)
+            && class != 0
+        {
+            self.cursor = at;
+        }
     }
 
     /// Moves the cursor `by` rows, the view following.
@@ -231,19 +469,24 @@ impl Copying {
         u16::try_from(at.unwrap_or(0)).unwrap_or(0)
     }
 
-    /// The history page to read next: the view's rows, and a page above
-    /// it, not held, unless one is being read.
+    /// The history page to read next: the selection's rows, then the
+    /// view's and a page above it, not held, unless one is being read.
     pub fn wants(&mut self) -> Option<(u64, RowId, u16)> {
         if self.closed || self.asking.is_some() {
             return None;
         }
+        let screen_top = self.screen_top();
+        let selected = self.selecting.map_or(0..0, |(_, at)| {
+            at.0.min(self.cursor.0).max(self.first)..at.0.max(self.cursor.0).min(screen_top)
+        });
         let want_from = self
             .top
             .saturating_sub(u64::from(PAGE_ROWS))
             .max(self.first);
-        let screen_top = self.screen_top();
         let shown_to = (self.top + u64::from(self.height())).min(screen_top);
-        let missing = (want_from..shown_to).find(|id| self.row(*id).is_none())?;
+        let missing = selected
+            .chain(want_from..shown_to)
+            .find(|id| self.row(*id).is_none())?;
         // To the next row held, at most a page.
         let end = (missing..screen_top)
             .take(usize::from(PAGE_ROWS))
@@ -320,4 +563,47 @@ impl Copying {
                 .to_owned(),
         );
     }
+}
+
+/// How a word motion goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Motion {
+    /// To the next word's start.
+    Next,
+    /// To this or the next word's end.
+    End,
+    /// To this or the last word's start.
+    Back,
+}
+
+/// The columns `from..to` of every row, one line each: a character cut by
+/// an edge is a blank, so the block keeps its shape; trailing blanks go.
+fn block(rows: &[&Row], (from, to): (u16, u16)) -> String {
+    let mut lines = Vec::new();
+    for row in rows {
+        let mut line = String::new();
+        let mut col = 0u16;
+        for run in &row.runs {
+            let width = u16::try_from(run.cell.width.columns()).unwrap_or(1);
+            for _ in 0..run.count {
+                let end = col.saturating_add(width);
+                if run.cell.width != CellWidth::WrapPad && col < to && end > from {
+                    if col >= from && end <= to {
+                        line.push_str(if run.cell.grapheme.is_empty() {
+                            " "
+                        } else {
+                            &run.cell.grapheme
+                        });
+                    } else {
+                        // Cut by an edge: its columns inside, blank.
+                        let inside = end.min(to) - col.max(from);
+                        line.extend(std::iter::repeat_n(' ', usize::from(inside)));
+                    }
+                }
+                col = end;
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
 }

@@ -244,6 +244,21 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
         lines.iter().any(|l| l == "row-1")
     })
     .await;
+    // Its lines are copied whole: down to row-3, from where row-1 is.
+    let at = run.lines().iter().position(|l| l == "row-1").unwrap();
+    let top = run.desk.copying.as_ref().unwrap().top;
+    run.key(key(KeyCode::Char('H')));
+    for _ in 0..at {
+        run.key(key(KeyCode::Char('j')));
+    }
+    assert_eq!(run.desk.copying.as_ref().unwrap().cursor.0, top + at as u64);
+    run.key(key(KeyCode::Char('V')));
+    run.key(key(KeyCode::Char('j')));
+    run.key(key(KeyCode::Char('j')));
+    assert_eq!(
+        run.desk.key(key(KeyCode::Char('y'))),
+        [Effect::Copy("row-1\nrow-2\nrow-3".to_owned())]
+    );
     // Nothing typed went to the shell meanwhile; q gives it the keys back.
     run.key(key(KeyCode::Char('q')));
     assert_eq!(run.desk.focus, Focus::Shell);

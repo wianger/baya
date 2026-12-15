@@ -144,12 +144,20 @@ pub fn paint_copying(buffer: &mut Buffer, area: Rect, copying: &crate::copying::
         if let Some((row, styles)) = copying.row(id) {
             paint_row(buffer, area, y, row, &styles_of(styles));
         }
+        if let Some(cols) = copying.selected(id) {
+            for x in cols.start..cols.end.min(area.width) {
+                if let Some(cell) = buffer.cell_mut((area.x + x, area.y + y)) {
+                    let style = cell.style().add_modifier(Modifier::REVERSED);
+                    cell.set_style(style);
+                }
+            }
+        }
+        // The cursor stands out from a selection too.
         if id == copying.cursor.0
-            && let Some(cell) = buffer.cell_mut((area.x + copying.cursor.1, area.y + y))
             && copying.cursor.1 < area.width
+            && let Some(cell) = buffer.cell_mut((area.x + copying.cursor.1, area.y + y))
         {
-            let style = cell.style().add_modifier(Modifier::REVERSED);
-            cell.set_style(style);
+            cell.set_style(Style::default().fg(Color::Black).bg(Color::Yellow));
         }
     }
 }

@@ -909,6 +909,12 @@ impl Desk {
     /// Copies said as what they are: asked of the terminal, which cannot
     /// say whether it did; nothing, or too much for it, not asked at all.
     fn copying(&mut self, effects: Vec<Effect>) -> Vec<Effect> {
+        // Copy mode has no saving yet: `w` is a word there.
+        let instead = if self.focus == Focus::Copy {
+            "select less"
+        } else {
+            "w saves it to a file"
+        };
         effects
             .into_iter()
             .filter_map(|effect| match effect {
@@ -918,16 +924,23 @@ impl Desk {
                 }
                 Effect::Copy(text) if text.len() > COPY_MOST => {
                     self.note = Some(format!(
-                        "Too long for the terminal's clipboard ({} characters): w saves it to a file.",
+                        "Too long for the terminal's clipboard ({} characters): {instead}.",
                         text.chars().count()
                     ));
                     None
                 }
                 Effect::Copy(text) => {
-                    self.note = Some(format!(
-                        "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing: w saves it to a file.",
-                        text.chars().count()
-                    ));
+                    self.note = Some(if self.focus == Focus::Copy {
+                        format!(
+                            "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing.",
+                            text.chars().count()
+                        )
+                    } else {
+                        format!(
+                            "Asked the terminal to copy {} characters; one that does not take OSC 52 copies nothing: w saves it to a file.",
+                            text.chars().count()
+                        )
+                    });
                     Some(Effect::Copy(text))
                 }
                 effect => Some(effect),
@@ -2326,6 +2339,20 @@ impl Desk {
             crate::copying::Step::Unknown => {
                 self.note = Some("In copy mode: q or Escape goes back to the terminal.".to_owned());
                 Vec::new()
+            }
+            crate::copying::Step::Said(why) => {
+                self.note = Some(why.to_owned());
+                self.copy_rows()
+            }
+            crate::copying::Step::Copy { text, leave } => {
+                // Said while still in copy mode; refused, the selection
+                // stays, and so does copy mode.
+                let effects = self.copying(vec![Effect::Copy(text)]);
+                if leave && !effects.is_empty() {
+                    self.copying = None;
+                    self.keys_to_pane();
+                }
+                effects
             }
             crate::copying::Step::Moved => self.copy_rows(),
         }

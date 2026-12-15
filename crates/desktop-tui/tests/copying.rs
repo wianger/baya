@@ -306,9 +306,188 @@ fn copy_mode_from_the_desk_takes_the_keys_until_left() {
     assert_eq!(desk.focus, Focus::Shell);
     assert!(desk.copying.is_none());
 
+    // Nothing selected: said, copy mode stays. Selected, Enter copies
+    // and gives the keys back.
+    desk.key(ctrl('b'));
+    desk.key(key(KeyCode::Char('[')));
+    assert_eq!(desk.key(key(KeyCode::Enter)), []);
+    assert_eq!(desk.focus, Focus::Copy);
+    assert!(desk.note.as_deref().unwrap().contains("Nothing selected"));
+    desk.key(key(KeyCode::Char('V')));
+    assert_eq!(
+        desk.key(key(KeyCode::Enter)),
+        [Effect::Copy("screen 312".to_owned())]
+    );
+    assert_eq!(desk.focus, Focus::Shell);
+    assert!(desk.note.as_deref().unwrap().contains("copy 10 characters"));
+
     // Prefix PageUp: copy mode a page up at once.
     desk.key(ctrl('b'));
     desk.key(key(KeyCode::PageUp));
     assert_eq!(desk.focus, Focus::Copy);
     assert_eq!(desk.copying.as_ref().unwrap().top, 295);
+}
+
+/// A screen whose rows read `lines`, the rows marked wrapped where asked.
+fn written(lines: &[(&str, bool)]) -> TermSnapshot {
+    let rows = u16::try_from(lines.len()).unwrap();
+    let mut screen = screen(1, 0, 0, rows, 0);
+    screen.lines = lines
+        .iter()
+        .map(|(text, wrapped)| {
+            let mut row = row(&format!("{text:<20}"));
+            row.wrapped = *wrapped;
+            row
+        })
+        .collect();
+    screen.cursor.row = 0;
+    screen.cursor.col = 0;
+    screen
+}
+
+fn copied(copying: &mut Copying, k: KeyEvent) -> String {
+    match copying.key(k) {
+        Step::Copy { text, .. } => text,
+        other => panic!("nothing copied: {other:?}"),
+    }
+}
+
+#[test]
+fn words_are_crossed_over_wraps_and_lines() {
+    let mut copying = Copying::new(
+        TermId(1),
+        1,
+        written(&[("cargo run --bin", false), ("x.rs", false)]),
+    );
+    let mut at = Vec::new();
+    for _ in 0..6 {
+        copying.key(key(KeyCode::Char('w')));
+        at.push(copying.cursor);
+    }
+    // cargo, run, --, bin, then the next line's x . rs.
+    assert_eq!(at, [(0, 6), (0, 10), (0, 12), (1, 0), (1, 1), (1, 2)]);
+    copying.key(key(KeyCode::Char('b')));
+    copying.key(key(KeyCode::Char('b')));
+    assert_eq!(copying.cursor, (1, 0));
+    copying.key(key(KeyCode::Char('b')));
+    assert_eq!(copying.cursor, (0, 12));
+    copying.key(key(KeyCode::Char('0')));
+    copying.key(key(KeyCode::Char('e')));
+    assert_eq!(copying.cursor, (0, 4));
+
+    // A word wrapped over two rows is one word.
+    let mut copying = Copying::new(
+        TermId(1),
+        1,
+        written(&[("abc                 ", true), ("def ghi", false)]),
+    );
+    copying.key(key(KeyCode::Char('$')));
+    assert_eq!(copying.cursor, (0, 2));
+}
+
+#[test]
+fn a_selection_is_copied_by_characters_lines_or_a_block() {
+    let lines = [
+        ("first line", false),
+        ("a wrapped line that ", true),
+        ("goes on", false),
+        ("last", false),
+    ];
+    let mut copying = Copying::new(TermId(1), 1, written(&lines));
+    assert_eq!(
+        copying.key(key(KeyCode::Char('y'))),
+        Step::Said("Nothing selected: v, V or Ctrl+v starts a selection.")
+    );
+    // From "line" to "on": the wrap joined, the line ends kept.
+    copying.key(key(KeyCode::Char('w')));
+    copying.key(key(KeyCode::Char('v')));
+    copying.key(key(KeyCode::Char('j')));
+    copying.key(key(KeyCode::Char('j')));
+    copying.key(key(KeyCode::Char('$')));
+    assert_eq!(copying.selected(0), Some(6..20));
+    assert_eq!(copying.selected(2), Some(0..7));
+    assert_eq!(
+        copied(&mut copying, key(KeyCode::Char('y'))),
+        "line\na wrapped line that goes on"
+    );
+    // y keeps the selection.
+    assert!(copying.selecting.is_some());
+
+    // Whole lines, wherever the cursor is in them; the start stays.
+    copying.key(key(KeyCode::Char('V')));
+    copying.key(key(KeyCode::Char('j')));
+    assert_eq!(copying.selected(0), Some(0..20));
+    assert_eq!(
+        copied(&mut copying, key(KeyCode::Char('y'))),
+        "first line\na wrapped line that goes on\nlast"
+    );
+
+    // A block: the same columns of each row.
+    copying.key(ctrl('v'));
+    copying.key(key(KeyCode::Char('0')));
+    assert_eq!(copying.selected(1), Some(0..7));
+    assert_eq!(
+        copied(&mut copying, key(KeyCode::Enter)),
+        "first l\na wrapp\ngoes on\nlast"
+    );
+    // The same kind again ends it; Escape ends it before copy mode.
+    copying.key(ctrl('v'));
+    assert!(copying.selecting.is_none());
+    copying.key(key(KeyCode::Char('v')));
+    assert_eq!(copying.key(key(KeyCode::Esc)), Step::Moved);
+    assert!(copying.selecting.is_none());
+    assert_eq!(copying.key(key(KeyCode::Esc)), Step::Leave);
+}
+
+#[test]
+fn a_wide_character_is_selected_once_and_a_cut_one_is_a_blank() {
+    let mut screen = written(&[("", false), ("", false)]);
+    let wide = |c: &str| Run {
+        cell: Cell {
+            grapheme: c.to_owned(),
+            width: CellWidth::Wide,
+            style: StyleId(0),
+        },
+        count: 1,
+    };
+    for line in &mut screen.lines {
+        line.runs = vec![wide("漢"), wide("字"), row("ab").runs[0].clone()];
+    }
+    let mut copying = Copying::new(TermId(1), 1, screen);
+    // On the second column of a wide character: all of it.
+    copying.key(key(KeyCode::Char('l')));
+    copying.key(key(KeyCode::Char('v')));
+    copying.key(key(KeyCode::Char('l')));
+    copying.key(key(KeyCode::Char('l')));
+    assert_eq!(copied(&mut copying, key(KeyCode::Char('y'))), "漢字");
+    copying.key(key(KeyCode::Char('v')));
+    // A block from the middle of one to the middle of the next: blanks.
+    copying.key(ctrl('v'));
+    copying.key(key(KeyCode::Char('j')));
+    assert_eq!(copying.cursor, (1, 3));
+    assert_eq!(copied(&mut copying, key(KeyCode::Char('y'))), "\n");
+}
+
+#[test]
+fn rows_selected_and_not_yet_read_are_asked_for_first() {
+    let mut copying = Copying::new(TermId(1), 1, screen(2, 0, 1_000, 10, 0));
+    let (generation, from, count) = copying.wants().unwrap();
+    copying.took(Ok(page(generation, from, count)));
+    copying.key(key(KeyCode::Char('v')));
+    copying.key(key(KeyCode::Char('g')));
+    copying.key(key(KeyCode::Char('0')));
+    // The view is at the oldest row, and so is the selection's start.
+    let (_, from, _) = copying.wants().unwrap();
+    assert_eq!(from, RowId(0));
+    assert_eq!(
+        copying.key(key(KeyCode::Char('y'))),
+        Step::Said("Part of the selection is still being read: y again in a moment.")
+    );
+    copying.took(Ok(page(2, RowId(0), 200)));
+    serve(&mut copying, 0);
+    let missing: Vec<u64> = (0..1_000).filter(|id| copying.row(*id).is_none()).collect();
+    assert_eq!(missing, Vec::<u64>::new());
+    let text = copied(&mut copying, key(KeyCode::Char('y')));
+    assert!(text.starts_with("history 0\nhistory 1\n"));
+    assert!(text.ends_with("history 999\nscreen 1000\nscreen 1001\nscreen 1002\nscreen 1003\nscreen 1004\nscreen 1005\nscreen 1006\nscreen 1007\nscreen 1008\nscr"));
 }
