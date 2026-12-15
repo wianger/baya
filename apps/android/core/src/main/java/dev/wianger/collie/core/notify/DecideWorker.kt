@@ -84,6 +84,8 @@ class DecideWorker(
                 is Outcome.Summary,
                 is Outcome.Discarding,
                 is Outcome.Discarded,
+                is Outcome.Deleted,
+                is Outcome.Shell,
                 is Outcome.Screen,
                 ->
                     context.getString(R.string.approval_sent, decision.label)

@@ -387,3 +387,23 @@ async fn input_the_host_did_not_take_is_said_so_for_the_current_watch_alone() {
         .term_down(HOST, TermDown::Unsent { term: TERM, watch });
     assert!(matches!(l.told()[..], [Update::Unsent { .. }]));
 }
+
+#[tokio::test]
+async fn the_list_is_followed_while_any_screen_follows_it() {
+    let mut l = linked();
+    l.phone.term(TermMsg::List { host: HOST });
+    l.phone.term(TermMsg::List { host: HOST });
+    assert_eq!(l.sent(), [TermUp::List], "asked once");
+    l.phone.term(TermMsg::Unlist { host: HOST });
+    assert_eq!(l.sent(), [], "another still follows it");
+    // The link back: still followed.
+    l.phone.terms_relinked(HOST);
+    assert_eq!(l.sent(), [TermUp::List]);
+    l.phone.term(TermMsg::Unlist { host: HOST });
+    assert_eq!(l.sent(), [TermUp::Unlist]);
+    // One too many: nothing to undo.
+    l.phone.term(TermMsg::Unlist { host: HOST });
+    assert_eq!(l.sent(), []);
+    l.phone.terms_relinked(HOST);
+    assert_eq!(l.sent(), []);
+}

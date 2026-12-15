@@ -16,6 +16,7 @@ import dev.wianger.collie.core.FilesFound
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Outcome
 import dev.wianger.collie.core.SessionState
+import dev.wianger.collie.core.ShellResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,7 +57,27 @@ sealed interface Notice {
         val name: String,
     ) : Notice
 
-    data object Deleted : Notice
+    /** Deleted; its shells in [failed] could not be stopped or kept, each with why. */
+    data class Deleted(
+        val failed: List<String>,
+    ) : Notice
+
+    /** Its shell: show [terminal]. */
+    data class ShellOpened(
+        val terminal: Int,
+    ) : Notice
+
+    /** It has several shells: the user chooses. */
+    data class ChooseShell(
+        val terminals: List<Int>,
+    ) : Notice
+
+    /** Its shell may still be starting. */
+    data object ShellStarting : Notice
+
+    data class ShellFailed(
+        val why: String,
+    ) : Notice
 
     /** A session was started in this one's place: open it. */
     data class Started(
@@ -398,9 +419,29 @@ class SessionViewModel(
             }
         }
 
-    fun delete() =
+    /** Deletes it, stopping its shells tagged in [stopShells] and keeping the others as the user's own. */
+    fun delete(stopShells: List<String>) =
         run("delete") {
-            collie.delete(host, session).also { if (it == Outcome.Done) notices.send(Notice.Deleted) }
+            collie.delete(host, session, stopShells).also {
+                if (it is Outcome.Deleted) notices.send(Notice.Deleted(it.failed))
+            }
+        }
+
+    /** Its companion shell: shown, chosen among, or opened by its host. */
+    fun openShell() =
+        run(SHELL) {
+            collie.openShell(host, session).also {
+                if (it is Outcome.Shell) {
+                    notices.send(
+                        when (val shell = it.shell) {
+                            is ShellResult.Opened -> Notice.ShellOpened(shell.terminal)
+                            is ShellResult.Choose -> Notice.ChooseShell(shell.terminals)
+                            ShellResult.Unknown -> Notice.ShellStarting
+                            is ShellResult.Failed -> Notice.ShellFailed(shell.why)
+                        },
+                    )
+                }
+            }
         }
 
     fun resolve(
@@ -518,6 +559,9 @@ class SessionViewModel(
 
     companion object {
         const val SEND = "send"
+
+        /** Asking the host for the session's shell. */
+        const val SHELL = "shell"
 
         /** The tool calls' paths looked through for those in play. */
         private const val IN_PLAY_LOOKED_AT = 50

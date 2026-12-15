@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use core_schema::collab::{ChangeKind, Entry, FileChange};
 use core_schema::control::{ChangesFrom, Integration, NewSession, Place, Reply, SessionCommand};
-use core_schema::control::{Refusal, Refused};
+use core_schema::control::{Refusal, Refused, ShellOutcome};
 use core_schema::event::{BlockContent, Decision, ImageRef, MediaRef, Resource, ResourceBody};
 use core_schema::hex::{hex, unhex};
 use core_schema::ids::{
@@ -267,6 +267,16 @@ pub enum Answer {
     Discarded {
         kept: Option<String>,
     },
+    /// The session is deleted. Its shells `kept` run on, as the user's
+    /// own; those it could not stop or keep, each with why.
+    Deleted {
+        kept: Vec<u32>,
+        failed: Vec<String>,
+    },
+    /// The session's companion shell.
+    Shell {
+        shell: ShellView,
+    },
     /// A run as the host keeps it now.
     Run {
         run: RunView,
@@ -293,6 +303,41 @@ pub enum Answer {
         /// when `why` is `Other`.
         detail: String,
     },
+}
+
+/// How asking for a session's shell came out.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ShellView {
+    /// This terminal; `created`: just started for it.
+    Opened {
+        term: u32,
+        created: bool,
+    },
+    /// It has several: which to show is the user's.
+    Choose {
+        terms: Vec<u32>,
+    },
+    /// One may still be starting: asking again finds it.
+    Unknown,
+    Failed {
+        why: String,
+    },
+}
+
+impl From<ShellOutcome> for ShellView {
+    fn from(outcome: ShellOutcome) -> Self {
+        match outcome {
+            ShellOutcome::Opened { term, created } => Self::Opened {
+                term: term.0,
+                created,
+            },
+            ShellOutcome::Choose(terms) => Self::Choose {
+                terms: terms.iter().map(|t| t.0).collect(),
+            },
+            ShellOutcome::Unknown => Self::Unknown,
+            ShellOutcome::Failed(why) => Self::Failed { why },
+        }
+    }
 }
 
 /// Why a request was refused, for the app to say in its own words.
@@ -411,7 +456,18 @@ fn refused(refusal: Refusal) -> Answer {
 
 pub(crate) fn answer(reply: Reply) -> Answer {
     match reply {
-        Reply::Resolved | Reply::Done | Reply::Deleted(_) => Answer::Done,
+        Reply::Resolved | Reply::Done => Answer::Done,
+        Reply::Deleted(cleanup) => Answer::Deleted {
+            kept: cleanup.kept.iter().map(|t| t.0).collect(),
+            failed: cleanup
+                .failed
+                .into_iter()
+                .map(|(term, why)| format!("{}: {why}", term.0))
+                .collect(),
+        },
+        Reply::Shell(outcome) => Answer::Shell {
+            shell: outcome.into(),
+        },
         Reply::Created { session } => Answer::Created {
             session: hex(&session.0),
         },
@@ -1083,9 +1139,29 @@ impl CollieCore {
     ///
     /// # Errors
     /// An unknown host or session.
-    pub fn delete(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+    pub fn delete(
+        &self,
+        host: &str,
+        session: &str,
+        stop_shells: Vec<String>,
+    ) -> Result<u64, CoreError> {
         let session = self::session(session)?;
-        self.ask(host, Ask::Delete { session })
+        self.ask(
+            host,
+            Ask::Delete {
+                session,
+                stop_shells,
+            },
+        )
+    }
+
+    /// Asks `host` for the session's companion shell: [`Answer::Shell`].
+    ///
+    /// # Errors
+    /// An unknown host or session.
+    pub fn open_shell(&self, host: &str, session: &str) -> Result<u64, CoreError> {
+        let session = self::session(session)?;
+        self.ask(host, Ask::OpenShell { session })
     }
 
     /// Asks `host` for its desktop, its main screen as it is:
@@ -1472,6 +1548,16 @@ impl CollieCore {
     /// An unknown host.
     pub fn list_terminals(&self, host: &str) -> Result<(), CoreError> {
         self.engine.list_terms(device(host)?);
+        Ok(())
+    }
+
+    /// No longer follows `host`'s terminal list, for one that did: it is
+    /// followed while any still does.
+    ///
+    /// # Errors
+    /// An unknown host.
+    pub fn unlist_terminals(&self, host: &str) -> Result<(), CoreError> {
+        self.engine.unlist_terms(device(host)?);
         Ok(())
     }
 

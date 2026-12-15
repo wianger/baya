@@ -20,6 +20,7 @@ import dev.wianger.collie.ffi.PhaseView
 import dev.wianger.collie.ffi.QueuedPromptView
 import dev.wianger.collie.ffi.RefusedView
 import dev.wianger.collie.ffi.SessionRow
+import dev.wianger.collie.ffi.ShellView
 import dev.wianger.collie.ffi.StopView
 import dev.wianger.collie.ffi.TermView
 import dev.wianger.collie.ffi.ToolOutputView
@@ -112,6 +113,7 @@ internal fun TermView.toTerminal() =
         rows = rows.toInt(),
         status = status,
         ended = ended,
+        belongs = belongs?.let { Belongs(it.session, it.companion, it.shell) },
     )
 
 internal fun BlockView.toBlock(host: String): Block =
@@ -258,6 +260,16 @@ internal fun Answer.toOutcome(): Outcome =
                 ),
             )
         is Answer.Discarded -> Outcome.Discarded(kept)
+        is Answer.Deleted -> Outcome.Deleted(kept.map { it.toInt() }, failed)
+        is Answer.Shell ->
+            Outcome.Shell(
+                when (val s = shell) {
+                    is ShellView.Opened -> ShellResult.Opened(s.term.toInt(), s.created)
+                    is ShellView.Choose -> ShellResult.Choose(s.terms.map { it.toInt() })
+                    ShellView.Unknown -> ShellResult.Unknown
+                    is ShellView.Failed -> ShellResult.Failed(s.why)
+                },
+            )
         is Answer.Run -> Outcome.RunKept(run.id)
         is Answer.RunSummary -> Outcome.Summary(summary.toSummary())
         is Answer.Files -> Outcome.Files(found.toFound())

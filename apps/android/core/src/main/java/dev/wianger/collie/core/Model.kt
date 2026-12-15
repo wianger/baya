@@ -111,7 +111,39 @@ data class Terminal(
     val status: String?,
     /** How it ended, once it did. */
     val ended: String?,
+    /** The session it belongs to, if it is one's. */
+    val belongs: Belongs? = null,
 )
+
+/** A terminal's session, and how it is that session's. */
+data class Belongs(
+    val session: String,
+    /** Its companion shell; else a terminal its agent runs. */
+    val companion: Boolean,
+    /** The companion's start, which stopping it names. */
+    val shell: String?,
+)
+
+/** How asking for a session's shell came out. */
+sealed interface ShellResult {
+    /** This terminal; [created]: just started for it. */
+    data class Opened(
+        val terminal: Int,
+        val created: Boolean,
+    ) : ShellResult
+
+    /** It has several: which to show is the user's. */
+    data class Choose(
+        val terminals: List<Int>,
+    ) : ShellResult
+
+    /** One may still be starting: asking again finds it. */
+    data object Unknown : ShellResult
+
+    data class Failed(
+        val why: String,
+    ) : ShellResult
+}
 
 /** A host's terminals, or why they cannot be listed now. */
 data class HostTerminals(
@@ -491,6 +523,17 @@ sealed interface Outcome {
     /** What discarding the worktree would lose now. */
     data class Discarding(
         val risk: AtRisk,
+    ) : Outcome
+
+    /** The session is deleted; its shells [kept] run on, as the user's own; those in [failed] could not be stopped or kept. */
+    data class Deleted(
+        val kept: List<Int>,
+        val failed: List<String>,
+    ) : Outcome
+
+    /** The session's companion shell. */
+    data class Shell(
+        val shell: ShellResult,
     ) : Outcome
 
     /** The worktree is gone and the session closed; in jj, its change [kept] is kept. */

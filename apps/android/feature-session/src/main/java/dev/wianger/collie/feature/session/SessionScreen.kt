@@ -49,6 +49,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -79,12 +80,14 @@ import dev.wianger.collie.core.Role
 import dev.wianger.collie.core.SessionState
 import dev.wianger.collie.core.Stop
 import dev.wianger.collie.core.ToolOutput
+import dev.wianger.collie.core.WorkspaceMode
 import dev.wianger.collie.core.describe
 import dev.wianger.collie.ui.CollieMotion
 import dev.wianger.collie.ui.WaitingDots
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import dev.wianger.collie.ui.Collie as Tokens
 import dev.wianger.collie.ui.R as Icons
@@ -100,6 +103,7 @@ fun SessionScreen(
     onOpen: (host: String, session: String) -> Unit,
     onChanges: () -> Unit,
     onView: (FileSource, line: Int?) -> Unit,
+    onTerminal: (host: String, terminal: Int) -> Unit,
 ) {
     val model = viewModel(key = "$host/$session") { SessionViewModel(collie, host, session) }
     val state by model.state.collectAsStateWithLifecycle()
@@ -110,10 +114,12 @@ fun SessionScreen(
     // session's news does not redraw it.
     val names by remember(collie, host, session) {
         combine(collie.hosts, collie.inbox) { hosts, inbox ->
+            val here = inbox.firstOrNull { it.host == host && it.id == session }
             Names(
                 host = hosts.hosts.firstOrNull { it.id == host }?.label,
-                agent = inbox.firstOrNull { it.host == host && it.id == session }?.agent,
+                agent = here?.agent,
                 devices = Devices(hosts.me, hosts.hosts.associate { it.id to it.label }),
+                snapshot = here?.workspaceMode == WorkspaceMode.Snapshot,
             )
         }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(Names())
@@ -123,14 +129,29 @@ fun SessionScreen(
     val snackbar = remember { SnackbarHostState() }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf<List<Int>?>(null) }
+    var undeleted by remember { mutableStateOf<List<String>?>(null) }
+    // The host's terminals, followed while this screen shows: where its shell is.
+    val listed by remember(collie, host) {
+        collie.terminals.map { it[host] }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(null)
+    DisposableEffect(collie, host) {
+        collie.followTerminals(host)
+        onDispose { collie.unfollowTerminals(host) }
+    }
     var confirmAbort by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val messages = noticeTexts()
+    val unavailable = stringResource(R.string.shell_unavailable_why)
+    val barScope = rememberCoroutineScope()
     LaunchedEffect(model) {
         model.notice.collect { notice ->
             when (notice) {
-                Notice.Deleted -> onBack()
+                // What could not be stopped is said before leaving.
+                is Notice.Deleted -> if (notice.failed.isEmpty()) onBack() else undeleted = notice.failed
                 is Notice.Started -> onOpen(host, notice.session)
+                is Notice.ShellOpened -> onTerminal(host, notice.terminal)
+                is Notice.ChooseShell -> choosing = notice.terminals
                 else -> snackbar.showSnackbar(messages(notice))
             }
         }
@@ -169,6 +190,19 @@ fun SessionScreen(
                             }
                         },
                         actions = {
+                            val offered =
+                                !names.snapshot &&
+                                    state.closed == null &&
+                                    (state.phase == Phase.Live || state.phase == Phase.Settled)
+                            ShellAction(
+                                shellState(offered, listed, session, SessionViewModel.SHELL in busy),
+                                onShow = { onTerminal(host, it) },
+                                onOpen = model::openShell,
+                                onChoose = { choosing = it },
+                                onUnavailable = { why ->
+                                    barScope.launch { snackbar.showSnackbar(unavailable.format(why)) }
+                                },
+                            )
                             // Only live and settled sessions have anything to offer.
                             if (state.phase == Phase.Live || state.phase == Phase.Settled) {
                                 IconButton(onClick = { menu = true }) {
@@ -406,21 +440,73 @@ fun SessionScreen(
         )
     }
     if (confirmDelete) {
+        // The shells shown, by their starts: one started since is kept, never stopped unseen.
+        val shells = liveShells(listed, session)
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(stringResource(R.string.session_delete_title)) },
-            text = { Text(stringResource(R.string.session_delete_text)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.session_delete_text))
+                    if (shells.isNotEmpty()) {
+                        Text(
+                            pluralStringResource(
+                                R.plurals.session_delete_shells,
+                                shells.size,
+                                shells.joinToString { "#${it.id} ${it.cwd}" },
+                            ),
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmDelete = false
-                    model.delete()
-                }) { Text(stringResource(R.string.session_delete)) }
+                Row {
+                    if (shells.isNotEmpty()) {
+                        TextButton(onClick = {
+                            confirmDelete = false
+                            model.delete(shells.mapNotNull { it.belongs?.shell })
+                        }) {
+                            Text(
+                                stringResource(R.string.session_delete_stop),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    TextButton(onClick = {
+                        confirmDelete = false
+                        model.delete(emptyList())
+                    }) {
+                        Text(
+                            stringResource(
+                                if (shells.isEmpty()) R.string.session_delete else R.string.session_delete_keep,
+                            ),
+                        )
+                    }
+                }
             },
             dismissButton = {
                 TextButton(
                     onClick = { confirmDelete = false },
                 ) { Text(stringResource(R.string.session_keep)) }
             },
+        )
+    }
+    choosing?.let { ids ->
+        ChooseShell(
+            terminals = listed?.terminals.orEmpty().filter { it.id in ids },
+            onPick = {
+                choosing = null
+                onTerminal(host, it)
+            },
+            onDismiss = { choosing = null },
+        )
+    }
+    undeleted?.let { failed ->
+        AlertDialog(
+            onDismissRequest = onBack,
+            title = { Text(stringResource(R.string.session_deleted_title)) },
+            text = { Text(stringResource(R.string.session_deleted_failed, failed.joinToString("\n"))) },
+            confirmButton = { TextButton(onClick = onBack) { Text(stringResource(R.string.session_deleted_ok)) } },
         )
     }
 }
@@ -431,6 +517,8 @@ private data class Names(
     val host: String? = null,
     val agent: String? = null,
     val devices: Devices = Devices(null, emptyMap()),
+    /** A snapshot is the run's copy: no shell is opened in it. */
+    val snapshot: Boolean = false,
 )
 
 /** The terminals [shown] runs, and no others: a row redraws only when its own output moves. */
@@ -489,6 +577,8 @@ private fun Latest(
 @Composable
 private fun noticeTexts(): (Notice) -> String {
     val stale = stringResource(R.string.session_stale)
+    val starting = stringResource(R.string.shell_still_starting)
+    val failed = stringResource(R.string.shell_failed)
     val refused = stringResource(R.string.session_refused)
     val tooLarge = stringResource(R.string.session_too_large)
     val resources = LocalResources.current
@@ -497,7 +587,9 @@ private fun noticeTexts(): (Notice) -> String {
             Notice.Stale -> stale
             is Notice.Refused -> refused.format(notice.refused.describe(resources))
             is Notice.TooLarge -> tooLarge.format(notice.name)
-            Notice.Deleted, is Notice.Started -> ""
+            Notice.ShellStarting -> starting
+            is Notice.ShellFailed -> failed.format(notice.why)
+            is Notice.Deleted, is Notice.Started, is Notice.ShellOpened, is Notice.ChooseShell -> ""
         }
     }
 }

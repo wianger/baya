@@ -355,7 +355,14 @@ async fn deleted_while_away(
     let (other, mut told) = start(other_phone, dialer(up));
     other.add_host("desk".to_owned(), 0);
     linked(&mut told, host).await;
-    other.ask(host, 4, Ask::Delete { session: id });
+    other.ask(
+        host,
+        4,
+        Ask::Delete {
+            session: id,
+            stop_shells: Vec::new(),
+        },
+    );
     until(&mut told, |u| match u {
         Update::Answer {
             ticket: 4,

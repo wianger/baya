@@ -314,6 +314,7 @@ private fun App(
                             viewRoute(args?.getString("host").orEmpty(), source, line, args?.getString("session")),
                         )
                     },
+                    onTerminal = { host, terminal -> navigator.navigate("terminal/$host/$terminal") },
                 )
             }
         }

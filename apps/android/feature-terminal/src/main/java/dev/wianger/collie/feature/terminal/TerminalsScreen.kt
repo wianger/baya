@@ -37,7 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +54,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.wianger.collie.core.Collie
 import dev.wianger.collie.core.Got
 import dev.wianger.collie.core.Host
+import dev.wianger.collie.core.SessionSummary
 import dev.wianger.collie.core.Terminal
 import dev.wianger.collie.core.reach
 import dev.wianger.collie.ui.CardRow
@@ -87,9 +88,14 @@ fun TerminalsScreen(
 ) {
     val hosts by collie.hosts.collectAsStateWithLifecycle()
     val all by collie.terminals.collectAsStateWithLifecycle()
+    val inbox by collie.inbox.collectAsStateWithLifecycle()
     val linked = hosts.hosts.filter { it.linked }
     val ids = linked.map { it.id }
-    LaunchedEffect(ids) { ids.forEach { collie.followTerminals(it) } }
+    // Followed while shown: a session's screen may follow one too.
+    DisposableEffect(ids) {
+        ids.forEach { collie.followTerminals(it) }
+        onDispose { ids.forEach { collie.unfollowTerminals(it) } }
+    }
     val list = rememberLazyListState()
     var running by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf<Ending?>(null) }
@@ -155,21 +161,39 @@ fun TerminalsScreen(
                                     )
                                 }
                             }
-                            val terminals = listed.terminals
-                            val titles = titles(terminals)
-                            terminals.forEachIndexed { i, terminal ->
-                                item(key = "t:${host.id}:${terminal.id}") {
-                                    CardRow(
-                                        first = i == 0,
-                                        last = i == terminals.lastIndex,
-                                        modifier = Modifier.animateItem(placementSpec = CollieMotion.GentleOffset),
-                                    ) {
-                                        TerminalRow(
-                                            terminal,
-                                            titles[i],
-                                            onOpen = { onOpen(host.id, terminal.id) },
-                                            onEnd = { ending = Ending(host, terminal, titles[i]) },
+                            val titles = titles(listed.terminals).let { t -> listed.terminals.zip(t).toMap() }
+                            // The host's own first, then each session's, under its name.
+                            for (group in groups(listed.terminals, host.id, inbox)) {
+                                group.session?.let { session ->
+                                    item(key = "s:${host.id}:${session.id}") {
+                                        Text(
+                                            session.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier =
+                                                Modifier
+                                                    .animateItem(placementSpec = CollieMotion.GentleOffset)
+                                                    .padding(start = 4.dp, top = 12.dp, bottom = 6.dp),
                                         )
+                                    }
+                                }
+                                group.terminals.forEachIndexed { i, terminal ->
+                                    val title = titles.getValue(terminal)
+                                    item(key = "t:${host.id}:${terminal.id}") {
+                                        CardRow(
+                                            first = i == 0,
+                                            last = i == group.terminals.lastIndex,
+                                            modifier = Modifier.animateItem(placementSpec = CollieMotion.GentleOffset),
+                                        ) {
+                                            TerminalRow(
+                                                terminal,
+                                                title,
+                                                onOpen = { onOpen(host.id, terminal.id) },
+                                                onEnd = { ending = Ending(host, terminal, title) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -224,6 +248,33 @@ fun TerminalsScreen(
             },
         )
     }
+}
+
+/** A host's terminals of one session ([session] null: of none). */
+internal data class Group(
+    val session: SessionSummary?,
+    val terminals: List<Terminal>,
+)
+
+/**
+ * [terminals] of [host], those of no session first, then each session's
+ * under it, newest session first; one whose session the Inbox does not
+ * list is the host's own.
+ */
+internal fun groups(
+    terminals: List<Terminal>,
+    host: String,
+    inbox: List<SessionSummary>,
+): List<Group> {
+    val sessions = inbox.filter { it.host == host }.associateBy { it.id }
+    val (owned, own) = terminals.partition { it.belongs?.session in sessions }
+    val bySession =
+        owned
+            .groupBy { sessions.getValue(it.belongs!!.session) }
+            .entries
+            .sortedByDescending { it.key.updatedAtMs }
+            .map { (session, terms) -> Group(session, terms) }
+    return listOfNotNull(Group(null, own).takeIf { own.isNotEmpty() }) + bySession
 }
 
 /** A terminal the user asked to end, waiting for them to confirm. */

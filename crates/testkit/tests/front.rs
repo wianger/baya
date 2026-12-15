@@ -946,4 +946,10 @@ async fn phones_see_whose_each_terminal_is_and_never_another_roots() {
         ]
     );
     assert!(!listed.iter().any(|t| t.id == elsewhere));
+
+    // Followed no more, then again: the list comes afresh, at once.
+    ch2.send(&TermUp::Unlist).await;
+    ch2.terms = None;
+    ch2.send(&TermUp::List).await;
+    assert_eq!(ch2.listed(|_| true).await.len(), listed.len());
 }

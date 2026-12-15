@@ -184,6 +184,12 @@ where
                     }
                     Ok(true)
                 }
+                TermUp::Unlist => {
+                    if let Some(listing) = listing.take() {
+                        listing.abort();
+                    }
+                    Ok(true)
+                }
                 TermUp::Run {
                     id,
                     cwd,
@@ -191,20 +197,7 @@ where
                     cols,
                     rows,
                 } => match size(cols, rows) {
-                    Ok(()) => {
-                        let spec = RunSpec {
-                            argv,
-                            cwd,
-                            env: BTreeMap::new(),
-                            labels: labels::by_hand(
-                                &self.inner.root,
-                                &labels::fresh_tag(crate::daemon::random()),
-                            ),
-                            cols,
-                            rows,
-                        };
-                        Ok(self.run(id, spec, &tx).await)
-                    }
+                    Ok(()) => Ok(self.by_hand(id, (cwd, argv), (cols, rows), &tx).await),
                     Err(why) => Err(why),
                 },
                 TermUp::Attach { term, watch } => {
@@ -262,6 +255,29 @@ where
             listing.abort();
         }
         ended
+    }
+
+    /// Runs what a client asked for by hand, tagged as this data
+    /// directory's; false once the channel ended.
+    async fn by_hand(
+        &self,
+        id: u32,
+        (cwd, argv): (String, Vec<String>),
+        (cols, rows): (u16, u16),
+        tx: &mpsc::Sender<Vec<u8>>,
+    ) -> bool {
+        let spec = RunSpec {
+            argv,
+            cwd,
+            env: BTreeMap::new(),
+            labels: labels::by_hand(
+                &self.inner.root,
+                &labels::fresh_tag(crate::daemon::random()),
+            ),
+            cols,
+            rows,
+        };
+        self.run(id, spec, tx).await
     }
 
     /// Attaches `term` for a client as watch `watch`, in place of the

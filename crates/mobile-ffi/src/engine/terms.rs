@@ -14,7 +14,7 @@
 //!   program no longer has. What is not sent is said so, never sent later.
 //! - A terminal that ends shows its last frame before the end.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use core_reducer::backlog::{Ask, Backlog};
@@ -35,6 +35,10 @@ pub struct RunTerm {
 
 pub(crate) enum TermMsg {
     List {
+        host: DeviceId,
+    },
+    /// One that followed the list no longer does.
+    Unlist {
         host: DeviceId,
     },
     Run {
@@ -96,8 +100,8 @@ struct Watched {
 
 #[derive(Default)]
 pub(crate) struct Terms {
-    /// Hosts whose list the phone follows.
-    listing: BTreeSet<DeviceId>,
+    /// Hosts whose list the phone follows, and how many follow each.
+    listing: BTreeMap<DeviceId, u32>,
     attached: BTreeMap<(DeviceId, TermId), Watched>,
     /// The last watch number given.
     watches: u64,
@@ -113,11 +117,8 @@ impl<D: Dialer> State<D> {
 
     pub(super) fn term(&mut self, msg: TermMsg) {
         match msg {
-            TermMsg::List { host } => {
-                if self.terms.listing.insert(host) {
-                    self.send_term(host, TermUp::List);
-                }
-            }
+            TermMsg::List { host } => self.follow(host, true),
+            TermMsg::Unlist { host } => self.follow(host, false),
             TermMsg::Run { host, ticket, spec } => {
                 self.terms.next = self.terms.next.wrapping_add(1);
                 let id = self.terms.next;
@@ -424,11 +425,34 @@ impl<D: Dialer> State<D> {
         }
     }
 
+    /// One more follows `host`'s list, or one fewer: the host is asked for
+    /// it by the first, and told it is no longer wanted by the last.
+    fn follow(&mut self, host: DeviceId, more: bool) {
+        let following = self.terms.listing.entry(host).or_default();
+        match (more, *following) {
+            (true, n) => {
+                *following = n + 1;
+                if n == 0 {
+                    self.send_term(host, TermUp::List);
+                }
+            }
+            // More unfollowed than followed: nothing to undo.
+            (false, 0) => {
+                self.terms.listing.remove(&host);
+            }
+            (false, 1) => {
+                self.terms.listing.remove(&host);
+                self.send_term(host, TermUp::Unlist);
+            }
+            (false, n) => *following = n - 1,
+        }
+    }
+
     /// The link to `host` is back: its list is followed again, and every
     /// terminal attached again, from a snapshot.
     pub(super) fn terms_relinked(&mut self, host: DeviceId) {
         self.pump_images();
-        if self.terms.listing.contains(&host) {
+        if self.terms.listing.contains_key(&host) {
             self.send_term(host, TermUp::List);
         }
         let attached: Vec<TermId> = self

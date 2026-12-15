@@ -93,7 +93,14 @@ pub enum Ask {
     Resume {
         session: SessionId,
     },
+    /// Its companion shells tagged in `stop_shells` are stopped; the
+    /// others kept as the user's own.
     Delete {
+        session: SessionId,
+        stop_shells: Vec<String>,
+    },
+    /// The session's companion shell: found, chosen among, or opened.
+    OpenShell {
         session: SessionId,
     },
     Search {
@@ -581,9 +588,14 @@ impl Engine {
         }));
     }
 
-    /// Follows `host`'s terminal list.
+    /// Follows `host`'s terminal list, until as many [`Self::unlist_terms`].
     pub fn list_terms(&self, host: DeviceId) {
         self.send(Msg::Term(terms::TermMsg::List { host }));
+    }
+
+    /// One that followed `host`'s terminal list no longer does.
+    pub fn unlist_terms(&self, host: DeviceId) {
+        self.send(Msg::Term(terms::TermMsg::Unlist { host }));
     }
 
     /// Starts a terminal; the answer comes as [`Update::Ran`].
@@ -1216,10 +1228,17 @@ impl<D: Dialer> State<D> {
             Ask::Create(new) => Request::Create(new),
             Ask::Command { session, command } => Request::Command { session, command },
             Ask::Resume { session } => Request::Resume { session },
-            // The phone's shells are kept: they stay, as the user's own.
-            Ask::Delete { session } => Request::Delete {
+            Ask::Delete {
                 session,
-                stop_shells: Vec::new(),
+                stop_shells,
+            } => Request::Delete {
+                session,
+                stop_shells,
+            },
+            // Sized once the phone shows it.
+            Ask::OpenShell { session } => Request::OpenShell {
+                session,
+                size: None,
             },
             Ask::Search { query, limit } => Request::Search { query, limit },
             Ask::Importable { agent, only } => Request::Importable { agent, only },

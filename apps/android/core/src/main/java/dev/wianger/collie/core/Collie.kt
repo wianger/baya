@@ -297,10 +297,12 @@ class Collie private constructor(
         session: String,
     ) = ask { core.resume(host, session) }
 
+    /** Deletes [session]; its shells tagged in [stopShells] are stopped, the others kept as the user's own. */
     suspend fun delete(
         host: String,
         session: String,
-    ) = ask { core.delete(host, session) }
+        stopShells: List<String> = emptyList(),
+    ) = ask { core.delete(host, session, stopShells) }
 
     /** Asks [host] for its desktop, its main screen as it is: [Outcome.Screen] once its streamer is ready. */
     suspend fun screenStart(host: String) = ask { core.screenStart(host) }
@@ -545,8 +547,17 @@ class Collie private constructor(
         return pulled
     }
 
-    /** Follows [host]'s terminal list into [terminals]. */
+    /** Follows [host]'s terminal list into [terminals], until as many [unfollowTerminals]. */
     fun followTerminals(host: String) = call { core.listTerminals(host) }
+
+    /** One that followed [host]'s terminal list no longer does. */
+    fun unfollowTerminals(host: String) = call { core.unlistTerminals(host) }
+
+    /** [session]'s companion shell on [host]: found, chosen among, or opened. */
+    suspend fun openShell(
+        host: String,
+        session: String,
+    ) = ask { core.openShell(host, session) }
 
     /** Starts a terminal on [host]; its ID once it runs. */
     suspend fun runTerminal(

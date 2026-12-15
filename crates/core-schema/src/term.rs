@@ -51,6 +51,8 @@ pub enum TermUp {
     /// The host's terminals now, as [`TermDown::Terms`], and again on
     /// every change.
     List,
+    /// No more of the list, until [`TermUp::List`] again.
+    Unlist,
     /// Starts a terminal; `argv` empty runs the host's shell. Answered with
     /// [`TermDown::Ran`] carrying the same `id`.
     Run {

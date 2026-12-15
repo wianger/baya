@@ -249,6 +249,18 @@ pub struct TermView {
     pub status: Option<String>,
     /// How it ended, once it did.
     pub ended: Option<String>,
+    /// The session it belongs to, if it is one's.
+    pub belongs: Option<BelongsView>,
+}
+
+/// A terminal's session, and how it is that session's.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BelongsView {
+    pub session: String,
+    /// Its companion shell; else a terminal its agent runs.
+    pub companion: bool,
+    /// The companion's start, which stopping it names.
+    pub shell: Option<String>,
 }
 
 pub(crate) fn term(t: &TermEntry) -> TermView {
@@ -262,6 +274,11 @@ pub(crate) fn term(t: &TermEntry) -> TermView {
         rows: t.rows,
         status: t.status.clone(),
         ended: t.ended.clone(),
+        belongs: t.association.as_ref().map(|a| BelongsView {
+            session: hex(&a.session.0),
+            companion: a.role == core_schema::term::TermRole::Companion,
+            shell: a.shell.clone(),
+        }),
     }
 }
 
