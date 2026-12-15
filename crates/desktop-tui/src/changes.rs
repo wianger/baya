@@ -5,7 +5,7 @@
 //! session's repository to the landed commit. One listing is of one state
 //! of the files; `r` takes a new one.
 
-use core_schema::collab::{ChangeKind, ChangesSource, FileChange, NoChanges};
+use core_schema::collab::{ChangeKind, ChangesSource, Entry, FileChange, NoChanges};
 use core_schema::event::{StateField, StateKey};
 use core_schema::ids::SessionId;
 use ratatui::Frame;
@@ -22,8 +22,8 @@ use crate::panes::Leaf;
 use crate::troubles::Scope;
 use crate::view::border;
 
-/// How far a patch scrolls with one page key.
-const PAGE: u16 = 12;
+/// Rows a page keeps of the one before it.
+const OVERLAP: usize = 2;
 
 /// A session's changes, while they are shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,54 @@ pub struct Shown {
     /// Its text and whether it was cut, once read; why not, if it could
     /// not be.
     pub text: Option<Result<(String, bool), String>>,
-    pub scroll: u16,
+    /// The patch line at the top, and how many of its rows are above.
+    /// Kept by line, so a narrower or wider pane shows the same place.
+    pub top: (usize, usize),
+    /// How it lay at the last frame.
+    pub laid: Option<PatchLaid>,
+}
+
+/// How a patch lay when last drawn: the view knows rows, the keys ask it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatchLaid {
+    /// Where each piece starts: its patch line and first row.
+    pub starts: Vec<(usize, usize)>,
+    pub rows: usize,
+    /// The rows the pane shows.
+    pub height: usize,
+}
+
+impl PatchLaid {
+    /// The first row the top shows.
+    #[must_use]
+    pub fn row(&self, (line, within): (usize, usize)) -> usize {
+        // The last piece at or before the line: it holds it, or the line
+        // is gone and the place nearest it shows.
+        let at = self.starts.partition_point(|&(l, _)| l <= line);
+        let row = match at.checked_sub(1) {
+            Some(i) => self.starts[i].1 + within,
+            None => 0,
+        };
+        row.min(self.reach())
+    }
+
+    /// The top that shows `row`.
+    #[must_use]
+    pub fn top(&self, row: usize) -> (usize, usize) {
+        let row = row.min(self.reach());
+        let at = self.starts.partition_point(|&(_, r)| r <= row);
+        match at.checked_sub(1) {
+            Some(i) => (self.starts[i].0, row - self.starts[i].1),
+            None => (0, row),
+        }
+    }
+
+    /// The furthest row that can be at the top: the last ones fill the
+    /// pane.
+    #[must_use]
+    pub fn reach(&self) -> usize {
+        self.rows.saturating_sub(self.height)
+    }
 }
 
 impl Desk {
@@ -171,11 +218,18 @@ impl Desk {
             changes.patch = None;
             return Vec::new();
         };
+        // The same file read again stays where it was read.
+        let top = changes
+            .patch
+            .as_ref()
+            .filter(|p| p.path == file.path)
+            .map_or((0, 0), |p| p.top);
         changes.patch = Some(Shown {
             path: file.path.clone(),
             asked,
             text: None,
-            scroll: 0,
+            top,
+            laid: None,
         });
         vec![Effect::ReadPatch {
             asked,
@@ -210,23 +264,18 @@ impl Desk {
             Listing::Listed { files, .. } => files.len(),
             _ => 0,
         };
-        // Down no further than its last line; the view keeps the last
-        // screenful in sight.
-        let scroll = |changes: &mut Changes, down: bool| {
+        // By the rows the pane showed: no further than the last screenful.
+        let scroll = |changes: &mut Changes, to: &dyn Fn(usize, usize) -> usize| {
             if let Some(Shown {
-                text: Some(Ok((text, _))),
-                scroll,
+                top,
+                laid: Some(laid),
                 ..
             }) = &mut changes.patch
             {
-                let last = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
-                *scroll = if down {
-                    scroll.saturating_add(PAGE).min(last)
-                } else {
-                    scroll.saturating_sub(PAGE)
-                };
+                *top = laid.top(to(laid.row(*top), laid.height));
             }
         };
+        let page = |h: usize| h.saturating_sub(OVERLAP).max(1);
         match key.code {
             KeyCode::Char('q') if ctrl => self.leave(),
             // The pane closes; its session stays where it shows.
@@ -242,10 +291,14 @@ impl Desk {
                 changes.cursor += 1;
                 return self.read_patch(session);
             }
-            KeyCode::PageDown | KeyCode::Char(' ') => scroll(changes, true),
-            KeyCode::Char('d') if ctrl => scroll(changes, true),
-            KeyCode::PageUp => scroll(changes, false),
-            KeyCode::Char('u') if ctrl => scroll(changes, false),
+            KeyCode::PageDown | KeyCode::Char(' ') => scroll(changes, &|r, h| r + page(h)),
+            KeyCode::PageUp => scroll(changes, &|r, h| r.saturating_sub(page(h))),
+            KeyCode::Char('d') if ctrl => scroll(changes, &|r, h| r + (h / 2).max(1)),
+            KeyCode::Char('u') if ctrl => scroll(changes, &|r, h| r.saturating_sub((h / 2).max(1))),
+            KeyCode::Char('J') => scroll(changes, &|r, _| r + 1),
+            KeyCode::Char('K') => scroll(changes, &|r, _| r.saturating_sub(1)),
+            KeyCode::Home | KeyCode::Char('g') => scroll(changes, &|_, _| 0),
+            KeyCode::End | KeyCode::Char('G') => scroll(changes, &|_, _| usize::MAX),
             KeyCode::Char('r') => return self.list_changes(session),
             _ => {}
         }
@@ -263,14 +316,14 @@ impl Changes {
 }
 
 /// The files on the left, the patch of the one under the cursor on the
-/// right.
+/// right; how the patch lay, if it did.
 pub(crate) fn draw(
     frame: &mut Frame,
     changes: &Changes,
     area: Rect,
     highlighter: &mut Highlighter,
     focused: bool,
-) {
+) -> Option<PatchLaid> {
     let block = Block::bordered().border_style(border(focused));
     let files = match &changes.listing {
         Listing::Asking => {
@@ -280,7 +333,7 @@ pub(crate) fn draw(
                     .block(block.title(" Changes ")),
                 area,
             );
-            return;
+            return None;
         }
         Listing::Failed(why) => {
             frame.render_widget(
@@ -289,7 +342,7 @@ pub(crate) fn draw(
                     .block(block.title(" Changes ")),
                 area,
             );
-            return;
+            return None;
         }
         Listing::Listed { files, .. } => files,
     };
@@ -305,7 +358,7 @@ pub(crate) fn draw(
                 .block(block),
             area,
         );
-        return;
+        return None;
     }
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(36), Constraint::Fill(1)]).areas(area);
@@ -322,7 +375,29 @@ pub(crate) fn draw(
         left,
         &mut state,
     );
-    patch(frame, changes, right, highlighter);
+    patch(frame, changes, right, highlighter)
+}
+
+/// Why a patch has no lines, as far as the listing says.
+fn no_lines(file: Option<&FileChange>) -> String {
+    let Some(file) = file else {
+        return "No lines to show.".to_owned();
+    };
+    let what = |entry: Entry| match entry {
+        Entry::File => "a file",
+        Entry::Executable => "an executable file",
+        Entry::Symlink => "a link",
+        Entry::Submodule => "another repository's commit",
+    };
+    match (file.lines, file.entry, file.was, file.from.as_deref()) {
+        (None, Entry::Submodule, ..) => "Another repository's commit: no lines to show.".to_owned(),
+        (None, ..) => "A binary file: no lines to show.".to_owned(),
+        (_, entry, Some(was), _) if was != entry => {
+            format!("Was {}, now {}; no lines changed.", what(was), what(entry))
+        }
+        (_, _, _, Some(from)) => format!("Moved from {from}; no lines changed."),
+        _ => "No lines changed.".to_owned(),
+    }
 }
 
 /// "Changes · 12 files +340 −25 since 1a2b3c4", and that they landed.
@@ -368,43 +443,108 @@ fn row(file: &FileChange, room: usize) -> Line<'static> {
     ])
 }
 
-fn patch(frame: &mut Frame, changes: &Changes, area: Rect, highlighter: &mut Highlighter) {
+/// The patch under the cursor; how it lay, if it lay.
+fn patch(
+    frame: &mut Frame,
+    changes: &Changes,
+    area: Rect,
+    highlighter: &mut Highlighter,
+) -> Option<PatchLaid> {
     let block = Block::bordered().border_style(border(false));
     let Some(shown) = &changes.patch else {
         frame.render_widget(block, area);
-        return;
+        return None;
     };
     let block = block.title(format!(" {} ", shown.path));
-    match &shown.text {
-        None => frame.render_widget(Paragraph::new("Reading…").dim().block(block), area),
-        Some(Err(why)) => frame.render_widget(
-            Paragraph::new(why.as_str()).fg(Color::Red).block(block),
-            area,
-        ),
-        Some(Ok((text, cut))) => {
-            let width = area.width.saturating_sub(2);
-            let mut lines = if text.trim().is_empty() {
-                vec![
-                    Line::from(
-                        "No lines to show: a binary file, or only what the file is changed.",
-                    )
-                    .dim(),
-                ]
-            } else {
-                crate::diff::render(text, width, highlighter)
-            };
-            if *cut {
-                lines.push(Line::from("The rest is too long to show.").dim());
-            }
-            let reach = u16::try_from(lines.len())
-                .unwrap_or(u16::MAX)
-                .saturating_sub(area.height.saturating_sub(2));
+    let (text, cut) = match &shown.text {
+        None => {
+            frame.render_widget(Paragraph::new("Reading…").dim().block(block), area);
+            return None;
+        }
+        Some(Err(why)) => {
             frame.render_widget(
-                Paragraph::new(lines)
-                    .block(block)
-                    .scroll((shown.scroll.min(reach), 0)),
+                Paragraph::new(why.as_str()).fg(Color::Red).block(block),
                 area,
             );
+            return None;
         }
+        Some(Ok(read)) => read,
+    };
+    let width = area.width.saturating_sub(2);
+    let mut laid = if text.trim().is_empty() {
+        crate::diff::Laid {
+            lines: vec![Line::from(no_lines(changes.file())).dim()],
+            starts: Vec::new(),
+        }
+    } else {
+        crate::diff::lay(text, width, highlighter)
+    };
+    if *cut {
+        laid.lines
+            .push(Line::from("The rest is too long to show.").dim());
+    }
+    let measured = PatchLaid {
+        starts: laid.starts,
+        rows: laid.lines.len(),
+        height: usize::from(area.height.saturating_sub(2)),
+    };
+    // Rows, not a u16 scroll: a patch can be taller than that.
+    let from = measured.row(shown.top);
+    let lines: Vec<Line> = laid
+        .lines
+        .into_iter()
+        .skip(from)
+        .take(measured.height)
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    Some(measured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(
+        lines: Option<(u64, u64)>,
+        entry: Entry,
+        was: Option<Entry>,
+        from: Option<&str>,
+    ) -> FileChange {
+        FileChange {
+            path: "p".to_owned(),
+            from: from.map(str::to_owned),
+            kind: ChangeKind::Modified,
+            entry,
+            was,
+            lines,
+        }
+    }
+
+    /// A patch without lines says why, as far as the listing knows.
+    #[test]
+    fn an_empty_patch_says_why() {
+        let says = |f: FileChange| no_lines(Some(&f));
+        assert_eq!(
+            says(file(None, Entry::File, None, None)),
+            "A binary file: no lines to show."
+        );
+        assert_eq!(
+            says(file(None, Entry::Submodule, None, None)),
+            "Another repository's commit: no lines to show."
+        );
+        assert_eq!(
+            says(file(
+                Some((0, 0)),
+                Entry::Executable,
+                Some(Entry::File),
+                None
+            )),
+            "Was a file, now an executable file; no lines changed."
+        );
+        assert_eq!(
+            says(file(Some((0, 0)), Entry::File, None, Some("old.rs"))),
+            "Moved from old.rs; no lines changed."
+        );
+        assert_eq!(no_lines(None), "No lines to show.");
     }
 }

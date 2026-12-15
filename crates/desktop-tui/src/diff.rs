@@ -28,15 +28,21 @@ enum Kind {
 
 #[derive(Debug)]
 struct Hunk {
+    /// The patch line of its `@@` header.
+    at: usize,
     old_start: u32,
     new_start: u32,
     /// What follows the second `@@`: often the enclosing function.
     heading: String,
     lines: Vec<(Kind, String)>,
+    /// The patch line of each of `lines`.
+    sources: Vec<usize>,
 }
 
 #[derive(Debug)]
 struct File {
+    /// The patch line it starts at.
+    at: usize,
     path: String,
     hunks: Vec<Hunk>,
 }
@@ -61,7 +67,7 @@ fn parse(patch: &str) -> Vec<File> {
     let mut files: Vec<File> = Vec::new();
     // Lines the current hunk still has: old side, new side.
     let mut left = (0u32, 0u32);
-    for line in patch.lines() {
+    for (n, line) in patch.lines().enumerate() {
         if left != (0, 0) {
             let (kind, text) = match line.as_bytes().first() {
                 Some(b'+') => (Kind::Added, &line[1..]),
@@ -87,12 +93,14 @@ fn parse(patch: &str) -> Vec<File> {
                 }
                 if let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) {
                     hunk.lines.push((kind, text.to_owned()));
+                    hunk.sources.push(n);
                 }
                 continue;
             }
         }
         if let Some(names) = line.strip_prefix("diff --git ") {
             files.push(File {
+                at: n,
                 path: names.rsplit(" b/").next().unwrap_or(names).to_owned(),
                 hunks: Vec::new(),
             });
@@ -105,6 +113,7 @@ fn parse(patch: &str) -> Vec<File> {
                     }
                 }
                 _ => files.push(File {
+                    at: n,
                     path: target.to_owned(),
                     hunks: Vec::new(),
                 }),
@@ -113,6 +122,7 @@ fn parse(patch: &str) -> Vec<File> {
             // A patch without `diff --git` lines: the file starts here.
             let source = line[4..].strip_prefix("a/").unwrap_or(&line[4..]);
             files.push(File {
+                at: n,
                 path: source.to_owned(),
                 hunks: Vec::new(),
             });
@@ -124,16 +134,19 @@ fn parse(patch: &str) -> Vec<File> {
             left = (old_count, new_count);
             if files.is_empty() {
                 files.push(File {
+                    at: n,
                     path: String::new(),
                     hunks: Vec::new(),
                 });
             }
             if let Some(file) = files.last_mut() {
                 file.hunks.push(Hunk {
+                    at: n,
                     old_start,
                     new_start,
                     heading: heading.trim().to_owned(),
                     lines: Vec::new(),
+                    sources: Vec::new(),
                 });
             }
         }
@@ -242,6 +255,8 @@ struct Shown {
     number: u32,
     /// Its number in the old file.
     old_number: u32,
+    /// Its line in the patch.
+    source: usize,
     spans: Row,
 }
 
@@ -264,7 +279,7 @@ fn shown(hunk: &Hunk, lang: Option<&'static highlight::Lang>, hl: &mut Highlight
     let mut new_side = paint(hl, &side([Kind::Context, Kind::Added])).into_iter();
     let (mut old_no, mut new_no) = (hunk.old_start, hunk.new_start);
     let mut out: Vec<Shown> = Vec::new();
-    for (kind, _) in &hunk.lines {
+    for ((kind, _), &source) in hunk.lines.iter().zip(&hunk.sources) {
         let (spans, number) = match kind {
             Kind::Context => {
                 old_side.next();
@@ -289,6 +304,7 @@ fn shown(hunk: &Hunk, lang: Option<&'static highlight::Lang>, hl: &mut Highlight
             kind: *kind,
             number,
             old_number,
+            source,
             spans,
         });
     }
@@ -376,11 +392,26 @@ fn blank(width: usize) -> Row {
     vec![Span::raw(" ".repeat(width))]
 }
 
+/// A patch laid out: its rows, and where each piece of it starts.
+#[derive(Debug, Default)]
+pub struct Laid {
+    pub lines: Vec<Line<'static>>,
+    /// The patch line each piece shows and its first row, in order:
+    /// file and hunk headers, lines, or side-by-side pairs.
+    pub starts: Vec<(usize, usize)>,
+}
+
 /// Lays `patch` out in `width` cells.
 #[must_use]
 pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let width = usize::from(width.max(20));
+    lay(patch, width, hl).lines
+}
+
+/// Lays `patch` out in `width` cells, saying where each piece starts.
+#[must_use]
+pub fn lay(patch: &str, width: u16, hl: &mut Highlighter) -> Laid {
+    let mut out = Laid::default();
+    let width = usize::from(width.max(1));
     let side_by_side = width >= usize::from(SIDE_BY_SIDE);
     for file in parse(patch) {
         let lang = highlight::for_file(&file.path);
@@ -393,7 +424,8 @@ pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static
                     Kind::Removed => (a, r + 1),
                     Kind::Context => (a, r),
                 });
-        out.push(Line::from(vec![
+        out.starts.push((file.at, out.lines.len()));
+        out.lines.push(Line::from(vec![
             Span::styled(file.path.clone(), Style::new().add_modifier(Modifier::BOLD)),
             Span::styled(format!("  +{adds}"), Style::new().fg(Color::Green)),
             Span::styled(format!(" -{removes}"), Style::new().fg(Color::Red)),
@@ -407,7 +439,8 @@ pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static
         let digits = highest.to_string().len();
         for (n, hunk) in file.hunks.iter().enumerate() {
             if n > 0 || !hunk.heading.is_empty() {
-                out.push(Line::from(Span::styled(
+                out.starts.push((hunk.at, out.lines.len()));
+                out.lines.push(Line::from(Span::styled(
                     format!("{:>digits$}  ⋯ {}", "", hunk.heading),
                     Style::new().fg(Color::DarkGray),
                 )));
@@ -417,7 +450,9 @@ pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static
                 side_by_side_rows(&lines, digits, width, &mut out);
             } else {
                 for line in &lines {
-                    out.extend(rows(line, digits, width).into_iter().map(Line::from));
+                    out.starts.push((line.source, out.lines.len()));
+                    out.lines
+                        .extend(rows(line, digits, width).into_iter().map(Line::from));
                 }
             }
         }
@@ -425,17 +460,18 @@ pub fn render(patch: &str, width: u16, hl: &mut Highlighter) -> Vec<Line<'static
     out
 }
 
-fn side_by_side_rows(lines: &[Shown], digits: usize, width: usize, out: &mut Vec<Line<'static>>) {
+fn side_by_side_rows(lines: &[Shown], digits: usize, width: usize, out: &mut Laid) {
     let half = (width - 1) / 2;
     let divider = Span::styled("│", Style::new().fg(Color::DarkGray));
-    let mut pair = |left: Vec<Row>, right: Vec<Row>| {
+    let mut pair = |source: usize, left: Vec<Row>, right: Vec<Row>| {
+        out.starts.push((source, out.lines.len()));
         let height = left.len().max(right.len());
         let (mut left, mut right) = (left.into_iter(), right.into_iter());
         for _ in 0..height {
             let mut line = left.next().unwrap_or_else(|| blank(half));
             line.push(divider.clone());
             line.extend(right.next().unwrap_or_else(|| blank(half)));
-            out.push(Line::from(line));
+            out.lines.push(Line::from(line));
         }
     };
     let mut i = 0;
@@ -446,9 +482,14 @@ fn side_by_side_rows(lines: &[Shown], digits: usize, width: usize, out: &mut Vec
                     kind: Kind::Context,
                     number: lines[i].old_number,
                     old_number: lines[i].old_number,
+                    source: lines[i].source,
                     spans: lines[i].spans.clone(),
                 };
-                pair(rows(&old, digits, half), rows(&lines[i], digits, half));
+                pair(
+                    lines[i].source,
+                    rows(&old, digits, half),
+                    rows(&lines[i], digits, half),
+                );
                 i += 1;
             }
             Kind::Removed | Kind::Added => {
@@ -465,7 +506,10 @@ fn side_by_side_rows(lines: &[Shown], digits: usize, width: usize, out: &mut Vec
                     .filter(|l| l.kind == Kind::Added)
                     .collect();
                 for k in 0..removed.len().max(added.len()) {
+                    // A pair is where its first line is.
+                    let source = removed.get(k).or(added.get(k)).map_or(0, |l| l.source);
                     pair(
+                        source,
                         removed
                             .get(k)
                             .map_or_else(Vec::new, |l| rows(l, digits, half)),

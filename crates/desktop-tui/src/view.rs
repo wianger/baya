@@ -57,6 +57,8 @@ pub struct Painter {
     pub shown: Option<crate::model::Shown>,
     /// The decision drawn whole at the last frame.
     pub offered: Option<crate::model::Offered>,
+    /// How each session's patch lay at the last frame.
+    pub patches: std::collections::BTreeMap<core_schema::ids::SessionId, crate::changes::PatchLaid>,
 }
 
 #[derive(Debug)]
@@ -123,6 +125,7 @@ pub fn draw(frame: &mut Frame, desk: &Desk, painter: &mut Painter) {
     painter.shell_sizes.clear();
     painter.shown = None;
     painter.offered = None;
+    painter.patches.clear();
     let area = frame.area();
     if area.width < SCREEN_LEAST.0 || area.height < SCREEN_LEAST.1 {
         frame.render_widget(
@@ -323,7 +326,11 @@ fn leaf(
         }
         Leaf::Changes(id) => match desk.changes.get(&id) {
             Some(changes) => {
-                crate::changes::draw(frame, changes, area, &mut painter.highlighter, keys_here);
+                if let Some(laid) =
+                    crate::changes::draw(frame, changes, area, &mut painter.highlighter, keys_here)
+                {
+                    painter.patches.insert(id, laid);
+                }
             }
             None => note(frame, "These changes are no longer read.".to_owned()),
         },
@@ -1250,6 +1257,8 @@ fn footer(frame: &mut Frame, desk: &Desk, area: Rect) {
         Focus::Changes => vec![
             pair("↑↓", "file"),
             pair("PgUp/PgDn", "scroll"),
+            pair("J/K", "row"),
+            pair("g/G", "top/end"),
             pair("r", "list again"),
             pair("Esc", "close"),
         ],

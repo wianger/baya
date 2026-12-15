@@ -470,7 +470,7 @@ fn sized_frame(desk: &mut Desk, painter: &mut Painter, width: u16, height: u16) 
     terminal
         .draw(|f| desktop_tui::view::draw(f, desk, painter))
         .unwrap();
-    desk.laid_out(painter.shown, painter.offered.clone());
+    desk.laid_out(painter.shown, painter.offered.clone(), &painter.patches);
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {
@@ -854,6 +854,69 @@ fn a_sessions_changes_list_beside_the_patch_under_the_cursor() {
         ),
         (Focus::Timeline, true, 1)
     );
+}
+
+/// Every row of a patch can be paged to, however long its lines and
+/// however narrow the pane; a wider pane keeps the same line at the top.
+#[test]
+fn every_row_of_a_patch_can_be_reached() {
+    let mut desk = fresh();
+    let mut worktree = origin(2);
+    worktree.workspace.mode = WorkspaceMode::Worktree;
+    worktree.workspace.base = Some("1a2b3c4d".to_owned());
+    desk.update(
+        Update::Loaded(Box::new(Loaded {
+            origin: worktree,
+            events: Vec::new(),
+            touched: UnixMillis(9),
+        })),
+        UnixMillis(9),
+    );
+    desk.panes.show(Leaf::Conversation(id(2)));
+    let listing = prefixed(&mut desk, 'g');
+    let [Effect::ListChanges { asked, .. }] = listing.as_slice() else {
+        panic!("{listing:?}");
+    };
+    let first = desk.listed(*asked, Ok(("t".to_owned(), vec![changed("a.txt", (3, 0))])));
+    let [Effect::ReadPatch { asked, .. }] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    // One line far wider than the pane, then one with a mark at its end.
+    let long = format!("{}TAIL", "x".repeat(2_000));
+    let patch =
+        format!("--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,3 @@\n+{long}\n+middle\n+the-very-end\n");
+    desk.patched(*asked, Ok((patch, false)));
+    let mut painter = Painter::default();
+    let rows = sized_frame(&mut desk, &mut painter, 60, 12);
+    assert!(!shows(&rows, "the-very-end"), "{rows:#?}");
+    // Paged down until it stops moving: the end shows.
+    let top = |desk: &Desk| {
+        desk.changes
+            .values()
+            .next()
+            .and_then(|c| c.patch.as_ref())
+            .map(|p| p.top)
+    };
+    let mut last = Vec::new();
+    for _ in 0..1_000 {
+        let before = top(&desk);
+        desk.key(key(KeyCode::PageDown));
+        last = sized_frame(&mut desk, &mut painter, 60, 12);
+        if top(&desk) == before {
+            break;
+        }
+    }
+    assert!(shows(&last, "the-very-end"), "{last:#?}");
+    assert!(shows(&last, "TAIL") || shows(&last, "middle"), "{last:#?}");
+    // Back to the top, one row down into the long line: wider, that
+    // line is still at the top.
+    desk.key(key(KeyCode::Home));
+    desk.key(key(KeyCode::Char('J')));
+    desk.key(key(KeyCode::Char('J')));
+    sized_frame(&mut desk, &mut painter, 60, 12);
+    let wide = sized_frame(&mut desk, &mut painter, 100, 12);
+    assert!(shows(&wide, "xxxx"), "{wide:#?}");
+    assert!(!shows(&wide, "a.txt  +"), "{wide:#?}");
 }
 
 /// An `@` where a word starts asks for the session's files; Conversation picks the

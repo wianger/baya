@@ -1377,11 +1377,21 @@ impl Desk {
         Vec::new()
     }
 
-    /// What the view laid out last: the timeline's cursor item, and the
-    /// decision it showed whole.
-    pub fn laid_out(&mut self, shown: Option<Shown>, offered: Option<Offered>) {
+    /// What the view laid out last: the timeline's cursor item, the
+    /// decision it showed whole, and each patch shown.
+    pub fn laid_out(
+        &mut self,
+        shown: Option<Shown>,
+        offered: Option<Offered>,
+        patches: &BTreeMap<SessionId, crate::changes::PatchLaid>,
+    ) {
         self.shown = shown;
         self.offered = offered;
+        for (session, changes) in &mut self.changes {
+            if let Some(patch) = changes.patch.as_mut() {
+                patch.laid = patches.get(session).cloned();
+            }
+        }
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Vec<Effect> {

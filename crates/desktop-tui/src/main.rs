@@ -497,7 +497,7 @@ async fn run(
         terminal
             .draw(|frame| view::draw(frame, &desk, &mut painter))
             .map_err(|e| e.to_string())?;
-        desk.laid_out(painter.shown, painter.offered.clone());
+        desk.laid_out(painter.shown, painter.offered.clone(), &painter.patches);
         let drawn = tokio::time::Instant::now();
         // Each terminal follows its pane, when the pane changes.
         if let Some(shells) = shells.as_ref() {
