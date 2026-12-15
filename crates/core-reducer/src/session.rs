@@ -189,7 +189,11 @@ impl Session {
     /// snapshot of the message in flight, stands for them.
     #[must_use]
     pub fn without_live(mut self) -> Self {
-        self.live.clear();
+        for id in std::mem::take(&mut self.live).into_keys() {
+            // A message that was only live leaves the timeline.
+            let moved = self.persisted_message(&id).is_none();
+            self.changed(EventKey::Message(id), moved);
+        }
         self
     }
 
@@ -566,6 +570,25 @@ impl Default for SessionView {
 impl SessionView {
     /// Brings this view up to date with `changes`.
     pub fn apply(&mut self, changes: ViewChanges) {
+        if !changes.full && changes.order.is_none() {
+            // Only items changed where they stand: replaced in place, from
+            // the newest, where what streams is; the rest is not touched.
+            let mut fresh: BTreeMap<EventKey, TimelineItem> =
+                changes.items.into_iter().map(|i| (i.key(), i)).collect();
+            for slot in self.timeline.iter_mut().rev() {
+                if fresh.is_empty() {
+                    break;
+                }
+                if let Some(item) = fresh.remove(&slot.key()) {
+                    *slot = item;
+                }
+            }
+            self.turn = changes.turn;
+            self.pending_approvals = changes.pending_approvals;
+            self.queued_prompts = changes.queued_prompts;
+            self.state = changes.state;
+            return;
+        }
         let held = std::mem::take(&mut self.timeline);
         let order = changes
             .order

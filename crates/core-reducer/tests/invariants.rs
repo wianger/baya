@@ -307,6 +307,8 @@ enum Wire {
     Delta(usize),
     /// The worker persisted the first `n` chunks.
     Persist(usize),
+    /// The worker stopped.
+    Stop,
 }
 
 fn message_text(session: &Session) -> Option<String> {
@@ -327,6 +329,7 @@ proptest! {
         wire in prop::collection::vec(prop_oneof![
             (0..12usize).prop_map(Wire::Delta),
             (0..=12usize).prop_map(Wire::Persist),
+            Just(Wire::Stop),
         ], 0..60),
     ) {
         let id = MessageId("m".to_owned());
@@ -349,6 +352,13 @@ proptest! {
         let mut seq = 1;
         for step in wire {
             let body = match step {
+                // The worker went: what it streamed and never persisted
+                // goes, and a follower sees it go.
+                Wire::Stop => {
+                    session = session.without_live();
+                    follower.follow(&session)?;
+                    continue;
+                }
                 Wire::Delta(i) => {
                     let i = i % chunks.len();
                     sent = sent.max(i + 1);

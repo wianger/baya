@@ -240,8 +240,11 @@ pub enum Effect {
 pub struct Conversation {
     pub origin: SessionOrigin,
     reduced: Session,
-    /// The reduced view, rebuilt whenever the session changes.
+    /// The reduced view, brought up to date with what changed whenever
+    /// the session does.
     pub view: SessionView,
+    /// The revision of the reduced session `view` shows.
+    rev: u64,
     pub worker: Worker,
     /// Which time the desktop follows its worker: what an older follow
     /// says late is not taken.
@@ -280,11 +283,15 @@ pub enum Fold {
 
 impl Conversation {
     fn new(origin: SessionOrigin, reduced: Session, touched: UnixMillis) -> Self {
-        let view = reduced.view();
+        let changes = reduced.changes_since(0);
+        let rev = changes.rev;
+        let mut view = SessionView::default();
+        view.apply(changes);
         Self {
             origin,
             reduced,
             view,
+            rev,
             worker: Worker::Stopped,
             follow: None,
             touched,
@@ -422,8 +429,12 @@ impl Conversation {
         };
     }
 
+    /// Only what changed since the view was last brought up to date: a
+    /// streamed word costs its message, not the whole history.
     fn refresh(&mut self) {
-        self.view = self.reduced.view();
+        let changes = self.reduced.changes_since(self.rev);
+        self.rev = changes.rev;
+        self.view.apply(changes);
         if let Some(cursor) = self.cursor
             && cursor >= self.view.timeline.len()
         {
