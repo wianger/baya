@@ -58,12 +58,48 @@ impl<S, B, C> std::fmt::Debug for Ports<S, B, C> {
 /// A connected client, as the IPC server reports it.
 pub type ConnId = u64;
 
+/// Frames a connection has not taken yet, at most this many: a client
+/// that falls further behind is let go.
+pub const OUTBOX: usize = 4096;
+
+/// Where a connection's frames go: at most [`OUTBOX`] of them waiting. A
+/// client that falls that far behind is let go (its connection closes,
+/// [`Self::overflowed`]), not waited for, and not kept in memory.
+#[derive(Clone, Debug)]
+pub struct Outbox {
+    tx: mpsc::Sender<FromWorker>,
+    overflowed: tokio_util::sync::CancellationToken,
+}
+
+impl Outbox {
+    /// An outbox, and what its connection sends out of it.
+    #[must_use]
+    pub fn new() -> (Self, mpsc::Receiver<FromWorker>) {
+        let (tx, rx) = mpsc::channel(OUTBOX);
+        let overflowed = tokio_util::sync::CancellationToken::new();
+        (Self { tx, overflowed }, rx)
+    }
+
+    /// Puts `frame` out; one that does not fit lets the client go.
+    pub fn send(&self, frame: FromWorker) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
+            self.overflowed.cancel();
+        }
+    }
+
+    /// Cancelled once a frame did not fit: the connection is to close.
+    #[must_use]
+    pub fn overflowed(&self) -> tokio_util::sync::CancellationToken {
+        self.overflowed.clone()
+    }
+}
+
 #[derive(Debug)]
 pub enum Input {
     /// A client connected; frames for it go to `sink`.
     Opened {
         conn: ConnId,
-        sink: mpsc::UnboundedSender<FromWorker>,
+        sink: Outbox,
     },
     Call {
         conn: ConnId,
@@ -76,7 +112,7 @@ pub enum Input {
 }
 
 struct Client {
-    sink: mpsc::UnboundedSender<FromWorker>,
+    sink: Outbox,
     following: Following,
 }
 
@@ -270,7 +306,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
         if let Some(client) = self.clients.get(&conn) {
             // A closed sink means the connection is going away; its Closed
             // input follows.
-            let _ = client.sink.send(frame);
+            client.sink.send(frame);
         }
     }
 
@@ -340,7 +376,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
             .values()
             .filter(|c| c.following == Following::Live || c.following == wanted)
         {
-            let _ = client.sink.send(FromWorker::Live(body.clone()));
+            client.sink.send(FromWorker::Live(body.clone()));
         }
     }
 
@@ -798,7 +834,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                 .is_ok()
         });
         if !sent {
-            let _ = sink.send(FromWorker::Reply {
+            sink.send(FromWorker::Reply {
                 id,
                 outcome: Err(WorkerError::Refused("the agent is gone".to_owned())),
             });
@@ -813,7 +849,7 @@ impl<S: EventStore, B: BlobStore, C: Clock> Runtime<S, B, C> {
                     "the agent restarted before it answered".to_owned(),
                 )),
             };
-            let _ = sink.send(FromWorker::Reply { id, outcome });
+            sink.send(FromWorker::Reply { id, outcome });
         });
     }
 

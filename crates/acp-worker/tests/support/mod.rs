@@ -67,7 +67,7 @@ pub(crate) struct Harness {
     pub(crate) blobs: MemBlobStore,
     pub(crate) logs: Arc<Mutex<Vec<Log>>>,
     inputs: mpsc::UnboundedSender<Input>,
-    frames: mpsc::UnboundedReceiver<FromWorker>,
+    frames: mpsc::Receiver<FromWorker>,
     /// Frames read while waiting for another: a turn may start before its
     /// prompt is answered, and the next wait still sees it.
     passed: std::collections::VecDeque<FromWorker>,
@@ -124,7 +124,7 @@ impl Harness {
         };
         let (inputs, rx) = mpsc::unbounded_channel();
         let worker = tokio::spawn(runtime::run(ports, config, rx));
-        let (sink, frames) = mpsc::unbounded_channel();
+        let (sink, frames) = runtime::Outbox::new();
         // A worker with nothing to do (a closed session) may have stopped
         // already; what it stopped with is the test's to check.
         let _ = inputs.send(Input::Opened { conn: 1, sink });
@@ -143,8 +143,8 @@ impl Harness {
 
     /// Opens another connection, `conn` (not 1); its frames come out of
     /// the receiver.
-    pub(crate) fn open(&self, conn: u64) -> mpsc::UnboundedReceiver<FromWorker> {
-        let (sink, frames) = mpsc::unbounded_channel();
+    pub(crate) fn open(&self, conn: u64) -> mpsc::Receiver<FromWorker> {
+        let (sink, frames) = runtime::Outbox::new();
         self.inputs.send(Input::Opened { conn, sink }).unwrap();
         frames
     }

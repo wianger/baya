@@ -318,6 +318,24 @@ async fn a_cancelled_wait_leaves_the_queue() {
     daemon.expect(&format!("live {}", hex(&k.0)));
     let said = claim(&mut client_k, 1, "shared").await;
     assert!(!said.contains("now holds shared"), "{said}");
+
+    // A listen no one ends is out when the agent closes stdin: the server
+    // ends all the same.
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": { "name": "wait", "arguments": { "topic": "never" } },
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(send);
+    drop(stdin);
+    let closed = std::time::Instant::now();
+    while mcp.0.try_wait().unwrap().is_none() {
+        assert!(
+            closed.elapsed() < std::time::Duration::from_secs(5),
+            "the server outlived its stdin"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// A session log another build wrote stops collied before any store is

@@ -349,7 +349,7 @@ async fn a_snapshot_another_session_works_in_is_never_removed() {
         phone.ask(delete(parent)).await,
         Reply::Deleted(ShellCleanup::default())
     );
-    assert!(!parent_dir.exists());
+    gone_soon(&parent_dir).await;
     // Known to the phone only from its greeting, each is told gone.
     for gone in [child, parent] {
         phone
@@ -483,4 +483,17 @@ async fn what_a_crash_left_of_a_log_goes_at_start() {
     }
     assert!(held_draft.exists(), "a held session's draft is its maker's");
     drop(holding);
+}
+
+/// Waits for `path`, removed in the background, to be gone.
+async fn gone_soon(path: &std::path::Path) {
+    let asked = std::time::Instant::now();
+    while path.exists() {
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(10),
+            "{} was never removed",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

@@ -42,7 +42,13 @@ use tokio::task::AbortHandle;
 /// MCP revisions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Serves the agent on stdin/stdout until it closes stdin.
+/// How long what is written may take to go out once stdin has closed.
+pub const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Serves the agent on stdin/stdout until it closes stdin: then the
+/// calls still out end unanswered (each closes its connection, and the
+/// worker lets go of what it asked), and what is written already goes
+/// out within [`DRAIN`].
 ///
 /// # Errors
 /// Failures to read stdin or write stdout.
@@ -88,24 +94,7 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         match method {
             "initialize" => {
-                let asked = params.get("protocolVersion").and_then(Value::as_str);
-                let version = asked
-                    .filter(|v| VERSIONS.contains(v))
-                    .unwrap_or(VERSIONS[0]);
-                let _ = out.send(result(
-                    &id,
-                    json!({
-                        "protocolVersion": version,
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "collie", "version": env!("CARGO_PKG_VERSION") },
-                        "instructions": "Coordinate with other agents: claim or wait for \
-                            a shared resource (a file, a port, a branch) before using it and \
-                            release it after; notify a topic to wake agents waiting on it. \
-                            Spawn sessions to work beside you, on this host or another, then \
-                            send them prompts, wait for them and read their replies and diffs. \
-                            Sessions are named <host>:<session> as session_list shows them.",
-                    }),
-                ));
+                let _ = out.send(result(&id, initialized(&params)));
             }
             "ping" => {
                 let _ = out.send(result(&id, json!({})));
@@ -144,8 +133,37 @@ pub async fn run(endpoint: WorkerEndpoint) -> std::io::Result<()> {
             }
         }
     }
+    // No one reads the answers of the calls still out.
+    for (_, call) in calls.lock().unwrap_or_else(PoisonError::into_inner).drain() {
+        call.abort();
+    }
     drop(out);
-    writer.await.map_err(std::io::Error::other)?
+    let drained = tokio::time::timeout(DRAIN, writer).await;
+    match drained {
+        Ok(written) => written.map_err(std::io::Error::other)?,
+        // A reader that stopped reading too: what is left is dropped.
+        Err(_) => Ok(()),
+    }
+}
+
+/// The answer to `initialize`: the revision asked for if spoken here,
+/// else the newest.
+fn initialized(params: &Value) -> Value {
+    let asked = params.get("protocolVersion").and_then(Value::as_str);
+    let version = asked
+        .filter(|v| VERSIONS.contains(v))
+        .unwrap_or(VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "collie", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": "Coordinate with other agents: claim or wait for \
+            a shared resource (a file, a port, a branch) before using it and \
+            release it after; notify a topic to wake agents waiting on it. \
+            Spawn sessions to work beside you, on this host or another, then \
+            send them prompts, wait for them and read their replies and diffs. \
+            Sessions are named <host>:<session> as session_list shows them.",
+    })
 }
 
 fn result(id: &Value, result: Value) -> Value {
