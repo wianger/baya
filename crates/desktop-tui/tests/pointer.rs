@@ -515,3 +515,27 @@ fn the_cursor_is_as_the_focused_program_asked_and_the_outer_terminals_otherwise(
         "\x1b[2 q"
     );
 }
+
+#[test]
+fn images_show_on_every_shown_screen_the_focused_first() {
+    let mut desk = desk(0);
+    // A second terminal, in the right pane, focused.
+    prefixed(&mut desk, 't');
+    desk.terms_news(News::Started(info(2)));
+    let (attach, _) = desk.watched()[&TermId(2)];
+    let mut second = screen(0);
+    second.term_id = TermId(2);
+    assert!(desk.screen(TermId(2), attach, second));
+    let order = |desk: &Desk| {
+        desk.image_screens()
+            .iter()
+            .map(|s| s.term)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&desk), [TermId(2), TermId(1)]);
+    prefixed(&mut desk, 'h');
+    assert_eq!(order(&desk), [TermId(1), TermId(2)]);
+    // Hidden in another tab: none of theirs.
+    prefixed(&mut desk, 'c');
+    assert_eq!(order(&desk), []);
+}

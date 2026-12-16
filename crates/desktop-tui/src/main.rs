@@ -287,7 +287,7 @@ enum Happened {
     /// What a folder typed in the new session's form holds.
     Looked(u64, desktop_tui::lifecycle::Looked),
     /// An image of a terminal encoded to send, or `None` when it will not be.
-    Encoded(TermId, outer::Part, Option<Vec<u8>>),
+    Encoded(outer::Job, Option<Vec<u8>>),
     /// What the terminals' engines show.
     Shown(Shown),
     /// Something the desk has to do of itself is due.
@@ -340,17 +340,14 @@ async fn send_in_order(
     }
 }
 
-/// Plans the images of `term`'s screen as the desk has it: those ready
-/// show, the pixels of those still to encode are asked of its engine.
-fn show_images(desk: &mut Desk, images: &mut Images, vt: &Vt, term: TermId) {
-    let Some((attach, screen)) = desk.screen_of(term) else {
-        return;
-    };
-    let (cells, encode) = images.plan(&screen.images, screen.cell_px, std::time::Instant::now());
-    for part in encode {
+/// Plans the images of every shown screen as the desk has them: those
+/// sent show, the pixels of those admitted are asked of their engines.
+fn plan_images(desk: &mut Desk, images: &mut Images, vt: &Vt) {
+    let (planned, jobs) = images.plan(&desk.image_screens(), std::time::Instant::now());
+    for (term, attach, part) in jobs {
         vt.pixels(term, attach, part);
     }
-    desk.screen_images(term, cells);
+    desk.images_planned(planned);
 }
 
 /// Each followed worker's link, and which follow it came from.
@@ -462,8 +459,9 @@ async fn run(
     let mut kept_engines = std::collections::BTreeMap::new();
     let mut asked: std::collections::BTreeMap<TermId, (u64, (u16, u16))> =
         std::collections::BTreeMap::new();
-    // The terminal whose images show: the focused one.
-    let mut showing_images: Option<TermId> = None;
+    // The images are planned again before the next frame.
+    let mut images_stale = true;
+    let mut images_focused: Option<TermId> = None;
     // What was typed and not sent when the desk last closed.
     let mut saved = match kept::read(&root) {
         Ok(kept) => kept,
@@ -523,6 +521,7 @@ async fn run(
         // first, so that no output comes for an engine unknown.
         let engines = desk.engines();
         if engines != kept_engines {
+            images_stale = true;
             vt.keep(engines.clone());
             asked.retain(|term, (attach, _)| engines.get(term).map(|e| e.0) == Some(*attach));
             kept_engines = engines;
@@ -554,15 +553,16 @@ async fn run(
                 }
             }
         }
-        // Images show in the focused terminal only; another focused, they
-        // all go and its own are sent.
-        let focused = desk.focused_term().filter(|t| kept_engines.contains_key(t));
-        if focused != showing_images {
-            images.clear();
-            showing_images = focused;
-            if let Some(term) = focused {
-                show_images(&mut desk, &mut images, &vt, term);
-            }
+        // Every shown terminal's images, under one budget: what waits is
+        // sent as the frame allows, then all are placed again if anything
+        // changed (a screen, a pane shown or hidden, the focus, an image
+        // sent or done with, one expired).
+        let landed = images.flush();
+        let focused = desk.focused_term();
+        if images_stale || landed || focused != images_focused {
+            images_focused = focused;
+            plan_images(&mut desk, &mut images, &vt);
+            images_stale = false;
         }
         // The outer terminal reports the mouse as the desk wants it now.
         let wanted = desk.reporting();
@@ -618,10 +618,20 @@ async fn run(
             }
         }
         // Woken by what happens, or when the desk has something due of
-        // itself (a terminal lost, to watch again).
-        let first = match desk.due() {
-            Some(due) => {
-                let wait = Duration::from_millis(due.0.saturating_sub(now().0));
+        // itself (a terminal lost, to watch again), an image is to go, or
+        // images wait to be sent with the next frame.
+        let desk_wait = desk
+            .due()
+            .map(|due| Duration::from_millis(due.0.saturating_sub(now().0)));
+        let images_wait = if images.waiting() {
+            Some(FRAME_EVERY)
+        } else {
+            images
+                .due()
+                .map(|due| due.saturating_duration_since(std::time::Instant::now()))
+        };
+        let first = match desk_wait.into_iter().chain(images_wait).min() {
+            Some(wait) => {
                 tokio::select! {
                     happened = rx.next() => happened,
                     () = tokio::time::sleep(wait) => Some(Happened::Due),
@@ -649,7 +659,12 @@ async fn run(
                     Vec::new()
                 }
                 // What is due is done as the next frame is made.
-                Happened::Terminal(_) | Happened::Due => Vec::new(),
+                Happened::Terminal(_) => Vec::new(),
+                // Images that are to go go as they are planned again.
+                Happened::Due => {
+                    images_stale = true;
+                    Vec::new()
+                }
                 Happened::InputEnded(why) => {
                     let _ = kept::write(&root, &desk.kept());
                     return Err(format!("the terminal's keys stopped coming: {why}"));
@@ -725,11 +740,10 @@ async fn run(
                     desk.files(asked, roots, found);
                     Vec::new()
                 }
-                Happened::Encoded(term, part, png) => {
-                    if showing_images == Some(term) {
-                        images.encoded(part, png.as_deref());
-                        show_images(&mut desk, &mut images, &vt, term);
-                    }
+                Happened::Encoded(job, png) => {
+                    images.encoded(job, png.as_deref());
+                    // A job's turn is free: the next part may start.
+                    images_stale = true;
                     Vec::new()
                 }
                 Happened::Shown(Shown::Screen {
@@ -738,11 +752,7 @@ async fn run(
                     screen,
                 }) => {
                     if desk.screen(term, attach, *screen) {
-                        if showing_images == Some(term) {
-                            show_images(&mut desk, &mut images, &vt, term);
-                        } else {
-                            desk.label_images(term);
-                        }
+                        images_stale = true;
                     }
                     Vec::new()
                 }
@@ -758,14 +768,14 @@ async fn run(
                 }) => desk.term_found(term, attach, ticket, found),
                 Happened::Shown(Shown::Pixels {
                     term,
-                    attach: _,
+                    attach,
                     part,
                     pixels,
                 }) => {
                     let tx = outside.tx.clone();
                     tokio::task::spawn_blocking(move || {
                         let png = pixels.as_ref().and_then(|p| outer::encode(p, part.1));
-                        let _ = tx.send(Happened::Encoded(term, part, png));
+                        let _ = tx.send(Happened::Encoded((term, attach, part), png));
                     });
                     Vec::new()
                 }

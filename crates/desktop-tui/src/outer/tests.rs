@@ -31,6 +31,32 @@ const PX: CellPx = CellPx {
     height: 20,
 };
 
+/// Terminal 1's screen through attachment 1, drawing `draws`.
+fn one(draws: &[ImageDraw]) -> [OnScreen<'_>; 1] {
+    [OnScreen {
+        term: TermId(1),
+        attach: 1,
+        images: draws,
+        cell_px: PX,
+    }]
+}
+
+/// `draw`'s part on that screen, to read and encode.
+fn job(draw: ImageDraw) -> Job {
+    (TermId(1), 1, (draw.key, draw.source))
+}
+
+/// The cells planned for that screen.
+fn cells(planned: Vec<(TermId, Vec<ImageCells>)>) -> Vec<ImageCells> {
+    planned.into_iter().next().map_or_else(Vec::new, |p| p.1)
+}
+
+/// Every image let go of: none left in the terminal for the next test.
+fn gone(images: &mut Images, at: Instant) {
+    images.plan(&[], at);
+    images.expire(at + KEEP);
+}
+
 /// A screen `cols` wide, its first row reading `text`.
 fn screen(cols: u16, rows: u16, text: &str) -> TermSnapshot {
     let blank_row = Row {
@@ -46,7 +72,7 @@ fn screen(cols: u16, rows: u16, text: &str) -> TermSnapshot {
         links: Vec::new(),
     };
     let mut snapshot = TermSnapshot {
-        term_id: core_schema::ids::TermId(1),
+        term_id: TermId(1),
         frame_no: 1,
         cols,
         rows,
@@ -135,19 +161,17 @@ fn an_image_is_sent_once_placed_per_size_and_deleted_when_long_gone() {
     let mut images = Images::new(Outer::Kitty);
     let t0 = Instant::now();
     let first = draw(1, (2, 1, 3, 2));
-    let (cells, encode) = images.plan(&[first], PX, t0);
-    assert_eq!(
-        (cells, encode),
-        (Vec::new(), vec![(first.key, first.source)])
-    );
+    let (planned, encode) = images.plan(&one(&[first]), t0);
+    assert_eq!((cells(planned), encode), (Vec::new(), vec![job(first)]));
     // Asked again before it is encoded: not again.
-    assert_eq!(images.plan(&[first], PX, t0).1, []);
-    images.encoded((first.key, first.source), Some(&[1, 2, 3]));
+    assert_eq!(images.plan(&one(&[first]), t0).1, []);
+    images.encoded(job(first), Some(&[1, 2, 3]));
+    assert!(images.flush());
     let sent = String::from_utf8(images.take_output()).unwrap();
     assert_eq!(sent, "\x1b_Ga=t,f=100,t=d,i=1,q=2,m=0;AQID\x1b\\");
-    let (cells, _) = images.plan(&[first], PX, t0);
+    let planned = cells(images.plan(&one(&[first]), t0).0);
     assert_eq!(
-        cells,
+        planned,
         [ImageCells::Placeholder {
             id: 1,
             placement: 1,
@@ -159,37 +183,40 @@ fn an_image_is_sent_once_placed_per_size_and_deleted_when_long_gone() {
     let placed = String::from_utf8(images.take_output()).unwrap();
     assert_eq!(placed, "\x1b_Ga=p,U=1,i=1,p=1,c=3,r=2,q=2\x1b\\");
     // The same size again: no new placement; another size: one more.
-    images.plan(&[first], PX, t0);
+    images.plan(&one(&[first]), t0);
     assert_eq!(images.take_output(), b"");
     let wider = draw(1, (0, 0, 6, 2));
-    images.plan(&[wider], PX, t0);
+    images.plan(&one(&[wider]), t0);
     assert!(
         String::from_utf8(images.take_output())
             .unwrap()
             .contains("p=2,c=6,r=2")
     );
     // Not drawn for a while: deleted.
-    images.plan(&[], PX, t0 + KEEP);
+    images.plan(&[], t0);
+    images.expire(t0 + KEEP);
     assert_eq!(images.take_output(), b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
 }
 
 #[test]
 fn a_large_image_goes_in_chunks_and_one_too_large_is_a_label() {
     let mut images = Images::new(Outer::Kitty);
+    let now = Instant::now();
     let big = draw(2, (0, 0, 2, 1));
-    images.plan(&[big], PX, Instant::now());
-    images.encoded((big.key, big.source), Some(&vec![0; 6000]));
+    images.plan(&one(&[big]), now);
+    images.encoded(job(big), Some(&vec![0; 6000]));
+    images.flush();
     let sent = String::from_utf8(images.take_output()).unwrap();
     assert_eq!(sent.matches("\x1b_G").count(), 2);
     assert!(sent.contains(",m=1;"));
     assert!(sent.contains("\x1b_Gq=2,m=0;"));
     let refused = draw(3, (0, 0, 2, 1));
-    images.plan(&[refused], PX, Instant::now());
-    images.encoded((refused.key, refused.source), None);
-    let (cells, encode) = images.plan(&[refused], PX, Instant::now());
+    images.plan(&one(&[refused]), now);
+    images.encoded(job(refused), None);
+    let (planned, encode) = images.plan(&one(&[refused]), now);
     assert_eq!(encode, []);
-    assert!(matches!(cells[..], [ImageCells::Label { .. }]));
-    images.clear();
+    assert!(matches!(cells(planned)[..], [ImageCells::Label { .. }]));
+    gone(&mut images, now);
     assert!(
         String::from_utf8(images.take_output())
             .unwrap()
@@ -274,12 +301,13 @@ fn each_part_is_its_own_image_and_old_ones_go_past_the_cap() {
     let whole = draw(4, (0, 0, 2, 1));
     let mut half = whole;
     half.source.width = 40;
-    let (_, encode) = images.plan(&[whole, half], PX, t0);
-    assert_eq!(encode, [(whole.key, whole.source), (half.key, half.source)]);
-    images.encoded((whole.key, whole.source), Some(&[1]));
-    images.encoded((half.key, half.source), Some(&[2]));
-    let (cells, _) = images.plan(&[whole, half], PX, t0);
-    let ids: Vec<u32> = cells
+    let (_, encode) = images.plan(&one(&[whole, half]), t0);
+    assert_eq!(encode, [job(whole), job(half)]);
+    images.encoded(job(whole), Some(&[1]));
+    images.encoded(job(half), Some(&[2]));
+    images.flush();
+    let planned = cells(images.plan(&one(&[whole, half]), t0).0);
+    let ids: Vec<u32> = planned
         .iter()
         .filter_map(|c| match c {
             ImageCells::Placeholder { id, .. } => Some(*id),
@@ -289,23 +317,27 @@ fn each_part_is_its_own_image_and_old_ones_go_past_the_cap() {
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
     images.take_output();
-    // Past the count, the least recently drawn goes.
+    // Past the count, those undrawn longest go: these two.
     for n in 0..SENT_COUNT {
         let mut other = draw(9, (0, 0, 2, 1));
         other.source.x = u32::try_from(n).unwrap();
         other.source.width = 1;
-        images.plan(&[other], PX, t0 + Duration::from_millis(1));
-        images.encoded((other.key, other.source), Some(&[3]));
+        let at = t0 + Duration::from_millis(1 + u64::try_from(n).unwrap());
+        images.plan(&one(&[other]), at);
+        images.encoded(job(other), Some(&[3]));
+        images.flush();
     }
     let out = String::from_utf8(images.take_output()).unwrap();
-    assert!(out.contains(&format!("a=d,d=I,i={},", ids[0])), "{out}");
-    images.clear();
+    for id in ids {
+        assert!(out.contains(&format!("a=d,d=I,i={id},")), "{out}");
+    }
+    gone(&mut images, t0 + Duration::from_secs(1));
     images.take_output();
 }
 
 /// More parts in view than the terminal keeps: the first, top to bottom
-/// and left to right, are sent once and stay, frame after frame; the rest
-/// are labels.
+/// and left to right, are sent once (two read at a time) and stay, frame
+/// after frame; the rest are labels.
 #[test]
 fn more_images_in_view_than_kept_show_the_same_ones_every_frame() {
     let mut images = Images::new(Outer::Kitty);
@@ -322,37 +354,41 @@ fn more_images_in_view_than_kept_show_the_same_ones_every_frame() {
         // Drawn in no particular order.
         .rev()
         .collect();
-    let (_, encode) = images.plan(&all, PX, t0);
-    assert_eq!(encode.len(), SENT_COUNT);
-    // The last row's are left out.
-    let first = |p: &Part| p.1.x;
-    assert!(
-        encode
-            .iter()
-            .all(|p| first(p) < u32::try_from(SENT_COUNT).unwrap())
-    );
-    for part in encode {
-        images.encoded(part, Some(&[1]));
+    let mut asked = Vec::new();
+    loop {
+        let (_, encode) = images.plan(&one(&all), t0);
+        assert!(encode.len() <= JOBS_AT_ONCE);
+        if encode.is_empty() {
+            break;
+        }
+        for part in encode {
+            asked.push(part);
+            images.encoded(part, Some(&[1]));
+        }
+        images.flush();
     }
+    assert_eq!(asked.len(), SENT_COUNT);
+    // The last row's are left out.
+    assert!(
+        asked
+            .iter()
+            .all(|p| p.2.1.x < u32::try_from(SENT_COUNT).unwrap())
+    );
     images.take_output();
-    // Placed once, then nothing more is written: nothing deleted, nothing
-    // sent again.
+    // Placed, then nothing more is written: nothing deleted, nothing sent
+    // again.
     for frame in 1..5 {
-        let (cells, encode) = images.plan(&all, PX, t0 + Duration::from_millis(frame));
+        let (planned, encode) = images.plan(&one(&all), t0 + Duration::from_millis(frame));
         assert_eq!(encode, []);
         let out = String::from_utf8(images.take_output()).unwrap();
-        if frame == 1 {
-            assert_eq!(out.matches("a=p,").count(), SENT_COUNT, "{out}");
-        } else {
-            assert_eq!(out, "", "frame {frame}");
-        }
-        let labels = cells
+        assert_eq!(out, "", "frame {frame}");
+        let labels = cells(planned)
             .iter()
             .filter(|c| matches!(c, ImageCells::Label { .. }))
             .count();
         assert_eq!(labels, extra);
     }
-    images.clear();
+    gone(&mut images, t0 + Duration::from_secs(1));
     images.take_output();
 }
 

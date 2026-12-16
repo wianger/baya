@@ -14,14 +14,20 @@
 //!   them.
 //! - Elsewhere, an image is a dim `[img 800×600]` on its blank cells, in a
 //!   box when it has room.
-//! - What a frame shows is the parts drawn top to bottom, left to right,
-//!   as many as fit in [`SENT_COUNT`] and [`SENT_BYTES`]: the same parts
-//!   for the same screen, never let go of while shown. The rest are
-//!   labels.
-//! - An image no longer drawn for [`KEEP`] is deleted from the terminal,
-//!   and past [`SENT_BYTES`] or [`SENT_COUNT`] the least recently drawn
-//!   that is not shown goes; every image sent is deleted when the desktop
-//!   ends, even in a panic.
+//! - Every shown terminal's images show, under one budget: the parts
+//!   drawn, the focused terminal's first, each screen's top to bottom,
+//!   left to right, as many as fit in [`SENT_COUNT`] and [`SENT_BYTES`];
+//!   the same parts for the same screens, never let go of while shown.
+//!   The rest are labels.
+//! - A part's pixels are read and encoded [`JOBS_AT_ONCE`] at a time, none
+//!   while [`QUEUED_BYTES`] wait to be sent; a frame sends up to
+//!   [`FRAME_BYTES`]. A part is checked to be still wanted (its terminal
+//!   shown through the same attachment, drawing the same part) as it is
+//!   queued and as it is sent; it shows once sent.
+//! - An image no shown screen has drawn for [`KEEP`] is deleted from the
+//!   terminal, on a wake of its own; one a still screen draws never is.
+//!   Past [`SENT_BYTES`] or [`SENT_COUNT`] the longest undrawn goes. Every
+//!   image sent is deleted when the desktop ends, even in a panic.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -30,7 +36,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use core_ports::{PixelFormat, TermPixels};
 use core_schema::bulk::image_fits;
-use core_schema::ids::ImageKey;
+use core_schema::ids::{ImageKey, TermId};
 use core_schema::term::{CellPx, CellRect, ImageDraw, ImageRect, Row, TermSnapshot};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -189,21 +195,6 @@ pub enum ImageCells {
 /// The IDs of the images in the terminal now, for the end.
 static SENT: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
-/// `images` as labels only, for a screen whose images are not sent: each
-/// says what is there.
-#[must_use]
-pub fn labels(images: &[ImageDraw]) -> Vec<ImageCells> {
-    images
-        .iter()
-        .filter(|d| d.is_valid())
-        .map(|draw| ImageCells::Label {
-            clip: draw.clip,
-            width: draw.image_width,
-            height: draw.image_height,
-        })
-        .collect()
-}
-
 /// What deletes every image sent: for the end, panics included (it never
 /// waits on a lock a panic may hold).
 #[must_use]
@@ -219,23 +210,65 @@ fn delete(id: u32) -> Vec<u8> {
     format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").into_bytes()
 }
 
-struct Sent {
-    id: u32,
-    seen: Instant,
-    bytes: usize,
+/// A part of an image as one shown terminal's attachment draws it: its
+/// terminal, attachment, image key and crop.
+type Which = (TermId, u64, ImageKey, [u32; 4]);
+
+/// A part to read the pixels of and encode, for [`Images::encoded`].
+pub type Job = (TermId, u64, Part);
+
+/// One shown terminal's screen, as [`Images::plan`] takes it.
+#[derive(Clone, Copy, Debug)]
+pub struct OnScreen<'a> {
+    pub term: TermId,
+    pub attach: u64,
+    pub images: &'a [ImageDraw],
+    pub cell_px: CellPx,
 }
 
-/// The images of the watched terminal on the outer one.
+/// The most parts whose pixels are read and encoded at once: more wait,
+/// as labels, for a turn.
+pub const JOBS_AT_ONCE: usize = 2;
+/// The most PNG bytes encoded and waiting to be sent: past it no job is
+/// started.
+pub const QUEUED_BYTES: usize = 16 << 20;
+/// The most PNG bytes one frame sends (one image at least): the rest go
+/// with the next frames, so keys and screens never wait long behind them.
+pub const FRAME_BYTES: usize = 2 << 20;
+
+struct Sent {
+    id: u32,
+    bytes: usize,
+    /// Since when no shown screen draws it; `None` while one does.
+    unreferenced: Option<Instant>,
+}
+
+/// An image encoded, waiting for a frame to send it.
+struct Queued {
+    which: Which,
+    id: u32,
+    png_bytes: usize,
+    out: Vec<u8>,
+}
+
+/// The images of every shown terminal on the outer one, under one budget.
 pub struct Images {
     outer: Outer,
-    sent: HashMap<(ImageKey, [u32; 4]), Sent>,
+    /// In the terminal: only these are placed.
+    sent: HashMap<Which, Sent>,
     sent_bytes: usize,
-    encoding: HashSet<(ImageKey, [u32; 4])>,
+    /// Encoded, to send.
+    queued: std::collections::VecDeque<Queued>,
+    queued_bytes: usize,
+    /// Being read and encoded.
+    jobs: HashSet<Which>,
     /// Too large, or not to be read: shown as labels.
-    refused: HashSet<ImageKey>,
-    placements: HashMap<(ImageKey, [u32; 4], u16, u16), u32>,
-    /// The parts the last frame shows.
-    shown: HashSet<(ImageKey, [u32; 4])>,
+    refused: HashSet<(TermId, u64, ImageKey)>,
+    placements: HashMap<(Which, u16, u16), u32>,
+    /// The parts the last plan shows.
+    shown: HashSet<Which>,
+    /// Sent since the last plan: it places them.
+    landed: bool,
     next_id: u32,
     next_placement: u32,
     out: Vec<u8>,
@@ -246,6 +279,8 @@ impl std::fmt::Debug for Images {
         f.debug_struct("Images")
             .field("outer", &self.outer)
             .field("sent", &self.sent.len())
+            .field("queued", &self.queued.len())
+            .field("jobs", &self.jobs.len())
             .finish_non_exhaustive()
     }
 }
@@ -257,92 +292,130 @@ impl Images {
             outer,
             sent: HashMap::new(),
             sent_bytes: 0,
-            encoding: HashSet::new(),
+            queued: std::collections::VecDeque::new(),
+            queued_bytes: 0,
+            jobs: HashSet::new(),
             refused: HashSet::new(),
             placements: HashMap::new(),
             shown: HashSet::new(),
+            landed: false,
             next_id: 0,
             next_placement: 0,
             out: Vec::new(),
         }
     }
 
-    /// The cells of `images`, drawn on cells `cell_px` big, and the parts
-    /// to encode for [`Images::encoded`] before they can show.
+    /// The cells of each of `screens`' images, the first screens' first,
+    /// and the parts to read and encode for [`Images::encoded`]: no more
+    /// than [`JOBS_AT_ONCE`] at once, none while [`QUEUED_BYTES`] wait.
+    /// A part shows once it is sent, its cells left as they are until
+    /// then; one not to be shown is a label.
     pub fn plan(
         &mut self,
-        images: &[ImageDraw],
-        cell_px: CellPx,
+        screens: &[OnScreen<'_>],
         now: Instant,
-    ) -> (Vec<ImageCells>, Vec<Part>) {
-        let (mut cells, mut encode) = (Vec::new(), Vec::new());
-        self.shown = self.to_show(images);
-        for draw in images.iter().filter(|d| d.is_valid()) {
-            let label = ImageCells::Label {
-                clip: draw.clip,
-                width: draw.image_width,
-                height: draw.image_height,
-            };
-            let (key, rect) = part_of(draw);
-            if !self.shown.contains(&(key, rect_key(rect))) {
-                cells.push(label);
-                continue;
-            }
-            let Some(sent) = self.sent.get_mut(&(key, rect_key(rect))) else {
-                if self.encoding.insert((key, rect_key(rect))) {
-                    encode.push((key, rect));
-                }
-                continue;
-            };
-            sent.seen = now;
-            let id = sent.id;
-            match self.placement(draw, id, cell_px) {
-                Some((placement, col, row)) => cells.push(ImageCells::Placeholder {
-                    id,
-                    placement,
-                    col,
-                    row,
+    ) -> (Vec<(TermId, Vec<ImageCells>)>, Vec<Job>) {
+        self.landed = false;
+        self.shown = self.to_show(screens);
+        let mut planned = Vec::new();
+        let mut jobs = Vec::new();
+        for screen in screens {
+            let mut cells = Vec::new();
+            for draw in screen.images.iter().filter(|d| d.is_valid()) {
+                let label = ImageCells::Label {
                     clip: draw.clip,
-                }),
-                None => cells.push(label),
+                    width: draw.image_width,
+                    height: draw.image_height,
+                };
+                let (key, rect) = part_of(draw);
+                let which = (screen.term, screen.attach, key, rect_key(rect));
+                if !self.shown.contains(&which) {
+                    cells.push(label);
+                    continue;
+                }
+                // Wanted and not yet sent: nothing drawn meanwhile, so
+                // that no label flashes before it.
+                let Some(sent) = self.sent.get(&which) else {
+                    if self.jobs.len() < JOBS_AT_ONCE
+                        && self.queued_bytes < QUEUED_BYTES
+                        && !self.queued.iter().any(|q| q.which == which)
+                        && self.jobs.insert(which)
+                    {
+                        jobs.push((screen.term, screen.attach, (key, rect)));
+                    }
+                    continue;
+                };
+                let id = sent.id;
+                match self.placement(which, draw, id, screen.cell_px) {
+                    Some((placement, col, row)) => cells.push(ImageCells::Placeholder {
+                        id,
+                        placement,
+                        col,
+                        row,
+                        clip: draw.clip,
+                    }),
+                    None => cells.push(label),
+                }
+            }
+            planned.push((screen.term, cells));
+        }
+        // Referenced while shown; the clock of the rest starts now.
+        for (which, sent) in &mut self.sent {
+            if self.shown.contains(which) {
+                sent.unreferenced = None;
+            } else {
+                sent.unreferenced.get_or_insert(now);
             }
         }
-        self.forget(now);
+        // Waiting to be sent and no longer wanted: never sent.
+        self.drop_unwanted_queue();
+        self.expire(now);
         self.trim(None);
-        (cells, encode)
+        (planned, jobs)
     }
 
-    /// The parts of `images` to show: top to bottom, left to right, while
-    /// the terminal keeps them all.
-    fn to_show(&self, images: &[ImageDraw]) -> HashSet<(ImageKey, [u32; 4])> {
+    /// The parts of `screens` to show: theirs in order, each top to bottom,
+    /// left to right, while the terminal keeps them all.
+    fn to_show(&self, screens: &[OnScreen<'_>]) -> HashSet<Which> {
         let mut shown = HashSet::new();
         if self.outer == Outer::Text {
             return shown;
         }
-        let mut order: Vec<&ImageDraw> = images
-            .iter()
-            .filter(|d| d.is_valid() && !self.refused.contains(&d.key))
-            .collect();
-        order.sort_by_key(|d| (d.clip.row, d.clip.col));
         let mut bytes = 0;
-        for draw in order {
-            let (key, rect) = part_of(draw);
-            let which = (key, rect_key(rect));
-            if shown.contains(&which) {
-                continue;
+        for screen in screens {
+            let mut order: Vec<&ImageDraw> = screen
+                .images
+                .iter()
+                .filter(|d| {
+                    d.is_valid() && !self.refused.contains(&(screen.term, screen.attach, d.key))
+                })
+                .collect();
+            order.sort_by_key(|d| (d.clip.row, d.clip.col));
+            for draw in order {
+                let (key, rect) = part_of(draw);
+                let which = (screen.term, screen.attach, key, rect_key(rect));
+                if shown.contains(&which) {
+                    continue;
+                }
+                if shown.len() == SENT_COUNT || bytes > SENT_BYTES {
+                    return shown;
+                }
+                shown.insert(which);
+                bytes += self.sent.get(&which).map_or(0, |s| s.bytes);
             }
-            if shown.len() == SENT_COUNT || bytes > SENT_BYTES {
-                break;
-            }
-            shown.insert(which);
-            bytes += self.sent.get(&which).map_or(0, |s| s.bytes);
         }
         shown
     }
 
     /// The placement of `draw`'s size and part, made if new; and its top
     /// left cell. `None` past what placeholders can address.
-    fn placement(&mut self, draw: &ImageDraw, id: u32, px: CellPx) -> Option<(u32, i32, i32)> {
+    fn placement(
+        &mut self,
+        which: Which,
+        draw: &ImageDraw,
+        id: u32,
+        px: CellPx,
+    ) -> Option<(u32, i32, i32)> {
         let (cw, ch) = (i64::from(px.width.max(1)), i64::from(px.height.max(1)));
         let (x, y) = (i64::from(draw.x), i64::from(draw.y));
         let col = x.div_euclid(cw);
@@ -354,13 +427,12 @@ impl Images {
             return None;
         }
         let (cols, rows) = (u16::try_from(cols).ok()?, u16::try_from(rows).ok()?);
-        let which = (draw.key, rect_key(draw.source), cols, rows);
-        let placement = if let Some(p) = self.placements.get(&which) {
+        let placement = if let Some(p) = self.placements.get(&(which, cols, rows)) {
             *p
         } else {
             self.next_placement = next_id(self.next_placement);
             let p = self.next_placement;
-            self.placements.insert(which, p);
+            self.placements.insert((which, cols, rows), p);
             self.out.extend(
                 format!("\x1b_Ga=p,U=1,i={id},p={p},c={cols},r={rows},q=2\x1b\\").into_bytes(),
             );
@@ -373,20 +445,26 @@ impl Images {
         ))
     }
 
-    /// `part` encoded as `png`, or `None` when it will not be: sent now.
-    pub fn encoded(&mut self, (key, rect): Part, png: Option<&[u8]>) {
-        let which = (key, rect_key(rect));
-        if !self.encoding.remove(&which) {
+    /// `job`'s part encoded as `png`, or `None` when it will not be:
+    /// queued to send, if it is still wanted (its terminal shown through
+    /// the same attachment, drawing the same part).
+    pub fn encoded(&mut self, (term, attach, (key, rect)): Job, png: Option<&[u8]>) {
+        let which = (term, attach, key, rect_key(rect));
+        if !self.jobs.remove(&which) {
             return;
         }
         let Some(png) = png else {
-            self.refused.insert(key);
+            self.refused.insert((term, attach, key));
             return;
         };
+        if !self.shown.contains(&which) {
+            return;
+        }
         self.next_id = next_id(self.next_id);
         let id = self.next_id;
         let data = base64::engine::general_purpose::STANDARD.encode(png);
         let chunks: Vec<&[u8]> = data.as_bytes().chunks(4096).collect();
+        let mut out = Vec::with_capacity(data.len() + chunks.len() * 32);
         for (i, chunk) in chunks.iter().enumerate() {
             let more = u8::from(i + 1 < chunks.len());
             let keys = if i == 0 {
@@ -394,34 +472,116 @@ impl Images {
             } else {
                 format!("q=2,m={more}")
             };
-            self.out.extend(format!("\x1b_G{keys};").into_bytes());
-            self.out.extend_from_slice(chunk);
-            self.out.extend_from_slice(b"\x1b\\");
+            out.extend(format!("\x1b_G{keys};").into_bytes());
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(b"\x1b\\");
         }
-        SENT.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id);
-        self.sent.insert(
+        self.queued_bytes += png.len();
+        self.queued.push_back(Queued {
             which,
-            Sent {
-                id,
-                seen: Instant::now(),
-                bytes: png.len(),
-            },
-        );
-        self.sent_bytes += png.len();
-        self.trim(Some(which));
+            id,
+            png_bytes: png.len(),
+            out,
+        });
     }
 
-    /// Lets the least recently drawn go while past [`SENT_BYTES`] or
+    /// Sends what waits, up to [`FRAME_BYTES`] (one image at least), each
+    /// only if it is still wanted; true when any was sent, to be placed
+    /// by the next plan.
+    pub fn flush(&mut self) -> bool {
+        self.drop_unwanted_queue();
+        let mut budget = FRAME_BYTES;
+        let mut sent_any = false;
+        while let Some(queued) = self.queued.pop_front() {
+            if sent_any && queued.out.len() > budget {
+                self.queued.push_front(queued);
+                break;
+            }
+            self.queued_bytes -= queued.png_bytes;
+            budget = budget.saturating_sub(queued.out.len());
+            self.out.extend(queued.out);
+            SENT.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(queued.id);
+            self.sent.insert(
+                queued.which,
+                Sent {
+                    id: queued.id,
+                    bytes: queued.png_bytes,
+                    unreferenced: None,
+                },
+            );
+            self.sent_bytes += queued.png_bytes;
+            self.trim(Some(queued.which));
+            sent_any = true;
+        }
+        self.landed |= sent_any;
+        sent_any
+    }
+
+    /// Whether images were sent that no plan has placed yet.
+    #[must_use]
+    pub const fn landed(&self) -> bool {
+        self.landed
+    }
+
+    /// Whether more waits to be sent: another frame is wanted.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    fn drop_unwanted_queue(&mut self) {
+        let shown = &self.shown;
+        let mut freed = 0;
+        self.queued.retain(|q| {
+            let keep = shown.contains(&q.which);
+            if !keep {
+                freed += q.png_bytes;
+            }
+            keep
+        });
+        self.queued_bytes -= freed;
+    }
+
+    /// When the next image no shown screen draws is due to go.
+    #[must_use]
+    pub fn due(&self) -> Option<Instant> {
+        self.sent
+            .values()
+            .filter_map(|s| s.unreferenced)
+            .min()
+            .map(|since| since + KEEP)
+    }
+
+    /// Deletes what no shown screen has drawn for [`KEEP`]; an image a
+    /// screen still draws never goes, however long it stays still.
+    pub fn expire(&mut self, now: Instant) {
+        let old: Vec<Which> = self
+            .sent
+            .iter()
+            .filter(|(_, s)| {
+                s.unreferenced
+                    .is_some_and(|t| now.duration_since(t) >= KEEP)
+            })
+            .map(|(w, _)| *w)
+            .collect();
+        for which in old {
+            self.drop_image(which);
+        }
+    }
+
+    /// Lets the longest unreferenced go while past [`SENT_BYTES`] or
     /// [`SENT_COUNT`], sparing what is shown and `fresh`.
-    fn trim(&mut self, fresh: Option<(ImageKey, [u32; 4])>) {
+    fn trim(&mut self, fresh: Option<Which>) {
         while self.sent_bytes > SENT_BYTES || self.sent.len() > SENT_COUNT {
             let oldest = self
                 .sent
                 .iter()
                 .filter(|(w, _)| Some(**w) != fresh && !self.shown.contains(*w))
-                .min_by_key(|(_, s)| s.seen)
+                // Unreferenced longest first; one just sent, not yet
+                // planned, last.
+                .min_by_key(|(_, s)| (s.unreferenced.is_none(), s.unreferenced))
                 .map(|(w, _)| *w);
             let Some(oldest) = oldest else {
                 return;
@@ -430,20 +590,7 @@ impl Images {
         }
     }
 
-    /// Deletes what has not been drawn for [`KEEP`].
-    fn forget(&mut self, now: Instant) {
-        let old: Vec<(ImageKey, [u32; 4])> = self
-            .sent
-            .iter()
-            .filter(|(_, s)| now.duration_since(s.seen) >= KEEP)
-            .map(|(w, _)| *w)
-            .collect();
-        for which in old {
-            self.drop_image(which);
-        }
-    }
-
-    fn drop_image(&mut self, which: (ImageKey, [u32; 4])) {
+    fn drop_image(&mut self, which: Which) {
         if let Some(sent) = self.sent.remove(&which) {
             self.sent_bytes -= sent.bytes;
             self.out.extend(delete(sent.id));
@@ -451,18 +598,7 @@ impl Images {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&sent.id);
         }
-        self.placements.retain(|(k, r, ..), _| (*k, *r) != which);
-    }
-
-    /// Another terminal is watched: every image goes.
-    pub fn clear(&mut self) {
-        let all: Vec<(ImageKey, [u32; 4])> = self.sent.keys().copied().collect();
-        for which in all {
-            self.drop_image(which);
-        }
-        self.encoding.clear();
-        self.refused.clear();
-        self.shown.clear();
+        self.placements.retain(|(w, ..), _| *w != which);
     }
 
     /// What to write to the terminal before the next frame.

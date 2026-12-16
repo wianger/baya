@@ -2326,18 +2326,38 @@ impl Desk {
     }
 
     /// Its images said by name: they show in the focused terminal only.
-    pub fn label_images(&mut self, term: TermId) {
-        if let Some(shell) = self.screens.get_mut(&term) {
-            shell.images = shell
-                .screen
-                .as_ref()
-                .map_or_else(Vec::new, |s| crate::outer::labels(&s.images));
-        }
+    /// The screens whose images show: each drawn in a shown pane through
+    /// its attachment, the focused terminal's first.
+    #[must_use]
+    pub fn image_screens(&self) -> Vec<crate::outer::OnScreen<'_>> {
+        let focused = self.focused_term();
+        let mut shells: Vec<&Shell> = self
+            .screens
+            .values()
+            .filter(|s| s.shown && s.drawn && s.screen.is_some())
+            .collect();
+        shells.sort_by_key(|s| Some(s.term) != focused);
+        shells
+            .into_iter()
+            .filter_map(|s| {
+                let screen = s.screen.as_ref()?;
+                Some(crate::outer::OnScreen {
+                    term: s.term,
+                    attach: s.attach,
+                    images: &screen.images,
+                    cell_px: screen.cell_px,
+                })
+            })
+            .collect()
     }
 
-    pub fn screen_images(&mut self, term: TermId, images: Vec<crate::outer::ImageCells>) {
-        if let Some(shell) = self.screens.get_mut(&term) {
-            shell.images = images;
+    /// The images planned for each screen in `planned`; every other
+    /// screen's go, as none of them is drawn with its own.
+    pub fn images_planned(&mut self, planned: Vec<(TermId, Vec<crate::outer::ImageCells>)>) {
+        let mut planned: BTreeMap<TermId, Vec<crate::outer::ImageCells>> =
+            planned.into_iter().collect();
+        for (term, shell) in &mut self.screens {
+            shell.images = planned.remove(term).unwrap_or_default();
         }
     }
 
