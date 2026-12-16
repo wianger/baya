@@ -188,6 +188,8 @@ async fn a_phone_imports_what_an_agent_keeps() {
     assert_eq!(why.why, Refused::NoSuchSession, "{}", why.detail);
 
     narrowed_imports(&mut phone).await;
+
+    imported_anew(&mut phone, session).await;
 }
 
 /// Narrowed to a directory, an import is checked against that listing:
@@ -206,4 +208,37 @@ async fn narrowed_imports(phone: &mut Phone) {
         phone.ask(narrowed("kept-3", "/elsewhere")).await,
         Reply::Refused(_) | Reply::Created { .. }
     ));
+}
+
+/// Deleted, an imported session is imported anew: another session.
+async fn imported_anew(phone: &mut Phone, session: core_schema::ids::SessionId) {
+    let shutdown = Request::Command {
+        session,
+        command: core_schema::control::SessionCommand::Shutdown,
+    };
+    assert_eq!(phone.ask(shutdown).await, Reply::Done);
+    support::phone::until(phone, session, |s| {
+        s.liveness == core_schema::collab::Liveness::Dead
+    })
+    .await;
+    assert!(matches!(
+        phone
+            .ask(Request::Delete {
+                session,
+                stop_shells: Vec::new()
+            })
+            .await,
+        Reply::Deleted(_)
+    ));
+    let Reply::Created { session: again } = phone
+        .ask(Request::Import {
+            agent: "echo".to_owned(),
+            agent_session: "kept-1".to_owned(),
+            only: None,
+        })
+        .await
+    else {
+        panic!("not imported again");
+    };
+    assert_ne!(again, session);
 }

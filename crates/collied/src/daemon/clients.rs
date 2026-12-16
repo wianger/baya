@@ -235,13 +235,15 @@ where
     /// One update of a session runs at a time: one asked for meanwhile
     /// runs after it.
     pub(super) fn index_session(&mut self, session: SessionId) {
-        if let Some(again) = self.indexing.get_mut(&session) {
-            *again = true;
+        if self.deleted.contains(&session) {
             return;
         }
-        self.indexing.insert(session, false);
+        if let Some(indexing) = self.indexing.get_mut(&session) {
+            indexing.again = true;
+            return;
+        }
         let (root, index, msgs) = (self.root.clone(), self.index.clone(), self.msgs.clone());
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let updated = async {
                 let store = store_sqlite::SqliteEventStore::open(
                     &root,
@@ -258,11 +260,13 @@ where
             }
             let _ = msgs.send(Msg::Indexed(session));
         });
+        self.indexing
+            .insert(session, Indexing { again: false, task });
     }
 
     /// An update of `session`'s index finished.
     pub(super) fn indexed(&mut self, session: SessionId) {
-        if self.indexing.remove(&session) == Some(true) {
+        if self.indexing.remove(&session).is_some_and(|i| i.again) {
             self.index_session(session);
         }
     }
@@ -672,8 +676,31 @@ where
                 Err(why) => return Reply::Refused(Refusal::other(why)),
             }
         }
-        if let Err(e) = self.root.remove_session(session) {
-            return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
+        // An update of its index under way finishes first, so that it
+        // cannot put the session back once it is gone.
+        if let Some(indexing) = self.indexing.remove(&session) {
+            let _ = indexing.task.await;
+        }
+        // Out of the index first: if that fails, nothing is deleted.
+        match self.index.remove_session(session).await {
+            Ok(()) | Err(PortError::NotFound) => {}
+            Err(e) => {
+                return Reply::Refused(Refusal::other(format!(
+                    "its index entry cannot be removed: {e}"
+                )));
+            }
+        }
+        self.deleted.insert(session);
+        self.imported.retain(|_, s| *s != session);
+        // A reader (a client being sent its events) holds the log a moment;
+        // on Windows it cannot be removed until it lets go.
+        let tried = Instant::now();
+        while let Err(e) = self.root.remove_session(session) {
+            if tried.elapsed() >= LOG_HELD {
+                // At the next start the index is caught up with the log kept.
+                return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let workspace: Workspace = member.workspace.clone();
         if workspace.mode == WorkspaceMode::Snapshot {
@@ -687,10 +714,6 @@ where
             .join(format!("{}.log", hex(&session.0)));
         let _ = std::fs::remove_file(crate::launch::previous_log(&worker_log));
         let _ = std::fs::remove_file(worker_log);
-        match self.index.remove_session(session).await {
-            Ok(()) | Err(PortError::NotFound) => {}
-            Err(e) => log(&format!("removing {} from the index: {e}", hex(&session.0))),
-        }
         let run = self.members.remove(&session).and_then(|m| m.run);
         self.rows.remove(&session);
         self.dead.remove(&session);
@@ -745,6 +768,16 @@ where
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
     }
+}
+
+/// How long a delete waits for readers of a session's log to let go.
+const LOG_HELD: Duration = Duration::from_secs(3);
+
+/// An update of a session's index under way.
+pub(super) struct Indexing {
+    /// Another is asked for once it is done.
+    pub(super) again: bool,
+    pub(super) task: tokio::task::JoinHandle<()>,
 }
 
 /// Removes a snapshot's worktree, or at least its directory.

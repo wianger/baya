@@ -238,7 +238,10 @@ async fn shut_resume_delete(
         phone
             .notice(|n| matches!(n, Notice::SessionGone(s) if *s == session).then_some(()))
             .await;
-    }
+    } // Out of the index too, for good.
+    let index = store_sqlite::SqliteIndexStore::open(&store_sqlite::StoreRoot::new(root)).unwrap();
+    let indexed = core_ports::IndexStore::sessions(&index).await.unwrap();
+    assert!(indexed.iter().all(|e| e.id != session));
 }
 
 /// `session`'s log as if it had run, working in `path` in `mode`, under

@@ -51,12 +51,12 @@ fn kept() -> Kept {
 }
 
 fn ask(protocol: Protocol, logs: Arc<Mutex<Vec<Log>>>, agent_session: &str) -> Ask {
-    ask_marked(protocol, logs, agent_session, None)
+    ask_marked(protocol, (logs, Arc::default()), agent_session, None)
 }
 
 fn ask_marked(
     protocol: Protocol,
-    logs: Arc<Mutex<Vec<Log>>>,
+    (logs, agents): (Arc<Mutex<Vec<Log>>>, support::Agents),
     agent_session: &str,
     replay_marks: Option<u8>,
 ) -> Ask {
@@ -67,7 +67,7 @@ fn ask_marked(
     };
     Ask {
         link: LinkConfig {
-            agent: support::connector(protocol, Arc::new(script), logs, Arc::default()),
+            agent: support::connector(protocol, Arc::new(script), logs, agents),
             cwd: std::env::temp_dir(),
             dirs: vec!["/w/also".into()],
             open: Open::Import,
@@ -98,8 +98,14 @@ async fn a_history_becomes_a_sessions_first_events() {
         let clock = ManualClock::new(UnixMillis(1_000));
         let blobs = MemBlobStore::new(clock.clone());
         let logs = Arc::default();
+        let agents: support::Agents = Arc::default();
         let imported = import(
-            ask(protocol, Arc::clone(&logs), "theirs"),
+            ask_marked(
+                protocol,
+                (Arc::clone(&logs), Arc::clone(&agents)),
+                "theirs",
+                None,
+            ),
             &blobs,
             &clock,
             Arc::new(SeqRng::new(7)),
@@ -155,6 +161,11 @@ async fn a_history_becomes_a_sessions_first_events() {
         assert!(imported.meta.next_seq.0 > *seqs.last().unwrap());
 
         // The last connection's: a v1 agent is probed as v2 first.
+        // Each fake agent's log is in once its task is done.
+        let done: Vec<_> = std::mem::take(&mut *agents.lock().unwrap());
+        for agent in done {
+            agent.await.unwrap();
+        }
         let logs = logs.lock().unwrap();
         let log = logs.last().unwrap();
         assert_eq!(log.resumed, vec![s("theirs")], "{protocol:?}");
@@ -188,7 +199,12 @@ async fn a_replay_not_marked_complete_once_is_not_imported() {
         let clock = ManualClock::new(UnixMillis(1_000));
         let blobs = MemBlobStore::new(clock.clone());
         let failed = import(
-            ask_marked(Protocol::V2, Arc::default(), "theirs", Some(marks)),
+            ask_marked(
+                Protocol::V2,
+                (Arc::default(), Arc::default()),
+                "theirs",
+                Some(marks),
+            ),
             &blobs,
             &clock,
             Arc::new(SeqRng::new(7)),

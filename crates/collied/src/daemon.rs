@@ -644,7 +644,10 @@ pub struct Daemon<I> {
     dirty: BTreeSet<SessionId>,
     /// Sessions whose index is being updated, and whether it must be
     /// again once that is done.
-    indexing: BTreeMap<SessionId, bool>,
+    indexing: BTreeMap<SessionId, clients::Indexing>,
+    /// Sessions deleted while this daemon runs: none is indexed again
+    /// (IDs are never reused).
+    deleted: BTreeSet<SessionId>,
     /// The agent sessions being imported, as `(agent, agent session)`:
     /// one import of each at a time.
     importing: BTreeSet<(String, String)>,
@@ -808,6 +811,7 @@ pub async fn open<I>(
         sent: BTreeMap::new(),
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
+        deleted: BTreeSet::new(),
         importing: BTreeSet::new(),
         imported: BTreeMap::new(),
         reserved: BTreeMap::new(),
