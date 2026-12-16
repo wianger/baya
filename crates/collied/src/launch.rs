@@ -140,6 +140,41 @@ pub struct Launch {
     pub hc: PathBuf,
 }
 
+/// A worker's log past this many bytes is kept as `<session>.log.prev`
+/// (the one kept before goes) and a new one begun: at most twice this.
+pub const WORKER_LOG_KEPT: u64 = 512 << 10;
+
+/// The log of a worker about to start at `path`: what earlier workers
+/// wrote stays, each launch headed by the time it began; past
+/// [`WORKER_LOG_KEPT`] the log moves to `.prev` first.
+///
+/// # Errors
+/// It cannot be opened or written.
+pub fn worker_log(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::Write as _;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= WORKER_LOG_KEPT) {
+        std::fs::rename(path, previous_log(path))?;
+    }
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    writeln!(log, "--- collie: worker launched at unix ms {now} ---")?;
+    Ok(log)
+}
+
+/// Where `log` is kept once it is past [`WORKER_LOG_KEPT`].
+#[must_use]
+pub fn previous_log(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".prev");
+    PathBuf::from(name)
+}
+
 /// Starts the worker; its stderr goes to `logs/workers/<session>.log`.
 ///
 /// # Errors
@@ -149,8 +184,7 @@ pub fn start(launch: &Launch, workspace: &Workspace) -> Result<tokio::process::C
     let logs = launch.root.join("logs").join("workers");
     std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
     let log_path = logs.join(format!("{id}.log"));
-    let log =
-        std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let log = worker_log(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let mode = match workspace.mode {
         WorkspaceMode::Direct => "direct",
         WorkspaceMode::Worktree => "worktree",
@@ -413,4 +447,112 @@ pub async fn import(launch: &Launch, listed: &AgentSession) -> Result<(), String
     )
     .await
     .map(drop)
+}
+
+/// `path` as the file system resolves it (links followed, `.` and `..`
+/// gone); of a path no longer there, its nearest ancestor that is, the
+/// rest as written with `.` and `..` resolved.
+#[must_use]
+pub fn canonical(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut written = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                written.pop();
+            }
+            other => written.push(other),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut base = written.as_path();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(base) {
+            real.extend(rest.iter().rev());
+            return real;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return written,
+        }
+    }
+}
+
+/// Which of `paths` lie in `dir` or inside it, by [`canonical`] paths.
+#[must_use]
+pub fn inside<T: Copy>(dir: &Path, paths: &[(T, PathBuf)]) -> Vec<T> {
+    let dir = canonical(dir);
+    paths
+        .iter()
+        .filter(|(_, path)| canonical(path).starts_with(&dir))
+        .map(|(who, _)| *who)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WORKER_LOG_KEPT, inside, previous_log, worker_log};
+
+    #[test]
+    fn a_workers_log_keeps_earlier_launches_and_moves_aside_once_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.log");
+        std::fs::write(&path, "first worker's words\n").unwrap();
+        drop(worker_log(&path).unwrap());
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.starts_with("first worker's words\n--- collie: worker launched"));
+        // Long: kept aside, the one kept before it gone; a new log begun.
+        std::fs::write(previous_log(&path), "older").unwrap();
+        let long = vec![b'x'; usize::try_from(WORKER_LOG_KEPT).unwrap()];
+        std::fs::write(&path, &long).unwrap();
+        drop(worker_log(&path).unwrap());
+        assert_eq!(std::fs::read(previous_log(&path)).unwrap(), long);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("--- collie: worker launched")
+        );
+    }
+    use std::path::PathBuf;
+
+    #[test]
+    fn inside_is_by_the_paths_the_file_system_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("snap");
+        std::fs::create_dir_all(snap.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("snapshot")).unwrap();
+        let paths = vec![
+            (1, snap.clone()),
+            (2, snap.join("sub").join("..").join("sub")),
+            // A name that only starts the same is not inside.
+            (3, dir.path().join("snapshot")),
+            // Gone already: as written, `..` resolved.
+            (4, snap.join("gone").join("..").join("gone2")),
+            (5, dir.path().join("elsewhere")),
+        ];
+        #[cfg(unix)]
+        let paths = {
+            let mut paths = paths;
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&snap, &link).unwrap();
+            paths.push((6, link.join("sub")));
+            paths
+        };
+        let mut found = inside(&snap, &paths);
+        found.sort_unstable();
+        #[cfg(unix)]
+        assert_eq!(found, [1, 2, 4, 6]);
+        #[cfg(not(unix))]
+        assert_eq!(found, [1, 2, 4]);
+        // Through its own trailing separator, the same.
+        let mut trailing = PathBuf::from(format!("{}/", snap.display()));
+        trailing.push("");
+        assert_eq!(inside(&trailing, &paths).len(), found.len());
+    }
 }

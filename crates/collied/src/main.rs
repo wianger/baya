@@ -426,6 +426,7 @@ fn main() -> ExitCode {
             root,
             scan_every: SCAN_EVERY,
             worker,
+            launch_timeout: daemon::LAUNCH_TIMEOUT,
         };
         let (reports, mut seen) = tokio::sync::mpsc::unbounded_channel();
         let daemon = match daemon::open(LocalIpc, settings, reports.clone()).await {

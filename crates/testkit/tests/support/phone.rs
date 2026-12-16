@@ -58,19 +58,26 @@ pub(crate) async fn held_daemon(
     hc: HcCommand,
     screen: Option<testkit::FakeScreenBackend>,
 ) -> (DeviceId, daemon::Handle, Reports, Run) {
+    tuned_daemon(root, hc, screen, |_| {}).await
+}
+
+/// As [`held_daemon`], its settings first `tune`d.
+pub(crate) async fn tuned_daemon(
+    root: &std::path::Path,
+    hc: HcCommand,
+    screen: Option<testkit::FakeScreenBackend>,
+    tune: impl FnOnce(&mut Settings),
+) -> (DeviceId, daemon::Handle, Reports, Run) {
     let (reports, seen) = tokio::sync::mpsc::unbounded_channel();
-    let daemon = daemon::open(
-        LocalIpc,
-        Settings {
-            host: DeviceId::from_static("host1"),
-            root: root.to_owned(),
-            scan_every: Duration::from_millis(200),
-            worker: super::bin("acp-worker"),
-        },
-        reports,
-    )
-    .await
-    .unwrap();
+    let mut settings = Settings {
+        host: DeviceId::from_static("host1"),
+        root: root.to_owned(),
+        scan_every: Duration::from_millis(200),
+        worker: super::bin("acp-worker"),
+        launch_timeout: daemon::LAUNCH_TIMEOUT,
+    };
+    tune(&mut settings);
+    let daemon = daemon::open(LocalIpc, settings, reports).await.unwrap();
     let daemon = match screen {
         Some(backend) => daemon.with_screen(collied::screen::Screens::spawn(backend)),
         None => daemon,

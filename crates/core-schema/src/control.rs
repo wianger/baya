@@ -489,6 +489,9 @@ pub enum Refused {
     },
     /// Another live session works in the same workspace.
     WorkspaceShared,
+    /// Other sessions, running or not, work inside this session's
+    /// snapshot: they are deleted first.
+    SnapshotInUse,
     /// The workspace is no longer what was reviewed: list its changes, or
     /// what discarding it loses, again.
     WorkspaceChanged,

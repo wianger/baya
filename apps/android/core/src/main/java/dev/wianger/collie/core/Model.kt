@@ -666,6 +666,9 @@ sealed interface Why {
     /** Another live session works in the same workspace. */
     data object WorkspaceShared : Why
 
+    /** Other sessions, running or not, work inside this session's snapshot. */
+    data object SnapshotInUse : Why
+
     /** The workspace changed since its changes, or what discarding it loses, were shown. */
     data object WorkspaceChanged : Why
 

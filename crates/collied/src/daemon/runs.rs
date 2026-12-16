@@ -30,7 +30,7 @@ use core_schema::run::{
 use store_sqlite::{Access, KeptRun, SqliteEventStore, SqliteRunStore, StoreRoot};
 
 use super::front::now_ms;
-use super::{Daemon, LAUNCH_TIMEOUT, Msg, Spawning, To, Where, log, random};
+use super::{Daemon, Msg, Spawning, To, Where, log, random};
 use crate::collab;
 use crate::launch::{self, Launch};
 
@@ -455,7 +455,8 @@ where
                 mode: member.mode.map(collab::Mode::Required),
                 prompt_id: PromptId(random()),
                 root: me,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
+                deadline: Instant::now() + self.settings.launch_timeout,
+                attempt: super::Attempt::default(),
             },
         );
         let launch = Launch {

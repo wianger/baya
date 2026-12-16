@@ -64,6 +64,7 @@
     <string name="refused_shells_open">A shell runs in its worktree: close it first</string>
     <string name="refused_no_shell_here">A snapshot is the run\'s copy: no shell is opened in it</string>
     <string name="refused_workspace_shared">Another live session works in the same worktree; shut it down first</string>
+    <string name="refused_snapshot_in_use">Other sessions work inside its snapshot; delete them first</string>
     <string name="refused_workspace_changed">The worktree changed since you reviewed it; review the changes again</string>
     <string name="refused_no_such_base">%1$s names no commit in this repository on the host</string>
     <string name="refused_no_such_run">This host has no such run</string>

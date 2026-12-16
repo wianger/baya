@@ -240,3 +240,185 @@ async fn shut_resume_delete(
             .await;
     }
 }
+
+/// `session`'s log as if it had run, working in `path` in `mode`, under
+/// `parent`.
+fn kept_session(
+    root: &std::path::Path,
+    session: SessionId,
+    (mode, path): (WorkspaceMode, &std::path::Path),
+    parent: Option<SessionId>,
+) {
+    let mut origin = testkit::contract::origin(session);
+    "echo".clone_into(&mut origin.agent);
+    origin.workspace.mode = mode;
+    path.to_str()
+        .unwrap()
+        .clone_into(&mut origin.workspace.path);
+    origin.workspace.base = None;
+    origin.parent = parent.map(|session| core_schema::collab::SessionRef {
+        host: origin.parent.unwrap().host,
+        session,
+    });
+    origin.budget = None;
+    origin.run = None;
+    let store = store_sqlite::StoreRoot::new(root);
+    drop(store_sqlite::SqliteEventStore::create(&store, &origin).unwrap());
+}
+
+/// A snapshot is never removed while another session, running or not,
+/// works inside it: deleting its session is refused, naming them, and the
+/// host keeps an orphan one at start. One nobody uses goes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_snapshot_another_session_works_in_is_never_removed() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let snapshots = root.join("workspaces").join("snapshots");
+    let hex = |s: SessionId| core_schema::hex::hex(&s.0);
+
+    // A parent in its snapshot, a child working in a folder of it, named
+    // the long way round.
+    let (parent, child) = (testkit::new_session(), testkit::new_session());
+    let parent_dir = snapshots.join(hex(parent));
+    std::fs::create_dir_all(parent_dir.join("sub")).unwrap();
+    kept_session(&root, parent, (WorkspaceMode::Snapshot, &parent_dir), None);
+    let roundabout = parent_dir.join("sub").join("..").join("sub");
+    kept_session(
+        &root,
+        child,
+        (WorkspaceMode::Direct, &roundabout),
+        Some(parent),
+    );
+    // Orphans: one a session works inside, kept; one nobody uses, gone.
+    let used = snapshots.join(hex(SessionId([0x0a; 16])));
+    std::fs::create_dir_all(used.join("deep")).unwrap();
+    let inside = (WorkspaceMode::Direct, used.join("deep"));
+    kept_session(&root, testkit::new_session(), (inside.0, &inside.1), None);
+    let unused = snapshots.join(hex(SessionId([0x0b; 16])));
+    std::fs::create_dir_all(&unused).unwrap();
+
+    let (host, peers, _seen) = start_daemon(&root).await;
+    assert!(used.exists());
+    assert!(!unused.exists());
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let delete = |session| Request::Delete {
+        session,
+        stop_shells: Vec::new(),
+    };
+    // Asked again while the host is still finding its workers.
+    let refused = loop {
+        match phone.ask(delete(parent)).await {
+            Reply::Refused(r) if r.why == Refused::SessionStarting => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => break other,
+        }
+    };
+    match refused {
+        Reply::Refused(r) => {
+            assert_eq!(r.why, Refused::SnapshotInUse);
+            assert!(r.detail.contains(&hex(child)[..8]), "{}", r.detail);
+        }
+        other => panic!("deleted under its child: {other:?}"),
+    }
+    assert!(parent_dir.join("sub").exists());
+    assert_eq!(
+        phone.ask(delete(child)).await,
+        Reply::Deleted(ShellCleanup::default())
+    );
+    assert_eq!(
+        phone.ask(delete(parent)).await,
+        Reply::Deleted(ShellCleanup::default())
+    );
+    assert!(!parent_dir.exists());
+}
+
+/// A worker that never comes up: whoever asked is told once the time is
+/// up, it is stopped, and only then is the session free to ask for again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn a_launch_given_up_on_is_stopped_and_reserved_until_it_is() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    // It says who it is, then waits for ever.
+    let pids = dir.path().join("pids");
+    let worker = dir.path().join("stuck-worker");
+    std::fs::write(
+        &worker,
+        format!("#!/bin/sh\necho $$ >> {}\nexec sleep 300\n", pids.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hc = term_herdr::HcCommand {
+        program: root.join("no-hc"),
+        ..term_herdr::HcCommand::default()
+    };
+    let (host, peers, _seen, run) = support::phone::tuned_daemon(&root, hc, None, |s| {
+        s.worker = worker.clone();
+        s.launch_timeout = std::time::Duration::from_millis(500);
+    })
+    .await;
+    tokio::spawn(run);
+    let mut phone = Phone::connect(1, host, &peers).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let session = testkit::new_session();
+    let create = Request::Create(NewSession {
+        session,
+        agent: "echo".to_owned(),
+        place: Place::Directory {
+            path: cwd.path().to_str().unwrap().to_owned(),
+        },
+        mode: None,
+        prompt: text("hello"),
+        shell: None,
+    });
+    let asked = std::time::Instant::now();
+    let refused = loop {
+        match phone.ask(create.clone()).await {
+            Reply::Refused(r) if r.why == Refused::HostStarting => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::LaunchFailed && r.detail.contains("did not come up")),
+        "{refused:?}"
+    );
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    // Stopped: its process is gone.
+    let pid: u32 = std::fs::read_to_string(&pids)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let gone = std::time::Instant::now();
+    while proc.exists() && gone.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Reaped by the host as it ends.
+    assert!(!proc.exists(), "the worker given up on runs on");
+    // Free again once its end is heard: asked for anew, it is launched
+    // anew, and given up on.
+    let again = loop {
+        match phone.ask(create.clone()).await {
+            Reply::Refused(r) if r.why == Refused::SessionStarting => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(&again, Reply::Refused(r) if r.why == Refused::LaunchFailed),
+        "{again:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&pids).unwrap().lines().count(), 2);
+}

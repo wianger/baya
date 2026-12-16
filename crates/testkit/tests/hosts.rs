@@ -93,6 +93,7 @@ impl Host {
                 root: root.clone(),
                 scan_every: Duration::from_millis(200),
                 worker: bin("acp-worker"),
+                launch_timeout: daemon::LAUNCH_TIMEOUT,
             },
             reports,
         )

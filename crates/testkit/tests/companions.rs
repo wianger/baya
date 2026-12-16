@@ -93,7 +93,15 @@ async fn works_in(hc: &HerdrRuntime, term: TermId, dir: &str) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    std::fs::remove_file(&mark).unwrap();
+    // On Windows a file the shell is still writing cannot be removed:
+    // once it has let go, it can.
+    while let Err(e) = std::fs::remove_file(&mark) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mark in {dir} stays: {e}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Stops `session`'s agent through its worker.

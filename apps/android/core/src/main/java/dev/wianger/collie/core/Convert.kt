@@ -378,6 +378,7 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.NoShellHere -> Why.NoShellHere
         RefusedView.ShellsOpen -> Why.ShellsOpen
         RefusedView.WorkspaceShared -> Why.WorkspaceShared
+        RefusedView.SnapshotInUse -> Why.SnapshotInUse
         RefusedView.WorkspaceChanged -> Why.WorkspaceChanged
         is RefusedView.NoSuchBase -> Why.NoSuchBase(base)
         RefusedView.NoSuchRun -> Why.NoSuchRun

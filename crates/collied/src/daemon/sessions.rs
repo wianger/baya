@@ -25,7 +25,7 @@ use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
 use core_schema::worker::CoordOutcome;
 use tokio::time::Instant;
 
-use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, TREE_QUOTA, Then, To, Wait, random};
+use super::{Daemon, Member, Msg, Spawning, TREE_QUOTA, Then, To, Wait, random};
 use crate::arbiter::{Answer, Chase, Ticket, Waits};
 use crate::collab::{self, Until};
 
@@ -430,7 +430,8 @@ where
                 mode,
                 prompt_id: PromptId(random()),
                 root,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
+                deadline: Instant::now() + self.settings.launch_timeout,
+                attempt: super::Attempt::default(),
                 // An agent's own: its run's, not a person's.
                 shell: super::companions::ShellPlan::Skip,
             },
@@ -468,15 +469,62 @@ where
         let Some(spawning) = self.spawning.remove(&session) else {
             return;
         };
+        self.tell_spawn_failed(session, spawning.to, why);
+    }
+
+    /// The launch of `session` is given up on: whoever asked is told now
+    /// (a run's member once its attempt reports, as its worktree may
+    /// still be in the making), its worker is stopped, and it stays
+    /// reserved until its attempt reports.
+    pub(super) fn abandon(&mut self, session: SessionId, why: String) {
+        let Some(spawning) = self.spawning.get_mut(&session) else {
+            return;
+        };
+        if let Some(stop) = spawning.attempt.stop.take() {
+            let _ = stop.send(());
+        }
+        let to = spawning.to;
+        if !matches!(to, To::Run { .. }) {
+            self.tell_spawn_failed(session, to, &why);
+        }
+        if let Some(spawning) = self.spawning.get_mut(&session) {
+            spawning.attempt.abandoned = Some(why);
+        }
+    }
+
+    /// Attempt `attempt` of `session`'s launch failed or its worker
+    /// ended: the launch fails with `why`, or, given up on already, its
+    /// reservation goes (a run's member told now). Another attempt's word
+    /// is not this one's.
+    pub(super) fn attempt_ended(&mut self, session: SessionId, attempt: u64, why: &str) {
+        let Some(spawning) = self
+            .spawning
+            .get(&session)
+            .filter(|s| s.attempt.number == attempt)
+        else {
+            return;
+        };
+        let Some(given_up) = spawning.attempt.abandoned.clone() else {
+            return self.spawn_failed(session, why);
+        };
+        let Some(spawning) = self.spawning.remove(&session) else {
+            return;
+        };
+        if matches!(spawning.to, To::Run { .. }) {
+            self.tell_spawn_failed(session, spawning.to, &given_up);
+        }
+    }
+
+    fn tell_spawn_failed(&mut self, session: SessionId, to: To, why: &str) {
         let why = format!("could not start {}: {why}", self.me(session).text());
-        if let To::Run { run, ordinal } = spawning.to {
+        if let To::Run { run, ordinal } = to {
             return self.member_failed((run, ordinal), session, why);
         }
         if let To::Client {
             peer,
             id,
             resume: true,
-        } = spawning.to
+        } = to
         {
             // A worker does not run a closed session: the log says why.
             let (root, msgs) = (self.root.clone(), self.msgs.clone());
@@ -490,11 +538,20 @@ where
             });
             return;
         }
-        self.answer(spawning.to, CoordOutcome::Refused(why));
+        self.answer(to, CoordOutcome::Refused(why));
     }
 
     /// A spawned worker is up: its first turn.
     pub(super) fn started(&mut self, session: SessionId) {
+        // Given up on before it came up: it is being stopped, and goes on
+        // being reserved until it is.
+        if self
+            .spawning
+            .get(&session)
+            .is_some_and(|s| s.attempt.abandoned.is_some())
+        {
+            return;
+        }
         let Some(spawning) = self.spawning.remove(&session) else {
             return;
         };

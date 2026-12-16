@@ -28,7 +28,7 @@ use core_schema::worker::{Listing, SessionStatus, WorkerError, WorkerReply, Work
 use tokio::time::Instant;
 
 use super::front::{PeerConn, now_ms};
-use super::{Daemon, LAUNCH_TIMEOUT, Member, Msg, Spawning, To, Where, log, random};
+use super::{Daemon, Member, Msg, Spawning, To, Where, log, random};
 use crate::collab;
 use crate::launch::{Launch, Plan};
 use crate::link::CallError;
@@ -452,7 +452,8 @@ where
                 mode: None,
                 prompt_id: PromptId(random()),
                 root: me,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
+                deadline: Instant::now() + self.settings.launch_timeout,
+                attempt: super::Attempt::default(),
                 shell: super::companions::ShellPlan::Skip,
             },
         );
@@ -525,7 +526,8 @@ where
                 mode: new.mode.map(collab::Mode::Required),
                 prompt_id: PromptId(random()),
                 root: me,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
+                deadline: Instant::now() + self.settings.launch_timeout,
+                attempt: super::Attempt::default(),
                 shell: super::companions::ShellPlan::Provide(new.shell),
             },
         );
@@ -604,7 +606,8 @@ where
                 mode: None,
                 prompt_id: PromptId(random()),
                 root,
-                deadline: Instant::now() + LAUNCH_TIMEOUT,
+                deadline: Instant::now() + self.settings.launch_timeout,
+                attempt: super::Attempt::default(),
                 shell: super::companions::ShellPlan::Skip,
             },
         );
@@ -651,6 +654,24 @@ where
                 "a worker is starting on it: shut it down first",
             ));
         };
+        // Its snapshot goes with it: not while another session, running
+        // or not, works inside it, or a launch reads or works in it.
+        if member.workspace.mode == WorkspaceMode::Snapshot {
+            match self.users_of(session, &member.workspace.path).await {
+                Ok(users) if users.is_empty() => {}
+                Ok(users) => {
+                    let named: Vec<String> = users.iter().map(|s| self.me(*s).text()).collect();
+                    return Reply::Refused(Refusal::new(
+                        Refused::SnapshotInUse,
+                        format!(
+                            "{} work inside its snapshot: delete them first",
+                            named.join(", ")
+                        ),
+                    ));
+                }
+                Err(why) => return Reply::Refused(Refusal::other(why)),
+            }
+        }
         if let Err(e) = self.root.remove_session(session) {
             return Reply::Refused(Refusal::other(format!("its log cannot be removed: {e}")));
         }
@@ -664,6 +685,7 @@ where
             .join("logs")
             .join("workers")
             .join(format!("{}.log", hex(&session.0)));
+        let _ = std::fs::remove_file(crate::launch::previous_log(&worker_log));
         let _ = std::fs::remove_file(worker_log);
         match self.index.remove_session(session).await {
             Ok(()) | Err(PortError::NotFound) => {}
@@ -678,6 +700,27 @@ where
             self.member_deleted(run).await;
         }
         Reply::Done
+    }
+
+    /// The sessions other than `session` working in `dir` or inside it:
+    /// those known, running or not, and launches reading or working there.
+    async fn users_of(&self, session: SessionId, dir: &str) -> Result<Vec<SessionId>, String> {
+        let mut paths: Vec<(SessionId, PathBuf)> = self
+            .members
+            .iter()
+            .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
+            .collect();
+        for (s, spawning) in &self.spawning {
+            paths.extend(spawning.attempt.uses.iter().map(|p| (*s, p.clone())));
+        }
+        paths.retain(|(s, _)| *s != session);
+        let dir = PathBuf::from(dir);
+        let mut users = tokio::task::spawn_blocking(move || crate::launch::inside(&dir, &paths))
+            .await
+            .map_err(|e| format!("its snapshot's users could not be found: {e}"))?;
+        users.sort_unstable();
+        users.dedup();
+        Ok(users)
     }
 
     /// A client searches the host's sessions.

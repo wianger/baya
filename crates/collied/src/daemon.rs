@@ -67,8 +67,8 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// Sessions of one collaboration tree alive on a host at once.
 pub const TREE_QUOTA: usize = 8;
-/// How long a spawned worker has to come up.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a spawned worker has to come up, as the service runs.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often to look for a spawned worker while one is coming up.
 const LAUNCH_SCAN: Duration = Duration::from_millis(100);
 /// How often unreferenced blobs are collected, and how old one must be:
@@ -118,6 +118,9 @@ pub struct Settings {
     pub scan_every: Duration,
     /// The acp-worker program spawned sessions run in.
     pub worker: PathBuf,
+    /// How long a worker launched has to come up before it is given up on
+    /// and stopped: [`LAUNCH_TIMEOUT`].
+    pub launch_timeout: Duration,
 }
 
 /// A session as collied knows it: what its log says it was started as.
@@ -246,6 +249,22 @@ struct Spawning {
     deadline: Instant,
     /// Whether it gets its companion shell once it runs.
     shell: companions::ShellPlan,
+    attempt: Attempt,
+}
+
+/// One launch of a worker: which it is, what it works in or reads, and,
+/// once it is given up on, why. Given up on, it is stopped and stays
+/// reserved until its job reports, so that nothing else starts on the
+/// session or removes what it works in meanwhile.
+#[derive(Debug, Default)]
+struct Attempt {
+    number: u64,
+    /// The paths it works in or reads: a snapshot is not removed under it.
+    uses: Vec<PathBuf>,
+    /// Stops its worker, once there is one.
+    stop: Option<oneshot::Sender<()>>,
+    /// Given up on, and why.
+    abandoned: Option<String>,
 }
 
 enum Msg {
@@ -267,10 +286,12 @@ enum Msg {
     Run(RunId, Box<runs::RunEvent>),
     Launched {
         session: SessionId,
+        attempt: u64,
         result: Result<(), String>,
     },
     Exited {
         session: SessionId,
+        attempt: u64,
         status: String,
     },
     Answer {
@@ -606,6 +627,8 @@ pub struct Daemon<I> {
     /// The last turn each caller's prompt reached each target in.
     delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
     spawning: BTreeMap<SessionId, Spawning>,
+    /// The last launch attempt numbered.
+    attempts: u64,
     /// The parallel runs, as `runs.db` keeps them.
     runs: BTreeMap<RunId, runs::Running>,
     /// Runs asked for whose base is being resolved.
@@ -734,7 +757,11 @@ pub async fn open<I>(
     let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
     let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
     let arbiter = recovered_arbiter(host, &index).await?;
-    clean_snapshots(&root);
+    let workspaces: Vec<(SessionId, PathBuf)> = members
+        .iter()
+        .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
+        .collect();
+    clean_snapshots(&root, &workspaces);
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
         _held: held,
@@ -772,6 +799,7 @@ pub async fn open<I>(
         reprobes: BTreeMap::new(),
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
+        attempts: 0,
         runs,
         resolving: BTreeMap::new(),
         run_store: Arc::new(run_store),
@@ -795,9 +823,10 @@ pub async fn open<I>(
     })
 }
 
-/// Removes snapshot directories whose session no longer exists. Worktrees
-/// may hold the user's work and are never removed.
-fn clean_snapshots(root: &StoreRoot) {
+/// Removes snapshot directories whose session no longer exists, unless a
+/// session of `workspaces` works inside one. Worktrees may hold the user's
+/// work and are never removed.
+fn clean_snapshots(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
     let dir = root.path().join("workspaces").join("snapshots");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -810,6 +839,15 @@ fn clean_snapshots(root: &StoreRoot) {
             .and_then(unhex::<16>)
             .map(SessionId);
         if session.is_some_and(|s| root.session_path(s).exists()) {
+            continue;
+        }
+        let users = launch::inside(&path, workspaces);
+        if !users.is_empty() {
+            log(&format!(
+                "keeping snapshot {}: {} sessions work inside it",
+                path.display(),
+                users.len()
+            ));
             continue;
         }
         clients::remove_snapshot(&path);
@@ -1011,15 +1049,19 @@ where
         let late: Vec<SessionId> = self
             .spawning
             .iter()
-            .filter(|(s, p)| p.deadline <= now && !self.conns.get(s).is_some_and(|c| c.heard))
+            .filter(|(s, p)| {
+                p.deadline <= now
+                    && p.attempt.abandoned.is_none()
+                    && !self.conns.get(s).is_some_and(|c| c.heard)
+            })
             .map(|(s, _)| *s)
             .collect();
         for session in late {
-            self.spawn_failed(
+            self.abandon(
                 session,
-                &format!(
+                format!(
                     "the worker did not come up within {} s; see logs/workers/{}.log",
-                    LAUNCH_TIMEOUT.as_secs(),
+                    self.settings.launch_timeout.as_secs_f32(),
                     hex(&session.0)
                 ),
             );
@@ -1218,15 +1260,29 @@ where
                 self.members.insert(session, Member::from_origin(&origin));
                 self.appeared(session, origin.created_at);
             }
-            Msg::Launched { session, result } => {
+            Msg::Launched {
+                session,
+                attempt,
+                result,
+            } => {
                 if let Err(why) = result {
-                    self.spawn_failed(session, &why);
+                    self.attempt_ended(session, attempt, &why);
                 }
             }
-            Msg::Exited { session, status } => {
-                if !self.conns.get(&session).is_some_and(|c| c.heard) {
-                    self.spawn_failed(
+            Msg::Exited {
+                session,
+                attempt,
+                status,
+            } => {
+                let heard = self.conns.get(&session).is_some_and(|c| c.heard);
+                let abandoned = self
+                    .spawning
+                    .get(&session)
+                    .is_some_and(|s| s.attempt.abandoned.is_some());
+                if !heard || abandoned {
+                    self.attempt_ended(
                         session,
+                        attempt,
                         &format!(
                             "the worker exited ({status}); see logs/workers/{}.log",
                             hex(&session.0)
@@ -1561,9 +1617,24 @@ where
         }
     }
 
-    /// Makes the workspace and starts the worker, off the daemon's loop.
-    fn launch(&self, launch: Launch, place: Where) {
+    /// Makes the workspace and starts the worker, off the daemon's loop,
+    /// as a new attempt of the session's launch reserved in `spawning`.
+    fn launch(&mut self, launch: Launch, place: Where) {
         let session = launch.session;
+        self.attempts += 1;
+        let attempt = self.attempts;
+        let (stop, stopped) = oneshot::channel::<()>();
+        if let Some(spawning) = self.spawning.get_mut(&session) {
+            spawning.attempt = Attempt {
+                number: attempt,
+                uses: vec![match &place {
+                    Where::Plan(plan) => plan.source.clone(),
+                    Where::Ready(workspace) => PathBuf::from(&workspace.path),
+                }],
+                stop: Some(stop),
+                abandoned: None,
+            };
+        }
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             let started = tokio::task::spawn_blocking(move || {
@@ -1580,18 +1651,29 @@ where
                 Ok(mut child) => {
                     let _ = msgs.send(Msg::Launched {
                         session,
+                        attempt,
                         result: Ok(()),
                     });
-                    // Reaped here; the worker itself lives on regardless.
-                    let status = child
-                        .wait()
-                        .await
-                        .map_or_else(|e| e.to_string(), |s| s.to_string());
-                    let _ = msgs.send(Msg::Exited { session, status });
+                    // Reaped here; the worker itself lives on if the host
+                    // goes, but not if its attempt is given up on.
+                    let waited = tokio::select! {
+                        waited = child.wait() => waited,
+                        Ok(()) = stopped => {
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
+                    };
+                    let status = waited.map_or_else(|e| e.to_string(), |s| s.to_string());
+                    let _ = msgs.send(Msg::Exited {
+                        session,
+                        attempt,
+                        status,
+                    });
                 }
                 Err(why) => {
                     let _ = msgs.send(Msg::Launched {
                         session,
+                        attempt,
                         result: Err(why),
                     });
                 }

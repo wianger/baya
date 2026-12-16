@@ -387,6 +387,7 @@ pub enum RefusedView {
     NoShellHere,
     ShellsOpen,
     WorkspaceShared,
+    SnapshotInUse,
     WorkspaceChanged,
     NoSuchBase {
         base: String,
@@ -435,6 +436,7 @@ impl From<Refused> for RefusedView {
             Refused::NoShellHere => Self::NoShellHere,
             Refused::ShellsOpen { .. } => Self::ShellsOpen,
             Refused::WorkspaceShared => Self::WorkspaceShared,
+            Refused::SnapshotInUse => Self::SnapshotInUse,
             Refused::WorkspaceChanged => Self::WorkspaceChanged,
             Refused::NoSuchBase { base } => Self::NoSuchBase { base },
             Refused::NoSuchRun => Self::NoSuchRun,
