@@ -757,8 +757,11 @@ where
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let workspace: Workspace = member.workspace.clone();
+        // Off the daemon's loop: no session works in it any more (see
+        // `SnapshotInUse`), and its path is the deleted session's alone.
         if workspace.mode == WorkspaceMode::Snapshot {
-            remove_snapshot(&PathBuf::from(&workspace.path));
+            let path = PathBuf::from(&workspace.path);
+            tokio::task::spawn_blocking(move || remove_snapshot(&path));
         }
         let worker_log = self
             .root

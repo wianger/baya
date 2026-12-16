@@ -251,6 +251,15 @@ struct Forward {
     asked: u64,
 }
 
+/// Where the look over the workers' presence files stands: one at a time,
+/// another asked for meanwhile follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scan {
+    Idle,
+    Running,
+    Again,
+}
+
 /// When a wait's limit runs out, and the timer that says so.
 struct Deadline {
     at: Instant,
@@ -347,6 +356,8 @@ enum Msg {
         then: Then,
         cycle: Option<Vec<SessionRef>>,
     },
+    /// What a look over the workers' presence files found.
+    Scanned(Result<Vec<Found>, String>),
     /// A wait's limit ran out.
     Expired {
         to: To,
@@ -673,6 +684,8 @@ pub struct Daemon<I> {
     delivered: BTreeMap<(SessionRef, SessionId), core_ports::Reached>,
     /// Waits being checked before they are waits.
     prechecking: BTreeSet<Ticket>,
+    /// Where the look over the presence files stands.
+    scan: Scan,
     spawning: BTreeMap<SessionId, Spawning>,
     /// The last launch attempt numbered.
     attempts: u64,
@@ -814,7 +827,7 @@ pub async fn open<I>(
         .iter()
         .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
         .collect();
-    clean_snapshots(&root, &workspaces);
+    clean_snapshots(root.clone(), workspaces);
     let (msgs, inbox) = mpsc::unbounded_channel();
     Ok(Daemon {
         _held: held,
@@ -852,6 +865,7 @@ pub async fn open<I>(
         reprobes: BTreeMap::new(),
         delivered,
         prechecking: BTreeSet::new(),
+        scan: Scan::Idle,
         spawning: BTreeMap::new(),
         attempts: 0,
         found_starting: BTreeSet::new(),
@@ -903,7 +917,13 @@ fn remove_leftovers(root: &StoreRoot, held: &BTreeSet<SessionId>) {
 /// Removes snapshot directories whose session no longer exists, unless a
 /// session of `workspaces` works inside one. Worktrees may hold the user's
 /// work and are never removed.
-fn clean_snapshots(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
+///
+/// It runs off the start: nothing waits on snapshots no session has.
+fn clean_snapshots(root: StoreRoot, workspaces: Vec<(SessionId, PathBuf)>) {
+    tokio::task::spawn_blocking(move || clean_snapshots_now(&root, &workspaces));
+}
+
+fn clean_snapshots_now(root: &StoreRoot, workspaces: &[(SessionId, PathBuf)]) {
     let dir = root.path().join("workspaces").join("snapshots");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -992,9 +1012,9 @@ where
                     if self.reports.is_closed() {
                         return;
                     }
-                    self.scan().await;
+                    self.scan();
                 }
-                _ = launches.tick(), if !self.spawning.is_empty() => self.scan().await,
+                _ = launches.tick(), if !self.spawning.is_empty() => self.scan(),
                 _ = collections.tick() => self.collect_garbage(),
                 _ = reprobes.tick() => self.reprobe(),
                 () = sleep_until(barrier), if barrier.is_some() => self.barrier_expired(),
@@ -1077,13 +1097,32 @@ where
 
     // ------------------------------------------------------------ presence
 
-    async fn scan(&mut self) {
-        let found = match presence::scan(&self.workers_dir) {
+    /// Looks over the workers' presence files off the daemon's loop, one
+    /// look at a time: asked for meanwhile, another follows it.
+    fn scan(&mut self) {
+        if self.scan != Scan::Idle {
+            self.scan = Scan::Again;
+            return;
+        }
+        self.scan = Scan::Running;
+        let (dir, msgs) = (self.workers_dir.clone(), self.msgs.clone());
+        tokio::task::spawn_blocking(move || {
+            let found =
+                presence::scan(&dir).map_err(|e| format!("scanning {}: {e}", dir.display()));
+            let _ = msgs.send(Msg::Scanned(found));
+        });
+    }
+
+    /// What a look over the presence files found.
+    async fn scanned(&mut self, found: Result<Vec<Found>, String>) {
+        let again = self.scan == Scan::Again;
+        self.scan = Scan::Idle;
+        if again {
+            self.scan();
+        }
+        let found = match found {
             Ok(found) => found,
-            Err(e) => {
-                log(&format!("scanning {}: {e}", self.workers_dir.display()));
-                return;
-            }
+            Err(e) => return log(&e),
         };
         let now = Instant::now();
         let first = !self.scanned;
@@ -1427,6 +1466,7 @@ where
             }
             Msg::Chased { then, cycle } => self.chased(then, cycle).await,
             Msg::Expired { to } => self.expired(to),
+            Msg::Scanned(found) => self.scanned(found).await,
             Msg::Reprobed {
                 ticket,
                 known,
