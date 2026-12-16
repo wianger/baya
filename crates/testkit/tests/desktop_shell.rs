@@ -275,14 +275,27 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     run.typed("echo desk-42");
     run.until_shown("desk-42", 2).await;
 
-    // Out of sight in another tab, it is let go of; back, it is watched
-    // afresh and its screen comes back whole.
+    // Out of sight in another tab, it stays watched through the same
+    // attachment, what it prints meanwhile taken in; back, it shows.
+    let watched = run.desk.watched();
+    run.typed(if cfg!(windows) {
+        "Start-Sleep -Milliseconds 500; echo later-7"
+    } else {
+        "sleep 0.5; echo later-7"
+    });
     run.prefixed('c');
-    assert!(run.desk.watched().is_empty());
+    assert_eq!(run.desk.watched(), watched);
     assert_eq!(run.lines(), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     run.prefixed('1');
-    run.until_shown("desk-42", 2).await;
+    run.until_shown("later-7", 2).await;
 
+    history(&mut run).await;
+    ending(&mut run).await;
+}
+
+/// Rows printed past the screen are read back, found, copied and saved.
+async fn history(run: &mut Loop) {
     // Rows printed past the screen are read back in copy mode: the
     // history hc seeded and the engine kept, paged from its thread.
     run.typed(if cfg!(windows) {
@@ -336,17 +349,32 @@ async fn a_shell_started_from_the_desktop_runs_what_is_typed() {
     let rows: Vec<&str> = saved.lines().filter(|l| l.starts_with("row-")).collect();
     let all: Vec<String> = (1..=400).map(|i| format!("row-{i}.")).collect();
     assert_eq!(rows, all);
+}
 
-    // It ends; out of sight and back, its text is read back from hc into
-    // an engine of its own, never watched.
+/// It ends out of sight, then a desk opened afresh reads it back.
+async fn ending(run: &mut Loop) {
+    // It ends out of sight: back, its last screen shows, as it ended.
     let term = run.desk.focused_term().unwrap();
-    run.typed("exit 3");
-    run.until_desk("its end", |desk| {
-        desk.terms.iter().any(|t| t.id == term && !Desk::is_live(t))
-    })
-    .await;
     run.prefixed('c');
     run.prefixed('1');
+    run.typed("exit 3");
+    run.prefixed('c');
+    run.until_desk("its end", |desk| {
+        desk.terms.iter().any(|t| t.id == term && !Desk::is_live(t))
+            && desk.screens[&term].ended.is_some()
+    })
+    .await;
+    run.prefixed('1');
+    assert!(run.lines().iter().any(|l| l == "row-400."));
+    // A desk opened afresh on it: ended before it was shown, its text is
+    // read back from hc into an engine of its own, never watched.
+    let kept = run.desk.kept();
+    let terms = run.desk.terms.clone();
+    run.vt.keep(BTreeMap::new());
+    run.desk = Desk::default();
+    run.desk.restore(kept);
+    let effects = run.desk.terms_news(News::Listed(terms));
+    run.carry_out(effects);
     let shell = &run.desk.screens[&term];
     assert!(shell.read.is_some() && shell.ended.is_some());
     assert_eq!(run.desk.watched().get(&term), None);

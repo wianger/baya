@@ -175,6 +175,9 @@ pub struct Shell {
     /// It had ended before it was shown: its text is read back (as hc
     /// keeps it, without styles) at the size it last had, never watched.
     pub read: Option<(u16, u16)>,
+    /// Its pane is in the tab shown. A hidden one stays attached, its
+    /// output taken in, its screen neither told nor resized until shown.
+    pub shown: bool,
 }
 
 /// The first wait before a terminal lost is watched again, and the
@@ -1127,15 +1130,27 @@ impl Desk {
                 _ => None,
             })
             .collect();
-        self.screens.retain(|term, _| visible.contains(term));
+        let held: BTreeSet<TermId> = self
+            .panes
+            .leaves
+            .values()
+            .filter_map(|leaf| match leaf {
+                Leaf::Terminal(term) => Some(*term),
+                _ => None,
+            })
+            .collect();
+        self.screens.retain(|term, _| held.contains(term));
+        for (term, shell) in &mut self.screens {
+            shell.shown = visible.contains(term);
+        }
         if self
             .copying
             .as_ref()
-            .is_some_and(|c| !self.screens.contains_key(&c.term))
+            .is_some_and(|c| !self.screens.get(&c.term).is_some_and(|s| s.shown))
         {
             self.copying = None;
         }
-        for term in visible {
+        for term in held {
             let Some(&created_ms) = self.starts.get(&term) else {
                 continue;
             };
@@ -1149,9 +1164,11 @@ impl Desk {
             if self.screens.contains_key(&term) {
                 continue;
             }
-            // Ended before it was shown: read back, never watched.
+            // Ended before it was shown: read back once shown, never
+            // watched.
             let (ended, read) = match &info.state {
                 TermState::Live => (None, None),
+                TermState::Finished(_) if !visible.contains(&term) => continue,
                 TermState::Finished(exit) => {
                     (Some(exit.reason.clone()), Some((info.cols, info.rows)))
                 }
@@ -1170,6 +1187,7 @@ impl Desk {
                     losses: 0,
                     images: Vec::new(),
                     read,
+                    shown: visible.contains(&term),
                 },
             );
         }
@@ -1274,8 +1292,11 @@ impl Desk {
     /// those watched, and those that ended while shown, whose last screen
     /// and history stay readable.
     #[must_use]
-    pub fn engines(&self) -> BTreeMap<TermId, u64> {
-        self.screens.values().map(|s| (s.term, s.attach)).collect()
+    pub fn engines(&self) -> BTreeMap<TermId, (u64, bool)> {
+        self.screens
+            .values()
+            .map(|s| (s.term, (s.attach, s.shown)))
+            .collect()
     }
 
     /// The attachment `term`'s screen is drawn through, once it is and
@@ -2669,5 +2690,19 @@ fn held_code(code: KeyCode) -> KeyCode {
         KeyCode::Char(c) => KeyCode::Char(c.to_lowercase().next().unwrap_or(c)),
         KeyCode::BackTab => KeyCode::Tab,
         other => other,
+    }
+}
+
+impl Desk {
+    /// The cursor's shape and blink the focused program asked for, while
+    /// its screen is shown with the keys (no sheet, not copy mode); else
+    /// none, the outer terminal's own.
+    #[must_use]
+    pub fn cursor_style(&self) -> Option<(core_schema::term::CursorShape, bool)> {
+        if !self.shell_ready() {
+            return None;
+        }
+        let (_, screen) = self.screen_of(self.focused_term()?)?;
+        Some((screen.cursor.shape, screen.cursor.blinking))
     }
 }

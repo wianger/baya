@@ -1989,19 +1989,24 @@ fn panes_split_move_zoom_and_close_by_the_prefix_and_tabs_hold_them() {
     assert_eq!(desk.focus, Focus::Sidebar);
     prefixed(&mut desk, 'l');
     assert_eq!(desk.focus, Focus::Timeline);
-    // Zoomed: the focused pane alone, the terminal let go of meanwhile.
+    // Zoomed: the focused pane alone, the terminal hidden meanwhile,
+    // still attached, its screen not told.
+    let shown = |desk: &Desk| desk.engines().values().map(|e| e.1).collect::<Vec<_>>();
     prefixed(&mut desk, 'z');
     assert_eq!(desk.panes.visible().len(), 1);
-    assert!(desk.watched().is_empty());
-    prefixed(&mut desk, 'z');
     assert_eq!(desk.watched().len(), 1);
-    // A tab of its own, and back.
+    assert_eq!(shown(&desk), [false]);
+    prefixed(&mut desk, 'z');
+    assert_eq!(shown(&desk), [true]);
+    // A tab of its own, and back: the same attachment throughout.
+    let attach = desk.watched().values().next().copied();
     prefixed(&mut desk, 'c');
     assert_eq!((desk.panes.tabs.len(), desk.focus), (2, Focus::Blank));
-    assert!(desk.watched().is_empty());
+    assert_eq!(shown(&desk), [false]);
     prefixed(&mut desk, '1');
     assert_eq!(desk.panes.active, 0);
-    assert_eq!(desk.watched().len(), 1);
+    assert_eq!(shown(&desk), [true]);
+    assert_eq!(desk.watched().values().next().copied(), attach);
     // Closing a pane stops nothing; the terminal goes on, listed.
     prefixed(&mut desk, 'l');
     prefixed(&mut desk, 'x');

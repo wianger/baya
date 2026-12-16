@@ -76,8 +76,9 @@ pub enum Shown {
 
 enum In {
     Seen(Seen),
-    /// The engines to keep, each for its attachment; others go.
-    Keep(BTreeMap<TermId, u64>),
+    /// The engines to keep, each for its attachment and whether it is
+    /// shown; others go.
+    Keep(BTreeMap<TermId, (u64, bool)>),
     Pixels {
         term: TermId,
         attach: u64,
@@ -133,10 +134,11 @@ impl Vt {
         let _ = self.0.send(In::Seen(seen));
     }
 
-    /// Keeps the engines of `which`, each for its attachment; an engine
-    /// of another attachment, or of a terminal not named, goes. Told
-    /// before attaching, so that no output comes for an engine unknown.
-    pub fn keep(&self, which: BTreeMap<TermId, u64>) {
+    /// Keeps the engines of `which`, each for its attachment, its screen
+    /// told only while it is shown; an engine of another attachment, or
+    /// of a terminal not named, goes. Told before attaching, so that no
+    /// output comes for an engine unknown.
+    pub fn keep(&self, which: BTreeMap<TermId, (u64, bool)>) {
         let _ = self.0.send(In::Keep(which));
     }
 
@@ -183,13 +185,16 @@ struct Slot {
     first: Option<Instant>,
     latest: Option<Instant>,
     drawn: bool,
+    /// Its pane is shown: else its output is taken in and its screen
+    /// never told, until it is.
+    shown: bool,
     /// Changed since its screen was last told.
     dirty: bool,
     told: Option<Instant>,
 }
 
 impl Slot {
-    const fn new(attach: u64) -> Self {
+    const fn new(attach: u64, shown: bool) -> Self {
         Self {
             attach,
             engine: None,
@@ -197,6 +202,7 @@ impl Slot {
             first: None,
             latest: None,
             drawn: false,
+            shown,
             dirty: false,
             told: None,
         }
@@ -205,6 +211,9 @@ impl Slot {
     /// When the slot has something to do next, if anything.
     fn due(&self) -> Option<Instant> {
         self.engine.as_ref()?;
+        if !self.shown {
+            return None;
+        }
         if !self.drawn {
             return match (self.first, self.latest) {
                 (Some(first), Some(latest)) => Some((latest + QUIET).min(first + SETTLE_MAX)),
@@ -263,9 +272,18 @@ impl Engines<'_> {
         match msg {
             In::Keep(which) => {
                 self.slots
-                    .retain(|term, slot| which.get(term) == Some(&slot.attach));
-                for (term, attach) in which {
-                    self.slots.entry(term).or_insert_with(|| Slot::new(attach));
+                    .retain(|term, slot| which.get(term).map(|w| w.0) == Some(slot.attach));
+                for (term, (attach, shown)) in which {
+                    let slot = self
+                        .slots
+                        .entry(term)
+                        .or_insert_with(|| Slot::new(attach, shown));
+                    // Shown again: its screen as it is now, at once.
+                    if shown && !slot.shown {
+                        slot.dirty = true;
+                        slot.told = None;
+                    }
+                    slot.shown = shown;
                 }
             }
             In::Seen(seen) => self.seen(seen),
@@ -394,7 +412,11 @@ impl Engines<'_> {
                 slot.drawn = true;
                 slot.dirty = true;
             }
-            if !slot.drawn || !slot.dirty || slot.told.is_some_and(|told| now < told + FRAME) {
+            if !slot.shown
+                || !slot.drawn
+                || !slot.dirty
+                || slot.told.is_some_and(|told| now < told + FRAME)
+            {
                 continue;
             }
             let engine = slot.engine.as_mut().expect("sized");

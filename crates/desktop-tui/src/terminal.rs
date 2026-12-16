@@ -1,7 +1,7 @@
 //! A terminal's pane, drawn from its engine's screen.
 
 use core_ports::{TermInfo, TermState};
-use core_schema::term::{self, CellWidth, TermSnapshot};
+use core_schema::term::{self, CellWidth, CursorShape, TermSnapshot};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -112,8 +112,13 @@ fn style(s: &term::Style) -> Style {
             style = style.add_modifier(modifier);
         }
     }
+    // Double, curly, dotted and dashed are drawn as a plain underline:
+    // the outer terminal is told no more.
     if s.underline != term::Underline::None {
         style = style.add_modifier(Modifier::UNDERLINED);
+        if s.underline_color != term::Color::Default {
+            style = style.underline_color(color(s.underline_color));
+        }
     }
     style
 }
@@ -211,5 +216,22 @@ fn paint_row(buffer: &mut Buffer, area: Rect, y: u16, row: &term::Row, styles: &
                 x += width;
             }
         }
+    }
+}
+
+/// The cursor style a program asked for, as the outer terminal is told it
+/// (DECSCUSR): a hollow block as a block, which it cannot draw; `None`,
+/// its own default.
+#[must_use]
+pub fn cursor_style(style: Option<(CursorShape, bool)>) -> &'static str {
+    use CursorShape::{Bar, Block, BlockHollow, Underline};
+    match style {
+        None => "\x1b[0 q",
+        Some((Block | BlockHollow, true)) => "\x1b[1 q",
+        Some((Block | BlockHollow, false)) => "\x1b[2 q",
+        Some((Underline, true)) => "\x1b[3 q",
+        Some((Underline, false)) => "\x1b[4 q",
+        Some((Bar, true)) => "\x1b[5 q",
+        Some((Bar, false)) => "\x1b[6 q",
     }
 }

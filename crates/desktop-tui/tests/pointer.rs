@@ -455,11 +455,14 @@ fn a_release_is_not_said_to_another_attachment() {
     let mut desk = kitty(1 | 2);
     let (first, _) = desk.watched()[&TermId(1)];
     desk.key(as_kind(KeyCode::Char('x'), none, KeyEventKind::Press));
-    // Hidden, and shown again: watched through another attachment, which
-    // never heard the press.
-    prefixed(&mut desk, 'c');
-    assert!(!desk.watched().contains_key(&TermId(1)));
-    prefixed(&mut desk, 'p');
+    // Lost, and watched again: through another attachment, which never
+    // heard the press.
+    desk.terms_news(News::Ended {
+        term: TermId(1),
+        attach: first,
+        end: desktop_tui::shells::Ended::Lost("gone".to_owned()),
+    });
+    desk.tick(core_schema::ids::UnixMillis(u64::MAX));
     let (again, _) = desk.watched()[&TermId(1)];
     assert_ne!(again, first);
     let mut shown = screen(0);
@@ -484,4 +487,31 @@ fn send_key_gives_the_program_the_next_key_whatever_it_is() {
     // The prefix itself, as Ctrl+b.
     assert_eq!(desk.key(ctrl('b')), sent(b"\x02"));
     assert!(!desk.sending && !desk.prefixed);
+}
+
+#[test]
+fn the_cursor_is_as_the_focused_program_asked_and_the_outer_terminals_otherwise() {
+    use core_schema::term::CursorShape;
+    use desktop_tui::terminal::cursor_style;
+    let mut desk = Desk::default();
+    prefixed(&mut desk, 't');
+    desk.terms_news(News::Started(info(1)));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    let mut shown = screen(0);
+    shown.cursor.shape = CursorShape::Bar;
+    shown.cursor.blinking = true;
+    assert!(desk.screen(TermId(1), attach, shown));
+    assert_eq!(desk.cursor_style(), Some((CursorShape::Bar, true)));
+    assert_eq!(cursor_style(desk.cursor_style()), "\x1b[5 q");
+    // Copy mode draws a cursor of its own; a sheet has the keys.
+    prefixed(&mut desk, '[');
+    assert_eq!(desk.cursor_style(), None);
+    desk.key(key(KeyCode::Char('q')));
+    prefixed(&mut desk, '?');
+    assert_eq!(cursor_style(desk.cursor_style()), "\x1b[0 q");
+    // A hollow block cannot be asked of the outer terminal: a block.
+    assert_eq!(
+        cursor_style(Some((CursorShape::BlockHollow, false))),
+        "\x1b[2 q"
+    );
 }

@@ -80,7 +80,7 @@ async fn screen(heard: &mut Heard) -> (Instant, u64, String) {
 
 /// Watched through the desk's order: the engine kept, then attached.
 async fn watch(p: &mut Plumbing, info: &TermInfo, attach: u64) {
-    p.vt.keep([(info.id, attach)].into());
+    p.vt.keep([(info.id, (attach, true))].into());
     p.shells.attach(info.id, attach, info.created_ms);
     // Attached: the fake's size comes first.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -139,4 +139,32 @@ async fn an_attachment_has_an_engine_of_its_own() {
     assert_eq!(attach, 2);
     assert!(text.contains("second"), "{text}");
     assert!(!text.contains("first"), "{text}");
+}
+
+/// A hidden terminal's output is taken in and no screen of it is told;
+/// shown again, its screen as it is now comes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_terminal_takes_its_output_in_and_shows_it_when_shown() {
+    let mut p = plumbing();
+    let info = running(&p.runtime).await;
+    watch(&mut p, &info, 1).await;
+    p.runtime.emit(info.id, b"seen ");
+    assert!(screen(&mut p.heard).await.2.contains("seen"));
+    p.vt.keep([(info.id, (1, false))].into());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    p.runtime.emit(info.id, b"unseen");
+    tokio::time::sleep(SETTLE_MAX * 2).await;
+    while let Ok((_, shown)) = p.heard.try_recv() {
+        assert!(!matches!(shown, Shown::Screen { .. }), "told while hidden");
+    }
+    let revealed = Instant::now();
+    p.vt.keep([(info.id, (1, true))].into());
+    let (at, attach, text) = screen(&mut p.heard).await;
+    assert_eq!(attach, 1);
+    assert!(text.contains("seen unseen"), "{text}");
+    assert!(
+        at - revealed < SETTLE_MAX,
+        "shown {:?} after",
+        at - revealed
+    );
 }

@@ -125,6 +125,9 @@ static MODES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static KITTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The outer terminal reports the mouse: turned off on leaving.
 static MOUSE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A program's cursor style was given to the outer terminal: its own
+/// default back on leaving.
+static CURSOR_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Modes {
     /// `kitty_keys`: the terminal reported Kitty keyboard flags.
@@ -167,6 +170,10 @@ impl Modes {
             let off =
                 desktop_tui::pointer::Reporting::Drags.change(desktop_tui::pointer::Reporting::Off);
             let _ = out.write_all(off.as_bytes());
+            let _ = out.flush();
+        }
+        if CURSOR_SET.swap(false, Ordering::SeqCst) {
+            let _ = out.write_all(desktop_tui::terminal::cursor_style(None).as_bytes());
             let _ = out.flush();
         }
         let _ = execute!(out, DisableBracketedPaste, DisableFocusChange);
@@ -507,6 +514,7 @@ async fn run(
     let mut images = Images::new(outer);
     // What the outer terminal reports of the mouse.
     let mut reporting = desktop_tui::pointer::Reporting::Off;
+    let mut cursor_style = None;
     // Read-backs asked for, each once.
     let mut read_asked: std::collections::BTreeSet<(TermId, u64)> =
         std::collections::BTreeSet::new();
@@ -516,7 +524,7 @@ async fn run(
         let engines = desk.engines();
         if engines != kept_engines {
             vt.keep(engines.clone());
-            asked.retain(|term, (attach, _)| engines.get(term) == Some(attach));
+            asked.retain(|term, (attach, _)| engines.get(term).map(|e| e.0) == Some(*attach));
             kept_engines = engines;
         }
         if let Some(shells) = shells.as_mut() {
@@ -532,10 +540,14 @@ async fn run(
                     shells.read_back(term, attach, cols, rows);
                 }
             }
-            // The focused terminal's history first.
+            // The focused terminal's history first, then the others
+            // shown, then the hidden ones'.
             let focused = desk.focused_term();
             let mut wanted: Vec<_> = wanted.into_iter().collect();
-            wanted.sort_by_key(|(term, _)| Some(*term) != focused);
+            wanted.sort_by_key(|(term, _)| {
+                let shown = kept_engines.get(term).is_some_and(|e| e.1);
+                (Some(*term) != focused, !shown)
+            });
             for (term, (attach, created_ms)) in wanted {
                 if attached.get(&term) != Some(&attach) {
                     shells.attach(term, attach, created_ms);
@@ -564,6 +576,17 @@ async fn run(
                 std::sync::atomic::Ordering::SeqCst,
             );
             reporting = wanted;
+        }
+        // The cursor as the focused program asked, the outer terminal's
+        // own whenever another has the keys.
+        let style = desk.cursor_style();
+        if style != cursor_style {
+            let out = terminal.backend_mut();
+            out.write_all(desktop_tui::terminal::cursor_style(style).as_bytes())
+                .map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            CURSOR_SET.store(style.is_some(), std::sync::atomic::Ordering::SeqCst);
+            cursor_style = style;
         }
         let sent = images.take_output();
         if !sent.is_empty() {

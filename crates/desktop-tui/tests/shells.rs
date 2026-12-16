@@ -246,7 +246,7 @@ async fn a_terminal_that_ends_says_so_and_takes_no_keys() {
     // Ended, it is watched no more, and keys go nowhere; its engine stays,
     // and its last screen with it, while its pane shows it.
     assert!(!desk.watched().contains_key(&info.id));
-    assert_eq!(desk.engines().get(&info.id), Some(&attach));
+    assert_eq!(desk.engines().get(&info.id), Some(&(attach, true)));
     assert_eq!(desk.screens[&info.id].ended.as_deref(), Some("exited (2)"));
     assert!(desk.screen(info.id, attach, snapshot(1)));
     assert_eq!(desk.key(key(KeyCode::Char('x'))), []);
@@ -666,7 +666,7 @@ async fn a_terminal_ended_before_it_was_shown_is_read_back() {
     let backs = desk.read_backs();
     let (attach, cols, rows) = backs[&info.id];
     assert_eq!((cols, rows), (info.cols, info.rows));
-    assert_eq!(desk.engines().get(&info.id), Some(&attach));
+    assert_eq!(desk.engines().get(&info.id), Some(&(attach, true)));
     shells.read_back(info.id, attach, cols, rows);
     assert!(matches!(
         next_seen(&seen).await,
