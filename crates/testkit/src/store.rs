@@ -3,13 +3,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_ports::{
-    BlobStore, Clock as _, EventStore, IndexStore, LogPage, PortError, PortResult, SearchHit,
-    SessionEntry, SessionMeta, SessionOrigin,
+    BlobStore, Clock as _, EventStore, IndexStore, LogPage, PortError, PortResult, Reached,
+    SearchHit, SessionEntry, SessionMeta, SessionOrigin,
 };
 use core_schema::codec;
 use core_schema::collab::SessionRef;
 use core_schema::event::{BlobRef, Event, EventKey, Persisted};
-use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, TurnId, UnixMillis};
+use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, UnixMillis};
 
 use crate::clock::ManualClock;
 
@@ -170,7 +170,7 @@ struct Index {
     sessions: BTreeMap<SessionId, SessionEntry>,
     text: BTreeMap<(SessionId, MessageId), String>,
     claims: BTreeMap<String, SessionId>,
-    deliveries: BTreeMap<(SessionRef, SessionId), TurnId>,
+    deliveries: BTreeMap<(SessionRef, SessionId), Reached>,
 }
 
 /// Index with ASCII-case-insensitive substring search, like the trigram
@@ -254,12 +254,12 @@ impl IndexStore for MemIndexStore {
             .collect())
     }
 
-    async fn deliveries(&self) -> PortResult<Vec<(SessionRef, SessionId, TurnId)>> {
+    async fn deliveries(&self) -> PortResult<Vec<(SessionRef, SessionId, Reached)>> {
         let index = self.0.lock().unwrap();
         Ok(index
             .deliveries
             .iter()
-            .map(|((caller, target), turn)| (*caller, *target, *turn))
+            .map(|((caller, target), reached)| (*caller, *target, *reached))
             .collect())
     }
 
@@ -267,10 +267,10 @@ impl IndexStore for MemIndexStore {
         &self,
         caller: SessionRef,
         target: SessionId,
-        turn: TurnId,
+        reached: Reached,
     ) -> PortResult<()> {
         let mut index = self.0.lock().unwrap();
-        index.deliveries.insert((caller, target), turn);
+        index.deliveries.insert((caller, target), reached);
         Ok(())
     }
 

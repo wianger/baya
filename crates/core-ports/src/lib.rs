@@ -14,7 +14,8 @@ use std::time::Duration;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace};
 use core_schema::event::{BlobRef, Persisted};
 use core_schema::ids::{
-    BlobHash, DeviceId, FenceEpoch, ImageKey, MessageId, Seq, SessionId, TermId, TurnId, UnixMillis,
+    BlobHash, DeviceId, FenceEpoch, ImageKey, MessageId, PromptId, Seq, SessionId, TermId, TurnId,
+    UnixMillis,
 };
 use core_schema::run::RunMember;
 use core_schema::term::{RowId, RowsRefused, TermFrame, TermRows, TermSnapshot};
@@ -265,17 +266,17 @@ pub trait IndexStore: Send + Sync {
     ) -> impl Future<Output = PortResult<Vec<SearchHit>>> + Send;
     /// Every recorded coordination claim: resource and holder.
     fn claims(&self) -> impl Future<Output = PortResult<Vec<(String, SessionId)>>> + Send;
-    /// The last turn each caller's prompt reached each target in.
+    /// What each caller's last prompt reached in each target.
     fn deliveries(
         &self,
-    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, TurnId)>>> + Send;
-    /// Records that `caller`'s prompt reached `target` in `turn`, in
-    /// place of an earlier one. Removed with either session.
+    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, Reached)>>> + Send;
+    /// Records what `caller`'s prompt reached in `target`, in place of
+    /// what an earlier one did. Removed with either session.
     fn record_delivery(
         &self,
         caller: SessionRef,
         target: SessionId,
-        turn: TurnId,
+        reached: Reached,
     ) -> impl Future<Output = PortResult<()>> + Send;
     /// Records changes of who holds what, in order and all or none: a
     /// resource with a holder is held by it (replacing any other), one
@@ -290,6 +291,15 @@ pub trait IndexStore: Send + Sync {
         session: SessionId,
         resources: Vec<String>,
     ) -> impl Future<Output = PortResult<()>> + Send;
+}
+
+/// What a prompt sent to a session reached there: the turn it started or
+/// was steered into, or, queued, the prompt itself (the turn it will run
+/// in is not known until it starts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    Turn(TurnId),
+    Prompt(PromptId),
 }
 
 /// Content-addressed blobs.

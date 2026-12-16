@@ -21,7 +21,7 @@ use core_schema::collab::{
 };
 use core_schema::control::{PeerRole, Reply};
 use core_schema::control::{Refusal, Refused};
-use core_schema::ids::{DeviceId, PromptId, SessionId, TurnId};
+use core_schema::ids::{DeviceId, PromptId, SessionId};
 use core_schema::worker::CoordOutcome;
 use tokio::time::Instant;
 
@@ -31,7 +31,9 @@ use crate::collab::{self, Until};
 
 /// How much longer than a forwarded wait's limit this host waits for the
 /// other host's answer before it ends the wait itself.
-const FORWARD_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much sooner than this host a host given a wait ends it: its
+/// answer is on its way when this host's own deadline comes.
+const FORWARD_MARGIN: std::time::Duration = std::time::Duration::from_millis(50);
 /// How soon a wait whose target could not be read is checked again.
 const RECHECK_UNREAD: std::time::Duration = std::time::Duration::from_secs(1);
 use crate::launch::{Launch, Plan};
@@ -53,7 +55,7 @@ impl Caller {
 }
 
 /// A primitive's outcome, and the turn a prompt reached its target in.
-type Worked = (CoordOutcome, Option<(SessionId, TurnId)>);
+type Worked = (CoordOutcome, Option<(SessionId, core_ports::Reached)>);
 
 impl<I> Daemon<I>
 where
@@ -61,7 +63,12 @@ where
     I::Stream: 'static,
 {
     /// Answers whoever asked.
-    pub(super) fn answer(&self, to: To, outcome: CoordOutcome) {
+    /// The last word on what `to` asked: what it still owned goes (see
+    /// [`Daemon::finish`]).
+    pub(super) fn answer(&mut self, to: To, outcome: CoordOutcome) {
+        if let To::Peer { .. } = to {
+            self.finish(to);
+        }
         match to {
             To::Worker(ticket) => self.deliver(vec![Answer {
                 to: ticket,
@@ -106,9 +113,11 @@ where
         });
     }
 
-    /// A primitive from one of this host's agents. `chased`: the probes
-    /// its wait needed came back clear.
-    pub(super) fn session(&mut self, ticket: Ticket, request: SessionRequest, chased: bool) {
+    /// A primitive from one of this host's agents, `passed` as far as
+    /// it has: a wait for a session here is checked against its log first
+    /// (one already over is answered so, never an edge of the graph), then
+    /// the probes it needs are sent.
+    pub(super) fn session(&mut self, ticket: Ticket, request: SessionRequest, passed: Passed) {
         let Some(member) = self.members.get(&ticket.session) else {
             self.answer(
                 To::Worker(ticket),
@@ -129,8 +138,26 @@ where
             Ok(host) => host,
             Err(why) => return self.answer(caller.to, CoordOutcome::Refused(why)),
         };
+        if let SessionRequest::Wait {
+            target,
+            until,
+            wake_on_blocked,
+            ..
+        } = &request
+            && passed == Passed::Nothing
+            && host == self.host
+        {
+            match self.wait_on(caller.who, caller.root(), *target, *until) {
+                Ok((target, until)) => {
+                    let wake = *wake_on_blocked;
+                    self.precheck(ticket, request, (target, until, wake));
+                }
+                Err(why) => self.answer(caller.to, CoordOutcome::Refused(why)),
+            }
+            return;
+        }
         if let SessionRequest::Wait { target, .. } = &request
-            && !chased
+            && passed != Passed::Chased
             && self.chased_first(who, *target, Then::Session(ticket, request.clone()))
         {
             return;
@@ -144,7 +171,8 @@ where
         {
             Err(why)
         } else {
-            self.forward(caller, host, request);
+            // By its ID: the other host does not name it again.
+            self.forward(caller, host, by_id(request, host));
             Ok(())
         };
         if let Err(why) = served {
@@ -235,15 +263,19 @@ where
         };
         self.next_asked += 1;
         let asked = self.next_asked;
-        let wait = if let SessionRequest::Wait { target, limit, .. } = &request {
+        let mut request = request;
+        let wait = if let SessionRequest::Wait { target, limit, .. } = &mut request {
             if let Err(deadlock) = self.arbiter.wait_for_session(ticket, *target) {
                 return self.answer(caller.to, deadlock);
             }
             self.forwards.insert(ticket, super::Forward { host, asked });
-            // The other host ends it at its limit; this host too, a little
-            // later, in case the link or that host stalls.
-            if let Some(limit) = limit {
-                self.expire_after(caller.to, limit.duration() + FORWARD_GRACE);
+            // The other host is given what is left of the limit, a little
+            // less: this host's deadline stands, armed as it was asked.
+            if let Some(left) = self.left(caller.to) {
+                *limit = WaitLimit::left(
+                    left.saturating_sub(FORWARD_MARGIN)
+                        .max(std::time::Duration::from_millis(1)),
+                );
             }
             Some(ticket)
         } else {
@@ -347,6 +379,12 @@ where
             .ok_or_else(|| format!("no session {} in your collaboration tree", target.text()))
     }
 
+    /// Whether one more session of `root`'s tree may come alive here, by
+    /// a spawn or a resume alike.
+    pub(super) fn admits(&self, root: SessionRef) -> bool {
+        self.alive_in_tree(root) < TREE_QUOTA
+    }
+
     /// Sessions of the tree alive here, or about to be.
     fn alive_in_tree(&self, root: SessionRef) -> usize {
         let alive = |s: &SessionId| {
@@ -372,7 +410,7 @@ where
             ));
         }
         let root = caller.root();
-        if self.alive_in_tree(root) >= TREE_QUOTA {
+        if !self.admits(root) {
             return Err(format!(
                 "your collaboration tree already has {TREE_QUOTA} live sessions on this host"
             ));
@@ -614,7 +652,7 @@ where
             match collab::start(&link, spawning.mode, spawning.prompt, spawning.prompt_id).await {
                 Ok(Some(turn)) => (
                     CoordOutcome::Spawned { session: me, turn },
-                    Some((session, turn)),
+                    Some((session, core_ports::Reached::Turn(turn))),
                 ),
                 Ok(None) => (
                     CoordOutcome::Refused(format!("{} started without a prompt", me.text())),
@@ -644,13 +682,16 @@ where
         self.task(caller.to, caller.who, async move {
             match collab::send(&link, collab::text(&prompt), steering, id).await {
                 Ok(delivery) => {
-                    let turn = match delivery {
-                        Delivery::Started(t)
-                        | Delivery::Queued(t)
-                        | Delivery::Steered(t)
-                        | Delivery::SteerQueued(t) => t,
+                    // A queued prompt's turn is a guess until it starts:
+                    // waited for by its ID. A steer queued (emulated) has
+                    // an ID only the worker knows: its turn is the guess.
+                    let reached = match delivery {
+                        Delivery::Queued(_) => core_ports::Reached::Prompt(id),
+                        Delivery::Started(t) | Delivery::Steered(t) | Delivery::SteerQueued(t) => {
+                            core_ports::Reached::Turn(t)
+                        }
                     };
-                    (CoordOutcome::Sent(delivery), Some((target, turn)))
+                    (CoordOutcome::Sent(delivery), Some((target, reached)))
                 }
                 Err(why) => (CoordOutcome::Refused(why), None),
             }
@@ -667,17 +708,7 @@ where
         limit: Option<WaitLimit>,
     ) -> Result<(), String> {
         let target_ref = target;
-        let (target, _) = self.target(caller.root(), target)?;
-        let until = match until {
-            WaitUntil::Turn(Some(turn)) => Until::Turn(turn),
-            WaitUntil::Turn(None) => Until::Turn(
-                *self
-                    .delivered
-                    .get(&(caller.who, target))
-                    .ok_or("you have sent it nothing yet; name the turn to wait for")?,
-            ),
-            WaitUntil::Idle => Until::Idle,
-        };
+        let (target, until) = self.wait_on(caller.who, caller.root(), target, until)?;
         // A wait from another host is that host's edge, checked there.
         if let To::Worker(ticket) = caller.to
             && let Err(deadlock) = self.arbiter.wait_for_session(ticket, target_ref)
@@ -694,11 +725,86 @@ where
                 wake_on_blocked,
             },
         );
-        if let Some(limit) = limit {
-            self.expire_after(caller.to, limit.duration());
+        // Another host's: its limit, what was left of it there, is armed
+        // as it comes. An agent's here was armed as it was asked.
+        if let Some(limit) = limit
+            && !matches!(caller.to, To::Worker(_))
+        {
+            self.arm(caller.to, limit.duration());
         }
         self.check(caller.to);
         Ok(())
+    }
+
+    /// The session a wait of `who`'s (in `root`'s tree) is for, and what
+    /// it waits for there.
+    fn wait_on(
+        &self,
+        who: SessionRef,
+        root: SessionRef,
+        target: SessionRef,
+        until: WaitUntil,
+    ) -> Result<(SessionId, Until), String> {
+        let (target, _) = self.target(root, target)?;
+        let until = match until {
+            WaitUntil::Turn(Some(turn)) => Until::Turn(turn),
+            WaitUntil::Turn(None) => match self
+                .delivered
+                .get(&(who, target))
+                .ok_or("you have sent it nothing yet; name the turn to wait for")?
+            {
+                core_ports::Reached::Turn(turn) => Until::Turn(*turn),
+                core_ports::Reached::Prompt(id) => Until::Prompt(*id),
+            },
+            WaitUntil::Idle => Until::Idle,
+        };
+        Ok((target, until))
+    }
+
+    /// Checks a wait for `target` before it is one: [`Msg::Prechecked`]
+    /// carries `request` on.
+    fn precheck(
+        &mut self,
+        ticket: Ticket,
+        request: SessionRequest,
+        (target, until, wake): (SessionId, Until, bool),
+    ) {
+        self.prechecking.insert(ticket);
+        let link = self.link(target).cloned();
+        let gone = !self.conns.contains_key(&target)
+            && !self.unresponsive.contains_key(&target)
+            && !self.starting(target);
+        let (root, msgs) = (self.root.clone(), self.msgs.clone());
+        tokio::spawn(async move {
+            let checked = collab::check(&root, target, link.as_ref(), until, wake, gone).await;
+            let _ = msgs.send(Msg::Prechecked {
+                ticket,
+                request: Box::new(request),
+                checked,
+            });
+        });
+    }
+
+    /// A wait checked before it is one: answered if over, else carried on
+    /// (a later check finds what changes meanwhile). Not if withdrawn, or
+    /// its worker is gone.
+    pub(super) fn prechecked(
+        &mut self,
+        ticket: Ticket,
+        request: SessionRequest,
+        checked: collab::Checked,
+    ) {
+        if !self.prechecking.remove(&ticket) || !self.asks(ticket) {
+            return;
+        }
+        match checked {
+            collab::Checked::Over(waited) => {
+                self.answer(To::Worker(ticket), CoordOutcome::Waited(waited));
+            }
+            collab::Checked::Pending | collab::Checked::Unreadable(_) => {
+                self.session(ticket, request, Passed::Checked);
+            }
+        }
     }
 
     /// Checks one wait against its target's state.
@@ -806,17 +912,22 @@ where
         });
     }
 
-    /// Who `name` is: this host, or a host of the Tailnet, by its ID or
-    /// its unique label.
+    /// Who `name` is: this host, or a host of the Tailnet, by its ID, or
+    /// else by its label if no other host, this one included, has it.
     pub(super) fn host_named(&self, name: &str) -> Result<DeviceId, String> {
-        if name == self.host.as_str() || self.label.as_deref() == Some(name) {
+        if name == self.host.as_str() {
             return Ok(self.host);
         }
         let hosts = || self.roster.values().filter(|p| p.role == PeerRole::Host);
         if let Some(host) = hosts().find(|p| p.id.as_str() == name) {
             return Ok(host.id);
         }
-        let mut named = hosts().filter(|p| p.label == name).map(|p| p.id);
+        let mine = (self.label.as_deref() == Some(name)).then_some(self.host);
+        let mut named = mine.into_iter().chain(
+            hosts()
+                .filter(|p| p.label == name && p.id != self.host)
+                .map(|p| p.id),
+        );
         match (named.next(), named.next()) {
             (Some(id), None) => Ok(id),
             (Some(_), Some(_)) => Err(format!(
@@ -824,6 +935,20 @@ where
             )),
             (None, _) => Err(format!("no Collie host {name} in the Tailnet")),
         }
+    }
+}
+
+/// `request` with the host it names named by `host`'s ID.
+fn by_id(request: SessionRequest, host: DeviceId) -> SessionRequest {
+    match request {
+        SessionRequest::Spawn(spawn) => SessionRequest::Spawn(Spawn {
+            target_host: spawn.target_host.map(|_| host.as_str().to_owned()),
+            ..spawn
+        }),
+        SessionRequest::List { host: Some(_) } => SessionRequest::List {
+            host: Some(host.as_str().to_owned()),
+        },
+        other => other,
     }
 }
 
@@ -842,4 +967,14 @@ async fn unopened(
         }
         _ => None,
     })?
+}
+
+/// How far a primitive from an agent has come (see [`Daemon::session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Passed {
+    Nothing,
+    /// Its wait was not over when checked.
+    Checked,
+    /// The probes its wait needed came back clear.
+    Chased,
 }

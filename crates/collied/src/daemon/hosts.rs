@@ -309,8 +309,17 @@ where
                 )));
             }
         }
-        self.waits
-            .retain(|to, _| !matches!(to, super::To::Peer { peer: p, .. } if *p == peer));
+        // Its waits here end with the link they came on.
+        let ended: Vec<super::To> = self
+            .waits
+            .keys()
+            .chain(self.deadlines.keys())
+            .filter(|to| matches!(to, super::To::Peer { peer: p, .. } if *p == peer))
+            .copied()
+            .collect();
+        for to in ended {
+            self.finish(to);
+        }
     }
 
     /// The reply to one of this host's calls.

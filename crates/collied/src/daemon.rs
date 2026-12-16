@@ -43,7 +43,7 @@ use core_schema::collab::{SessionRef, SessionRequest, SpawnBudget, Workspace};
 use core_schema::control::{KnownPeer, PathKind, PendingApproval, Reply, Request};
 use core_schema::event::{Event, Persisted};
 use core_schema::hex::{hex, unhex};
-use core_schema::ids::{DeviceId, PromptId, RunId, SessionId, TurnId};
+use core_schema::ids::{DeviceId, PromptId, RunId, SessionId};
 use core_schema::run::RunMember;
 use core_schema::worker::{CoordOutcome, CoordRequest, ResourceRequest, WorkerRequest};
 use ipc_local::presence::{self, Found, RootLock};
@@ -233,14 +233,14 @@ impl To {
     }
 }
 
-/// Whether `request` waits at most a limit.
-fn limited(request: &CoordRequest) -> bool {
+/// How long `request` may wait, if it waits at most a limit.
+fn limit_of(request: &CoordRequest) -> Option<core_schema::collab::WaitLimit> {
     match request {
         CoordRequest::Resource(
             ResourceRequest::Wait { limit, .. } | ResourceRequest::Listen { limit, .. },
         )
-        | CoordRequest::Session(SessionRequest::Wait { limit, .. }) => limit.is_some(),
-        _ => false,
+        | CoordRequest::Session(SessionRequest::Wait { limit, .. }) => *limit,
+        _ => None,
     }
 }
 
@@ -249,6 +249,12 @@ fn limited(request: &CoordRequest) -> bool {
 struct Forward {
     host: DeviceId,
     asked: u64,
+}
+
+/// When a wait's limit runs out, and the timer that says so.
+struct Deadline {
+    at: Instant,
+    timer: AbortHandle,
 }
 
 /// What to carry on with once probes come back clear.
@@ -327,8 +333,8 @@ enum Msg {
         to: To,
         caller: SessionRef,
         outcome: CoordOutcome,
-        /// A prompt of the caller's reached this session in this turn.
-        delivered: Option<(SessionId, TurnId)>,
+        /// What a prompt of the caller's reached in this session.
+        delivered: Option<(SessionId, core_ports::Reached)>,
     },
     WaitChecked {
         to: To,
@@ -418,6 +424,12 @@ enum Msg {
         session: SessionId,
         generation: u64,
         outcome: core_schema::control::ShellOutcome,
+    },
+    /// A wait checked before it is one (see [`Daemon::prechecked`]).
+    Prechecked {
+        ticket: Ticket,
+        request: Box<SessionRequest>,
+        checked: collab::Checked,
     },
     /// Where a session stands, as its worker on connection `generation`
     /// answered ask number `asked` of that connection.
@@ -649,15 +661,18 @@ pub struct Daemon<I> {
     /// answered yet, with the asking worker's connection.
     /// Waits forwarded to other hosts.
     forwards: BTreeMap<Ticket, Forward>,
-    /// When each of this host's agents' requests with a limit came, until
-    /// the limit runs out.
-    received: BTreeMap<Ticket, Instant>,
+    /// When each wait with a limit ends, armed as it was received: an
+    /// agent's here, whatever it waits on and however long admitting it
+    /// takes, or another host's for a session here.
+    deadlines: BTreeMap<To, Deadline>,
     next_asked: u64,
     /// This host's waits whose chains leave it, and when each is probed
     /// again.
     reprobes: BTreeMap<Ticket, deadlocks::Reprobe>,
-    /// The last turn each caller's prompt reached each target in.
-    delivered: BTreeMap<(SessionRef, SessionId), TurnId>,
+    /// What each caller's last prompt reached in each target.
+    delivered: BTreeMap<(SessionRef, SessionId), core_ports::Reached>,
+    /// Waits being checked before they are waits.
+    prechecking: BTreeSet<Ticket>,
     spawning: BTreeMap<SessionId, Spawning>,
     /// The last launch attempt numbered.
     attempts: u64,
@@ -832,10 +847,11 @@ pub async fn open<I>(
         members,
         waits: BTreeMap::new(),
         forwards: BTreeMap::new(),
-        received: BTreeMap::new(),
+        deadlines: BTreeMap::new(),
         next_asked: 0,
         reprobes: BTreeMap::new(),
         delivered,
+        prechecking: BTreeSet::new(),
         spawning: BTreeMap::new(),
         attempts: 0,
         found_starting: BTreeSet::new(),
@@ -1221,10 +1237,7 @@ where
         if let Some(conn) = self.conns.remove(&session) {
             conn.task.abort();
         }
-        self.arbiter.frozen(session);
-        self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t, _| t.session != session);
-        self.received.retain(|t, _| t.session != session);
+        self.retire_worker(session);
         let retry = if let Some(retry) = self.unresponsive.get(&session) {
             Retry {
                 at: Instant::now() + retry.delay,
@@ -1267,9 +1280,7 @@ where
                 self.barrier = None;
             }
         }
-        self.waits.retain(|to, _| !to.is_from(session));
-        self.forwards.retain(|t, _| t.session != session);
-        self.received.retain(|t, _| t.session != session);
+        self.retire_worker(session);
         let answers = self.arbiter.gone(session);
         self.settle(answers).await;
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
@@ -1397,16 +1408,8 @@ where
                 outcome,
                 delivered,
             } => {
-                if let Some((target, turn)) = delivered {
-                    self.delivered.insert((caller, target), turn);
-                    // Kept for a wait after a restart; one not kept is
-                    // named by its turn then.
-                    let index = self.index.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = index.record_delivery(caller, target, turn).await {
-                            log(&format!("recording a delivery: {e}"));
-                        }
-                    });
+                if let Some((target, reached)) = delivered {
+                    self.delivered_to(caller, target, reached);
                 }
                 self.answer(to, outcome);
             }
@@ -1431,6 +1434,11 @@ where
                 approvals,
             } => self.pending_read(session, generation, approvals),
             Msg::WaitChecked { to, checked } => self.wait_checked(to, checked),
+            Msg::Prechecked {
+                ticket,
+                request,
+                checked,
+            } => self.prechecked(ticket, *request, checked),
             Msg::Recheck(to) => self.check(to),
             Msg::FlushInbox => self.flush_inbox(),
             Msg::Status {
@@ -1447,6 +1455,24 @@ where
                 outcome,
             } => self.shell_settled(session, generation, outcome).await,
         }
+    }
+
+    /// `caller`'s prompt reached `target` so: what a wait with no turn
+    /// named waits for, kept for after a restart too (one not kept is
+    /// named by its turn then).
+    fn delivered_to(
+        &mut self,
+        caller: SessionRef,
+        target: SessionId,
+        reached: core_ports::Reached,
+    ) {
+        self.delivered.insert((caller, target), reached);
+        let index = self.index.clone();
+        tokio::spawn(async move {
+            if let Err(e) = index.record_delivery(caller, target, reached).await {
+                log(&format!("recording a delivery: {e}"));
+            }
+        });
     }
 
     /// A request's probes came back, finding `cycle` if it is in one.
@@ -1469,7 +1495,9 @@ where
             (None, Then::Resource(ticket, request)) => {
                 self.resource(ticket, request, true).await;
             }
-            (None, Then::Session(ticket, request)) => self.session(ticket, request, true),
+            (None, Then::Session(ticket, request)) => {
+                self.session(ticket, request, sessions::Passed::Chased);
+            }
         }
     }
 
@@ -1524,8 +1552,8 @@ where
                     worker,
                     id,
                 };
-                if limited(&request) {
-                    self.received.insert(ticket, Instant::now());
+                if let Some(limit) = limit_of(&request) {
+                    self.arm(To::Worker(ticket), limit.duration());
                 }
                 if !self.ready() {
                     self.deliver(vec![Answer {
@@ -1536,15 +1564,19 @@ where
                 }
                 match request {
                     CoordRequest::Resource(request) => self.resource(ticket, request, false).await,
-                    CoordRequest::Session(request) => self.session(ticket, request, false),
+                    CoordRequest::Session(request) => {
+                        self.session(ticket, request, sessions::Passed::Nothing);
+                    }
                 }
             }
             Heard::Event(persisted) => {
                 self.approval_event(session, &persisted.event);
                 self.inbox_event(session, &persisted);
+                // A prompt dropped ends a wait for it, and may leave the
+                // session idle.
                 if matches!(
                     persisted.event,
-                    Event::TurnEnded { .. } | Event::ApprovalRequested(_)
+                    Event::TurnEnded { .. } | Event::ApprovalRequested(_) | Event::PromptDropped(_)
                 ) {
                     self.recheck(session);
                 }
@@ -1568,10 +1600,6 @@ where
         {
             return;
         }
-        let limit = match &request {
-            ResourceRequest::Wait { limit, .. } | ResourceRequest::Listen { limit, .. } => *limit,
-            _ => None,
-        };
         // On a copy of the state, so to speak: put back if what changed
         // cannot be recorded, and only the requester learns of it.
         let before = self.arbiter.clone();
@@ -1583,62 +1611,112 @@ where
                 outcome: CoordOutcome::Refused(format!("the host could not record it: {e}")),
             }]);
         }
-        // Left waiting: the limit starts now.
-        if let Some(limit) = limit
-            && !answers.iter().any(|a| a.to == ticket)
-        {
-            self.expire_after(To::Worker(ticket), limit.duration());
-        }
         self.deliver(answers);
     }
 
-    /// Sends [`Msg::Expired`] for `to` after `after`.
-    /// `after` counts from when the request was received, so time spent
-    /// probing before it waits is part of its limit.
-    fn expire_after(&self, to: To, after: Duration) {
-        let after = match to {
-            To::Worker(ticket) => self.received.get(&ticket).map_or(after, |at| {
-                (*at + after).saturating_duration_since(Instant::now())
-            }),
-            To::Peer { .. } | To::Client { .. } | To::Run { .. } => after,
-        };
+    /// Arms the deadline of the wait `to`, `after` from now: as it is
+    /// received, so time spent admitting it is part of its limit.
+    fn arm(&mut self, to: To, after: Duration) {
         let msgs = self.msgs.clone();
-        tokio::spawn(async move {
+        let timer = tokio::spawn(async move {
             tokio::time::sleep(after).await;
             let _ = msgs.send(Msg::Expired { to });
-        });
+        })
+        .abort_handle();
+        let at = Instant::now() + after;
+        if let Some(old) = self.deadlines.insert(to, Deadline { at, timer }) {
+            old.timer.abort();
+        }
+    }
+
+    /// What is left of the limit of `to`'s wait, if it has one.
+    fn left(&self, to: To) -> Option<Duration> {
+        self.deadlines
+            .get(&to)
+            .map(|d| d.at.saturating_duration_since(Instant::now()))
+    }
+
+    /// The one ending of what `to` asked, however it ends (answered,
+    /// withdrawn, out of time, its asker gone): everything it owns goes,
+    /// wherever it stands (a resource's queue, its deadlock check, its
+    /// probes, its wait here, its wait handed to another host, its timer).
+    /// True if it was still open, and the caller answers it.
+    fn finish(&mut self, to: To) -> bool {
+        if let Some(deadline) = self.deadlines.remove(&to) {
+            deadline.timer.abort();
+        }
+        let mut open = self.waits.remove(&to).is_some();
+        let To::Worker(ticket) = to else {
+            return open;
+        };
+        self.reprobes.remove(&ticket);
+        open |= self.arbiter.withdraw(ticket);
+        open |= self.prechecking.remove(&ticket);
+        // Its probes find it gone when they come back.
+        open |= self.arbiter.settled(ticket);
+        self.arbiter.session_waited(ticket);
+        if let Some(forward) = self.forwards.remove(&ticket) {
+            self.unforward(ticket, &forward);
+            open = true;
+        }
+        open
+    }
+
+    /// Takes back a wait handed to another host: out of the queue for its
+    /// link if not sent yet, else cancelled there. One sent on a link
+    /// since lost ended there with the link.
+    fn unforward(&mut self, ticket: Ticket, forward: &Forward) {
+        if let Some(queue) = self.queued.get_mut(&forward.host) {
+            let before = queue.len();
+            queue.retain(|(body, _)| {
+                !matches!(body, Request::Session { asked, .. } if *asked == forward.asked)
+            });
+            if queue.len() != before {
+                return;
+            }
+        }
+        if let Some(conn) = self
+            .hosts
+            .get(&forward.host)
+            .and_then(|p| self.peers.get(p))
+        {
+            conn.send(core_schema::control::Control::Notice(
+                core_schema::control::Notice::CancelWait {
+                    caller: self.me(ticket.session),
+                    asked: forward.asked,
+                },
+            ));
+        }
+    }
+
+    /// Ends every request of `session`'s worker, gone: none is answered.
+    fn retire_worker(&mut self, session: SessionId) {
+        let mut open: BTreeSet<To> = self
+            .deadlines
+            .keys()
+            .chain(self.waits.keys())
+            .filter(|to| to.is_from(session))
+            .copied()
+            .collect();
+        open.extend(
+            self.forwards
+                .keys()
+                .chain(&self.prechecking)
+                .chain(self.reprobes.keys())
+                .filter(|t| t.session == session)
+                .map(|t| To::Worker(*t)),
+        );
+        for to in open {
+            self.finish(to);
+        }
+        self.arbiter.frozen(session);
     }
 
     /// The agent no longer waits for `ticket`: it ends wherever it waits,
     /// answered as cancelled. Nothing the session holds is released.
     fn withdraw(&mut self, ticket: Ticket) {
         let to = To::Worker(ticket);
-        let ended = if self.arbiter.withdraw(ticket) {
-            true
-        } else if self.waits.remove(&to).is_some() {
-            self.arbiter.session_waited(ticket);
-            true
-        } else if let Some(forward) = self.forwards.remove(&ticket) {
-            self.arbiter.session_waited(ticket);
-            if let Some(conn) = self
-                .hosts
-                .get(&forward.host)
-                .and_then(|p| self.peers.get(p))
-            {
-                let caller = self.me(ticket.session);
-                conn.send(core_schema::control::Control::Notice(
-                    core_schema::control::Notice::CancelWait {
-                        caller,
-                        asked: forward.asked,
-                    },
-                ));
-            }
-            true
-        } else {
-            // Being admitted: its probes find it gone when they come back.
-            self.arbiter.settled(ticket)
-        };
-        if ended {
+        if self.finish(to) {
             self.answer(to, CoordOutcome::Cancelled);
         }
     }
@@ -1648,14 +1726,16 @@ where
         let ended: Vec<To> = self
             .waits
             .keys()
+            .chain(self.deadlines.keys())
             .filter(
                 |to| matches!(to, To::Peer { peer: p, asked: a, .. } if *p == peer && *a == asked),
             )
             .copied()
             .collect();
         for to in ended {
-            self.waits.remove(&to);
-            self.answer(to, CoordOutcome::Cancelled);
+            if self.finish(to) {
+                self.answer(to, CoordOutcome::Cancelled);
+            }
         }
     }
 
@@ -1666,31 +1746,11 @@ where
             .is_some_and(|c| c.generation == ticket.worker)
     }
 
-    /// A wait's limit ran out: it ends as `TimedOut` if it still waits, on
-    /// a resource, a topic, a session here, or a session elsewhere. Nothing
-    /// the session holds is released.
+    /// A wait's limit ran out: it ends as `TimedOut` wherever it stands
+    /// (see [`Self::finish`]), unless it ended first. Nothing the session
+    /// holds is released.
     fn expired(&mut self, to: To) {
-        let ended = match to {
-            To::Worker(ticket) => {
-                self.received.remove(&ticket);
-                if !self.asks(ticket) {
-                    return;
-                }
-                if self.arbiter.withdraw(ticket) {
-                    true
-                } else if self.waits.remove(&to).is_some()
-                    || self.forwards.remove(&ticket).is_some()
-                {
-                    self.arbiter.session_waited(ticket);
-                    true
-                } else {
-                    false
-                }
-            }
-            To::Peer { .. } => self.waits.remove(&to).is_some(),
-            To::Client { .. } | To::Run { .. } => false,
-        };
-        if ended {
+        if self.deadlines.contains_key(&to) && self.finish(to) {
             self.answer(to, CoordOutcome::TimedOut);
         }
     }
@@ -1701,10 +1761,7 @@ where
             // Probably exiting: the next scan tells. Meanwhile what it holds
             // stays held, and it is reconnected at once if it lives.
             self.conns.remove(&session);
-            self.arbiter.frozen(session);
-            self.waits.retain(|to, _| !to.is_from(session));
-            self.forwards.retain(|t, _| t.session != session);
-            self.received.retain(|t, _| t.session != session);
+            self.retire_worker(session);
             self.unresponsive.insert(
                 session,
                 Retry {
@@ -1748,8 +1805,11 @@ where
         self.index.apply_claims(changes).await
     }
 
-    fn deliver(&self, answers: Vec<Answer>) {
+    /// Answers workers' requests, each its last word: what it still owned
+    /// goes (see [`Self::finish`]).
+    fn deliver(&mut self, answers: Vec<Answer>) {
         for Answer { to, outcome } in answers {
+            self.finish(To::Worker(to));
             // Meant for a worker since replaced: its successor reuses IDs.
             if !self.asks(to) {
                 continue;

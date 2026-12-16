@@ -257,9 +257,15 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
         )
         .await;
     let mut d_client = Client::connect(root, d.session).await;
+    // D waits for a turn of R's long over: told so, never a cycle with R's
+    // wait for D.
+    let over = call("session_wait", &json!({ "session": me.text(), "turn": 1 }));
+    d_client.prompt_text(2, &over).await;
+    let said = d_client.said(TurnId(2), "a:reply-").await;
+    assert!(said.contains("turn 1 ended"), "{said}");
     let claim = call("claim", &json!({ "resource": "res" }));
     let mut deadlocked = None;
-    for turn in 2..=6_u8 {
+    for turn in 3..=6_u8 {
         d_client.prompt_text(turn, &claim).await;
         let said = d_client.said(TurnId(turn.into()), "a:reply-").await;
         if deadlocked.is_none() && said.contains("would wait for each other forever") {

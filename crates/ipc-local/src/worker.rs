@@ -10,7 +10,8 @@ use core_ports::{
 use core_schema::codec;
 use core_schema::ids::SessionId;
 use core_schema::worker::{
-    FromWorker, ToWorker, WORKER_HASH, WorkerError, WorkerHello, WorkerReply, WorkerRequest,
+    CoordOutcome, FromWorker, ToWorker, WORKER_HASH, WorkerError, WorkerHello, WorkerReply,
+    WorkerRequest,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -118,6 +119,30 @@ impl Drop for Frames {
     }
 }
 
+/// `to` encoded, if it fits a frame. An answer to a coordination request
+/// that does not is sent as a refusal saying so, for the agent waiting on
+/// it; anything else is not sent, and why is returned.
+fn fitted(to: &ToWorker) -> Result<Vec<u8>, String> {
+    let frame = codec::encode(to);
+    if frame.len() <= codec::MAX_FRAME_LEN {
+        return Ok(frame);
+    }
+    let why = format!(
+        "the answer is {} bytes, more than one frame carries",
+        frame.len()
+    );
+    match &to.request {
+        WorkerRequest::Coordinated { id, .. } => Ok(codec::encode(&ToWorker {
+            id: to.id,
+            request: WorkerRequest::Coordinated {
+                id: *id,
+                outcome: CoordOutcome::Refused(why),
+            },
+        })),
+        _ => Err(why),
+    }
+}
+
 /// The two halves of a connection to a worker.
 pub type Halves<I> = (
     <<I as WorkerIpc>::Stream as SplitDuplex>::Sink,
@@ -182,14 +207,24 @@ pub async fn serve<K: FrameSink>(
             out = rx.recv() => {
                 let Some(out) = out else { return Ok(()) };
                 next_id = next_id.wrapping_add(1).max(1);
-                let request = match out {
-                    Out::Call { request, reply } => {
-                        pending.insert(next_id, reply);
-                        request
-                    }
-                    Out::Tell(request) => request,
+                // Measured first: a frame too big would end the connection.
+                let (request, reply) = match out {
+                    Out::Call { request, reply } => (request, Some(reply)),
+                    Out::Tell(request) => (request, None),
                 };
-                sink.send(codec::encode(&ToWorker { id: next_id, request })).await?;
+                let frame = match fitted(&ToWorker { id: next_id, request }) {
+                    Ok(frame) => frame,
+                    Err(too_big) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(WorkerError::Refused(too_big)));
+                        }
+                        continue;
+                    }
+                };
+                if let Some(reply) = reply {
+                    pending.insert(next_id, reply);
+                }
+                sink.send(frame).await?;
             }
             frame = frames.recv() => {
                 let Some(frame) = frame? else { return Ok(()) };
@@ -213,4 +248,51 @@ pub enum Heard {
     Connected(Link),
     /// Anything the worker said but a reply to a [`Link`] call.
     Said(Box<FromWorker>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_schema::ids::PromptId;
+
+    /// An answer too big for a frame reaches the agent as a refusal; any
+    /// other request too big is not sent, its caller told why.
+    #[test]
+    fn a_frame_too_big_is_never_sent() {
+        let big = "x".repeat(codec::MAX_FRAME_LEN);
+        let answer = ToWorker {
+            id: 4,
+            request: WorkerRequest::Coordinated {
+                id: 9,
+                outcome: CoordOutcome::Refused(big.clone()),
+            },
+        };
+        let sent: ToWorker = codec::decode(&fitted(&answer).unwrap()).unwrap();
+        let WorkerRequest::Coordinated {
+            id: 9,
+            outcome: CoordOutcome::Refused(why),
+        } = sent.request
+        else {
+            panic!("not a refusal: {sent:?}");
+        };
+        assert_eq!(sent.id, 4);
+        assert!(why.contains("more than one frame carries"), "{why}");
+
+        let prompt = ToWorker {
+            id: 5,
+            request: WorkerRequest::Prompt {
+                id: PromptId([1; 16]),
+                content: core_schema::prompt::text(&big),
+            },
+        };
+        assert!(fitted(&prompt).is_err());
+        let small = ToWorker {
+            id: 6,
+            request: WorkerRequest::Prompt {
+                id: PromptId([1; 16]),
+                content: core_schema::prompt::text("hi"),
+            },
+        };
+        assert_eq!(fitted(&small), Ok(codec::encode(&small)));
+    }
 }

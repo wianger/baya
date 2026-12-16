@@ -186,8 +186,9 @@ pub enum SessionRequest {
     },
 }
 
-/// What `session_wait` waits for.
-/// How long a wait may last, in whole seconds: 1 s to a day.
+/// How long a wait may last, in milliseconds: an agent gives whole
+/// seconds, 1 s to a day; a wait handed to another host carries what is
+/// left of its own, which may be less.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Schema,
 )]
@@ -201,18 +202,28 @@ impl WaitLimit {
     #[must_use]
     pub const fn from_secs(secs: u32) -> Option<Self> {
         if secs >= 1 && secs <= Self::MAX_SECS {
-            Some(Self(secs))
+            Some(Self(secs * 1000))
         } else {
             None
         }
     }
 
+    /// What is `left` of a limit, if a millisecond or more.
+    #[must_use]
+    pub fn left(left: std::time::Duration) -> Option<Self> {
+        let millis = u32::try_from(left.as_millis()).ok()?;
+        (1..=Self::MAX_SECS * 1000)
+            .contains(&millis)
+            .then_some(Self(millis))
+    }
+
     #[must_use]
     pub const fn duration(self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.0 as u64)
+        std::time::Duration::from_millis(self.0 as u64)
     }
 }
 
+/// What `session_wait` waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub enum WaitUntil {
     /// The turn ends; the caller's last delivery to the session if `None`.
@@ -274,13 +285,20 @@ pub struct FileChange {
     pub lines: Option<(u64, u64)>,
 }
 
+/// Most bytes of the patch a [`DiffView`] carries.
+pub const PATCH_BYTES: usize = 1 << 20;
+
 /// A workspace's changes since its base.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct DiffView {
     pub base: String,
+    /// Every file changed.
     pub files: Vec<FileChange>,
-    /// The unified diff; a binary file is named, not given.
+    /// The unified diff, whole files only, at most [`PATCH_BYTES`]; a
+    /// binary file is named, not given.
     pub patch: String,
+    /// The files changed whose part of the patch did not fit, in order.
+    pub left_out: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
@@ -329,6 +347,8 @@ pub enum Waited {
     },
     /// The session's worker died.
     Lost,
+    /// The prompt waited for was dropped before it ran (an abort).
+    Dropped,
 }
 
 #[cfg(test)]

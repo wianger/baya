@@ -496,6 +496,9 @@ pub enum Refused {
     /// Other sessions, running or not, work inside this session's
     /// snapshot: they are deleted first.
     SnapshotInUse,
+    /// Its collaboration tree has as many sessions alive on the host as
+    /// one may: one of them ends first.
+    TreeFull,
     /// The workspace is no longer what was reviewed: list its changes, or
     /// what discarding it loses, again.
     WorkspaceChanged,

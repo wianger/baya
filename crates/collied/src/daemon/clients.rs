@@ -613,6 +613,17 @@ where
         if self.liveness(session) != Liveness::Dead || self.conns.contains_key(&session) {
             return Err(Refusal::new(Refused::SessionLive, "its worker is alive"));
         }
+        if let Some(root) = self.root_of(session)
+            && !self.admits(root)
+        {
+            return Err(Refusal::new(
+                Refused::TreeFull,
+                format!(
+                    "its collaboration tree already has {} live sessions on this host",
+                    super::TREE_QUOTA
+                ),
+            ));
+        }
         let agent = self.config.agents.get(&member.agent).ok_or_else(|| {
             Refusal::new(
                 Refused::NoSuchAgent {

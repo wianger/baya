@@ -179,7 +179,7 @@ fn a_git_diff_covers_everything_since_the_base_without_touching_the_index() {
     std::fs::write(repo.join("ignored.txt"), "i\n").unwrap();
     let index = std::fs::read(repo.join(".git/index")).unwrap();
 
-    let diff = vcs::diff(&repo, &base).unwrap();
+    let diff = vcs::diff(&repo, &base, usize::MAX).unwrap();
     let files: Vec<_> = diff
         .files
         .iter()
@@ -195,6 +195,27 @@ fn a_git_diff_covers_everything_since_the_base_without_touching_the_index() {
     );
     assert!(diff.patch.contains("+two"));
     assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+}
+
+/// Past its budget the patch leaves out a file whole, keeps the ones after
+/// it that fit, and lists every file.
+#[test]
+fn a_diff_over_its_budget_leaves_out_whole_files_and_names_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = git_repo(dir.path());
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(repo.join("a.txt"), "small\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "line\n".repeat(400)).unwrap();
+    std::fs::write(repo.join("c.txt"), "small too\n").unwrap();
+
+    let whole = vcs::diff(&repo, &base, usize::MAX).unwrap();
+    assert_eq!(whole.left_out, Vec::<String>::new());
+    let cut = vcs::diff(&repo, &base, 1024).unwrap();
+    assert_eq!(cut.files, whole.files);
+    assert_eq!(cut.left_out, ["b.txt"]);
+    assert!(cut.patch.len() <= 1024, "{}", cut.patch.len());
+    assert!(cut.patch.contains("+small\n") && cut.patch.contains("+small too\n"));
+    assert!(!cut.patch.contains("b.txt"));
 }
 
 /// Makes `file` executable, where file modes are kept: not on Windows.
@@ -360,7 +381,7 @@ fn jj_workspaces_snapshots_and_diffs() {
     assert_eq!(named.branch.as_deref(), Some("trunk"));
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n");
     std::fs::write(ws.join("b.txt"), "b\n").unwrap();
-    let diff = vcs::diff(&ws, &made.base).unwrap();
+    let diff = vcs::diff(&ws, &made.base, usize::MAX).unwrap();
     let files: Vec<_> = diff
         .files
         .iter()

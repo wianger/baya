@@ -669,6 +669,9 @@ sealed interface Why {
     /** Other sessions, running or not, work inside this session's snapshot. */
     data object SnapshotInUse : Why
 
+    /** Its collaboration tree has as many sessions alive on the host as one may. */
+    data object TreeFull : Why
+
     /** The workspace changed since its changes, or what discarding it loses, were shown. */
     data object WorkspaceChanged : Why
 

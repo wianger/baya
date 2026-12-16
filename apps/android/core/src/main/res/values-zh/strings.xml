@@ -61,6 +61,7 @@
     <string name="refused_no_shell_here">快照是运行的副本，不在其中打开终端</string>
     <string name="refused_workspace_shared">另一个运行中的会话也在这个工作树中工作，请先关闭它</string>
     <string name="refused_snapshot_in_use">还有其他会话在它的快照中工作，请先删除它们</string>
+    <string name="refused_tree_full">它所在的协作树已达到可同时运行的会话上限，请先结束其中一个</string>
     <string name="refused_workspace_changed">工作树在审阅之后有了变化，请重新审阅改动</string>
     <string name="refused_no_such_base">主机上的这个仓库里没有 %1$s 这个提交</string>
     <string name="refused_no_such_run">这台主机没有这次并行运行</string>

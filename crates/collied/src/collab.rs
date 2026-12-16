@@ -21,6 +21,8 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {
     Turn(TurnId),
+    /// The turn the prompt runs in has ended, or the prompt was dropped.
+    Prompt(PromptId),
     Idle,
 }
 
@@ -228,6 +230,11 @@ pub async fn check(
                 return Checked::Over(ended);
             }
         }
+        Until::Prompt(id) => {
+            if let Some(over) = prompt_over(&log, id) {
+                return Checked::Over(over);
+            }
+        }
         Until::Idle => {
             if let Some(status) = &status
                 && status.running.is_none()
@@ -243,6 +250,25 @@ pub async fn check(
     } else {
         Checked::Pending
     }
+}
+
+/// Whether prompt `id` is done with: dropped, or the turn it started in
+/// has ended. A queued prompt names the turn it expects; once that turn
+/// starts without it, it names the next, so a prompt naming a turn that
+/// started ran in it.
+fn prompt_over(log: &[Persisted], id: PromptId) -> Option<Waited> {
+    let turn = log.iter().rev().find_map(|p| match &p.event {
+        Event::PromptDropped(dropped) if *dropped == id => Some(None),
+        Event::PromptQueued(q) if q.id == id => Some(Some(q.turn_target)),
+        _ => None,
+    })?;
+    let Some(turn) = turn else {
+        return Some(Waited::Dropped);
+    };
+    let started = log
+        .iter()
+        .any(|p| matches!(p.event, Event::TurnStarted { turn: t, .. } if t == turn));
+    if started { ended(log, turn) } else { None }
 }
 
 /// The text of a message's text blocks.
@@ -337,10 +363,12 @@ pub async fn read(
                 .clone()
                 .ok_or("the session does not work in a repository")?;
             let path = workspace.path.clone();
-            let diff = tokio::task::spawn_blocking(move || vcs::diff(Path::new(&path), &base))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+            let diff = tokio::task::spawn_blocking(move || {
+                vcs::diff(Path::new(&path), &base, core_schema::collab::PATCH_BYTES)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             Ok(ReadOut::Diff(diff))
         }
         ReadView::Events { last } => {
@@ -390,6 +418,62 @@ mod tests {
             updated_seq: Seq(seq),
             event,
         }
+    }
+
+    /// A queued prompt is waited for by its ID: the turn it named is a
+    /// guess the worker moves on while turns start without it, and an
+    /// abort that drops it ends the wait.
+    #[test]
+    fn a_queued_prompt_is_followed_to_the_turn_it_runs_in() {
+        let id = PromptId([3; 16]);
+        let queued = |seq, turn| {
+            at(
+                seq,
+                Event::PromptQueued(core_schema::event::PromptQueued {
+                    id,
+                    turn_target: TurnId(turn),
+                    content: Vec::new(),
+                }),
+            )
+        };
+        let started = |seq, turn| {
+            at(
+                seq,
+                Event::TurnStarted {
+                    turn: TurnId(turn),
+                    at: UnixMillis(0),
+                },
+            )
+        };
+        let ended = |seq, turn| {
+            at(
+                seq,
+                Event::TurnEnded {
+                    turn: TurnId(turn),
+                    stop: None,
+                    at: UnixMillis(0),
+                    elapsed_ms: None,
+                },
+            )
+        };
+        // Queued for turn 2, which the agent began on its own: moved to 3.
+        let mut log = vec![started(1, 1), queued(2, 2), ended(3, 1), started(4, 2)];
+        assert_eq!(prompt_over(&log, id), None, "turn 2 is not its turn");
+        log.extend([queued(5, 3), ended(6, 2)]);
+        assert_eq!(prompt_over(&log, id), None, "turn 2 ended without it");
+        log.extend([started(7, 3), queued(8, 3)]);
+        assert_eq!(prompt_over(&log, id), None, "its turn runs");
+        log.push(ended(9, 3));
+        assert_eq!(
+            prompt_over(&log, id),
+            Some(Waited::Ended {
+                turn: TurnId(3),
+                stop: None
+            })
+        );
+        let dropped = vec![started(1, 1), queued(2, 2), at(3, Event::PromptDropped(id))];
+        assert_eq!(prompt_over(&dropped, id), Some(Waited::Dropped));
+        assert_eq!(prompt_over(&[started(1, 1)], id), None, "not yet heard of");
     }
 
     fn message(id: &str, role: Role, text: &str) -> Event {

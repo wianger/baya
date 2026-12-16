@@ -370,16 +370,22 @@ impl IndexStore for TextFails {
     }
     async fn deliveries(
         &self,
-    ) -> core_ports::PortResult<Vec<(core_schema::collab::SessionRef, SessionId, TurnId)>> {
+    ) -> core_ports::PortResult<
+        Vec<(
+            core_schema::collab::SessionRef,
+            SessionId,
+            core_ports::Reached,
+        )>,
+    > {
         self.0.deliveries().await
     }
     async fn record_delivery(
         &self,
         caller: core_schema::collab::SessionRef,
         target: SessionId,
-        turn: TurnId,
+        reached: core_ports::Reached,
     ) -> core_ports::PortResult<()> {
-        self.0.record_delivery(caller, target, turn).await
+        self.0.record_delivery(caller, target, reached).await
     }
     async fn apply_claims(
         &self,

@@ -1,9 +1,9 @@
 use std::future::Future;
 use std::path::Path;
 
-use core_ports::{IndexStore, PortError, PortResult, SearchHit, SessionEntry};
+use core_ports::{IndexStore, PortError, PortResult, Reached, SearchHit, SessionEntry};
 use core_schema::collab::SessionRef;
-use core_schema::ids::{DeviceId, MessageId, Seq, SessionId, TurnId, UnixMillis};
+use core_schema::ids::{DeviceId, MessageId, PromptId, Seq, SessionId, TurnId, UnixMillis};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
@@ -13,7 +13,7 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 9;
+pub const INDEX_DB_VERSION: i32 = 10;
 
 fn sessions_schema() -> String {
     format!(
@@ -41,14 +41,16 @@ CREATE TABLE coord_claims (
     resource TEXT PRIMARY KEY,
     session BLOB NOT NULL CHECK (length(session) = 16)
 ) STRICT, WITHOUT ROWID;
--- The last turn each caller's prompt reached each target in, here or on
--- another host: what a wait with no turn named waits for. Gone with either
--- session.
+-- What each caller's last prompt reached in each target, here or on
+-- another host: a turn, or a prompt still queued. What a wait with no turn
+-- named waits for. Gone with either session.
 CREATE TABLE deliveries (
     caller_host TEXT NOT NULL CHECK (length(caller_host) BETWEEN 1 AND 64),
     caller BLOB NOT NULL CHECK (length(caller) = 16),
     target BLOB NOT NULL CHECK (length(target) = 16),
-    turn INTEGER NOT NULL,
+    turn INTEGER,
+    prompt BLOB CHECK (length(prompt) = 16),
+    CHECK ((turn IS NULL) != (prompt IS NULL)),
     PRIMARY KEY (caller_host, caller, target)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX deliveries_by_target ON deliveries (target);
@@ -501,11 +503,11 @@ impl IndexStore for SqliteIndexStore {
 
     fn deliveries(
         &self,
-    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, TurnId)>>> + Send {
+    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, Reached)>>> + Send {
         self.db.call(|conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT caller_host, caller, target, turn FROM deliveries
+                    "SELECT caller_host, caller, target, turn, prompt FROM deliveries
                      ORDER BY caller_host, caller, target",
                 )
                 .map_err(sql)?;
@@ -515,7 +517,7 @@ impl IndexStore for SqliteIndexStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, Vec<u8>>(1)?,
                         r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, i64>(3)?,
+                        (r.get::<_, Option<i64>>(3)?, r.get::<_, Option<Vec<u8>>>(4)?),
                     ))
                 })
                 .map_err(sql)?;
@@ -526,13 +528,21 @@ impl IndexStore for SqliteIndexStore {
                     .map_err(|_| corrupt("a session id"))
             };
             rows.map(|row| {
-                let (host, caller, target, turn) = row.map_err(sql)?;
+                let (host, caller, target, reached) = row.map_err(sql)?;
                 let caller = SessionRef {
                     host: DeviceId::new(&host).map_err(|_| corrupt("a host id"))?,
                     session: id(caller)?,
                 };
-                let turn = u32::try_from(turn).map_err(|_| corrupt("a turn"))?;
-                Ok((caller, id(target)?, TurnId(turn)))
+                let reached = match reached {
+                    (Some(turn), None) => {
+                        Reached::Turn(TurnId(u32::try_from(turn).map_err(|_| corrupt("a turn"))?))
+                    }
+                    (None, Some(prompt)) => Reached::Prompt(PromptId(
+                        prompt.try_into().map_err(|_| corrupt("a prompt id"))?,
+                    )),
+                    _ => return Err(corrupt("what was reached")),
+                };
+                Ok((caller, id(target)?, reached))
             })
             .collect()
         })
@@ -542,17 +552,24 @@ impl IndexStore for SqliteIndexStore {
         &self,
         caller: SessionRef,
         target: SessionId,
-        turn: TurnId,
+        reached: Reached,
     ) -> impl Future<Output = PortResult<()>> + Send {
+        let (turn, prompt) = match reached {
+            Reached::Turn(turn) => (Some(i64::from(turn.0)), None),
+            Reached::Prompt(prompt) => (None, Some(prompt.0.to_vec())),
+        };
         self.db.call(move |conn| {
             conn.execute(
-                "INSERT INTO deliveries (caller_host, caller, target, turn) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (caller_host, caller, target) DO UPDATE SET turn = excluded.turn",
+                "INSERT INTO deliveries (caller_host, caller, target, turn, prompt)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (caller_host, caller, target)
+                 DO UPDATE SET turn = excluded.turn, prompt = excluded.prompt",
                 params![
                     caller.host.as_str(),
                     &caller.session.0[..],
                     &target.0[..],
-                    i64::from(turn.0)
+                    turn,
+                    prompt
                 ],
             )
             .map_err(sql)?;

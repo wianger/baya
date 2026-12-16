@@ -557,6 +557,10 @@ fn outcome_text(
                 "{subject} waits for a person to approve: {title}"
             )),
             Waited::Lost => (format!("{subject}'s worker is gone."), true),
+            Waited::Dropped => (
+                format!("{subject} dropped the prompt before it ran (it was aborted)."),
+                true,
+            ),
         },
         Ok(CoordOutcome::Read(read)) => ok(read_text(&read)),
         Ok(CoordOutcome::Sessions(sessions)) => ok(sessions_text(&sessions)),
@@ -610,6 +614,17 @@ fn read_text(read: &ReadOut) -> String {
             }
             text.push('\n');
             text.push_str(&diff.patch);
+            if !diff.left_out.is_empty() {
+                let _ = write!(
+                    text,
+                    "\nThe patch stops at {} KiB: these files' changes are left out; read them in \
+                     the workspace:\n",
+                    core_schema::collab::PATCH_BYTES >> 10
+                );
+                for path in &diff.left_out {
+                    let _ = writeln!(text, "- {path}");
+                }
+            }
             text
         }
         ReadOut::Events(events) if events.is_empty() => "No events yet.".to_owned(),

@@ -413,40 +413,43 @@ pub async fn index_store<S: IndexStore>(store: &S) {
     claims(store).await;
 }
 
-/// The last turns callers' prompts reached targets in: replaced by a later
-/// one, and gone with either session. Removes session 3.
+/// What callers' prompts reached in targets: replaced by a later one,
+/// and gone with either session. Removes session 3.
 async fn deliveries<S: IndexStore>(store: &S) {
+    use core_ports::Reached;
     let at = |host: &str, n: u8| SessionRef {
         host: DeviceId::new(host).unwrap(),
         session: SessionId([n; 16]),
     };
     let (two, three, nine) = (SessionId([2; 16]), SessionId([3; 16]), SessionId([9; 16]));
-    for (caller, target, turn) in [
-        (at("a", 2), three, 4),
-        (at("b", 9), three, 5),
-        (at("a", 3), two, 1),
-        (at("a", 2), nine, 2),
-        (at("a", 2), three, 6),
+    let queued = Reached::Prompt(core_schema::ids::PromptId([7; 16]));
+    for (caller, target, reached) in [
+        (at("a", 2), three, Reached::Turn(TurnId(4))),
+        (at("b", 9), three, queued),
+        (at("a", 3), two, Reached::Turn(TurnId(1))),
+        (at("a", 2), nine, Reached::Turn(TurnId(2))),
+        (at("a", 2), three, Reached::Turn(TurnId(6))),
+        (at("a", 2), nine, queued),
     ] {
         store
-            .record_delivery(caller, target, TurnId(turn))
+            .record_delivery(caller, target, reached)
             .await
             .unwrap();
     }
     assert_eq!(
         store.deliveries().await.unwrap(),
         [
-            (at("a", 2), three, TurnId(6)),
-            (at("a", 2), nine, TurnId(2)),
-            (at("a", 3), two, TurnId(1)),
-            (at("b", 9), three, TurnId(5)),
+            (at("a", 2), three, Reached::Turn(TurnId(6))),
+            (at("a", 2), nine, queued),
+            (at("a", 3), two, Reached::Turn(TurnId(1))),
+            (at("b", 9), three, queued),
         ],
         "the latest of each, ordered"
     );
     store.remove_session(three).await.unwrap();
     assert_eq!(
         store.deliveries().await.unwrap(),
-        [(at("a", 2), nine, TurnId(2))],
+        [(at("a", 2), nine, queued)],
         "gone with the session, as caller or as target"
     );
 }

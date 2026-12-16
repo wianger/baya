@@ -490,23 +490,60 @@ pub fn file_at(workspace: &Path, at: &str, path: &str) -> Result<FileAt, Error> 
     })
 }
 
-/// The workspace's changes since `base`, its whole patch with them: what
-/// an agent reads of another session's work.
+/// The workspace's changes since `base`, with their patch, file by file
+/// as long as it stays within `budget` bytes: what an agent reads of
+/// another session's work. Every file is listed; one whose part does not
+/// fit is left out of the patch, and those after it still go in if they
+/// fit. Read a line at a time: no more than the budget is held.
 ///
 /// # Errors
 /// git/jj fails.
-pub fn diff(workspace: &Path, base: &str) -> Result<DiffView, Error> {
+pub fn diff(workspace: &Path, base: &str, budget: usize) -> Result<DiffView, Error> {
     let at = state(workspace)?;
-    let mut text = Vec::new();
+    let mut files = patch::Files::default();
+    let mut kept = Vec::new();
+    // The file's part being read, while it may still fit.
+    let mut part = Some(Vec::new());
+    let mut cut = false;
+    let mut close = |part: &mut Option<Vec<u8>>, kept: &mut Vec<u8>| {
+        match part.take() {
+            Some(whole) => kept.extend_from_slice(&whole),
+            None => cut = true,
+        }
+        *part = Some(Vec::new());
+    };
     stream(&mut between(workspace, base, &at)?, |line| {
-        text.extend_from_slice(line);
-        text.push(b'\n');
+        files.line(line);
+        if line.starts_with(b"diff --git ") {
+            close(&mut part, &mut kept);
+        }
+        if let Some(bytes) = &mut part {
+            bytes.extend_from_slice(line);
+            bytes.push(b'\n');
+            if kept.len() + bytes.len() > budget {
+                part = None;
+            }
+        }
         true
     })?;
+    close(&mut part, &mut kept);
+    let files = files.finish();
+    let left_out = if cut {
+        let given: std::collections::BTreeSet<String> =
+            patch::files(&kept).into_iter().map(|f| f.path).collect();
+        files
+            .iter()
+            .filter(|f| !given.contains(&f.path))
+            .map(|f| f.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(DiffView {
         base: base.to_owned(),
-        files: patch::files(&text),
-        patch: String::from_utf8_lossy(&text).into_owned(),
+        files,
+        patch: String::from_utf8_lossy(&kept).into_owned(),
+        left_out,
     })
 }
 
