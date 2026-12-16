@@ -61,6 +61,8 @@ impl Mods {
 
 /// The kitty protocol's "disambiguate escape codes" flag.
 const KITTY_DISAMBIGUATE: u8 = 1;
+/// The kitty protocol's "report event types" flag: releases are heard.
+pub const KITTY_EVENT_TYPES: u8 = 2;
 
 fn csi(body: &str) -> Vec<u8> {
     let mut out = b"\x1b[".to_vec();
@@ -149,6 +151,74 @@ pub fn encode(key: Key, mods: Mods, screen: TermModes) -> Vec<u8> {
         Key::PageDown => tilde(6, mods),
         Key::Function { n } => function(n, mods),
     }
+}
+
+/// The bytes saying `key` with `mods` was let go, for a program in
+/// `screen`'s modes that asked to hear event types (kitty's flag 2); none
+/// otherwise. Enter, Tab and Backspace say no release, as the protocol
+/// keeps them legacy unless every key is asked for as a code.
+#[must_use]
+pub fn release(key: &Key, mods: Mods, screen: TermModes) -> Vec<u8> {
+    if screen.kitty_keyboard & KITTY_EVENT_TYPES == 0 {
+        return Vec::new();
+    }
+    match key {
+        Key::Enter | Key::Tab | Key::Backspace => Vec::new(),
+        _ => as_event(key, mods, 3),
+    }
+}
+
+/// The bytes for `key` with `mods` held down, repeating: to a program that
+/// asked for event types, said as a repeat where the key is an escape code
+/// (plain text, and Enter, Tab and Backspace unmodified, are as typed);
+/// else as pressed again.
+#[must_use]
+pub fn repeat(key: &Key, mods: Mods, screen: TermModes) -> Vec<u8> {
+    let pressed = encode(key.clone(), mods, screen);
+    if screen.kitty_keyboard & KITTY_EVENT_TYPES == 0 || !pressed.starts_with(b"\x1b[") {
+        return pressed;
+    }
+    as_event(key, mods, 2)
+}
+
+/// `key` with `mods` as kitty says an event of type `event` (2 a repeat,
+/// 3 a release): the unshifted key's code with Shift as a modifier.
+fn as_event(key: &Key, mods: Mods, event: u8) -> Vec<u8> {
+    let p = mods.param();
+    let (code, last) = match key {
+        Key::Char { text } => {
+            let mut chars = text.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return Vec::new();
+            };
+            let base = c.to_lowercase().next().unwrap_or(c);
+            let mods = Mods {
+                shift: mods.shift || c != base,
+                ..mods
+            };
+            return csi(&format!("{};{}:{event}u", u32::from(base), mods.param()));
+        }
+        Key::Enter => (13, 'u'),
+        Key::Tab => (9, 'u'),
+        Key::Backspace => (127, 'u'),
+        Key::Escape => (27, 'u'),
+        Key::Up => (1, 'A'),
+        Key::Down => (1, 'B'),
+        Key::Right => (1, 'C'),
+        Key::Left => (1, 'D'),
+        Key::Home => (1, 'H'),
+        Key::End => (1, 'F'),
+        Key::Insert => (2, '~'),
+        Key::Delete => (3, '~'),
+        Key::PageUp => (5, '~'),
+        Key::PageDown => (6, '~'),
+        Key::Function { n: n @ 1..=4 } => (1, char::from(b'P' + n - 1)),
+        Key::Function { n: n @ 5..=12 } => {
+            ([15, 17, 18, 19, 20, 21, 23, 24][usize::from(n - 5)], '~')
+        }
+        Key::Function { .. } => return Vec::new(),
+    };
+    csi(&format!("{code};{p}:{event}{last}"))
 }
 
 fn function(n: u8, mods: Mods) -> Vec<u8> {
@@ -260,6 +330,48 @@ pub fn wheel(up: bool, col: u16, row: u16, screen: TermModes) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_are_said_only_to_a_program_that_asked() {
+        let asked = TermModes {
+            bits: 0,
+            kitty_keyboard: KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES,
+        };
+        let a = Key::Char { text: "a".into() };
+        let shifted = Key::Char { text: "A".into() };
+        assert_eq!(release(&a, Mods::default(), LEGACY), b"");
+        assert_eq!(release(&a, Mods::default(), asked), b"\x1b[97;1:3u");
+        assert_eq!(release(&shifted, Mods::default(), asked), b"\x1b[97;2:3u");
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(release(&Key::Up, ctrl, asked), b"\x1b[1;5:3A");
+        assert_eq!(
+            release(&Key::PageDown, Mods::default(), asked),
+            b"\x1b[6;1:3~"
+        );
+        assert_eq!(
+            release(&Key::Function { n: 2 }, Mods::default(), asked),
+            b"\x1b[1;1:3Q"
+        );
+        assert_eq!(
+            release(&Key::Function { n: 5 }, Mods::default(), asked),
+            b"\x1b[15;1:3~"
+        );
+        assert_eq!(
+            release(&Key::Escape, Mods::default(), asked),
+            b"\x1b[27;1:3u"
+        );
+        assert_eq!(release(&Key::Enter, Mods::default(), asked), b"");
+        // Repeats: escape codes say so; text is typed again.
+        assert_eq!(repeat(&a, Mods::default(), asked), b"a");
+        assert_eq!(repeat(&Key::Up, Mods::default(), asked), b"\x1b[1;1:2A");
+        assert_eq!(repeat(&Key::Up, Mods::default(), LEGACY), b"\x1b[A");
+        assert_eq!(repeat(&Key::Enter, Mods::default(), asked), b"\r");
+        assert_eq!(repeat(&Key::Enter, ctrl, asked), b"\x1b[13;5:2u");
+        assert_eq!(repeat(&a, ctrl, asked), b"\x1b[97;5:2u");
+    }
 
     #[test]
     fn the_wheel_reaches_a_program_on_the_alternate_screen() {

@@ -33,6 +33,7 @@ pub enum Command {
     Mouse,
     Copy,
     Export,
+    SendKey,
     NewSession,
     Import,
     Rename,
@@ -184,6 +185,12 @@ pub const TABLE: &[Entry] = &[
         command: Command::Export,
         chords: &[Char('E')],
         name: "Save the terminal's text to a file and open it in your editor",
+        hint: None,
+    },
+    Entry {
+        command: Command::SendKey,
+        chords: &[],
+        name: "Send the next key to the program, whatever it is",
         hint: None,
     },
     Entry {
@@ -359,6 +366,14 @@ impl Desk {
             {
                 Some("no terminal screen in this pane")
             }
+            Command::SendKey
+                if self
+                    .focused_term()
+                    .and_then(|t| self.screens.get(&t))
+                    .is_none_or(|s| !s.drawn || s.ended.is_some() || s.again.is_some()) =>
+            {
+                Some("no program runs in this pane")
+            }
             Command::NewShell if self.terms_unavailable.is_some() => {
                 Some("the terminals cannot be reached")
             }
@@ -463,6 +478,10 @@ impl Desk {
             Command::Copy => return self.enter_copy(false),
             Command::Mouse => self.toggle_mouse(),
             Command::Export => return self.export_focused(),
+            Command::SendKey => {
+                self.sending = true;
+                self.note = Some("The next key goes to the program as it is.".to_owned());
+            }
         }
         Vec::new()
     }

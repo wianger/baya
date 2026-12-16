@@ -135,7 +135,10 @@ impl Modes {
         if kitty_keys {
             let _ = execute!(
                 out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
             );
             KITTY_ON.store(true, Ordering::SeqCst);
         }

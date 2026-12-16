@@ -10,7 +10,7 @@ use desktop_tui::panes::Leaf;
 use desktop_tui::pointer::Reporting;
 use desktop_tui::shells::News;
 use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 
@@ -387,4 +387,101 @@ fn a_program_that_did_not_ask_hears_nothing_of_the_focus() {
     assert_eq!(desk.focus_reports(), []);
     desk.window_focused = false;
     assert_eq!(desk.focus_reports(), []);
+}
+
+fn kitty(flags: u8) -> Desk {
+    let mut desk = Desk::default();
+    prefixed(&mut desk, 't');
+    desk.terms_news(News::Started(info(1)));
+    let (attach, _) = desk.watched()[&TermId(1)];
+    let mut shown = screen(0);
+    shown.modes.kitty_keyboard = flags;
+    assert!(desk.screen(TermId(1), attach, shown));
+    desk
+}
+
+fn as_kind(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
+    KeyEvent::new_with_kind(code, mods, kind)
+}
+
+fn sent(bytes: &[u8]) -> Vec<Effect> {
+    vec![Effect::ShellInput {
+        term: TermId(1),
+        bytes: bytes.to_vec(),
+    }]
+}
+
+#[test]
+fn a_release_goes_where_its_press_went_and_only_if_asked() {
+    let none = KeyModifiers::NONE;
+    let mut desk = kitty(1 | 2);
+    let a = |kind| as_kind(KeyCode::Char('a'), none, kind);
+    assert_eq!(desk.key(a(KeyEventKind::Press)), sent(b"a"));
+    assert_eq!(desk.key(a(KeyEventKind::Repeat)), sent(b"a"));
+    assert_eq!(desk.key(a(KeyEventKind::Release)), sent(b"\x1b[97;1:3u"));
+    // Once.
+    assert_eq!(desk.key(a(KeyEventKind::Release)), []);
+    // Shift let go first: the same key.
+    desk.key(as_kind(
+        KeyCode::Char('A'),
+        KeyModifiers::SHIFT,
+        KeyEventKind::Press,
+    ));
+    assert_eq!(desk.key(a(KeyEventKind::Release)), sent(b"\x1b[97;1:3u"));
+    // A repeat of an escape code says so.
+    let up = |kind| as_kind(KeyCode::Up, none, kind);
+    desk.key(up(KeyEventKind::Press));
+    assert_eq!(desk.key(up(KeyEventKind::Repeat)), sent(b"\x1b[1;1:2A"));
+    // The prefix's release is the desk's: the program heard no press.
+    desk.key(ctrl('b'));
+    assert_eq!(
+        desk.key(as_kind(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release
+        )),
+        []
+    );
+    desk.key(key(KeyCode::Esc));
+    // A program that did not ask hears no release.
+    let mut desk = kitty(1);
+    desk.key(a(KeyEventKind::Press));
+    assert_eq!(desk.key(a(KeyEventKind::Release)), []);
+}
+
+#[test]
+fn a_release_is_not_said_to_another_attachment() {
+    let none = KeyModifiers::NONE;
+    let mut desk = kitty(1 | 2);
+    let (first, _) = desk.watched()[&TermId(1)];
+    desk.key(as_kind(KeyCode::Char('x'), none, KeyEventKind::Press));
+    // Hidden, and shown again: watched through another attachment, which
+    // never heard the press.
+    prefixed(&mut desk, 'c');
+    assert!(!desk.watched().contains_key(&TermId(1)));
+    prefixed(&mut desk, 'p');
+    let (again, _) = desk.watched()[&TermId(1)];
+    assert_ne!(again, first);
+    let mut shown = screen(0);
+    shown.modes.kitty_keyboard = 3;
+    assert!(desk.screen(TermId(1), again, shown));
+    assert_eq!(
+        desk.key(as_kind(KeyCode::Char('x'), none, KeyEventKind::Release)),
+        []
+    );
+}
+
+#[test]
+fn send_key_gives_the_program_the_next_key_whatever_it_is() {
+    let mut desk = kitty(0);
+    prefixed(&mut desk, '?');
+    for c in "send the next".chars() {
+        desk.key(key(KeyCode::Char(c)));
+    }
+    desk.key(key(KeyCode::Enter));
+    assert!(desk.sending);
+    assert_eq!(desk.focus, Focus::Shell);
+    // The prefix itself, as Ctrl+b.
+    assert_eq!(desk.key(ctrl('b')), sent(b"\x02"));
+    assert!(!desk.sending && !desk.prefixed);
 }

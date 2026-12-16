@@ -613,6 +613,11 @@ pub struct Desk {
     pub window_focused: bool,
     /// The terminal last told it has the focus, through which attachment.
     focus_told: Option<(TermId, u64)>,
+    /// The next key goes to the focused program, whatever it is.
+    pub sending: bool,
+    /// Keys held down whose presses a program heard, by the attachment
+    /// that heard them: their releases go there, and only theirs.
+    held: std::collections::HashMap<KeyCode, (TermId, u64)>,
     /// What a mouse press went to, until its release.
     pub(crate) pressed: Option<crate::pointer::Pressed>,
     /// Attachments so far: each new one is told apart from the last.
@@ -702,6 +707,8 @@ impl Desk {
             copy_on_select: false,
             window_focused: true,
             focus_told: None,
+            sending: false,
+            held: std::collections::HashMap::new(),
             pressed: None,
             attaches: 0,
             search: None,
@@ -934,10 +941,18 @@ impl Desk {
     /// the focus is.
     pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
-            return Vec::new();
+            return self.released(key);
         }
         self.note = None;
-        let effects = if std::mem::take(&mut self.prefixed) {
+        let effects = if std::mem::take(&mut self.sending) {
+            if self.shell_ready() {
+                self.shell_key(key)
+            } else {
+                self.note =
+                    Some("Nothing was sent: the program no longer has the keys.".to_owned());
+                Vec::new()
+            }
+        } else if std::mem::take(&mut self.prefixed) {
             self.prefixed_key(key)
         } else if self.is_prefix(key) {
             self.prefixed = true;
@@ -2140,13 +2155,37 @@ impl Desk {
             self.note = Some(self.not_ready());
             return Vec::new();
         };
-        match terminal_key(key) {
-            Some((key, mods)) => vec![Effect::ShellInput {
-                term,
-                bytes: keys::encode(key, mods, self.modes()),
-            }],
-            None => Vec::new(),
+        let Some((typed, mods)) = terminal_key(key) else {
+            return Vec::new();
+        };
+        if let Some(attach) = self.screens.get(&term).map(|s| s.attach) {
+            self.held.insert(held_code(key.code), (term, attach));
         }
+        let bytes = if key.kind == KeyEventKind::Repeat {
+            keys::repeat(&typed, mods, self.modes())
+        } else {
+            keys::encode(typed, mods, self.modes())
+        };
+        vec![Effect::ShellInput { term, bytes }]
+    }
+
+    /// A key let go: said to the attachment that heard its press, if its
+    /// program asked to hear releases; a press the desk took has none.
+    fn released(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some((term, attach)) = self.held.remove(&held_code(key.code)) else {
+            return Vec::new();
+        };
+        let Some((now, screen)) = self.screen_of(term) else {
+            return Vec::new();
+        };
+        let Some((typed, mods)) = terminal_key(key).filter(|_| now == attach) else {
+            return Vec::new();
+        };
+        let bytes = keys::release(&typed, mods, screen.modes);
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        vec![Effect::ShellInput { term, bytes }]
     }
 
     /// Why the focused terminal takes no keys now: nothing typed is kept
@@ -2620,5 +2659,15 @@ impl Desk {
             }
         }
         effects
+    }
+}
+
+/// A key as its press and release are paired: a letter in either case is
+/// one key, Shift held or let go first.
+fn held_code(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_lowercase().next().unwrap_or(c)),
+        KeyCode::BackTab => KeyCode::Tab,
+        other => other,
     }
 }
