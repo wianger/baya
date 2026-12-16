@@ -89,7 +89,8 @@ pub(crate) async fn pump_stream<S: SplitDuplex>(
                     let _ = sink.finish().await;
                     return Ok(());
                 };
-                sink.send(codec::encode(&frame)).await?;
+                let Some(bytes) = sendable(&frame) else { continue };
+                sink.send(bytes).await?;
             }
             frame = frames.recv() => {
                 let Some(frame) = frame? else { return Ok(()) };
@@ -97,6 +98,31 @@ pub(crate) async fn pump_stream<S: SplitDuplex>(
                     .map_err(|e| PortError::Corrupt(e.to_string()))?;
                 heard(frame);
             }
+        }
+    }
+}
+
+/// `frame` encoded, if it fits one; else a reply becomes a refusal saying
+/// so, and anything else is not sent (and is said in the log). Sending it
+/// would end the connection.
+fn sendable(frame: &Control) -> Option<Vec<u8>> {
+    let bytes = codec::encode(frame);
+    if bytes.len() <= codec::MAX_FRAME_LEN {
+        return Some(bytes);
+    }
+    let size = bytes.len();
+    match frame {
+        Control::Reply { id, .. } => Some(codec::encode(&Control::Reply {
+            id: *id,
+            body: Reply::Refused(Refusal::other(format!(
+                "the answer is {size} bytes, more than one frame carries"
+            ))),
+        })),
+        Control::Request { .. } | Control::Notice(_) => {
+            log(&format!(
+                "not sent: a frame of {size} bytes, more than one carries"
+            ));
+            None
         }
     }
 }
@@ -393,10 +419,10 @@ where
             | Notice::Cancel { .. }
             | Notice::Ready
             | Notice::Companion { .. }
-            | Notice::Sessions(_)
+            | Notice::Sessions { .. }
             | Notice::Session(_)
             | Notice::SessionGone(_)
-            | Notice::Runs(_)
+            | Notice::Runs { .. }
             | Notice::Run(_)
             | Notice::RunGone(_)
             | Notice::Agents(_)

@@ -15,7 +15,7 @@ fn run(n: u8, created_at: u64) -> KeptRun {
             repo: "app".to_owned(),
             base: "0123abcd".repeat(5),
             branch: Some("main".to_owned()),
-            prompt: "make it faster".to_owned(),
+            prompt: core_schema::run::Excerpt::of("make it faster"),
             cancelled: false,
             members: vec![
                 Member {

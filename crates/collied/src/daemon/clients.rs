@@ -127,8 +127,16 @@ where
             .filter_map(|s| self.host_session(*s))
             .collect();
         self.greeted.extend(sessions.iter().map(|s| s.id));
-        conn.send(Control::Notice(Notice::Sessions(sessions)));
-        conn.send(Control::Notice(Notice::Runs(self.runs_known())));
+        send_pages(conn, sessions, |part, page, last| Notice::Sessions {
+            part,
+            page,
+            last,
+        });
+        send_pages(conn, self.runs_known(), |part, page, last| Notice::Runs {
+            part,
+            page,
+            last,
+        });
     }
 
     /// `session` may look different now: the clients hear of it once
@@ -801,6 +809,20 @@ where
             };
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });
+    }
+}
+
+/// Sends `items` to `conn` in parts, as `notice` makes each.
+fn send_pages<T: serde::Serialize>(
+    conn: &PeerConn,
+    items: Vec<T>,
+    notice: impl Fn(u32, Vec<T>, bool) -> Notice,
+) {
+    let pages = core_schema::control::pages(items);
+    let count = pages.len();
+    for (part, page) in (0_u32..).zip(pages) {
+        let last = part as usize + 1 == count;
+        conn.send(Control::Notice(notice(part, page, last)));
     }
 }
 

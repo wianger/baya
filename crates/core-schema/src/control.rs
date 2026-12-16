@@ -28,6 +28,10 @@ use crate::run::{NewRun, Run, RunMember, RunSummary};
 use crate::term::TermSize;
 use crate::worker::{ConfigValue, CoordOutcome};
 
+/// Most bytes of a part of a listing told in parts ([`Notice::Sessions`],
+/// [`Notice::Runs`]), unless one item is more.
+pub const PAGE_BYTES: usize = 1 << 20;
+
 /// Most hops a probe travels before it is taken for "no cycle", the first
 /// time; a wait probed again goes twice as far each time, up to
 /// `u8::MAX`.
@@ -674,15 +678,25 @@ pub enum Notice {
     /// the first [`Notice::Welcome`] and on every change.
     Path(PathKind),
     /// Every session of the host, to a client after its first
-    /// [`Notice::Welcome`]; [`Notice::Session`] and
+    /// [`Notice::Welcome`], in parts numbered from 0, each under
+    /// [`PAGE_BYTES`]: the `last` completes the list, which replaces what
+    /// the client knew of the host's. [`Notice::Session`] and
     /// [`Notice::SessionGone`] follow each change.
-    Sessions(Vec<HostSession>),
+    Sessions {
+        part: u32,
+        page: Vec<HostSession>,
+        last: bool,
+    },
     Session(HostSession),
     SessionGone(SessionId),
     /// Every run the host keeps, to a client after
-    /// [`Notice::Sessions`]: it replaces what the client knew of the
-    /// host's. [`Notice::Run`] and [`Notice::RunGone`] follow each change.
-    Runs(Vec<Run>),
+    /// [`Notice::Sessions`], in parts as they are. [`Notice::Run`] and
+    /// [`Notice::RunGone`] follow each change.
+    Runs {
+        part: u32,
+        page: Vec<Run>,
+        last: bool,
+    },
     Run(Run),
     RunGone(RunId),
     /// The agents the host can start, to a client after its first
@@ -791,4 +805,49 @@ pub enum Probed {
     /// No cycle found, or the search gave up (hops, time): never a false
     /// deadlock.
     Clear,
+}
+
+/// `items` in parts of at most [`PAGE_BYTES`] encoded, in order: at least
+/// one, the last perhaps empty.
+#[must_use]
+pub fn pages<T: Serialize>(items: Vec<T>) -> Vec<Vec<T>> {
+    let mut pages = Vec::new();
+    let (mut page, mut bytes) = (Vec::new(), 0);
+    for item in items {
+        let size = crate::codec::encode(&item).len();
+        if !page.is_empty() && bytes + size > PAGE_BYTES {
+            pages.push(std::mem::take(&mut page));
+            bytes = 0;
+        }
+        bytes += size;
+        page.push(item);
+    }
+    pages.push(page);
+    pages
+}
+
+#[cfg(test)]
+mod paging {
+    use super::{PAGE_BYTES, pages};
+
+    #[test]
+    fn a_listing_is_told_in_parts_under_the_budget_in_order() {
+        assert_eq!(pages(Vec::<String>::new()), [Vec::<String>::new()]);
+        // Three to a part, with what encoding adds.
+        let item = "x".repeat(PAGE_BYTES / 4);
+        let items: Vec<String> = (0..7).map(|i| format!("{i}{item}")).collect();
+        let told = pages(items.clone());
+        assert_eq!(told.len(), 3);
+        assert!(
+            told.iter()
+                .all(|p| crate::codec::encode(p).len() <= PAGE_BYTES + 8)
+        );
+        assert_eq!(told.concat(), items);
+        // One item over the budget is a part of its own.
+        let big = "y".repeat(PAGE_BYTES + 1);
+        assert_eq!(
+            pages(vec![big.clone(), "z".to_owned()]),
+            [vec![big], vec!["z".to_owned()]]
+        );
+    }
 }

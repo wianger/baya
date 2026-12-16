@@ -149,14 +149,14 @@ async fn a_host_serves_the_tailnet_and_cuts_off_who_leaves_it() {
             phone.frame().await,
             Control::Notice(Notice::Repos(vec!["main".to_owned()]))
         );
-        assert_eq!(
-            phone.frame().await,
-            Control::Notice(Notice::Sessions(Vec::new()))
-        );
-        assert_eq!(
-            phone.frame().await,
-            Control::Notice(Notice::Runs(Vec::new()))
-        );
+        let Control::Notice(sessions) = phone.frame().await else {
+            panic!("no listing of the sessions");
+        };
+        assert_eq!(support::phone::listed_sessions(&sessions), Some(Vec::new()));
+        let Control::Notice(runs) = phone.frame().await else {
+            panic!("no listing of the runs");
+        };
+        assert_eq!(support::phone::listed_runs(&runs), Some(Vec::new()));
         assert_eq!(
             phone.frame().await,
             Control::Notice(Notice::Approvals(Vec::new()))

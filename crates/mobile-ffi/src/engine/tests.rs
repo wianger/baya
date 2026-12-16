@@ -383,3 +383,20 @@ async fn an_image_gone_for_a_while_is_asked_again() {
     };
     assert!(rig.asked_image().is_some(), "the image was not asked again");
 }
+
+/// A listing told in parts is whole at its last; part 0 begins it again,
+/// and one out of turn drops what came until the next part 0.
+#[test]
+fn a_listing_in_parts_is_whole_at_its_last() {
+    let mut told = Paging::default();
+    assert_eq!(told.part(0, vec![1, 2], false), None);
+    assert_eq!(told.part(1, vec![3], true), Some(vec![1, 2, 3]));
+    // A connection lost between parts: the next listing starts afresh.
+    assert_eq!(told.part(0, vec![9], false), None);
+    assert_eq!(told.part(0, vec![4], true), Some(vec![4]));
+    // Out of turn: nothing, until a part 0.
+    assert_eq!(told.part(0, vec![5], false), None);
+    assert_eq!(told.part(2, vec![6], true), None);
+    assert_eq!(told.part(1, vec![7], true), None);
+    assert_eq!(told.part(0, Vec::<u8>::new(), true), Some(Vec::new()));
+}

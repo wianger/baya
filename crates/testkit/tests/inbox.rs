@@ -39,10 +39,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
     );
     assert_eq!(
         phone
-            .notice(|n| match n {
-                Notice::Sessions(s) => Some(s.len()),
-                _ => None,
-            })
+            .notice(|n| support::phone::listed_sessions(n).map(|s| s.len()))
             .await,
         0
     );
@@ -111,12 +108,7 @@ async fn a_phone_starts_drives_finds_and_deletes_a_session() {
 
     // A second phone hears of the session as it stands.
     let mut other = Phone::connect(2, host, &peers).await;
-    let listed = other
-        .notice(|n| match n {
-            Notice::Sessions(s) => Some(s.clone()),
-            _ => None,
-        })
-        .await;
+    let listed = other.notice(support::phone::listed_sessions).await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, session);
     assert_eq!(listed[0].max_seq, after.max_seq);

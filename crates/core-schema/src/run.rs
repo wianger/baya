@@ -18,8 +18,9 @@ use crate::prompt::Part;
 /// Most members a run has.
 pub const MAX_MEMBERS: usize = 8;
 
-/// Most characters of a member's final reply a summary carries.
-pub const REPLY_EXCERPT: usize = 600;
+/// Most characters of an excerpt: of a member's final reply in a
+/// summary, and of a run's prompt wherever the run is told.
+pub const EXCERPT: usize = 600;
 
 /// A session's place in a run: its `ordinal`, from 0, in the order the
 /// run's agents were asked for.
@@ -81,8 +82,9 @@ pub struct Run {
     /// The branch that named it, which the members land on; `None` for a
     /// commit.
     pub branch: Option<String>,
-    /// The prompt's text.
-    pub prompt: String,
+    /// The start of the prompt's text: the whole of it is in each
+    /// member's session.
+    pub prompt: Excerpt,
     /// Asked to stop: members not yet started never are.
     pub cancelled: bool,
     pub members: Vec<Member>,
@@ -170,17 +172,17 @@ pub struct Compared {
 /// The start of a text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Schema)]
 pub struct Excerpt {
-    /// At most [`REPLY_EXCERPT`] characters.
+    /// At most [`EXCERPT`] characters.
     pub text: String,
     /// More follows.
     pub cut: bool,
 }
 
 impl Excerpt {
-    /// The first [`REPLY_EXCERPT`] characters of `text`.
+    /// The first [`EXCERPT`] characters of `text`.
     #[must_use]
     pub fn of(text: &str) -> Self {
-        match text.char_indices().nth(REPLY_EXCERPT) {
+        match text.char_indices().nth(EXCERPT) {
             Some((at, _)) => Self {
                 text: text[..at].to_owned(),
                 cut: true,
@@ -205,14 +207,14 @@ pub enum Diff {
 
 #[cfg(test)]
 mod tests {
-    use super::{Excerpt, REPLY_EXCERPT, RunMember};
+    use super::{EXCERPT, Excerpt, RunMember};
     use crate::ids::RunId;
 
     #[test]
     fn an_excerpt_is_cut_between_characters() {
         let short = Excerpt::of("done");
         assert_eq!((short.text.as_str(), short.cut), ("done", false));
-        let exact = "字".repeat(REPLY_EXCERPT);
+        let exact = "字".repeat(EXCERPT);
         assert!(!Excerpt::of(&exact).cut);
         let long = Excerpt::of(&format!("{exact}多"));
         assert_eq!((long.text, long.cut), (exact, true));

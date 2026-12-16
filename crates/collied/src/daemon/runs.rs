@@ -358,7 +358,7 @@ where
                 repo: new.repo,
                 base: from.base.clone(),
                 branch: from.branch.clone(),
-                prompt: core_schema::prompt::plain(&new.prompt),
+                prompt: Excerpt::of(&core_schema::prompt::plain(&new.prompt)),
                 cancelled: false,
                 members,
             },
@@ -801,7 +801,7 @@ mod tests {
                 repo: "app".to_owned(),
                 base: "0".repeat(40),
                 branch: Some("main".to_owned()),
-                prompt: "hello".to_owned(),
+                prompt: Excerpt::of("hello"),
                 cancelled: false,
                 members: stages
                     .into_iter()

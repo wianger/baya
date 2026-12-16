@@ -22,6 +22,30 @@ use testkit::{MemLinkStream, MemTransport};
 
 use super::WAIT;
 
+/// The sessions a listing told whole, in its one part.
+pub(crate) fn listed_sessions(notice: &Notice) -> Option<Vec<HostSession>> {
+    match notice {
+        Notice::Sessions {
+            part: 0,
+            page,
+            last: true,
+        } => Some(page.clone()),
+        _ => None,
+    }
+}
+
+/// The runs a listing told whole, in its one part.
+pub(crate) fn listed_runs(notice: &Notice) -> Option<Vec<core_schema::run::Run>> {
+    match notice {
+        Notice::Runs {
+            part: 0,
+            page,
+            last: true,
+        } => Some(page.clone()),
+        _ => None,
+    }
+}
+
 pub(crate) type Reports = tokio::sync::mpsc::UnboundedReceiver<Report>;
 
 /// collied on `root`, running, with no terminals: its ID, where peers go

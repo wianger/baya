@@ -687,6 +687,54 @@ struct Host {
     desktop: bool,
     sessions: BTreeMap<SessionId, HostSession>,
     runs: BTreeMap<RunId, Run>,
+    /// The parts of a listing told so far.
+    sessions_told: Paging<HostSession>,
+    runs_told: Paging<Run>,
+}
+
+/// What a host told of its runs.
+enum RunsTold {
+    All(Vec<Run>),
+    One(Run),
+    Gone(RunId),
+}
+
+/// A listing told in parts: the next part expected, and what came.
+#[derive(Debug)]
+struct Paging<T> {
+    next: u32,
+    items: Vec<T>,
+}
+
+impl<T> Default for Paging<T> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl<T> Paging<T> {
+    /// Part `part` came: the whole listing once it is the last. Part 0
+    /// begins it afresh; one out of turn is dropped, with what came
+    /// before it, until a part 0.
+    fn part(&mut self, part: u32, page: Vec<T>, last: bool) -> Option<Vec<T>> {
+        if part == 0 {
+            self.items.clear();
+        } else if part != self.next {
+            self.items.clear();
+            self.next = 0;
+            return None;
+        }
+        self.items.extend(page);
+        self.next = part + 1;
+        if !last {
+            return None;
+        }
+        self.next = 0;
+        Some(std::mem::take(&mut self.items))
+    }
 }
 
 /// The milliseconds since the Unix epoch.
@@ -1354,7 +1402,16 @@ impl<D: Dialer> State<D> {
                     self.dirty_hosts();
                 }
             }
-            notice @ (Notice::Sessions(_) | Notice::Session(_) | Notice::SessionGone(_)) => {
+            Notice::Sessions { part, page, last } => {
+                let all = self
+                    .hosts
+                    .get_mut(&host)
+                    .and_then(|h| h.sessions_told.part(part, page, last));
+                if let Some(all) = all {
+                    self.sessions_listed(host, all);
+                }
+            }
+            notice @ (Notice::Session(_) | Notice::SessionGone(_)) => {
                 self.sessions_notice(host, notice);
             }
             Notice::Approvals(approvals) => self.replace_approvals(host, approvals),
@@ -1373,9 +1430,17 @@ impl<D: Dialer> State<D> {
                     self.dirty_approvals();
                 }
             }
-            notice @ (Notice::Runs(_) | Notice::Run(_) | Notice::RunGone(_)) => {
-                self.runs_notice(host, notice);
+            Notice::Runs { part, page, last } => {
+                let all = self
+                    .hosts
+                    .get_mut(&host)
+                    .and_then(|h| h.runs_told.part(part, page, last));
+                if let Some(all) = all {
+                    self.runs_notice(host, RunsTold::All(all));
+                }
             }
+            Notice::Run(run) => self.runs_notice(host, RunsTold::One(run)),
+            Notice::RunGone(run) => self.runs_notice(host, RunsTold::Gone(run)),
             // Between hosts only; Ready is for a client on the host's own
             // computer. A new session's shell shows in the host's
             // terminals, which the phone follows itself.
@@ -1387,12 +1452,12 @@ impl<D: Dialer> State<D> {
     }
 
     /// The host's parallel runs, all of them or one.
-    fn runs_notice(&mut self, host: DeviceId, notice: Notice) {
+    fn runs_notice(&mut self, host: DeviceId, told: RunsTold) {
         let Some(h) = self.hosts.get_mut(&host) else {
             return;
         };
-        let (upserted, removed) = match notice {
-            Notice::Runs(all) => {
+        let (upserted, removed) = match told {
+            RunsTold::All(all) => {
                 let now: BTreeMap<RunId, Run> = all.into_iter().map(|r| (r.run, r)).collect();
                 let removed = h
                     .runs
@@ -1408,15 +1473,14 @@ impl<D: Dialer> State<D> {
                 h.runs = now;
                 (upserted, removed)
             }
-            Notice::Run(run) => {
+            RunsTold::One(run) => {
                 h.runs.insert(run.run, run.clone());
                 (vec![run], Vec::new())
             }
-            Notice::RunGone(run) => {
+            RunsTold::Gone(run) => {
                 h.runs.remove(&run);
                 (Vec::new(), vec![run])
             }
-            _ => return,
         };
         if !upserted.is_empty() || !removed.is_empty() {
             self.tell(Update::Runs {
@@ -1427,37 +1491,38 @@ impl<D: Dialer> State<D> {
         }
     }
 
-    /// The host's sessions, all of them or one.
+    /// Every session of the host, as its listing told them.
+    fn sessions_listed(&mut self, host: DeviceId, all: Vec<HostSession>) {
+        let Some(h) = self.hosts.get_mut(&host) else {
+            return;
+        };
+        let now: BTreeMap<SessionId, HostSession> = all.into_iter().map(|s| (s.id, s)).collect();
+        let removed: Vec<SessionId> = h
+            .sessions
+            .keys()
+            .filter(|id| !now.contains_key(id))
+            .copied()
+            .collect();
+        let upserted: Vec<HostSession> = now
+            .values()
+            .filter(|s| h.sessions.get(&s.id) != Some(*s))
+            .cloned()
+            .collect();
+        let all = now.keys().copied().collect();
+        h.sessions = now;
+        self.sessions_told(host, all);
+        if !upserted.is_empty() || !removed.is_empty() {
+            self.tell(Update::Sessions {
+                host,
+                upserted,
+                removed,
+            });
+        }
+    }
+
+    /// One of the host's sessions, changed or gone.
     fn sessions_notice(&mut self, host: DeviceId, notice: Notice) {
         match notice {
-            Notice::Sessions(all) => {
-                let Some(h) = self.hosts.get_mut(&host) else {
-                    return;
-                };
-                let now: BTreeMap<SessionId, HostSession> =
-                    all.into_iter().map(|s| (s.id, s)).collect();
-                let removed: Vec<SessionId> = h
-                    .sessions
-                    .keys()
-                    .filter(|id| !now.contains_key(id))
-                    .copied()
-                    .collect();
-                let upserted: Vec<HostSession> = now
-                    .values()
-                    .filter(|s| h.sessions.get(&s.id) != Some(*s))
-                    .cloned()
-                    .collect();
-                let all = now.keys().copied().collect();
-                h.sessions = now;
-                self.sessions_told(host, all);
-                if !upserted.is_empty() || !removed.is_empty() {
-                    self.tell(Update::Sessions {
-                        host,
-                        upserted,
-                        removed,
-                    });
-                }
-            }
             Notice::Session(session) => {
                 if let Some(h) = self.hosts.get_mut(&host) {
                     h.sessions.insert(session.id, session.clone());

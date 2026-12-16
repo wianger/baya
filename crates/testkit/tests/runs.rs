@@ -101,7 +101,7 @@ async fn a_phone_runs_one_prompt_in_several_worktrees() {
         (asked.base.as_str(), asked.branch.as_deref()),
         (head.as_str(), Some("main"))
     );
-    assert_eq!(asked.prompt, "hello");
+    assert_eq!(asked.prompt, Excerpt::of("hello"));
     assert_eq!(asked.members.len(), 2);
     let Reply::Run(again) = create(&mut phone, new.clone()).await else {
         panic!("not the same run");
@@ -136,12 +136,7 @@ async fn a_phone_runs_one_prompt_in_several_worktrees() {
 
     // A client that connects now hears of it.
     let mut later = Phone::connect(2, host, &peers).await;
-    let runs = later
-        .notice(|n| match n {
-            Notice::Runs(runs) => Some(runs.clone()),
-            _ => None,
-        })
-        .await;
+    let runs = later.notice(support::phone::listed_runs).await;
     assert!(runs.iter().any(|r| r.run == asked.run), "{runs:?}");
 
     cancelling(&mut phone, &root, &repo).await;

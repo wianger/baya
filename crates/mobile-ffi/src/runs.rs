@@ -61,7 +61,12 @@ pub(crate) fn run_view(run: &Run) -> RunView {
         repo: run.repo.clone(),
         base: run.base.clone(),
         branch: run.branch.clone(),
-        prompt: run.prompt.clone(),
+        // Cut where it is told: shown so.
+        prompt: if run.prompt.cut {
+            format!("{}…", run.prompt.text)
+        } else {
+            run.prompt.text.clone()
+        },
         cancelled: run.cancelled,
         members: run
             .members
