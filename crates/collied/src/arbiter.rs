@@ -83,7 +83,9 @@ pub enum Change {
     Freed { resource: String },
 }
 
-#[derive(Debug)]
+/// Cloned to keep its state from before a request, put back if what the
+/// request changed cannot be recorded.
+#[derive(Clone, Debug)]
 pub struct Arbiter {
     host: DeviceId,
     holders: BTreeMap<String, SessionId>,

@@ -252,6 +252,16 @@ async fn cancelling(phone: &mut Phone, root: &Path, repo: &Path) {
     let Reply::Run(asked) = create(phone, new_run(2, repo, max)).await else {
         panic!("no run");
     };
+    // Not kept while another writer has runs.db: refused, and asked again.
+    let blocker =
+        rusqlite::Connection::open(store_sqlite::StoreRoot::new(root).runs_path()).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let Reply::Refused(why) = phone.ask(Request::CancelRun { run: asked.run }).await else {
+        panic!("a cancel not kept was not refused");
+    };
+    assert!(why.detail.contains("could not keep that"), "{}", why.detail);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
     let Reply::Run(cancelled) = phone.ask(Request::CancelRun { run: asked.run }).await else {
         panic!("not cancelled");
     };

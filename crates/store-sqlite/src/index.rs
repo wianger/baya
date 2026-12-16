@@ -2,7 +2,8 @@ use std::future::Future;
 use std::path::Path;
 
 use core_ports::{IndexStore, PortError, PortResult, SearchHit, SessionEntry};
-use core_schema::ids::{MessageId, Seq, SessionId, UnixMillis};
+use core_schema::collab::SessionRef;
+use core_schema::ids::{DeviceId, MessageId, Seq, SessionId, TurnId, UnixMillis};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
@@ -12,7 +13,7 @@ use crate::lineage;
 
 /// Layout version of `index.db`. The index is derived data: a file with
 /// another version is deleted and rebuilt by [`reconcile`](crate::reconcile).
-pub const INDEX_DB_VERSION: i32 = 8;
+pub const INDEX_DB_VERSION: i32 = 9;
 
 fn sessions_schema() -> String {
     format!(
@@ -40,6 +41,17 @@ CREATE TABLE coord_claims (
     resource TEXT PRIMARY KEY,
     session BLOB NOT NULL CHECK (length(session) = 16)
 ) STRICT, WITHOUT ROWID;
+-- The last turn each caller's prompt reached each target in, here or on
+-- another host: what a wait with no turn named waits for. Gone with either
+-- session.
+CREATE TABLE deliveries (
+    caller_host TEXT NOT NULL CHECK (length(caller_host) BETWEEN 1 AND 64),
+    caller BLOB NOT NULL CHECK (length(caller) = 16),
+    target BLOB NOT NULL CHECK (length(target) = 16),
+    turn INTEGER NOT NULL,
+    PRIMARY KEY (caller_host, caller, target)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX deliveries_by_target ON deliveries (target);
 CREATE TABLE message_text (
     id INTEGER PRIMARY KEY,
     session BLOB NOT NULL,
@@ -396,6 +408,11 @@ impl IndexStore for SqliteIndexStore {
             }
             tx.execute("DELETE FROM message_text WHERE session = ?1", [&id.0[..]])
                 .map_err(sql)?;
+            tx.execute(
+                "DELETE FROM deliveries WHERE caller = ?1 OR target = ?1",
+                [&id.0[..]],
+            )
+            .map_err(sql)?;
             tx.commit().map_err(sql)
         })
     }
@@ -482,27 +499,87 @@ impl IndexStore for SqliteIndexStore {
         })
     }
 
-    fn grant_claim(
+    fn deliveries(
         &self,
-        resource: String,
-        session: SessionId,
+    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, TurnId)>>> + Send {
+        self.db.call(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT caller_host, caller, target, turn FROM deliveries
+                     ORDER BY caller_host, caller, target",
+                )
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(sql)?;
+            let corrupt = |what: &str| PortError::Corrupt(format!("deliveries: {what}"));
+            let id = |bytes: Vec<u8>| {
+                <[u8; 16]>::try_from(bytes)
+                    .map(SessionId)
+                    .map_err(|_| corrupt("a session id"))
+            };
+            rows.map(|row| {
+                let (host, caller, target, turn) = row.map_err(sql)?;
+                let caller = SessionRef {
+                    host: DeviceId::new(&host).map_err(|_| corrupt("a host id"))?,
+                    session: id(caller)?,
+                };
+                let turn = u32::try_from(turn).map_err(|_| corrupt("a turn"))?;
+                Ok((caller, id(target)?, TurnId(turn)))
+            })
+            .collect()
+        })
+    }
+
+    fn record_delivery(
+        &self,
+        caller: SessionRef,
+        target: SessionId,
+        turn: TurnId,
     ) -> impl Future<Output = PortResult<()>> + Send {
         self.db.call(move |conn| {
             conn.execute(
-                "INSERT INTO coord_claims (resource, session) VALUES (?1, ?2)
-                 ON CONFLICT (resource) DO UPDATE SET session = excluded.session",
-                params![resource, &session.0[..]],
+                "INSERT INTO deliveries (caller_host, caller, target, turn) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (caller_host, caller, target) DO UPDATE SET turn = excluded.turn",
+                params![
+                    caller.host.as_str(),
+                    &caller.session.0[..],
+                    &target.0[..],
+                    i64::from(turn.0)
+                ],
             )
             .map_err(sql)?;
             Ok(())
         })
     }
 
-    fn release_claim(&self, resource: String) -> impl Future<Output = PortResult<()>> + Send {
+    fn apply_claims(
+        &self,
+        changes: Vec<(String, Option<SessionId>)>,
+    ) -> impl Future<Output = PortResult<()>> + Send {
         self.db.call(move |conn| {
-            conn.execute("DELETE FROM coord_claims WHERE resource = ?1", [resource])
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;
-            Ok(())
+            for (resource, holder) in changes {
+                match holder {
+                    Some(session) => tx.execute(
+                        "INSERT INTO coord_claims (resource, session) VALUES (?1, ?2)
+                         ON CONFLICT (resource) DO UPDATE SET session = excluded.session",
+                        params![resource, &session.0[..]],
+                    ),
+                    None => tx.execute("DELETE FROM coord_claims WHERE resource = ?1", [resource]),
+                }
+                .map_err(sql)?;
+            }
+            tx.commit().map_err(sql)
         })
     }
 

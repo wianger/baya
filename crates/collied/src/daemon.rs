@@ -157,12 +157,28 @@ impl Member {
     }
 }
 
+/// The longest pause between tries of a read of what a session waits on.
+const PENDING_PAUSE_MAX: Duration = Duration::from_secs(5);
+
 struct Conn {
     generation: u64,
     task: AbortHandle,
     link: Option<Link>,
     /// It has reported what it holds.
     heard: bool,
+    /// Status asks made of it, and the last whose answer was taken: an
+    /// answer behind it is stale.
+    statuses: (u64, u64),
+    /// The read of what its session waits on, while it runs.
+    reading: Option<AbortHandle>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Some(reading) = &self.reading {
+            reading.abort();
+        }
+    }
 }
 
 struct Retry {
@@ -292,6 +308,7 @@ enum Msg {
     },
     Origin {
         session: SessionId,
+        generation: u64,
         origin: core_ports::SessionOrigin,
     },
     /// Something happened to one of the runs.
@@ -402,9 +419,12 @@ enum Msg {
         generation: u64,
         outcome: core_schema::control::ShellOutcome,
     },
-    /// Where a session stands, as its worker answered.
+    /// Where a session stands, as its worker on connection `generation`
+    /// answered ask number `asked` of that connection.
     Status {
         session: SessionId,
+        generation: u64,
+        asked: u64,
         status: core_schema::worker::SessionStatus,
     },
 }
@@ -653,8 +673,12 @@ pub struct Daemon<I> {
     finder: Arc<host_files::Finder>,
     /// What the Inbox shows of each session beyond its origin.
     rows: BTreeMap<SessionId, clients::Row>,
-    /// What the clients were last told of each session.
+    /// What the clients were last told of each session, by a notice of
+    /// its own.
     sent: BTreeMap<SessionId, core_schema::control::HostSession>,
+    /// Sessions some client heard of in its greeting, and not since by a
+    /// notice: told when they go, as those in `sent` are.
+    greeted: BTreeSet<SessionId>,
     /// Sessions changed since the clients last heard.
     dirty: BTreeSet<SessionId>,
     /// Sessions whose index is being updated, and whether it must be
@@ -764,6 +788,13 @@ pub async fn open<I>(
     let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
     let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
     let arbiter = recovered_arbiter(host, &index).await?;
+    let delivered = index
+        .deliveries()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(caller, target, turn)| ((caller, target), turn))
+        .collect();
     let workspaces: Vec<(SessionId, PathBuf)> = members
         .iter()
         .map(|(s, m)| (*s, PathBuf::from(&m.workspace.path)))
@@ -804,7 +835,7 @@ pub async fn open<I>(
         received: BTreeMap::new(),
         next_asked: 0,
         reprobes: BTreeMap::new(),
-        delivered: BTreeMap::new(),
+        delivered,
         spawning: BTreeMap::new(),
         attempts: 0,
         found_starting: BTreeSet::new(),
@@ -814,6 +845,7 @@ pub async fn open<I>(
         finder: Arc::new(host_files::Finder::new()),
         rows,
         sent: BTreeMap::new(),
+        greeted: BTreeSet::new(),
         dirty: BTreeSet::new(),
         indexing: BTreeMap::new(),
         deleted: BTreeSet::new(),
@@ -1122,7 +1154,11 @@ where
         let task = tokio::spawn(async move {
             if let Ok(store) = SqliteEventStore::open(&root, session, Access::Reader) {
                 let origin = store.origin().clone();
-                let _ = msgs.send(Msg::Origin { session, origin });
+                let _ = msgs.send(Msg::Origin {
+                    session,
+                    generation,
+                    origin,
+                });
             }
             let heard_msgs = msgs.clone();
             let why = match link::run(&ipc, session, &endpoint, move |heard| {
@@ -1150,8 +1186,24 @@ where
                 task: task.abort_handle(),
                 link: None,
                 heard: false,
+                statuses: (0, 0),
+                reading: None,
             },
         );
+    }
+
+    /// The origin of a worker's session, read as it was connected to.
+    fn origin_read(
+        &mut self,
+        session: SessionId,
+        generation: u64,
+        origin: &core_ports::SessionOrigin,
+    ) {
+        // Not from a worker since gone: its session may be too.
+        if self.conns.get(&session).map(|c| c.generation) == Some(generation) {
+            self.members.insert(session, Member::from_origin(origin));
+            self.appeared(session, origin.created_at);
+        }
     }
 
     fn barrier_expired(&mut self) {
@@ -1227,6 +1279,10 @@ where
         // be another's (an import's), before its worker took it. The
         // launch learns of its own worker's exit.
         self.recheck(session);
+        // What it wrote last, unless an event already had it indexed.
+        if self.members.contains_key(&session) {
+            self.index_session(session);
+        }
         let told = self.approvals.gone(session);
         self.tell_approvals(told);
         self.report(Report::Dead(session));
@@ -1243,9 +1299,12 @@ where
         };
         self.approvals.reading(session);
         let (root, msgs, host) = (self.root.clone(), self.msgs.clone(), self.host);
-        tokio::spawn(async move {
+        // Tried until read, for as long as this worker is connected: its
+        // connection's end stops it.
+        let read = tokio::spawn(async move {
             let mut pause = Duration::from_millis(100);
-            for _ in 0..6 {
+            let mut said = false;
+            loop {
                 let read = async {
                     let store = SqliteEventStore::open(&root, session, Access::Reader).ok()?;
                     store_sqlite::read_all(&store).await.ok()
@@ -1260,11 +1319,19 @@ where
                     });
                     return;
                 }
+                if pause == PENDING_PAUSE_MAX && !std::mem::replace(&mut said, true) {
+                    log(&format!(
+                        "what {} waits on cannot be read yet",
+                        hex(&session.0)
+                    ));
+                }
                 tokio::time::sleep(pause).await;
-                pause *= 2;
+                pause = (pause * 2).min(PENDING_PAUSE_MAX);
             }
-            log(&format!("what {} waits on cannot be read", hex(&session.0)));
         });
+        if let Some(conn) = self.conns.get_mut(&session) {
+            conn.reading = Some(read.abort_handle());
+        }
     }
 
     /// What `session`'s log shows waiting, read for worker connection
@@ -1305,10 +1372,11 @@ where
             }
             Msg::Imported(ended) => self.imported(*ended),
             Msg::Run(run, event) => self.run_event(run, *event),
-            Msg::Origin { session, origin } => {
-                self.members.insert(session, Member::from_origin(&origin));
-                self.appeared(session, origin.created_at);
-            }
+            Msg::Origin {
+                session,
+                generation,
+                origin,
+            } => self.origin_read(session, generation, &origin),
             Msg::Launched {
                 session,
                 attempt,
@@ -1322,23 +1390,7 @@ where
                 session,
                 attempt,
                 status,
-            } => {
-                let heard = self.conns.get(&session).is_some_and(|c| c.heard);
-                let abandoned = self
-                    .spawning
-                    .get(&session)
-                    .is_some_and(|s| s.attempt.abandoned.is_some());
-                if !heard || abandoned {
-                    self.attempt_ended(
-                        session,
-                        attempt,
-                        &format!(
-                            "the worker exited ({status}); see logs/workers/{}.log",
-                            hex(&session.0)
-                        ),
-                    );
-                }
-            }
+            } => self.attempt_exited(session, attempt, &status),
             Msg::Answer {
                 to,
                 caller,
@@ -1347,6 +1399,14 @@ where
             } => {
                 if let Some((target, turn)) = delivered {
                     self.delivered.insert((caller, target), turn);
+                    // Kept for a wait after a restart; one not kept is
+                    // named by its turn then.
+                    let index = self.index.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = index.record_delivery(caller, target, turn).await {
+                            log(&format!("recording a delivery: {e}"));
+                        }
+                    });
                 }
                 self.answer(to, outcome);
             }
@@ -1373,7 +1433,12 @@ where
             Msg::WaitChecked { to, checked } => self.wait_checked(to, checked),
             Msg::Recheck(to) => self.check(to),
             Msg::FlushInbox => self.flush_inbox(),
-            Msg::Status { session, status } => self.status_heard(session, &status),
+            Msg::Status {
+                session,
+                generation,
+                asked,
+                status,
+            } => self.status_heard((session, generation, asked), &status),
             Msg::Local { id, event } => self.local_event(id, event).await,
             Msg::Renamed { session, wrote } => self.renamed(session, &wrote),
             Msg::Shell {
@@ -1433,6 +1498,10 @@ where
                     }
                 }
                 self.report(Report::Live(session));
+                // What it wrote while no host listened (it is followed from
+                // its log's end) reaches the index now, not with its next
+                // event.
+                self.index_session(session);
                 self.started(session);
                 self.recheck(session);
                 self.read_pending(session);
@@ -1503,14 +1572,24 @@ where
             ResourceRequest::Wait { limit, .. } | ResourceRequest::Listen { limit, .. } => *limit,
             _ => None,
         };
+        // On a copy of the state, so to speak: put back if what changed
+        // cannot be recorded, and only the requester learns of it.
+        let before = self.arbiter.clone();
         let answers = self.arbiter.request(ticket, request);
+        if let Err(e) = self.record_claims().await {
+            self.arbiter = before;
+            return self.deliver(vec![Answer {
+                to: ticket,
+                outcome: CoordOutcome::Refused(format!("the host could not record it: {e}")),
+            }]);
+        }
         // Left waiting: the limit starts now.
         if let Some(limit) = limit
             && !answers.iter().any(|a| a.to == ticket)
         {
             self.expire_after(To::Worker(ticket), limit.duration());
         }
-        self.settle(answers).await;
+        self.deliver(answers);
     }
 
     /// Sends [`Msg::Expired`] for `to` after `after`.
@@ -1640,18 +1719,33 @@ where
         }
     }
 
-    /// Persists the lock table's changes, then delivers the answers.
+    /// Persists the lock table's changes, then delivers the answers. For
+    /// what already happened (a session gone, holding, frozen): a failed
+    /// write is said, and put right at the next start, which voids the
+    /// claims of sessions not alive and asks those alive what they hold.
     async fn settle(&mut self, answers: Vec<Answer>) {
-        for change in self.arbiter.take_changes() {
-            let written = match change {
-                Change::Granted { resource, to } => self.index.grant_claim(resource, to).await,
-                Change::Freed { resource } => self.index.release_claim(resource).await,
-            };
-            if let Err(e) = written {
-                log(&format!("recording a claim: {e}"));
-            }
+        if let Err(e) = self.record_claims().await {
+            log(&format!("recording claims: {e}"));
         }
         self.deliver(answers);
+    }
+
+    /// Writes the lock table's changes since the last write, in one
+    /// transaction.
+    async fn record_claims(&mut self) -> Result<(), PortError> {
+        let changes: Vec<(String, Option<SessionId>)> = self
+            .arbiter
+            .take_changes()
+            .into_iter()
+            .map(|change| match change {
+                Change::Granted { resource, to } => (resource, Some(to)),
+                Change::Freed { resource } => (resource, None),
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.index.apply_claims(changes).await
     }
 
     fn deliver(&self, answers: Vec<Answer>) {

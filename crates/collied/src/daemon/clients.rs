@@ -114,18 +114,19 @@ where
 
     /// What a client hears after the welcome and the path: what the host
     /// can start, where, and every session it has.
-    pub(super) fn greet_client(&self, conn: &PeerConn) {
+    pub(super) fn greet_client(&mut self, conn: &PeerConn) {
         conn.send(Control::Notice(Notice::Agents(
             self.config.agents.keys().cloned().collect(),
         )));
         conn.send(Control::Notice(Notice::Repos(
             self.config.repos.keys().cloned().collect(),
         )));
-        let sessions = self
+        let sessions: Vec<HostSession> = self
             .members
             .keys()
             .filter_map(|s| self.host_session(*s))
             .collect();
+        self.greeted.extend(sessions.iter().map(|s| s.id));
         conn.send(Control::Notice(Notice::Sessions(sessions)));
         conn.send(Control::Notice(Notice::Runs(self.runs_known())));
     }
@@ -150,10 +151,13 @@ where
         for session in std::mem::take(&mut self.dirty) {
             let notice = match self.host_session(session) {
                 Some(now) if self.sent.get(&session) != Some(&now) => {
+                    self.greeted.remove(&session);
                     self.sent.insert(session, now.clone());
                     Notice::Session(now)
                 }
-                None if self.sent.remove(&session).is_some() => Notice::SessionGone(session),
+                None if self.sent.remove(&session).is_some() | self.greeted.remove(&session) => {
+                    Notice::SessionGone(session)
+                }
                 // As the clients last heard.
                 Some(_) | None => continue,
             };
@@ -201,19 +205,44 @@ where
     }
 
     /// Asks `session`'s worker where it stands; [`Msg::Status`] answers.
-    pub(super) fn ask_status(&self, session: SessionId) {
+    pub(super) fn ask_status(&mut self, session: SessionId) {
         let Some(link) = self.link(session).cloned() else {
             return;
         };
+        let Some(conn) = self.conns.get_mut(&session) else {
+            return;
+        };
+        conn.statuses.0 += 1;
+        let (generation, asked) = (conn.generation, conn.statuses.0);
         let msgs = self.msgs.clone();
         tokio::spawn(async move {
             if let Ok(status) = collab::status(&link).await {
-                let _ = msgs.send(Msg::Status { session, status });
+                let _ = msgs.send(Msg::Status {
+                    session,
+                    generation,
+                    asked,
+                    status,
+                });
             }
         });
     }
 
-    pub(super) fn status_heard(&mut self, session: SessionId, status: &SessionStatus) {
+    /// Where `session` stands, as connection `generation`'s worker answered
+    /// ask number `asked`: an answer from a worker since gone, or behind
+    /// one taken, is dropped.
+    pub(super) fn status_heard(
+        &mut self,
+        (session, generation, asked): (SessionId, u64, u64),
+        status: &SessionStatus,
+    ) {
+        let Some(conn) = self
+            .conns
+            .get_mut(&session)
+            .filter(|c| c.generation == generation && c.statuses.1 < asked)
+        else {
+            return;
+        };
+        conn.statuses.1 = asked;
         if let Some(row) = self.rows.get_mut(&session) {
             row.running = status.running;
             row.ended = status.last_ended;
@@ -695,6 +724,8 @@ where
         }
         self.deleted.insert(session);
         self.imported.retain(|_, s| *s != session);
+        self.delivered
+            .retain(|(caller, target), _| caller.session != session && *target != session);
         // A reader (a client being sent its events) holds the log a moment;
         // on Windows it cannot be removed until it lets go.
         let tried = Instant::now();

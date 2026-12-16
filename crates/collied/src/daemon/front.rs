@@ -337,7 +337,7 @@ where
             }
             Request::CreateRun(new) => self.create_run((peer, id), new),
             Request::CancelRun { run } => {
-                let reply = self.cancel_run(run);
+                let reply = self.cancel_run(run).await;
                 self.reply(peer, id, reply);
             }
             Request::RunSummary { run } => self.run_summary((peer, id), run),

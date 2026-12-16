@@ -33,8 +33,10 @@ pub(super) enum Told {
 #[derive(Debug, Default)]
 pub(super) struct Approvals {
     pending: BTreeMap<Key, PendingApproval>,
-    /// Heard live since a session's log read began: decided ones, and
-    /// asked ones. The read's answer yields to both.
+    /// Sessions whose log is being read.
+    reading: BTreeSet<SessionId>,
+    /// Heard live since a session's log read began, kept only while it
+    /// runs: decided ones, and asked ones. The read's answer yields to both.
     decided_live: BTreeSet<Key>,
     asked_live: BTreeSet<Key>,
 }
@@ -53,7 +55,9 @@ impl Approvals {
     /// A question of a session's, heard live.
     pub(super) fn asked(&mut self, approval: PendingApproval) -> Option<Told> {
         let key = (approval.session, approval.request_id);
-        self.asked_live.insert(key);
+        if self.reading.contains(&approval.session) {
+            self.asked_live.insert(key);
+        }
         if self.pending.contains_key(&key) {
             return None;
         }
@@ -64,7 +68,9 @@ impl Approvals {
     /// A question decided or withdrawn, heard live.
     pub(super) fn decided(&mut self, session: SessionId, request_id: RequestId) -> Option<Told> {
         let key = (session, request_id);
-        self.decided_live.insert(key);
+        if self.reading.contains(&session) {
+            self.decided_live.insert(key);
+        }
         self.pending.remove(&key).map(|_| Told::Cancel {
             session,
             request_id,
@@ -75,6 +81,7 @@ impl Approvals {
     /// outranks it.
     pub(super) fn reading(&mut self, session: SessionId) {
         self.forget_heard(session);
+        self.reading.insert(session);
     }
 
     /// What the read of `session`'s log found waiting.
@@ -133,7 +140,9 @@ impl Approvals {
             .collect()
     }
 
+    /// Ends what was kept for a read of `session`'s log.
     fn forget_heard(&mut self, session: SessionId) {
+        self.reading.remove(&session);
         self.decided_live.retain(|(s, _)| *s != session);
         self.asked_live.retain(|(s, _)| *s != session);
     }
@@ -209,6 +218,19 @@ mod tests {
         // What was heard before this read no longer outranks the next.
         approvals.reading(SESSION);
         assert_eq!(approvals.found(SESSION, vec![]), [cancel(3)]);
+    }
+
+    #[test]
+    fn what_is_heard_is_kept_only_while_a_read_runs() {
+        let mut approvals = Approvals::default();
+        assert!(approvals.asked(approval(1)).is_some());
+        assert!(approvals.decided(SESSION, RequestId([1; 16])).is_some());
+        assert!(approvals.asked_live.is_empty() && approvals.decided_live.is_empty());
+        approvals.reading(SESSION);
+        assert!(approvals.asked(approval(2)).is_some());
+        assert_eq!(approvals.asked_live.len(), 1);
+        approvals.found(SESSION, Vec::new());
+        assert!(approvals.asked_live.is_empty() && approvals.reading.is_empty());
     }
 
     #[test]

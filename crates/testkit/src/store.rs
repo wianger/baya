@@ -7,8 +7,9 @@ use core_ports::{
     SessionEntry, SessionMeta, SessionOrigin,
 };
 use core_schema::codec;
+use core_schema::collab::SessionRef;
 use core_schema::event::{BlobRef, Event, EventKey, Persisted};
-use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, UnixMillis};
+use core_schema::ids::{BlobHash, MessageId, Seq, SessionId, TurnId, UnixMillis};
 
 use crate::clock::ManualClock;
 
@@ -169,6 +170,7 @@ struct Index {
     sessions: BTreeMap<SessionId, SessionEntry>,
     text: BTreeMap<(SessionId, MessageId), String>,
     claims: BTreeMap<String, SessionId>,
+    deliveries: BTreeMap<(SessionRef, SessionId), TurnId>,
 }
 
 /// Index with ASCII-case-insensitive substring search, like the trigram
@@ -186,6 +188,9 @@ impl IndexStore for MemIndexStore {
         let mut index = self.0.lock().unwrap();
         index.sessions.remove(&id).ok_or(PortError::NotFound)?;
         index.text.retain(|(session, _), _| *session != id);
+        index
+            .deliveries
+            .retain(|(caller, target), _| caller.session != id && *target != id);
         Ok(())
     }
 
@@ -249,13 +254,34 @@ impl IndexStore for MemIndexStore {
             .collect())
     }
 
-    async fn grant_claim(&self, resource: String, session: SessionId) -> PortResult<()> {
-        self.0.lock().unwrap().claims.insert(resource, session);
+    async fn deliveries(&self) -> PortResult<Vec<(SessionRef, SessionId, TurnId)>> {
+        let index = self.0.lock().unwrap();
+        Ok(index
+            .deliveries
+            .iter()
+            .map(|((caller, target), turn)| (*caller, *target, *turn))
+            .collect())
+    }
+
+    async fn record_delivery(
+        &self,
+        caller: SessionRef,
+        target: SessionId,
+        turn: TurnId,
+    ) -> PortResult<()> {
+        let mut index = self.0.lock().unwrap();
+        index.deliveries.insert((caller, target), turn);
         Ok(())
     }
 
-    async fn release_claim(&self, resource: String) -> PortResult<()> {
-        self.0.lock().unwrap().claims.remove(&resource);
+    async fn apply_claims(&self, changes: Vec<(String, Option<SessionId>)>) -> PortResult<()> {
+        let claims = &mut self.0.lock().unwrap().claims;
+        for (resource, holder) in changes {
+            match holder {
+                Some(session) => claims.insert(resource, session),
+                None => claims.remove(&resource),
+            };
+        }
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use std::path::Path;
 
 use core_ports::{PortError, PortResult};
 use core_schema::hex::hex;
-use core_schema::ids::RunId;
+use core_schema::ids::{PromptId, RunId};
 use core_schema::run::Run;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
@@ -16,19 +16,21 @@ use crate::db::{Db, configure, sql};
 use crate::layout::{Mismatch, OpenError, StoreRoot};
 
 /// Layout version of `runs.db`.
-pub const RUNS_DB_VERSION: i32 = 1;
+pub const RUNS_DB_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE info (
     id INTEGER PRIMARY KEY CHECK (id = 0),
     runs_hash BLOB NOT NULL
 ) STRICT;
--- One row per run: the run as postcard, and the fingerprint of the request
--- that made it, so a request asked again is told from another one.
+-- One row per run: the run as postcard, the fingerprint of the request
+-- that made it, so a request asked again is told from another one, and the
+-- IDs of the prompts its members are given, 16 bytes each, in order.
 CREATE TABLE runs (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
-    record BLOB NOT NULL
+    record BLOB NOT NULL,
+    prompts BLOB NOT NULL CHECK (length(prompts) % 16 = 0)
 ) STRICT, WITHOUT ROWID;
 ";
 
@@ -37,6 +39,9 @@ CREATE TABLE runs (
 pub struct KeptRun {
     pub run: Run,
     pub fingerprint: [u8; 32],
+    /// The prompt each member is given, by ordinal: chosen with the run,
+    /// so whether a member got it is read from its log by its ID.
+    pub prompts: Vec<PromptId>,
 }
 
 /// collied's runs in `runs.db`.
@@ -155,22 +160,33 @@ impl SqliteRunStore {
     pub fn all(&self) -> impl Future<Output = PortResult<Vec<KeptRun>>> + Send + 'static {
         self.db.call(|conn| {
             let mut statement = conn
-                .prepare("SELECT fingerprint, record FROM runs")
+                .prepare("SELECT fingerprint, record, prompts FROM runs")
                 .map_err(sql)?;
             let rows = statement
                 .query_map([], |r| {
-                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
                 })
                 .map_err(sql)?;
             let mut runs = Vec::new();
             for row in rows {
-                let (fingerprint, record) = row.map_err(sql)?;
+                let (fingerprint, record, prompts) = row.map_err(sql)?;
                 let corrupt = |what: &str| PortError::Corrupt(format!("runs: {what}"));
                 runs.push(KeptRun {
                     run: core_schema::codec::decode(&record).map_err(|_| corrupt("a record"))?,
                     fingerprint: fingerprint
                         .try_into()
                         .map_err(|_| corrupt("a fingerprint"))?,
+                    prompts: prompts
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(PromptId)
+                        .collect(),
                 });
             }
             runs.sort_by_key(|k| (k.run.created_at, k.run.run));
@@ -182,13 +198,15 @@ impl SqliteRunStore {
     pub fn put(&self, kept: KeptRun) -> impl Future<Output = PortResult<()>> + Send + 'static {
         self.db.call(move |conn| {
             conn.execute(
-                "INSERT INTO runs (id, fingerprint, record) VALUES (?1, ?2, ?3)
+                "INSERT INTO runs (id, fingerprint, record, prompts) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (id) DO UPDATE SET
-                     fingerprint = excluded.fingerprint, record = excluded.record",
+                     fingerprint = excluded.fingerprint, record = excluded.record,
+                     prompts = excluded.prompts",
                 rusqlite::params![
                     &kept.run.run.0[..],
                     &kept.fingerprint[..],
                     core_schema::codec::encode(&kept.run),
+                    kept.prompts.iter().flat_map(|p| p.0).collect::<Vec<u8>>(),
                 ],
             )
             .map_err(sql)?;

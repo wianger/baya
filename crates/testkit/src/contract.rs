@@ -409,7 +409,46 @@ pub async fn index_store<S: IndexStore>(store: &S) {
         store.remove_session(SessionId([1; 16])).await,
         Err(PortError::NotFound)
     );
+    deliveries(store).await;
     claims(store).await;
+}
+
+/// The last turns callers' prompts reached targets in: replaced by a later
+/// one, and gone with either session. Removes session 3.
+async fn deliveries<S: IndexStore>(store: &S) {
+    let at = |host: &str, n: u8| SessionRef {
+        host: DeviceId::new(host).unwrap(),
+        session: SessionId([n; 16]),
+    };
+    let (two, three, nine) = (SessionId([2; 16]), SessionId([3; 16]), SessionId([9; 16]));
+    for (caller, target, turn) in [
+        (at("a", 2), three, 4),
+        (at("b", 9), three, 5),
+        (at("a", 3), two, 1),
+        (at("a", 2), nine, 2),
+        (at("a", 2), three, 6),
+    ] {
+        store
+            .record_delivery(caller, target, TurnId(turn))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.deliveries().await.unwrap(),
+        [
+            (at("a", 2), three, TurnId(6)),
+            (at("a", 2), nine, TurnId(2)),
+            (at("a", 3), two, TurnId(1)),
+            (at("b", 9), three, TurnId(5)),
+        ],
+        "the latest of each, ordered"
+    );
+    store.remove_session(three).await.unwrap();
+    assert_eq!(
+        store.deliveries().await.unwrap(),
+        [(at("a", 2), nine, TurnId(2))],
+        "gone with the session, as caller or as target"
+    );
 }
 
 /// The coordination claims of an [`IndexStore`].
@@ -421,16 +460,25 @@ async fn claims<S: IndexStore>(store: &S) {
             .collect::<Vec<_>>()
     };
     assert_eq!(store.claims().await.unwrap(), Vec::new());
-    store.grant_claim("r2".to_owned(), a).await.unwrap();
-    store.grant_claim("r1".to_owned(), a).await.unwrap();
-    store.grant_claim("r3".to_owned(), b).await.unwrap();
+    let held = |r: &str, s| (r.to_owned(), Some(s));
+    store
+        .apply_claims(vec![
+            held("r2", b),
+            held("r1", a),
+            held("r3", b),
+            held("r2", a),
+        ])
+        .await
+        .unwrap();
     assert_eq!(
         store.claims().await.unwrap(),
         claims(&[("r1", a), ("r2", a), ("r3", b)]),
-        "ordered by resource"
+        "in order, ordered by resource"
     );
-    store.release_claim("r2".to_owned()).await.unwrap();
-    store.release_claim("never".to_owned()).await.unwrap();
+    store
+        .apply_claims(vec![("r2".to_owned(), None), ("never".to_owned(), None)])
+        .await
+        .unwrap();
     store
         .replace_claims(b, vec!["r4".to_owned(), "r1".to_owned()])
         .await

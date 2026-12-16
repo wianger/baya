@@ -265,13 +265,25 @@ pub trait IndexStore: Send + Sync {
     ) -> impl Future<Output = PortResult<Vec<SearchHit>>> + Send;
     /// Every recorded coordination claim: resource and holder.
     fn claims(&self) -> impl Future<Output = PortResult<Vec<(String, SessionId)>>> + Send;
-    /// Records that `session` holds `resource`, replacing any holder.
-    fn grant_claim(
+    /// The last turn each caller's prompt reached each target in.
+    fn deliveries(
         &self,
-        resource: String,
-        session: SessionId,
+    ) -> impl Future<Output = PortResult<Vec<(SessionRef, SessionId, TurnId)>>> + Send;
+    /// Records that `caller`'s prompt reached `target` in `turn`, in
+    /// place of an earlier one. Removed with either session.
+    fn record_delivery(
+        &self,
+        caller: SessionRef,
+        target: SessionId,
+        turn: TurnId,
     ) -> impl Future<Output = PortResult<()>> + Send;
-    fn release_claim(&self, resource: String) -> impl Future<Output = PortResult<()>> + Send;
+    /// Records changes of who holds what, in order and all or none: a
+    /// resource with a holder is held by it (replacing any other), one
+    /// with none is free.
+    fn apply_claims(
+        &self,
+        changes: Vec<(String, Option<SessionId>)>,
+    ) -> impl Future<Output = PortResult<()>> + Send;
     /// Replaces everything recorded for `session` with `resources`.
     fn replace_claims(
         &self,

@@ -227,8 +227,25 @@ async fn mixed_deadlock(driver: &mut Driver, root: &Path, r: SessionId, me: Sess
         .call("session_wait", json!({ "session": d.text() }))
         .await;
     assert!(said.contains("turn 1 ended"), "{said}");
+    // A claim the host cannot record is refused, and is not held: the
+    // host's index is locked by another writer meanwhile.
+    let index_path = store_sqlite::StoreRoot::new(root).index_path();
+    let blocker = rusqlite::Connection::open(&index_path).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let said = driver.call("claim", json!({ "resource": "res" })).await;
+    assert!(
+        said.contains("Refused: the host could not record it"),
+        "{said}"
+    );
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
     let said = driver.call("claim", json!({ "resource": "res" })).await;
     assert!(said.contains("now holds res"), "{said}");
+    // Recorded: a host starting again finds it held.
+    let index = store_sqlite::SqliteIndexStore::open(&store_sqlite::StoreRoot::new(root)).unwrap();
+    let claims = core_ports::IndexStore::claims(&index).await.unwrap();
+    assert_eq!(claims, [("res".to_owned(), r)]);
+    drop(index);
     // R's next turn waits for D's turn 6.
     driver.turn += 1;
     let waiting = driver.turn;

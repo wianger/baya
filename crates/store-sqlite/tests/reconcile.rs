@@ -180,7 +180,7 @@ fn a_deleted_index_comes_back_with_the_lineage() {
         let index = SqliteIndexStore::open(&root).unwrap();
         reconcile(&root, &index).await.unwrap();
         index
-            .grant_claim("port:8080".to_owned(), child)
+            .apply_claims(vec![("port:8080".to_owned(), Some(child))])
             .await
             .unwrap();
         drop(index);
@@ -368,15 +368,24 @@ impl IndexStore for TextFails {
     async fn claims(&self) -> core_ports::PortResult<Vec<(String, SessionId)>> {
         self.0.claims().await
     }
-    async fn grant_claim(
+    async fn deliveries(
         &self,
-        resource: String,
-        session: SessionId,
-    ) -> core_ports::PortResult<()> {
-        self.0.grant_claim(resource, session).await
+    ) -> core_ports::PortResult<Vec<(core_schema::collab::SessionRef, SessionId, TurnId)>> {
+        self.0.deliveries().await
     }
-    async fn release_claim(&self, resource: String) -> core_ports::PortResult<()> {
-        self.0.release_claim(resource).await
+    async fn record_delivery(
+        &self,
+        caller: core_schema::collab::SessionRef,
+        target: SessionId,
+        turn: TurnId,
+    ) -> core_ports::PortResult<()> {
+        self.0.record_delivery(caller, target, turn).await
+    }
+    async fn apply_claims(
+        &self,
+        changes: Vec<(String, Option<SessionId>)>,
+    ) -> core_ports::PortResult<()> {
+        self.0.apply_claims(changes).await
     }
     async fn replace_claims(
         &self,

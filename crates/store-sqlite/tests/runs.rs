@@ -1,7 +1,7 @@
 //! `runs.db`: what is kept is what comes back, across a reopen; a file
 //! another build wrote is refused and reported stale.
 
-use core_schema::ids::{RunId, SessionId, UnixMillis};
+use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
 use core_schema::run::{Member, Run, Stage};
 use futures::executor::block_on;
 use rusqlite::Connection;
@@ -38,6 +38,7 @@ fn run(n: u8, created_at: u64) -> KeptRun {
             ],
         },
         fingerprint: [n; 32],
+        prompts: vec![PromptId([n; 16]), PromptId([n + 1; 16])],
     }
 }
 

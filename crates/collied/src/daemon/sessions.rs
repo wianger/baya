@@ -494,6 +494,24 @@ where
     /// ended: the launch fails with `why`, or, given up on already, its
     /// reservation goes (a run's member told now). Another attempt's word
     /// is not this one's.
+    /// Attempt `attempt`'s worker exited with `status`: the attempt ends
+    /// with it unless the worker was heard from (it then ends as a session
+    /// does) and not given up on.
+    pub(super) fn attempt_exited(&mut self, session: SessionId, attempt: u64, status: &str) {
+        let heard = self.conns.get(&session).is_some_and(|c| c.heard);
+        let abandoned = self
+            .spawning
+            .get(&session)
+            .is_some_and(|s| s.attempt.abandoned.is_some());
+        if !heard || abandoned {
+            let why = format!(
+                "the worker exited ({status}); see logs/workers/{}.log",
+                core_schema::hex::hex(&session.0)
+            );
+            self.attempt_ended(session, attempt, &why);
+        }
+    }
+
     pub(super) fn attempt_ended(&mut self, session: SessionId, attempt: u64, why: &str) {
         let Some(spawning) = self
             .spawning

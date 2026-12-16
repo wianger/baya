@@ -350,6 +350,12 @@ async fn a_snapshot_another_session_works_in_is_never_removed() {
         Reply::Deleted(ShellCleanup::default())
     );
     assert!(!parent_dir.exists());
+    // Known to the phone only from its greeting, each is told gone.
+    for gone in [child, parent] {
+        phone
+            .notice(|n| matches!(n, Notice::SessionGone(s) if *s == gone).then_some(()))
+            .await;
+    }
 }
 
 /// A worker that never comes up: whoever asked is told once the time is
