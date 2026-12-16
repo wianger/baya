@@ -11,7 +11,7 @@ publish = false
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
@@ -29,7 +29,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 tempfile = { workspace = true }
 testkit = { path = "../testkit" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

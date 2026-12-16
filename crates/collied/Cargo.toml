@@ -13,6 +13,7 @@ blake3 = { workspace = true }
 collie-config = { path = "../collie-config" }
 core-ports = { path = "../core-ports" }
 core-schema = { path = "../core-schema" }
+futures = { workspace = true }
 getrandom = { version = "0.4", features = ["std"] }
 ipc-local = { path = "../ipc-local" }
 net-tailscale = { path = "../net-tailscale" }

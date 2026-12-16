@@ -356,6 +356,7 @@ private fun RefusedView.toWhy(): Why =
         RefusedView.SessionStarting -> Why.SessionStarting
         RefusedView.HostStarting -> Why.HostStarting
         RefusedView.WorkerGone -> Why.WorkerGone
+        RefusedView.WorkerSilent -> Why.WorkerSilent
         RefusedView.LaunchFailed -> Why.LaunchFailed
         RefusedView.NoSuchApproval -> Why.NoSuchApproval
         RefusedView.TurnNotRunning -> Why.TurnNotRunning

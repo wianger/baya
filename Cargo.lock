@@ -674,6 +674,7 @@ dependencies = [
  "collie-config",
  "core-ports",
  "core-schema",
+ "futures",
  "getrandom 0.4.3",
  "host-files",
  "ipc-local",

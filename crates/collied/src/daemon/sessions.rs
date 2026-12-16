@@ -890,12 +890,25 @@ where
             })
             .collect();
         let host = self.host;
+        // Asked all at once (a tree has at most `TREE_QUOTA` alive here),
+        // each worker within its call's deadline: one that does not answer
+        // is listed as not answering, and holds up no other.
         self.task(caller.to, caller.who, async move {
+            let asked = members
+                .into_iter()
+                .map(|(session, member, liveness, link)| async move {
+                    let status = match &link {
+                        Some(link) => Some(collab::status(link).await),
+                        None => None,
+                    };
+                    (session, member, liveness, status)
+                });
             let mut sessions = Vec::new();
-            for (session, member, liveness, link) in members {
-                let status = match &link {
-                    Some(link) => collab::status(link).await.ok(),
-                    None => None,
+            for (session, member, liveness, status) in futures::future::join_all(asked).await {
+                let (liveness, status) = match status {
+                    Some(Ok(status)) => (liveness, Some(status)),
+                    Some(Err(_)) if liveness == Liveness::Live => (Liveness::Unresponsive, None),
+                    Some(Err(_)) | None => (liveness, None),
                 };
                 sessions.push(SessionSummary {
                     session: SessionRef { host, session },
@@ -960,13 +973,10 @@ async fn unopened(
 ) -> Option<core_schema::event::Unopened> {
     let store =
         store_sqlite::SqliteEventStore::open(root, session, store_sqlite::Access::Reader).ok()?;
-    let log = store_sqlite::read_all(&store).await.ok()?;
-    log.into_iter().rev().find_map(|p| match p.event {
-        core_schema::event::Event::StateUpdate(core_schema::event::StateField::Unopened(u)) => {
-            Some(u)
-        }
+    match collab::state(&store, core_schema::event::StateKey::Unopened).await {
+        Ok(Some(core_schema::event::StateField::Unopened(u))) => u,
         _ => None,
-    })?
+    }
 }
 
 /// How far a primitive from an agent has come (see [`Daemon::session`]).

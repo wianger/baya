@@ -147,7 +147,19 @@ fn resolve_reply(result: Result<WorkerReply, CallError>) -> Reply {
             Refused::WorkerGone,
             "the session's worker is gone",
         )),
+        Err(CallError::TimedOut(after)) => Reply::Refused(silent(after)),
     }
+}
+
+/// A worker's call that ran out of time, refused so.
+pub(super) fn silent(after: std::time::Duration) -> Refusal {
+    Refusal::new(
+        Refused::WorkerSilent,
+        format!(
+            "the session's worker did not answer within {} s; it may yet carry it out",
+            after.as_secs()
+        ),
+    )
 }
 
 impl<I> Daemon<I>

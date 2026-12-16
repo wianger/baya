@@ -163,6 +163,30 @@ impl EventStore for MemEventStore {
             .map(|p| p.updated_seq)
             .max())
     }
+
+    async fn entity(&self, key: EventKey) -> PortResult<Option<Persisted>> {
+        Ok(self.log.lock().unwrap().events.get(&key).cloned())
+    }
+
+    async fn latest(&self, limit: u32) -> PortResult<Vec<Persisted>> {
+        let log = self.log.lock().unwrap();
+        let mut all: Vec<Persisted> = log.events.values().cloned().collect();
+        all.sort_by_key(|p| std::cmp::Reverse(p.updated_seq));
+        all.truncate(limit as usize);
+        Ok(all)
+    }
+
+    async fn created_in(&self, from: Seq, to: Seq) -> PortResult<Vec<Persisted>> {
+        let log = self.log.lock().unwrap();
+        let mut found: Vec<Persisted> = log
+            .events
+            .values()
+            .filter(|p| (from..=to).contains(&p.created_seq))
+            .cloned()
+            .collect();
+        found.sort_by_key(|p| p.created_seq);
+        Ok(found)
+    }
 }
 
 #[derive(Debug, Default)]

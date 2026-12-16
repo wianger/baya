@@ -30,7 +30,7 @@ mod runs;
 
 pub use batch::{MAX_BATCH_BYTES, MAX_BATCH_DELAY, WriteBatcher};
 pub use blobs::{FileBlobStore, decode_verified};
-pub use events::{Access, SESSION_DB_VERSION, SqliteEventStore, read_all};
+pub use events::{Access, SESSION_DB_VERSION, SqliteEventStore, read_after, read_all};
 pub use gc::{GcError, collect_garbage};
 pub use index::{INDEX_DB_VERSION, SqliteIndexStore, search_index};
 pub use layout::{Mismatch, OpenError, Stale, StoreRoot};

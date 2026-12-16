@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_ports::{EventStore, LogPage, PortError, PortResult, SessionMeta, SessionOrigin};
 use core_schema::codec;
-use core_schema::event::{Event, Persisted};
+use core_schema::event::{Event, EventKey, Persisted};
 use core_schema::ids::{FenceEpoch, Seq, SessionId, TurnId, UnixMillis};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
@@ -586,6 +586,67 @@ impl EventStore for SqliteEventStore {
             max.map(|v| from_sql(v, "updated_seq").map(Seq)).transpose()
         })
     }
+
+    fn entity(&self, key: EventKey) -> impl Future<Output = PortResult<Option<Persisted>>> + Send {
+        self.db.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT created_seq, updated_seq, body FROM events WHERE key = ?1")
+                .map_err(sql)?;
+            let mut rows = stmt.query([codec::encode(&key)]).map_err(sql)?;
+            rows.next().map_err(sql)?.map(persisted).transpose()
+        })
+    }
+
+    fn latest(&self, limit: u32) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send {
+        self.db.call(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT created_seq, updated_seq, body FROM events
+                     ORDER BY updated_seq DESC LIMIT ?1",
+                )
+                .map_err(sql)?;
+            let mut rows = stmt.query([i64::from(limit)]).map_err(sql)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(sql)? {
+                out.push(persisted(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn created_in(
+        &self,
+        from: Seq,
+        to: Seq,
+    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send {
+        self.db.call(move |conn| {
+            // Sequence numbers above i64::MAX are never stored.
+            let from = i64::try_from(from.0).unwrap_or(i64::MAX);
+            let to = i64::try_from(to.0).unwrap_or(i64::MAX);
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT created_seq, updated_seq, body FROM events
+                     WHERE created_seq BETWEEN ?1 AND ?2 ORDER BY created_seq",
+                )
+                .map_err(sql)?;
+            let mut rows = stmt.query([from, to]).map_err(sql)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(sql)? {
+                out.push(persisted(row)?);
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// An event read as `created_seq, updated_seq, body`.
+fn persisted(row: &rusqlite::Row<'_>) -> PortResult<Persisted> {
+    let body: Vec<u8> = row.get(2).map_err(sql)?;
+    Ok(Persisted {
+        created_seq: Seq(from_sql(row.get(0).map_err(sql)?, "created_seq")?),
+        updated_seq: Seq(from_sql(row.get(1).map_err(sql)?, "updated_seq")?),
+        event: codec::decode(&body).map_err(|e| PortError::Corrupt(format!("event body: {e}")))?,
+    })
 }
 
 /// Every event of a log, in `updated_seq` order, read in pages.
@@ -601,7 +662,7 @@ pub async fn read_all<S: EventStore>(store: &S) -> PortResult<Vec<Persisted>> {
 ///
 /// # Errors
 /// As [`EventStore::read_since`].
-pub(crate) async fn read_after<S: EventStore>(store: &S, after: Seq) -> PortResult<Vec<Persisted>> {
+pub async fn read_after<S: EventStore>(store: &S, after: Seq) -> PortResult<Vec<Persisted>> {
     const PAGE: u32 = 1024;
     const PAGE_BYTES: usize = 4 << 20;
     let mut out: Vec<Persisted> = Vec::new();

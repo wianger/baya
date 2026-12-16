@@ -1316,12 +1316,24 @@ where
             let mut pause = Duration::from_millis(100);
             let mut said = false;
             loop {
+                // A page at a time, keeping only what approvals are made of.
                 let read = async {
                     let store = SqliteEventStore::open(&root, session, Access::Reader).ok()?;
-                    store_sqlite::read_all(&store).await.ok()
+                    let mut kept = Vec::new();
+                    let mut after = core_schema::ids::Seq(0);
+                    loop {
+                        let page = store.read_since(after, 1024, 4 << 20).await.ok()?;
+                        let next = page.events.last().map(|p| p.updated_seq);
+                        kept.extend(page.events.into_iter().map(|p| p.event).filter(|e| {
+                            matches!(e, Event::ApprovalRequested(_) | Event::ApprovalResolved(_))
+                        }));
+                        match next {
+                            Some(next) if page.more => after = next,
+                            _ => return Some(kept),
+                        }
+                    }
                 };
-                if let Some(log) = read.await {
-                    let events: Vec<Event> = log.into_iter().map(|p| p.event).collect();
+                if let Some(events) = read.await {
                     let approvals = front::pending_in(host, session, &events);
                     let _ = msgs.send(Msg::Pending {
                         session,

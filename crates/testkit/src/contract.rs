@@ -14,7 +14,9 @@ use core_ports::{
 };
 use core_schema::codec::MAX_FRAME_LEN;
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace, WorkspaceMode};
-use core_schema::event::{Block, BlockContent, Event, MessageUpsert, Persisted, Role, StateField};
+use core_schema::event::{
+    Block, BlockContent, Event, EventKey, MessageUpsert, Persisted, Role, StateField, StateKey,
+};
 use core_schema::ids::{
     BlobHash, BlockId, DeviceId, FenceEpoch, MessageId, RunId, Seq, SessionId, TermId, TurnId,
     UnixMillis,
@@ -219,6 +221,39 @@ pub async fn event_store<S: EventStore>(store: &S) {
         vec![message("m", 2, 2, "hi"), title(1, 4, "c")]
     );
     assert_eq!(store.max_updated_seq().await.unwrap(), Some(Seq(4)));
+    // Looked up by key, the latest first, or by when they first appeared.
+    assert_eq!(
+        store
+            .entity(EventKey::State(StateKey::Title))
+            .await
+            .unwrap(),
+        Some(title(1, 4, "c"))
+    );
+    assert_eq!(
+        store
+            .entity(EventKey::Message(MessageId("none".to_owned())))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.latest(1).await.unwrap(),
+        vec![title(1, 4, "c")],
+        "the newest by updated_seq"
+    );
+    assert_eq!(
+        store.latest(10).await.unwrap(),
+        vec![title(1, 4, "c"), message("m", 2, 2, "hi")]
+    );
+    assert_eq!(
+        store.created_in(Seq(2), Seq(9)).await.unwrap(),
+        vec![message("m", 2, 2, "hi")],
+        "by created_seq: the title first appeared at 1"
+    );
+    assert_eq!(
+        store.created_in(Seq(1), Seq(2)).await.unwrap(),
+        vec![title(1, 4, "c"), message("m", 2, 2, "hi")]
+    );
     let page = |events, more| LogPage { events, more };
     assert_eq!(
         store.read_since(Seq(2), 10, usize::MAX).await.unwrap(),

@@ -19,7 +19,7 @@ use core_ports::{PortError, WorkerIpc};
 use core_schema::collab::NoChanges;
 use core_schema::collab::Workspace;
 use core_schema::control::{Control, Notice, Refusal, Refused, Reply};
-use core_schema::event::{Event, StateField};
+use core_schema::event::{EventKey, StateField, StateKey};
 use core_schema::hex::hex;
 use core_schema::ids::{PromptId, RunId, SessionId, UnixMillis};
 use core_schema::prompt::Part;
@@ -170,12 +170,12 @@ async fn prompted(
         return Ok(false);
     };
     let store = SqliteEventStore::open(root, session, Access::Reader).map_err(|e| e.to_string())?;
-    let log = store_sqlite::read_all(&store)
+    let found = store
+        .entity(EventKey::Prompt(id))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(log
-        .iter()
-        .any(|p| matches!(&p.event, Event::PromptQueued(q) if q.id == id)))
+    // Dropped, it was given too: the drop takes the prompt's place.
+    Ok(found.is_some())
 }
 
 /// Whether a run has nothing left to show: settled, and every member
@@ -730,15 +730,18 @@ async fn compare(root: &StoreRoot, session: SessionId) -> Compared {
         Ok(store) => store,
         Err(e) => return unreadable(&format!("its log cannot be opened: {e}")),
     };
-    let log = match store_sqlite::read_all(&store).await {
-        Ok(log) => log,
+    let closed = match collab::state(&store, StateKey::Closed).await {
+        Ok(Some(StateField::Closed(closed))) => Some(closed),
+        Ok(_) => None,
         Err(e) => return unreadable(&format!("its log cannot be read: {e}")),
     };
-    let closed = log.iter().rev().find_map(|p| match &p.event {
-        Event::StateUpdate(StateField::Closed(closed)) => Some(closed.clone()),
-        _ => None,
-    });
-    let changes = match store.origin().workspace.changes_source(closed.as_ref()) {
+    let workspace = store.origin().workspace.clone();
+    let log = collab::Log(store);
+    let (last, reply) = match (log.last_ended().await, log.final_reply().await) {
+        (Ok(last), Ok(reply)) => (last, reply),
+        (Err(e), _) | (_, Err(e)) => return unreadable(&format!("its log cannot be read: {e}")),
+    };
+    let changes = match workspace.changes_source(closed.as_ref()) {
         Err(NoChanges::Discarded) => Diff::Discarded,
         Err(NoChanges::NotARepository) => Diff::Unreadable("it works in no repository".to_owned()),
         Ok(source) => {
@@ -750,8 +753,8 @@ async fn compare(root: &StoreRoot, session: SessionId) -> Compared {
         }
     };
     Compared {
-        stop: collab::last_ended(&log).and_then(|(_, stop)| stop),
-        reply: collab::final_reply(&log).map(|text| Excerpt::of(&text)),
+        stop: last.and_then(|(_, stop)| stop),
+        reply: reply.map(|text| Excerpt::of(&text)),
         closed,
         changes,
     }
@@ -826,7 +829,7 @@ mod tests {
         let queued = core_schema::event::Persisted {
             created_seq: core_schema::ids::Seq(1),
             updated_seq: core_schema::ids::Seq(1),
-            event: Event::PromptQueued(core_schema::event::PromptQueued {
+            event: core_schema::event::Event::PromptQueued(core_schema::event::PromptQueued {
                 id,
                 turn_target: core_schema::ids::TurnId(1),
                 content: Vec::new(),

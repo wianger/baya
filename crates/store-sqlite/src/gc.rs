@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use core_ports::{BlobStore, PortError};
-use core_schema::ids::BlobHash;
+use core_ports::{BlobStore, EventStore as _, PortError};
+use core_schema::ids::{BlobHash, Seq};
 
-use crate::events::{Access, SqliteEventStore, read_all};
+use crate::events::{Access, SqliteEventStore};
 use crate::layout::{OpenError, StoreRoot};
 
 #[derive(Debug, thiserror::Error)]
@@ -38,8 +38,17 @@ pub async fn collect_garbage<B: BlobStore>(
             Err(OpenError::Missing(_)) => continue,
             Err(e) => return Err(e.into()),
         };
-        for persisted in read_all(&store).await? {
-            marked.extend(persisted.event.blob_hashes());
+        // A page at a time: only the hashes are kept.
+        let mut after = Seq(0);
+        loop {
+            let page = store.read_since(after, 1024, 4 << 20).await?;
+            for persisted in &page.events {
+                marked.extend(persisted.event.blob_hashes());
+            }
+            match page.events.last() {
+                Some(last) if page.more => after = last.updated_seq,
+                _ => break,
+            }
         }
     }
     Ok(blobs.sweep(marked, grace).await?)

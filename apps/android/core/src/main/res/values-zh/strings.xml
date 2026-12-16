@@ -38,6 +38,7 @@
     <string name="refused_session_starting">会话已在启动</string>
     <string name="refused_host_starting">主机还在启动，请稍后再试</string>
     <string name="refused_worker_gone">会话已停止运行</string>
+    <string name="refused_worker_silent">会话未能及时响应，操作可能仍会完成</string>
     <string name="refused_launch_failed">会话没能启动：%1$s</string>
     <string name="refused_no_such_approval">这个问题已不再等待回答</string>
     <string name="refused_turn_not_running">这一轮已经结束</string>

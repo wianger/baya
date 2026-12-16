@@ -612,6 +612,9 @@ sealed interface Why {
 
     data object WorkerGone : Why
 
+    /** The session's worker did not answer in time; it may yet carry the command out. */
+    data object WorkerSilent : Why
+
     data object LaunchFailed : Why
 
     data object NoSuchApproval : Why

@@ -5,12 +5,16 @@
 use std::path::Path;
 use std::time::Duration;
 
+use core_ports::EventStore;
 use core_schema::collab::{Delivery, EventSummary, ReadOut, ReadView, Waited, Workspace};
-use core_schema::event::{Block, BlockContent, ConfigCategory, Event, Persisted, Role, StopReason};
-use core_schema::ids::{PromptId, SessionId, TurnId};
+use core_schema::event::{
+    Block, BlockContent, ConfigCategory, Event, EventKey, Persisted, Role, StateField, StateKey,
+    StopReason,
+};
+use core_schema::ids::{PromptId, Seq, SessionId, TurnId};
 use core_schema::prompt::Part;
 use core_schema::worker::{ConfigValue, SessionStatus, WorkerReply, WorkerRequest};
-use store_sqlite::{Access, SqliteEventStore, StoreRoot, read_all};
+use store_sqlite::{Access, SqliteEventStore, StoreRoot};
 
 use crate::link::{CallError, Link};
 
@@ -157,31 +161,114 @@ pub async fn abort(link: &Link) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// The session's log, read whole.
-async fn events(root: &StoreRoot, session: SessionId) -> Result<Vec<Persisted>, String> {
-    let store = SqliteEventStore::open(root, session, Access::Reader).map_err(|e| e.to_string())?;
-    read_all(&store).await.map_err(|e| e.to_string())
+/// A session's log, looked up by key: a check or a read takes the few
+/// entities it needs (a turn's start and end, a prompt, the newest), never
+/// the whole log.
+pub(crate) struct Log<S>(pub S);
+
+impl Log<SqliteEventStore> {
+    /// The log of `session`, opened to read.
+    ///
+    /// # Errors
+    /// It cannot be opened.
+    pub(crate) fn open(root: &StoreRoot, session: SessionId) -> Result<Self, String> {
+        SqliteEventStore::open(root, session, Access::Reader)
+            .map(Self)
+            .map_err(|e| e.to_string())
+    }
 }
 
-/// How `turn` ended, if it has.
-fn ended(events: &[Persisted], turn: TurnId) -> Option<Waited> {
-    events.iter().find_map(|p| match &p.event {
-        Event::TurnEnded { turn: t, stop, .. } if *t == turn => Some(Waited::Ended {
-            turn,
-            stop: stop.clone(),
-        }),
+/// The state field `key` of the log `store`, as last written.
+///
+/// # Errors
+/// The log cannot be read.
+pub(crate) async fn state<S: EventStore>(
+    store: &S,
+    key: StateKey,
+) -> Result<Option<StateField>, String> {
+    let found = store
+        .entity(EventKey::State(key))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(found.and_then(|p| match p.event {
+        Event::StateUpdate(field) => Some(field),
         _ => None,
-    })
+    }))
 }
 
-pub(crate) fn last_ended(events: &[Persisted]) -> Option<(TurnId, Option<StopReason>)> {
-    events
-        .iter()
-        .filter_map(|p| match &p.event {
-            Event::TurnEnded { turn, stop, .. } => Some((*turn, stop.clone())),
+impl<S: EventStore> Log<S> {
+    async fn get(&self, key: EventKey) -> Result<Option<Persisted>, String> {
+        self.0.entity(key).await.map_err(|e| e.to_string())
+    }
+
+    /// How `turn` ended, if it has.
+    pub(crate) async fn ended(&self, turn: TurnId) -> Result<Option<Waited>, String> {
+        Ok(self
+            .get(EventKey::TurnEnded(turn))
+            .await?
+            .and_then(|p| match p.event {
+                Event::TurnEnded { stop, .. } => Some(Waited::Ended { turn, stop }),
+                _ => None,
+            }))
+    }
+
+    /// The last turn that ended, and why: the latest turn, or the one
+    /// before it while that one runs (a turn starts once the one before
+    /// it has ended, and a restart ends one left running).
+    pub(crate) async fn last_ended(&self) -> Result<Option<(TurnId, Option<StopReason>)>, String> {
+        let Some(meta) = self.0.meta().await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        for turn in [meta.turn.0, meta.turn.0.saturating_sub(1)] {
+            if turn == 0 {
+                break;
+            }
+            if let Some(Waited::Ended { turn, stop }) = self.ended(TurnId(turn)).await? {
+                return Ok(Some((turn, stop)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether prompt `id` is done with: dropped, or the turn it started
+    /// in has ended. A queued prompt names the turn it expects; once that
+    /// turn starts without it, it names the next, so a prompt naming a
+    /// turn that started ran in it.
+    pub(crate) async fn prompt_over(&self, id: PromptId) -> Result<Option<Waited>, String> {
+        let turn = match self.get(EventKey::Prompt(id)).await?.map(|p| p.event) {
+            Some(Event::PromptDropped(_)) => return Ok(Some(Waited::Dropped)),
+            Some(Event::PromptQueued(q)) => q.turn_target,
+            _ => return Ok(None),
+        };
+        if self.get(EventKey::TurnStarted(turn)).await?.is_none() {
+            return Ok(None);
+        }
+        self.ended(turn).await
+    }
+
+    /// The agent's last message in the last ended turn: the last agent
+    /// message that first appeared between that turn's start and its end.
+    pub(crate) async fn final_reply(&self) -> Result<Option<String>, String> {
+        let Some((turn, _)) = self.last_ended().await? else {
+            return Ok(None);
+        };
+        let seq_of = async |key| Ok::<_, String>(self.get(key).await?.map(|p| p.created_seq));
+        let (Some(started), Some(ended)) = (
+            seq_of(EventKey::TurnStarted(turn)).await?,
+            seq_of(EventKey::TurnEnded(turn)).await?,
+        ) else {
+            return Ok(None);
+        };
+        let brought = self
+            .0
+            .created_in(Seq(started.0 + 1), Seq(ended.0.saturating_sub(1)))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(brought.iter().rev().find_map(|p| match &p.event {
+            Event::MessageUpsert(m) if m.role == Role::Agent => Some(message_text(&m.blocks)),
             _ => None,
-        })
-        .max_by_key(|(turn, _)| *turn)
+        }))
+    }
 }
 
 /// Where a wait stands.
@@ -220,55 +307,33 @@ pub async fn check(
             title: title.clone(),
         });
     }
-    let log = match events(root, target).await {
+    let log = match Log::open(root, target) {
         Ok(log) => log,
         Err(e) => return Checked::Unreadable(format!("its log cannot be read: {e}")),
     };
-    match until {
-        Until::Turn(turn) => {
-            if let Some(ended) = ended(&log, turn) {
-                return Checked::Over(ended);
+    let over = match until {
+        Until::Turn(turn) => log.ended(turn).await,
+        Until::Prompt(id) => log.prompt_over(id).await,
+        Until::Idle => match &status {
+            Some(status) if status.running.is_none() && status.queued == 0 => {
+                log.last_ended().await.map(|last| {
+                    let (turn, stop) = last.unwrap_or((TurnId(0), None));
+                    Some(Waited::Ended { turn, stop })
+                })
             }
-        }
-        Until::Prompt(id) => {
-            if let Some(over) = prompt_over(&log, id) {
-                return Checked::Over(over);
-            }
-        }
-        Until::Idle => {
-            if let Some(status) = &status
-                && status.running.is_none()
-                && status.queued == 0
-            {
-                let (turn, stop) = last_ended(&log).unwrap_or((TurnId(0), None));
-                return Checked::Over(Waited::Ended { turn, stop });
-            }
-        }
+            _ => Ok(None),
+        },
+    };
+    match over {
+        Ok(Some(over)) => return Checked::Over(over),
+        Ok(None) => {}
+        Err(e) => return Checked::Unreadable(format!("its log cannot be read: {e}")),
     }
     if dead {
         Checked::Over(Waited::Lost)
     } else {
         Checked::Pending
     }
-}
-
-/// Whether prompt `id` is done with: dropped, or the turn it started in
-/// has ended. A queued prompt names the turn it expects; once that turn
-/// starts without it, it names the next, so a prompt naming a turn that
-/// started ran in it.
-fn prompt_over(log: &[Persisted], id: PromptId) -> Option<Waited> {
-    let turn = log.iter().rev().find_map(|p| match &p.event {
-        Event::PromptDropped(dropped) if *dropped == id => Some(None),
-        Event::PromptQueued(q) if q.id == id => Some(Some(q.turn_target)),
-        _ => None,
-    })?;
-    let Some(turn) = turn else {
-        return Some(Waited::Dropped);
-    };
-    let started = log
-        .iter()
-        .any(|p| matches!(p.event, Event::TurnStarted { turn: t, .. } if t == turn));
-    if started { ended(log, turn) } else { None }
 }
 
 /// The text of a message's text blocks.
@@ -281,25 +346,6 @@ fn message_text(blocks: &[Block]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// The agent's last message in the last ended turn: the last agent message
-/// that first appeared between that turn's start and its end.
-pub(crate) fn final_reply(log: &[Persisted]) -> Option<String> {
-    let (turn, _) = last_ended(log)?;
-    let seq_of = |wanted: &dyn Fn(&Event) -> bool| {
-        log.iter().find(|p| wanted(&p.event)).map(|p| p.created_seq)
-    };
-    let started = seq_of(&|e| matches!(e, Event::TurnStarted { turn: t, .. } if *t == turn))?;
-    let ended = seq_of(&|e| matches!(e, Event::TurnEnded { turn: t, .. } if *t == turn))?;
-    log.iter()
-        .filter(|p| p.created_seq > started && p.created_seq < ended)
-        .filter_map(|p| match &p.event {
-            Event::MessageUpsert(m) if m.role == Role::Agent => Some((p.created_seq, &m.blocks)),
-            _ => None,
-        })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, blocks)| message_text(blocks))
 }
 
 fn clip(text: &str) -> String {
@@ -354,9 +400,9 @@ pub async fn read(
     view: ReadView,
 ) -> Result<ReadOut, String> {
     match view {
-        ReadView::FinalReply => Ok(ReadOut::FinalReply(final_reply(
-            &events(root, target).await?,
-        ))),
+        ReadView::FinalReply => Ok(ReadOut::FinalReply(
+            Log::open(root, target)?.final_reply().await?,
+        )),
         ReadView::Diff => {
             let base = workspace
                 .base
@@ -372,12 +418,14 @@ pub async fn read(
             Ok(ReadOut::Diff(diff))
         }
         ReadView::Events { last } => {
-            let mut log = events(root, target).await?;
-            log.sort_by_key(|p| p.updated_seq);
-            let skip = log.len().saturating_sub(last as usize);
+            let mut log = Log::open(root, target)?
+                .0
+                .latest(last)
+                .await
+                .map_err(|e| e.to_string())?;
+            log.reverse();
             Ok(ReadOut::Events(
-                log[skip..]
-                    .iter()
+                log.iter()
                     .map(|p| EventSummary {
                         seq: p.updated_seq,
                         line: summary(&p.event),
@@ -420,11 +468,49 @@ mod tests {
         }
     }
 
+    /// The log of these events, written as a worker writes them: each
+    /// entity's last version, the latest turn in the meta.
+    async fn log_of(events: &[Persisted]) -> Log<testkit::MemEventStore> {
+        let store = testkit::MemEventStore::new(testkit::contract::origin(SessionId([1; 16])));
+        let mut last = std::collections::BTreeMap::<EventKey, Persisted>::new();
+        for p in events {
+            let mut p = p.clone();
+            if let Some(before) = last.get(&p.event.key()) {
+                p.created_seq = before.created_seq;
+            }
+            last.insert(p.event.key(), p);
+        }
+        let turn = events
+            .iter()
+            .filter_map(|p| match p.event {
+                Event::TurnStarted { turn, .. } => Some(turn),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(TurnId(0));
+        let next = events.iter().map(|p| p.updated_seq.0).max().unwrap_or(0) + 1;
+        store
+            .write(
+                last.into_values().collect(),
+                core_ports::SessionMeta {
+                    fence_epoch: core_schema::ids::FenceEpoch(0),
+                    acp_version: 0,
+                    agent_session: None,
+                    next_seq: Seq(next),
+                    turn,
+                    updated_at: UnixMillis(0),
+                },
+            )
+            .await
+            .unwrap();
+        Log(store)
+    }
+
     /// A queued prompt is waited for by its ID: the turn it named is a
     /// guess the worker moves on while turns start without it, and an
     /// abort that drops it ends the wait.
-    #[test]
-    fn a_queued_prompt_is_followed_to_the_turn_it_runs_in() {
+    #[tokio::test]
+    async fn a_queued_prompt_is_followed_to_the_turn_it_runs_in() {
         let id = PromptId([3; 16]);
         let queued = |seq, turn| {
             at(
@@ -458,22 +544,45 @@ mod tests {
         };
         // Queued for turn 2, which the agent began on its own: moved to 3.
         let mut log = vec![started(1, 1), queued(2, 2), ended(3, 1), started(4, 2)];
-        assert_eq!(prompt_over(&log, id), None, "turn 2 is not its turn");
+        assert_eq!(
+            log_of(&log).await.prompt_over(id).await.unwrap(),
+            None,
+            "turn 2 is not its turn"
+        );
         log.extend([queued(5, 3), ended(6, 2)]);
-        assert_eq!(prompt_over(&log, id), None, "turn 2 ended without it");
+        assert_eq!(
+            log_of(&log).await.prompt_over(id).await.unwrap(),
+            None,
+            "turn 2 ended without it"
+        );
         log.extend([started(7, 3), queued(8, 3)]);
-        assert_eq!(prompt_over(&log, id), None, "its turn runs");
+        assert_eq!(
+            log_of(&log).await.prompt_over(id).await.unwrap(),
+            None,
+            "its turn runs"
+        );
         log.push(ended(9, 3));
         assert_eq!(
-            prompt_over(&log, id),
+            log_of(&log).await.prompt_over(id).await.unwrap(),
             Some(Waited::Ended {
                 turn: TurnId(3),
                 stop: None
             })
         );
         let dropped = vec![started(1, 1), queued(2, 2), at(3, Event::PromptDropped(id))];
-        assert_eq!(prompt_over(&dropped, id), Some(Waited::Dropped));
-        assert_eq!(prompt_over(&[started(1, 1)], id), None, "not yet heard of");
+        assert_eq!(
+            log_of(&dropped).await.prompt_over(id).await.unwrap(),
+            Some(Waited::Dropped)
+        );
+        assert_eq!(
+            log_of(&[started(1, 1)])
+                .await
+                .prompt_over(id)
+                .await
+                .unwrap(),
+            None,
+            "not yet heard of"
+        );
     }
 
     fn message(id: &str, role: Role, text: &str) -> Event {
@@ -493,8 +602,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn the_final_reply_is_the_last_agent_message_of_the_last_ended_turn() {
+    #[tokio::test]
+    async fn the_final_reply_is_the_last_agent_message_of_the_last_ended_turn() {
         let log = vec![
             at(
                 1,
@@ -542,7 +651,8 @@ mod tests {
             ),
             at(10, message("e", Role::Agent, "still going")),
         ];
-        assert_eq!(final_reply(&log).as_deref(), Some("the answer"));
-        assert_eq!(final_reply(&log[..2]), None);
+        let reply = log_of(&log).await.final_reply().await.unwrap();
+        assert_eq!(reply.as_deref(), Some("the answer"));
+        assert_eq!(log_of(&log[..2]).await.final_reply().await.unwrap(), None);
     }
 }

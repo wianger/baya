@@ -344,6 +344,7 @@ where
                     Refused::WorkerGone,
                     "the session's worker is gone",
                 )),
+                Err(CallError::TimedOut(after)) => Reply::Refused(super::front::silent(after)),
             };
             let _ = msgs.send(Msg::Replied { peer, id, reply });
         });

@@ -42,6 +42,7 @@
     <string name="refused_session_starting">The session is starting already</string>
     <string name="refused_host_starting">The host is still starting: try again in a moment</string>
     <string name="refused_worker_gone">The session stopped running</string>
+    <string name="refused_worker_silent">The session did not answer in time; it may still do it</string>
     <string name="refused_launch_failed">The session could not start: %1$s</string>
     <string name="refused_no_such_approval">This question is no longer waiting for an answer</string>
     <string name="refused_turn_not_running">That turn is over</string>

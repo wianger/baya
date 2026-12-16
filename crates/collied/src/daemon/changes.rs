@@ -9,7 +9,7 @@ use core_schema::collab::{ChangesSource, FileChange, NoChanges};
 use core_schema::control::{
     CHANGES_PAGE, ChangeTotals, ChangesFrom, ChangesPage, Refusal, Refused, Reply,
 };
-use core_schema::event::{Event, StateField};
+use core_schema::event::{StateField, StateKey};
 use core_schema::ids::SessionId;
 use store_sqlite::{Access, OpenError, SqliteEventStore, StoreRoot};
 
@@ -45,13 +45,11 @@ where
 /// Where the changes of the session `store` holds are read.
 pub(crate) async fn reading(store: &SqliteEventStore) -> Result<ChangesSource, Refusal> {
     let workspace = &store.origin().workspace;
-    let log = store_sqlite::read_all(store)
-        .await
-        .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))?;
-    let closed = log.into_iter().rev().find_map(|p| match p.event {
-        Event::StateUpdate(StateField::Closed(closed)) => Some(closed),
-        _ => None,
-    });
+    let closed = match crate::collab::state(store, StateKey::Closed).await {
+        Ok(Some(StateField::Closed(closed))) => Some(closed),
+        Ok(_) => None,
+        Err(e) => return Err(Refusal::other(format!("its log cannot be read: {e}"))),
+    };
     workspace
         .changes_source(closed.as_ref())
         .map_err(|no| match no {

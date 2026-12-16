@@ -12,7 +12,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use core_schema::collab::{SessionRef, SpawnBudget, Workspace};
-use core_schema::event::{BlobRef, Persisted};
+use core_schema::event::{BlobRef, EventKey, Persisted};
 use core_schema::ids::{
     BlobHash, DeviceId, FenceEpoch, ImageKey, MessageId, PromptId, Seq, SessionId, TermId, TurnId,
     UnixMillis,
@@ -208,6 +208,19 @@ pub trait EventStore: Send + Sync {
     ) -> impl Future<Output = PortResult<LogPage>> + Send;
     fn meta(&self) -> impl Future<Output = PortResult<Option<SessionMeta>>> + Send;
     fn max_updated_seq(&self) -> impl Future<Output = PortResult<Option<Seq>>> + Send;
+    /// The entity stored under `key`, if any: what a check or a read
+    /// looks up (a turn's end, a prompt, a state field) without the rest
+    /// of the log.
+    fn entity(&self, key: EventKey) -> impl Future<Output = PortResult<Option<Persisted>>> + Send;
+    /// The last `limit` events by `updated_seq`, newest first.
+    fn latest(&self, limit: u32) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send;
+    /// The events that first appeared in `from..=to`, by `created_seq`:
+    /// what one turn brought, say.
+    fn created_in(
+        &self,
+        from: Seq,
+        to: Seq,
+    ) -> impl Future<Output = PortResult<Vec<Persisted>>> + Send;
 }
 
 /// A run of a log's events, ascending, and whether more follow it.

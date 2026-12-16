@@ -12,9 +12,9 @@ use std::sync::Arc;
 use core_ports::{EventStore as _, WorkerIpc};
 use core_schema::collab::{Liveness, Workspace, WorkspaceMode};
 use core_schema::control::{AtRisk, Integration, Landed, NAMED_PATHS, Refusal, Refused, Reply};
-use core_schema::event::{Closed, Event, Persisted, StateField};
+use core_schema::event::{Closed, Persisted, StateField, StateKey};
 use core_schema::hex::hex;
-use core_schema::ids::{SessionId, TermId};
+use core_schema::ids::{Seq, SessionId, TermId};
 use store_sqlite::{Access, SqliteEventStore, StoreRoot};
 
 use super::{Daemon, Msg, log};
@@ -82,13 +82,9 @@ impl Job {
         launch::close(&self.worker, self.root.path(), self.session, closed)
             .await
             .map_err(Refusal::other)?;
-        let log = store_sqlite::read_all(&store)
+        store_sqlite::read_after(&store, before.unwrap_or(Seq(0)))
             .await
-            .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))?;
-        Ok(log
-            .into_iter()
-            .filter(|p| before.is_none_or(|before| p.updated_seq > before))
-            .collect())
+            .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))
     }
 }
 
@@ -405,13 +401,11 @@ fn named(paths: &[String]) -> String {
 pub(super) async fn ended(root: &StoreRoot, session: SessionId) -> Result<Option<Closed>, Refusal> {
     let store = SqliteEventStore::open(root, session, Access::Reader)
         .map_err(|e| Refusal::other(format!("its log cannot be opened: {e}")))?;
-    let log = store_sqlite::read_all(&store)
-        .await
-        .map_err(|e| Refusal::other(format!("its log cannot be read: {e}")))?;
-    Ok(log.into_iter().rev().find_map(|p| match p.event {
-        Event::StateUpdate(StateField::Closed(closed)) => Some(closed),
-        _ => None,
-    }))
+    match crate::collab::state(&store, StateKey::Closed).await {
+        Ok(Some(StateField::Closed(closed))) => Ok(Some(closed)),
+        Ok(_) => Ok(None),
+        Err(e) => Err(Refusal::other(format!("its log cannot be read: {e}"))),
+    }
 }
 
 pub(super) fn closed_already() -> Refusal {

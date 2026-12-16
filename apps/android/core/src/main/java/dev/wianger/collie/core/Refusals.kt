@@ -20,6 +20,7 @@ fun Outcome.Refused.describe(resources: Resources): String =
         Why.SessionStarting -> resources.getString(R.string.refused_session_starting)
         Why.HostStarting -> resources.getString(R.string.refused_host_starting)
         Why.WorkerGone -> resources.getString(R.string.refused_worker_gone)
+        Why.WorkerSilent -> resources.getString(R.string.refused_worker_silent)
         Why.LaunchFailed -> resources.getString(R.string.refused_launch_failed, detail)
         Why.NoSuchApproval -> resources.getString(R.string.refused_no_such_approval)
         Why.TurnNotRunning -> resources.getString(R.string.refused_turn_not_running)

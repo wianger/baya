@@ -9,7 +9,7 @@ use core_ports::{EventStore as _, WorkerIpc};
 use core_schema::control::{Control, Notice, Refusal, Refused, Reply, Request};
 use core_schema::event::{Persisted, user_title};
 use core_schema::hex::hex;
-use core_schema::ids::SessionId;
+use core_schema::ids::{Seq, SessionId};
 use core_schema::worker::{WorkerReply, WorkerRequest};
 use ipc_local::presence::{self, Found};
 use store_sqlite::{Access, SqliteEventStore};
@@ -195,6 +195,8 @@ where
                     // Gone before answering: written by then or not, the
                     // one-shot writes it once its presence is free.
                     Err(CallError::Gone) => job.once_free(&mut wrote).await,
+                    // Alive but silent: its presence is not free to write.
+                    Err(CallError::TimedOut(after)) => Reply::Refused(super::front::silent(after)),
                 },
                 None => job.once_free(&mut wrote).await,
             };
@@ -270,13 +272,10 @@ impl Retitle {
             self.title.as_deref(),
         )
         .await?;
-        let log = store_sqlite::read_all(&store)
+        let log = store_sqlite::read_after(&store, before.unwrap_or(Seq(0)))
             .await
             .map_err(|e| format!("its log cannot be read: {e}"))?;
-        wrote.extend(
-            log.into_iter()
-                .filter(|p| before.is_none_or(|before| p.updated_seq > before)),
-        );
+        wrote.extend(log);
         Ok(())
     }
 }

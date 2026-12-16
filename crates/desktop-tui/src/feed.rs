@@ -644,5 +644,9 @@ pub fn describe(error: &CallError) -> String {
             "that was already decided elsewhere".to_owned()
         }
         CallError::Worker(e) => format!("the worker refused: {e:?}"),
+        CallError::TimedOut(after) => format!(
+            "the session's worker did not answer within {} s; it may yet do it",
+            after.as_secs()
+        ),
     }
 }

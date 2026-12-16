@@ -437,6 +437,9 @@ pub enum Refused {
     HostStarting,
     /// The session's worker went away or is not connected.
     WorkerGone,
+    /// The session's worker did not answer in time: it may yet carry the
+    /// command out.
+    WorkerSilent,
     /// The worker or agent could not start the session.
     LaunchFailed,
     NoSuchApproval,
