@@ -350,9 +350,7 @@ where
     /// Sessions of the tree alive here, or about to be.
     fn alive_in_tree(&self, root: SessionRef) -> usize {
         let alive = |s: &SessionId| {
-            self.conns.contains_key(s)
-                || self.unresponsive.contains_key(s)
-                || self.spawning.contains_key(s)
+            self.conns.contains_key(s) || self.unresponsive.contains_key(s) || self.starting(*s)
         };
         let members = self
             .members
@@ -693,7 +691,7 @@ where
         let link = self.link(wait.target).cloned();
         let gone = !self.conns.contains_key(&wait.target)
             && !self.unresponsive.contains_key(&wait.target)
-            && !self.spawning.contains_key(&wait.target);
+            && !self.starting(wait.target);
         let (root, target, until, wake) = (
             self.root.clone(),
             wait.target,
@@ -730,7 +728,7 @@ where
                 };
                 let lives = self.conns.contains_key(&wait.target)
                     || self.unresponsive.contains_key(&wait.target)
-                    || self.spawning.contains_key(&wait.target);
+                    || self.starting(wait.target);
                 if lives {
                     let msgs = self.msgs.clone();
                     tokio::spawn(async move {

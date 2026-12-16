@@ -210,7 +210,7 @@ where
     fn running(&self, session: SessionId) -> bool {
         self.liveness(session) != Liveness::Dead
             || self.conns.contains_key(&session)
-            || self.spawning.contains_key(&session)
+            || self.starting(session)
     }
 }
 

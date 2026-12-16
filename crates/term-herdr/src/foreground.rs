@@ -14,12 +14,18 @@ use core_ports::{Foreground, TermInfo};
 #[cfg(target_os = "linux")]
 const SCAN_KEPT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// A foreground not known, or caught mid-`exec`: its new name is in but
+/// not yet its arguments.
+fn unsettled(info: &TermInfo) -> bool {
+    info.foreground.as_ref().is_none_or(|f| f.argv.is_empty())
+}
+
 /// Fills in the foreground of every live terminal of `infos` hc told
-/// none for, from `/proc`.
+/// none for, or told caught mid-`exec`, from `/proc`.
 pub(crate) async fn fill(infos: &mut [TermInfo]) {
     let roots: Vec<u32> = infos
         .iter()
-        .filter(|t| t.foreground.is_none())
+        .filter(|t| unsettled(t))
         .filter_map(|t| t.pid)
         .collect();
     if roots.is_empty() {
@@ -35,9 +41,9 @@ pub(crate) async fn fill(infos: &mut [TermInfo]) {
     else {
         return;
     };
-    for info in infos.iter_mut().filter(|t| t.foreground.is_none()) {
-        if let Some(pid) = info.pid {
-            info.foreground = found.get(&pid).cloned().flatten();
+    for info in infos.iter_mut().filter(|t| unsettled(t)) {
+        if let Some(read) = info.pid.and_then(|pid| found.get(&pid).cloned().flatten()) {
+            info.foreground = Some(read);
         }
     }
 }
@@ -90,13 +96,23 @@ fn from_proc(root: u32) -> Option<Foreground> {
             .max_by_key(|(pid, s)| (s.started, *pid))?
             .0
     };
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    let argv = std::fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()?
-        .split(|b| *b == 0)
-        .filter(|a| !a.is_empty())
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
+    // Mid-`exec` the new name is in before the arguments are: read both
+    // again, a few times, while there are none.
+    let mut tries = 0;
+    let (name, argv) = loop {
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()?
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        tries += 1;
+        if !argv.is_empty() || tries == 20 {
+            break (name, argv);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
         .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
     Some(Foreground {

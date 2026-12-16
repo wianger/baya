@@ -475,7 +475,7 @@ where
         new: NewSession,
     ) -> Result<(), Refusal> {
         let session = new.session;
-        if self.spawning.contains_key(&session) {
+        if self.starting(session) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
                 "it is starting already: it shows once it runs",
@@ -567,7 +567,7 @@ where
         if let Some(reserved) = self.reserved.get(&session) {
             return Err(reserved.refusal());
         }
-        if self.spawning.contains_key(&session) {
+        if self.starting(session) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
                 "it is starting already",
@@ -636,10 +636,13 @@ where
                 "the host is still finding its workers: ask again",
             ));
         }
-        if self.liveness(session) != Liveness::Dead
-            || self.conns.contains_key(&session)
-            || self.spawning.contains_key(&session)
-        {
+        if self.starting(session) {
+            return Reply::Refused(Refusal::new(
+                Refused::SessionStarting,
+                "a worker is starting on it: ask again once it runs",
+            ));
+        }
+        if self.liveness(session) != Liveness::Dead || self.conns.contains_key(&session) {
             return Reply::Refused(Refusal::new(
                 Refused::SessionLive,
                 "it is live: shut it down first",
@@ -654,8 +657,8 @@ where
         .await;
         let Ok(Ok(_held)) = claimed else {
             return Reply::Refused(Refusal::new(
-                Refused::SessionLive,
-                "a worker is starting on it: shut it down first",
+                Refused::SessionStarting,
+                "a worker is starting on it: ask again once it runs",
             ));
         };
         // Its snapshot goes with it: not while another session, running

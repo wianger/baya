@@ -133,6 +133,18 @@ struct Member {
     run: Option<RunMember>,
 }
 
+impl From<core_ports::SessionEntry> for Member {
+    fn from(e: core_ports::SessionEntry) -> Self {
+        Self {
+            agent: e.agent,
+            workspace: e.workspace,
+            parent: e.parent,
+            budget: e.budget,
+            run: e.run,
+        }
+    }
+}
+
 impl Member {
     fn from_origin(origin: &core_ports::SessionOrigin) -> Self {
         Self {
@@ -629,6 +641,9 @@ pub struct Daemon<I> {
     spawning: BTreeMap<SessionId, Spawning>,
     /// The last launch attempt numbered.
     attempts: u64,
+    /// Workers found holding their session that have not said where they
+    /// listen yet: one started before this host did, or by another.
+    found_starting: BTreeSet<SessionId>,
     /// The parallel runs, as `runs.db` keeps them.
     runs: BTreeMap<RunId, runs::Running>,
     /// Runs asked for whose base is being resolved.
@@ -744,18 +759,7 @@ pub async fn open<I>(
         .collect();
     let members: BTreeMap<SessionId, Member> = entries
         .into_iter()
-        .map(|e| {
-            (
-                e.id,
-                Member {
-                    agent: e.agent,
-                    workspace: e.workspace,
-                    parent: e.parent,
-                    budget: e.budget,
-                    run: e.run,
-                },
-            )
-        })
+        .map(|e| (e.id, Member::from(e)))
         .collect();
     let run_store = SqliteRunStore::open(&root).map_err(|e| e.to_string())?;
     let runs = runs::recover(&root, &run_store, |s| members.contains_key(&s)).await?;
@@ -803,6 +807,7 @@ pub async fn open<I>(
         delivered: BTreeMap::new(),
         spawning: BTreeMap::new(),
         attempts: 0,
+        found_starting: BTreeSet::new(),
         runs,
         resolving: BTreeMap::new(),
         run_store: Arc::new(run_store),
@@ -825,6 +830,26 @@ pub async fn open<I>(
         settings,
         screen: None,
     })
+}
+
+/// Removes what a crash left of a log being made or removed (see
+/// [`StoreRoot::leftovers`]) of sessions no process holds: `held` are
+/// those found held at the first scan, and nothing else starts before.
+fn remove_leftovers(root: &StoreRoot, held: &BTreeSet<SessionId>) {
+    let left = match root.leftovers() {
+        Ok(left) => left,
+        Err(e) => return log(&format!("listing what crashes left: {e}")),
+    };
+    for (session, path) in left {
+        if held.contains(&session) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => log(&format!("removed {}, left by a crash", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log(&format!("removing {}: {e}", path.display())),
+        }
+    }
 }
 
 /// Removes snapshot directories whose session no longer exists, unless a
@@ -992,6 +1017,12 @@ where
             .and_then(|c| c.link.as_ref())
     }
 
+    /// A worker is starting on `session`: launched by this host, or found
+    /// holding it before it listens.
+    fn starting(&self, session: SessionId) -> bool {
+        self.spawning.contains_key(&session) || self.found_starting.contains(&session)
+    }
+
     fn ready(&self) -> bool {
         self.scanned && self.barrier.is_none()
     }
@@ -1012,6 +1043,7 @@ where
         for found in found {
             match found {
                 Found::Live { session, record } => {
+                    self.found_starting.remove(&session);
                     live.insert(session);
                     self.dead.remove(&session);
                     let waiting = self.unresponsive.get(&session).is_some_and(|r| r.at > now);
@@ -1020,15 +1052,23 @@ where
                     }
                 }
                 Found::Dead { session } => {
+                    self.found_starting.remove(&session);
                     if self.dead.insert(session) {
                         self.died(session).await;
                     }
                 }
-                Found::Starting { .. } => {}
+                // Its process holds the session: occupied, until it says
+                // where it listens (live) or its process is gone (dead).
+                Found::Starting { session } => {
+                    self.dead.remove(&session);
+                    self.found_starting.insert(session);
+                    live.insert(session);
+                }
             }
         }
         if first {
             self.scanned = true;
+            remove_leftovers(&self.root, &live);
             // What the index says about sessions that are not alive is void.
             let holders: BTreeSet<SessionId> = self
                 .index
@@ -1042,8 +1082,11 @@ where
                 let answers = self.arbiter.gone(*session);
                 self.settle(answers).await;
             }
+            // One not yet listening is not waited for: it may be a one-shot
+            // writer that never will.
             let unheard: BTreeSet<SessionId> = live
                 .into_iter()
+                .filter(|s| !self.found_starting.contains(s))
                 .filter(|s| !self.conns.get(s).is_some_and(|c| c.heard))
                 .collect();
             if !unheard.is_empty() {
@@ -1180,7 +1223,9 @@ where
         if let Err(e) = self.index.replace_claims(session, Vec::new()).await {
             log(&format!("forgetting what {} held: {e}", hex(&session.0)));
         }
-        self.spawn_failed(session, "the worker exited before it was ready");
+        // A launch under way is not failed here: the hold found let go may
+        // be another's (an import's), before its worker took it. The
+        // launch learns of its own worker's exit.
         self.recheck(session);
         let told = self.approvals.gone(session);
         self.tell_approvals(told);

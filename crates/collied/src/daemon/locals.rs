@@ -154,7 +154,7 @@ where
         if let Some(reserved) = self.reserved.get(&session) {
             return Err(reserved.refusal());
         }
-        if self.spawning.contains_key(&session) {
+        if self.starting(session) {
             return Err(Refusal::new(
                 Refused::SessionStarting,
                 "it is starting: rename it once it runs",

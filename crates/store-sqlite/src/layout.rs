@@ -309,6 +309,42 @@ impl StoreRoot {
         ids.sort();
         Ok(ids)
     }
+
+    /// Files of the sessions directory that are no log: a log's draft
+    /// (and its own write-ahead files), or write-ahead files of a log no
+    /// longer there. A draft is built only by a process holding its
+    /// session, so those of a session nothing holds were left by a crash.
+    /// Reads only.
+    ///
+    /// # Errors
+    /// The directory cannot be read.
+    pub fn leftovers(&self) -> io::Result<Vec<(SessionId, PathBuf)>> {
+        let dir = self.sessions_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut left = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((stem, rest)) = name.to_str().and_then(|n| n.split_once(".db")) else {
+                continue;
+            };
+            let Some(session) = unhex::<16>(stem).map(SessionId) else {
+                continue;
+            };
+            let leftover = rest.starts_with(".draft-")
+                || (["-wal", "-shm", "-journal"].contains(&rest)
+                    && !self.session_path(session).exists());
+            if leftover {
+                left.push((session, entry.path()));
+            }
+        }
+        left.sort();
+        Ok(left)
+    }
 }
 
 pub(crate) use core_schema::hex::{hex, unhex};

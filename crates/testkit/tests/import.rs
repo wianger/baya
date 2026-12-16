@@ -189,6 +189,8 @@ async fn a_phone_imports_what_an_agent_keeps() {
 
     narrowed_imports(&mut phone).await;
 
+    // Let go of the log first: Windows removes no file open.
+    drop(store);
     imported_anew(&mut phone, session).await;
 }
 
@@ -221,15 +223,13 @@ async fn imported_anew(phone: &mut Phone, session: core_schema::ids::SessionId) 
         s.liveness == core_schema::collab::Liveness::Dead
     })
     .await;
-    assert!(matches!(
-        phone
-            .ask(Request::Delete {
-                session,
-                stop_shells: Vec::new()
-            })
-            .await,
-        Reply::Deleted(_)
-    ));
+    let deleted = phone
+        .ask(Request::Delete {
+            session,
+            stop_shells: Vec::new(),
+        })
+        .await;
+    assert!(matches!(deleted, Reply::Deleted(_)), "{deleted:?}");
     let Reply::Created { session: again } = phone
         .ask(Request::Import {
             agent: "echo".to_owned(),

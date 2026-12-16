@@ -390,3 +390,35 @@ fn a_page_of_large_events_stops_at_its_bytes() {
         assert_eq!((rest.events.len(), rest.more), (10, false));
     });
 }
+
+#[test]
+fn leftovers_are_drafts_and_the_write_ahead_files_of_logs_gone() {
+    let (_dir, root) = root();
+    let log = SqliteEventStore::create(&root, &contract::origin(ID)).unwrap();
+    let sessions = root.sessions_dir();
+    let named = |session: SessionId, rest: &str| {
+        let path = sessions.join(format!("{}.db{rest}", core_schema::hex::hex(&session.0)));
+        std::fs::write(&path, b"").unwrap();
+        path
+    };
+    let other = SessionId([0x0f; 16]);
+    let mut expected = vec![
+        (ID, named(ID, ".draft-7-3")),
+        (ID, named(ID, ".draft-7-3-wal")),
+        (other, named(other, "-wal")),
+        (other, named(other, "-shm")),
+        (other, named(other, "-journal")),
+    ];
+    expected.sort();
+    // Not leftovers: the open log's own write-ahead files, and names not
+    // a session's.
+    assert!(
+        sessions
+            .join(format!("{}.db-wal", core_schema::hex::hex(&ID.0)))
+            .exists()
+    );
+    std::fs::write(sessions.join("notes.db-wal"), b"").unwrap();
+    std::fs::write(sessions.join("readme"), b"").unwrap();
+    assert_eq!(root.leftovers().unwrap(), expected);
+    drop(log);
+}

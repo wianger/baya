@@ -217,23 +217,36 @@ async fn shut_resume_delete(
     let starting = ipc_local::presence::Presence::claim(&workers, session).unwrap();
     assert!(matches!(
         phone.ask(Request::Delete { session, stop_shells: Vec::new() }).await,
-        Reply::Refused(r) if r.why == Refused::SessionLive
+        Reply::Refused(r) if r.why == Refused::SessionStarting
+    ));
+    // Found by the host's scan meanwhile, it is starting for a resume too.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(matches!(
+        phone.ask(Request::Resume { session }).await,
+        Reply::Refused(r) if r.why == Refused::SessionStarting
     ));
     assert!(
         store_sqlite::StoreRoot::new(root)
             .session_path(session)
             .exists()
     );
+    // Let go: deleted once the host's next scan finds no worker on it.
     drop(starting);
-    assert_eq!(
-        phone
+    let deleted = loop {
+        match phone
             .ask(Request::Delete {
                 session,
-                stop_shells: Vec::new()
+                stop_shells: Vec::new(),
             })
-            .await,
-        Reply::Deleted(ShellCleanup::default())
-    );
+            .await
+        {
+            Reply::Refused(r) if r.why == Refused::SessionStarting => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(deleted, Reply::Deleted(ShellCleanup::default()));
     for phone in [phone, other] {
         phone
             .notice(|n| matches!(n, Notice::SessionGone(s) if *s == session).then_some(()))
@@ -424,4 +437,44 @@ async fn a_launch_given_up_on_is_stopped_and_reserved_until_it_is() {
         "{again:?}"
     );
     assert_eq!(std::fs::read_to_string(&pids).unwrap().lines().count(), 2);
+}
+
+/// What a crash left of a log being made or removed goes at start, unless
+/// a process still holds the session: a draft is built only under its
+/// session's hold.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn what_a_crash_left_of_a_log_goes_at_start() {
+    let dir = support::scratch();
+    let root = dir.path().join("data");
+    configure_echo(&root);
+    let _logs = Logs(root.clone());
+    let store = store_sqlite::StoreRoot::new(&root);
+    let sessions = store.sessions_dir();
+    std::fs::create_dir_all(&sessions).unwrap();
+    let file = |session: SessionId, rest: &str| {
+        let path = sessions.join(format!("{}.db{rest}", core_schema::hex::hex(&session.0)));
+        std::fs::write(&path, b"left").unwrap();
+        path
+    };
+    let (gone, held) = (testkit::new_session(), testkit::new_session());
+    let gone_draft = file(gone, ".draft-1-0");
+    let gone_wal = file(gone, ".draft-1-0-wal");
+    let gone_log_wal = file(testkit::new_session(), "-wal");
+    let held_draft = file(held, ".draft-2-0");
+    let workers = root.join("run").join("workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let holding = ipc_local::presence::Presence::claim(&workers, held).unwrap();
+
+    let (_host, _peers, _seen) = start_daemon(&root).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while gone_draft.exists() || gone_wal.exists() || gone_log_wal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leftovers not removed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(held_draft.exists(), "a held session's draft is its maker's");
+    drop(holding);
 }

@@ -403,6 +403,9 @@ fn import(args: &[String]) -> Result<(), String> {
         &clock,
         Arc::new(OsRng),
     ))?;
+    // Held while the log is written, as by every writer: a draft left by
+    // a crash is then known abandoned once nothing holds its session.
+    let _held = claim(&root, session)?;
     SqliteEventStore::import(&root, &origin, &imported.events, &imported.meta)
         .map(drop)
         .map_err(|e| e.to_string())
