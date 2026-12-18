@@ -203,11 +203,17 @@ class Moonlight(
         settings: StreamSettings,
     ): Connection =
         bridged {
-            if (withTimeoutOrNull(PERMIT_WAIT) { streaming.lock() } == null) throw Busy()
+            // The permit is held as the stream's own, which its teardown
+            // gives back; one taken just as the wait ran out is given back.
+            val permit = Any()
+            if (withTimeoutOrNull(PERMIT_WAIT) { streaming.lock(permit) } == null) {
+                if (streaming.holdsLock(permit)) streaming.unlock(permit)
+                throw Busy()
+            }
             try {
-                launch(streamer, settings)
+                launch(streamer, settings, permit)
             } catch (e: Throwable) {
-                streaming.unlock()
+                streaming.unlock(permit)
                 throw e
             }
         }
@@ -215,6 +221,7 @@ class Moonlight(
     private suspend fun launch(
         streamer: Streamer,
         settings: StreamSettings,
+        permit: Any,
     ): Connection {
         val pinned = pinned(streamer) ?: throw NotPaired("the host's streamer is not paired with this phone")
         val transport = transport(streamer, pinned, identity())
@@ -275,6 +282,7 @@ class Moonlight(
                 inputKey = inputKey,
                 inputIv = ByteBuffer.allocate(INPUT_KEY).putInt(inputKeyId).array(),
             ),
+            permit,
         )
     }
 
@@ -311,10 +319,15 @@ class Moonlight(
      */
     class Connection internal constructor(
         private val launch: Launch,
+        /** The process's streaming permit, held as this stream's. */
+        private val permit: Any,
     ) {
         private val lock = Any()
         private var stopping = false
         private var starting: CompletableDeferred<Int>? = null
+
+        /** What the core was told this connection is, by [Native.nextGeneration]. */
+        private var generation = 0L
         private var listener: StreamListener? = null
 
         /** The first end heard, whether the stream was up yet or not. */
@@ -330,6 +343,9 @@ class Moonlight(
         /** Input reaches the core only while up; going down waits for input under way. */
         private val input = ReentrantReadWriteLock()
         private var up = false
+
+        /** The stream's input, in order, by a thread of its own. */
+        private val queue = Input(::deliver, fail = { why -> terminated(why) })
 
         /** Everything is let go: the surface, the core, the process's one stream. */
         private val released = CompletableDeferred<Unit>()
@@ -371,7 +387,8 @@ class Moonlight(
                 if (stopping) throw CancellationException("the stream was stopped")
                 check(starting == null) { "a stream starts once" }
                 this.listener = listener
-                Native.sink = Session(surface)
+                generation = Native.nextGeneration()
+                Native.bound = Bound(generation, Session(surface))
                 starting = result
             }
             try {
@@ -396,6 +413,7 @@ class Moonlight(
                 takesTouch = Native.hostFeatures() and Native.FEATURE_TOUCH != 0
                 input.write { up = true }
             }
+            queue.start()
         }
 
         /** The core's start, on an IO thread; never begun once stopped. */
@@ -420,6 +438,7 @@ class Moonlight(
                             formats,
                             inputKey,
                             inputIv,
+                            synchronized(lock) { generation },
                         )
                     }
                 }
@@ -462,19 +481,31 @@ class Moonlight(
                 video?.halt()
                 input.write { up = false }
             }
+            queue.close()
             teardown.execute(::tearDown)
         }
 
         private fun tearDown() {
             // The surface first: the core's own stop waits on the network
             // (the streamer's goodbye) before it lets go of the decoder.
-            synchronized(onSurface) { synchronized(lock) { video }?.release() }
-            surfaceFree.complete(Unit)
-            val start = synchronized(lock) { starting }
-            if (start != null && settled(start) == 0) Native.stop()
-            Native.sink = null
-            streaming.unlock()
-            released.complete(Unit)
+            // Each step happens whatever the one before came to.
+            try {
+                synchronized(onSurface) { synchronized(lock) { video }?.release() }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "the decoder did not let go cleanly", e)
+            } finally {
+                surfaceFree.complete(Unit)
+            }
+            try {
+                val start = synchronized(lock) { starting }
+                if (start != null && settled(start) == 0) Native.stop()
+            } finally {
+                val mine = synchronized(lock) { generation }
+                if (Native.bound?.generation == mine) Native.bound = null
+                // Only once the core's stop returned: the next stream may begin.
+                streaming.unlock(permit)
+                released.complete(Unit)
+            }
         }
 
         /**
@@ -504,16 +535,9 @@ class Moonlight(
             width: Int,
             height: Int,
         ) {
-            input.read {
-                if (up) {
-                    Native.mousePosition(
-                        x.toShortClamped(),
-                        y.toShortClamped(),
-                        width.toShortClamped(),
-                        height.toShortClamped(),
-                    )
-                }
-            }
+            queue.give(
+                Event.Position(x.toShortClamped(), y.toShortClamped(), width.toShortClamped(), height.toShortClamped()),
+            )
         }
 
         /** Presses or lets go of a [Mouse] button. */
@@ -521,7 +545,7 @@ class Moonlight(
             button: Int,
             down: Boolean,
         ) {
-            input.read { if (up) Native.mouseButton(button, down) }
+            queue.give(Event.Button(button, down))
         }
 
         /** Turns the wheels by [vertical] and [horizontal] 120ths of a notch, up and right positive. */
@@ -529,7 +553,7 @@ class Moonlight(
             vertical: Int,
             horizontal: Int,
         ) {
-            input.read { if (up) Native.scroll(vertical.toShortClamped(), horizontal.toShortClamped()) }
+            queue.give(Event.Scroll(vertical, horizontal))
         }
 
         /**
@@ -548,12 +572,12 @@ class Moonlight(
             major: Float,
             minor: Float,
         ) {
-            input.read { if (up) Native.touch(event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN) }
+            queue.give(Event.Touch(event, pointer, x, y, pressure, major, minor))
         }
 
         /** Every touch lifts: the view lost them. */
         fun cancelTouches() {
-            input.read { if (up) Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN) }
+            queue.give(Event.CancelTouches)
         }
 
         /** Windows virtual key [virtualKey] ([Keys]) goes [down] or up, with [modifiers]. */
@@ -562,13 +586,33 @@ class Moonlight(
             down: Boolean,
             modifiers: Int,
         ) {
-            input.read { if (up) Native.key((KEY_PREFIX or virtualKey).toShort(), down, modifiers) }
+            queue.give(Event.Key((KEY_PREFIX or virtualKey).toShort(), down, modifiers))
         }
 
         /** Types [text] as it is, whatever the host's keyboard layout. */
         fun text(text: String) {
-            if (text.isNotEmpty()) input.read { if (up) Native.text(text.toByteArray()) }
+            if (text.isNotEmpty()) queue.give(Event.Text(text.toByteArray()))
         }
+
+        /** Hands [event] to the core, on the input thread: the core's answer, or [NOT_UP]. */
+        private fun deliver(event: Event): Int =
+            input.read {
+                if (!up) return NOT_UP
+                when (event) {
+                    is Event.Position -> Native.mousePosition(event.x, event.y, event.width, event.height)
+                    is Event.Button -> Native.mouseButton(event.button, event.down)
+                    is Event.Scroll ->
+                        Native.scroll(event.vertical.toShortClamped(), event.horizontal.toShortClamped())
+                    is Event.Touch ->
+                        with(event) {
+                            Native.touch(this.event, pointer, x, y, pressure, major, minor, Native.ROTATION_UNKNOWN)
+                        }
+                    Event.CancelTouches ->
+                        Native.touch(Native.TOUCH_CANCEL_ALL, 0, 0f, 0f, 0f, 0f, 0f, Native.ROTATION_UNKNOWN)
+                    is Event.Key -> Native.key(event.code, event.down, event.modifiers)
+                    is Event.Text -> Native.text(event.utf8)
+                }
+            }
 
         /** The core's calls for this stream. */
         private inner class Session(
@@ -609,7 +653,9 @@ class Moonlight(
 
             /** Also after a setup the core did not go on with: the decoder is stopped first, if it was not. */
             override fun videoCleanup() {
-                synchronized(lock) { video.also { video = null } }?.release()
+                // Under the surface's lock, as a teardown releases it: the
+                // surface is free only once the decoder let go.
+                synchronized(onSurface) { synchronized(lock) { video.also { video = null } }?.release() }
             }
 
             override fun audioInit(
@@ -694,6 +740,9 @@ class Moonlight(
         /** Under the Tailnet's 1280-byte tunnel MTU. */
         private const val PACKET_SIZE = 1024
         private const val KEY_PREFIX = 0x8000
+
+        /** What the core says of input once the stream is down: never sent again. */
+        private const val NOT_UP = -2
         private const val ERROR_NO_VIDEO_TRAFFIC = -100
         private const val ERROR_NO_VIDEO_FRAME = -101
         private const val PIN_DIGITS = 4

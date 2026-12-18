@@ -45,10 +45,11 @@ enum Call {
         hold: Option<Hold>,
         done: Option<oneshot::Sender<Reply>>,
     },
-    /// The pairing for `hold` is over.
-    Paired { hold: Hold },
-    /// A failed stop is tried again; the next waits twice `delay`.
-    Restop { delay: Duration },
+    /// The pairing job `job` is over.
+    Paired { job: u64 },
+    /// A failed stop is tried again, if it is still the failure `round`;
+    /// the next waits twice `delay`.
+    Restop { delay: Duration, round: u64 },
 }
 
 /// The daemon's way to the screen actor.
@@ -141,15 +142,20 @@ async fn run<S: ScreenBackend + 'static>(
     mut calls: mpsc::UnboundedReceiver<Call>,
     again: mpsc::WeakUnboundedSender<Call>,
 ) {
-    if let Err(e) = backend.stop().await {
-        crate::daemon::log(&format!("clearing the remote desktop: {e}"));
-    }
+    let cleared = backend.stop().await;
     let mut actor = Actor {
         backend: Arc::new(backend),
         state: State::Off,
         pairing: None,
+        jobs: 0,
+        round: 0,
         again,
     };
+    // What a daemon before this one left streaming ends before any start.
+    if let Err(e) = cleared {
+        crate::daemon::log(&format!("clearing the remote desktop: {e}"));
+        actor.stopping(None);
+    }
     while let Some(call) = calls.recv().await {
         match call {
             Call::Start { peer, done } => {
@@ -161,8 +167,8 @@ async fn run<S: ScreenBackend + 'static>(
                 pairing,
                 done,
             } => actor.pair((peer, hold), pairing, done),
-            Call::Paired { hold } => {
-                if actor.pairing.as_ref().is_some_and(|(h, _)| *h == hold) {
+            Call::Paired { job } => {
+                if actor.pairing.as_ref().is_some_and(|(j, _)| *j == job) {
                     actor.pairing = None;
                 }
             }
@@ -172,7 +178,7 @@ async fn run<S: ScreenBackend + 'static>(
                     let _ = done.send(reply);
                 }
             }
-            Call::Restop { delay } => actor.restop(delay).await,
+            Call::Restop { delay, round } => actor.restop(delay, round).await,
         }
     }
     actor.unpair();
@@ -193,10 +199,10 @@ enum State {
         hold: Hold,
     },
     /// Its stop failed: tried again until it ends, before any new start,
-    /// and the hold it was is kept so asking again tries again.
+    /// and the hold it was, if it was one's, is kept so asking again tries
+    /// again. None: what was up when the daemon began.
     Stopping {
-        peer: Holder,
-        hold: Hold,
+        holder: Option<(Holder, Hold)>,
     },
 }
 
@@ -204,8 +210,12 @@ enum State {
 struct Actor<S> {
     backend: Arc<S>,
     state: State,
-    /// The pairing under way, for the hold that asked for it.
-    pairing: Option<(Hold, AbortHandle)>,
+    /// The pairing under way, by its job's number.
+    pairing: Option<(u64, AbortHandle)>,
+    /// Pairing jobs numbered so far.
+    jobs: u64,
+    /// Failed stops so far: a retry of an earlier one changes nothing.
+    round: u64,
     /// The actor's own way back, for what it does later.
     again: mpsc::WeakUnboundedSender<Call>,
 }
@@ -283,7 +293,8 @@ impl<S: ScreenBackend + 'static> Actor<S> {
             return;
         }
         self.unpair();
-        let (backend, again, started) = (self.backend.clone(), self.again.clone(), held.1);
+        self.jobs += 1;
+        let (backend, again, number) = (self.backend.clone(), self.again.clone(), self.jobs);
         let job = tokio::spawn(async move {
             let reply = match backend.pair(&pairing).await {
                 Ok(()) => Reply::Done,
@@ -294,10 +305,10 @@ impl<S: ScreenBackend + 'static> Actor<S> {
             };
             let _ = done.send(reply);
             if let Some(again) = again.upgrade() {
-                let _ = again.send(Call::Paired { hold: started });
+                let _ = again.send(Call::Paired { job: number });
             }
         });
-        self.pairing = Some((started, job.abort_handle()));
+        self.pairing = Some((number, job.abort_handle()));
     }
 
     /// Ends the pairing under way, if one is: its asker hears the screen
@@ -313,11 +324,10 @@ impl<S: ScreenBackend + 'static> Actor<S> {
     /// again, and done once it ends.
     async fn stop(&mut self, peer: Holder, hold: Option<Hold>) -> Reply {
         let theirs = match self.state {
-            State::On { peer: p, hold: h } | State::Stopping { peer: p, hold: h }
-                if p == peer && hold.is_none_or(|asked| asked == h) =>
-            {
-                (p, h)
-            }
+            State::On { peer: p, hold: h }
+            | State::Stopping {
+                holder: Some((p, h)),
+            } if p == peer && hold.is_none_or(|asked| asked == h) => (p, h),
             _ => return Reply::Done,
         };
         match self.end(theirs).await {
@@ -340,13 +350,8 @@ impl<S: ScreenBackend + 'static> Actor<S> {
             }
             Err(e) => {
                 crate::daemon::log(&format!("stopping the remote desktop: {e}"));
-                let first = !matches!(self.state, State::Stopping { .. });
-                self.state = State::Stopping {
-                    peer: held.0,
-                    hold: held.1,
-                };
-                if first {
-                    self.restop_after(RESTOP_FIRST);
+                if !matches!(self.state, State::Stopping { .. }) {
+                    self.stopping(Some(held));
                 }
                 Err(e.to_string())
             }
@@ -355,10 +360,10 @@ impl<S: ScreenBackend + 'static> Actor<S> {
 
     /// Tries a failed stop again, waiting `delay` (doubled) after another
     /// failure.
-    async fn restop(&mut self, delay: Duration) {
-        let State::Stopping { .. } = self.state else {
+    async fn restop(&mut self, delay: Duration, round: u64) {
+        if round != self.round || !matches!(self.state, State::Stopping { .. }) {
             return;
-        };
+        }
         match self.backend.stop().await {
             Ok(()) => {
                 self.state = State::Off;
@@ -371,12 +376,20 @@ impl<S: ScreenBackend + 'static> Actor<S> {
         }
     }
 
+    /// A stop failed: stopping, `holder`'s if it was one's, and tried
+    /// again before long, as a failure of its own.
+    fn stopping(&mut self, holder: Option<(Holder, Hold)>) {
+        self.state = State::Stopping { holder };
+        self.round += 1;
+        self.restop_after(RESTOP_FIRST);
+    }
+
     fn restop_after(&self, delay: Duration) {
-        let again = self.again.clone();
+        let (again, round) = (self.again.clone(), self.round);
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             if let Some(again) = again.upgrade() {
-                let _ = again.send(Call::Restop { delay });
+                let _ = again.send(Call::Restop { delay, round });
             }
         });
     }

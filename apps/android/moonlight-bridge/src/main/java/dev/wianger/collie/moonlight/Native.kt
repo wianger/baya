@@ -55,9 +55,17 @@ internal interface Sink {
     fun statusChanged(poor: Boolean)
 }
 
+/** A connection's callbacks, and the generation its [Native.start] was given. */
+internal class Bound(
+    val generation: Long,
+    val sink: Sink,
+)
+
 /**
  * The JNI side of moonlight-common-c (src/main/cpp/bridge.c): one
- * connection in the process at a time, whose callbacks go to [sink].
+ * connection in the process at a time, whose callbacks go to [bound]'s
+ * sink. A connection's end is told only to the connection of its
+ * generation: an end that comes late never ends the next one.
  */
 internal object Native {
     init {
@@ -65,7 +73,16 @@ internal object Native {
     }
 
     @Volatile
-    var sink: Sink? = null
+    var bound: Bound? = null
+
+    private val sink get() = bound?.sink
+
+    private val generations =
+        java.util.concurrent.atomic
+            .AtomicLong()
+
+    /** A generation no connection had yet, for the next [start]. */
+    fun nextGeneration() = generations.incrementAndGet()
 
     /** 0 once streaming, or the failing stage's error; blocks until then. */
     @JvmStatic
@@ -83,6 +100,7 @@ internal object Native {
         formats: Int,
         inputKey: ByteArray,
         inputIv: ByteArray,
+        generation: Long,
     ): Int
 
     @JvmStatic external fun stop()
@@ -187,7 +205,11 @@ internal object Native {
 
     @JvmStatic fun started() = sink?.started() ?: Unit
 
-    @JvmStatic fun terminated(error: Int) = sink?.terminated(error) ?: Unit
+    @JvmStatic
+    fun terminated(
+        generation: Long,
+        error: Int,
+    ) = bound?.takeIf { it.generation == generation }?.sink?.terminated(error) ?: Unit
 
     @JvmStatic fun statusChanged(poor: Boolean) = sink?.statusChanged(poor) ?: Unit
 

@@ -316,6 +316,28 @@ async fn a_stalled_pairing_holds_up_nothing_and_a_failed_stop_is_kept() {
     assert!(!backend.up());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the binaries: run `cargo xtask e2e`"]
+async fn what_a_daemon_before_left_streaming_ends_before_a_start() {
+    let dir = support::scratch();
+    let root = dir.path();
+    let backend = FakeScreenBackend::default();
+    // The daemon's own clearing fails, and every try after it, until
+    // stops work again.
+    backend.fail_stops(u32::MAX);
+    let (host, peers, _seen) = start_daemon_with(root, no_hc(root), Some(backend.clone())).await;
+    peers.roster([Phone::known(1)].into(), paths(&[1], &PathKind::Direct));
+    let mut a = Phone::connect(1, host, &peers).await;
+    let refused = a.ask(START).await;
+    assert!(
+        matches!(&refused, Reply::Refused(r) if r.why == Refused::ScreenFailed),
+        "a start waits for the last stream to end: {refused:?}"
+    );
+    backend.fail_stops(0);
+    let held = hold(&a.ask(START).await);
+    assert_eq!(a.ask(Request::ScreenStop { hold: held }).await, Reply::Done);
+}
+
 /// What the host hears of phone 1's pairing, by PIN 0042 and attempt 7.
 fn phone_1_pairing() -> ScreenPairing {
     ScreenPairing {

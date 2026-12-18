@@ -185,13 +185,14 @@ internal class Video(
         stop()
         synchronized(feeding) {
             if (released) return
-            released = true
             try {
                 codec.stop()
             } catch (_: IllegalStateException) {
                 // A codec that failed cannot stop; it is released all the same.
             }
             codec.release()
+            // Only now: a release that threw is tried again.
+            released = true
         }
     }
 

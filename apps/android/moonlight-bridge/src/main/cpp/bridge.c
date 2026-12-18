@@ -267,9 +267,19 @@ static void started(void) {
     threw(env);
 }
 
+// The connection whose end this thread tells, set by the end's trampoline:
+// Kotlin hands the end only to that connection, however late it comes.
+static __thread unsigned long Telling;
+
 static void terminated(int error) {
+    unsigned long generation = Telling;
+    if (generation == 0) {
+        pthread_mutex_lock(&Ends);
+        generation = Generation;
+        pthread_mutex_unlock(&Ends);
+    }
     JNIEnv* env = env_here();
-    (*env)->CallStaticVoidMethod(env, Native, Terminated, error);
+    (*env)->CallStaticVoidMethod(env, Native, Terminated, (jlong)generation, error);
     threw(env);
 }
 
@@ -313,7 +323,9 @@ static void end_trampoline(void* raw) {
     // A stop waits for this thread, so the connection cannot change while
     // the end is told.
     if (current) {
+        Telling = end.generation;
         end.entry(end.context);
+        Telling = 0;
     }
     pthread_mutex_lock(&Ends);
     EndsRunning--;
@@ -388,7 +400,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     StageStarting = (*env)->GetStaticMethodID(env, Native, "stageStarting", "(I)V");
     StageFailed = (*env)->GetStaticMethodID(env, Native, "stageFailed", "(II)V");
     Started = (*env)->GetStaticMethodID(env, Native, "started", "()V");
-    Terminated = (*env)->GetStaticMethodID(env, Native, "terminated", "(I)V");
+    Terminated = (*env)->GetStaticMethodID(env, Native, "terminated", "(JI)V");
     StatusChanged = (*env)->GetStaticMethodID(env, Native, "statusChanged", "(Z)V");
     if (threw(env)) {
         return JNI_ERR;
@@ -403,7 +415,7 @@ static void copy16(JNIEnv* env, jbyteArray from, char to[16]) {
 JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_start(
     JNIEnv* env, jclass type, jstring address, jstring appVersion, jstring gfeVersion, jstring rtspUrl,
     jint codecModes, jint width, jint height, jint fps, jint bitrateKbps, jint packetSize, jint formats,
-    jbyteArray inputKey, jbyteArray inputIv) {
+    jbyteArray inputKey, jbyteArray inputIv, jlong generation) {
     SERVER_INFORMATION server;
     LiInitializeServerInformation(&server);
     server.address = (*env)->GetStringUTFChars(env, address, NULL);
@@ -455,7 +467,7 @@ JNIEXPORT jint JNICALL Java_dev_wianger_collie_moonlight_Native_start(
     audio.capabilities = CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
 
     pthread_mutex_lock(&Ends);
-    Generation++;
+    Generation = (unsigned long)generation;
     Between = false;
     pthread_mutex_unlock(&Ends);
     int result = LiStartConnection(&server, &stream, &listener, &video, &audio, NULL, 0, NULL, 0);
