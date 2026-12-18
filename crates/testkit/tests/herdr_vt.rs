@@ -304,3 +304,110 @@ async fn images_cross_hc_and_placeholders_survive_its_repaint() {
     .expect("hc answered in time");
     runtime.kill(id).await.unwrap();
 }
+
+/// hc's reading of a screen `cols` wide, as rows: each line it joined
+/// cut again at the width (its text here is one cell a character).
+#[cfg(unix)]
+fn rewrapped(read: &str, cols: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in read.lines().map(placeholders_blank) {
+        let chars: Vec<char> = line.trim_end().chars().collect();
+        if chars.is_empty() {
+            rows.push(String::new());
+        }
+        for row in chars.chunks(cols) {
+            rows.push(row.iter().collect());
+        }
+    }
+    trimmed(rows.into_iter())
+}
+
+/// Attached again and narrowed, an interactive bash shows its long prompt
+/// partly twice: hc rewraps it onto two rows, then readline redraws it
+/// from the row the cursor is on as if it were the first. hc's own screen
+/// shows the same, so the desk shows it as it is (nothing deduplicated);
+/// the engine always shows hc's rows, at the same size and narrowed.
+///
+/// Only rows: hc's repaint sends a wrapped row as a hard line break, so
+/// after one the engine cannot tell rows hc wrapped from lines.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_attached_again_shows_what_hc_shows() {
+    let core = Isolated::start("again");
+    let runtime = HerdrRuntime::new(core.command.clone());
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PS1".to_owned(),
+        "PROMPT-long-enough-to-wrap-at-forty-columns/work> ".to_owned(),
+    );
+    let id = runtime
+        .run(RunSpec {
+            argv: ["bash", "--norc", "--noprofile", "-i"]
+                .map(str::to_owned)
+                .to_vec(),
+            cwd: core.root().to_string_lossy().into_owned(),
+            env,
+            labels: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .unwrap()
+        .id;
+    let attach = |size: Option<(u16, u16)>| {
+        let runtime = &runtime;
+        async move {
+            let mut viewer = Viewer {
+                attached: runtime.attach(id, 100).await.unwrap(),
+                vt: GhosttyEngine::new(id, 1, 1, term_vt::Config::new(term_herdr::PROFILE)),
+                fed: 0,
+            };
+            viewer.settle().await;
+            if let Some((cols, rows)) = size {
+                viewer.attached.resize(cols, rows).await.unwrap();
+                viewer.settle().await;
+            }
+            viewer
+        }
+    };
+    tokio::time::timeout(PATIENCE, async {
+        let mut first = attach(Some((80, 24))).await;
+        first
+            .attached
+            .input(b"echo hi\rhalf typed".to_vec())
+            .await
+            .unwrap();
+        first.settle().await;
+        drop(first);
+        for (what, size) in [("the same size", None), ("narrowed", Some((40, 20)))] {
+            let mut viewer = attach(size).await;
+            let mut last = None;
+            for _ in 0..10 {
+                let cols = usize::from(viewer.vt.snapshot().cols);
+                let read = rewrapped(&runtime.read(id, 0).await.unwrap(), cols);
+                let shown = viewer.lines();
+                if read == shown {
+                    last = None;
+                    break;
+                }
+                last = Some((shown, read));
+                viewer.settle().await;
+            }
+            assert!(
+                last.is_none(),
+                "{what}: the engine and hc differ: {last:#?}"
+            );
+            if size.is_some() {
+                let shown = viewer.lines();
+                let halves = shown
+                    .iter()
+                    .filter(|l| l.starts_with("PROMPT-long"))
+                    .count();
+                assert_eq!(halves, 3, "bash's redraw, as hc shows it: {shown:#?}");
+            }
+        }
+    })
+    .await
+    .expect("hc answered in time");
+    runtime.kill(id).await.unwrap();
+}
